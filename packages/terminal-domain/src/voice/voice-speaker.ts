@@ -75,10 +75,12 @@ export function createVoiceSpeakerController(options: {
 }): VoiceSpeakerController {
   const { navigator, player, onError, onSetupNeeded, onSpeakingChange } = options
   let target: AgentRef | null = null
+  let pendingTarget: AgentRef | null = null
   let muted = true
   let disposed = false
   let following: Following | null = null
   let playing = 0
+  let replyActive = false
   let speaking = false
 
   const emitSpeaking = () => {
@@ -88,9 +90,19 @@ export function createVoiceSpeakerController(options: {
     onSpeakingChange?.(next)
   }
 
+  const maybeSwitchToPending = () => {
+    if (disposed || muted || !pendingTarget || playing > 0 || replyActive) return
+    const next = pendingTarget
+    pendingTarget = null
+    if (!following || !sameAgent(following.agent, next)) {
+      void follow(next)
+    }
+  }
+
   const stopFollowing = () => {
     const current = following
     following = null
+    replyActive = false
     if (!current || current.closed) return
     current.closed = true
     current.stopFeed?.()
@@ -134,13 +146,26 @@ export function createVoiceSpeakerController(options: {
         if (event.kind === "caption") {
           current.line = event.line
           if (current.silenced !== null && event.line !== current.silenced) current.silenced = null
+          replyActive = true
+        } else if (event.kind === "state") {
+          if (event.state === "speaking") {
+            replyActive = true
+          } else if (event.state === "listening") {
+            replyActive = false
+            maybeSwitchToPending()
+          }
         } else if (event.kind === "audio") {
           if (current.silenced !== null) return
+          replyActive = true
           playing++
           emitSpeaking()
           void player.play(decodeBase64Bytes(event.pcm_base64), event.sample_rate_hz)
             .catch(() => {})
-            .finally(() => { playing = Math.max(0, playing - 1); emitSpeaking() })
+            .finally(() => {
+              playing = Math.max(0, playing - 1)
+              emitSpeaking()
+              maybeSwitchToPending()
+            })
         } else if (event.kind === "stop_playback") {
           player.stop()
         } else if (event.kind === "ended") {
@@ -148,8 +173,10 @@ export function createVoiceSpeakerController(options: {
           current.closed = true
           current.stopFeed?.()
           if (following === current) following = null
+          replyActive = false
           if (needsSetup(event.reason)) onSetupNeeded?.(agent.kernelId)
           else if (event.reason.trim() && !expectedEndReasons.has(event.reason.trim())) onError?.(new Error(event.reason))
+          maybeSwitchToPending()
         }
       },
     })
@@ -160,27 +187,41 @@ export function createVoiceSpeakerController(options: {
       // A hidden pane or minimized window reports no focus: keep reading the agent the person last chose.
       if (disposed || agent === null || sameAgent(agent, target)) return
       target = agent
-      if (!muted) void follow(agent)
+      if (muted) return
+      // An answer already being read finishes to its end even if focus shifts (e.g. swiping Home);
+      // the newly focused agent takes over once the running answer ends.
+      if (following && !following.closed && (playing > 0 || replyActive)) {
+        pendingTarget = sameAgent(following.agent, agent) ? null : agent
+        return
+      }
+      pendingTarget = null
+      void follow(agent)
     },
     setMuted(nextMuted) {
       if (disposed || muted === nextMuted) return
       muted = nextMuted
       if (muted) {
+        pendingTarget = null
         stopFollowing()
         // Also what is still playing from a read-aloud that already ended.
         player?.stop()
         playing = 0
         emitSpeaking()
-      } else if (target) void follow(target)
+      } else if (target) {
+        pendingTarget = null
+        void follow(target)
+      }
     },
     activeTarget: () => target,
     isSpeaking: () => playing > 0,
     stopNow() {
       player?.stop()
       playing = 0
+      replyActive = false
       emitSpeaking()
       // The person talked over this reply: its remaining sentences stay silent; the next reply is read again.
       if (following && following.line !== null) following.silenced = following.line
+      maybeSwitchToPending()
     },
     dispose() {
       if (disposed) return

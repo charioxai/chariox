@@ -83,6 +83,7 @@ export function SlicesWindow({
     closeInspection,
     start,
     stop,
+    remove,
   } = useSlices(navigator, kernelId, current)
 
   const ordered = roomId
@@ -95,6 +96,10 @@ export function SlicesWindow({
 
   const machineName = navigator.kernels?.get().byId[kernelId]?.name
   const failure = selected ? lastFailure(selected, machineName) : null
+  const selectedPending = selected ? pendingById[selected.id] : undefined
+  const selectedStatus: SliceRecord["status"] | null = selected
+    ? (selectedPending === "starting" || selectedPending === "stopping" ? selectedPending : selected.status)
+    : null
   const isEmpty = loaded && ordered.length === 0
 
   return (
@@ -129,7 +134,9 @@ export function SlicesWindow({
         <div className="slices-list" role="list" aria-label="Slices">
         {ordered.map(slice => {
           const pending = pendingById[slice.id]
-          const effectiveStatus = pending ?? slice.status
+          const effectiveStatus: SliceRecord["status"] =
+            pending === "starting" || pending === "stopping" ? pending : slice.status
+          const removing = pending === "removing"
           const busy = pending !== undefined || slice.status === "starting" || slice.status === "stopping"
           const stoppable = isStoppable(effectiveStatus)
           const isSelected = selected?.id === slice.id
@@ -184,6 +191,16 @@ export function SlicesWindow({
                         ? "Stop"
                         : "Start"}
                 </button>
+                <button
+                  type="button"
+                  className="slices-button slices-button-danger"
+                  data-slice-action="remove"
+                  data-slice-target={slice.id}
+                  disabled={busy}
+                  onClick={() => { void remove(slice.id) }}
+                >
+                  {removing ? "Removing…" : "Remove"}
+                </button>
               </div>
             </div>
           )
@@ -197,8 +214,8 @@ export function SlicesWindow({
             <span className="slices-row-head">
               <Icon name="slices" />
               <span className="slices-name">{selected.name}</span>
-              <span className="slices-status slices-sub" data-status={pendingById[selected.id] ?? selected.status}>
-                {statusLabel[pendingById[selected.id] ?? selected.status]}
+              <span className="slices-status slices-sub" data-status={selectedStatus ?? selected.status}>
+                {statusLabel[selectedStatus ?? selected.status]}
               </span>
             </span>
             <div className="slices-row-actions">

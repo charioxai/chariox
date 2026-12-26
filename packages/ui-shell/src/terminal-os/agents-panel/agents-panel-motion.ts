@@ -307,49 +307,98 @@ export function useScrollIndicator(
   thumbRef: RefObject<HTMLElement | null>,
 ): () => void {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const rafRef = useRef<number | null>(null)
+  const lastThumbRef = useRef<HTMLElement | null>(null)
+  const lastHeightRef = useRef(-1)
+  const lastTopRef = useRef(-1)
   const observerRef = useRef<MutationObserver | null>(null)
   const stopObserving = useCallback(() => {
     observerRef.current?.disconnect()
     observerRef.current = null
   }, [])
+  const cancelRaf = useCallback(() => {
+    if (rafRef.current !== null) {
+      listRef.current?.ownerDocument.defaultView?.cancelAnimationFrame?.(rafRef.current)
+      rafRef.current = null
+    }
+  }, [listRef])
   useEffect(() => () => {
+    cancelRaf()
     stopObserving()
     if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
-  }, [stopObserving])
+  }, [cancelRaf, stopObserving])
   return useCallback(() => {
     const list = listRef.current, thumb = thumbRef.current
     if (!list || !thumb) return
-    const maxScroll = list.scrollHeight - list.clientHeight
-    if (maxScroll <= 1 || list.clientHeight <= 0) {
-      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
-      stopObserving()
-      delete thumb.dataset.scrolling
+    const armFade = () => {
+      if (timerRef.current) clearTimeout(timerRef.current)
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null
+        cancelRaf()
+        stopObserving()
+        if (thumbRef.current) delete thumbRef.current.dataset.scrolling
+      }, SCROLL_FADE_MS)
+    }
+    const draw = (): boolean => {
+      const currentList = listRef.current, currentThumb = thumbRef.current
+      if (!currentList || !currentThumb) return false
+      const maxScroll = currentList.scrollHeight - currentList.clientHeight
+      if (maxScroll <= 1 || currentList.clientHeight <= 0) {
+        if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+        cancelRaf()
+        stopObserving()
+        delete currentThumb.dataset.scrolling
+        return false
+      }
+      if (lastThumbRef.current !== currentThumb) {
+        lastThumbRef.current = currentThumb
+        lastHeightRef.current = -1
+        lastTopRef.current = -1
+      }
+      const track = Math.max(0, currentList.clientHeight - THUMB_INSET_PX * 2)
+      const height = Math.max(THUMB_MIN_PX, Math.min(track, Math.round((currentList.clientHeight / currentList.scrollHeight) * track)))
+      const maxTop = Math.max(0, track - height)
+      const top = THUMB_INSET_PX + Math.round((Math.min(Math.max(currentList.scrollTop, 0), maxScroll) / maxScroll) * maxTop)
+      if (height !== lastHeightRef.current) {
+        currentThumb.style.height = `${height}px`
+        lastHeightRef.current = height
+      }
+      if (top !== lastTopRef.current) {
+        currentThumb.style.transform = `translate3d(0, ${top}px, 0)`
+        lastTopRef.current = top
+      }
+      if (currentThumb.dataset.scrolling !== "true") {
+        currentThumb.dataset.scrolling = "true"
+        if (typeof MutationObserver !== "undefined" && !observerRef.current) {
+          const observer = new MutationObserver(() => {
+            if (currentList.scrollHeight <= currentList.clientHeight + 1) {
+              if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+              cancelRaf()
+              stopObserving()
+              if (thumbRef.current) delete thumbRef.current.dataset.scrolling
+            }
+          })
+          observer.observe(currentList, { childList: true, subtree: true })
+          observerRef.current = observer
+        }
+      }
+      return true
+    }
+    if (thumb.dataset.scrolling !== "true") {
+      if (draw()) armFade()
       return
     }
-    const track = Math.max(0, list.clientHeight - THUMB_INSET_PX * 2)
-    const height = Math.max(THUMB_MIN_PX, Math.min(track, Math.round((list.clientHeight / list.scrollHeight) * track)))
-    const maxTop = Math.max(0, track - height)
-    const top = THUMB_INSET_PX + Math.round((Math.min(Math.max(list.scrollTop, 0), maxScroll) / maxScroll) * maxTop)
-    thumb.style.height = `${height}px`
-    thumb.style.transform = `translate3d(0, ${top}px, 0)`
-    if (thumb.dataset.scrolling !== "true") {
-      thumb.dataset.scrolling = "true"
-      if (typeof MutationObserver !== "undefined" && !observerRef.current) {
-        const observer = new MutationObserver(() => {
-          if (list.scrollHeight <= list.clientHeight + 1) {
-            stopObserving()
-            if (thumbRef.current) delete thumbRef.current.dataset.scrolling
-          }
+    armFade()
+    const win = list.ownerDocument.defaultView
+    if (typeof win?.requestAnimationFrame === "function") {
+      if (rafRef.current === null) {
+        rafRef.current = win.requestAnimationFrame(() => {
+          rafRef.current = null
+          draw()
         })
-        observer.observe(list, { childList: true, subtree: true })
-        observerRef.current = observer
       }
+    } else {
+      draw()
     }
-    if (timerRef.current) clearTimeout(timerRef.current)
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null
-      stopObserving()
-      if (thumbRef.current) delete thumbRef.current.dataset.scrolling
-    }, SCROLL_FADE_MS)
-  }, [listRef, thumbRef, stopObserving])
+  }, [cancelRaf, listRef, thumbRef, stopObserving])
 }

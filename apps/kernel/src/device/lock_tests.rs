@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Device lock tests (Row 1013): PIN hashing, rate-limit backoff, persistence across restart,
 //! logind/ScreenSaver/backlight observation, and kernel refusal of device-screen requests while locked.
 use super::lock::LockController;
@@ -2322,6 +2324,50 @@ async fn row_1409_talking_while_locked_is_off_until_the_person_says_yes() {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test]
+async fn row_1409_hey_phone_while_locked_defaults_off_persists_and_surfaces_pause_status() {
+    let temp = TestTempDir::new("device-lock-hey-phone-setting");
+    let path = temp.path().join("lock.json");
+    let set = async |lock: &LockController, on: bool| {
+        lock.run_command(LockCommand::SetHeyPhoneWhileLocked { on }, None, async {
+            false
+        })
+        .await
+        .unwrap()
+    };
+    let lock = LockController::new(path.clone());
+    assert!(!lock.hey_phone_while_locked());
+    assert_eq!(lock.snapshot().hey_phone_while_locked, None);
+    assert_eq!(lock.snapshot().hey_phone_status, None);
+
+    assert_eq!(set(&lock, true).await.hey_phone_while_locked, Some(true));
+    assert!(lock.hey_phone_while_locked());
+    assert!(lock.set_hey_phone_status(Some("Paused: mic disconnected".into())));
+    assert_eq!(
+        lock.snapshot().hey_phone_status.as_deref(),
+        Some("Paused: mic disconnected")
+    );
+
+    let restarted = LockController::new(path.clone());
+    assert!(
+        restarted.hey_phone_while_locked(),
+        "persisted across restart"
+    );
+    assert_eq!(
+        restarted.snapshot().hey_phone_status,
+        None,
+        "runtime pause reason is not persisted across restart"
+    );
+
+    set(&restarted, false).await;
+    assert!(!restarted.hey_phone_while_locked());
+    assert_eq!(
+        LockController::new(path).snapshot().hey_phone_while_locked,
+        Some(false)
+    );
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
 async fn row_1409_the_speech_models_stay_only_for_who_talks_to_the_locked_phone() {
     use crate::local::{LockTalk, LockTalkState};
     use crate::speech_rest::Rest;
@@ -2614,4 +2660,86 @@ async fn row_1524_the_kernels_calls_hold_the_auto_lock_until_the_call_or_its_mod
     state.reconcile_calls(ModemSignal::Modems).await;
     auto_lock(true, "the modem went away in the call").await;
     events.abort();
+}
+
+#[tokio::test]
+async fn row_1409_hey_phone_status_never_bumps_policy_changes_and_unlock_clears_talk() {
+    use crate::local::{LockTalk, LockTalkState};
+
+    let temp = TestTempDir::new("device-lock-hey-phone-review-fixes");
+    let controller = LockController::new(temp.path().join("device-lock.json"));
+
+    let mut policy = controller.subscribe_policy_changes();
+    let mut hey_phone = controller.subscribe_hey_phone_changes();
+    let seq_before = *policy.borrow_and_update();
+    let hp_before = *hey_phone.borrow_and_update();
+
+    // Updating hey_phone_status (downloading -> paused -> ready/None) must update snapshot
+    // WITHOUT bumping policy_changes or hey_phone_changes (which would abort wait_for_wake or
+    // spin the 60 s download error backoff).
+    assert!(controller
+        .set_hey_phone_status(Some("Downloading voice models (1.0 / 33.7 MB, 3%)".into())));
+    assert_eq!(
+        controller.snapshot().hey_phone_status.as_deref(),
+        Some("Downloading voice models (1.0 / 33.7 MB, 3%)")
+    );
+    assert_eq!(*policy.borrow(), seq_before);
+    assert!(!policy.has_changed().unwrap());
+    assert!(!hey_phone.has_changed().unwrap());
+
+    assert!(controller.set_hey_phone_status(None));
+    assert_eq!(controller.snapshot().hey_phone_status, None);
+    assert_eq!(*policy.borrow(), seq_before);
+    assert!(!policy.has_changed().unwrap());
+    assert!(!hey_phone.has_changed().unwrap());
+
+    // Screen blanking must NOT bump hey_phone_changes (prevents waking error backoff or tearing
+    // down the wake listener).
+    controller.set_shell_observation(None, Some(true));
+    assert!(!hey_phone.has_changed().unwrap());
+
+    // Explicit SetHeyPhoneWhileLocked ("Try again" or toggle) DOES bump hey_phone_changes.
+    controller
+        .run_command(
+            LockCommand::SetHeyPhoneWhileLocked { on: true },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    assert!(hey_phone.has_changed().unwrap());
+    assert_ne!(*hey_phone.borrow_and_update(), hp_before);
+
+    // Lock, set WaitsForUnlock talk state, unlock, then re-lock: unlock MUST clear talk() so the
+    // next lock never re-opens the stale PIN pad.
+    controller
+        .run_command(LockCommand::Lock, None, async { false })
+        .await
+        .unwrap();
+    assert!(controller.set_talk(Some(LockTalk::new(LockTalkState::WaitsForUnlock))));
+    assert_eq!(
+        controller.talk().map(|t| t.state),
+        Some(LockTalkState::WaitsForUnlock)
+    );
+
+    controller
+        .run_command(
+            LockCommand::Unlock {
+                pin: DevicePin::new(""),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    assert!(
+        controller.talk().is_none(),
+        "unlock must clear LockTalk so WaitsForUnlock cannot survive across unlock/relock"
+    );
+
+    controller
+        .run_command(LockCommand::Lock, None, async { false })
+        .await
+        .unwrap();
+    assert!(controller.talk().is_none());
 }

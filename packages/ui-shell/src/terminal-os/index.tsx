@@ -5,7 +5,7 @@ import { mountLandscape } from "../landscape.js"
 import { DownloadAnnouncementContext, useDownloadQueue } from "./download-announcement.js"
 import { RemoteJobsContext, type RemoteJobsHost } from "./data/remote-jobs-context.js"
 import type { MachinesFocus } from "./machines/machines-window.js"
-import { type OpenAppItem, OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenCallAgentRemedyContext, OpenContactsContext, OpenMachinesRowContext, OpenMessagesContext, OpenPhoneContext, OpenSoftwareUpdateContext } from "./pane-turn-info.js"
+import { type OpenAppItem, OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenCallAgentRemedyContext, OpenContactsContext, OpenMachinesRowContext, OpenMessagesContext, OpenPhoneContext, OpenSoftwareUpdateContext } from "./open-surface-contexts.js"
 import { PlaceholderView } from "./programs/program-window.js"
 import { MachineContributionsContext, type MachineContributions } from "./machine-contributions.js"
 import { bindPressFeedback } from "./press-feedback.js"
@@ -33,7 +33,7 @@ import { createDeferredPasskeyHub } from "./passkey-hub-chunk.js"
 import { ShellPasskeyPopup, useWaitingAssistantSessions } from "./passkey-popup-chunk.js"
 import { CarryProvider, useCarryAgent, type CarryControls } from "./carry-state.js"
 import { CarryLayer } from "./carry-layer.js"
-import { PanePlaceContext } from "./use-pane-place.js"
+import { PanePlaceContext } from "./pane-place-context.js"
 import { PaneClipboardContext } from "./pane-clipboard.js"
 import { PromptBar, type EnsureDefaultAssistantInput } from "./prompt-bar.js"
 import { openProjectWindow } from "./project-window-state.js"
@@ -118,7 +118,8 @@ import { reportGlassIn } from "./glass-mark.js"
 import { keepLinksInKiosk, useKioskPhone, kioskWindow, openKioskLink } from "./kiosk-links.js"
 import type { ShellNotice, ShellNoticeSource } from "./shell-notice.js"
 import { reportUiError } from "./ui-error.js"
-import type { LinkCarriers } from "./link-developer-tool.js"
+import { isLinkDeveloperToolKey, type LinkCarriers } from "./link-developer-tool.js"
+import { LinkDeveloperTool } from "./link-developer-panel.js"
 import { LinkCarriersContext } from "./link-carriers-context.js"
 import { useWindowClose } from "./use-window-close.js"
 import { ProviderUsage } from "./provider-usage.js"
@@ -922,6 +923,17 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const enforcedLock = useEnforcedDeviceLock(navigator, kernelChoicesOutline)
   useDeviceAutoLock(navigator, kernelChoicesOutline, kiosk !== null)
   const screenLocked = Boolean(enforcedLock && !popouts.child)
+  const [linkTool, setLinkTool] = useState(false)
+  useEffect(() => {
+    if (!linkCarriers || screenLocked) { setLinkTool(false); return }
+    const doc = host.ownerDocument
+    const toggle = (event: KeyboardEvent) => {
+      if (!isLinkDeveloperToolKey(event)) return
+      event.preventDefault(); event.stopPropagation(); setLinkTool(open => !open)
+    }
+    doc.addEventListener("keydown", toggle, true)
+    return () => doc.removeEventListener("keydown", toggle, true)
+  }, [linkCarriers, screenLocked, host])
   const screenBlanked = useEnforcedScreenBlanked(kernelChoicesOutline) && !popouts.child
   useEffect(() => {
     setPageScreenBlanked(screenBlanked)
@@ -1077,7 +1089,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const talkingTo = assistantFocus?.row?.session_id && assistantFocus.row.agent_id
     ? { kernelId: assistantFocus.row.kernel_id, sessionId: assistantFocus.row.session_id, agentId: assistantFocus.row.agent_id }
     : promptWindow?.kind === "room" && focusedAgentId ? { kernelId: promptWindow.room.kernelId, sessionId: promptWindow.room.sessionId, agentId: focusedAgentId } : null
-  const asksAboutTalk = useTalkWhileLocked(navigator, kernelChoicesOutline, kiosk ? localKernelId : null, talkingTo)
+  useTalkWhileLocked(navigator, kernelChoicesOutline, kiosk ? localKernelId : null, talkingTo)
   const [pendingLockCard, setPendingLockCard] = useState<{
     readonly kernelId: KernelId
     readonly cardId: string
@@ -1499,6 +1511,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       {inviteUnavailable && <InviteOverlay label="Invite" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={dismissInvite}><PlaceholderView icon="link" title="Invite links are unavailable" line="This build does not accept invite links." /></InviteOverlay>}
       {windowClose.confirmation}
       {uiSurface}
+      {linkTool && linkCarriers && !screenLocked ? <LinkDeveloperTool carriers={linkCarriers} kernelName={id => navigator.kernels.get().byId[id as KernelId]?.name ?? id} onClose={() => setLinkTool(false)} /> : null}
       <AgentPresenceLayer presence={uiPresence} />
       <ShellPasskeyPopup machineName={machineNameOf} />
       {!screenLocked ? incomingCallSurface : null}
@@ -1515,7 +1528,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           targets={bannerTargets}
         />
       ) : null}
-      {asksAboutTalk && !incomingCallSurface && localKernelId && session.status === "ready" ? <Suspense fallback={null}><LazyTalkQuestion navigator={navigator} kernelId={localKernelId} /></Suspense> : null}
       <ShellToasts
         host={host}
         navigator={navigator}
@@ -1581,7 +1593,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
 
 const PhoneStatusBar = lazy(() => withWindowDecoders(import("./phone-status-bar.js")))
 const LazyBrowserAudioPill = lazy(() => import("./browser-audio-indicator.js").then(m => ({ default: m.BrowserAudioPill })))
-const LazyTalkQuestion = lazy(() => import("./talk-question.js"))
 const LazyDeviceLockScreen = lazy(() => import("./lock-screen.js"))
 const phoneAssistantHost = deferredChunk("phone-assistant-host", () => import("./phone-assistant-host.js"))
 export const loadPhoneAssistantHost = phoneAssistantHost.load
@@ -1926,7 +1937,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     ? <ChunkedWindow key={tab.id} render={windows => <windows.NewWorkflowCanvas kernels={outline} newRoom={onNewRoom} create={room => createWorkflowIn(navigator, roomViews, room, workflow => change(current => placeNewWorkflow(current, tab.id, workflow))).catch(error => notify(failureText(error)))} />} />
     : (key === "room" || key === "workflow")
     ? <RoomWindow key={tab.id} {...roomFavorite(tab)} deskActive={deskActive} prepared={prepared.views(tab)} navigator={navigator} tab={tab} focused={deskActive && focused} files={files} onClose={() => actions.closeTab(windowId, tab.id)} onRenamed={title => change(current => retitleWindowTab(current, windowId, tab.id, title))} roomBrowser={roomBrowser} onTarget={id => change(current => selectWindowPromptTarget(current, windowId, tab.id, "promptAgentId", id))}
-      storage={storage} principal={principal} rememberedPrincipal={rememberedPrincipal}
+      storage={storage} principal={principal} rememberedPrincipal={rememberedPrincipal} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings}
       views={{ openWorkflow: (id, title) => change(current => openWorkflowWindow(current, { id: "", title, kernel: tab.kernel, roomId: tab.roomId, workflowId: id })), workflow: id => change(current => selectRoomWorkflow(current, windowId, tab.id, id)), surface: surface => change(current => setWorkflowSurface(current, windowId, tab.id, surface)), run: (workflowId, runId) => change(current => showWorkflowRun(current, windowId, tab.id, workflowId, runId)), node: id => change(current => selectWindowPromptTarget(current, windowId, tab.id, "selectedNodeId", id)), select: view => change(current => selectRoomView(current, windowId, tab.id, view)), selectSubAgent: id => change(current => selectRoomSubAgent(current, windowId, tab.id, id)), takeBrowserPage: () => change(current => takeRoomBrowserPage(current, windowId, tab.id)), takeRevealHit: () => change(current => takeRoomRevealHit(current, windowId, tab.id)), subAgents: agents => change(current => setRoomSubAgents(current, windowId, tab.id, agents)), filesSplit: ratio => change(current => setFilesSplit(current, windowId, tab.id, ratio)), open: view => change(current => openRoomView(current, windowId, tab.id, view)), remove: view => change(current => removeRoomView(current, windowId, tab.id, view)), closeTile: view => change(current => closeRoomViewTile(current, windowId, tab.id, view)), arrange: () => change(current => arrangeRoomViewTiles(current, windowId, tab.id)), move: (view, tile, options) => change(current => moveRoomView(current, windowId, tab.id, view, tile, options)), fullScreen: () => change(current => toggleRoomViewsFullScreen(current, windowId, tab.id)), resize: (first, second, ratio) => change(current => resizeRoomViews(current, windowId, tab.id, first, second, ratio)), openRoom: title => change(current => openOrRevealRoomWindow(current, { id: "", title, kind: "room", kernel: tab.kernel, roomId: tab.roomId })), openApp: (installationId, name, windowMode) => openAppView(tab.kernel as KernelId, installationId, name, windowMode, undefined, typeof tab.roomId === "string" ? tab.roomId : undefined) }} />
     : key === "project"
       ? <ChunkedWindow key={tab.id} cached="project" render={windows => <windows.ProjectWindow deskActive={deskActive} openEnvironment={project => change(current => openEnvironmentWindow(current, tab.kernel as KernelId, project))} navigator={navigator} kernel={tab.kernel as KernelId} projectId={tab.projectId as string | null} openWorkflow={(entry, id, title) => change(current => openWorkflowWindow(current, { id: "", title, kernel: tab.kernel, roomId: entry.room.id, workflowId: id }))} warmRoom={(entry, agentId) => { if (!returnWindow) roomViews.warm(navigator, tab.kernel as KernelId, entry.room.id, agentId) }} openRoom={(entry, agentId) => { void openRoom({ kernelId: tab.kernel as KernelId, sessionId: entry.room.id, title: entry.room.title, ...(agentId ? { agentId } : {}) }).catch(error => reportUiError("room.open", error)) }} />} />
@@ -1936,7 +1947,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     : key === "files" ? <ChunkedWindow key={tab.id} cached="files" render={windows => <windows.FilesWindow files={windows.filesRegistryFor(navigator, data)} kernel={tabKernelChoice} initial={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} kernels={kernelChoices} directoryReady={directoryReady} place={{ saved: filesLocationOf(tab), save: place => change(current => setFilesLocation(current, windowId, tab.id, place)) }} split={{ ratio: filesSplitOf(tab), set: ratio => change(current => setFilesSplit(current, windowId, tab.id, ratio)) }} />} />
     : key === "notifications" ? <ChunkedWindow key={tab.id} cached="notifications" render={windows => <windows.NotificationCenterView navigator={navigator} kernels={kernelChoices} machines={machines} entries={inbox} storage={storage} principal={principal} roomBrowser={roomBrowser} notify={notify} active={deskActive && (!compact || focused)} openRoom={onNotificationOpenRoom} openPage={onNotificationOpenPage} openTurn={onNotificationOpenTurn} focusedCardId={focusedInboxCardId} onFocusedCardHandled={clearFocusedInboxCard} />} />
     : key === "vault" ? <ChunkedWindow key={`${tab.id}:${vaultUnlockRequest(tab)}`} cached="vault" render={windows => <windows.VaultWindow vaults={windows.accountRegistryFor(navigator)} directoryReady={directoryReady} kernel={tabKernel} kernels={outline} deskActive={deskActive && (!compact || focused)} requestedUnlock={vaultUnlockRequest(tab) > 0} />} />
-    : key === "terminal" ? <ChunkedWindow key={tab.id} preload={preloadRoomTerminal} render={windows => <windows.TerminalWindow navigator={navigator} host={roomBrowser} kernel={tabKernelChoice} kernels={singletonKernelChoice(tabKernelChoice)} title={String(tab.title)} deskActive={deskActive && (!compact || focused)} />} />
+    : key === "terminal" ? <ChunkedWindow key={tab.id} preload={preloadRoomTerminal} render={windows => <windows.TerminalWindow navigator={navigator} host={roomBrowser} kernel={tabKernelChoice} kernels={singletonKernelChoice(tabKernelChoice)} title={String(tab.title)} deskActive={deskActive && (!compact || focused)} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} />} />
 
     : key === "extensions" ? <ChunkedWindow key={tab.id} cached="extensions" render={windows => <windows.ExtensionsWindow navigator={navigator} shell={state} kernelId={tab.kernel as KernelId} title={String(tab.title)} current={deskActive && focused} open={app => openAppView(tab.kernel as KernelId, app.installationId, app.name, app.windowMode)} />} />
     : key === "skills" ? <ChunkedWindow key={tab.id} cached="skills" render={windows => <windows.SkillsWindow navigator={navigator} shell={state} kernelId={tab.kernel as KernelId} title={String(tab.title)} current={deskActive && focused} />} />

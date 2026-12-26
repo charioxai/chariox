@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::CommandRouter;
 use crate::error::DaemonError;
 
@@ -372,6 +374,8 @@ impl CommandRouter {
         reach: &crate::runtime::state::reach::ReachCaller,
         request: crate::local::LocalDaemonRequest,
     ) -> Result<serde_json::Value, DaemonError> {
+        self.runtime_state
+            .authorize_reach_request_policy(&reach.id, &request)?;
         self.hold_owner_agent_request(reach, &request).await?;
         self.runtime_state
             .authorize_reach_request(&reach.id, &request)?;
@@ -456,6 +460,13 @@ impl CommandRouter {
         auth_token: &str,
     ) -> Vec<(String, String, serde_json::Value)> {
         self.runtime_state.runtime_catalog_listing(auth_token)
+    }
+
+    pub(crate) fn runtime_catalog_signature(
+        &self,
+        auth_token: &str,
+    ) -> Vec<(String, String, serde_json::Value)> {
+        self.runtime_state.runtime_catalog_signature(auth_token)
     }
 
     pub(crate) fn runtime_catalog_listing_with_granted(

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-License-Identifier: AGPL-3.0-only
 import "./test-dom.js"
 import assert from "node:assert/strict"
@@ -16172,7 +16174,7 @@ test("1394 Wave 208: ConnectedRoom, ConnectedAssistantThread, Environment, Machi
     ["environment-window.tsx", /const EnvironmentPage = memo\(function EnvironmentPage/],
     ["environment-window.tsx", /const ProjectRemoteJobPolicy = memo\(function ProjectRemoteJobPolicy/],
     ["environment-window.tsx", /const MachineToolbar = memo\(function MachineToolbar/],
-    ["machines/machines-window.tsx", /const KernelsQuestion = memo\(function KernelsQuestion/],
+    ["machines/machines-window.tsx", /export const MachinesWindow = memo\(function MachinesWindow/],
     ["room-contents-flyout.tsx", /const RoomAgentDetails = memo\(function RoomAgentDetails/],
     ["pane-activity.tsx", /const RemoveX = memo\(function RemoveX/],
     ["agent-options-menu.tsx", /const OptionsMenuFrame = memo\(function OptionsMenuFrame/],

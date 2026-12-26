@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel voice: spoken output (text-to-speech) on the kernel the person is connected to.
 //!
 //! Raw agent replies are converted into concise spoken prose in the kernel and
@@ -20,6 +22,8 @@ pub mod remote;
 pub mod replies;
 pub mod spoken;
 mod step_by_step;
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub mod wake_word;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -611,6 +615,16 @@ impl VoiceService {
             inner.settings = next;
         }
         Ok(self.status(owner, vault))
+    }
+
+    /// Returns the owner's configured spoken language code (defaults to `"en"`).
+    pub fn owner_language(&self, owner: &str) -> String {
+        self.lock()
+            .settings
+            .languages
+            .get(owner)
+            .cloned()
+            .unwrap_or_else(|| "en".to_owned())
     }
 
     pub fn set_language(

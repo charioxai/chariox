@@ -1,4 +1,7 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { IMPLEMENTED_MATRIX_PROVIDER_IDS } from "../drill-validation-gate-preset-data.mjs"
+import { SHARED_DRILL_TEST_PATHS, validationSuiteCoverage } from "../drill-validation-suite.mjs"
 import {
   assert,
   describeDrillValidationGatePresets,
@@ -91,16 +94,10 @@ test("passes with valid platform bundle and complete matrix reports", async () =
     assert.equal(drillValidationGateExitCode(report), 0)
     assert.equal(report.checks.configuration.status, "passed")
     assert.equal(report.checks.platformBundle.status, "passed")
+    const expectedCoverage = validationSuiteCoverage().map(({ id, testCount }) => ({ id, testCount }))
     assert.deepEqual(report.checks.platformBundle.validationSuite, {
-      testCount: 101,
-      coverageAreas: [
-        { id: "distributed-observability", testCount: 5 },
-        { id: "artifact-contracts", testCount: 20 },
-        { id: "failure-diagnostics", testCount: 4 },
-        { id: "matrix-validation", testCount: 39 },
-        { id: "runtime-fixtures", testCount: 31 },
-        { id: "suite-contract", testCount: 2 },
-      ],
+      testCount: SHARED_DRILL_TEST_PATHS.length,
+      coverageAreas: expectedCoverage,
       validationPresets: platformValidationPresetSummaries(),
     })
     assert.equal(report.checks.platformBundle.failureTaxonomy.drill.includes("kernel-authority"), true)
@@ -110,7 +107,11 @@ test("passes with valid platform bundle and complete matrix reports", async () =
     assert.deepEqual(report.nextActions, [])
     assert.doesNotThrow(() => validateDrillValidationGateReport(report))
     assert.match(formatDrillValidationGateSummary(report), /status=passed/)
-    assert.match(formatDrillValidationGateSummary(report), /platform_validation_suite_tests=101 coverage=distributed-observability:5/)
+    const firstArea = expectedCoverage[0]
+    assert.match(
+      formatDrillValidationGateSummary(report),
+      new RegExp(`platform_validation_suite_tests=${SHARED_DRILL_TEST_PATHS.length} coverage=${firstArea.id}:${firstArea.testCount}`),
+    )
   } finally {
     await rm(rootDir, { recursive: true, force: true })
   }

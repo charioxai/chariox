@@ -1,11 +1,14 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10 / MP-11: interrupting the driver must settle its exact detached resource.
 import test from 'node:test';import assert from 'node:assert/strict';
-import {mkdtemp,readFile,rm} from 'node:fs/promises';import {join} from 'node:path';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
 import {spawnOwned,signalOwnedProcessGroup,processSnapshot} from './owned.mjs';
 import {createOwnedSignalGuard} from '../../../apps/kernel/slice-linux-docker/owned-process-signals.mjs';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const tempRoot=()=>process.env.TMPDIR||tmpdir();
 for(const signal of ['SIGINT','SIGTERM'])for(const phase of ['before-launch','after-launch'])test('MP-08 / MP-10 / MP-11 '+signal+' '+phase+' cleans owned resources before exit',async()=>{
- if(!process.env.TMPDIR)throw Error('Disk TMPDIR required');const root=await mkdtemp(join(process.env.TMPDIR,'termination-'));let child,resource,guard=createOwnedSignalGuard();
+ const root=await mkdtemp(join(tempRoot(),'termination-'));let child,resource,guard=createOwnedSignalGuard();
  try{
   child=spawnOwned(process.execPath,[new URL('./termination-fixture.mjs',import.meta.url).pathname,root,phase],{stdio:'ignore',detached:true});
   let ready;for(let n=0;n<100;n++){try{ready=JSON.parse(await readFile(root+'/ready.json','utf8'));break;}catch{await sleep(50);}}
@@ -22,7 +25,7 @@ for(const signal of ['SIGINT','SIGTERM'])for(const phase of ['before-launch','af
  }
 });
 test('MP-08 / MP-10 / MP-11 pending reservation is settled before termination exits',async()=>{
- const root=await mkdtemp(join(process.env.TMPDIR,'termination-pending-'));let child;
+ const root=await mkdtemp(join(tempRoot(),'termination-pending-'));let child;
  try{
   child=spawnOwned(process.execPath,[new URL('./termination-acquisition-fixture.mjs',import.meta.url).pathname,root],{stdio:'ignore',detached:true});
   let ready;for(let n=0;n<100;n++){try{ready=JSON.parse(await readFile(root+'/ready.json','utf8'));break;}catch{await sleep(50);}}

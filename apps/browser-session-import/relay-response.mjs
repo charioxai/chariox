@@ -1,4 +1,6 @@
-import {decryptRelayPayload} from '../../packages/kernel-client/src/browser-relay-crypto.ts';
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import {decryptRelayPayload} from '../../packages/kernel-client/dist/browser-relay-crypto.js';
 
 export async function decryptBrowserImportResponse(privateKey, payload, kernelPublicKey, requestNonce) {
   try {

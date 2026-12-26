@@ -1,6 +1,8 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createRelayKeypair, encryptRelayPayload} from '../../packages/kernel-client/src/browser-relay-crypto.ts';
+import {createRelayKeypair, encryptRelayPayload} from '../../packages/kernel-client/dist/browser-relay-crypto.js';
 import {decryptBrowserImportResponse} from './relay-response.mjs';
 import {readKernelApprovedChromeCookies} from './kernel-source-reader.mjs';
 

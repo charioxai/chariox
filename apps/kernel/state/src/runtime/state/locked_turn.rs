@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1409: the owner spoke to an agent on the locked phone. Which of the agent's steps wait for
 //! the unlock. What an action does comes from [`action_facts`]; here is only what is not a fact
 //! about one action: work set up for later, another screen, and the same acts asked for as a
@@ -18,8 +20,15 @@ const HOLD: std::time::Duration = std::time::Duration::from_secs(8 * 60);
 fn still_locked() -> DaemonError {
     DaemonError::LocalTransport {
         operation: "locked_phone",
-        message: "The phone is locked, and this waits for the unlock. Tell the person to unlock \
-                  the phone; it has not been done. Then call it again."
+        message: "The PIN was not entered in time; nothing was done. Tell the person in one short sentence."
+            .into(),
+    }
+}
+
+fn pin_cancelled() -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: "locked_phone_pin_cancelled",
+        message: "The PIN pad was closed without entering the PIN; nothing was done. Tell the person in one short sentence."
             .into(),
     }
 }
@@ -63,23 +72,52 @@ impl super::KernelRuntimeState {
                 .unwrap_or_else(|| crate::local::LockTalk::new(waits))
         }));
         let mut locked = device.subscribe_lock_changes();
+        let mut cancelled = device.subscribe_pin_wait_cancelled();
+        let _ = *cancelled.borrow_and_update();
         let turn_ended = async {
             while self.locked_turn(session_id, agent_id).as_deref() == Some(turn.as_str()) {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             // An unlock ends this loop too; the select below sees it first.
         };
-        let unlocked = tokio::select! {
-            biased;
-            changed = locked.wait_for(|locked| !locked) => changed.is_ok(),
-            () = turn_ended => !device.is_locked(),
-            () = tokio::time::sleep(HOLD) => false,
+        let speak = async {
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            self.speak_pin_prompt_aloud(session_id, agent_id).await;
+            std::future::pending::<()>().await;
         };
-        if unlocked {
-            return Ok(());
+        enum WaitOutcome {
+            Unlocked,
+            Cancelled,
+            TimedOut,
         }
-        device.show_talk(shown);
-        Err(still_locked())
+        let outcome = tokio::select! {
+            biased;
+            changed = locked.wait_for(|locked| !locked) => {
+                if changed.is_ok() { WaitOutcome::Unlocked } else { WaitOutcome::TimedOut }
+            }
+            changed = cancelled.changed() => {
+                if changed.is_ok() { WaitOutcome::Cancelled } else { WaitOutcome::TimedOut }
+            }
+            () = turn_ended => {
+                if !device.is_locked() { WaitOutcome::Unlocked } else { WaitOutcome::TimedOut }
+            }
+            () = tokio::time::sleep(HOLD) => WaitOutcome::TimedOut,
+            () = speak => unreachable!(),
+        };
+        match outcome {
+            WaitOutcome::Unlocked => {
+                device.show_talk(None);
+                Ok(())
+            }
+            WaitOutcome::Cancelled => {
+                device.show_talk(shown);
+                Err(pin_cancelled())
+            }
+            WaitOutcome::TimedOut => {
+                device.show_talk(shown);
+                Err(still_locked())
+            }
+        }
     }
 
     /// The door for every tool but an App's own.
@@ -114,6 +152,24 @@ impl super::KernelRuntimeState {
             return Ok(());
         }
         self.hold_until_unlocked(session_id, agent_id).await
+    }
+
+    /// Same as [`Self::hold_request_until_unlocked`] when only the agent id is known (CLI/reach).
+    pub async fn hold_reach_request_until_unlocked(
+        &self,
+        agent_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        if !self.device_services().is_locked() || !request_waits(request) {
+            return Ok(());
+        }
+        let session = self
+            .owned
+            .agent_store
+            .get_agent(agent_id)?
+            .session_id()
+            .to_owned();
+        self.hold_until_unlocked(&session, agent_id).await
     }
 
     /// The same door where nothing can wait (the `chariox` command line): it refuses.

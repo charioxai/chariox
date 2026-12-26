@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Validated decryption before asynchronous request dispatch; no payload logging.
 use super::*;
 
@@ -327,6 +329,7 @@ mod tests {
                 wait_ms: Some(1500),
                 resend: None,
                 flush: None,
+                materialize: None,
             })
             .browser_input_key()
             .unwrap()
@@ -367,6 +370,7 @@ mod tests {
             wait_ms: Some(1500),
             resend: None,
             flush: None,
+            materialize: None,
         })
         .browser_input_key()
         .unwrap();

@@ -9,11 +9,11 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { createBrowserLiveAudioDriver, type LiveAudioDriver } from "./browser-live-audio.js"
 export { createBrowserLiveAudioDriver as createBrowserAudioDriver, type LiveAudioDriver as RemoteCallAudioDriver } from "./browser-live-audio.js"
 import {
+  MonoStreamResampler,
   REMOTE_CALL_AUDIO_FRAME_SAMPLES,
   REMOTE_CALL_AUDIO_SAMPLE_RATE,
   float32ToPcm16LeBase64,
   pcm16LeBase64ToFloat32,
-  resampleMonoFloat32,
 } from "@chariox/terminal-domain/phone/call-audio-pcm"
 import { callHangupRequest, deviceLockRefusal, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import {
@@ -36,6 +36,8 @@ export interface ActiveRemoteCallAudio {
 }
 
 const MAX_IN_FLIGHT_UPLINK = 3
+/** Cap queued cellular downlink lag without ever rewinding over playing audio. */
+const REMOTE_CALL_MAX_QUEUE_SECS = 0.25
 const TERMINAL_CALL_AUDIO_PUSH_CODES: ReadonlySet<string> = new Set([
   "device_locked",
   "call_audio_not_attached",
@@ -154,13 +156,14 @@ export function useRemoteCallAudio(
     const startMedia = (rateHz: number) => {
       if (mediaStarted || session.closed || sessionRef.current !== session) return downlink
       mediaStarted = true
-      downlink = driverRef.current.startDownlink(rateHz || sampleRateHz)
+      downlink = driverRef.current.startDownlink(rateHz || sampleRateHz, { maxQueueSecs: REMOTE_CALL_MAX_QUEUE_SECS })
       session.stopDownlink = () => downlink?.stop()
+      const uplinkResampler = new MonoStreamResampler()
       void driverRef.current.startUplink((chunk, inputRate) => {
         if (session.closed || sessionRef.current !== session || session.muted) return
         const resampled = inputRate === REMOTE_CALL_AUDIO_SAMPLE_RATE
           ? chunk
-          : resampleMonoFloat32(chunk, inputRate, REMOTE_CALL_AUDIO_SAMPLE_RATE)
+          : uplinkResampler.process(chunk, inputRate, REMOTE_CALL_AUDIO_SAMPLE_RATE)
         const combined = new Float32Array(session.pendingSamples.length + resampled.length)
         combined.set(session.pendingSamples, 0)
         combined.set(resampled, session.pendingSamples.length)

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::runtime::state::KernelRuntimeState;
 
@@ -36,6 +38,8 @@ impl KernelRuntimeState {
         }
 
         let mcp_registry = mcp_registry_for_workspace(session.workspace_id());
+        let mut immediate_app_tools: Option<Vec<crate::transport::runtime_tools::RuntimeToolSpec>> =
+            None;
         let (agent, effective_when, requires_provider_restart) = match args.kind.as_str() {
             "app" => {
                 let grant = crate::extension::ExtensionGrant {
@@ -100,6 +104,21 @@ impl KernelRuntimeState {
                     }
                 };
                 let previous_catalog = self.runtime_catalog_signature_for_agent(agent);
+                let run_token = self
+                    .owned
+                    .provider_store
+                    .get_run_for_agent(agent.session_id(), agent.id())
+                    .and_then(|run| run.runtime_mcp_auth_token().map(str::to_owned));
+                let previous_listed_names: std::collections::BTreeSet<String> = run_token
+                    .as_deref()
+                    .map(|token| {
+                        self.runtime_tool_catalog_for_current_grants(token)
+                            .0
+                            .into_iter()
+                            .map(|spec| spec.name)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let granted_agent = self
                     .grant_agent_app_for_tool(
                         agent.id(),
@@ -122,32 +141,48 @@ impl KernelRuntimeState {
                 )))]
                 let active = false;
                 if active {
-                    let previous = self
-                        .owned
-                        .session_store
-                        .get_session(session_id)
-                        .ok()
-                        .and_then(|session| {
-                            self.owned
-                                .prompt_state_owner
-                                .active_prompt_for_agent(&session, granted_agent.id())
-                                .map(|prompt| prompt.prompt().to_owned())
-                        })
-                        .unwrap_or_default();
-                    let added_tools =
-                        crate::runtime::state::provider_mcp_continuation_runtime::added_runtime_catalog_tools(
-                            &previous_catalog,
-                            &self.runtime_catalog_signature_for_agent(&granted_agent),
+                    if self.agent_can_use_app_tools_immediately(&granted_agent) {
+                        let mut added: Vec<_> = run_token
+                            .as_deref()
+                            .map(|token| {
+                                self.runtime_tool_catalog_for_current_grants(token)
+                                    .0
+                                    .into_iter()
+                                    .filter(|spec| !previous_listed_names.contains(&spec.name))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        added.sort_by(|a, b| a.name.cmp(&b.name));
+                        immediate_app_tools = Some(added);
+                        (granted_agent, "now", false)
+                    } else {
+                        let previous = self
+                            .owned
+                            .session_store
+                            .get_session(session_id)
+                            .ok()
+                            .and_then(|session| {
+                                self.owned
+                                    .prompt_state_owner
+                                    .active_prompt_for_agent(&session, granted_agent.id())
+                                    .map(|prompt| prompt.prompt().to_owned())
+                            })
+                            .unwrap_or_default();
+                        let added_tools =
+                            crate::runtime::state::provider_mcp_continuation_runtime::added_runtime_catalog_tools(
+                                &previous_catalog,
+                                &self.runtime_catalog_signature_for_agent(&granted_agent),
+                            );
+                        // Upfront runs without `chariox.tools.find` cache their tool list
+                        // until the shared runtime MCP refreshes after the turn.
+                        self.remember_pending_runtime_tools_continuation_with_tools(
+                            session_id,
+                            granted_agent.id(),
+                            &previous,
+                            added_tools,
                         );
-                    // Providers cache tools. Reuse the actual shared runtime MCP's
-                    // established idle reload/resume, not a per-App MCP server.
-                    self.remember_pending_runtime_tools_continuation_with_tools(
-                        session_id,
-                        granted_agent.id(),
-                        &previous,
-                        added_tools,
-                    );
-                    (granted_agent, "after_provider_reload", true)
+                        (granted_agent, "after_provider_reload", true)
+                    }
                 } else {
                     (granted_agent, "binding_saved", false)
                 }
@@ -300,9 +335,32 @@ impl KernelRuntimeState {
             }
         });
         if args.kind == crate::extension::ExtensionKind::App {
-            payload["tools_available"] = serde_json::json!(false);
-            if requires_provider_restart {
-                payload["note"] = serde_json::json!("Chariox will refresh its shared runtime tool catalog after this turn and resume the request. The App's current binding and permissions are checked again on every call.");
+            if let Some(tools) = immediate_app_tools {
+                let find_tool = if agent.provider() == "antigravity" {
+                    "chariox_tools_find"
+                } else {
+                    "chariox.tools.find"
+                };
+                payload["tools_available"] = serde_json::json!(true);
+                payload["tools"] = serde_json::json!(tools
+                    .into_iter()
+                    .map(|tool| serde_json::json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.input_schema,
+                    }))
+                    .collect::<Vec<_>>());
+                payload["call_in_this_turn"] = serde_json::json!(format!(
+                    "Use `{find_tool}` with `call: {{ name, arguments }}` (or `names: [...]`) to call these App tools immediately in this turn."
+                ));
+                payload["note"] = serde_json::json!(format!(
+                    "The App is bound and its tools are available immediately in this turn without reloading. Call them now via `{find_tool}`. The App's current binding and permissions are checked again on every call."
+                ));
+            } else {
+                payload["tools_available"] = serde_json::json!(false);
+                if requires_provider_restart {
+                    payload["note"] = serde_json::json!("Chariox will refresh its shared runtime tool catalog after this turn and resume the request. The App's current binding and permissions are checked again on every call.");
+                }
             }
         }
         Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })

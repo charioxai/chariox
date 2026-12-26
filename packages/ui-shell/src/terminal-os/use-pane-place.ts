@@ -1,14 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createContext, useContext, useLayoutEffect, useMemo, useReducer, useRef, type RefObject } from "react"
+import { useContext, useLayoutEffect, useMemo, useReducer, useRef, type RefObject } from "react"
 
-import type { ClientStorage } from "@chariox/terminal-domain"
 import { placeOfReader, readPanePlace, savePanePlace, scrollTopOfPlace, type PaneAddress, type PanePlace, type TurnBox } from "@chariox/terminal-os-model"
+import { PanePlaceContext } from "./pane-place-context.js"
 import { reportUiError } from "./ui-error.js"
 import { END_GAP, hasBox } from "./use-pane-scroll.js"
 
-/** Where panes keep the place their reader left them: the signed-in person's client storage. Absent until the person is known. */
-export const PanePlaceContext = createContext<{ readonly storage: ClientStorage; readonly principal: string } | null>(null)
+export { PanePlaceContext } from "./pane-place-context.js"
 
 /** How the pane's history stands: not read yet, with an older page to read, one being read, or read to its start. */
 export type PaneHistory = "loading" | "older" | "paging" | "whole"

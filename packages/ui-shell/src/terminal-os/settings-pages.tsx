@@ -24,6 +24,7 @@ import { ServiceSection } from "./service-section.js"
 import { Accounts } from "./settings-accounts.js"
 import { SettingsAgentAccess } from "./settings-agent-access.js"
 import { ArchivedRooms } from "./settings-archived-rooms.js"
+import { SettingsAddresses } from "./settings-addresses.js"
 import { AppsSettings } from "./settings-apps.js"
 import { SettingsKernelInventory } from "./settings-kernel-inventory.js"
 import { KernelProgramSection, type SettingsPrograms } from "./settings-kernel-programs.js"
@@ -152,6 +153,7 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
   if (section === "accounts") return <Accounts services={services.accounts} kernels={kernels} kernel={selectedKernel} />
   if (section === "extensions" || section === "skills" || section === "slices") return <KernelProgramSection program={section} title={section === "skills" ? "Skills" : section === "slices" ? "Slices" : "Extensions"} programs={programs} kernelId={shown} />
   if (section === "archived") return <ArchivedRooms archived={archived} />
+  if (section === "addresses") return <SettingsAddresses navigator={programs.navigator} kernelId={shown} />
   return <DictationSection services={services} programs={programs} kernels={kernels} shown={shown} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} />
 })
 

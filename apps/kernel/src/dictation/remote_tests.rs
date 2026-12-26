@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11: the real service entry point, Vault lookup and HTTP adapter.
 use super::*;
 use crate::app::DaemonAppLifecycleExt as _;
@@ -123,6 +125,40 @@ fn store(vault: &UserCredentialVaultConfig, owner: &str, provider: DictationProv
         .unwrap()
         .set_vault_secret(&vault_key(owner, provider).unwrap(), value)
         .unwrap();
+}
+
+#[tokio::test]
+async fn row_2446_remote_unselected_sends_no_language_field_to_openai_or_elevenlabs() {
+    for provider in [DictationProvider::Openai, DictationProvider::Elevenlabs] {
+        let (url, request) = fake_service(
+            200,
+            r#"{"text":"hola desde el teléfono","language_code":"es"}"#,
+        );
+        let (dir, service, vault) = service(&format!("remote-unselected-{provider:?}"), url);
+        choose(&service, provider).await;
+        // Deliberately do NOT call SetLanguages: unselected default must let remote detect.
+        store(&vault, OWNER, provider, "synthetic-speech-key");
+        speech(&service, OWNER).await;
+        assert!(
+            matches!(transcribe(&service, OWNER, &vault).await.unwrap(), DictationResult::Transcript { text, .. } if text == "hola desde el teléfono")
+        );
+        let bytes = request.join().unwrap();
+        let request = String::from_utf8_lossy(&bytes);
+        assert!(
+            !request.contains("name=\"language\"\r\n"),
+            "OpenAI must not receive a forced language field when nothing is chosen: {request}"
+        );
+        assert!(
+            !request.contains("name=\"language_code\"\r\n"),
+            "ElevenLabs must not receive a forced language_code when nothing is chosen: {request}"
+        );
+        assert!(
+            !request.contains("name=\"prompt\"\r\n"),
+            "unselected auto-detect must not send a single-language prompt: {request}"
+        );
+        crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[tokio::test]

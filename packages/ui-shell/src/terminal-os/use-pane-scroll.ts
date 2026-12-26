@@ -48,8 +48,12 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
   const mounted = useRef(false)
   const intent = useRef(-Infinity)
   const scrollingUntil = useRef(-Infinity)
-  const anchor = useRef<{ element: HTMLElement; top: number } | null>(null)
+  const anchor = useRef<{ element: HTMLElement; top: number; scrollTop: number; measuredScrollTop: number } | null>(null)
   const anchorUntil = useRef(-Infinity)
+  const lastRememberAt = useRef(-Infinity)
+  const lastScrollPublishAt = useRef(-Infinity)
+  const scrollFlushTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const firstPromptRef = useRef<HTMLElement | null>(null)
   const sentPrompt = useRef<{ element: HTMLElement; top: number; stay?: boolean } | null>(null)
   // The send scroll unfollowed the first turn and the person has not scrolled away from its end since: the chat follows again once the end is in view after it settled.
   const resumeAtEnd = useRef(false)
@@ -66,16 +70,32 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
   // Where the reader last scrolled up from; while set, being near the end is not being at the end.
   const upFrom = useRef<number | null>(null)
   const reduced = () => area.current?.ownerDocument.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)").matches
-  const remember = () => {
-    if (Date.now() < anchorUntil.current && anchor.current?.element.isConnected) return
+  const remember = (force = true) => {
+    const now = Date.now()
+    if (!force && now - lastRememberAt.current < 80) return
+    if (now < anchorUntil.current && anchor.current?.element.isConnected) return
     const pane = area.current
     if (!pane || pane.ownerDocument.hidden || pane.closest("[hidden]")) return
+    lastRememberAt.current = now
+    const scrollTop = pane.scrollTop
     const top = pane.getBoundingClientRect().top
     // A turn wholly above the pane holds no anchor, and reading a box inside a turn the browser skips (content-visibility) would lay it out.
     const turns = pane.getElementsByClassName("ap-turn")
-    let found: { readonly element: HTMLElement; readonly top: number } | null = null
+    let found: { readonly element: HTMLElement; readonly top: number; readonly scrollTop: number; readonly measuredScrollTop: number } | null = null
     if (turns.length > 0) {
-      for (let i = 0; i < turns.length && !found; i += 1) {
+      let low = 0
+      let high = turns.length - 1
+      let firstIdx = turns.length
+      while (low <= high) {
+        const mid = (low + high) >>> 1
+        if ((turns[mid] as HTMLElement).getBoundingClientRect().bottom > top + 32) {
+          firstIdx = mid
+          high = mid - 1
+        } else {
+          low = mid + 1
+        }
+      }
+      for (let i = firstIdx; i < turns.length && !found; i += 1) {
         const turn = turns[i] as HTMLElement
         if (turn.getBoundingClientRect().bottom <= top + 32) continue
         const items = turn.querySelectorAll<HTMLElement>("[data-entry-key], [data-turn-prompt], .ap-md > *")
@@ -83,7 +103,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
           const item = items[j]!
           const rect = item.getBoundingClientRect()
           if (rect.bottom > top + 32 && rect.top >= top) {
-            found = { element: item, top: rect.top }
+            found = { element: item, top: rect.top, scrollTop, measuredScrollTop: scrollTop }
             break
           }
         }
@@ -96,7 +116,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
         if (item.closest(".ap-turn")) continue
         const rect = item.getBoundingClientRect()
         if (rect.bottom > top + 32 && rect.top >= top) {
-          found = { element: item, top: rect.top }
+          found = { element: item, top: rect.top, scrollTop, measuredScrollTop: scrollTop }
           break
         }
       }
@@ -113,7 +133,16 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     const unread = state.current.unread
     // Nothing is above the viewport once the first prompt starts at its top (the send scroll leaves it a few pixels past it).
     // At the end of the chat neither jump button shows: they are for a reader who has left the latest output.
-    const first = away ? pane.querySelector<HTMLElement>("[data-turn-prompt]") : null
+    let first: HTMLElement | null = null
+    if (away) {
+      const cached = firstPromptRef.current
+      if (cached && cached.isConnected && pane.contains(cached)) {
+        first = cached
+      } else {
+        first = pane.querySelector<HTMLElement>("[data-turn-prompt]")
+        firstPromptRef.current = first
+      }
+    }
     const awayStart = first !== null && (first.closest<HTMLElement>(".ap-turn") ?? first).getBoundingClientRect().top - pane.getBoundingClientRect().top < -16
     const scrolled = pane.scrollTop > 0
     const laidOut = trackLayout ? hasLayout(pane) : false
@@ -206,6 +235,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
   }
   const currentResize = useRef(resize)
   currentResize.current = resize
+  const currentTouchMove = useRef<() => void>(() => {})
   const inFrame = useRef<(() => void) | null>(null)
   const measure = () => { if (inFrame.current) inFrame.current(); else currentResize.current() }
   // FORCED LAYOUT: in a browser the layout is read in the frame, not in the React commit, so opening a pane or drawing new output does
@@ -213,6 +243,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
   // commit made inside an animation frame) or its animation frame keeps the end, so the first painted frame is still at the end.
   // The observers are set up in a layout effect before the one below, so a pane's first commit already finds them.
   useLayoutEffect(() => {
+    firstPromptRef.current = null
     const pane = area.current, view = pane?.ownerDocument.defaultView
     if (!pane || !view) return
     let frame = 0
@@ -266,6 +297,12 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     } : null
     // A streamed reply mutates the pane many times a frame; its layout is read and the scroll kept once per frame, before paint.
     const mutation = new view.MutationObserver(records => {
+      for (const record of records) {
+        if (record.type === "childList" && (record.addedNodes.length > 0 || record.removedNodes.length > 0)) {
+          firstPromptRef.current = null
+          break
+        }
+      }
       if (!observer) { schedule(); return }
       let needsFallback = false
       for (const record of records) {
@@ -298,8 +335,17 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     pane.addEventListener(PANE_DISCLOSE, keep)
     const navigate = (event: Event) => navigating((event as CustomEvent<number>).detail)
     pane.addEventListener(PANE_NAVIGATE, navigate)
-    const scrolled = () => { scrollingUntil.current = -Infinity; sentPrompt.current = null; if (!state.current.following) remember(); publish() }
+    const scrolled = () => {
+      if (scrollFlushTimer.current !== null) { clearTimeout(scrollFlushTimer.current); scrollFlushTimer.current = null }
+      scrollingUntil.current = -Infinity
+      sentPrompt.current = null
+      if (!state.current.following) remember()
+      publish()
+    }
     pane.addEventListener("scrollend", scrolled)
+    // Native passive touchmove avoids React SyntheticEvent dispatch and main-thread touch-blocking on every 60-120 Hz finger move (row 2476).
+    const onTouchMove = () => currentTouchMove.current()
+    pane.addEventListener("touchmove", onTouchMove, { passive: true })
     // A page in the background draws nothing and runs no observers; coming to the front measures only visible panes on the next frame.
     const shown = () => {
       if (pane.ownerDocument.hidden || pane.closest("[hidden]")) return
@@ -308,9 +354,10 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     pane.ownerDocument.addEventListener("visibilitychange", shown)
     // ResizeObserver already measures after the first layout before paint; only schedule a rAF fallback when ResizeObserver is unavailable.
     if (!observer) schedule()
-    return () => { inFrame.current = null; reserveHeight.current = ""; pane.ownerDocument.removeEventListener("visibilitychange", shown); pane.removeEventListener("scrollend", scrolled); pane.removeEventListener(PANE_DISCLOSE, keep); pane.removeEventListener(PANE_NAVIGATE, navigate); cancelFrame(); observedTurns.clear(); observer?.disconnect(); mutation.disconnect() }
+    return () => { if (scrollFlushTimer.current !== null) { clearTimeout(scrollFlushTimer.current); scrollFlushTimer.current = null } inFrame.current = null; reserveHeight.current = ""; pane.ownerDocument.removeEventListener("visibilitychange", shown); pane.removeEventListener("touchmove", onTouchMove); pane.removeEventListener("scrollend", scrolled); pane.removeEventListener(PANE_DISCLOSE, keep); pane.removeEventListener(PANE_NAVIGATE, navigate); cancelFrame(); observedTurns.clear(); observer?.disconnect(); mutation.disconnect() }
   }, [area])
   useLayoutEffect(() => {
+    firstPromptRef.current = null
     const pane = area.current
     if (!pane) return
     const firstMount = !mounted.current
@@ -346,7 +393,18 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
   }, [revision, turnId, live, outputRevision, onlyTurn])
   // A scroll gesture; clicks and text selection in the transcript are not one and leave the pending follow alone.
   // The reader's own gesture ends a newly opened pane's progressive draw: what they scroll, and the place saved of it, is the whole transcript.
-  const person = () => { completePane(area.current); moved.current?.(); touched.current = true; intent.current = Date.now(); anchorUntil.current = -Infinity; scrollingUntil.current = -Infinity; sentPrompt.current = null; remember() }
+  const person = (force = true) => {
+    const now = Date.now()
+    if (force || now - intent.current >= 120) completePane(area.current)
+    moved.current?.()
+    touched.current = true
+    intent.current = now
+    anchorUntil.current = -Infinity
+    scrollingUntil.current = -Infinity
+    sentPrompt.current = null
+    if (force || !anchor.current) remember(force)
+  }
+  currentTouchMove.current = () => person(false)
   // A gesture upward leaves the end on purpose, even one too small to leave the end gap: the reply then grows below the reader.
   const up = () => {
     person()
@@ -377,7 +435,8 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     person()
     resumeAtEnd.current = false
     state.current = paneScrollUpdate(state.current, { kind: "scroll", user: true, atEnd: false })
-    anchor.current = { element: row, top: row.getBoundingClientRect().top }
+    const scrollTop = area.current?.scrollTop ?? 0
+    anchor.current = { element: row, top: row.getBoundingClientRect().top, scrollTop, measuredScrollTop: scrollTop }
     anchorUntil.current = Infinity
     publish()
   }
@@ -424,7 +483,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     away: display.away, awayStart: display.awayStart, unread: display.unread, laidOut: display.laidOut, latest, previousPrompt, place, moved,
     events: {
       "data-scrolled": display.scrolled || undefined,
-      onWheel: (event: React.WheelEvent) => { if (event.deltaY < 0) up(); else person() }, onTouchMove: person,
+      onWheel: (event: React.WheelEvent) => { if (event.deltaY < 0) up(); else person() },
       // Only a press on the pane itself can be the scrollbar.
       onPointerDown: (event: React.PointerEvent) => { if (event.target === event.currentTarget) person() },
       onKeyDown: (event: React.KeyboardEvent) => {
@@ -457,7 +516,8 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
       onScroll: () => {
         const pane = area.current
         if (!pane) return
-        const user = Date.now() - intent.current < 800
+        const now = Date.now()
+        const user = now - intent.current < 800
         // Programmatic scroll while already following the tail cannot leave the tail; only sync data-scrolled without forcing scrollHeight/clientHeight layout.
         if (!user && upFrom.current === null && state.current.following) {
           const scrolled = pane.scrollTop > 0
@@ -465,12 +525,41 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
           return
         }
         // After an upward gesture the end gap no longer counts as the end: the reader is back only once they scroll down past where they turned, or to the very end.
-        if (upFrom.current !== null && (pane.scrollTop > upFrom.current || pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 1)) upFrom.current = null
-        const atEnd = upFrom.current === null && pane.scrollHeight - pane.scrollTop - pane.clientHeight <= END_GAP
+        const scrollTop = pane.scrollTop
+        const distFromEnd = pane.scrollHeight - scrollTop - pane.clientHeight
+        if (upFrom.current !== null && (scrollTop > upFrom.current || distFromEnd <= 1)) upFrom.current = null
+        const atEnd = upFrom.current === null && distFromEnd <= END_GAP
+        const prevFollowing = state.current.following
         state.current = paneScrollUpdate(state.current, { kind: "scroll", user, atEnd })
         if (user && !atEnd) resumeAtEnd.current = false
-        if (!state.current.following) remember()
-        publish()
+        const atBoundary = scrollTop <= 0 || atEnd || state.current.following !== prevFollowing || wasAtEnd.current !== atEnd
+        if (!state.current.following) {
+          const currentAnchor = anchor.current
+          const driftedFar = !currentAnchor || Math.abs(scrollTop - currentAnchor.measuredScrollTop) > Math.max(120, pane.clientHeight * 0.5)
+          if (atBoundary || driftedFar || now - lastRememberAt.current >= 80) {
+            remember(true)
+          } else if (now >= anchorUntil.current || !currentAnchor.element.isConnected) {
+            // Keep anchor.top exact in O(1) for the scroll delta while throttled so mid-scroll resize() never snaps scrollTop back.
+            const delta = scrollTop - currentAnchor.scrollTop
+            if (delta !== 0) {
+              anchor.current = { ...currentAnchor, top: currentAnchor.top - delta, scrollTop }
+            }
+          }
+        }
+        // Coalesce steady mid-scroll publish() calls (which read bounding rects and check React state) while flushing immediately on boundary/state transitions, scrollend, or a trailing 80 ms timer.
+        const elapsed = now - lastScrollPublishAt.current
+        if (atBoundary || elapsed >= 80) {
+          if (scrollFlushTimer.current !== null) { clearTimeout(scrollFlushTimer.current); scrollFlushTimer.current = null }
+          lastScrollPublishAt.current = now
+          publish()
+        } else if (scrollFlushTimer.current === null) {
+          scrollFlushTimer.current = setTimeout(() => {
+            scrollFlushTimer.current = null
+            lastScrollPublishAt.current = Date.now()
+            if (!state.current.following) remember(true)
+            publish()
+          }, 80 - elapsed)
+        }
       },
     },
   }
