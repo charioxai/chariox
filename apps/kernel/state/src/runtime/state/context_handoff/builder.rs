@@ -37,8 +37,9 @@ const TRUNCATED: &str = "\n[truncated]";
 pub struct AgentConversation {
     turns: Vec<HandoffTurn>,
     // MP-08 / MP-10 / MP-11: raw history boundary for policy revalidation,
-    // including explicit snapshots whose target is a different agent.
-    history_source: Option<(String, u64)>,
+    // including explicit snapshots whose target is a different agent and
+    // resumed-session catch-up deltas with an exclusive lower bound.
+    history_source: Option<(String, Option<u64>, u64)>,
     /// The protected events this conversation was read from, under the Room
     /// revision the handoff records: the brief update reads its unfolded
     /// source from them instead of reading the history again.
@@ -62,6 +63,7 @@ pub fn load_agent_conversation(
     let mut conversation = AgentConversation::from_events_window(&events, older_left_out);
     conversation.history_source = Some((
         agent_id.into(),
+        None,
         events.iter().map(|event| event.sequence).max().unwrap_or(0),
     ));
     conversation.source_events = Some(std::sync::Arc::new(events));
@@ -71,7 +73,50 @@ pub fn load_agent_conversation(
     })
 }
 
+/// Only the events strictly after `after_sequence`: used when a resumed native
+/// provider session already holds everything through `after_sequence` and only
+/// needs missed turns written by another source (such as Talk live voice).
+pub fn load_agent_conversation_after_sequence(
+    history_store: &OperationalHistoryStore,
+    session_id: &str,
+    agent_id: &str,
+    after_sequence: u64,
+    dispatching_prompt_id: Option<&str>,
+    protection: &super::super::room_secret_observation::RoomSecretObservations,
+) -> Result<AgentConversation, DaemonError> {
+    let (events, delta_left_out) = history_store.load_newest_agent_events_after_sequence(
+        session_id,
+        agent_id,
+        after_sequence,
+        MAX_HANDOFF_SOURCE_BYTES,
+    )?;
+    let events = protection.protect_history_events(events);
+    let mut conversation = AgentConversation::from_events_after_sequence(&events, delta_left_out);
+    conversation.history_source = Some((
+        agent_id.into(),
+        Some(after_sequence),
+        events
+            .iter()
+            .map(|event| event.sequence)
+            .max()
+            .unwrap_or(after_sequence),
+    ));
+    conversation.source_events = Some(std::sync::Arc::new(events));
+    Ok(match dispatching_prompt_id {
+        Some(prompt_id) => conversation.before_prompt(prompt_id),
+        None => conversation,
+    })
+}
+
 impl AgentConversation {
+    /// Exclusive lower sequence bound when this conversation carries only missed
+    /// turns after a resumed native session's latest answer.
+    pub fn history_after_sequence(&self) -> Option<u64> {
+        self.history_source
+            .as_ref()
+            .and_then(|(_, after, _)| *after)
+    }
+
     /// Protect raw source events before any clipping; preserve the capture boundary.
     pub fn rebuild_under_current_policy(
         &self,
@@ -79,16 +124,22 @@ impl AgentConversation {
         session_id: &str,
         protection: &super::super::room_secret_observation::RoomSecretObservations,
     ) -> Result<Self, DaemonError> {
-        let Some((source_agent, through)) = &self.history_source else {
+        let Some((source_agent, after_sequence, through)) = &self.history_source else {
             return Err(DaemonError::LocalTransport {
                 operation: "provider.context_handoff",
                 message: "Handoff has no source history boundary".into(),
             });
         };
         let mut events = history.load_session_events(session_id, Some(source_agent))?;
-        events.retain(|event| event.sequence <= *through);
+        events.retain(|event| {
+            after_sequence.is_none_or(|after| event.sequence > after) && event.sequence <= *through
+        });
         let events = protection.protect_history_events(events);
-        let mut conversation = Self::from_events(&events);
+        let mut conversation = if after_sequence.is_some() {
+            Self::from_events_after_sequence(&events, self.older_history_left_out)
+        } else {
+            Self::from_events(&events)
+        };
         conversation.history_source = self.history_source.clone();
         Ok(conversation)
     }
@@ -107,6 +158,23 @@ impl AgentConversation {
             history_source: None,
             source_events: None,
             older_history_left_out: older_left_out,
+            facts: KernelFacts::from_events(&sorted),
+            brief: None,
+        }
+    }
+
+    /// Missed turns after a resumed session's last answer: a leading output
+    /// without a prompt in the delta window is still kept, while
+    /// `older_history_left_out` reflects only whether the delta itself was
+    /// truncated by the source byte budget.
+    pub fn from_events_after_sequence(events: &[HistoryEvent], delta_left_out: bool) -> Self {
+        let mut sorted = events.to_vec();
+        sorted.sort_by_key(|event| event.sequence);
+        Self {
+            turns: collect_turns(&sorted, true),
+            history_source: None,
+            source_events: None,
+            older_history_left_out: delta_left_out,
             facts: KernelFacts::from_events(&sorted),
             brief: None,
         }
