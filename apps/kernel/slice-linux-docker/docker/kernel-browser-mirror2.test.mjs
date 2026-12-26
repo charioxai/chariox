@@ -9139,3 +9139,109 @@ test('materialize waits while an image request is in-flight instead of caching p
   assert.equal(Buffer.from(afterLateFinish[0].data_base64, 'base64').equals(fullJpeg), true, 'replacement must deliver complete JPEG bytes');
   assert.equal(stream.resources.get('r2').provisional, false, 'provisional flag clears once complete bytes arrive');
 });
+
+test('batched provisional replacements apply both full bodies even when the second read resolves before the first', async () => {
+  const bodies = new BrowserResponseBodies();
+  const obs = (method, params) => bodies.observe({ sessionId: 'S', method, params });
+  const urlA = 'https://www.debian.org/Pics/slow_a.jpg';
+  const urlB = 'https://www.debian.org/Pics/slow_b.jpg';
+  const partialA = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x11)]);
+  const partialB = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x22)]);
+  const fullA = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(128, 0xaa), Buffer.from([0xff, 0xd9])]);
+  const fullB = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(128, 0xbb), Buffer.from([0xff, 0xd9])]);
+
+  let releaseFirstRead;
+  const firstReadGate = new Promise(resolve => { releaseFirstRead = resolve; });
+  let secondReadResolved = false;
+
+  const world = {
+    sessionId: 'S',
+    frame: { id: 'F', loaderId: 'D1' },
+    documentId: 'D1',
+    ref: 'obs',
+    connection: {
+      send: async (method, params) => {
+        if (method === 'Page.getResourceTree') {
+          return { frameTree: { frame: { id: 'F' }, resources: [{ url: urlA }, { url: urlB }] } };
+        }
+        if (method === 'Page.getResourceContent') {
+          const buf = params.url === urlA ? partialA : partialB;
+          return { content: buf.toString('base64'), base64Encoded: true };
+        }
+        if (method === 'Network.getResponseBody') {
+          if (params.requestId === 'req-b') {
+            secondReadResolved = true;
+            queueMicrotask(() => releaseFirstRead());
+            return { body: fullB.toString('base64'), base64Encoded: true };
+          }
+          if (params.requestId === 'req-a') {
+            await firstReadGate;
+            return { body: fullA.toString('base64'), base64Encoded: true };
+          }
+        }
+        throw new Error(`unexpected CDP ${method}`);
+      },
+    },
+  };
+
+  const mirror = new Mirror2({ host: { browser: { responseBodies: bodies } } });
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loadedCount()')) return 2;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) {
+      return {
+        near: [['r1', 320, 240, 76800], ['r2', 320, 240, 76800]],
+        hidden: [],
+        all: ['r1', 'r2'],
+      };
+    }
+    return null;
+  };
+  const stream = {
+    tab_id: 'tab-1',
+    document_id: 'D1',
+    issued: 1,
+    movedAt: 0,
+    pageScroll: '0,0',
+    scrollEpoch: 0,
+    loadedCount: -1,
+    frameSlots: new Map(),
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'image', url: urlA, state: 'new', tries: 0, sent: false }],
+      ['r2', { key: 'r2', kind: 'image', url: urlB, state: 'new', tries: 0, sent: false }],
+    ]),
+  };
+
+  // Both slow images time out past 4 s and deliver provisional previews.
+  obs('Network.requestWillBeSent', { requestId: 'req-a', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: urlA, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-a', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: urlA, status: 200, mimeType: 'image/jpeg' } });
+  obs('Network.requestWillBeSent', { requestId: 'req-b', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: urlB, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-b', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: urlB, status: 200, mimeType: 'image/jpeg' } });
+  for (const req of bodies.requests.values()) {
+    req.startedAt = Date.now() - 10_000;
+    req.responseAt = Date.now() - 10_000;
+  }
+  const previews = await mirror.materialize(world, stream, null, 2);
+  assert.equal(previews.length, 2, 'both expired slow images deliver provisional previews');
+  assert.equal(stream.resources.get('r1').provisional, true);
+  assert.equal(stream.resources.get('r2').provisional, true);
+
+  // Simulate viewer ack pruning of the provisional preview bytes (line 1425): resource buffer is freed,
+  // while url and provisionalResourceId remain so late completion can still replace the preview.
+  for (const entry of [stream.resources.get('r1'), stream.resources.get('r2')]) {
+    entry.resource = entry.preview = null;
+    if (!entry.provisional) entry.url = '';
+  }
+
+  // Both finish together; startReading prefetches r2 alongside r1, and r2 resolves BEFORE r1.
+  obs('Network.loadingFinished', { requestId: 'req-a' });
+  obs('Network.loadingFinished', { requestId: 'req-b' });
+  const replacements = await mirror.materialize(world, stream, null, 2);
+  assert.equal(secondReadResolved, true, 'second prefetched read must have resolved while awaiting first');
+  assert.equal(replacements.length, 2, 'both completed images must replace their provisional previews');
+  const byKey = new Map(replacements.map(r => [r.key, Buffer.from(r.data_base64, 'base64')]));
+  assert.equal(byKey.get('r1')?.equals(fullA), true, 'r1 must receive complete bytes');
+  assert.equal(byKey.get('r2')?.equals(fullB), true, 'r2 must receive complete bytes even after out-of-order prefetch');
+  assert.equal(stream.resources.get('r1').provisional, false);
+  assert.equal(stream.resources.get('r2').provisional, false);
+});

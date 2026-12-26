@@ -198,8 +198,11 @@ test("slow or hung image falls back to provisional bytes after 4 s and replaces 
   // Step 2: release chunk 2 after the 4 s provisional preview and verify the complete JPEG replaces it.
   releaseChunk2();
   for (const end = Date.now() + 10_000; Date.now() < end && !delivered.some(buf => buf.length === FULL_JPEG.length);) await pull(300);
+  const rb = host.browser?.responseBodies;
+  const st = host.mirror?.streams?.get?.(subscription_id);
+  const diag = `settled=${rb?.settled} reqs=${rb?.requests?.size} loaded=${rb?.loaded?.size} res=${JSON.stringify([...(st?.resources?.values() ?? [])].map(e => ({ key: e.key, state: e.state, provisional: e.provisional, provisionalSettled: e.provisionalSettled, pendingUntil: e.pendingUntil, tries: e.tries, triedAt: e.triedAt, sent: e.sent, len: e.resource?.data_base64?.length })))}`;
   const full = delivered.find(buf => buf.length === FULL_JPEG.length);
-  assert.ok(full, `expected complete ${FULL_JPEG.length} B JPEG to replace provisional fallback (delivered sizes=${delivered.map(b => b.length)})`);
+  assert.ok(full, `expected complete ${FULL_JPEG.length} B JPEG to replace provisional fallback (delivered sizes=${delivered.map(b => b.length)}, ${diag})`);
   assert.equal(full.equals(FULL_JPEG), true, "replacement JPEG bytes must match the complete response byte-for-byte");
 });
 
