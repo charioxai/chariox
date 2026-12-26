@@ -333,7 +333,7 @@ impl WaitingAgentRig {
             .occurred(WakeOccurrence {
                 wake_id: self.wake.id.clone(),
                 occurrence_id: occurrence_id.to_string(),
-                kind: "source_completed".to_string(),
+                kind: "output_matched".to_string(),
                 payload: serde_json::json!({"result": "ready"}),
                 summary: Some("ready".to_string()),
                 end: Some(WakeEnd::Succeeded),
@@ -495,7 +495,7 @@ async fn waiting_agent_switches_provider_account_and_model_on_wake_with_context_
     assert_eq!(closed_wait["status"], "completed", "{closed_wait}");
     assert!(closed_wait["finished_at_ms"].is_u64(), "{closed_wait}");
     assert_eq!(
-        closed_wait["woken_by"]["kind"], "source_completed",
+        closed_wait["woken_by"]["kind"], "output_matched",
         "{closed_wait}"
     );
 
@@ -727,6 +727,7 @@ async fn waiting_agent_changed_then_kernel_restarted_wakes_on_new_settings_with_
     let task_id = rig.task.task_id.clone();
     let wake_id = rig.wake.id.clone();
     let _worktree = rig._worktree;
+    drop(rig._driver);
     drop(rig.runtime);
     drop(rig.app);
 
@@ -767,7 +768,7 @@ async fn waiting_agent_changed_then_kernel_restarted_wakes_on_new_settings_with_
         .occurred(WakeOccurrence {
             wake_id,
             occurrence_id: "occ-after-restart".to_string(),
-            kind: "source_completed".to_string(),
+            kind: "output_matched".to_string(),
             payload: serde_json::json!({"result": "after-restart"}),
             summary: Some("after-restart".to_string()),
             end: Some(WakeEnd::Succeeded),
