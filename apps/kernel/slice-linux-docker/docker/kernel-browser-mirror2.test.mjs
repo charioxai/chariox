@@ -8357,6 +8357,40 @@ test('non-input DOM mutations coalesce until after animation-frame callbacks whi
     moCallback([{ type: 'childList', target: mount, addedNodes: [bgNode], removedNodes: [] }]);
     const hiddenDelta = await Promise.race([parkedHidden, new Promise((_, rej) => setTimeout(() => rej(new Error('hidden tab stalled on rAF')), 15))]);
     assert.ok(JSON.stringify(hiddenDelta.ops).includes('bg'), 'hidden document mutation wakes immediately');
+
+    // 4. Non-input mutation arriving BEFORE a credit enters read()/drain(), and external wake() (bulk ack),
+    //    must keep records coalescing until rAF fires (while forced drain(false, true) for command.flush drains immediately).
+    nowMs = 12000;
+    doc.hidden = false;
+    const betweenNode = mkEl('div', { class: '_between' }); betweenNode.ownerDocument = doc; betweenNode.parentNode = mount;
+    mount.childNodes.push(betweenNode); all.push(betweenNode);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [betweenNode], removedNodes: [] }]);
+    assert.equal(rafQueue.size, 1, 'mutation between credits armed rAF wake');
+    const preRead = obs.drain();
+    assert.equal(preRead.ops.length, 0, 'non-forced drain() must leave coalescing records pending for waitDrain');
+    assert.equal(rafQueue.size, 1, 'non-forced drain() must keep rAF wake armed');
+    // Bulk ack wakes parked waitDrain via obs.wake() without cancelling rAF coalescing.
+    const parkedAck = obs.waitDrain(500);
+    obs.wake();
+    const ackDelta = await parkedAck;
+    assert.equal(ackDelta.ops.length, 0, 'external obs.wake() must not prematurely drain coalescing records');
+    assert.equal(rafQueue.size, 1, 'external obs.wake() must keep rAF wake armed');
+    // Now park waitDrain again, flush CSS in the same rAF frame, and verify DOM + CSS arrive atomically.
+    const parkedAfter = obs.waitDrain(500);
+    styleEl.sheet.cssRules.push({ cssText: '._between { padding: 20px; }' });
+    moCallback([{ type: 'childList', target: styleEl, addedNodes: [], removedNodes: [] }]);
+    for (const [id, cb] of [...rafQueue]) { rafQueue.delete(id); cb(nowMs); }
+    const atomicDelta = await parkedAfter;
+    assert.ok(JSON.stringify(atomicDelta.ops).includes('_between'), 'between-credit DOM included after rAF');
+    assert.ok(atomicDelta.ops.some(o => o.op === 'css' && String(o.css).includes('padding: 20px')), 'same-frame CSS flush included atomically');
+    // 5. Explicit flush (drain(false, true)) forces immediate drain even while rAF is armed.
+    const flushNode = mkEl('div', { class: '_flushed' }); flushNode.ownerDocument = doc; flushNode.parentNode = mount;
+    mount.childNodes.push(flushNode); all.push(flushNode);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [flushNode], removedNodes: [] }]);
+    assert.equal(rafQueue.size, 1, 'mutation armed rAF wake before flush');
+    const flushed = obs.drain(false, true);
+    assert.ok(JSON.stringify(flushed.ops).includes('_flushed'), 'forced drain(false, true) flushes coalescing records immediately');
+    assert.equal(rafQueue.size, 0, 'forced drain(false, true) cancels pending rAF wake');
   } finally {
     obs.dispose();
   }

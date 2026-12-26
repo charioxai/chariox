@@ -640,19 +640,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // `sheets`: the style element or its load changed; `cssom`: CDP reported a rule edit, or the sheet for the first time.
     const dirty = { children: new Set(), attrs: new Map(), text: new Set(), form: new Set(), state: new Set(), scroll: new Set(), replace: new Set(), sheets: new Set(), cssom: new Set(), frames: new Set(), masks: new Set() };
     let waiters = [], frameWakeRaf = 0, frameWakeTimer = 0, frameWakePost = 0;
+    const frameCoalescing = () => Boolean(frameWakeRaf || frameWakeTimer || frameWakePost);
     const cancelFrameWake = () => {
       if (frameWakeRaf) { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frameWakeRaf); frameWakeRaf = 0; }
       if (frameWakeTimer) { clearTimeout(frameWakeTimer); frameWakeTimer = 0; }
       if (frameWakePost) { clearTimeout(frameWakePost); frameWakePost = 0; }
     };
-    const wake = () => { cancelFrameWake(); const list = waiters; waiters = []; for (const resolve of list) resolve(true); };
+    const wakeWaiters = () => { const list = waiters; waiters = []; for (const resolve of list) resolve(true); };
+    const wake = () => { cancelFrameWake(); wakeWaiters(); };
     // Coalesce non-input DOM mutations to after the animation frame's callbacks so frameworks that
     // flush CSS-in-JS asynchronously after committing DOM (e.g. Aphrodite asap/rAF) ship DOM + styles
     // in one packet as Chrome paints them, without adding latency to user input echoes.
     const wakeFrame = () => {
       if (typeof requestAnimationFrame !== 'function' || document.hidden) { wake(); return; }
       if (frameWakeRaf || frameWakeTimer || frameWakePost) return;
-      const fire = () => { cancelFrameWake(); wake(); };
+      const fire = () => { wake(); };
       frameWakeRaf = requestAnimationFrame(() => {
         frameWakeRaf = 0;
         if (!frameWakePost) frameWakePost = setTimeout(fire, 0);
@@ -2422,17 +2424,18 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!out.length && list.length === previous.length && list.every((child, i) => child === previous[i])) return;
       ops.push({ op: 'children', id, children: list, nodes: out.splice(0) });
     };
-    const drain = (holdBulk = false) => {
-      cancelFrameWake();
+    const drain = (holdBulk = false, force = false) => {
+      const defer = force !== true && frameCoalescing() && !overflow;
+      if (!defer) cancelFrameWake();
       if (!snapshotted) return { resync: 'evicted' }; // a new instance for a running subscription
       if (overflow) return { resync: 'overflow' };
       if (!progressive && document.getElementsByTagName('*').length > 10000) return { resync: 'growing' };
       markValuesStale();
       waapiDirty = false;
       const waapiState = collectWaapi(true);
-      const urgent = records.length > 0 || Object.values(dirty).some(set => set.size > 0);
+      const urgent = (!defer && records.length > 0) || Object.values(dirty).some(set => set.size > 0);
       if (!continuation) budget = { nodes: nodes.size, bytes: 0 };
-      const batch = records; records = [];
+      const batch = defer ? [] : records; if (!defer) records = [];
       const markPictureImages = (picture, extra = []) => {
         if (picture?.namespaceURI !== HTML || picture.localName !== 'picture') return;
         for (const child of [...(picture.children ?? []), ...extra]) {
@@ -3843,9 +3846,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // coalesce until after the animation frame's callbacks so DOM + async CSS-in-JS flushes arrive together.
     const waitDrain = (ms, holdBulk = false) => new Promise((resolve, reject) => {
       let settled = false, timer = 0;
-      const finish = () => { if (settled) return; settled = true; clearTimeout(timer); try { resolve(drain(holdBulk)); } catch (error) { reject(error); } };
-      if (immediateChanged(holdBulk) || (records.length > 0 && !(frameWakeRaf || frameWakeTimer || frameWakePost))) return finish();
-      waiters.push(finish); timer = setTimeout(finish, Math.min(Math.max(ms, 1), 2000));
+      const finish = (force = false) => { if (settled) return; settled = true; clearTimeout(timer); try { resolve(drain(holdBulk, force === true)); } catch (error) { reject(error); } };
+      if (immediateChanged(holdBulk)) return finish(false);
+      if (records.length > 0 && !frameCoalescing()) return finish(false);
+      waiters.push(() => finish(false)); timer = setTimeout(() => finish(true), Math.min(Math.max(ms, 1), 2000));
     });
     // A sheet the kernel read is shared by URL across this world's documents: its viewer options load in this world's document.
     const sanitize = (text, base) => sheetCss(String(text), String(base), document);
@@ -4067,6 +4071,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return null;
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake: wakeWaiters, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }
