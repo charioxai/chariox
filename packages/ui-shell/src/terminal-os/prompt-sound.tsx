@@ -66,12 +66,20 @@ export interface PromptSoundProps {
   readonly speakerBridgeRef?: MutableRefObject<VoicePlaybackBridge | null> | undefined
   /** True while prompt dictation is already listening or transcribing. */
   readonly isDictating?: boolean | undefined
-  /** True while a live voice conversation owns the voice feed; suspends read-aloud without changing the person's mute choice. */
+  /** True while a live voice conversation or unlocked double-press owns playback; suspends browser read-aloud without changing the single speaker state. */
   readonly suspended?: boolean | undefined
-  /** Current speaker output state of an active live voice conversation (`null` when no live Talk is active). */
+  /** Current speaker output state reported by an active live voice conversation (`null` when no live Talk is active). */
   readonly liveTalkSpeaker?: boolean | null | undefined
-  /** Controls the active live voice conversation's speaker output without altering stored read-aloud mute preference. */
+  /** Controls the active live voice conversation's speaker output so live Talk follows this single speaker button. */
   readonly liveTalkSpeakerControlRef?: MutableRefObject<((speaker: boolean) => void) | null> | undefined
+  /** Non-zero while an unconsumed voice question (double-press or live Talk) requests turning the single speaker state on. */
+  readonly voiceQuestionNonce?: number | undefined
+  /** Clears the pending voice question once PromptSound has applied it so remounting PromptSound never re-enables sound. */
+  readonly onVoiceQuestionHandled?: ((nonce: number) => void) | undefined
+  /** Called when the person explicitly taps the speaker button. */
+  readonly onUserToggle?: (() => void) | undefined
+  /** Silences an active unlocked double-press talk immediately when the person taps the speaker button off. */
+  readonly onSilenceUnlockedTalk?: (() => void) | undefined
   /** Invoked immediately after speech onset interrupts active TTS playback. */
   readonly onBargeIn?: ((handoff: BargeInHandoff) => void) | undefined
 }
@@ -92,6 +100,10 @@ const PromptSound = memo(function PromptSound({
   suspended = false,
   liveTalkSpeaker = null,
   liveTalkSpeakerControlRef,
+  voiceQuestionNonce = 0,
+  onVoiceQuestionHandled,
+  onUserToggle,
+  onSilenceUnlockedTalk,
   onBargeIn,
 }: PromptSoundProps) {
   const soundKey = useMemo(() => promptSoundKey(principal), [principal])
@@ -115,6 +127,30 @@ const PromptSound = memo(function PromptSound({
   screenLockedRef.current = screenLocked
   const suspendedRef = useRef(suspended)
   suspendedRef.current = suspended
+
+  // Tracker #1465: one state for button and voice. Asking a question by voice (double-press or live Talk) turns the speaker button on once.
+  useEffect(() => {
+    if (voiceQuestionNonce <= 0) return
+    onVoiceQuestionHandled?.(voiceQuestionNonce)
+    if (!mutedRef.current) return
+    mutedRef.current = false
+    setMuted(false)
+    const saved = storage.write(soundKey, "audible")
+    if (!saved.saved) reportUiError("prompt.sound", saved.reason)
+    getPlayer()?.unlock?.()
+    if (!suspendedRef.current && !screenLockedRef.current) {
+      speakerRef.current?.setMuted(false)
+    }
+  }, [voiceQuestionNonce, onVoiceQuestionHandled, storage, soundKey])
+
+  // Keep an active live Talk conversation aligned with the single speaker state (no second switch).
+  useEffect(() => {
+    if (liveTalkSpeaker === null || !liveTalkSpeakerControlRef?.current) return
+    const desiredSpeaker = !muted
+    if (liveTalkSpeaker !== desiredSpeaker) {
+      liveTalkSpeakerControlRef.current(desiredSpeaker)
+    }
+  }, [liveTalkSpeaker, liveTalkSpeakerControlRef, muted])
 
   useEffect(() => {
     setBargeInEnabled(readVoiceBargeInEnabled(storage, principal))
@@ -338,22 +374,22 @@ const PromptSound = memo(function PromptSound({
     })
   }
 
-  const controlsLiveTalk = liveTalkSpeaker !== null && Boolean(liveTalkSpeakerControlRef?.current)
-  const displayedMuted = controlsLiveTalk ? !liveTalkSpeaker : muted
+  const displayedMuted = liveTalkSpeaker !== null && liveTalkSpeakerControlRef?.current ? !liveTalkSpeaker : muted
 
   const toggle = () => {
-    if (liveTalkSpeaker !== null && liveTalkSpeakerControlRef?.current) {
-      liveTalkSpeakerControlRef.current(!liveTalkSpeaker)
-      return
-    }
-    const nextMuted = !muted
+    onUserToggle?.()
+    const nextMuted = !displayedMuted
     mutedRef.current = nextMuted
     setMuted(nextMuted)
     const saved = storage.write(soundKey, nextMuted ? "muted" : "audible")
     if (!saved.saved) reportUiError("prompt.sound", saved.reason)
+    if (liveTalkSpeaker !== null && liveTalkSpeakerControlRef?.current) {
+      liveTalkSpeakerControlRef.current(!nextMuted)
+    }
     if (nextMuted) {
       setMenuKernel(null)
       speakerRef.current?.setMuted(true)
+      onSilenceUnlockedTalk?.()
     } else {
       getPlayer()?.unlock?.()
       if (!suspendedRef.current && !screenLockedRef.current) {

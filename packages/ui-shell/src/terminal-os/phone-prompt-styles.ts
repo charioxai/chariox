@@ -27,7 +27,8 @@ export const phonePromptStyles = `
     transform: translate3d(0, calc(-1 * (max(env(safe-area-inset-bottom), var(--phone-keyboard-inset, 0px)) + var(--density-radius))), 0);
     transition: none;
   }
-  .terminal-os .shell > .prompt-bar[data-phone-typing="true"][data-inapp-keyboard="true"] {
+  .terminal-os .shell > .prompt-bar[data-phone-typing="true"][data-inapp-keyboard="true"],
+  .terminal-os .shell[data-inapp-keyboard="true"] > .prompt-bar[data-unlocked-talk] {
     transform: translate3d(0, calc(-1 * (var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius))), 0);
     transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1);
   }

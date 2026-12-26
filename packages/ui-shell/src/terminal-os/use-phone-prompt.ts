@@ -14,13 +14,14 @@ export const unfoldPromptEvent = "chariox:unfold-prompt"
 /** Sent after "press, identify, talk" unlocks the lock screen to unfold, focus, and start dictation at once. */
 export const startTalkEvent = "chariox:start-talk"
 
-export function usePhonePrompt(storage: ClientStorage, principal: string) {
+export function usePhonePrompt(storage: ClientStorage, principal: string, forceShown = false) {
   const bar = useRef<HTMLDivElement>(null)
   const phone = useCompact()
   const [focused, setFocused] = useState(false)
   const [keyboardOpen, setKeyboardOpen] = useState(() => !isPhoneKeyboardActive() || isPhoneKeyboardVisible())
   const visibility = clientStorageChoiceKey(`chariox.os.v1.phone-prompt.${principal}`, ["shown", "folded"])
   const [folded, setFolded] = useState(() => storage.read(visibility) === "folded")
+  const effectivelyFolded = folded && !forceShown
 
   const winHeightRef = useRef<number>(0)
 
@@ -124,7 +125,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     }
   }, [phone, focused])
 
-  return { bar, active: phone, focused, typing: phone && !folded && focused && keyboardOpen, setFocused, folded,
+  return { bar, active: phone, focused, typing: phone && !effectivelyFolded && focused && keyboardOpen, setFocused, folded: effectivelyFolded,
     fold(value: boolean) {
       setFolded(value)
       const saved = storage.write(visibility, value ? "folded" : "shown")
