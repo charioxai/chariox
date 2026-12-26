@@ -12,9 +12,13 @@ test("the strip, its panes, their frames in the Overview and the small overview 
     assert.ok(rule, part)
     // A frame that rises under the pointer does that in its own time.
     const moving = part === "ov-tile" ? rule.replace(/, transform .*$/, "") : rule
-    for (const [, time] of moving.matchAll(/\b(?:left|top|width|height|transform) (\S+\(.*?\)\)|\S+\(.*?\)) (?:ease|cubic)/g)) times.add(time!)
+    for (const clause of moving.split(/,\s*(?=(?:left|top|width|height|transform|opacity|border-color)\s)/)) {
+      const found = clause.match(/^(?:left|top|width|height|transform) (.+) (?:ease|cubic-bezier\([^)]+\))$/)
+      if (found) times.add(found[1]!)
+    }
   }
   assert.equal(times.size, 1, [...times].join(" | "))
   const longest = Number([...times][0]!.match(/^min\(.*calc\(var\(--ms\) \* (\d+)\)\)$/)?.[1])
   assert.ok(longest <= 150, `${[...times][0]} has no upper limit that leaves room for the first picture`)
+  assert.ok([...times][0]!.includes("var(--move-duration, var(--desk-slide-duration))"), `row 1912: ${[...times][0]} must use --move-duration so phone battery saving shortens it`)
 })

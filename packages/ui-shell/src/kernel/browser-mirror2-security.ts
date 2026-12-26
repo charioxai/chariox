@@ -255,7 +255,7 @@ const validFragment = (value: unknown): boolean => value === null || typeof valu
 function validateOp(op: Mirror2Op, known: (id: string) => Mirror2Record | undefined, visited = false): void {
   if (!op || typeof op !== 'object' || !id.test(op.id)) fail('op')
   switch (op.op) {
-    case 'children': if (!Array.isArray(op.children) || op.children.length > 200000 || op.children.some(c => !id.test(c)) || !Array.isArray(op.nodes) || op.continued !== undefined && op.continued !== true) fail('op'); validateTree(op.nodes, known, op.id, visited); break
+    case 'children': if (!Array.isArray(op.children) || op.children.length > 200000 || op.children.some(c => !id.test(c)) || !Array.isArray(op.nodes) || op.continued !== undefined && op.continued !== true || op.partial !== undefined && op.partial !== true) fail('op'); validateTree(op.nodes, known, op.id, visited); break
     case 'attr': { const record = known(op.id); if (!record) break; validateAttrs({ ...record, attrs: op.value === null ? {} : { [op.name]: op.value } }, visited); if (typeof op.name !== 'string' || op.value !== null && typeof op.value !== 'string' || record.kind === 'mask') fail('op'); break }
     case 'text': if (typeof op.text !== 'string' || op.text.length > 16 * 1024 * 1024 || known(op.id) && known(op.id)!.kind !== 'text') fail('op'); break
     case 'css': validateMirror2Css(op.css); if (known(op.id) && known(op.id)!.tag !== 'style') fail('op'); break

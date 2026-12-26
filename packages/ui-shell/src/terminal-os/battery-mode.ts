@@ -28,7 +28,9 @@ ${saving} .kernel-status-dot:is(.connecting, .reconnecting):empty, ${saving} .ke
   ), ${saving} .extension-row[aria-busy="true"] .extension-row-main strong::after { animation-timing-function: steps(8, end); }
   ${saving} :is(
     .ap-step.live > .ap-step-row .ap-what, .freeform-blob-title[data-running="true"], .ap-skeleton, .ap-image-loading, .loading-mark-icon,
-    .app-view-progress.is-indeterminate .app-view-progress-bar, .kernel-browser-tab-loading-bar
+    .app-view-progress.is-indeterminate .app-view-progress-bar, .kernel-browser-tab-loading-bar,
+    .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state],
+    .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="speaking"] .voice-bar
   ), ${saving} .ds-badge[data-animated="true"][data-tone="working"]::before, ${saving} .session-working-meter::before { animation-timing-function: steps(4, end); }
   ${root} .phone-inapp-kbd, ${root} .phone-inapp-kbd[hidden], ${saving} .shell > .prompt-bar[data-phone-typing="true"] { transition: none; }
 }

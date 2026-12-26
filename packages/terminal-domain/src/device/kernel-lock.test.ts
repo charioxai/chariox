@@ -202,3 +202,31 @@ test("LockState.sound (protocol 1073) reaches the lock screen as sent, and only 
   assert.deepEqual(heard({ title: "One", playing: false }), { title: "One", playing: false })
   for (const wrong of [undefined, null, "One", { title: " ", playing: true }, { title: "One" }]) assert.equal(heard(wrong), null)
 })
+
+test("LockState hey_phone_while_locked and hey_phone_status parse cleanly (protocol 1103)", async () => {
+  const base = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true }
+  const parsed = deviceLockStateOf({
+    Device: {
+      result: {
+        op: "lock",
+        lock: {
+          ...base,
+          hey_phone_while_locked: true,
+          hey_phone_status: "Paused: mic disconnected",
+        },
+      },
+    },
+  })
+  assert.ok(parsed)
+  assert.equal(parsed.hey_phone_while_locked, true)
+  assert.equal(parsed.hey_phone_status, "Paused: mic disconnected")
+
+  const sent: unknown[] = []
+  const client = startKernelDeviceLock(async request => {
+    sent.push(request)
+    return { Device: { result: { op: "lock", lock: { ...base, hey_phone_while_locked: true } } } }
+  })
+  const next = await client.setHeyPhoneWhileLocked(true)
+  assert.equal(next.hey_phone_while_locked, true)
+  assert.deepEqual(sent[0], { Device: { command: { op: "lock", action: "set_hey_phone_while_locked", on: true } } })
+})

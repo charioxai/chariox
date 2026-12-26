@@ -153,7 +153,7 @@ test('MP-11 the lease renews only while the frame binding still holds',async()=>
 test('row 2141: a display outlives its 60 s while its lease is renewed, and ends 60 s after the lease did',async t=>{
  t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:1_000_000});
  const {s}=stream('visible_page');let held=true,renewed=0;const removed=[];
- const host=Object.assign(Object.create(KernelBrowserHost.prototype),{displays:new Map([['s',s]]),removeDisplay:async stream=>{removed.push(Date.now());host.displays.delete(stream.subscription_id);}});
+ const host=Object.assign(Object.create(KernelBrowserHost.prototype),{displays:new Map([['s',s]]),tabs:new Map(),removeDisplay:async stream=>{removed.push(Date.now());host.displays.delete(stream.subscription_id);}});
  try{
   s.lastCreditAt=Date.now();s.expires=Date.now()+60_000;host.armDisplayExpiry(s);
   const lease=offer([],()=>held);lease.renew=()=>renewed++;
@@ -177,7 +177,7 @@ test('row 2141: a display outlives its 60 s while its lease is renewed, and ends
 test('row 2141: a display nobody asks for still ends after 60 s without a lease',t=>{
  t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:1_000_000});
  const {s}=stream('visible_page');const removed=[];
- const host=Object.assign(Object.create(KernelBrowserHost.prototype),{displays:new Map([['s',s]]),removeDisplay:async()=>{removed.push(Date.now());}});
+ const host=Object.assign(Object.create(KernelBrowserHost.prototype),{displays:new Map([['s',s]]),tabs:new Map(),removeDisplay:async()=>{removed.push(Date.now());}});
  s.expires=Date.now()+60_000;host.armDisplayExpiry(s);
  t.mock.timers.tick(59_900);assert.deepEqual(removed,[]);
  t.mock.timers.tick(200);assert.equal(removed.length,1);

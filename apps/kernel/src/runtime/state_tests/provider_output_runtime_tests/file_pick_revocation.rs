@@ -1792,3 +1792,393 @@ async fn app_folder_request_pass_caches_verified_digest_and_preserves_grants_on_
         "pending"
     );
 }
+
+#[tokio::test]
+async fn app_folder_grants_survive_cloud_enrollment_and_reconciliation() {
+    use crate::local::{
+        AppFolderAccessMode, AppFolderGrantStatus, ListAppFolderGrantsRequest, LocalDaemonRequest,
+        LocalDaemonResponse,
+    };
+    use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+    use crate::runtime::router::CommandRouter;
+
+    let worktree = crate::test_support::TestWorktree::new("folder-grants-enroll");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    let music_dir = worktree.path().join("Music");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    std::fs::write(music_dir.join("song.mp3"), b"enrolled-track-bytes").unwrap();
+
+    // 1. Local owner installs an App with `user_folder`, grants a folder, and has a pending pick.
+    let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let local_owner = session.owner_user_id().to_owned();
+    assert_eq!(local_owner, crate::session::DEFAULT_LOCAL_USER_ID);
+    let store = app.durable_state_store();
+    seed_active_app_installation(&store, &local_owner, "music-inst-id");
+
+    let app_arc = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app_arc), 4);
+    let runtime = router.runtime_state();
+    let folder_grants = runtime.app_control().folder_grants().clone();
+
+    let grant = folder_grants
+        .grant_folder(
+            &local_owner,
+            "music-inst-id",
+            None,
+            &music_dir.to_string_lossy(),
+            AppFolderAccessMode::ReadOnly,
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+    assert_eq!(grant.status, AppFolderGrantStatus::Active);
+
+    let pending_op = "folder-pick-enroll-2119";
+    folder_grants
+        .create_pending_request(
+            &local_owner,
+            "music-inst-id",
+            pending_op,
+            "Choose another folder",
+            AppFolderAccessMode::ReadOnly,
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+
+    // 2. Link the machine to a Cloud account while the kernel is running.
+    let cloud_owner = "cloud-owner-2119";
+    {
+        let mut guard = app_arc.lock().await;
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            user_id: cloud_owner.into(),
+            realm_id: "realm".into(),
+            kernel_id: Some(guard.config.daemon_id.clone()),
+            ..Default::default()
+        });
+        guard.config.cloud_relay = config.cloud_relay.clone();
+        guard.enroll_existing_local_state().unwrap();
+        // Second pass must be idempotent.
+        guard.enroll_existing_local_state().unwrap();
+    }
+
+    // 3. The periodic folder reconciliation pass MUST preserve the grant and pending request
+    //    under the enrolled person rather than revoking them as orphaned `local` rows.
+    runtime.app_folder_request_pass().await;
+
+    let fg_store = folder_grants.store_for_test().unwrap();
+    assert_eq!(
+        fg_store
+            .read_file(cloud_owner, "music-inst-id", &grant.grant_id, "song.mp3")
+            .expect("enrolled owner must still read files from the granted folder"),
+        b"enrolled-track-bytes"
+    );
+    assert!(
+        fg_store
+            .list_records_for_owner(&local_owner)
+            .unwrap()
+            .is_empty(),
+        "local owner must have no leftover folder grants after enrollment"
+    );
+
+    let list_req = LocalDaemonRequest::ListAppFolderGrants(ListAppFolderGrantsRequest {
+        installation_id: "music-inst-id".into(),
+    });
+    let mut caller = KernelCaller::for_source(&KernelCommandSource::LocalIpc);
+    caller.user_id = Some(cloud_owner.into());
+    let list_cmd = KernelCommand::from_local_request_with_caller(
+        "list-enrolled-folder-grants",
+        KernelCommandSource::LocalIpc,
+        caller,
+        None,
+        None,
+        &list_req,
+    );
+    let LocalDaemonResponse::AppFolderGrantsListed {
+        grants,
+        pending_requests,
+        ..
+    } = runtime
+        .execute_app_control_request(&list_cmd, &list_req)
+        .await
+        .expect("list handled")
+    else {
+        panic!("expected AppFolderGrantsListed");
+    };
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grant_id, grant.grant_id);
+    assert_eq!(grants[0].status, AppFolderGrantStatus::Active);
+    assert_eq!(pending_requests.len(), 1);
+    assert_eq!(pending_requests[0].operation_id, pending_op);
+
+    // 4. Holding the enrollment revocation guard prevents revocation during the transition window.
+    let _guard = folder_grants.pause_revocation_for_enrollment();
+    assert_eq!(
+        folder_grants.revoke_for_installation(
+            cloud_owner,
+            "music-inst-id",
+            crate::session::unix_epoch_ms(),
+        ),
+        Err(crate::local::AppRequestErrorCode::StorageUnavailable),
+        "revoke_for_installation must defer while owner enrollment holds the revocation guard"
+    );
+    drop(_guard);
+}
+
+#[tokio::test]
+async fn open_folder_request_card_approved_after_cloud_enrollment_grants_to_enrolled_owner() {
+    use crate::local::{
+        AppFolderAccessMode, AppFolderGrantStatus, ListAppFolderGrantsRequest, LocalDaemonRequest,
+        LocalDaemonResponse,
+    };
+    use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+    use crate::runtime::router::CommandRouter;
+
+    let worktree = crate::test_support::TestWorktree::new("folder-card-enroll");
+    let config = crate::config::DaemonConfig::for_tests();
+    let music_dir = worktree.path().join("Music");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    std::fs::write(music_dir.join("open-card.mp3"), b"open-card-audio").unwrap();
+
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let local_owner = session.owner_user_id().to_owned();
+    let session_id = session.id().to_owned();
+    let store = app.durable_state_store();
+    seed_active_app_installation(&store, &local_owner, "music-card-inst");
+
+    let app_arc = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app_arc), 4);
+    let runtime = router.runtime_state();
+    let folder_grants = runtime.app_control().folder_grants().clone();
+
+    // 1. Open a folder-pick interaction card while signed in locally.
+    let op_id = "folder-pick-open-during-enroll";
+    folder_grants
+        .create_pending_request(
+            &local_owner,
+            "music-card-inst",
+            op_id,
+            "Pick your music folder",
+            AppFolderAccessMode::ReadOnly,
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+    runtime.app_folder_request_pass().await;
+
+    let card_id = format!("app_folder_request_{op_id}");
+    assert!(
+        runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .any(|interaction| interaction.id() == card_id),
+        "folder request card must be open before linking"
+    );
+
+    // 2. Link the machine to a Cloud account while that card is still open.
+    let cloud_owner = "cloud-owner-open-card";
+    {
+        let mut guard = app_arc.lock().await;
+        guard.config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            user_id: cloud_owner.into(),
+            realm_id: "realm".into(),
+            kernel_id: Some(guard.config.daemon_id.clone()),
+            ..Default::default()
+        });
+        guard.enroll_existing_local_state().unwrap();
+        guard.config_projection_store().update(guard.config.clone());
+    }
+
+    // 3. Approve the already-open card as the enrolled owner.
+    runtime
+        .owned
+        .resolve_runtime_interaction(
+            &session_id,
+            &card_id,
+            "approve_folder",
+            Some(&music_dir.to_string_lossy()),
+            Some(cloud_owner),
+            false,
+        )
+        .expect("enrolled owner answer on already-open card accepted");
+
+    // Wait for the spawned approval handler to commit the grant under `cloud_owner`.
+    let mut granted = Vec::new();
+    for _ in 0..40 {
+        let (grants, pending) = folder_grants
+            .list_for_installation(cloud_owner, "music-card-inst")
+            .unwrap();
+        if !grants.is_empty() && pending.is_empty() {
+            granted = grants;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        granted.len(),
+        1,
+        "approving an already-open folder card after enrollment must grant to the enrolled owner"
+    );
+    assert_eq!(granted[0].status, AppFolderGrantStatus::Active);
+
+    let fg_store = folder_grants.store_for_test().unwrap();
+    assert_eq!(
+        fg_store
+            .read_file(
+                cloud_owner,
+                "music-card-inst",
+                &granted[0].grant_id,
+                "open-card.mp3"
+            )
+            .expect("enrolled owner can read file from grant approved via pre-enrollment card"),
+        b"open-card-audio"
+    );
+
+    let list_req = LocalDaemonRequest::ListAppFolderGrants(ListAppFolderGrantsRequest {
+        installation_id: "music-card-inst".into(),
+    });
+    let mut caller = KernelCaller::for_source(&KernelCommandSource::LocalIpc);
+    caller.user_id = Some(cloud_owner.into());
+    let list_cmd = KernelCommand::from_local_request_with_caller(
+        "list-open-card-grants",
+        KernelCommandSource::LocalIpc,
+        caller,
+        None,
+        None,
+        &list_req,
+    );
+    let LocalDaemonResponse::AppFolderGrantsListed {
+        grants,
+        pending_requests,
+        ..
+    } = runtime
+        .execute_app_control_request(&list_cmd, &list_req)
+        .await
+        .expect("list handled")
+    else {
+        panic!("expected AppFolderGrantsListed");
+    };
+    assert_eq!(grants.len(), 1);
+    assert!(pending_requests.is_empty());
+}
+
+#[tokio::test]
+async fn joined_accounts_preserve_folder_grants_even_when_history_follow_fails() {
+    use crate::durable_state::joined_accounts::JoinState;
+    use crate::local::{AppFolderAccessMode, AppFolderGrantStatus};
+    use crate::runtime::router::CommandRouter;
+
+    let worktree = crate::test_support::TestWorktree::new("folder-grants-join-history-fail");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.state.path = Some(
+        worktree
+            .path()
+            .join("kernel/state.db")
+            .to_string_lossy()
+            .into(),
+    );
+    let music_dir = worktree.path().join("Music");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    std::fs::write(music_dir.join("joined.mp3"), b"joined-track-bytes").unwrap();
+
+    let old_owner = "old-account-2119";
+    let target_owner = "target-account-2119";
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        user_id: target_owner.into(),
+        realm_id: "realm".into(),
+        kernel_id: Some(config.daemon_id.clone()),
+        ..Default::default()
+    });
+
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request().with_owner_user_id(old_owner))
+        .unwrap();
+    let store = app.durable_state_store();
+    seed_active_app_installation(&store, old_owner, "music-join-inst");
+
+    let app_arc = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app_arc), 4);
+    let runtime = router.runtime_state();
+    let folder_grants = runtime.app_control().folder_grants().clone();
+
+    let grant = folder_grants
+        .grant_folder(
+            old_owner,
+            "music-join-inst",
+            None,
+            &music_dir.to_string_lossy(),
+            AppFolderAccessMode::ReadOnly,
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+    assert_eq!(grant.status, AppFolderGrantStatus::Active);
+
+    // Force `history_follows_owners` to fail during `follow_joined_accounts`.
+    {
+        let guard = app_arc.lock().await;
+        let history_db = guard.config.operational_history_path();
+        let conn = rusqlite::Connection::open(&history_db).unwrap();
+        conn.execute_batch(&format!(
+            "UPDATE public_history_build SET complete=1;
+             INSERT INTO public_history VALUES(9002119,'ref','{old_owner}','{}','agent',
+             'user_prompt','findme','{{\"owner_user_id\":\"{old_owner}\"}}');
+             CREATE TRIGGER stop_here BEFORE UPDATE ON public_history
+             BEGIN SELECT RAISE(ABORT, 'stopped here'); END",
+            session.id()
+        ))
+        .unwrap();
+        let copy = worktree.path().join("join-copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        guard
+            .note_account_join(
+                target_owner,
+                &[old_owner.to_owned()],
+                &std::collections::BTreeMap::new(),
+                copy,
+            )
+            .expect("join order recorded");
+        guard
+            .finish_account_join()
+            .expect("finish_account_join tolerates retryable history failure");
+        let latest = guard
+            .latest_account_join()
+            .unwrap()
+            .expect("join order present");
+        assert_eq!(
+            latest.state,
+            JoinState::Moved,
+            "history failure must keep the join in Moved state for next-start retry"
+        );
+    }
+
+    // Even while history follow failed and the join awaits next-start retry, folder grants
+    // must ALREADY have moved to `target_owner` so periodic reconciliation never revokes them.
+    runtime.app_folder_request_pass().await;
+
+    let fg_store = folder_grants.store_for_test().unwrap();
+    assert_eq!(
+        fg_store
+            .read_file(
+                target_owner,
+                "music-join-inst",
+                &grant.grant_id,
+                "joined.mp3"
+            )
+            .expect("joined target owner must read granted folder even when history follow failed"),
+        b"joined-track-bytes"
+    );
+    assert!(
+        fg_store
+            .list_records_for_owner(old_owner)
+            .unwrap()
+            .is_empty(),
+        "old joined account must have no leftover folder grants"
+    );
+}

@@ -12,7 +12,12 @@ impl DaemonApp {
         };
         // The account is persisted before this. Startup runs it again, so an interrupted
         // sign-in is finished there; work of other people is untouched.
+        let _pause_folder_revocation = self.app_control.pause_folder_grant_revocation();
         let run_error = self.change_owners(&[DEFAULT_LOCAL_USER_ID.to_owned()], owner, None)?;
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        self.app_control
+            .enroll_owner(DEFAULT_LOCAL_USER_ID, owner)?;
+        drop(_pause_folder_revocation);
         if let Err(error) = self.history_follows_owners(&[DEFAULT_LOCAL_USER_ID.to_owned()], owner)
         {
             crate::logging::warn_with_fields(
@@ -21,9 +26,6 @@ impl DaemonApp {
                 serde_json::json!({"error": error.to_string()}),
             );
         }
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        self.app_control
-            .enroll_owner(DEFAULT_LOCAL_USER_ID, owner)?;
         run_error.map_or(Ok(()), Err)
     }
 
@@ -136,8 +138,18 @@ impl DaemonApp {
             .map(|session| session.id().to_string())
             .collect();
         drop(sessions);
-        self.durable_state
-            .enroll_task_owner(rooms, DEFAULT_LOCAL_USER_ID, owner)?;
+        if let Err(error) =
+            self.durable_state
+                .enroll_task_owner(rooms, DEFAULT_LOCAL_USER_ID, owner)
+        {
+            // `enroll_owners` already committed the App installation move; migrate App sidecars
+            // before returning so folder grants are not left orphaned under the old owner.
+            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+            for old in accounts {
+                let _ = self.app_control.enroll_owner(old, owner);
+            }
+            return Err(error);
+        }
         for session in updated {
             self.update_session_projection(session);
         }

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { exactDateTime, formatElapsed } from "@chariox/terminal-domain"
+import { clockTime, dateAndClockTime, dayAndClockTime, formatElapsed } from "@chariox/terminal-domain"
 
 export const kernelLastSeenText = (heartbeat: number | null, now: number) =>
   `Last seen ${heartbeat === null ? "unknown" : `${formatElapsed(heartbeat, now)} ago`}`
@@ -11,7 +11,21 @@ export const shortKernelId = (kernelId: string) => kernelId.replace(/^kernel-/, 
 export const kernelRemovalIdentityText = (kernelId: string, connected: boolean, heartbeat: number | null, now: number) =>
   `Machine ${shortKernelId(kernelId)} · ${connected ? "Connected" : "Offline"} · last active ${heartbeat === null ? "unknown" : `${formatElapsed(heartbeat, now)} ago`}`
 
-export const kernelUndoUntilText = (undoUntil: string) => `Undo until ${exactDateTime(Date.parse(undoUntil))}`
+const MS_PER_DAY = 86_400_000
+
+const localCalendarDay = (date: Date): number =>
+  Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / MS_PER_DAY)
+
+export function kernelUndoUntilText(undoUntil: string, nowMs: number = Date.now()): string {
+  const atMs = Date.parse(undoUntil)
+  if (!Number.isFinite(atMs)) return "Undo available"
+  const at = new Date(atMs)
+  const now = new Date(nowMs)
+  const dayDiff = localCalendarDay(at) - localCalendarDay(now)
+  if (dayDiff === 0) return `Undo until today, ${clockTime(at)}`
+  if (dayDiff === 1) return `Undo until tomorrow, ${clockTime(at)}`
+  return `Undo until ${at.getFullYear() === now.getFullYear() ? dayAndClockTime(at) : dateAndClockTime(at)}`
+}
 
 export function kernelRemovalNoticeText(kernel: string, undoable: boolean): string {
   const action = undoable ? "Use Undo Remove in Settings to reconnect." : "Run /cloud link on that machine to reconnect."

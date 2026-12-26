@@ -3514,3 +3514,103 @@ test("row 2255: a completed agent_work_updated event notifies room.state subscri
     await h.room.close()
   }
 })
+
+test("row 2335: transport_resumed followed immediately by transport_reconnect_completed refreshes the Room once", async () => {
+  const h = harness(); await settle()
+  const count = (kind: string) => h.link.requests.filter(request => kind in request).length
+  const statesBefore = count("GetSessionState")
+  const historiesBefore = count("GetSessionHistoryOutline")
+  try {
+    h.link.emit({ event: "transport_closed", session_id: "r1", recoverable: true } as unknown as KernelEventRecord, { attachmentId: "attachment" })
+    h.link.emit({ event: "transport_resumed", session_id: "r1", resumed_from_event_id: 4, source: "client_reconnect" } as unknown as KernelEventRecord, { attachmentId: "attachment" })
+    h.link.emit({ event: "transport_reconnect_completed", session_id: "r1" } as unknown as KernelEventRecord, { attachmentId: "attachment" })
+    await settle()
+    assert.equal(count("GetSessionState") - statesBefore, 1, "one GetSessionState per reconnect pair")
+    assert.equal(count("GetSessionHistoryOutline") - historiesBefore, 1, "one GetSessionHistoryOutline per reconnect pair")
+  } finally {
+    await h.room.close()
+  }
+})
+
+test("row 2162: opening a Room on a link that is already reconnecting or needs an update reports its offline reason right away", async () => {
+  const reconnecting = new FakeLink(kernelId("k1"))
+  reconnecting.statusValue = { state: "reconnecting", reason: "The connection to the relay was lost." }
+  reconnecting.answer = () => new Promise(() => {})
+  const room = startRoomSession({ kernelId: reconnecting.kernelId, roomId: "r1", openKernelLink: () => reconnecting, acknowledge: async () => ({ acknowledged: true }) })
+  assert.equal(room.state.get().phase, "offline")
+  assert.equal(room.state.get().error, "The connection to the relay was lost.")
+  await room.close()
+
+  const outdated = new FakeLink(kernelId("k2"))
+  outdated.statusValue = { state: "needs-update", protocol: 900 }
+  outdated.answer = () => new Promise(() => {})
+  const outdatedRoom = startRoomSession({ kernelId: outdated.kernelId, roomId: "r1", openKernelLink: () => outdated, acknowledge: async () => ({ acknowledged: true }) })
+  assert.equal(outdatedRoom.state.get().phase, "offline")
+  assert.equal(outdatedRoom.state.get().error, "This machine needs an update, so this Room cannot be opened. Update Chariox on this machine.")
+  await outdatedRoom.close()
+})
+
+test("row 2162: an open Room on a retired needs-update or access-expired link recovers once the machine reconnects or refresh runs", async () => {
+  for (const terminal of [
+    { state: "needs-update", protocol: 900 } as const,
+    { state: "access-expired", issuer: "local" } as const,
+  ]) {
+    const retired = new FakeLink(kernelId("k1"))
+    retired.statusValue = terminal
+    retired.answer = () => { throw new Error("retired") }
+    const fresh = new FakeLink(kernelId("k1"))
+    fresh.statusValue = { state: "ready", protocol: 1041 }
+    fresh.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "att-fresh", session_id: "r1" }, state: state(), history: outline() } } : "GetSessionState" in request ? state() : outline()
+    let opens = 0
+    let connected = false
+    let delay: number | null = null
+    const listeners = new Set<() => void>()
+    const retry = {
+      delay: () => delay,
+      connected: () => connected,
+      subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    }
+    const room = startRoomSession({
+      kernelId: retired.kernelId,
+      roomId: "r1",
+      openKernelLink: () => opens++ === 0 ? retired : fresh,
+      retry,
+      acknowledge: async () => ({ acknowledged: true }),
+    })
+    await settle()
+    assert.equal(room.state.get().phase, "offline")
+
+    // Machine updates/reconnects: retry policy reports connected=true.
+    connected = true
+    delay = 0
+    for (const listener of [...listeners]) listener()
+    await settle()
+    assert.ok(retired.closed, `${terminal.state}: retired link closed on recovery`)
+    assert.equal(room.state.get().phase, "ready", `${terminal.state}: Room recovers automatically`)
+    assert.equal(room.state.get().error, null)
+    await room.close()
+  }
+
+  // Explicit refresh on a retired needs-update lease when delay() === 0 also replaces the lease.
+  const retired = new FakeLink(kernelId("k3"))
+  retired.statusValue = { state: "needs-update", protocol: 900 }
+  retired.answer = () => { throw new Error("retired") }
+  const fresh = new FakeLink(kernelId("k3"))
+  fresh.statusValue = { state: "ready", protocol: 1041 }
+  fresh.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "att-refreshed", session_id: "r1" }, state: state(), history: outline() } } : "GetSessionState" in request ? state() : outline()
+  let opens = 0
+  const room = startRoomSession({
+    kernelId: retired.kernelId,
+    roomId: "r1",
+    openKernelLink: () => opens++ === 0 ? retired : fresh,
+    retry: { delay: () => 0, connected: () => false, subscribe: () => () => {} },
+    acknowledge: async () => ({ acknowledged: true }),
+  })
+  await settle()
+  assert.equal(room.state.get().phase, "offline")
+  await room.refresh()
+  assert.ok(retired.closed)
+  assert.equal(room.state.get().phase, "ready")
+  assert.equal(room.state.get().error, null)
+  await room.close()
+})

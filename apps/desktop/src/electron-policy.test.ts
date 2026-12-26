@@ -4,6 +4,8 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import test from "node:test"
 import {
+  applyDesktopFullscreen,
+  authorizeDesktopFullscreenSender,
   buildContextMenuSpec,
   buildElectronMenuSpec,
   buildLoadErrorDataUrl,
@@ -12,6 +14,7 @@ import {
   createElectronSecurityPolicy,
   createLoadErrorRetryHref,
   DEFAULT_CLOUD_CONTROL_PLANE_URL,
+  DESKTOP_FULLSCREEN_CHANNELS,
   ELECTRON_ERR_ABORTED,
   ELECTRON_ERR_CONNECTION_REFUSED,
   formatBlockedNavigation,
@@ -470,4 +473,92 @@ test("tracker#392: the app is named Chariox and keeps the data folder people alr
   assert.equal(manifest.productName, "Chariox")
   assert.equal(pinnedUserDataPath("/data", false), "/data/@chariox/desktop")
   assert.equal(pinnedUserDataPath("/data", true), null, "an explicit --user-data-dir wins")
+})
+
+test("Row 2467: Electron native fullscreen bridge allows trusted main frame only and transitions window without user gesture", async () => {
+  const policy = createElectronSecurityPolicy({
+    localOrigin: "http://127.0.0.1:41234",
+    controlPlaneOrigin: "https://chariox.com",
+  })
+
+  // Main frame on trusted local or Cloud origins is authorized.
+  assert.equal(authorizeDesktopFullscreenSender(policy, {
+    isMainFrame: true,
+    senderUrl: "http://127.0.0.1:41234/terminal",
+    topLevelUrl: "http://127.0.0.1:41234/terminal",
+  }), true)
+  assert.equal(authorizeDesktopFullscreenSender(policy, {
+    isMainFrame: true,
+    senderUrl: "https://chariox.com/terminal",
+    topLevelUrl: "https://chariox.com/terminal",
+  }), true)
+
+  // Subframes (including App View srcdoc iframes), sign-in pages, and untrusted origins are always denied.
+  assert.equal(authorizeDesktopFullscreenSender(policy, {
+    isMainFrame: false,
+    senderUrl: "http://127.0.0.1:41234/terminal",
+    topLevelUrl: "http://127.0.0.1:41234/terminal",
+  }), false)
+  assert.equal(authorizeDesktopFullscreenSender(policy, {
+    isMainFrame: false,
+    senderUrl: "about:srcdoc",
+    topLevelUrl: "http://127.0.0.1:41234/terminal",
+  }), false)
+  assert.equal(authorizeDesktopFullscreenSender(policy, {
+    isMainFrame: true,
+    senderUrl: "https://id.workos.com/authorize",
+    topLevelUrl: "https://id.workos.com/authorize",
+  }), false)
+  assert.equal(authorizeDesktopFullscreenSender(policy, {
+    isMainFrame: true,
+    senderUrl: "https://evil.example/",
+    topLevelUrl: "https://chariox.com/terminal",
+  }), false)
+
+  // Window transition resolves asynchronously on enter-full-screen / leave-full-screen without user gesture.
+  let isFs = false
+  let destroyed = false
+  const listeners = new Map<string, Set<() => void>>()
+  const emit = (event: string) => {
+    for (const fn of [...(listeners.get(event) ?? [])]) {
+      listeners.get(event)?.delete(fn)
+      fn()
+    }
+  }
+  const fakeWin = {
+    isDestroyed: () => destroyed,
+    isFullScreen: () => isFs,
+    setFullScreen: (flag: boolean) => {
+      queueMicrotask(() => {
+        isFs = flag
+        emit(flag ? "enter-full-screen" : "leave-full-screen")
+      })
+    },
+    once: (event: "enter-full-screen" | "leave-full-screen" | "closed", fn: () => void) => {
+      if (!listeners.has(event)) listeners.set(event, new Set())
+      listeners.get(event)!.add(fn)
+    },
+    removeListener: (event: "enter-full-screen" | "leave-full-screen" | "closed", fn: () => void) => {
+      listeners.get(event)?.delete(fn)
+    },
+  }
+
+  assert.equal(await applyDesktopFullscreen(fakeWin, true), true)
+  assert.equal(isFs, true)
+  // Idempotent when already in requested state.
+  assert.equal(await applyDesktopFullscreen(fakeWin, true), true)
+  assert.equal(await applyDesktopFullscreen(fakeWin, false), false)
+  assert.equal(isFs, false)
+
+  // Destroyed window rejects cleanly.
+  destroyed = true
+  await assert.rejects(() => applyDesktopFullscreen(fakeWin, true), /closed/)
+
+  // Preload is copied to dist/ and gates exposure to main frame only with matching IPC channels.
+  const preloadSrc = readFileSync(new URL("./electron-preload.cjs", import.meta.url), "utf8")
+  assert.match(preloadSrc, /process\.isMainFrame/)
+  assert.match(preloadSrc, /__charioxDesktopFullscreen/)
+  assert.ok(preloadSrc.includes(DESKTOP_FULLSCREEN_CHANNELS.get))
+  assert.ok(preloadSrc.includes(DESKTOP_FULLSCREEN_CHANNELS.set))
+  assert.ok(preloadSrc.includes(DESKTOP_FULLSCREEN_CHANNELS.changed))
 })

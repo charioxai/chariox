@@ -68,7 +68,8 @@ impl KernelRuntimeOwnedState {
         caller_user_id: Option<&str>,
         owner: &str,
     ) -> bool {
-        caller_user_id.is_some_and(|caller| self.acts_for_owner(session_id, caller, owner))
+        let room_owner = self.session_store.session_owner_user_id(session_id);
+        self.is_decision_owner_in(room_owner.as_deref(), caller_user_id, owner)
     }
 
     /// `is_decision_owner` for a room owner already read; a kernel-wide decision has no room.
@@ -80,6 +81,9 @@ impl KernelRuntimeOwnedState {
     ) -> bool {
         caller_user_id.is_some_and(|caller| {
             caller == owner
+                || (owner == crate::session::DEFAULT_LOCAL_USER_ID
+                    && room_owner == Some(caller)
+                    && self.config_projection.is_the_kernel_owners_login(caller))
                 || room_owner
                     .is_some_and(|room_owner| self.acts_for_owner_in(room_owner, caller, owner))
         })

@@ -163,7 +163,11 @@ function fixture(initial = []) {
 test('publishes a verified import while leaving unrelated cookies untouched', async () => {
   const unrelated = stored({domain:'other.test', value:'control'});
   const {options,store} = fixture([unrelated]);
-  assert.deepEqual(await applyCookieImport(options), {cookieCount:1, domains:['example.test']});
+  assert.deepEqual(await applyCookieImport(options), {
+    cookieCount:1,
+    domains:['example.test'],
+    results:[{domain:'example.test', status:'imported', cookie_count:1}],
+  });
   const after = await store.read();
   assert.deepEqual(after.find(c => c.domain === 'other.test'), unrelated);
   assert.equal(after.find(c => c.domain === 'example.test').httpOnly, true);
@@ -361,7 +365,11 @@ test('an empty approved import performs no cookie-store reads or writes', async 
   const {options,store,writes} = fixture();
   options.source = [];
   store.read = async () => {throw new Error('must not read unrelated cookies');};
-  assert.deepEqual(await applyCookieImport(options), {cookieCount:0,domains:[]});
+  assert.deepEqual(await applyCookieImport(options), {
+    cookieCount:0,
+    domains:[],
+    results:[{domain:'example.test', status:'no_cookies', cookie_count:0}],
+  });
   assert.equal(writes(),0);
 });
 

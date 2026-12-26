@@ -169,7 +169,7 @@ async function displayCreditOnce(host, stream, command, signal) {
     // The pixels are read only once the page is quiet (the refiner waits for that too); a moving page keys on its serial.
     const quiet=performance.now()-Math.max(compositor.changedAt,host.inputChangedAt.get(tab.tab_id)??-Infinity)>=(stream.refiner.quietNativeMs??0);
     const pixels=viewerPending?(quiet?viewerPixels(sample):`serial:${sample.serial}`):undefined;
-    const binding={source:compositor,document:tab.document_id,policy,epoch,serial:sample.serial,...(viewerPending?{pixels}:{}),...((stream.previousDensity??stream.device_scale_factor)!==stream.device_scale_factor?{whole:true}:{}),scale:stream.device_scale_factor,native:compositor.attested===true&&Boolean(sample.raw),sample,repairLimit:exactPatchLimit(stream.bitrate),encoder:stream.encoder.nativeSession,nativeDelivered:stream.encoder.nativeDeliveredRevision};
+    const binding={source:compositor,document:tab.document_id,policy,epoch,serial:sample.serial,...(typeof stream.regionCropRevision==='function'?{cropRevision:stream.regionCropRevision()}:{}),...(viewerPending?{pixels}:{}),...((stream.previousDensity??stream.device_scale_factor)!==stream.device_scale_factor?{whole:true}:{}),scale:stream.device_scale_factor,native:compositor.attested===true&&Boolean(sample.raw),sample,repairLimit:exactPatchLimit(stream.bitrate),encoder:stream.encoder.nativeSession,nativeDelivered:stream.encoder.nativeDeliveredRevision};
     // Always run the deadline/epoch-aware verifier before unchanged reuse.
     // A lossy JPEG fingerprint cannot rule out fine native RGB damage.
     // Row 341 (A): for a viewer above the page's density a page-density exact canvas is not final; the still at the
@@ -213,12 +213,12 @@ async function displayCreditOnce(host, stream, command, signal) {
     else if(encoded){source={...encoded,generation:host.generation};}
     // Row 341 (A): a viewer-density still answers the page's current pixels (the refiner matched them), so it carries the
     // current frame serial for delivery's fences.
-    else if(exact&&stream.previous){
+    else if(exact&&stream.previous&&!(stream.exact&&!stream.repair&&stream.deliveredExact===exact)){
       if(exact.crop_revision!==undefined&&typeof stream.regionCropRevision==='function'&&exact.crop_revision!==stream.regionCropRevision()){
         stream.refiner?.invalidate();
         return {generation:host.generation,frame_sent:false,display_frame:null};
       }
-      source={...exact,...(exact.viewer_density?{refinement_serial:sample.serial}:{}),generation:host.generation};
+      source={...exact,refinerExact:exact,...(exact.viewer_density?{refinement_serial:sample.serial}:{}),generation:host.generation};
     }
     // The viewer already backs off empty credits. A second delay while
     // holding the capture gate adds latency to every pipelined slot.
