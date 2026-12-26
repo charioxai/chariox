@@ -358,30 +358,32 @@ export class MailActions {
     for (const acc of accounts) {
       const email = String(acc.email ?? '').trim();
       if (!email || typeof this.contacts.lookup !== 'function') continue;
+      const emailKey = email.toLowerCase();
       try {
         const matches = (await this.contacts.lookup({ email })) ?? [];
         const meMatch = matches.find((p) => p?.isMe) ?? matches[0];
         const safe = sanitizeSenderDisplayName(meMatch?.name, email);
         if (safe) {
-          this.contactSenderNamesByEmail.set(email.toLowerCase(), safe);
+          this.contactSenderNamesByEmail.set(emailKey, safe);
           if (meMatch?.isMe && !foundMyCard) foundMyCard = safe;
+        } else {
+          this.contactSenderNamesByEmail.delete(emailKey);
         }
       } catch (err) {
         this.log?.write('debug', 'contacts sender lookup failed', JSON.stringify({ code: err?.code ?? 'UNKNOWN' }));
       }
     }
-    if (!foundMyCard && typeof this.contacts.search === 'function') {
+    if (foundMyCard) {
+      this.ownerContactName = foundMyCard;
+    } else if (typeof this.contacts.search === 'function') {
       try {
         const people = (await this.contacts.search('', 50)) ?? [];
         const myCard = people.find((p) => p?.isMe);
         const safe = sanitizeSenderDisplayName(myCard?.name, '');
-        if (safe) foundMyCard = safe;
+        this.ownerContactName = safe;
       } catch (err) {
         this.log?.write('debug', 'contacts owner search failed', JSON.stringify({ code: err?.code ?? 'UNKNOWN' }));
       }
-    }
-    if (foundMyCard) {
-      this.ownerContactName = foundMyCard;
     }
   }
 

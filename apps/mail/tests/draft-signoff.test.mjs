@@ -190,3 +190,57 @@ test('Row 2552: mailAccounts and mailDraft resolve senderName from identity, dis
   });
   assert.equal(humanAutosave.sendSnapshot.textBody, 'Hola Alex,\n\nUn abrazo,');
 });
+
+test('Row 2552: deleting or clearing Contacts My Card clears cached senderName on next refresh', async (t) => {
+  const db = makeTempDb(t);
+  let myCardPresent = true;
+  const contacts = {
+    async lookup({ email }) {
+      if (myCardPresent && email === 'oauth@example.test') {
+        return [{ id: 'me-1', name: 'Elena Vance', emails: [{ address: 'oauth@example.test' }], phones: [], isMe: true }];
+      }
+      return [];
+    },
+    async search() {
+      return myCardPresent
+        ? [{ id: 'me-1', name: 'Elena Vance', emails: [{ address: 'oauth@example.test' }], phones: [], isMe: true }]
+        : [];
+    },
+  };
+  const actions = new MailActions({ db, sync: {}, outbox: {}, uiActions: [], contacts });
+  await actions.mailAccountRegister({
+    id: 'acc-oauth',
+    email: 'oauth@example.test',
+    displayName: 'Gmail / Google Workspace',
+    vaultAccountLabel: 'elena-oauth',
+    providerId: 'google',
+    authKind: 'oauth2',
+    imap: { host: 'imap.example.test', port: 993, tls: true },
+    smtp: { host: 'smtp.example.test', port: 465, tls: true },
+  });
+
+  // First refresh sees My Card -> senderName populated and draft signed.
+  await actions.refreshOwnerSenderNames('acc-oauth');
+  assert.equal(actions.mailAccounts().accounts[0].senderName, 'Elena Vance');
+  const signed = actions.mailDraft({
+    accountId: 'acc-oauth',
+    to: ['alex@example.test'],
+    subject: 'Dinner',
+    textBody: 'Hi Alex,\n\nDinner Saturday?\n\nBest regards,',
+  });
+  assert.equal(signed.sendSnapshot.from, 'Elena Vance <oauth@example.test>');
+  assert.equal(signed.sendSnapshot.textBody, 'Hi Alex,\n\nDinner Saturday?\n\nBest regards,\nElena Vance');
+
+  // After My Card is deleted, the next refresh clears cached sender names and drafts use unknown-name fallback.
+  myCardPresent = false;
+  await actions.refreshOwnerSenderNames('acc-oauth');
+  assert.equal(actions.mailAccounts().accounts[0].senderName, '');
+  const unsigned = actions.mailDraft({
+    accountId: 'acc-oauth',
+    to: ['alex@example.test'],
+    subject: 'Dinner',
+    textBody: 'Hi Alex,\n\nDinner Saturday?\n\nBest regards,',
+  });
+  assert.equal(unsigned.sendSnapshot.from, 'oauth@example.test');
+  assert.equal(unsigned.sendSnapshot.textBody, 'Hi Alex,\n\nDinner Saturday?');
+});
