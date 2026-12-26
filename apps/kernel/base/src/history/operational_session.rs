@@ -925,21 +925,26 @@ impl OperationalHistoryStore {
         };
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
-            .prepare(
+            .prepare(if after_sequence.is_some() {
                 "SELECT event_json FROM history_events
                  WHERE session_id = ?1
                    AND agent_id = ?2
-                   AND (?3 IS NULL OR sequence > ?3)
-                 ORDER BY sequence DESC",
-            )
+                   AND sequence > ?3
+                 ORDER BY sequence DESC"
+            } else {
+                "SELECT event_json FROM history_events
+                 WHERE session_id = ?1
+                   AND agent_id = ?2
+                 ORDER BY sequence DESC"
+            })
             .map_err(failed("prepare newest operational history load"))?;
-        let mut rows = statement
-            .query(params![
-                session_id,
-                agent_id,
-                after_sequence.map(|sequence| sequence as i64)
-            ])
-            .map_err(failed("load newest operational history events"))?;
+        let mut rows = match after_sequence {
+            Some(after_sequence) => {
+                statement.query(params![session_id, agent_id, after_sequence as i64])
+            }
+            None => statement.query(params![session_id, agent_id]),
+        }
+        .map_err(failed("load newest operational history events"))?;
         let (mut events, mut bytes) = (Vec::new(), 0);
         while let Some(row) = rows
             .next()

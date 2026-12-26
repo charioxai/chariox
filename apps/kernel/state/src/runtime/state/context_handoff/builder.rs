@@ -109,6 +109,14 @@ pub fn load_agent_conversation_after_sequence(
 }
 
 impl AgentConversation {
+    /// Exclusive lower sequence bound when this conversation carries only missed
+    /// turns after a resumed native session's latest answer.
+    pub fn history_after_sequence(&self) -> Option<u64> {
+        self.history_source
+            .as_ref()
+            .and_then(|(_, after, _)| *after)
+    }
+
     /// Protect raw source events before any clipping; preserve the capture boundary.
     pub fn rebuild_under_current_policy(
         &self,

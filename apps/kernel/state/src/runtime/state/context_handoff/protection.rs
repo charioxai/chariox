@@ -33,13 +33,23 @@ impl super::super::KernelRuntimeOwnedState {
             // no events and reads again): only the session facts can have changed.
             self.add_session_facts(session_id, agent_id, prompt_id, &mut handoff.conversation);
         } else if handoff.derived {
-            handoff.conversation = load_agent_conversation(
-                &self.operational_history_store,
-                session_id,
-                agent_id,
-                Some(prompt_id),
-                protection,
-            )?;
+            handoff.conversation = match handoff.conversation.history_after_sequence() {
+                Some(after_sequence) => load_agent_conversation_after_sequence(
+                    &self.operational_history_store,
+                    session_id,
+                    agent_id,
+                    after_sequence,
+                    Some(prompt_id),
+                    protection,
+                )?,
+                None => load_agent_conversation(
+                    &self.operational_history_store,
+                    session_id,
+                    agent_id,
+                    Some(prompt_id),
+                    protection,
+                )?,
+            };
             self.add_session_facts(session_id, agent_id, prompt_id, &mut handoff.conversation);
         } else if policy_changed {
             // Fork/substitute snapshots keep their source agent and capture boundary.
