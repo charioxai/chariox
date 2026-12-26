@@ -76,7 +76,9 @@ impl RoomEnvironmentRegistry {
             .get_mut(session_id)
             .expect("Room Environment must exist after creation");
         match environment.snapshot().lifecycle {
-            EnvironmentLifecycle::Stopped => environment.start_runtime()?,
+            EnvironmentLifecycle::Stopped | EnvironmentLifecycle::Failed => {
+                environment.start_runtime()?
+            }
             // A degraded Room can retain a running browser after kernel restart.
             // Controller startup reconciles its health without losing Tabs or
             // invalidating the restart fence a second time.
