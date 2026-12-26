@@ -454,7 +454,7 @@ test("Recents keeps unsaved numbers out of the address book and does not dial on
 })
 
 for (const [reason, message] of [
-  ["dropped", "The call did not go through. The operator ended it. Check the SIM's credit or try again."],
+  ["dropped", "The call did not go through. Check mobile service or the number and try again."],
   ["remote_ended", "The call ended before it connected. Check the number and try again."],
 ] as const) {
   test(`Phone explains an outgoing attempt that ended before answer (${reason}) and allows retry`, async t => {
@@ -2040,6 +2040,7 @@ test("row 2542: outgoing agent call ended by operator before answer shows PhoneW
     ...agentCall,
     state: "ended",
     end_reason: "dropped",
+    end_cause: "credit_or_barred",
     ended_at_ms: 12_000,
   }
   client.openCalls = []
@@ -2099,9 +2100,85 @@ test("row 2542: outgoing agent call ended by operator before answer shows PhoneW
   })
   assert.equal(
     inCallHost.querySelector("[data-call-status-line]")?.textContent,
-    "The call did not go through. The operator ended it.",
+    "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
     "PhoneInCall must distinguish operator termination from generic Call ended",
   )
+})
+
+test("row 2542: busy, declined, busy_or_refused, and network causes render their own plain words without claiming credit", async t => {
+  for (const spec of [
+    {
+      cause: "busy" as const,
+      end_reason: "remote_ended",
+      listLabel: "Outgoing · Line busy",
+      sentence: "The line is busy.",
+    },
+    {
+      cause: "declined" as const,
+      end_reason: "declined",
+      listLabel: "Outgoing · Declined",
+      sentence: "The call was declined.",
+    },
+    {
+      cause: "busy_or_refused" as const,
+      end_reason: "remote_ended",
+      listLabel: "Outgoing · Busy or refused",
+      sentence: "The call did not go through. The line was busy or the call was refused.",
+    },
+    {
+      cause: "network" as const,
+      end_reason: "dropped",
+      listLabel: "Outgoing · Call failed",
+      sentence: "The call did not go through. Check mobile service or the number and try again.",
+    },
+  ]) {
+    const client = new FakePhoneClient()
+    const store = createDataStore({ principal: "person", persistence: null })
+    const outCall: CallSnapshot = {
+      call_id: `call-2542-${spec.cause}`,
+      direction: "outbound",
+      number: "+14155550130",
+      state: "ringing_out",
+      handler: { kind: "person" },
+      voice_mode: "none",
+      muted: false,
+      speaker: false,
+      started_at_ms: 10_000,
+      missed: false,
+    }
+    client.openCalls = [outCall]
+    client.historyCalls = []
+    const { host, click } = await mountPhone(t, client, 52_000, store)
+    const ended: CallSnapshot = {
+      ...outCall,
+      state: "ended",
+      end_reason: spec.end_reason,
+      end_cause: spec.cause,
+      ended_at_ms: 12_000,
+    }
+    client.openCalls = []
+    client.historyCalls.unshift(ended)
+    await act(async () => {
+      store.put(phoneStatusResource, phoneKernel.id, undefined, await client.status())
+    })
+    await settle()
+
+    const banner = host.querySelector("[data-phone-error] .phone-error-text")?.textContent ?? ""
+    assert.equal(banner, spec.sentence, `${spec.cause} banner`)
+    assert.ok(!banner.toLowerCase().includes("credit"), `${spec.cause} banner must not mention credit`)
+    assert.ok(!banner.toLowerCase().includes("operator"), `${spec.cause} banner must not mention operator`)
+
+    await click("[data-phone-tab='recents']")
+    await settle()
+    assert.equal(host.querySelector("[data-phone-error]"), null, `${spec.cause} banner clears on Calls`)
+    const rowSub = host.querySelector(`[data-call-log-entry='call-2542-${spec.cause}'] .phone-row-sub`)?.textContent ?? ""
+    assert.ok(rowSub.includes(spec.listLabel), `${spec.cause} list label got: ${rowSub}`)
+
+    await click(`[data-call-log-entry='call-2542-${spec.cause}'] [data-action='phone-recent-info']`)
+    await settle()
+    assert.equal(host.querySelector("[data-phone-error]"), null, `${spec.cause} detail must not duplicate banner`)
+    assert.equal(host.querySelector("[data-call-detail-end-reason]")?.textContent, spec.sentence)
+  }
 })
 
 test("row 2542: operator-ended banner stays only where dialled and clears when opening Calls or detail", async t => {
@@ -2127,6 +2204,7 @@ test("row 2542: operator-ended banner stays only where dialled and clears when o
     ...outCall,
     state: "ended",
     end_reason: "dropped",
+    end_cause: "credit_or_barred",
     ended_at_ms: 12_000,
   }
   client.openCalls = []

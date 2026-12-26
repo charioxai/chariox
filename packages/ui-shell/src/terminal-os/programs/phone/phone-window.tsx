@@ -9,6 +9,7 @@ import { memo, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   callHandOverUnavailable,
+  describeCallEndCause,
   type CallSnapshot,
   type KernelContactsClient,
   type KernelId,
@@ -112,15 +113,14 @@ export function audioRouteFailureMessage(
   return actual ? (actual.muted ? "Microphone didn’t switch. Still muted." : "Microphone didn’t switch. Still live.") : "Microphone didn’t switch."
 }
 
-const OPERATOR_ENDED_NOTICE = "The call did not go through. The operator ended it. Check the SIM's credit or try again."
-
 function connectionFailure(call: CallSnapshot | undefined): string | null {
   if (call?.state !== "ended" || call.direction !== "outbound" || call.answered_at_ms !== undefined) return null
-  switch (call.end_reason) {
-    case "dropped": return OPERATOR_ENDED_NOTICE
-    case "remote_ended": return "The call ended before it connected. Check the number and try again."
-    default: return null
+  const described = describeCallEndCause(call)
+  if (described) return described.banner
+  if (call.end_reason === "remote_ended") {
+    return "The call ended before it connected. Check the number and try again."
   }
+  return null
 }
 
 export const PhoneWindow = memo(function PhoneWindow({

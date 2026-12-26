@@ -1825,17 +1825,66 @@ fn row_2542_parse_all_call_status_indication_preserves_call_end_reason_tlv() {
         vec![(2, QmiVoiceCallEndReason::NO_FUNDS)]
     );
 
-    assert!(QmiVoiceCallEndReason::NO_FUNDS.is_operator_or_network_failure());
-    assert!(QmiVoiceCallEndReason::OPERATOR_DETERMINED_BARRING.is_operator_or_network_failure());
-    assert!(QmiVoiceCallEndReason::CALL_BARRED.is_operator_or_network_failure());
-    assert!(QmiVoiceCallEndReason::USER_BUSY.is_operator_or_network_failure());
-    assert!(QmiVoiceCallEndReason::CALL_REJECTED.is_operator_or_network_failure());
-    assert!(QmiVoiceCallEndReason::NETWORK_END.is_operator_or_network_failure());
+    use crate::local::CallEndCause;
+
+    // Credit / barring / network rejection reasons -> CreditOrBarred.
+    for credit_reason in [
+        QmiVoiceCallEndReason::NO_FUNDS,
+        QmiVoiceCallEndReason::OPERATOR_DETERMINED_BARRING,
+        QmiVoiceCallEndReason::CALL_BARRED,
+        QmiVoiceCallEndReason::REJECTED_BY_NETWORK,
+        QmiVoiceCallEndReason::NETWORK_END,
+        QmiVoiceCallEndReason::ACM_LIMIT_EXCEEDED,
+        QmiVoiceCallEndReason::SIP_403_FORBIDDEN,
+    ] {
+        assert_eq!(
+            credit_reason.outgoing_pre_answer_cause(),
+            Some(CallEndCause::CreditOrBarred),
+            "{credit_reason:?}"
+        );
+    }
+
+    // Busy and user-declined reasons MUST NOT claim operator termination or SIM credit.
+    assert_eq!(
+        QmiVoiceCallEndReason::USER_BUSY.outgoing_pre_answer_cause(),
+        Some(CallEndCause::Busy)
+    );
+    for declined_reason in [
+        QmiVoiceCallEndReason::REJECTED_BY_USER,
+        QmiVoiceCallEndReason::CALL_REJECTED,
+        QmiVoiceCallEndReason::INCOMING_REJECTED,
+    ] {
+        assert_eq!(
+            declined_reason.outgoing_pre_answer_cause(),
+            Some(CallEndCause::Declined),
+            "{declined_reason:?}"
+        );
+    }
+
+    // Non-credit network failures -> Network (never credit).
+    for net_reason in [
+        QmiVoiceCallEndReason::NO_SERVICE,
+        QmiVoiceCallEndReason::TEMPORARY_FAILURE,
+        QmiVoiceCallEndReason::UNASSIGNED_NUMBER,
+        QmiVoiceCallEndReason::OFFLINE,
+    ] {
+        assert_eq!(
+            net_reason.outgoing_pre_answer_cause(),
+            Some(CallEndCause::Network),
+            "{net_reason:?}"
+        );
+    }
 
     assert!(QmiVoiceCallEndReason::NO_USER_RESPONDING.is_no_answer());
     assert!(QmiVoiceCallEndReason::USER_ALERTING_NO_ANSWER.is_no_answer());
-    assert!(!QmiVoiceCallEndReason::NO_USER_RESPONDING.is_operator_or_network_failure());
-    assert!(!QmiVoiceCallEndReason::NORMAL_CALL_CLEARING.is_operator_or_network_failure());
+    assert_eq!(
+        QmiVoiceCallEndReason::NO_USER_RESPONDING.outgoing_pre_answer_cause(),
+        Some(CallEndCause::NoAnswer)
+    );
+    assert_eq!(
+        QmiVoiceCallEndReason::NORMAL_CALL_CLEARING.outgoing_pre_answer_cause(),
+        None
+    );
 }
 
 #[tokio::test]

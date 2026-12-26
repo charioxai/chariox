@@ -621,7 +621,7 @@ mod tests {
 
         use super::super::modem::ModemBackend as _;
         use super::super::CallService;
-        use crate::local::{CallActor, CallEndReason, CallState};
+        use crate::local::{CallActor, CallEndCause, CallEndReason, CallState};
 
         let dir = crate::test_temp_dir::TestTempDir::new("calls-watcher-inflight-reason");
         let service = CallService::with_test_modem(dir.path().to_path_buf());
@@ -741,9 +741,14 @@ mod tests {
         assert_eq!(
             changed[0].state,
             CallState::Ended {
-                reason: CallEndReason::Dropped
+                reason: CallEndReason::RemoteEnded
             },
-            "termination reason recorded during in-flight reconcile must classify fast-deleted RingingOut call as Dropped"
+            "termination reason recorded during in-flight reconcile must classify fast-deleted RingingOut RefusedOrBusy call as RemoteEnded"
+        );
+        assert_eq!(
+            changed[0].end_cause,
+            Some(CallEndCause::BusyOrRefused),
+            "termination reason recorded during in-flight reconcile must preserve BusyOrRefused end_cause"
         );
     }
 }

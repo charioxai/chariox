@@ -1769,6 +1769,7 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
                     },
                     agent_unavailable: None,
                     text_locked: None,
+                    end_cause: None,
                 },
                 lines: vec![crate::local::CallTranscriptLine {
                     seq: 1,

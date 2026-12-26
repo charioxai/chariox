@@ -2709,6 +2709,7 @@ mod card_copy_tests {
             },
             agent_unavailable: None,
             text_locked: None,
+            end_cause: None,
         };
         let binding = AgentBinding {
             owner_id: "owner-1".into(),
@@ -2779,6 +2780,7 @@ mod card_copy_tests {
             },
             agent_unavailable: None,
             text_locked: None,
+            end_cause: None,
         };
         let binding = AgentBinding {
             owner_id: "owner-1".into(),

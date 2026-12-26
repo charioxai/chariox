@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { CallTranscript } from "./call-transcript.js"
 import { memo, useEffect, useRef, useState } from "react"
-import { type CallAgentUnavailable, type CallSnapshot, type CallTranscriptLine, type KernelId } from "@chariox/terminal-domain"
+import { describeCallEndCause, type CallAgentUnavailable, type CallSnapshot, type CallTranscriptLine, type KernelId } from "@chariox/terminal-domain"
 import { formatCallDuration } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
@@ -18,8 +18,9 @@ function stateLine(call: CallSnapshot, nowMs: number): string {
   if (call.state === "dialing") return "Calling…"
   if (call.state === "ringing_out") return "Ringing…"
   if (call.state === "ended") {
-    if (call.direction === "outbound" && call.answered_at_ms === undefined && call.end_reason === "dropped") {
-      return "The call did not go through. The operator ended it."
+    const described = describeCallEndCause(call)
+    if (described && call.end_cause !== "no_answer") {
+      return described.detail
     }
     return "Call ended"
   }

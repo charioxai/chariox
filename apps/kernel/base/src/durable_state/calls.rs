@@ -465,6 +465,7 @@ mod tests {
             },
             agent_unavailable: None,
             text_locked: None,
+            end_cause: None,
         }
     }
 

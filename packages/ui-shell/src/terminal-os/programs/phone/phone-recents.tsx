@@ -3,7 +3,7 @@
 import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { ActionButton } from "../../../design-system/ActionButton.js"
 import { memo, useState } from "react"
-import { type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
+import { describeCallEndCause, type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
 import { formatCallDuration, formatDialNumber, matchContactForNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
 import { formatRecentTimestamp } from "../../recent-timestamp.js"
@@ -23,8 +23,9 @@ function callLabel(call: CallSnapshot): string {
   if (call.answered_at_ms !== undefined && call.ended_at_ms !== undefined) {
     return `${dir} · ${formatCallDuration(call.answered_at_ms, call.ended_at_ms)}`
   }
-  if (call.direction === "outbound" && call.answered_at_ms === undefined && call.end_reason === "dropped") {
-    return "Outgoing · Ended by operator"
+  const described = describeCallEndCause(call)
+  if (described && call.end_cause !== "no_answer") {
+    return `Outgoing · ${described.listLabel}`
   }
   return dir
 }
@@ -230,11 +231,14 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
         <small className="phone-row-meta">{callLabel(entry)} · {formatRecentCallTimestamp(entry.started_at_ms, nowMs ?? Date.now())}</small>
         {handlerText ? <small className="phone-row-meta" data-call-detail-handler>{handlerText}</small> : null}
       </div>
-      {entry.direction === "outbound" && entry.answered_at_ms === undefined && entry.end_reason === "dropped" ? (
-        <div className="phone-detail-card" data-call-detail-end-reason>
-          <p className="phone-detail-text">The call did not go through. The operator ended it. Check the SIM's credit or try again.</p>
-        </div>
-      ) : null}
+      {(() => {
+        const described = describeCallEndCause(entry)
+        return described && entry.end_cause !== "no_answer" ? (
+          <div className="phone-detail-card" data-call-detail-end-reason>
+            <p className="phone-detail-text">{described.detail}</p>
+          </div>
+        ) : null
+      })()}
       <CallVoiceFallbackBanner voiceFallback={voiceFallback} onOpenVoiceSettings={onOpenVoiceSettings} />
       {summary || instruction ? (
         <div className="phone-detail-card">
