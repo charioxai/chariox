@@ -25,7 +25,12 @@ pub use catalog::{
 };
 pub use defaults::OpenCodeConfiguredDefaults;
 pub use event_subscription::OpenCodeEventSubscription;
-pub use events::{OpenCodeEvent, OpenCodePermissionRequest};
+#[cfg(any(test, feature = "test-support"))]
+pub use events::OpenCodeQuestionOption;
+pub use events::{
+    OpenCodeEvent, OpenCodePermissionRequest, OpenCodeQuestionFieldType, OpenCodeQuestionInfo,
+    OpenCodeQuestionRequest,
+};
 pub use message::{
     OpenCodeMessage, OpenCodeMessageCacheTokens, OpenCodeMessageInfo, OpenCodeMessageTime,
     OpenCodeMessageTokens, OpenCodePart, OpenCodePartTime, OpenCodeSelectedModel,

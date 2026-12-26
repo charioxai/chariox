@@ -301,6 +301,7 @@ impl KernelRuntimeState {
                                         .into(),
                                 ),
                                 withdrawn: false,
+                                files: Vec::new(),
                             }
                         }
                         Err(error) => {
@@ -317,6 +318,7 @@ impl KernelRuntimeState {
                         choice_id: resolution.choice_id,
                         reply: resolution.reply,
                         withdrawn: false,
+                        files: Vec::new(),
                     }
                 };
                 if resolution.status
@@ -1101,6 +1103,7 @@ impl KernelRuntimeState {
                             .into(),
                     ),
                     withdrawn: false,
+                    files: Vec::new(),
                 }
             }
             Err(error) => {

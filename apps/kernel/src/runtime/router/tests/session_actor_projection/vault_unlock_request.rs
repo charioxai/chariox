@@ -237,6 +237,7 @@ impl Fixture {
                 custom_reply: reply.map(str::to_owned),
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             });
         self.send(answer).await.unwrap();
     }
@@ -1010,6 +1011,7 @@ async fn a_member_cannot_answer_the_passphrase_change_prompt() {
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
     let member = caller_of(
         Some(KernelConnectionClass::Terminal),

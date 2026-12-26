@@ -392,6 +392,7 @@ fn opencode_read_only_permission_rules() -> serde_json::Value {
         { "permission": "glob", "pattern": "*", "action": "allow" },
         { "permission": "grep", "pattern": "*", "action": "allow" },
         { "permission": "list", "pattern": "*", "action": "allow" },
+        { "permission": "question", "pattern": "*", "action": "allow" },
         {
             "permission": "edit",
             "pattern": "*",

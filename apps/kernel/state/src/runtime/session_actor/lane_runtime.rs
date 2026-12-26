@@ -572,6 +572,7 @@ mod tests {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             });
         let query = LocalDaemonRequest::GetRoomEnvironmentState(GetRoomEnvironmentStateRequest {
             session_id: "session-1".to_string(),

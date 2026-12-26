@@ -269,6 +269,7 @@ async fn a_card_answered_in_another_client_closes_the_terminal_dialog_within_two
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     let command = KernelCommand::from_local_request("web", None, None, &request);
     terminal
@@ -577,6 +578,7 @@ async fn an_external_answer_cancels_the_dialog_on_the_get_that_offered_it() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     let command = KernelCommand::from_local_request("web", None, None, &request);
     terminal
@@ -671,6 +673,7 @@ async fn a_stale_replacement_get_never_reopens_a_card_answered_in_another_client
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     let command = KernelCommand::from_local_request("web", None, None, &request);
     terminal
@@ -727,6 +730,7 @@ async fn a_replacement_get_refreshes_after_its_owner_disconnects_before_observin
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     let command = KernelCommand::from_local_request("web", None, None, &request);
     terminal

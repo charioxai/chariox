@@ -221,6 +221,7 @@ fn tap(harness: &LocalRouterTestHarness, scope: &str, card: &RuntimeInteraction,
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             client("phone"),
         )
@@ -817,6 +818,7 @@ fn ringing_card_info_log_traces_the_winning_choice_and_external_closures_without
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             });
             let mut caller = client("private-client-id");
             if action == "decline" {
@@ -1055,6 +1057,7 @@ fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_a
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             client("phone"),
         )
@@ -1582,6 +1585,7 @@ fn row_1289_ringing_card_decline_failure_reraises_card_with_guidance_instead_of_
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             client("phone"),
         )
@@ -1616,6 +1620,7 @@ fn row_1289_ringing_card_decline_failure_reraises_card_with_guidance_instead_of_
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             client("phone"),
         )

@@ -538,6 +538,7 @@ async fn user_app_view_detached_decision_uses_the_sessionless_reply_contract() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     assert!(request(&router, "bob", reply.clone()).await.is_err());
     let mut host = remote_command_for_request(&reply, Some("alice"));

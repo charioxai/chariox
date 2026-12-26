@@ -906,6 +906,7 @@ fn an_owners_agent_lists_cards_and_follows_other_rooms_as_its_run() {
                             custom_reply: None,
                             passkey: None,
                             passkey_remember_minutes: None,
+                            files: None,
                         },
                     );
                     let refused = router
@@ -924,6 +925,7 @@ fn an_owners_agent_lists_cards_and_follows_other_rooms_as_its_run() {
                             custom_reply: None,
                             passkey: None,
                             passkey_remember_minutes: None,
+                            files: None,
                         },
                     );
                     router

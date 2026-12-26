@@ -418,6 +418,7 @@ while IFS= read -r line; do :; done
                     custom_reply: Some(value.into()),
                     passkey: None,
                     passkey_remember_minutes: None,
+                    files: None,
                 },
             ))
             .unwrap()

@@ -311,13 +311,17 @@ pub fn answer_payload(card: &str, resolution: Resolution) -> serde_json::Value {
                 }
                 (status, _) => format!("Card {card} closed without an answer ({status})."),
             };
-            serde_json::json!({
+            let mut payload = serde_json::json!({
                 "interaction_id": card,
                 "status": status,
                 "choice_id": resolution.choice_id,
                 "reply": resolution.reply,
                 "message": message,
-            })
+            });
+            if !resolution.files.is_empty() {
+                payload["files"] = serde_json::to_value(&resolution.files).unwrap_or_default();
+            }
+            payload
         }
         Err(_) => serde_json::json!({
             "interaction_id": card,

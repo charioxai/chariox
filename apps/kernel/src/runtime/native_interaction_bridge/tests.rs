@@ -64,6 +64,7 @@ fn answered_decision(settled_ago: u64) -> ForwardedDecision {
             choice_id: Some("allow".into()),
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         })));
     ForwardedDecision {
         interaction: interaction(Some(300)),

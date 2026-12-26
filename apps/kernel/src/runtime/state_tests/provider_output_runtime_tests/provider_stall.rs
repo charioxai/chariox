@@ -516,6 +516,7 @@ async fn row931_granted_external_agent_answers_provider_stall_and_keeps_human_on
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         })
     };
     let on_behalf_of = OnBehalfOf {
@@ -811,6 +812,7 @@ async fn row931_owners_reach_agent_answers_provider_stall_decision() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     assert!(
         !fam.runtime.reach_answer_person_only(&stall_answer),
@@ -860,6 +862,7 @@ async fn row931_owners_reach_agent_answers_provider_stall_decision() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     assert!(fam.runtime.reach_answer_person_only(&secret_answer));
     let refused = fam
@@ -1270,6 +1273,7 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     let request = crate::local::LocalDaemonRequest::RespondToInteraction(answer.clone());
 
@@ -1369,6 +1373,7 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     let critical_request =
         crate::local::LocalDaemonRequest::RespondToInteraction(critical_answer.clone());

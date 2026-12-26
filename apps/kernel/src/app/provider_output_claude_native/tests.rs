@@ -74,6 +74,7 @@ impl ProviderNativeInteractionBridge for RecordingPermissionBridge {
             choice_id: Some("allow_once".to_string()),
             reply: Some("allow".to_string()),
             withdrawn: false,
+            files: Vec::new(),
         })
     }
 }
@@ -3955,6 +3956,7 @@ impl ProviderNativeInteractionBridge for RefusedPermissionBridge {
             choice_id: None,
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         })
     }
 }

@@ -243,3 +243,50 @@ test("on the phone an App's questions are sheets, one after the other, and closi
   assert.deepEqual(sent.slice(1), [{ AcceptAppHostAction: { session_id: "", operation_id: "op-copy" } }])
   assert.equal(opened.length, 0)
 })
+
+test("row 2409: agent file-request Question card renders Choose file and answers with sanitized RespondToInteraction.files", async t => {
+  const { InteractionCards } = await import("./interaction-cards.js")
+  const answered: { choiceId: string; reply?: string; files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[] }[] = []
+  const interaction = {
+    cardType: "Question",
+    id: "interaction-file-2409",
+    agentId: "agent-1",
+    shownInAgentId: "agent-1",
+    askerName: "opencode-1",
+    kind: "choice" as const,
+    level: "info" as const,
+    title: "Share report",
+    message: "Choose a .txt file to send.",
+    requestedAtMs: Date.now(),
+    choices: [
+      { id: "files", label: "Choose file", style: "primary" as const, requiresPasskey: false, unlock: null },
+      { id: "cancel", label: "Cancel", style: "secondary" as const, requiresPasskey: false, unlock: null },
+    ],
+    customChoice: { id: "reply", label: "", placeholder: "", minLength: 1, maxLength: null, secret: false },
+    fileRequest: { multiple: false, accept: [".txt"] },
+  }
+  const { host } = await show(t, <InteractionCards roomId="room-1" interactions={[interaction]} actions={{
+    answer: async (_item, choiceId, reply, files) => { answered.push({ choiceId, ...(reply !== undefined ? { reply } : {}), ...(files ? { files } : {}) }) },
+    sudo: async () => {},
+    passkey: () => false,
+  }} />)
+  const previousFileReader = globalThis.FileReader
+  globalThis.FileReader = window.FileReader
+  t.after(() => { globalThis.FileReader = previousFileReader })
+  const chooseBtn = host.querySelector<HTMLButtonElement>("[data-action='choose-files']")
+  assert.ok(chooseBtn, "renders Choose file button for agent file_request card")
+  assert.equal(chooseBtn.textContent, "Choose file")
+  assert.equal(host.querySelector("[data-choice-id='files']"), null, "raw files choice button is replaced by file chooser")
+  const input = host.querySelector<HTMLInputElement>("[data-choose-files-input]")
+  assert.ok(input)
+  assert.equal(input.multiple, false)
+  assert.equal(input.accept, ".txt")
+  const file = new window.File(["row2409-bytes"], "../notes\u0007.txt", { type: "text/plain" })
+  Object.defineProperty(input, "files", { value: [file], configurable: true })
+  await act(async () => { input.dispatchEvent(new window.Event("change", { bubbles: true })); await new Promise(done => setTimeout(done, 40)) })
+  assert.equal(answered.length, 1)
+  assert.equal(answered[0]!.choiceId, "files")
+  assert.equal(answered[0]!.files?.length, 1)
+  assert.equal(answered[0]!.files![0]!.name, "notes.txt")
+  assert.equal(Buffer.from(answered[0]!.files![0]!.contents_base64, "base64").toString("utf8"), "row2409-bytes")
+})

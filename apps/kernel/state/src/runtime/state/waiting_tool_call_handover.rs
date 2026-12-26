@@ -443,6 +443,7 @@ impl KernelRuntimeState {
                             choice_id: None,
                             reply: Some(RESTART_INTERRUPTED_MESSAGE.into()),
                             withdrawn: false,
+                            files: Vec::new(),
                         }
                     }
                     Err(_) => return,

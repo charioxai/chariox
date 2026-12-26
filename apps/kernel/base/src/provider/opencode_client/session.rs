@@ -127,6 +127,26 @@ impl OpenCodeClient {
         self.v2_reply_permission(session_id, permission_id, response)
     }
 
+    pub fn list_questions(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<super::OpenCodeQuestionRequest>, DaemonError> {
+        self.v2_list_questions(session_id)
+    }
+
+    pub fn reply_question(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        answer: &serde_json::Map<String, Value>,
+    ) -> Result<(), DaemonError> {
+        self.v2_reply_question(session_id, form_id, answer)
+    }
+
+    pub fn reject_question(&self, session_id: &str, form_id: &str) -> Result<(), DaemonError> {
+        self.v2_reject_question(session_id, form_id)
+    }
+
     pub fn snapshot(&self, session_id: &str) -> Result<OpenCodeSessionSnapshot, DaemonError> {
         let status = self.session_status(session_id)?;
         let messages = self.recent_messages(session_id)?;

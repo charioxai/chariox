@@ -422,6 +422,7 @@ impl Rig {
             custom_reply: reply.map(str::to_string),
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
         if elsewhere {
             self.harness.dispatch_from_another_machine(request)
@@ -5132,6 +5133,7 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             },
         ))
         .unwrap();

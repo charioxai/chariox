@@ -712,6 +712,7 @@ fn a_post_deadline_workspace_trust_timeout_denies_unless_shutdown_is_in_progress
         choice_id: None,
         reply: None,
         withdrawn: false,
+        files: Vec::new(),
     };
 
     // Case 1: Post-deadline `timed_out` while shutdown is in progress is a withdrawal:

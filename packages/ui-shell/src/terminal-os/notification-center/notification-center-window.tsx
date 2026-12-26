@@ -182,10 +182,10 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     />
   }
   const actions: InteractionActions = {
-    answer: async (interaction, choiceId, reply) => {
+    answer: async (interaction, choiceId, reply, files) => {
       // A path the machine does not take is corrected in its field, so this card waits for the answer instead of leaving at once.
       if (entry.card.roomId === "" && interaction.folderPick && reply !== undefined) return actionsRef.current.nameFolder(entry, choiceId, reply)
-      if (!(await actionsRef.current.answer.run(entry, choiceId, reply))) throw new Error("The machine did not take your answer. Try again.")
+      if (!(await actionsRef.current.answer.run(entry, choiceId, reply, files))) throw new Error("The machine did not take your answer. Try again.")
     },
     ...actionsRef.current.offers(entry),
     sudo: async () => undefined,
