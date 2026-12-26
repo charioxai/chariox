@@ -48,7 +48,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_SEND.into(),
-            description: "Text an E.164 phone number or an existing thread_id. The person sees the recipient and exact text on a Send/Cancel card and nothing goes out before Send, unless the person lets agents text, or /sudo or an auto_reply rule covers it (then it sends at once). Returns approval_requested with the card_id while it waits; your inbox gets sms_send_answered when they answer.".into(),
+            description: "Text an E.164 phone number or an existing thread_id. The person sees the recipient and exact text on a Send/Cancel card and nothing goes out before Send, unless the person lets agents text, or /sudo or an auto_reply rule covers it (then it sends at once). Do not add a closing signature or the owner's name unless the person asked for one. Returns approval_requested with the card_id while it waits; your inbox gets sms_send_answered when they answer.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["to", "body"],
@@ -117,7 +117,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_PROPOSE_REPLY.into(),
-            description: "Draft a cellular SMS reply in a thread and ask the person on a Send/Cancel card, even for a contact with auto_reply. Your inbox gets sms_send_answered when they answer.".into(),
+            description: "Draft a cellular SMS reply in a thread and ask the person on a Send/Cancel card, even for a contact with auto_reply. Do not add a closing signature or the owner's name unless the person asked for one. Your inbox gets sms_send_answered when they answer.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["thread_id", "body"],

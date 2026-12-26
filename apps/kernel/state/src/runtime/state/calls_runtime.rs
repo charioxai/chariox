@@ -1337,10 +1337,7 @@ impl KernelRuntimeState {
     }
 
     fn owner_profile_display_name(&self) -> Option<String> {
-        let config = self.owned.config_projection.snapshot();
-        config.cloud_relay.as_ref().and_then(|profile| {
-            crate::calls::context::sanitize_owner_display_name(&profile.account_slug)
-        })
+        self.owned.owner_profile_display_name()
     }
 
     /// Resolves owner name, own numbers, matched peer, and bounded contacts summary for a call.

@@ -135,11 +135,17 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         hidden_system_context: &str,
     ) -> Result<String, DaemonError> {
-        Ok(crate::agent::with_agent_instructions(
+        let with_instructions = crate::agent::with_agent_instructions(
             self.durable_state_store
                 .agent_instructions(agent_id)?
                 .as_ref(),
             hidden_system_context,
+        );
+        Ok(self.with_assistant_owner_profile_context(
+            agent_id,
+            crate::session::PromptOrigin::Chariox,
+            with_instructions,
+            None,
         ))
     }
 }

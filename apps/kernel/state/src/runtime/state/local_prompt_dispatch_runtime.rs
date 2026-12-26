@@ -844,12 +844,25 @@ impl KernelRuntimeState {
                 message: "provider has no tool-free structured assessment path".into(),
             });
         }
+        let assistant_owner_name = if provider_run.is_assistant()
+            && dispatch.prompt_origin != crate::session::PromptOrigin::CompletionCheck
+        {
+            self.resolve_assistant_owner_display_name().await
+        } else {
+            None
+        };
         let mut hidden_system_context = owned.context_with_agent_release_note(
             &dispatch.agent_id,
             &dispatch.prompt_id,
             dispatch.prompt_origin,
             dispatch.steering,
             owned.delivered_hidden_context(&dispatch.agent_id, &dispatch.hidden_system_context)?,
+        );
+        hidden_system_context = owned.with_assistant_owner_profile_context(
+            &dispatch.agent_id,
+            dispatch.prompt_origin,
+            hidden_system_context,
+            assistant_owner_name,
         );
         if owned.config_projection.snapshot().room_agent_tools
             && !owned
