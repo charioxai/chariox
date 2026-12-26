@@ -1354,36 +1354,13 @@ exit 0
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "current_thread")]
-async fn slice_pending_backup_restore_interruption_rolls_back_on_restart() {
-    crate::test_support::isolated_env_test!();
+async fn seed_pending_backup_restore(root: &Path) -> (DaemonConfig, crate::slice::SliceRecord) {
     use sha2::{Digest as _, Sha256};
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::ExitStatusExt;
 
-    const TEST_NAME: &str =
-        "runtime_transport::tests::slice_pending_backup_restore_interruption_rolls_back_on_restart";
-    const CHILD_ROOT_ENV: &str = "CHARIOX_RESTORE_INTERRUPTION_CHILD_ROOT";
-    if let Some(root) = std::env::var_os(CHILD_ROOT_ENV) {
-        let root = PathBuf::from(root);
-        let config = restore_interruption_config(&root);
-        let result = DaemonApp::bootstrap(config);
-        panic!(
-            "pending-restore child survived its injected recovery SIGKILL: {}",
-            result.is_ok()
-        );
-    }
-
-    let _environment = crate::env_lock::lock();
-    let root = RuntimeTransportTempDir::new("slice-restore-interruption");
-    let bin = root.path().join("bin");
+    let bin = root.join("bin");
     let docker = bin.join("docker");
-    let provisioner = root.path().join("restore-provisioner");
-    let docker_log = root.path().join("docker.log");
-    let provisioner_log = root.path().join("provisioner.log");
-    let interruption_marker = root.path().join("interruption-triggered");
-    let partial_runtime = root.path().join("partial-target-runtime");
-    let recovered_runtime = root.path().join("recovered-rollback-runtime");
+    let provisioner = root.join("restore-provisioner");
     std::fs::create_dir_all(&bin).expect("fixture bin should create");
     for (name, contents) in [
         (
@@ -1398,12 +1375,8 @@ async fn slice_pending_backup_restore_interruption_rolls_back_on_restart() {
             "home-archive-policy.json",
             include_str!("../../slice-linux-docker/home-archive-policy.json"),
         ),
-        (
-            "owned_process_signals.py",
-            include_str!("../../slice-linux-docker/owned_process_signals.py"),
-        ),
     ] {
-        std::fs::write(root.path().join(name), contents)
+        std::fs::write(root.join(name), contents)
             .expect("restore fixture should include its provisioner's archive verifier and policy");
     }
     std::fs::write(
@@ -1462,7 +1435,7 @@ exit 0
     std::fs::set_permissions(&provisioner, std::fs::Permissions::from_mode(0o700))
         .expect("fake provisioner should become executable");
 
-    let config = restore_interruption_config(root.path());
+    let config = restore_interruption_config(root);
     let app = Arc::new(Mutex::new(
         DaemonApp::bootstrap(config.clone()).expect("seed kernel should boot"),
     ));
@@ -1491,7 +1464,7 @@ exit 0
         })
         .await
         .expect("slice seed should persist");
-    let target_dir = root.path().join("target-backup");
+    let target_dir = root.join("target-backup");
     let target_archive = target_dir.join("home.tar.zst");
     let target_manifest = target_dir.join("manifest.json");
     std::fs::create_dir_all(&target_dir).expect("target backup directory should create");
@@ -1522,7 +1495,7 @@ exit 0
     // transaction, not acceptance of a new capture on an unsupported layout.
     // Successful protected capture and post-target-creation interruption remain
     // separate live validation obligations.
-    let rollback_dir = root.path().join("rollback-backup");
+    let rollback_dir = root.join("rollback-backup");
     std::fs::create_dir_all(&rollback_dir).expect("rollback directory should create");
     let rollback_archive = rollback_dir.join("home.tar.zst");
     let rollback_manifest = rollback_dir.join("manifest.json");
@@ -1557,6 +1530,151 @@ exit 0
     drop(runtime);
     drop(router);
     drop(app);
+    (config, slice)
+}
+
+#[cfg(unix)]
+async fn restore_fixture_request(
+    kernel: &Arc<Mutex<DaemonApp>>,
+    request: LocalDaemonRequest,
+) -> Result<crate::local::LocalDaemonResponse, DaemonError> {
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::clone(kernel),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let projection = kernel.lock().await.config_projection_store();
+    crate::runtime::slice_command_executor::execute_slice_request(
+        &router.runtime_state(),
+        &projection,
+        None,
+        &Default::default(),
+        None,
+        request,
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_slice_blocked_by_a_failed_rollback_comes_back_without_a_kernel_restart() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let root = RuntimeTransportTempDir::new("slice-restore-way-back");
+    let (config, slice) = seed_pending_backup_restore(root.path()).await;
+    let _path = RuntimeTransportPathGuard::prepend(root.path().join("bin"));
+    let _root =
+        RuntimeTransportEnvGuard::set("CHARIOX_RESTORE_INTERRUPTION_ROOT", root.path().as_os_str());
+    let _provisioner = RuntimeTransportEnvGuard::set(
+        "CHARIOX_SLICE_DOCKER_PROVISIONER",
+        root.path().join("restore-provisioner").as_os_str(),
+    );
+    std::fs::write(root.path().join("interruption-triggered"), b"").unwrap();
+    let outage = root.path().join("docker-unavailable");
+    std::fs::write(&outage, b"").unwrap();
+    let kernel = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(config).expect("the kernel starts with a blocked slice"),
+    ));
+    let slices = kernel.lock().await.slices().clone();
+    assert_eq!(slices.list_pending_backup_restores().len(), 1);
+    let reference = crate::local::SliceRefRequest {
+        slice_ref: slice.id.clone(),
+        interactive: false,
+    };
+
+    // Blocker still present: Start reports the cause and keeps the pending transaction.
+    let error = restore_fixture_request(&kernel, LocalDaemonRequest::StartSlice(reference.clone()))
+        .await
+        .expect_err("a slice that cannot be rolled back must not start");
+    assert!(
+        error
+            .to_string()
+            .contains("start the slice to try the rollback again")
+            && error.to_string().contains("Docker"),
+        "expected rollback hint and cause: {error}"
+    );
+    assert_eq!(slices.list_pending_backup_restores().len(), 1);
+    let error = restore_fixture_request(&kernel, LocalDaemonRequest::StopSlice(reference))
+        .await
+        .expect_err("other operations stay refused");
+    assert!(
+        error
+            .to_string()
+            .contains("start the slice to roll it back"),
+        "{error}"
+    );
+
+    // Blocker cleared: the same running kernel rolls back without a restart.
+    std::fs::remove_file(&outage).unwrap();
+    let restore = LocalDaemonRequest::RestoreSliceBackup(crate::local::RestoreSliceBackupRequest {
+        slice_ref: slice.id.clone(),
+        backup_ref: "restore-target".to_string(),
+    });
+    let _ = restore_fixture_request(&kernel, restore.clone()).await;
+    assert!(slices.list_pending_backup_restores().is_empty());
+    let image = std::fs::read_to_string(root.path().join("recovered-rollback-runtime")).unwrap();
+    assert_eq!(
+        image.trim(),
+        "chariox-slice-backup:restore-rollback-fixture"
+    );
+    let back = slices.resolve(&slice.id).unwrap();
+    assert_eq!(back.status, crate::slice::SliceStatus::Stopped);
+
+    // A taken host port is refused before restore mutates the slice or journals anything.
+    let log = root.path().join("provisioner.log");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let port = back.local_docker_ports.as_ref().unwrap().relay;
+    let _taken = (0..200)
+        .find_map(|_| {
+            std::net::TcpListener::bind(("127.0.0.1", port))
+                .map_err(|_| std::thread::sleep(Duration::from_millis(10)))
+                .ok()
+        })
+        .expect("the slice's own port should be free");
+    let error = restore_fixture_request(&kernel, restore)
+        .await
+        .expect_err("a restore cannot start its container on a taken port");
+    let error = error.to_string();
+    assert!(
+        error.contains(&port.to_string()) && error.contains("already in use"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), calls);
+    assert!(slices.list_pending_backup_restores().is_empty());
+    assert_eq!(
+        slices.resolve(&slice.id).unwrap().status,
+        crate::slice::SliceStatus::Stopped
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn slice_pending_backup_restore_interruption_rolls_back_on_restart() {
+    crate::test_support::isolated_env_test!();
+    use std::os::unix::process::ExitStatusExt;
+
+    const TEST_NAME: &str =
+        "runtime_transport::tests::slice_pending_backup_restore_interruption_rolls_back_on_restart";
+    const CHILD_ROOT_ENV: &str = "CHARIOX_RESTORE_INTERRUPTION_CHILD_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT_ENV) {
+        let root = PathBuf::from(root);
+        let config = restore_interruption_config(&root);
+        let result = DaemonApp::bootstrap(config);
+        panic!(
+            "pending-restore child survived its injected recovery SIGKILL: {}",
+            result.is_ok()
+        );
+    }
+
+    let _environment = crate::env_lock::lock();
+    let root = RuntimeTransportTempDir::new("slice-restore-interruption");
+    let bin = root.path().join("bin");
+    let provisioner = root.path().join("restore-provisioner");
+    let docker_log = root.path().join("docker.log");
+    let provisioner_log = root.path().join("provisioner.log");
+    let interruption_marker = root.path().join("interruption-triggered");
+    let partial_runtime = root.path().join("partial-target-runtime");
+    let recovered_runtime = root.path().join("recovered-rollback-runtime");
+    let (config, slice) = seed_pending_backup_restore(root.path()).await;
 
     let mut child_path = vec![bin.clone()];
     if let Some(existing) = std::env::var_os("PATH") {
@@ -1635,9 +1753,11 @@ exit 0
         blocked_slice.last_operation_status,
         Some(crate::slice::SliceOperationStatus::Failed),
     );
-    assert!(blocked_slice.last_error.as_deref().is_some_and(
-        |error| error.contains("rollback") && error.contains("restart the kernel to retry")
-    ));
+    assert!(blocked_slice
+        .last_error
+        .as_deref()
+        .is_some_and(|error| error.contains("rollback")
+            && error.contains("start the slice to try the rollback again")));
     assert!(blocked
         .slices()
         .try_begin_operation(&slice.id, "slice.start")

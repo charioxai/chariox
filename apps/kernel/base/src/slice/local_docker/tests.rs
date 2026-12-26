@@ -1201,6 +1201,15 @@ fn backup_restore_rolls_back_failures_and_retains_recovery_artifacts_if_rollback
         .to_string()
         .contains("injected persistent durable-state failure"));
     assert!(error.to_string().contains("automatic rollback also failed"));
+    assert!(
+        error
+            .to_string()
+            .chars()
+            .take(500)
+            .collect::<String>()
+            .contains("start the slice to try the rollback again"),
+        "recovery hint must stay within the 500-char last_error prefix: {error}"
+    );
     assert!(error.to_string().contains(&rollback.manifest_path));
     assert_eq!(persistence_calls.get(), 2);
     assert_eq!(cleanup_calls.get(), 0);
