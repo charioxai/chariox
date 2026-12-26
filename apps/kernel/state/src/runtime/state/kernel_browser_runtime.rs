@@ -730,20 +730,112 @@ impl KernelRuntimeState {
         self.owned.kernel_browser_host.lease_terminal(user, actor)
     }
 
-    /// Row 1347: subscribe a remote viewer to per-tab Opus audio capture on the home browser host.
+    /// Row 1347 / Row 2272: subscribe a remote viewer to per-tab Opus audio capture on the home browser host.
     pub async fn kernel_browser_audio_subscribe(
         &self,
         user: &str,
         tab_id: &str,
         generation: u64,
+        speaker: bool,
     ) -> Result<serde_json::Value, DaemonError> {
         let host = self.owned.kernel_browser_host.clone();
         let user = user.to_owned();
         let tab_id = tab_id.to_owned();
-        tokio::task::spawn_blocking(move || host.audio_subscribe(&user, &tab_id, generation))
-            .await
-            .map_err(|_| host_error("Row 1347: browser audio subscribe task failed".into()))?
-            .map_err(host_error)
+        tokio::task::spawn_blocking(move || {
+            host.audio_subscribe(&user, &tab_id, generation, speaker)
+        })
+        .await
+        .map_err(|_| host_error("Row 1347: browser audio subscribe task failed".into()))?
+        .map_err(host_error)
+    }
+
+    /// Row 2272: register a same-computer `browser_audio` watcher; returns true if host speaker sync is needed.
+    pub fn kernel_browser_register_local_audio_watcher(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+    ) -> bool {
+        self.owned
+            .kernel_browser_host
+            .register_local_audio_watcher(user, tab_id, generation)
+    }
+
+    /// Row 2272: unregister a same-computer `browser_audio` watcher; returns true if host speaker sync is needed.
+    pub fn kernel_browser_unregister_local_audio_watcher(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+    ) -> bool {
+        self.owned
+            .kernel_browser_host
+            .unregister_local_audio_watcher(user, tab_id, generation)
+    }
+
+    /// Row 2272: reserve a remote `browser_audio` watcher slot and return initial host speaker state.
+    pub fn kernel_browser_begin_remote_audio_watcher(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+    ) -> bool {
+        self.owned
+            .kernel_browser_host
+            .begin_remote_audio_watcher(user, tab_id, generation)
+    }
+
+    /// Row 2272: mark `audio_subscribe` complete and return whether a speaker sync is needed.
+    pub fn kernel_browser_finish_remote_audio_subscribe(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+        initial_speaker: bool,
+    ) -> bool {
+        self.owned
+            .kernel_browser_host
+            .finish_remote_audio_subscribe(user, tab_id, generation, initial_speaker)
+    }
+
+    /// Row 2272: release a remote `browser_audio` watcher slot.
+    pub fn kernel_browser_unregister_remote_audio_watcher(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+    ) {
+        self.owned
+            .kernel_browser_host
+            .unregister_remote_audio_watcher(user, tab_id, generation);
+    }
+
+    /// Row 2272: clear a reserved speaker sync when no async runtime is active.
+    pub fn kernel_browser_cancel_audio_speaker_sync(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+    ) {
+        self.owned
+            .kernel_browser_host
+            .cancel_audio_speaker_sync(user, tab_id, generation);
+    }
+
+    /// Row 2272: apply pending host speaker state changes for an active remote audio capture.
+    pub async fn kernel_browser_audio_sync_speaker(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+    ) {
+        let host = self.owned.kernel_browser_host.clone();
+        let user = user.to_owned();
+        let tab_id = tab_id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            host.sync_audio_speaker(&user, &tab_id, generation)
+        })
+        .await;
     }
 
     /// Row 1347: wait for the next batch of Opus frames for an active remote browser audio subscription.

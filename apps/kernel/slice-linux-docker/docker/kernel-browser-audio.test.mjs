@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1347: per-tab remote browser audio hub, host wiring, launch allowlist, and policy exemption tests.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -387,4 +389,44 @@ test("Row 1347: audio validation, subscription limit, and unavailable capture th
   assert.equal(missingSubReply.error.code, "kernel_browser_failed");
   assert.match(missingSubReply.error.message, /invalid_request kernel-browser-audio\.mjs:/);
   assert.doesNotMatch(missingSubReply.error.message, /TypeError/);
+});
+
+test("Row 2272: BrowserAudioHub forwards speaker=false, serializes live setSpeaker toggles including mid-start, and schedules audio_set_speaker on bridge", async () => {
+  assert.deepEqual(
+    scheduleHostRequest({ method: "host.browser", params: { op: "audio_set_speaker", tab_id: "t", generation: 1, speaker: false } }),
+    { kind: "bridge" },
+  );
+
+  let resolveStart;
+  const starts = [];
+  const toggles = [];
+  const hub = new BrowserAudioHub({
+    startCapture: (target, opts) => new Promise(resolve => {
+      starts.push([target, opts]);
+      resolveStart = () => resolve({ codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_duration_us: 20_000 });
+    }),
+    setCaptureSpeaker: async (target, speaker) => { toggles.push([target, speaker]); },
+    stopCapture: async () => {},
+  });
+
+  // Start remote-only capture (speaker: false), then a local viewer joins BEFORE startCapture finishes.
+  const subPromise = hub.subscribe({ tab_id: "tab-1", target_id: "target-speaker", generation: 1, speaker: false });
+  await Promise.resolve();
+  const joinPromise = hub.setSpeaker("target-speaker", true);
+  assert.deepEqual(starts, [["target-speaker", { speaker: false }]]);
+  assert.deepEqual(toggles, [], "must wait until startCapture finishes before toggling speaker");
+
+  resolveStart();
+  const [sub, applied] = await Promise.all([subPromise, joinPromise]);
+  assert.equal(applied, true);
+  assert.deepEqual(toggles, [["target-speaker", true]], "mid-start local join must apply once capture starts");
+
+  // Redundant true is a no-op; leaving flips to false.
+  assert.equal(await hub.setSpeaker("target-speaker", true), true);
+  assert.deepEqual(toggles, [["target-speaker", true]]);
+  assert.equal(await hub.setSpeaker("target-speaker", false), true);
+  assert.deepEqual(toggles, [["target-speaker", true], ["target-speaker", false]]);
+
+  await hub.unsubscribe(sub.subscription_id);
+  assert.equal(await hub.setSpeaker("target-speaker", true), false, "inactive target returns false");
 });

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-5: browser receipts retain mutation deduplication, never old Vault observations.
 use super::kernel_browser_runtime::host_error;
 use super::KernelRuntimeState;
@@ -140,7 +142,8 @@ while IFS= read -r request; do
   *'"op":"input"'*) printf 'input\n' > "$1/input"; printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
   *'"op":"display_film"'*) printf '{"id":%s,"ok":true,"result":{"film":true}}\n' "$id" ;;
   *'"op":"films_hide"'*) printf '{"id":%s,"ok":true,"result":{"hidden":1}}\n' "$id" ;;
-  *'"op":"audio_subscribe"'*) printf 'subscribe\n' >> "$1/audio-subscribes"; printf '{"id":%s,"ok":true,"result":{"subscription_id":"host-audio-fixture","tab_id":"host-tab-fixture","generation":1,"codec":"opus","sample_rate_hz":48000,"channels":2,"frame_duration_us":20000}}\n' "$id" ;;
+  *'"op":"audio_subscribe"'*) case "$request" in *'"speaker":false'*) sp=false ;; *'"speaker":true'*) sp=true ;; *) sp=unset ;; esac; printf 'subscribe speaker=%s\n' "$sp" >> "$1/audio-subscribes"; printf '{"id":%s,"ok":true,"result":{"subscription_id":"host-audio-fixture","tab_id":"host-tab-fixture","generation":1,"codec":"opus","sample_rate_hz":48000,"channels":2,"frame_duration_us":20000}}\n' "$id" ;;
+  *'"op":"audio_set_speaker"'*) case "$request" in *'"speaker":false'*) sp=false ;; *'"speaker":true'*) sp=true ;; *) sp=unset ;; esac; printf 'speaker=%s\n' "$sp" >> "$1/audio-speakers"; printf '{"id":%s,"ok":true,"result":{"tab_id":"host-tab-fixture","generation":1,"speaker":%s,"applied":true}}\n' "$id" "$sp" ;;
   *'"op":"audio_next"'*) ( n=0; while test ! -e "$1/audio-frame.b64" && test ! -e "$1/audio-end" && test "$n" -lt 40; do sleep 0.01; n=$((n+1)); done; if test -e "$1/audio-frame.b64"; then frame=$(cat "$1/audio-frame.b64"); rm -f "$1/audio-frame.b64"; printf '{"id":%s,"ok":true,"result":{"frames":[{"seq":1,"timestamp_us":20000,"duration_us":20000,"codec":"opus","sample_rate_hz":48000,"channels":2,"data_base64":"%s"}],"dropped":0,"ended":false}}\n' "$id" "$frame"; elif test -e "$1/audio-end"; then printf '{"id":%s,"ok":true,"result":{"frames":[],"dropped":0,"ended":true,"reason":"tab_closed"}}\n' "$id"; else printf '{"id":%s,"ok":true,"result":{"frames":[],"dropped":0,"ended":false}}\n' "$id"; fi ) & ;;
   *'"op":"audio_unsubscribe"'*) printf 'unsubscribe\n' >> "$1/audio-unsubscribes"; printf '{"id":%s,"ok":true,"result":{"unsubscribed":true}}\n' "$id" ;;
   *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;

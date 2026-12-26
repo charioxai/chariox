@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1347: real Chromium end-to-end verification of tabCapture -> WebCodecs Opus streaming,
 // silence gating, and offscreen document teardown.
 import test from "node:test";
@@ -311,6 +313,133 @@ test("Row 1347: offscreen encoder adapts to 44100 Hz and mono captured AudioData
     await hub.unsubscribe(sub44Mono.subscription_id);
   } finally {
     tabGroups?.close();
+    cdp?.close();
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const exited = new Promise(resolve => proc.once("exit", resolve));
+      proc.kill("SIGKILL");
+      await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))]);
+    }
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("Row 2272: real Chrome remote-only capture keeps host speakers silent and toggles host AudioContext live without stopping Opus", { timeout: 30_000 }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "chariox-browser-audio-r2272-"));
+  const profile = path.join(root, "profile");
+  const args = launchArguments(profile, true)
+    .filter(arg => arg !== "--remote-debugging-pipe")
+    .concat(["--remote-debugging-port=0", "--no-sandbox", "--disable-gpu"]);
+  const proc = spawn(CHROME, args, { stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  let cdp = null;
+  let observer = null;
+  let tabGroups = null;
+  try {
+    const wsUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Chrome startup timeout: ${stderr}`)), 15_000);
+      proc.stderr.on("data", chunk => {
+        stderr += chunk.toString();
+        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (match) { clearTimeout(timer); resolve(match[1]); }
+      });
+      proc.once("exit", code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)); });
+    });
+
+    cdp = createWsCdp(wsUrl);
+    await cdp.ready;
+    observer = createWsCdp(wsUrl);
+    await observer.ready;
+
+    const hub = new BrowserAudioHub({
+      startCapture: (target, { speaker } = {}) => tabGroups.startAudioCapture(target, speaker),
+      setCaptureSpeaker: (target, speaker) => tabGroups.setAudioSpeaker(target, speaker),
+      stopCapture: target => tabGroups.stopAudioCapture(target),
+    });
+    tabGroups = new ChromeTabGroups(cdp, () => {}, event => hub.onCaptureEvent(event));
+    await tabGroups.load(await writeTabGroupsExtension(root));
+
+    const { targetInfos } = await cdp.send("Target.getTargets");
+    const page = targetInfos.find(t => t.type === "page");
+    assert.ok(page, "initial page target must exist");
+    const { sessionId: pageSession } = await cdp.send("Target.attachToTarget", { targetId: page.targetId, flatten: true });
+    await cdp.send("Runtime.evaluate", {
+      expression: `(() => {
+        const ctx = new AudioContext();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        gain.gain.value = 0.35;
+        osc.frequency.value = 440;
+        osc.connect(gain).connect(ctx.destination);
+        osc.start();
+        window.__stop = () => { osc.stop(); return ctx.close(); };
+        return ctx.resume().then(() => ctx.state);
+      })()`,
+      userGesture: true,
+      awaitPromise: true,
+      returnByValue: true,
+    }, pageSession);
+
+    // 1. Remote-only capture (speaker: false): Opus streams while zero host AudioContexts are created.
+    const sub = await hub.subscribe({ tab_id: "host-tab-2272", target_id: page.targetId, generation: 1, speaker: false });
+    const frames1 = [];
+    const d1 = Date.now() + 5_000;
+    while (frames1.length < 4 && Date.now() < d1) {
+      const batch = await hub.next({ subscription_id: sub.subscription_id, wait_ms: 1_000 });
+      frames1.push(...batch.frames);
+    }
+    assert.ok(frames1.length >= 4, `expected >= 4 Opus frames with speaker=false, got ${frames1.length}`);
+
+    const offscreenUrl = `chrome-extension://${TAB_GROUPS_EXTENSION_ID}${TAB_AUDIO_OFFSCREEN_PATH}`;
+    const offTarget = (await observer.send("Target.getTargets")).targetInfos.find(t => t.url === offscreenUrl);
+    assert.ok(offTarget, "offscreen capture document must exist");
+    const webAudioEvents = [];
+    const { sessionId: offSession } = await observer.send("Target.attachToTarget", { targetId: offTarget.targetId, flatten: true });
+    observer.subscribe(msg => {
+      if (msg.sessionId === offSession && msg.method?.startsWith("WebAudio.")) {
+        webAudioEvents.push(msg);
+      }
+    });
+    await observer.send("WebAudio.enable", {}, offSession);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(
+      webAudioEvents.filter(e => e.method === "WebAudio.contextCreated").length,
+      0,
+      "remote-only capture must not create any host AudioContext",
+    );
+
+    // 2. Local viewer joins (speaker: true): host AudioContext connects live while Opus keeps streaming.
+    assert.equal(await hub.setSpeaker(page.targetId, true), true);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.equal(webAudioEvents.filter(e => e.method === "WebAudio.contextCreated").length, 1);
+    assert.ok(webAudioEvents.filter(e => e.method === "WebAudio.nodesConnected").length >= 1);
+    const frames2 = [];
+    const d2 = Date.now() + 5_000;
+    while (frames2.length < 4 && Date.now() < d2) {
+      const batch = await hub.next({ subscription_id: sub.subscription_id, wait_ms: 1_000 });
+      frames2.push(...batch.frames);
+    }
+    assert.ok(frames2.length >= 4, "Opus frames must keep streaming after speaker=true");
+
+    // 3. Local viewer leaves (speaker: false): host AudioContext closes live while Opus keeps streaming.
+    assert.equal(await hub.setSpeaker(page.targetId, false), true);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.ok(
+      webAudioEvents.some(e => e.method === "WebAudio.contextChanged" && e.params?.context?.contextState === "closed"),
+      "speaker=false must close the host AudioContext",
+    );
+    assert.ok(webAudioEvents.filter(e => e.method === "WebAudio.nodesDisconnected").length >= 1);
+    const frames3 = [];
+    const d3 = Date.now() + 5_000;
+    while (frames3.length < 4 && Date.now() < d3) {
+      const batch = await hub.next({ subscription_id: sub.subscription_id, wait_ms: 1_000 });
+      frames3.push(...batch.frames);
+    }
+    assert.ok(frames3.length >= 4, "Opus frames must keep streaming after speaker=false");
+
+    await hub.unsubscribe(sub.subscription_id);
+  } finally {
+    tabGroups?.close();
+    observer?.close();
     cdp?.close();
     if (proc.exitCode === null && proc.signalCode === null) {
       const exited = new Promise(resolve => proc.once("exit", resolve));
