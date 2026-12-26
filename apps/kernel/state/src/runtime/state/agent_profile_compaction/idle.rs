@@ -11,6 +11,8 @@ const LONG_CONTEXT: u64 = 100_000;
 
 impl KernelRuntimeState {
     pub(in crate::runtime::state) fn schedule_idle_compaction(&self, now_ms: u64) {
+        // Even a poll that reads nothing touches last_activity_at_ms. Only
+        // actual output moves the cache clock of an attached conversation.
         let candidates: Vec<_> = self
             .owned
             .provider_store
@@ -22,6 +24,8 @@ impl KernelRuntimeState {
                         run.state(),
                         ProviderRunState::Running | ProviderRunState::Parked
                     )
+                    && run.last_output_at_ms() != 0
+                    && now_ms.saturating_sub(run.last_output_at_ms()) >= CACHE_MS
                     && run.usage().context_tokens.unwrap_or_default() > LONG_CONTEXT
                     && crate::provider::provider_run_uses_structured_prompt_io(run)
             })
@@ -36,8 +40,7 @@ impl KernelRuntimeState {
         // even on failure, so an unchanged count cannot drive a retry loop.
         attempts.retain(|id, _| candidates.iter().any(|r| r.id() == id));
         for run in candidates {
-            if now_ms.saturating_sub(run.last_activity_at_ms()) < CACHE_MS
-                || attempts.get(run.id()) == Some(&run.last_output_at_ms())
+            if attempts.get(run.id()) == Some(&run.last_output_at_ms())
                 || !self.can_compact_at_rest(&run)
             {
                 continue;
@@ -113,7 +116,7 @@ impl KernelRuntimeState {
                 .provider_store
                 .get_run_for_agent(session.id(), agent_id)
                 .is_some_and(|live| {
-                    live.id() == run.id() && live.last_activity_at_ms() == run.last_activity_at_ms()
+                    live.id() == run.id() && live.last_output_at_ms() == run.last_output_at_ms()
                 })
     }
 }

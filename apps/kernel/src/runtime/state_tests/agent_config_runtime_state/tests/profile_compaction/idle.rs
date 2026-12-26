@@ -6,7 +6,14 @@ async fn row_2497_an_idle_assistant_shortens_a_long_conversation_after_one_hour(
     let (root, _app, runtime, _room, _agent, run, _) = compact_session_fixture(false, true).await;
     let marker = root.path().join("started");
     std::fs::write(root.path().join("release"), b"").unwrap();
-    let hour = run.last_activity_at_ms() + 3_600_000;
+    let hour = run.last_output_at_ms() + 3_600_000;
+    // An attached client keeps polling a quiet provider.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let providers = &runtime.owned.provider_store;
+    providers.enqueue_structured_output_poll(run.id()).unwrap();
+    let polled = providers.get_run(run.id()).unwrap();
+    assert!(polled.last_activity_at_ms() > run.last_output_at_ms() + 1);
+    assert_eq!(polled.last_output_at_ms(), run.last_output_at_ms());
     runtime
         .reap_idle_provider_processes(hour - 1)
         .await
