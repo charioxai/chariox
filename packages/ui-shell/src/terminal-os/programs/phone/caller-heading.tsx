@@ -107,7 +107,16 @@ ${contactAvatarStyles}
 @container conversation (max-height: 700px) { .terminal-os .phone-control-btn { width: calc(56 * var(--px)); } .terminal-os [data-agent-call-fullscreen] .incoming-call-screen-top { gap: var(--density-gap); } .terminal-os [data-agent-call-fullscreen] .incoming-call-screen-head { gap: calc(4 * var(--px)); } }
 .terminal-os .phone-incall > :is(.phone-hand-over, .call-agent-why) { width: 100%; max-width: calc(var(--px) * 360); margin-inline: auto; }
 .terminal-os :is(.phone-incall[data-locked="true"], [data-agent-call-fullscreen]) .phone-incall-controls > [data-action="phone-speaker"] { grid-column: 3; }
-.terminal-os [data-agent-call-fullscreen] .phone-control-btn:disabled { opacity: 0.5; cursor: var(--cursor-default); }
+.terminal-os .phone-control-btn:disabled:not([aria-busy="true"]) { opacity: 0.5; cursor: var(--cursor-default); }
+@keyframes phone-control-spin { from { transform: rotate(0deg); } to { transform: rotate(1turn); } }
+.terminal-os .phone-control-btn[aria-busy="true"] { cursor: progress; }
+.terminal-os .phone-control-btn[aria-busy="true"] > .icon { opacity: 0.55; }
+.terminal-os .phone-control-btn[aria-busy="true"]::after {
+  content: ""; position: absolute; inset: calc(var(--px) * -3); border-radius: 50%;
+  border: calc(var(--px) * 2.5) solid color-mix(in srgb, var(--accent) 22%, transparent);
+  border-top-color: var(--accent); pointer-events: none;
+  animation: phone-control-spin calc(var(--ms) * 900) linear infinite; will-change: transform;
+}
 .terminal-os[data-look] ${callSurface} .phone-control-btn:not(:hover:enabled, :active, [aria-pressed=true]) { background: var(--card-glass); border-color: var(--edge); box-shadow: var(--glass-shine-top) !important; }
 .terminal-os .phone-incall > .contacts-avatar { justify-self: center; }
 .terminal-os ${callSurface} .phone-conversation-actions {
@@ -115,8 +124,20 @@ ${contactAvatarStyles}
   display: grid; grid-template-columns: minmax(0, 1fr) calc(68 * var(--px)); align-items: center; gap: calc(var(--px) * 24);
 }
 .terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true] {
-  grid-column: 2; width: calc(68 * var(--px)); height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding: 0;
+  position: relative; grid-column: 2; width: calc(68 * var(--px)); height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding: 0;
   display: grid; place-items: center; border-radius: 50%; corner-shape: round;
+}
+.terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true][aria-busy="true"] { cursor: progress; }
+.terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true][aria-busy="true"] > .icon { opacity: 0.55; }
+.terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true][aria-busy="true"]::after {
+  content: ""; position: absolute; inset: calc(var(--px) * -3); border-radius: 50%;
+  border: calc(var(--px) * 2.5) solid color-mix(in srgb, var(--danger) 24%, transparent);
+  border-top-color: var(--danger); pointer-events: none;
+  animation: phone-control-spin calc(var(--ms) * 900) linear infinite; will-change: transform;
+}
+@media (prefers-reduced-motion: reduce) {
+  .terminal-os .phone-control-btn[aria-busy="true"]::after { animation: none; border-color: var(--accent); }
+  .terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true][aria-busy="true"]::after { animation: none; border-color: var(--danger); }
 }
 .terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true] .icon-phone {
   transform: rotate(135deg); width: calc(19 * var(--px)); height: calc(19 * var(--px));

@@ -36,7 +36,7 @@ import {
 } from "@chariox/terminal-domain"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { formatCallDuration, formatDialNumber, kernelSupportsRemoteCallAudio } from "@chariox/terminal-domain/phone"
-import { agentCallAudioPendingKey, type ActiveAgentCallEntry, type ActivePersonCallEntry, type ActiveRemoteCallEntry } from "../../data/use-active-agent-calls.js"
+import { agentCallAudioControlPendingKey, agentCallAudioPendingKey, type ActiveAgentCallEntry, type ActivePersonCallEntry, type ActiveRemoteCallEntry } from "../../data/use-active-agent-calls.js"
 import type { InboxEntry } from "../../data/use-person-inbox.js"
 import {
   useRemoteCallAudio,
@@ -458,6 +458,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   pending,
   reconnecting,
   audioDisabled,
+  waitingAudio,
   handover,
   openViewLink,
   dictationNavigator,
@@ -474,6 +475,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   readonly pending: boolean
   readonly reconnecting: boolean
   readonly audioDisabled: boolean
+  readonly waitingAudio: "mute" | "speaker" | null
   readonly handover: ReturnType<typeof renderCenterInteractionCard> | null
   readonly openViewLink: Navigator["openViewLink"] | undefined
   readonly dictationNavigator: Pick<Navigator, "dictation" | "openViewLink"> | undefined
@@ -515,6 +517,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
             className="phone-control-btn"
             data-action="phone-mute"
             aria-pressed={entry.call.muted}
+            aria-busy={waitingAudio === "mute" || undefined}
             disabled={audioDisabled}
             onClick={() => onAgentCallAudioRoute?.(entry, !entry.call.muted, entry.call.speaker)}
           >
@@ -526,6 +529,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
             className="phone-control-btn"
             data-action="phone-speaker"
             aria-pressed={entry.call.speaker}
+            aria-busy={waitingAudio === "speaker" || undefined}
             disabled={audioDisabled}
             onClick={() => onAgentCallAudioRoute?.(entry, entry.call.muted, !entry.call.speaker)}
           >
@@ -982,6 +986,11 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
           || activeFullAgent.call.state === "ringing_out"
           || activeFullAgent.call.state === "active"
         const audioDisabled = controlsDisabled || pendingAgentCallKeys.has(agentCallAudioPendingKey(activeFullAgent.key)) || !audioSupported
+        const waitingAudio: "mute" | "speaker" | null = pendingAgentCallKeys.has(agentCallAudioControlPendingKey(activeFullAgent.key, "mute"))
+          ? "mute"
+          : pendingAgentCallKeys.has(agentCallAudioControlPendingKey(activeFullAgent.key, "speaker"))
+            ? "speaker"
+            : null
         return (
           <ActiveAgentCallScreen
             locked={locked}
@@ -991,6 +1000,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             pending={controlsDisabled}
             reconnecting={reconnecting}
             audioDisabled={audioDisabled}
+            waitingAudio={waitingAudio}
             // A locked phone cannot answer the card; its own Take over button does the same.
             handover={locked ? null : handoverCard(activeFullAgent, true)}
             openViewLink={navigator?.openViewLink}

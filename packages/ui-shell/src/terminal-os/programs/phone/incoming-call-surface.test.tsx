@@ -1786,7 +1786,9 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
   nextReply = () => new Promise(resolve => { resolveSpeaker = resolve })
   await act(async () => { speakerBtn.click() })
   assert.equal(speakerBtn.disabled, true, "Speaker is disabled while switch is in flight")
+  assert.equal(speakerBtn.getAttribute("aria-busy"), "true", "Speaker exposes aria-busy while switch is in flight")
   assert.equal(muteBtn.disabled, true, "Mute is disabled while switch is in flight")
+  assert.equal(muteBtn.getAttribute("aria-busy"), null, "Mute does not expose aria-busy while Speaker waits")
   assert.equal(hangupBtn.disabled, false, "Hang up remains actionable while switching audio route")
   assert.deepEqual(sent[0], {
     Call: { command: { op: "set_audio_route", call_id: "call-agent-1406", muted: false, speaker: true } },
@@ -1797,6 +1799,7 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
     resolveSpeaker({ Call: { result: { event: "call", call: wireCall(speakerOn), lines: [], next_seq: 0 } } })
   })
   assert.equal(speakerBtn.disabled, false)
+  assert.equal(speakerBtn.getAttribute("aria-busy"), null, "Speaker clears aria-busy after reply")
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "true", "Speaker reflects confirmed speaker: true immediately")
   assert.equal(muteBtn.getAttribute("aria-pressed"), "false")
 
@@ -3414,6 +3417,9 @@ test("Row 2259: small call bar and locked call screen Hang up works at once, onc
       }
     }
   }
+  const bannerStyle = document.head.querySelector<HTMLStyleElement>('style[data-chariox-sheet="incoming-call-surface"]')?.textContent ?? ""
+  assert.match(bannerStyle, /\.person-call-control\[aria-busy="true"\]::after(?:\s*,\s*[^{]+)?\s*\{[^}]*animation:\s*phone-control-spin\b/, "small call bar waiting control renders visible spinner via ::after")
+  assert.match(bannerStyle, /\.button-danger\[data-action="phone-hangup"\]\[aria-busy="true"\]::after(?:\s*,\s*[^{]+)?\s*\{[^}]*animation:\s*phone-control-spin\b/, "small call bar waiting Hang up renders visible spinner via ::after")
 })
 
 test("Row 1811: active call over locked phone screen hides the DTMF keypad and closes it if the screen locks mid-call", async t => {
