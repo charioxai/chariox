@@ -8297,11 +8297,12 @@ test('observer morph() only reuses detached nodes with matching id and class', a
   const host = mkEl('div', { id: 'host' });
   const skelA = mkEl('div', { class: '_9wgqyv wb-view' });
   const skelB = mkEl('div', { class: '_izxg20 wb-view' });
+  const idHost = mkEl('div', { id: 'id-host' });
   const panelOld = mkEl('div', { id: 'panel-a', class: 'box' });
   const listWrap = mkEl('div', { class: 'suggestions' });
   const itemOld = mkEl('div', { class: 'item' });
   const itemTextOld = mkText('Ada');
-  const all = [html, head, body, host, skelA, skelB, panelOld, listWrap, itemOld];
+  const all = [html, head, body, host, skelA, skelB, idHost, panelOld, listWrap, itemOld];
   const doc = {
     nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
     compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
@@ -8313,8 +8314,9 @@ test('observer morph() only reuses detached nodes with matching id and class', a
   };
   html.parentNode = doc; html.ownerDocument = doc;
   attach(html, head, body);
-  attach(body, host, listWrap);
-  attach(host, skelA, skelB, panelOld);
+  attach(body, host, idHost, listWrap);
+  attach(host, skelA, skelB);
+  attach(idHost, panelOld);
   attach(listWrap, itemOld);
   attach(itemOld, itemTextOld);
   const win = {
@@ -8336,27 +8338,38 @@ test('observer morph() only reuses detached nodes with matching id and class', a
     const snap = obs.snapshot([], { density: 1 });
     const recOf = pred => snap.nodes.find(pred);
     const hostRec = recOf(n => n.attrs?.id === 'host');
+    const idHostRec = recOf(n => n.attrs?.id === 'id-host');
     const skelARec = recOf(n => n.attrs?.class === '_9wgqyv wb-view');
     const skelBRec = recOf(n => n.attrs?.class === '_izxg20 wb-view');
     const panelRec = recOf(n => n.attrs?.id === 'panel-a');
     const itemRec = recOf(n => n.attrs?.class === 'item');
-    assert.ok(hostRec && skelARec && skelBRec && panelRec && itemRec, 'initial nodes mirrored');
+    assert.ok(hostRec && idHostRec && skelARec && skelBRec && panelRec && itemRec, 'initial nodes mirrored');
 
-    // 1. Replacing skeleton divs with different-class banner divs and a different-id panel must NOT morph.
-    skelA.isConnected = false; skelB.isConnected = false; panelOld.isConnected = false;
+    // 1a. Replacing skeleton divs with different-class banner divs must NOT morph.
+    skelA.isConnected = false; skelB.isConnected = false;
     const bannerA = mkEl('div', { class: '_7bs28v wb-view' });
     const bannerB = mkEl('div', { class: '_7bs28v wb-view' });
-    const panelNew = mkEl('div', { id: 'panel-b', class: 'box' });
     host.childNodes = [];
-    attach(host, bannerA, bannerB, panelNew);
-    moCallback([{ type: 'childList', target: host, removedNodes: [skelA, skelB, panelOld], addedNodes: [bannerA, bannerB, panelNew] }]);
+    attach(host, bannerA, bannerB);
+    moCallback([{ type: 'childList', target: host, removedNodes: [skelA, skelB], addedNodes: [bannerA, bannerB] }]);
     const d1 = obs.drain();
     const hostCh = d1.ops.find(o => o.op === 'children' && o.id === hostRec.id);
     assert.ok(hostCh, 'host children op emitted');
     assert.ok(!hostCh.children.includes(skelARec.id), 'different-class banner must not reuse skeleton A node id');
     assert.ok(!hostCh.children.includes(skelBRec.id), 'different-class banner must not reuse skeleton B node id');
-    assert.ok(!hostCh.children.includes(panelRec.id), 'different-id panel must not reuse old panel node id');
-    assert.equal(hostCh.nodes.filter(n => n.tag === 'div').length, 3, 'all 3 replacement divs serialize as fresh nodes');
+    assert.equal(hostCh.nodes.filter(n => n.tag === 'div').length, 2, 'both different-class replacement divs serialize as fresh nodes');
+
+    // 1b. Replacing a panel with the SAME class ('box') but different id ('panel-a' -> 'panel-b') must NOT morph.
+    panelOld.isConnected = false;
+    const panelNew = mkEl('div', { id: 'panel-b', class: 'box' });
+    idHost.childNodes = [];
+    attach(idHost, panelNew);
+    moCallback([{ type: 'childList', target: idHost, removedNodes: [panelOld], addedNodes: [panelNew] }]);
+    const d1b = obs.drain();
+    const idHostCh = d1b.ops.find(o => o.op === 'children' && o.id === idHostRec.id);
+    assert.ok(idHostCh, 'id-host children op emitted');
+    assert.ok(!idHostCh.children.includes(panelRec.id), 'different-id panel with same class must not reuse old panel node id');
+    assert.equal(idHostCh.nodes.filter(n => n.attrs?.id === 'panel-b').length, 1, 'different-id panel serializes as fresh node');
 
     // 2. Rebuilding a suggestion item with the SAME id and class still morphs in place (same id, only text op).
     itemOld.isConnected = false; itemTextOld.isConnected = false;
