@@ -1764,3 +1764,76 @@ async fn row_1904_a_connected_call_is_hung_up_while_the_phone_service_is_slow() 
     assert!(hung_up.exists(), "the connected call is hung up");
     assert!(service.active_calls().is_empty(), "the audio is given back");
 }
+
+#[test]
+fn row_2542_parse_all_call_status_indication_preserves_call_end_reason_tlv() {
+    use super::qmi_voice::{
+        parse_all_call_status_indication, QmiVoiceCallEndReason, QmiVoiceCallState,
+        QmiVoiceDirection, QMI_VOICE_MSG_ALL_CALL_STATUS_IND,
+        QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_END_REASON, QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_INFO,
+        QMI_VOICE_TLV_ALL_CALL_STATUS_REMOTE_PARTY_NUMBER,
+    };
+
+    let build_ind = |tlvs: &[(u8, &[u8])]| -> Vec<u8> {
+        let mut body = Vec::new();
+        for (tag, val) in tlvs {
+            body.push(*tag);
+            body.extend_from_slice(&(val.len() as u16).to_le_bytes());
+            body.extend_from_slice(val);
+        }
+        let mut pkt = Vec::with_capacity(7 + body.len());
+        pkt.push(0x04); // QMI Indication
+        pkt.extend_from_slice(&0u16.to_le_bytes());
+        pkt.extend_from_slice(&QMI_VOICE_MSG_ALL_CALL_STATUS_IND.to_le_bytes());
+        pkt.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        pkt.extend_from_slice(&body);
+        pkt
+    };
+
+    // Call id 2, state=End (0x09), call_type=0x00, direction=MO (0x01), mode=0x02, mpty=0, als=0
+    let call_info = [1u8, 2, 0x09, 0x00, 0x01, 0x02, 0x00, 0x00];
+    let num = b"+358401234567";
+    let mut remote_num = vec![1u8, 2, 0x00, num.len() as u8];
+    remote_num.extend_from_slice(num);
+    // TLV 0x14: count=1, call_id=2, reason=NO_FUNDS (105 = 0x0069 LE)
+    let mut end_reason_tlv = vec![1u8, 2];
+    end_reason_tlv.extend_from_slice(&QmiVoiceCallEndReason::NO_FUNDS.code().to_le_bytes());
+
+    let pkt = build_ind(&[
+        (QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_INFO, &call_info),
+        (
+            QMI_VOICE_TLV_ALL_CALL_STATUS_REMOTE_PARTY_NUMBER,
+            &remote_num,
+        ),
+        (
+            QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_END_REASON,
+            &end_reason_tlv,
+        ),
+    ]);
+    let parsed = parse_all_call_status_indication(&pkt).expect("valid ALL_CALL_STATUS_IND");
+    assert_eq!(parsed.calls.len(), 1);
+    assert_eq!(parsed.calls[0].id, 2);
+    assert_eq!(parsed.calls[0].state, QmiVoiceCallState::End);
+    assert_eq!(parsed.calls[0].direction, QmiVoiceDirection::Mo);
+    assert_eq!(parsed.calls[0].number.as_deref(), Some("+358401234567"));
+    assert_eq!(
+        parsed.calls[0].end_reason,
+        Some(QmiVoiceCallEndReason::NO_FUNDS)
+    );
+    assert_eq!(
+        parsed.end_reasons,
+        vec![(2, QmiVoiceCallEndReason::NO_FUNDS)]
+    );
+
+    assert!(QmiVoiceCallEndReason::NO_FUNDS.is_operator_or_network_failure());
+    assert!(QmiVoiceCallEndReason::OPERATOR_DETERMINED_BARRING.is_operator_or_network_failure());
+    assert!(QmiVoiceCallEndReason::CALL_BARRED.is_operator_or_network_failure());
+    assert!(QmiVoiceCallEndReason::USER_BUSY.is_operator_or_network_failure());
+    assert!(QmiVoiceCallEndReason::CALL_REJECTED.is_operator_or_network_failure());
+    assert!(QmiVoiceCallEndReason::NETWORK_END.is_operator_or_network_failure());
+
+    assert!(QmiVoiceCallEndReason::NO_USER_RESPONDING.is_no_answer());
+    assert!(QmiVoiceCallEndReason::USER_ALERTING_NO_ANSWER.is_no_answer());
+    assert!(!QmiVoiceCallEndReason::NO_USER_RESPONDING.is_operator_or_network_failure());
+    assert!(!QmiVoiceCallEndReason::NORMAL_CALL_CLEARING.is_operator_or_network_failure());
+}

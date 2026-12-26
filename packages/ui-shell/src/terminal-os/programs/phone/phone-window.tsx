@@ -112,10 +112,12 @@ export function audioRouteFailureMessage(
   return actual ? (actual.muted ? "Microphone didn’t switch. Still muted." : "Microphone didn’t switch. Still live.") : "Microphone didn’t switch."
 }
 
+const OPERATOR_ENDED_NOTICE = "The call did not go through. The operator ended it. Check the SIM's credit or try again."
+
 function connectionFailure(call: CallSnapshot | undefined): string | null {
   if (call?.state !== "ended" || call.direction !== "outbound" || call.answered_at_ms !== undefined) return null
   switch (call.end_reason) {
-    case "dropped": return "The call couldn’t connect. Check your SIM and mobile service, then try again."
+    case "dropped": return OPERATOR_ENDED_NOTICE
     case "remote_ended": return "The call ended before it connected. Check the number and try again."
     default: return null
   }
@@ -373,6 +375,15 @@ export const PhoneWindow = memo(function PhoneWindow({
       setContactSearchOpen(open => !open)
     }
   }
+
+  // Track any open outgoing call (including outgoing agent calls, row 2542) so a pre-answer operator termination shows its banner.
+  useEffect(() => {
+    if (!client || !activeCall || activeCall.direction !== "outbound") return
+    if (activeCall.state !== "dialing" && activeCall.state !== "ringing_out") return
+    setAttempt(current => current && current.client === client && current.id === activeCall.call_id
+      ? current
+      : { client, id: activeCall.call_id })
+  }, [client, activeCall?.call_id, activeCall?.direction, activeCall?.state])
 
   // Consume only the draft that connected. A short conversation may appear only in Recents.
   useEffect(() => {

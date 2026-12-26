@@ -1364,6 +1364,17 @@ impl CallService {
         }
     }
 
+    /// The call ended with a preserved modem/QMI cause: the agent receives why it ended (row 2542).
+    pub fn stop_agent_voice_with_cause(
+        &self,
+        call_id: &str,
+        cause: super::agent_call::CallEndCause,
+    ) {
+        if let Some(conversation) = self.conversation(call_id) {
+            conversation.end_with_cause(ConversationEnd::CallEnded, cause);
+        }
+    }
+
     pub async fn join_voice(&self, call_id: &str) {
         let voice = self
             .agent_calls
