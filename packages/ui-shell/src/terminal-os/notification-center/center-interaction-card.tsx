@@ -35,6 +35,8 @@ export interface CenterInteractionCardProps {
   readonly useSuccessButton?: boolean
   /** Optional footer slot rendered below the action row (e.g. call banner guidance prompt line). */
   readonly footer?: ReactNode
+  /** Store catalog title for an App install card so card and notification match one name. */
+  readonly appDisplayName?: string | null
 }
 
 const kindHeading = (interaction: RoomInteraction) =>
@@ -53,11 +55,11 @@ const leadingChoice = (interaction: RoomInteraction) =>
 /** Tiled card presentation used in the Notification center (one-row buttons, zero red, lazy-loaded). */
 export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, props: CenterInteractionCardProps): ReactNode {
   const { interaction, failed, now, pending } = ctx
-  const { origin, roomName, machineName, held, actions, menu, summary, unavailableChoices, useDangerButton = false, useSuccessButton = false, footer } = props
+  const { origin, roomName, machineName, held, actions, menu, summary, unavailableChoices, useDangerButton = false, useSuccessButton = false, footer, appDisplayName } = props
   const unlock = Boolean(interaction.customChoice?.secret && interaction.choices.some(choice => choice.unlock !== null))
   const tabId = interaction.browserTabId ?? interaction.browserRegion?.tab_id
   const confirming = interaction.appConfirmation
-  const appInstallNotice = interaction.appInstall ? appInstallNoticeSummary(interaction.appInstall) : null
+  const appInstallNotice = interaction.appInstall ? appInstallNoticeSummary(interaction.appInstall, appDisplayName) : null
   const sudo = (interaction.cardType === "sudo_task_approval" || interaction.sudoRequest)
     ? sudoCardContent({ title: interaction.title, message: interaction.message, sudoRequest: interaction.sudoRequest, sessionAlias: roomName })
     : null

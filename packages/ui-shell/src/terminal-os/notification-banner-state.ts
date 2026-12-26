@@ -159,7 +159,10 @@ export function isBannerWorthyEntry(
 }
 
 /** Formats origin icon, sender + machine labels, title, and preview; redacts private SMS/reply bodies on lock screens. */
-export function bannerContent(entry: InboxEntry, options?: { readonly locked?: boolean }): BannerContent {
+export function bannerContent(
+  entry: InboxEntry,
+  options?: { readonly locked?: boolean; readonly appDisplayName?: string | null },
+): BannerContent {
   const locked = options?.locked === true
   const projected = originOf(entry.card)
   const machine = entry.kernel.name?.trim() || null
@@ -167,7 +170,12 @@ export function bannerContent(entry: InboxEntry, options?: { readonly locked?: b
   if (entry.card.kind === "needs_you") {
     const { interaction } = entry.card
     if (interaction.appInstall) {
-      const installNotice = appInstallNoticeSummary(interaction.appInstall, projected.originName)
+      const review = interaction.appInstall.review
+      const reviewName = (typeof review["displayName"] === "string" && review["displayName"].trim())
+        || (typeof review["display_name"] === "string" && review["display_name"].trim())
+        || null
+      const preferredName = options?.appDisplayName?.trim() || reviewName || projected.originName
+      const installNotice = appInstallNoticeSummary(interaction.appInstall, preferredName)
       const appMeta = appSenderMeta(projected.appId ?? "app", installNotice.displayName)
       return {
         icon: appMeta.icon,

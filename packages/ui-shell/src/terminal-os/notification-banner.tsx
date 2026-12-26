@@ -4,9 +4,10 @@
 // The shell loads this chunk at idle or with the first Inbox change (use-notification-banners.ts); tap opens its target, close or auto-hide
 // hides only the banner while the card stays in the Notification center.
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
-import type { KernelId } from "@chariox/terminal-domain"
+import { storeCatalogResource, type KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import { isSavingStopped, type InboxEntry } from "./data/use-person-inbox.js"
+import { useOptionalResource } from "./data/use-resource.js"
 import { ActionControl } from "./action-control.js"
 import type { OpenAppItem } from "./pane-turn-info.js"
 import { AppIconArtwork } from "./app-icon.js"
@@ -239,13 +240,16 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences }))
   }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences])
   const dismiss = useCallback((key: string) => { setQueue(previous => dismissBannerKey(previous, key)) }, [])
-  // On the phone the approval card fills the screen, so a banner would lie over the machine and the requester a person reads before Approve.
-  // While the card stands every banner makes its sound at once and waits; a request the card shows or leads to needs none, and of the rest
-  // only the newest comes when the card is closed. All stay in the Inbox. On the desktop card and banner stand apart.
+  // One question, one place (Row 2602): while an approval card stands on screen (or its chunk is still loading),
+  // never raise a duplicate banner for the same request on phone or desktop. On the phone the card fills the screen,
+  // so unrelated non-urgent banners also wait (Row 1912) and only the newest comes when the card closes. All stay in the Inbox.
   const card = useStore(cardOnScreen), [late, setLate] = useState<string | null>(null)
-  const holding = compact && !hidden && card !== null && (card.open || late !== card.key)
+  const cardActive = !hidden && card !== null && (card.open || late !== card.key)
+  const holding = compact && cardActive
   const queued = queue.queue.flatMap(key => entries.find(item => item.key === key) ?? [])
-  const held = holding ? queued.filter(item => !isUrgentBanner(item)) : []
+  const held = cardActive
+    ? queued.filter(item => holding ? !isUrgentBanner(item) : isInCard(card, item))
+    : []
   const entry = queued.find(item => !held.includes(item))
   const quiet = !entry || isQuietEntry(entry, { doNotDisturb, quietKernels })
   const audible = Boolean(entry && !hidden && !quiet && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
@@ -259,7 +263,7 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
       if (shouldPlayNotificationSound(item, preferences, { doNotDisturb, quietKernels })) sounds = true
     }
     if (sounds) playNotificationChime()
-  }, [hidden, holding, queue, entries, entry, doNotDisturb, quietKernels, preferences])
+  }, [hidden, cardActive, holding, queue, entries, entry, doNotDisturb, quietKernels, preferences])
   // After the sound above. A request leaves the queue only when its card stands: one whose card does not load still gets its banner.
   const waits = held.filter(item => !card || !isInCard(card, item)), newest = newestBanner(waits)
   const done = held.filter(item => waits.includes(item) ? item !== newest : card?.open)
@@ -308,7 +312,17 @@ export const NotificationBanner = memo(function NotificationBanner({
   const [answering, setAnswering] = useState(false)
   const [paused, setPaused] = useState(false)
   useHeadStyle("notification-banner", notificationBannerStyles)
-  const content = bannerContent(entry)
+  const installAppId = entry.card.kind === "needs_you"
+    && entry.card.interaction.appInstall
+    && typeof entry.card.interaction.appInstall.review["appId"] === "string"
+    ? entry.card.interaction.appInstall.review["appId"]
+    : null
+  const storeCatalogView = useOptionalResource(storeCatalogResource, installAppId ? entry.kernel.id : null, undefined)
+  const storeMatch = installAppId && storeCatalogView.state === "data"
+    ? storeCatalogView.data.apps.find(candidate => candidate.appId === installAppId) ?? null
+    : null
+  const appIcon = storeMatch?.iconDataUrl ?? entry.appIcon
+  const content = bannerContent(entry, { appDisplayName: storeMatch?.displayName })
   const action = entry.card.kind === "notice" ? entry.card.notice.action : null
   const question = action?.kind === "turn_on_battery_saving" && targets?.onDismiss && targets.turnOnBatterySaving ? action : null
 
@@ -355,8 +369,8 @@ export const NotificationBanner = memo(function NotificationBanner({
             }}
           >
             <span className="notification-banner-icon" aria-hidden="true">
-              {entry.card.origin.kind === "app" && entry.appIcon
-                ? <AppIconArtwork src={entry.appIcon} className="notification-banner-app-icon" />
+              {entry.card.origin.kind === "app" && appIcon
+                ? <AppIconArtwork src={appIcon} className="notification-banner-app-icon" />
                 : <Icon name={content.icon} />}
             </span>
             <span className="notification-banner-copy">

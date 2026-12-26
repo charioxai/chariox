@@ -249,11 +249,98 @@ test("row 1912: the warning that the machine runs out of power waits for no card
   assert.deepEqual(page.titles(), ["Notice mail"])
 })
 
-test("row 1912: on the desktop a request keeps its banner beside its card", async t => {
+test("row 2602: on the desktop a request whose own card is open gets its sound and no duplicate banner, while unrelated notices still appear and a late card still banners", async t => {
   const page = await cardAndBanners(t, false)
   await page.show([request("one")], [entry("one")])
-  assert.ok(page.card())
-  assert.deepEqual([page.titles(), page.sounds()], [["Question one"], 1])
+  assert.ok(page.card(), "its card stands")
+  assert.deepEqual([page.titles(), page.seen, page.sounds()], [[], [], 1], "no duplicate banner for the open approval card")
+
+  // An unrelated notice still shows beside the open card on desktop.
+  await page.show([request("one")], [entry("one"), notice("mail", 20)])
+  assert.deepEqual([page.titles(), page.sounds()], [["Notice mail"], 2])
+  await page.close()
+  assert.deepEqual(page.titles(), [])
+
+  // Closing the card does not resurrect the dismissed duplicate banner for that question.
+  await page.escape()
+  assert.equal(page.card(), null)
+  assert.deepEqual([page.titles(), page.seen], [[], ["Notice mail"]])
+
+  // When no card is in view (or its chunk fails to load), the question's banner still arrives on desktop.
+  const Opening = () => { useCardOnScreen(request("two"), [request("two")], false); return null }
+  await page.draw(<Opening />, [entry("two")])
+  assert.deepEqual([page.titles(), page.sounds()], [[], 3], "waits while its card is opening")
+  await act(async () => { await new Promise(done => setTimeout(done, CARD_OPENING_WAIT_MS + 100)) })
+  assert.deepEqual([page.titles(), page.sounds()], [["Question two"], 3], "appears when its card is not in view")
+})
+
+test("row 2576: rendered app_install NotificationBanner uses Store catalog displayName (Sheets) rather than fallback Univer", async t => {
+  const { createDataStore, storeCatalogResource } = await import("@chariox/terminal-domain")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { NotificationBanner } = await import("./notification-banner.js")
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  store.put(storeCatalogResource, "k1" as KernelId, undefined, {
+    storeUrl: "https://store.example",
+    generatedAtMs: 1_800_000_000_000,
+    expiresAtMs: 1_802_592_000_000,
+    publisher: { id: "com.chariox", name: "Chariox", keyId: "prod-1", verified: true },
+    apps: [{
+      appId: "com.chariox.univer",
+      displayName: "Sheets",
+      summary: "Spreadsheets",
+      category: "Productivity",
+      version: "1.0.1",
+      publisher: { id: "com.chariox", name: "Chariox", keyId: "prod-1", verified: true },
+      runtimeEngine: "wasm",
+      iconDataUrl: null,
+      status: "not_installed",
+      installationId: null,
+      installedVersion: null,
+      generation: null,
+    }],
+  })
+  const installEntry = {
+    key: "k1:install-sheets",
+    kernel: { id: "k1", name: "box-1" },
+    answerable: true,
+    card: {
+      kind: "needs_you",
+      id: "install-sheets",
+      cardId: "install-sheets",
+      snoozedUntilMs: null,
+      roomId: "room-1",
+      origin: { kind: "app", label: "Univer", appId: "com.chariox.univer", appName: "Univer", agentId: null, agentName: null, roomTitle: null, itemTarget: null },
+      interaction: {
+        id: "install-sheets",
+        kind: "choice",
+        cardType: "app_install",
+        title: "Install App",
+        message: "Install this App with the declared capabilities?",
+        askerName: "",
+        requestedAtMs: 1_700_000_000_000,
+        choices: [],
+        appInstall: {
+          requestId: "req-sheets",
+          operation: "install",
+          review: { appId: "com.chariox.univer", publisherId: "com.chariox", publisherName: "Chariox", version: "1.0.1", capabilities: { filePicker: true } },
+        },
+      },
+    },
+  } as unknown as InboxEntry
+  const page = document.createElement("div")
+  const root = createRoot(page)
+  document.body.append(page)
+  t.after(async () => { await act(async () => root.unmount()); page.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <NotificationBanner entry={installEntry} compact={false} audible={false} autoHideMs={0} onOpen={() => {}} onClose={() => {}} />
+      </DataProvider>,
+    )
+  })
+  assert.equal(page.querySelector("[data-banner-sender]")?.textContent, "Sheets")
+  assert.equal(page.querySelector("[data-banner-title]")?.textContent, "Install Sheets?")
+  assert.doesNotMatch(page.textContent ?? "", /Univer/i)
 })
 
 test("row 1912: a card whose code takes long does not leave the person without a word", async t => {
