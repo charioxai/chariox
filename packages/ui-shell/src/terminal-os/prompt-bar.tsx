@@ -1767,14 +1767,17 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       await replace(edited.file, edited)
     })
   }
+  const hasDraftOrDictation = Boolean(sendText.trim() || current.attachments.length || dictation.phase !== "idle")
   // A working agent, or one the kernel says a Stop ends waits of: the Stop button and Escape both offer it.
   const stoppable = !targetRestarted && (working || stopTurn.ends.length > 0)
+  // On the phone there is no Escape key: keep a one-press Stop button beside Send while a draft or active dictation stands in the field.
+  const phoneStopBesideSend = phone.active && stoppable && !stopTurn.accepted && hasDraftOrDictation
   // Nothing to queue: the button is Stop. A draft or active dictation keeps it Send, which queues the draft behind the turn.
-  const stopNow = stoppable && !stopTurn.accepted && (stopTurn.stopping || (!sendText.trim() && !current.attachments.length && dictation.phase === "idle"))
+  const stopNow = stoppable && !stopTurn.accepted && !phoneStopBesideSend && (stopTurn.stopping || !hasDraftOrDictation)
   // Once shown, Stop stays a moment: a turn that ends by itself within it does not flash the button between Stop and Send.
   // A Stop the person pressed hands back to Send as soon as the kernel takes it.
   if (stopNow && stopSince.current === null) stopSince.current = Date.now()
-  const stopHeld = !targetRestarted && !stopNow && !stopTurn.accepted && !stopTurn.stopping && stopSince.current !== null && Date.now() - stopSince.current < stopHoldMs && !sendText.trim() && !current.attachments.length && dictation.phase === "idle"
+  const stopHeld = !targetRestarted && !stopNow && !stopTurn.accepted && !stopTurn.stopping && stopSince.current !== null && Date.now() - stopSince.current < stopHoldMs && !hasDraftOrDictation
   if (!stopNow && !stopHeld) stopSince.current = null
   const stopMode = stopNow || stopHeld
   useEffect(() => {
@@ -1784,7 +1787,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }, [stopHeld])
   const keyPlatform = useKeyPlatform()
   const sendTooltip = phone.active ? "Send prompt" : `Enter for queuing\n${keyPlatform === "mac" ? "Command" : "Ctrl"}+Enter for queuing\nShift+Enter for new line`
-  const sendLabel = stopTurn.stopping ? "Stopping…" : stopMode ? "Stop turn" : "Send prompt"
+  const stopLabel = stopTurn.stopping ? "Stopping…" : "Stop turn"
+  const sendLabel = stopMode ? stopLabel : "Send prompt"
   const newRoomHint = phone.active ? "Start a Room…" : "Ask to start a new Room…"
   const placeholder = matchedAssistant ? `Ask ${matchedAssistantName}…` : firstDefaultAssistantMode ? "Ask an assistant…" : target.kind === "newRoom" ? newRoomHint : target.kind === "none" ? target.reason : `Message ${name || "an agent"}…`
   const newRoomSourceDraftId = (retryDraftId: string | undefined) =>
@@ -1904,7 +1908,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const visiblePendingCaptures = pendingCaptures.filter(item => draftKeyNow(item.draftKey) === id)
   const hasAttachments = current.attachments.length > 0 || visiblePendingCaptures.length > 0
   const dictatedOpen = dictatedDraftId === id && current.text.trim().length > 0
-  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || dictatedOpen || hasAttachments || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
+  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || dictatedOpen || hasAttachments || phoneStopBesideSend || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
   const phoneExpanded = !compact || expanded || dictation.phase !== "idle"
   const openNewRoomSettings = useCallback(() => { setSheet(null); setActiveReturnedDraftId(null); setPanel("newRoom") }, [])
   const onNewRoomPickedRef = useRef<(kernel: KernelId, picks: NewRoomPicks, field?: "workspace" | "worktree" | "model" | "account" | "variant" | "access" | "serviceTier") => void>(() => {})
@@ -2131,7 +2135,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           ) : (
             <button ref={microphone} type="button" className={`prompt-icon-button${dictation.phase === "idle" ? "" : " active"}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} aria-label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></button>
           )}
-          <button type="button" className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} aria-label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend) || undefined} disabled={targetRestarted || (stopMode ? false : loading.current.has(id) || flushingSend || target.kind === "none" || (!sendText.trim() && !current.attachments.length && dictation.phase === "idle"))} onClick={() => { if (targetRestarted) return; if (stopMode) stopAsked.press(); else void send() }}><Icon name={stopMode ? "stop" : "send"} /></button>
+          {phoneStopBesideSend ? (
+            <button type="button" className="prompt-icon-button prompt-stop-button" data-action="stop-turn" data-tooltip={stopLabel} aria-label={stopLabel} aria-busy={stopTurn.stopping || undefined} disabled={targetRestarted} onClick={() => { if (targetRestarted) return; stopAsked.press() }}><Icon name="stop" /></button>
+          ) : null}
+          <button type="button" className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} aria-label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend) || undefined} disabled={targetRestarted || (stopMode ? false : loading.current.has(id) || flushingSend || target.kind === "none" || !hasDraftOrDictation)} onClick={() => { if (targetRestarted) return; if (stopMode) stopAsked.press(); else void send() }}><Icon name={stopMode ? "stop" : "send"} /></button>
         </span>
       </div>
     </div>
