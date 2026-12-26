@@ -4,7 +4,7 @@
 // Secondary views sit above agent panes (z-index: 2): a Browser capture proves their paint lies below the page from this level.
 // A stripe under the terminal (a refusal, an offline kernel, an ended shell) is a grid row of this view: the stack's own 50% limit would cut it to half of that row.
 // A terminal tab holds its title and running agent line, so the strip stays tall enough for both without jumping height.
-// At phone widths the selected view takes the workspace beside the Room panel while a Terminal view is open; fullscreen secondary views keep their own rules.
+// At phone widths the selected view takes the full workspace beside the Room panel whenever any secondary view is open; fullscreen secondary views keep their own rules.
 export const roomViewStyles = `
 .terminal-os .workspace-related-header {
 display: flex;
@@ -326,6 +326,9 @@ gap: calc(var(--px)*3);
 .terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen):not([data-main-focused="true"]) .room-view-surface.secondary-view:not(.view-focused),
 .terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen):not([data-main-focused="true"]) .room-secondary-views .room-view-separator {
 display: none;
+}
+.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen):not([data-main-focused="true"]) .room-secondary-column {
+display: contents;
 }
 }
 .terminal-os .room-terminal-screens {
