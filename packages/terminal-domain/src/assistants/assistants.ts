@@ -163,7 +163,7 @@ export function createMemoryAssistantsController(
     const current = rows.get()
     seq += 1
     const now = Date.now()
-    const makeDefault = options.makeDefault ?? current.length === 0
+    const makeDefault = options.makeDefault === true
     const defaultName = current.length === 0 ? "Assistant" : `Assistant ${seq}`
     const created: PersonAssistantRow = {
       id: `assistant-${seq}`,
@@ -217,8 +217,9 @@ export function createMemoryAssistantsController(
 
   const remove = (key: string): void => {
     rows.update(list => {
+      const removed = list.find(row => assistantKey(row) === key)
       const remaining = list.filter(row => assistantKey(row) !== key)
-      if (remaining.length > 0 && !remaining.some(row => row.is_default)) {
+      if (removed?.is_default && remaining.length > 0 && !remaining.some(row => row.is_default)) {
         const now = Date.now()
         return remaining.map((row, index) => (index === 0 ? { ...row, is_default: true, default_since_ms: now } : row))
       }

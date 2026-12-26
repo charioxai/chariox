@@ -2084,3 +2084,90 @@ async fn row_463_switching_assistant_provider_away_and_back_restores_conversatio
         assert_eq!(agent.provider_resume_state().claude_session_id(), None);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2392_first_created_assistant_never_becomes_default_by_itself() {
+    let home = crate::test_support::TestWorktree::new("assistants_row2392_no_auto_default");
+    let router = router_on(&home);
+    let (provider, model) = CHOICES;
+
+    // Creating the first assistant on a machine without make_default=true must not mark it default.
+    let AssistantsResult::Created { assistant: first } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create", "name": "Helper 1", "provider": provider, "model": model, "make_default": false,
+        }),
+    )
+    .await
+    else {
+        panic!("first assistant should create")
+    };
+    assert!(
+        !first.is_default,
+        "first created assistant must not become default by itself"
+    );
+    assert_eq!(first.default_since_ms, None);
+
+    // Listing assistants must also keep it unmarked when no default has been set on this machine.
+    let listed_after_first = listed(&router).await;
+    assert_eq!(listed_after_first.len(), 1);
+    assert!(!listed_after_first[0].is_default);
+    assert_eq!(listed_after_first[0].default_since_ms, None);
+
+    // Creating a second assistant with omitted make_default also leaves no default set.
+    let AssistantsResult::Created { assistant: second } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create", "name": "Helper 2", "provider": provider, "model": model,
+        }),
+    )
+    .await
+    else {
+        panic!("second assistant should create")
+    };
+    assert!(!second.is_default);
+    assert_eq!(second.default_since_ms, None);
+    assert!(
+        listed(&router)
+            .await
+            .iter()
+            .all(|item| !item.is_default && item.default_since_ms.is_none()),
+        "no assistant on the machine becomes default until somebody sets one"
+    );
+
+    // Explicitly setting the default marks only the chosen assistant.
+    let AssistantsResult::Updated { assistant: chosen } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "set_default", "assistant_id": second.assistant_id,
+        }),
+    )
+    .await
+    else {
+        panic!("set_default should succeed")
+    };
+    assert!(chosen.is_default);
+    assert!(chosen.default_since_ms.is_some());
+    assert_eq!(
+        listed_default(&router, 2).await.as_deref(),
+        Some(second.assistant_id.as_str())
+    );
+
+    // Explicit make_default=true on create still moves the default as requested.
+    let AssistantsResult::Created { assistant: third } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create", "name": "Helper 3", "provider": provider, "model": model, "make_default": true,
+        }),
+    )
+    .await
+    else {
+        panic!("third assistant with make_default=true should create")
+    };
+    assert!(third.is_default);
+    assert!(third.default_since_ms.is_some());
+    assert_eq!(
+        listed_default(&router, 3).await.as_deref(),
+        Some(third.assistant_id.as_str())
+    );
+}
