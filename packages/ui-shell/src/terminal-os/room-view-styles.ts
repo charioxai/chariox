@@ -320,7 +320,11 @@ gap: calc(var(--px)*3);
 }
 @media (max-width: 700px) {
 .terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen)[data-has-terminal="true"][data-terminal-secondary-focused="true"] > :is(.main-view, .room-view-separator),
-.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen)[data-has-terminal="true"][data-main-focused="true"] > :is(.room-secondary-views, .room-view-separator) {
+.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen)[data-has-terminal="true"][data-main-focused="true"] > :is(.room-secondary-views, .room-view-separator),
+.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen):not([data-main-focused="true"]) > :is(.main-view, .room-view-separator),
+.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen)[data-main-focused="true"] > :is(.room-secondary-views, .room-view-separator),
+.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen):not([data-main-focused="true"]) .room-view-surface.secondary-view:not(.view-focused),
+.terminal-os .room-views-layout.has-secondary:not(.secondary-fullscreen):not([data-main-focused="true"]) .room-secondary-views .room-view-separator {
 display: none;
 }
 }
