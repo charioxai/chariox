@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 mod utility_cancellation;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -257,6 +259,11 @@ impl ProviderRunActorMailbox {
 
     pub fn claude_runs_exited_while_idle(&self, only: Option<&str>) -> Vec<(String, bool)> {
         self.runtime_registry.claude_runs_exited_while_idle(only)
+    }
+
+    pub fn antigravity_runs_exited_while_idle(&self, only: Option<&str>) -> Vec<String> {
+        self.runtime_registry
+            .antigravity_runs_exited_while_idle(only)
     }
 
     pub fn claude_run_has_live_unparked_process(&self, run_id: &str) -> bool {

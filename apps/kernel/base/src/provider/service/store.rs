@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::runtime::checked_lock::{CheckedMutex, CheckedMutexGuard};
 use std::sync::Arc;
 
@@ -258,6 +260,22 @@ impl ProviderProcessServiceStore {
     /// each with whether it ended before it took any turn.
     pub fn claude_runs_exited_while_idle(&self, only: Option<&str>) -> Vec<(String, bool)> {
         self.read().claude_runs_exited_while_idle(only)
+    }
+
+    /// Antigravity runs (all, or `only` that one) whose ACP child exited while idle.
+    pub fn antigravity_runs_exited_while_idle(&self, only: Option<&str>) -> Vec<String> {
+        self.read().antigravity_runs_exited_while_idle(only)
+    }
+
+    /// Whether `run_id`'s managed provider child process has already exited while idle.
+    pub fn provider_child_exited_while_idle(&self, run_id: &str) -> bool {
+        let service = self.read();
+        !service
+            .claude_runs_exited_while_idle(Some(run_id))
+            .is_empty()
+            || !service
+                .antigravity_runs_exited_while_idle(Some(run_id))
+                .is_empty()
     }
 
     pub fn run_actor_mailbox(&self) -> crate::provider::ProviderRunActorMailbox {
