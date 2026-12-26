@@ -13,6 +13,21 @@ import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInk
 const HOLD_MS = 1500
 const held = new WeakMap<Element, {node: HTMLElement; timer?: ReturnType<typeof setTimeout>; cleanup?: () => void}>()
 const patchMeta = new WeakMap<HTMLElement, { element: Element; owner: Document; place?: () => void }>()
+const fullscreenSyncHooks = new WeakMap<Document, Set<() => void>>()
+const registerFullscreenSync = (doc: Document, fn: () => void): (() => void) => {
+  let set = fullscreenSyncHooks.get(doc)
+  if (!set) { set = new Set(); fullscreenSyncHooks.set(doc, set) }
+  set.add(fn)
+  return () => {
+    set!.delete(fn)
+    if (set!.size === 0) fullscreenSyncHooks.delete(doc)
+  }
+}
+const notifyFullscreenHooks = (doc: Document) => {
+  const set = fullscreenSyncHooks.get(doc)
+  if (!set || set.size === 0) return
+  for (const fn of [...set]) fn()
+}
 export const releasePatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node.remove() }
 const release = releasePatch
 
@@ -242,6 +257,7 @@ export const raisePatch = (node: HTMLElement) => {
 /** Row 497: patches shown again after a page popover or modal entered the top layer, so they stay last in it.
  * Row 2423: patches whose target lies outside an active [chariox-fullscreen] element are hidden/released instead of raised over fullscreen. */
 export const raisePatches = (doc: Document) => {
+  notifyFullscreenHooks(doc)
   const nodes = doc.documentElement?.querySelectorAll<HTMLElement>(':scope > [data-chariox-region-video][popover], :scope > [data-chariox-region-held][popover]')
   if (!nodes) return
   for (let i = 0; i < nodes.length; i += 1) {
@@ -252,9 +268,6 @@ export const raisePatches = (doc: Document) => {
         releasePatch(meta.element)
       } else if (meta.place) {
         meta.place()
-      } else {
-        node.style.setProperty('visibility', 'hidden', 'important')
-        try { if (node.matches(':popover-open')) node.hidePopover() } catch { /* not in the top layer */ }
       }
       continue
     }
@@ -262,8 +275,9 @@ export const raisePatches = (doc: Document) => {
     raisePatch(node)
   }
 }
-/** Row 2423: reconcile root region overlays and drop stale held snapshots when leaving fullscreen. */
+/** Row 2423: reconcile root region overlays, film holes, and drop stale held snapshots when leaving fullscreen. */
 export const syncFullscreenPatches = (doc: Document) => {
+  notifyFullscreenHooks(doc)
   const nodes = doc.documentElement?.querySelectorAll<HTMLElement>(':scope > [data-chariox-region-video], :scope > [data-chariox-region-held]')
   if (!nodes) return
   for (let i = 0; i < nodes.length; i += 1) {
@@ -359,7 +373,7 @@ const filmHole = (element: HTMLElement, owner: Document, video: () => HTMLVideoE
   let node: HTMLElement | undefined, root: Element | undefined
   const where = (): { spot: FilmSpot; box: PatchBox; doc: Document; root: Element } | undefined => {
     const g = shown()
-    if (!g || !element.isConnected) return undefined
+    if (!g || !element.isConnected || coveredByFullscreen(element, owner)) return undefined
     const r = rootRect(element, owner), view = r.doc.defaultView, at = inWindow(r.doc)
     if (!view || !at || !(r.width > 0 && r.height > 0)) return undefined
     // A page someone zoomed with two fingers lies elsewhere than its layout says.
@@ -423,7 +437,7 @@ const filmHole = (element: HTMLElement, owner: Document, video: () => HTMLVideoE
       const root = rootRect(element, owner).doc, docs = inWindow(root)?.docs ?? [root]
       const inner = new Set<Document>(docs)
       for (let doc: Document | undefined = element.ownerDocument; doc && !inner.has(doc); doc = doc.defaultView?.frameElement?.ownerDocument) inner.add(doc)
-      const offs = [watchOverlayMovement(element, root, owner, moved, true)]
+      const offs = [watchOverlayMovement(element, root, owner, moved, true), registerFullscreenSync(root, moved)]
       const on = (target: EventTarget | null | undefined, type: string, heard: (event: Event) => void) => {
         target?.addEventListener(type, heard, { capture: true, passive: true })
         offs.push(() => target?.removeEventListener(type, heard, true))
@@ -671,6 +685,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   let lastSnapshot: ((context: CanvasRenderingContext2D) => boolean | void) | undefined, lastWidth = 0, lastHeight = 0, lastOffsetX = 0, lastOffsetY = 0
   let watchingPlacement = false
   let placeWatchOff = () => {}
+  let fsSyncDoc: Document | undefined
+  let fsSyncOff = () => {}
   const watchPlacement = (rootDoc: Document) => {
     if (watchingPlacement) return
     watchingPlacement = true
@@ -682,9 +698,17 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     placeWatchOff = () => { watchingPlacement = false; stop(); placeWatchOff = () => {} }
   }
   const place = () => {
+    if (closed) return
     patchMeta.set(video, { element, owner, place })
     const r = rootRect(element, owner), view = r.doc.defaultView
     if (!view) return
+    if (fsSyncDoc !== r.doc) {
+      fsSyncOff()
+      fsSyncDoc = r.doc
+      fsSyncOff = registerFullscreenSync(r.doc, () => {
+        if (!closed && element.isConnected) { placeDirty = true; place() }
+      })
+    }
     if (!placed) watchPlacement(r.doc)
     // Row 532 / 2423: an element transiently collapsed to 0x0 or covered by an outside [chariox-fullscreen]
     // element must hide its root overlay instead of painting at (0, 0) or above the fullscreen layer.
@@ -712,7 +736,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   }
   const close = (preserveFrame = false) => {
     if (closed) return
-    closed = true; wakeAckWaiters(); off(); placeWatchOff(); hole?.close(); clearTimeout(layersTimer)
+    closed = true; wakeAckWaiters(); off(); placeWatchOff(); fsSyncOff(); fsSyncOff = () => {}; fsSyncDoc = undefined; hole?.close(); clearTimeout(layersTimer)
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
     const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)

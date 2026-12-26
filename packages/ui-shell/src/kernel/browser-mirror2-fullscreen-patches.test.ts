@@ -131,6 +131,7 @@ function makeHarness() {
         if (sel === '[chariox-fullscreen]') return attrs.has('chariox-fullscreen')
         return false
       },
+      closest: () => null,
       showPopover: () => {
         popOpen = true
         const idx = topLayerOrder.indexOf(el)
@@ -215,7 +216,7 @@ function makeHarness() {
     addEventListener() {},
     removeEventListener() {},
     createElement: (tag: string) => makeEl(tag, doc),
-    querySelector: (sel: string) => sel === '[chariox-fullscreen]' ? activeFullscreen : null,
+    querySelector: (sel: string) => sel === '[chariox-fullscreen]' ? (activeFullscreen?.isConnected ? activeFullscreen : null) : null,
   }
   const html = makeEl('html', doc, () => ({ x: 0, y: 0, width: 432, height: 784 }))
   const body = makeEl('body', doc, () => ({ x: 0, y: 0, width: 432, height: 784 }))
@@ -322,5 +323,83 @@ test('Row 2423: outside-fullscreen region overlays and retirement holds stay hid
     surfRetire.close()
     surfLive.close()
     surfPreHeld.close()
+  }
+})
+
+test('Row 2423: outside-fullscreen overlay first presented during fullscreen mounts on exit, filmHole yields on enter/exit, and detaching fullscreen reconciles overlays', async () => {
+  const { doc, html, body, owner, makeEl, renderer } = makeHarness()
+
+  const frame = makeEl('div', doc, () => ({ x: 0, y: 0, width: 432, height: 784 }))
+  const outsideVideo = makeEl('video', doc, () => ({ x: 12, y: 400, width: 200, height: 112 }))
+  const lateCanvas = makeEl('canvas', doc, () => ({ x: 12, y: frame.isConnected && frame.hasAttribute('chariox-fullscreen') ? 260 : 540, width: 200, height: 100 }))
+  body.append(frame, outsideVideo, lateCanvas)
+
+  const frameRec: Mirror2Record = { id: 'nFrame', parent: 'nBody', kind: 'element', tag: 'div', state: { fullscreen: false } }
+  const bodyRec: Mirror2Record = { id: 'nBody', parent: 'nHtml', kind: 'element', tag: 'body' }
+  renderer.dom.set('nBody', body)
+  renderer.ids.set(body, 'nBody')
+  renderer.records.set('nBody', bodyRec)
+  renderer.dom.set('nFrame', frame)
+  renderer.ids.set(frame, 'nFrame')
+  renderer.records.set('nFrame', frameRec)
+
+  // Make inWindow() succeed for filmHole.spot() by letting frameElement=null on top window.
+  doc.defaultView.parent = doc.defaultView
+  doc.defaultView.document = doc
+  doc.defaultView.devicePixelRatio = 1
+  doc.defaultView.innerWidth = 432
+  doc.defaultView.innerHeight = 784
+
+  const bind = () => () => {}
+  const fakeCanvasSource: any = { width: 200, height: 100 }
+  const fakeVideoSource: any = { width: 200, height: 112 }
+  const surfOutsideVideo = await openMirror2RegionSurface(outsideVideo, [200, 112], owner, bind, undefined, true)
+  const surfLateCanvas = await openMirror2RegionSurface(lateCanvas, [200, 100], owner, bind, undefined, true)
+
+  try {
+    await surfOutsideVideo.present(fakeVideoSource, { x: 0, y: 0, width: 200, height: 112, scale: 1 }, { sequence: 1, stream: 1, snapshot: () => true })
+    const hole = surfOutsideVideo.hole
+    assert.ok(hole, 'video surface exposes hole')
+    let holeMovedCount = 0
+    const unwatchHole = hole.watch(() => { holeMovedCount++ }, () => {})
+    try {
+      assert.ok(hole.spot(), 'filmHole.spot() is available before fullscreen')
+
+      // 1. Enter fullscreen on #frame -> outside video filmHole.spot() must immediately become undefined and notify watch().
+      frameRec.state = { fullscreen: true }
+      renderer.uaState(frame)
+      assert.equal(hole.spot(), undefined, 'covered outside-fullscreen video must not report a filmHole.spot()')
+      assert.ok(holeMovedCount >= 1, 'fullscreen enter notifies filmHole watch callback')
+
+      // 2. Outside-fullscreen canvas first presented WHILE fullscreen is active stays disconnected/hidden during fullscreen.
+      await surfLateCanvas.present(fakeCanvasSource, { x: 0, y: 0, width: 200, height: 100, scale: 1 }, { sequence: 2, stream: 2, snapshot: () => true })
+      const livePatchesDuring = html.children.filter((c: any) => c.hasAttribute('data-chariox-region-video'))
+      assert.equal(livePatchesDuring.every((p: any) => p.style.getPropertyValue('visibility') === 'hidden'), true, 'no outside patch visible during fullscreen')
+      const countBeforeExit = livePatchesDuring.length
+
+      // 3. Detach #frame via children op (without fullscreen: false op) -> syncFullscreenPatches must connect & show lateCanvas at y=540 and wake filmHole!
+      const movedBeforeDetach = holeMovedCount
+      body.removeChild = (child: any) => child.remove()
+      body.insertBefore = (child: any) => { if (!body.children.includes(child)) body.append(child) }
+      ;(renderer as any).doc = doc
+      ;(renderer as any).forgetTree = () => {}
+      ;(renderer as any).hydrateFrames = () => {}
+      renderer.dom.set('nOutVid', outsideVideo); renderer.ids.set(outsideVideo, 'nOutVid'); renderer.records.set('nOutVid', { id: 'nOutVid', parent: 'nBody', kind: 'tile', tag: 'video', size: [200, 112] })
+      renderer.dom.set('nLateCan', lateCanvas); renderer.ids.set(lateCanvas, 'nLateCan'); renderer.records.set('nLateCan', { id: 'nLateCan', parent: 'nBody', kind: 'tile', tag: 'canvas', size: [200, 100] })
+      ;(BrowserMirror2Renderer.prototype as any).op.call(renderer, { op: 'children', id: 'nBody', children: ['nOutVid', 'nLateCan'], nodes: [] }, [])
+
+      assert.equal(frame.isConnected, false, 'fullscreen frame detached')
+      const livePatchesAfter = html.children.filter((c: any) => c.hasAttribute('data-chariox-region-video'))
+      assert.ok(livePatchesAfter.length > countBeforeExit, 'late canvas overlay connected and mounted after fullscreen element detached')
+      const latePatch = livePatchesAfter[livePatchesAfter.length - 1]
+      assert.equal(latePatch.matches(':popover-open'), true, 'late canvas overlay raised on fullscreen exit')
+      assert.equal(latePatch.style.getPropertyValue('top'), '540px', 'late canvas overlay positioned at restored y=540px')
+      assert.ok(holeMovedCount > movedBeforeDetach, 'detaching fullscreen notifies filmHole watch callback')
+    } finally {
+      unwatchHole()
+    }
+  } finally {
+    surfOutsideVideo.close()
+    surfLateCanvas.close()
   }
 })

@@ -3171,7 +3171,20 @@ export class BrowserMirror2Renderer {
   }
   private uaState(element: Element): void {
     const record = this.records.get(this.ids.get(element) ?? ''), state: Mirror2State = record?.state ?? {}
-    if (!record || !element.isConnected) return
+    if (!record) return
+    if (!element.isConnected) {
+      if (element.hasAttribute('chariox-fullscreen') && !state.fullscreen) {
+        element.removeAttribute('chariox-fullscreen')
+        this.fullscreenShownPopovers.delete(element)
+        if (this.fullscreenAddedPopoverAttr.has(element)) {
+          this.fullscreenAddedPopoverAttr.delete(element)
+          if (record.attrs?.popover === undefined) element.removeAttribute('popover')
+        }
+        if (element.ownerDocument) syncFullscreenPatches(element.ownerDocument)
+        if (this.doc && element.ownerDocument !== this.doc) syncFullscreenPatches(this.doc)
+      }
+      return
+    }
     const html = element as HTMLElement
     // `:defined` is rewritten to :not([chariox-undefined]) by the kernel's sanitizer: no viewer registry
     // definition outlives its source document (a reset or replaced frame document reuses the viewer's).
@@ -4096,10 +4109,17 @@ export class BrowserMirror2Renderer {
         // The renderer's own head nodes (the page policy and the scrollbar style) are not the page's:
         // a head update keeps them pinned at the front so @layer chariox-native-scrollbar stays first.
         // Forgotten before removal: a detached iframe no longer exposes its document.
+        let detachedFullscreen = false
         for (const child of Array.from(container.childNodes)) {
           if (keep.has(child) || isRegionOverlay(child) || isTileInk(child)) continue
           if (!this.ids.has(child) && child.nodeType === 1 && (child as Element).matches?.('meta[http-equiv], style[data-chariox-native-scrollbar]')) { headPrefix.push(child); continue }
+          if (child.nodeType === 1 && ((child as Element).hasAttribute?.('chariox-fullscreen') || Boolean((child as Element).querySelector?.('[chariox-fullscreen]')))) detachedFullscreen = true
           this.forgetTree(child); container.removeChild(child)
+        }
+        if (detachedFullscreen) {
+          const detachedDoc = node.nodeType === 9 ? node as Document : node.ownerDocument
+          if (detachedDoc) syncFullscreenPatches(detachedDoc)
+          if (this.doc && detachedDoc !== this.doc) syncFullscreenPatches(this.doc)
         }
         const ordered = headPrefix.length ? [...headPrefix, ...desired] : desired
         for (let i = 0; i < ordered.length; i++) if (container.childNodes[i] !== ordered[i]) {
