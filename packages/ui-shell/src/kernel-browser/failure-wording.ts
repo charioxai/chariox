@@ -47,8 +47,17 @@ const causes: ReadonlyMap<string, string> = new Map([
   ["browser_root_user_unsupported", "the machine's browser cannot run as the root user, so the machine must run as a normal user"],
   ["browser_launch_failed", "the browser could not start on this machine"],
   ["browser_executable_missing", "no browser is installed on this machine"],
-  ["browser_runtime_node_missing", "the browser runtime (Node.js) is missing on this machine"],
-  ["browser_controller_missing", "the browser component is not installed on this machine"],
+  ["browser_runtime_node_missing", "the browser runtime (Node.js) is missing on this machine. Run Chariox Setup's repair on this machine or install Node.js"],
+  ["browser_controller_missing", "the browser component is not installed on this machine. Run Chariox Setup's repair on this machine"],
+  // Row 2480: missing Linux desktop and keyboard prerequisites name what is missing and the repair step.
+  ["desktop_prerequisite_xvfb_unavailable", "the program Xvfb is missing on this machine. Run Chariox Setup's repair on this machine or install xvfb"],
+  ["desktop_prerequisite_bwrap_unavailable", "the program bwrap (Bubblewrap) is missing on this machine. Run Chariox Setup's repair on this machine or install bubblewrap"],
+  ["desktop_prerequisite_dbus_daemon_unavailable", "the program dbus-daemon is missing on this machine. Run Chariox Setup's repair on this machine or install dbus"],
+  ["desktop_prerequisite_openbox_unavailable", "the window manager openbox is missing on this machine. Run Chariox Setup's repair on this machine or install openbox"],
+  ["desktop_prerequisite_setxkbmap_unavailable", "the program setxkbmap is missing on this machine. Run Chariox Setup's repair on this machine or install x11-xkb-utils"],
+  ["desktop_executable_unavailable", "a required desktop program is missing on this machine. Run Chariox Setup's repair on this machine"],
+  ["native_keyboard_pillow_missing", "the Python Pillow library is missing on this machine. Run Chariox Setup's repair on this machine or install python3-pil"],
+  ["native_keyboard_xlib_missing", "the Python Xlib library is missing on this machine. Run Chariox Setup's repair on this machine or install python3-xlib"],
   ["browser_pivot_root_missing", "the program pivot_root is missing on this machine. Install the package that has it: util-linux, on Ubuntu 26.04 util-linux-extra"],
   ["browser_executable_unavailable", "no browser was found on this machine. Install Chromium or Chrome"],
   ["browser_account_unavailable", "this machine has no usable account for its browser. Check that the programs useradd and getent are installed and that chariox-browser is a locked system account"],
@@ -106,13 +115,13 @@ function knownCause(reason: string): string | null {
   if (/^MP-\d+: /.test(reason)) return "the page could not be shown safely"
   if (/^Browser (?:display|input|mirror) /.test(reason)) return "the browser display was closed"
   // A host failure reaches the viewer as "Error <token> <file>:<line>:<column>".
-  const host = /\b(browser_[a-z0-9_]+)\b/.exec(reason)?.[1]
+  const host = /\b((?:browser|desktop|native_keyboard)_[a-z0-9_]+)\b/.exec(reason)?.[1]
   return host ? (causes.get(host) ?? browserExitPhrase(host)) : null
 }
 
 // Reasons that stay until someone changes the machine: the first open says them at once instead of waiting for a browser that cannot come.
 export const browserCannotStart = (reason: string): string | null =>
-  /\bbrowser_(?:pivot_root_missing|account_unavailable|confinement_nested|mount_not_permitted|ownership_not_permitted|confinement_denied|user_namespace_denied|policy_mount_denied|confinement_check_failed|launcher_missing|executable_unavailable|executable_missing|executable_permission_denied|sandbox_unavailable|namespace_permission_denied|root_user_unsupported)\b/.test(reason)
+  /\b(?:browser_(?:pivot_root_missing|account_unavailable|confinement_nested|mount_not_permitted|ownership_not_permitted|confinement_denied|user_namespace_denied|policy_mount_denied|confinement_check_failed|launcher_missing|executable_unavailable|executable_missing|executable_permission_denied|sandbox_unavailable|namespace_permission_denied|root_user_unsupported|runtime_node_missing|controller_missing)|desktop_prerequisite_(?:bwrap|xvfb|dbus_daemon|openbox|setxkbmap)_unavailable|desktop_executable_unavailable|native_keyboard_(?:pillow|xlib)_missing)\b/.test(reason)
     ? `The browser cannot start because ${knownCause(reason)}.`
     : null
 

@@ -123,12 +123,32 @@ test("row 2089: every reason that stays until someone changes the machine is sai
     ["MP-08: the browser namespace launcher is unavailable. Install util-linux or repair the Chariox host installation, then retry", /program unshare is missing/],
     ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_executable_unavailable kernel-browser-process.mjs:41:9)", /no browser was found on this machine\. Install Chromium or Chrome\.$/],
     ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_sandbox_unavailable kernel-browser-process.mjs:381:27)", /sandbox is not available/],
+    // Row 2480: missing Linux desktop/keyboard prerequisites name the missing program and next step.
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_xvfb_unavailable linux-owned-desktop.mjs:246:24)", /Xvfb is missing.*Setup/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_bwrap_unavailable linux-owned-desktop.mjs:246:24)", /bwrap.*missing.*Setup/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_dbus_daemon_unavailable linux-owned-desktop.mjs:246:24)", /dbus-daemon is missing.*Setup/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_openbox_unavailable linux-owned-desktop.mjs:246:24)", /openbox is missing.*Setup/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_setxkbmap_unavailable linux-owned-desktop.mjs:246:24)", /setxkbmap is missing.*Setup/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_executable_unavailable linux-owned-desktop.mjs:140:25)", /desktop program is missing.*Setup/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error NATIVE_DEPENDENCY_MISSING native_keyboard_pillow_missing native-keyboard-channel.mjs:12:24)", /Pillow.*missing.*Setup/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error NATIVE_DEPENDENCY_MISSING native_keyboard_xlib_missing native-keyboard-channel.mjs:12:24)", /Xlib.*missing.*Setup/],
   ]
   for (const [message, said] of cases) {
     const { controller } = machine(failure(`kernel_browser_failed: ${message}`))
     await controller.refreshWindowAccess(true)
     await controller.openHome()
     assert.match(controller.cannotStart ?? "nothing said", said, message)
+    assert.match(controller.cannotStart ?? "", /^The browser cannot start because .+\.$/)
+    assert.doesNotMatch(controller.cannotStart ?? "", /MP-|MD-|kernel|browser_/)
+  }
+  for (const [raw, said] of [
+    ["could not locate a trusted Node.js executable", /Node\.js.*missing.*Setup/],
+    ["browser controller script not found", /browser component is not installed.*Setup/],
+  ] as const) {
+    const { controller } = machine(failure(`kernel_browser_failed: ${raw}`))
+    await controller.refreshWindowAccess(true)
+    await controller.openHome()
+    assert.match(controller.cannotStart ?? "nothing said", said, raw)
     assert.match(controller.cannotStart ?? "", /^The browser cannot start because .+\.$/)
     assert.doesNotMatch(controller.cannotStart ?? "", /MP-|MD-|kernel|browser_/)
   }
