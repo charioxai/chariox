@@ -268,6 +268,7 @@ impl KernelRuntimeState {
             let said = SaidBefore {
                 sudo: grant_id.starts_with("sudo:"),
                 standing: self.messages_service().standing_send(user, &target)?,
+                person_asked: self.person_asked_in_reach_grant(grant_id),
                 ..Default::default()
             };
             if self.agent_text(&target, said)? == Text::Ask {
@@ -338,6 +339,7 @@ impl KernelRuntimeState {
                     sudo,
                     ask_me,
                     standing: service.standing_send(owner, &target)?,
+                    person_asked: self.person_asked_in_turn(session, agent.id()),
                 };
                 if self.agent_text(&target, said)? == Text::Ask {
                     return self

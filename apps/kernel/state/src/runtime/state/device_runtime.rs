@@ -418,7 +418,7 @@ impl KernelRuntimeState {
         let agent = caller.caller.is_agent();
         let actor = connectivity_actor_label(caller);
 
-        if agent {
+        if agent && !self.person_asked_in_caller_turn(caller) {
             self.request_connectivity_agent_approval(&owner, &actor, change, revert_secs)
                 .await?;
         }
