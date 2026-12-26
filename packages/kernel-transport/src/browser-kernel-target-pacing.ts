@@ -75,8 +75,7 @@ export class IntervalGate {
 export type KernelTargetPace = {
   readonly presence: PacedQuestion
   readonly failureRefreshes: IntervalGate
-  /** Incremented whenever any client in this page learns this kernel hot-reloaded (`kernel_reload: true`). */
-  readonly reloadEpoch: () => number
+  /** Told whenever any client in this page learns this kernel hot-reloaded (`kernel_reload: true`). */
   readonly noteKernelReload: () => void
   readonly onKernelReload: (listener: () => void) => () => void
 }
@@ -90,14 +89,11 @@ export class KernelTargetPacing {
   of(target: string): KernelTargetPace {
     let pace = this.targets.get(target)
     if (!pace) {
-      let epoch = 0
       const reloadListeners = new Set<() => void>()
       pace = {
         presence: new PacedQuestion(this.nowMs),
         failureRefreshes: new IntervalGate(failureRefreshIntervalMs),
-        reloadEpoch: () => epoch,
         noteKernelReload: () => {
-          epoch += 1
           for (const listener of [...reloadListeners]) listener()
         },
         onKernelReload: (listener) => {

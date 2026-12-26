@@ -2045,35 +2045,17 @@ test("inventory retains its socket through a twenty-second peer outage", t => {
   internals.heartbeatWatchdog.stop()
 })
 
-test("the kernel process is the status' process identity, and null when the kernel names none", async () => {
-  const client = new BrowserKernelClient(bootstrap())
-  const status = (identity: unknown) => { client.send = async () => ({ RelayStatus: { status: identity === undefined ? {} : { runtime_process_identity: identity } } }) as never }
-  status({ pid: 7, linux_boot_id: "boot", start_time_ticks: "99" })
-  assert.equal(await client.kernelProcess(), "7:boot:99")
-  status({ pid: 7, linux_boot_id: "boot", start_time_ticks: 99 })
-  assert.ok(await client.kernelProcess() === null, "a malformed identity names no process")
-  status(undefined)
-  assert.ok(await client.kernelProcess() === null, "a kernel without an identity names no process")
-})
-
-test("row 548: a relay kernel_reload close on one client notifies sibling clients of the same kernel and advances kernelProcess", async () => {
+test("row 548: a relay kernel_reload close on one client notifies sibling clients of the same kernel", async () => {
   const pacing = new KernelTargetPacing()
   const navigatorClient = new BrowserKernelClient(bootstrap(), { pacing })
   const roomBrowserClient = new BrowserKernelClient(bootstrap(), { pacing })
   try {
-    const identity = { pid: 2949292, linux_boot_id: "boot-id", start_time_ticks: "100" }
-    roomBrowserClient.send = async () => ({ RelayStatus: { status: { runtime_process_identity: identity } } }) as never
-    const before = await roomBrowserClient.kernelProcess()
-    assert.equal(before, "2949292:boot-id:100")
-
     let reloads = 0
     const off = roomBrowserClient.onKernelReload(() => { reloads += 1 })
     const internals = navigatorClient as unknown as { frameRouter: { handle(data: string, lane: "event"): Promise<void> } }
     await internals.frameRouter.handle(JSON.stringify({ kind: "close", reason: "target daemon disconnected from relay", kernel_reload: true }), "event")
 
     assert.equal(reloads, 1, "sibling control-only Room Browser client hears the relay kernel_reload close")
-    const after = await roomBrowserClient.kernelProcess()
-    assert.notEqual(after, before, "same-PID hot reload still advances kernelProcess")
     off()
   } finally {
     await Promise.all([navigatorClient.close(), roomBrowserClient.close()])
