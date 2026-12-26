@@ -319,6 +319,7 @@ mod tests {
             choice_id: Some("deny".into()),
             reply: Some("deny".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(
             classify_skill_mutation_approval(&timed_out),
@@ -330,6 +331,7 @@ mod tests {
             choice_id: Some("deny".into()),
             reply: Some("deny".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(
             classify_skill_mutation_approval(&denied),
@@ -341,6 +343,7 @@ mod tests {
             choice_id: Some("allow".into()),
             reply: Some("allow".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(
             classify_skill_mutation_approval(&approved),

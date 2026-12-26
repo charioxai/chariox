@@ -301,6 +301,7 @@ impl KernelRuntimeState {
                                         .into(),
                                 ),
                                 withdrawn: false,
+                                files: Vec::new(),
                             }
                         }
                         Err(error) => {
@@ -1101,6 +1102,7 @@ impl KernelRuntimeState {
                             .into(),
                     ),
                     withdrawn: false,
+                    files: Vec::new(),
                 }
             }
             Err(error) => {

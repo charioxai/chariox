@@ -6,6 +6,7 @@ use crate::terminal::TerminalOutputKind;
 
 use super::parts::{handle_message_part_delta, handle_message_part_updated};
 use super::permission::handle_permission_request;
+use super::question::handle_question_request;
 use super::snapshot::{
     collect_new_completed_assistant_messages, latest_assistant_usage_tokens,
     opencode_message_completes_active_prompt, opencode_messages_active_prompt_failure,
@@ -418,6 +419,18 @@ pub fn drain_opencode_events(
                     &request,
                 )?;
             }
+            Ok(OpenCodeEvent::QuestionAsked { request }) => {
+                if request.session_id != state.session_id {
+                    continue;
+                }
+                handle_question_request(
+                    run,
+                    state,
+                    provider_run_id,
+                    native_interaction_bridge.clone(),
+                    &request,
+                )?;
+            }
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => {
                 // The new subscription has no known delta offset. Its first
@@ -722,6 +735,7 @@ fn event_needs_blocking_work(state: &OpenCodeRuntimeState, event: &OpenCodeEvent
             session_id == &state.session_id && state.session_errors_require_prompt_match
         }
         OpenCodeEvent::PermissionAsked { request } => request.session_id == state.session_id,
+        OpenCodeEvent::QuestionAsked { request } => request.session_id == state.session_id,
     }
 }
 

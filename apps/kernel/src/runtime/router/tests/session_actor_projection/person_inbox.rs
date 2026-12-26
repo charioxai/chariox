@@ -164,6 +164,7 @@ async fn the_inbox_lists_the_owners_cards_from_every_room_newest_first_and_drops
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
     let mut command = KernelCommand::from_local_request("answer", None, None, &request);
     command.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
@@ -729,6 +730,7 @@ async fn kernel_access_request_lands_in_person_inbox_and_pushes_over_feed() {
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
     let mut deny_cmd = KernelCommand::from_local_request("deny-ka", None, None, &deny);
     deny_cmd.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);

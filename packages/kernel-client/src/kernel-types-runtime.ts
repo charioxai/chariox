@@ -260,6 +260,21 @@ export type RuntimeInteraction = RuntimeInteractionSubject & RuntimeInteractionP
   installation_id?: string | null
   /** Protocol 1024: structured subject for a kernel-owned App folder access request card. */
   folder_request?: AppFolderRequestPresentation | null
+  /** Protocol 1101 (row 2409): agent request for one or more files from the person. */
+  file_request?: RuntimeInteractionFileRequest | null
+}
+
+/** Protocol 1101 (row 2409): agent request for one or more files on a Question card. */
+export type RuntimeInteractionFileRequest = {
+  multiple?: boolean
+  accept?: string[]
+}
+
+/** Protocol 1101 (row 2409): sanitized file payload sent via RespondToInteraction.files. */
+export type InteractionFileReply = {
+  name: string
+  contents_base64: string
+  mime_type?: string | null
 }
 
 /** Protocol 1024: structured folder-request metadata carried on a kernel-owned folder-request card. */

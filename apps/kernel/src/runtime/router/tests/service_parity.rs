@@ -902,6 +902,7 @@ async fn row_1247_app_confirmation_is_person_only_for_notifications_and_inbox_cl
                     custom_reply: None,
                     passkey: None,
                     passkey_remember_minutes: None,
+                    files: None,
                 }),
             )
             .await
@@ -927,6 +928,7 @@ async fn row_1247_app_confirmation_is_person_only_for_notifications_and_inbox_cl
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         },
     ))
     .await

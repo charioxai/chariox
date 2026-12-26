@@ -852,6 +852,7 @@ async fn profile_compaction_does_not_block_session_commands_or_interaction_respo
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         },
     );
     let command = crate::runtime::command::KernelCommand::from_local_request(

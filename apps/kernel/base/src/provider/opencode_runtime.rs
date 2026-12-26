@@ -9,6 +9,7 @@ mod free_limit_tests;
 mod handover;
 mod parts;
 mod permission;
+mod question;
 #[cfg(test)]
 mod retry_status_tests;
 mod snapshot;

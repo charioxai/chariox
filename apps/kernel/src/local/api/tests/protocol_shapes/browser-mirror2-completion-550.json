@@ -1,6 +1,6 @@
 {
-  "local_protocol": 1100,
-  "peer_protocol": 481,
+  "local_protocol": 1101,
+  "peer_protocol": 482,
   "reset_header": {
     "snapshot_complete": false
   },

@@ -587,6 +587,7 @@ impl KernelRuntimeOwnedState {
                     choice_id: None,
                     reply: Some(super::RESTART_INTERRUPTED_MESSAGE.into()),
                     withdrawn: false,
+                    files: Vec::new(),
                 }
             } else {
                 super::super::PendingInteractionResolution {
@@ -594,6 +595,7 @@ impl KernelRuntimeOwnedState {
                     choice_id: None,
                     reply: None,
                     withdrawn: true,
+                    files: Vec::new(),
                 }
             };
             let _ = sender.send(resolution);

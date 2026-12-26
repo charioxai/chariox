@@ -573,6 +573,7 @@ fn redacts_credential_enrollment_interaction_secrets() {
         custom_reply: Some(callback.to_string()),
         passkey: Some(crate::local::ApprovalPasskey::new("passkey-secret")),
         passkey_remember_minutes: Some(5),
+        files: None,
     });
     let response_command =
         KernelCommand::from_local_request("credential-response", None, None, &response_request);

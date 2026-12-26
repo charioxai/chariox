@@ -875,6 +875,7 @@ async fn owner_agent_locked_vault_login_raises_room_unlock_card_and_audits_agent
                 custom_reply: Some("correct horse battery".into()),
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             },
         ))
         .await

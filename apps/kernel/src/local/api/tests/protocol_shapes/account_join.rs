@@ -10,7 +10,7 @@ fn account_join_1085_snapshot_and_hash() {
     let bytes = include_bytes!("account-join-1085.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "2b307216288a136d4dc7990382372fd31b811c1218c6008df00f8f3beeb546cf"
+        "cf9e0c0cde260c6c44e9bfb30d1b128e33b2973bdbd2a619e4a1e653d276e594"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

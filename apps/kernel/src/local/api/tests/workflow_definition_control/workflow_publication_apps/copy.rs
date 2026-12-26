@@ -120,6 +120,7 @@ fn approve(harness: &LocalRouterTestHarness, deployed: &Deployed, release: &str)
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             },
         ))
         .unwrap();

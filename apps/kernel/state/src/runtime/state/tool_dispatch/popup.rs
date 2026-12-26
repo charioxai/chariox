@@ -272,6 +272,38 @@ impl KernelRuntimeState {
                 "an action card must be raised by a local agent's own provider run",
             ));
         }
+        let file_request = match args.file_request {
+            Some(request) => {
+                if args.view.is_some() || args.action.is_some() {
+                    return Err(popup_error(
+                        "file_request cannot be combined with a browser view or action card",
+                    ));
+                }
+                if request.accept.len() > 16 {
+                    return Err(popup_error(
+                        "file_request.accept accepts at most 16 entries",
+                    ));
+                }
+                let mut accept = Vec::with_capacity(request.accept.len());
+                for raw in request.accept {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > 64
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(popup_error(
+                            "each file_request.accept entry must be 1–64 non-control bytes",
+                        ));
+                    }
+                    accept.push(trimmed.to_string());
+                }
+                Some(crate::session::RuntimeInteractionFileRequest {
+                    multiple: request.multiple,
+                    accept,
+                })
+            }
+            None => None,
+        };
         if args.choices.is_empty() && args.view.is_some() {
             return Err(DaemonError::LocalTransport {
                 operation: "runtime_tool_request_popup",
@@ -313,6 +345,23 @@ impl KernelRuntimeState {
             })
             .collect::<Vec<_>>();
         add_person_done(args.view.as_ref(), &mut choices);
+        if let Some(request) = file_request.as_ref() {
+            if choices.iter().all(|choice| choice.id() != "files") {
+                choices.insert(
+                    0,
+                    crate::session::RuntimeInteractionChoice::new(
+                        "files",
+                        if request.multiple {
+                            "Choose files"
+                        } else {
+                            "Choose file"
+                        },
+                        "files",
+                        Some(crate::session::RuntimeInteractionChoiceStyle::Primary),
+                    ),
+                );
+            }
+        }
         if choices.iter().all(|choice| choice.id() != CANCEL_CHOICE_ID) {
             choices.push(crate::session::RuntimeInteractionChoice::new(
                 CANCEL_CHOICE_ID,
@@ -462,6 +511,9 @@ impl KernelRuntimeState {
         }
         if let Some(view) = view {
             interaction = interaction.with_view(view);
+        }
+        if let Some(file_request) = file_request {
+            interaction = interaction.with_file_request(file_request);
         }
         // Row 655 (one card per Tab): a waiting card and a wait:false card alike replace the agent's open plain card on
         // their Tab (popupcard 11-26: a wait:false card followed by a waiting one left both open).
@@ -636,6 +688,7 @@ impl KernelRuntimeState {
                             .into(),
                     ),
                     withdrawn: false,
+                    files: Vec::new(),
                 }
             }
             Err(error) => {
@@ -663,6 +716,9 @@ impl KernelRuntimeState {
             "choice_id": resolution.choice_id,
             "reply": resolution.reply,
         });
+        if !resolution.files.is_empty() {
+            payload["files"] = serde_json::to_value(&resolution.files).unwrap_or_default();
+        }
         if let Some(replaced) = replaced {
             payload["replaced"] = replaced.into();
         }

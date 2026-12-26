@@ -294,3 +294,200 @@ async fn a_meta_app_binding_approval_counts_as_a_runtime_tool_wait_inner() {
         &meta_run_id
     ));
 }
+
+#[test]
+fn row_2409_agent_file_request_card_validates_sanitizes_and_delivers_files() {
+    run_large_stack_async_test(
+        "row-2409-agent-file-request-card",
+        row_2409_agent_file_request_card_validates_sanitizes_and_delivers_files_inner,
+    );
+}
+
+async fn row_2409_agent_file_request_card_validates_sanitizes_and_delivers_files_inner() {
+    use base64::Engine as _;
+
+    let env = TestMetaRuntimeEnv::new("row2409-file-card");
+    let workspace = env.root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace should be created");
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            workspace.to_string_lossy(),
+            workspace.to_string_lossy(),
+        ))
+        .expect("session should be created");
+    let agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_alias("file-asker"))
+        .expect("agent should spawn");
+    let run = launch_test_provider(
+        &mut app,
+        session.id(),
+        agent.id(),
+        "dev-stub",
+        "dev-stub",
+        "test-model",
+    );
+    let token = run
+        .runtime_mcp_auth_token()
+        .expect("run should expose runtime MCP auth token")
+        .to_string();
+    let app = Arc::new(Mutex::new(app));
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::clone(&app),
+        4,
+    ));
+
+    let call_router = Arc::clone(&router);
+    let call_token = token.clone();
+    let call = tokio::spawn(async move {
+        call_router
+            .dispatch_authenticated_runtime_tool_call(
+                &call_token,
+                crate::transport::runtime_tools::REQUEST_POPUP_TOOL,
+                serde_json::json!({
+                    "title": "Upload report",
+                    "message": "Please share the text report.",
+                    "choices": [],
+                    "file_request": {
+                        "multiple": false,
+                        "accept": [".txt"]
+                    }
+                }),
+            )
+            .await
+    });
+
+    let interaction = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(found) = app
+                .lock()
+                .await
+                .sessions()
+                .get_session(session.id())
+                .expect("session should exist")
+                .active_interactions()
+                .iter()
+                .find(|card| card.agent_id() == Some(agent.id()))
+                .cloned()
+            {
+                break found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("file-request Question card should appear");
+    assert_eq!(interaction.card_type(), "Question");
+    let file_req = interaction
+        .file_request()
+        .expect("card should carry file_request metadata");
+    assert!(!file_req.multiple);
+    assert_eq!(file_req.accept, vec![".txt".to_string()]);
+
+    // Missing files on choice_id "files" must be rejected cleanly.
+    let err = router
+        .runtime_state
+        .answer_terminal_runtime_interaction_with_files(
+            session.id(),
+            interaction.id(),
+            "files",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(crate::local::KernelConnectionClass::Terminal),
+        )
+        .await
+        .expect_err("files choice without files must fail");
+    assert!(err.to_string().contains("Choose at least one file"));
+
+    // Path traversal and wrong extension must be rejected without closing the card.
+    let bad_name = vec![crate::local::InteractionFileReply {
+        name: "../secret.txt".into(),
+        contents_base64: base64::engine::general_purpose::STANDARD.encode(b"nope"),
+        mime_type: Some("text/plain".into()),
+    }];
+    assert!(router
+        .runtime_state
+        .answer_terminal_runtime_interaction_with_files(
+            session.id(),
+            interaction.id(),
+            "files",
+            None,
+            Some(&bad_name),
+            None,
+            None,
+            None,
+            Some(crate::local::KernelConnectionClass::Terminal),
+        )
+        .await
+        .is_err());
+
+    let wrong_ext = vec![crate::local::InteractionFileReply {
+        name: "script.sh".into(),
+        contents_base64: base64::engine::general_purpose::STANDARD.encode(b"echo hi"),
+        mime_type: None,
+    }];
+    assert!(router
+        .runtime_state
+        .answer_terminal_runtime_interaction_with_files(
+            session.id(),
+            interaction.id(),
+            "files",
+            None,
+            Some(&wrong_ext),
+            None,
+            None,
+            None,
+            Some(crate::local::KernelConnectionClass::Terminal),
+        )
+        .await
+        .is_err());
+
+    // Valid sanitized file succeeds and delivers private copy to the agent tool call.
+    let good = vec![crate::local::InteractionFileReply {
+        name: "report.txt".into(),
+        contents_base64: base64::engine::general_purpose::STANDARD.encode(b"hello row 2409"),
+        mime_type: Some("text/plain".into()),
+    }];
+    let outcome = router
+        .runtime_state
+        .answer_terminal_runtime_interaction_with_files(
+            session.id(),
+            interaction.id(),
+            "files",
+            None,
+            Some(&good),
+            None,
+            None,
+            None,
+            Some(crate::local::KernelConnectionClass::Terminal),
+        )
+        .await
+        .expect("valid file reply should resolve card");
+    assert_eq!(outcome, crate::local::InteractionOutcome::Answered);
+
+    let tool_result = call
+        .await
+        .expect("request_popup task should join")
+        .expect("request_popup should succeed");
+    assert!(tool_result.ok);
+    assert_eq!(tool_result.payload["status"], "answered");
+    assert_eq!(tool_result.payload["choice_id"], "files");
+    let files = tool_result.payload["files"]
+        .as_array()
+        .expect("tool result should carry delivered files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["name"], "report.txt");
+    assert_eq!(files[0]["bytes"], 14);
+    let saved_path = files[0]["path"].as_str().expect("delivered path");
+    assert_eq!(
+        std::fs::read_to_string(saved_path).expect("saved copy readable"),
+        "hello row 2409"
+    );
+    let _ = std::fs::remove_file(saved_path);
+    if let Some(dir) = std::path::Path::new(saved_path).parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}

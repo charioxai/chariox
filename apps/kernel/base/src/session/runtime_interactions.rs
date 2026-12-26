@@ -446,6 +446,9 @@ pub struct RuntimeInteraction {
     /// Protocol 1024: structured folder-request metadata for kernel-owned App folder request cards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     folder_request: Option<crate::local::AppFolderRequestPresentation>,
+    /// Protocol 1101 (row 2409): agent request for one or more files from the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_request: Option<RuntimeInteractionFileRequest>,
     /// Protocol 470: structured OS requester for external access decisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requester: Option<crate::local::KernelAccessRequester>,
@@ -483,6 +486,15 @@ pub struct RuntimeInteraction {
     /// Local only: when a forwarded decision stops being actionable.
     #[serde(skip)]
     decision_expires_at: Option<tokio::time::Instant>,
+}
+
+/// Protocol 1101 (row 2409): agent request for one or more files from the person on a Question card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeInteractionFileRequest {
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accept: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,6 +670,7 @@ impl RuntimeInteraction {
             app_confirmation: None,
             installation_id: None,
             folder_request: None,
+            file_request: None,
         }
     }
 
@@ -758,6 +771,13 @@ impl RuntimeInteraction {
         request: crate::local::AppFolderRequestPresentation,
     ) -> Self {
         self.folder_request = Some(request);
+        self
+    }
+    pub fn file_request(&self) -> Option<&RuntimeInteractionFileRequest> {
+        self.file_request.as_ref()
+    }
+    pub fn with_file_request(mut self, request: RuntimeInteractionFileRequest) -> Self {
+        self.file_request = Some(request);
         self
     }
     pub fn with_app_confirmation(mut self, frame: crate::local::AppConfirmationFrame) -> Self {
@@ -977,6 +997,7 @@ impl RuntimeInteraction {
             app_confirmation: None,
             installation_id: None,
             folder_request: None,
+            file_request: None,
         }
     }
 

@@ -93,6 +93,7 @@ impl Pane {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             });
         self.send(request).await.expect("the answer is taken");
     }

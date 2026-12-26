@@ -428,6 +428,7 @@ mod tests {
             choice_id: None,
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(install_decision(&timed_out), None);
 
@@ -436,6 +437,7 @@ mod tests {
             choice_id: Some("decline".into()),
             reply: Some("decline".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(install_decision(&timed_out_default), None);
 
@@ -444,6 +446,7 @@ mod tests {
             choice_id: Some("decline".into()),
             reply: Some("decline".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(install_decision(&declined), Some(false));
 
@@ -452,6 +455,7 @@ mod tests {
             choice_id: Some("approve".into()),
             reply: Some("approve".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(install_decision(&approved), Some(true));
     }

@@ -18,12 +18,20 @@ export type InteractionPasskeyProof = {
  * Like every request it is end-to-end encrypted to the kernel. */
 export type InteractionSecretAnswer = { readonly secret: string }
 
+/** Protocol 1101 (row 2409): one sanitized file payload supplied in RespondToInteraction.files. */
+export type InteractionFileReply = {
+  readonly name: string
+  readonly contents_base64: string
+  readonly mime_type?: string
+}
+
 export function respondToInteractionRequest(
   sessionId: string,
   interactionId: string,
   choiceId: string,
   customReply?: string | null,
   proof?: InteractionPasskeyProof | null,
+  files?: readonly InteractionFileReply[] | null,
 ) {
   return {
     RespondToInteraction: {
@@ -35,6 +43,7 @@ export function respondToInteractionRequest(
         passkey: proof.passkey,
         ...(proof.rememberMinutes ? { passkey_remember_minutes: proof.rememberMinutes } : {}),
       } : {}),
+      ...(files && files.length > 0 ? { files } : {}),
     },
   }
 }

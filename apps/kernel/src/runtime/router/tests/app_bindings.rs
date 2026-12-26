@@ -341,6 +341,7 @@ async fn ask_app_self_grant_waits_for_the_existing_permission_interaction() {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             });
         let mut command = KernelCommand::from_local_request(
             format!("app-binding-{choice}"),

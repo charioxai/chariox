@@ -741,6 +741,7 @@ impl KernelRuntimeState {
                     Ok(super::PendingInteractionResolution {
                         status: "timed_out", choice_id: None, reply: None,
                         withdrawn: false,
+                        files: Vec::new(),
                     })
                 }
                 result = &mut resolution_rx => result,
