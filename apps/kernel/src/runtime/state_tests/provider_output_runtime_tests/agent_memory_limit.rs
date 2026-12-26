@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 900: one runaway provider took a 125 GB host down because nothing
 //! limited the memory of agent work. Every provider run starts under the
 //! kernel's limit for all of it, and a provider the memory controller ended
@@ -130,6 +133,7 @@ fn kill_provider(launched: &mut Launched) {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_provider_run_starts_under_the_kernels_memory_limit_for_agent_work() {
+    crate::test_support::isolated_env_test!();
     let (parent, _guard) = delegated_cgroup_parent();
     let worktree = crate::test_support::TestWorktree::new("agent-memory-limit");
     let mut launched = launch_dev_stub(&worktree, parent.path());
@@ -155,6 +159,7 @@ async fn a_provider_run_starts_under_the_kernels_memory_limit_for_agent_work() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_provider_the_memory_controller_killed_ends_its_turn_naming_the_limit() {
+    crate::test_support::isolated_env_test!();
     let (parent, _guard) = delegated_cgroup_parent();
     let worktree = crate::test_support::TestWorktree::new("agent-memory-oom");
     let mut launched = launch_dev_stub(&worktree, parent.path());
@@ -249,6 +254,7 @@ impl Drop for ResetResourceProtectionOnDrop {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn disabling_memory_protection_clears_runs_memory_max_and_reenabling_restores_it() {
+    crate::test_support::isolated_env_test!();
     let _reset = ResetResourceProtectionOnDrop;
     let (parent, _guard) = delegated_cgroup_parent();
     let worktree = crate::test_support::TestWorktree::new("agent-memory-limit-toggle");
@@ -322,6 +328,7 @@ async fn disabling_memory_protection_clears_runs_memory_max_and_reenabling_resto
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_provider_run_starts_unbounded_when_memory_protection_is_disabled() {
+    crate::test_support::isolated_env_test!();
     let _reset = ResetResourceProtectionOnDrop;
     let (parent, _guard) = delegated_cgroup_parent();
     let worktree = crate::test_support::TestWorktree::new("agent-memory-limit-start-off");
