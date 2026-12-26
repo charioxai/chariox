@@ -153,6 +153,24 @@ pub struct HeldCatalogPeek {
     pub needs_refresh: bool,
 }
 
+fn cached_usable_stale_catalog(
+    provider_catalog_projection: &ProviderCatalogProjectionStore,
+    cache_key: &str,
+    catalog_revision: &str,
+    allow_stale: bool,
+) -> Option<crate::provider::OpenCodeProviderCatalog> {
+    if !allow_stale {
+        return None;
+    }
+    // A provisional warmup catalog with no connected providers (`CatalogLoad::Warmup`
+    // skips starting OpenCode's server before a client connects) must not be handed
+    // to a cold client as `LoadedStale`, or the UI shows "No model" and refuses the
+    // first prompt before OpenCode's free models finish loading.
+    provider_catalog_projection
+        .cached_scoped_for_revision(cache_key, catalog_revision)
+        .filter(|catalog| !catalog.connected.is_empty())
+}
+
 /// Checks whether a fresh (or allowed stale) catalog is already held in memory without starting
 /// background discovery yet.
 pub fn peek_held_catalog(
@@ -174,9 +192,12 @@ pub fn peek_held_catalog(
             needs_refresh: false,
         };
     }
-    let stale = provider_catalog_projection
-        .cached_scoped_for_revision(&cache_key, &catalog_revision)
-        .filter(|_| allow_stale);
+    let stale = cached_usable_stale_catalog(
+        provider_catalog_projection,
+        &cache_key,
+        &catalog_revision,
+        allow_stale,
+    );
     HeldCatalogPeek {
         catalog: stale,
         needs_refresh: true,
@@ -203,9 +224,12 @@ pub fn held_catalog(
     ) {
         return HeldCatalog::Held(catalog);
     }
-    let stale = provider_catalog_projection
-        .cached_scoped_for_revision(&cache_key, &catalog_revision)
-        .filter(|_| allow_stale);
+    let stale = cached_usable_stale_catalog(
+        provider_catalog_projection,
+        &cache_key,
+        &catalog_revision,
+        allow_stale,
+    );
     let failure = provider_catalog_projection.load_failure(&cache_key);
     refresh_provider_catalog_in_background(
         provider_catalog_projection.clone(),
@@ -254,9 +278,12 @@ pub async fn read_catalog(
         );
         return Ok(CatalogRead::Loaded(catalog));
     }
-    let stale = provider_catalog_projection
-        .cached_scoped_for_revision(&cache_key, &catalog_revision)
-        .filter(|_| allow_stale);
+    let stale = cached_usable_stale_catalog(
+        provider_catalog_projection,
+        &cache_key,
+        &catalog_revision,
+        allow_stale,
+    );
     if stale.is_some() || (allow_stale && caller_holds_catalog) {
         refresh_provider_catalog_in_background(
             provider_catalog_projection.clone(),
@@ -767,5 +794,123 @@ mod tests {
             "a foreign caller cannot resolve the replica or its cache"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Row 2580: a provisional warmup catalog with `connected: []` must not be served as
+    // `LoadedStale` to a cold client (`caller_holds_catalog == false`); a warm client
+    // still gets `Revalidating`, and a stale catalog with connected providers still
+    // answers `LoadedStale`.
+    #[tokio::test]
+    async fn row_2580_cold_client_waits_past_empty_provisional_warmup_catalog() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestTempDir::new("row2580-empty-provisional");
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            root.path().join("profiles.json"),
+        )
+        .unwrap();
+        let config = DaemonConfigProjectionStore::new(crate::config::DaemonConfig::for_tests());
+        let projection = ProviderCatalogProjectionStore::default();
+        let owner = "row2580-owner";
+        let request = crate::local::GetProviderCatalogRequest::default();
+        let key = provider_catalog_cache_key(owner, &request);
+        let revision = provider_catalog_revision(&registry, &request);
+        let generation = projection.invalidation_generation();
+
+        // Seed a provisional warmup entry with no connected providers (as `warm_catalog`
+        // produces when no Claude/Codex/Antigravity account is signed in yet).
+        projection.update_scoped_provisional_for_revision_if_generation(
+            &key,
+            crate::provider::OpenCodeProviderCatalog {
+                all: vec![],
+                default: BTreeMap::new(),
+                connected: vec![],
+            },
+            generation,
+            Some(revision.clone()),
+        );
+
+        // A warm client that already holds a catalog keeps its copy via Revalidating.
+        let warm_read = read_catalog(
+            &projection,
+            &config,
+            &registry,
+            owner,
+            request.clone(),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(warm_read, CatalogRead::Revalidating));
+
+        // Wait for the background refresh started by the warm read to settle, then
+        // re-seed an empty provisional entry and verify a cold client (`caller_holds_catalog = false`)
+        // performs the real load (`CatalogRead::Loaded`) instead of receiving `LoadedStale`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let refresh_gen = loop {
+            if let Some(g) = projection.begin_refresh(&key, FailureKept::No) {
+                break g;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        projection.finish_refresh(&key, refresh_gen, None);
+        projection.invalidate();
+        let gen2 = projection.invalidation_generation();
+        projection.update_scoped_provisional_for_revision_if_generation(
+            &key,
+            crate::provider::OpenCodeProviderCatalog {
+                all: vec![],
+                default: BTreeMap::new(),
+                connected: vec![],
+            },
+            gen2,
+            Some(revision.clone()),
+        );
+
+        let cold_read = read_catalog(
+            &projection,
+            &config,
+            &registry,
+            owner,
+            request.clone(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(cold_read, CatalogRead::Loaded(_)),
+            "cold client must not receive empty provisional warmup as LoadedStale"
+        );
+
+        // Conversely, a provisional entry WITH connected providers IS still served as LoadedStale.
+        let non_empty_projection = ProviderCatalogProjectionStore::default();
+        let gen3 = non_empty_projection.invalidation_generation();
+        non_empty_projection.update_scoped_provisional_for_revision_if_generation(
+            &key,
+            crate::provider::OpenCodeProviderCatalog {
+                all: vec![],
+                default: BTreeMap::new(),
+                connected: vec!["claude-p".into()],
+            },
+            gen3,
+            Some(revision),
+        );
+        let non_empty_read = read_catalog(
+            &non_empty_projection,
+            &config,
+            &registry,
+            owner,
+            request,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(non_empty_read, CatalogRead::LoadedStale(ref cat) if cat.connected == ["claude-p"]),
+            "non-empty provisional catalog should still serve LoadedStale immediately"
+        );
     }
 }

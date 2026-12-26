@@ -117,7 +117,7 @@ export function selectedProviderAccountStartBlockReason(
   const label = profile?.label ?? profileId ?? "default"
   const alternative = providerAccountsForProvider(profiles, provider)
     .find((candidate) => candidate.auth_state === "authenticated")
-  return `${label} needs sign-in. Sign in through Provider Accounts${alternative ? `, or select signed-in account ${alternative.label}` : ""}.`
+  return `${label} needs sign-in. Sign in through Accounts${alternative ? `, or select signed-in account ${alternative.label}` : ""}.`
 }
 
 export function providerAccountSignInCommand(profile: ProviderAccountProfile): string {

@@ -185,8 +185,8 @@ export function providerAccountWarning(
   }
   const alternative = accounts.find((profile) => profile.auth_state === "authenticated")
   const requirement = selected?.auth_state === "unknown"
-    ? "sign-in not checked. Refresh its status through Provider Accounts"
-    : "needs sign-in. Sign in through Provider Accounts"
+    ? "sign-in not checked. Refresh its status through Accounts"
+    : "needs sign-in. Sign in through Accounts"
   return `${selected?.label ?? accountProfileId ?? "Default account"} ${requirement}${alternative ? `, or select signed-in account ${alternative.label}` : ""}.`
 }
 
