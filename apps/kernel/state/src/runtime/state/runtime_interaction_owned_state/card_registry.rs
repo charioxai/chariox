@@ -18,12 +18,22 @@ pub use chariox_kernel_base::boundary_helpers::{
     antigravity_native_permission_card, antigravity_native_question_card,
 };
 
+/// Example folder path shown in the empty folder-request input field.
+pub fn app_folder_path_example(app_id: Option<&str>) -> &'static str {
+    if app_id == Some("com.chariox.music") {
+        "~/Music"
+    } else {
+        "~/Documents/Notes"
+    }
+}
+
 /// Registered kernel-owned App folder-request card definition (`card_action`).
 /// Carries canonical title, Decline + Approve folder path choices, `installation_id`,
 /// and structured `folder_request` metadata (`operation_id`, `installation_id`, `path`, `mode`).
 pub fn app_folder_request_card(
     operation_id: &str,
     installation_id: &str,
+    app_id: Option<&str>,
     names: &crate::runtime::state::app_request_card::AppRequestNames,
     reason: &str,
     path: Option<String>,
@@ -58,7 +68,7 @@ pub fn app_folder_request_card(
         crate::session::RuntimeInteractionCustomChoice::new(
             "approve_folder",
             copy("app_folder_approve", &[]),
-            Some("~/Documents/Notes".to_string()),
+            Some(app_folder_path_example(app_id).to_string()),
             Some(1),
             Some(4096),
         )
@@ -261,4 +271,44 @@ fn antigravity_native_question_card_passes_card_registry_admission() {
     let surface = InteractionSurface::native(&card)
         .expect("antigravity_native_question_card must be admitted by card_registry");
     assert_eq!(surface.name(), "Question");
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[test]
+fn row_2154_music_folder_request_card_uses_music_placeholder_and_other_apps_keep_notes() {
+    let music_names = crate::runtime::state::app_request_card::AppRequestNames {
+        app: "Music".to_string(),
+        machine: "Desk".to_string(),
+    };
+    let music_card = app_folder_request_card(
+        "op-music",
+        "inst-music",
+        Some("com.chariox.music"),
+        &music_names,
+        "Play songs from a folder",
+        None,
+        crate::local::AppFolderAccessMode::ReadOnly,
+    );
+    assert_eq!(
+        music_card.custom_choice().and_then(|c| c.placeholder()),
+        Some("~/Music")
+    );
+
+    let notes_names = crate::runtime::state::app_request_card::AppRequestNames {
+        app: "Notes".to_string(),
+        machine: "Desk".to_string(),
+    };
+    let notes_card = app_folder_request_card(
+        "op-notes",
+        "inst-notes",
+        Some("com.chariox.notes"),
+        &notes_names,
+        "Save notes in a folder",
+        None,
+        crate::local::AppFolderAccessMode::ReadWrite,
+    );
+    assert_eq!(
+        notes_card.custom_choice().and_then(|c| c.placeholder()),
+        Some("~/Documents/Notes")
+    );
 }

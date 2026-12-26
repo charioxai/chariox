@@ -19,6 +19,7 @@ pub fn folder_request_interaction_id(operation_id: &str) -> String {
 struct FolderRequestCardSpec {
     owner: String,
     installation_id: String,
+    app_id: String,
     names: super::app_request_card::AppRequestNames,
     session_id: String,
     operation_id: String,
@@ -224,8 +225,8 @@ impl KernelRuntimeState {
                 Ok(false) => continue,
                 Err(_) => continue,
             }
-            let Some(app_name) = self
-                .active_app_name(&req.owner_id, &req.installation_id)
+            let Some((app_id, app_name)) = self
+                .active_app_identity(&req.owner_id, &req.installation_id)
                 .await
             else {
                 continue;
@@ -236,6 +237,7 @@ impl KernelRuntimeState {
             self.admit_folder_request_card(FolderRequestCardSpec {
                 owner: req.owner_id,
                 installation_id: req.installation_id,
+                app_id,
                 names: self.names_of_app(app_name),
                 session_id,
                 operation_id: req.operation_id,
@@ -282,6 +284,7 @@ impl KernelRuntimeState {
         let FolderRequestCardSpec {
             owner,
             installation_id,
+            app_id,
             names,
             session_id,
             operation_id,
@@ -292,6 +295,7 @@ impl KernelRuntimeState {
         let card = crate::runtime::state::runtime_interaction_owned_state::app_folder_request_card(
             &operation_id,
             &installation_id,
+            Some(&app_id),
             &names,
             &reason,
             suggested_path,
@@ -418,6 +422,7 @@ impl KernelRuntimeState {
                             crate::runtime::state::runtime_interaction_owned_state::app_folder_request_card(
                                 &operation_id,
                                 &installation_id,
+                                Some(&app_id),
                                 &names,
                                 &reason,
                                 (!reply_path.trim().is_empty()).then_some(reply_path),

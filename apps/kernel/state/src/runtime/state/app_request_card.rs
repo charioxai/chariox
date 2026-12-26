@@ -21,22 +21,33 @@ impl AppRequestNames {
 }
 
 impl KernelRuntimeState {
-    /// The name of an installed App: its signed release's, else its App id. `None` while no release is active.
-    pub async fn active_app_name(&self, owner: &str, installation: &str) -> Option<String> {
+    /// The App id and display name of an installed App. `None` while no release is active.
+    pub async fn active_app_identity(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Option<(String, String)> {
         let store = self.owned.durable_state_store.clone();
         let (owner, installation) = (owner.to_owned(), installation.to_owned());
         tokio::task::spawn_blocking(move || {
             let installed = store.get_app_installation(&owner, &installation).ok()?;
             let name = installed.active?.release.display_name;
-            Some(
-                name.as_deref()
-                    .and_then(one_line_label)
-                    .unwrap_or(installed.app_id),
-            )
+            let label = name
+                .as_deref()
+                .and_then(one_line_label)
+                .unwrap_or_else(|| installed.app_id.clone());
+            Some((installed.app_id, label))
         })
         .await
         .ok()
         .flatten()
+    }
+
+    /// The name of an installed App: its signed release's, else its App id. `None` while no release is active.
+    pub async fn active_app_name(&self, owner: &str, installation: &str) -> Option<String> {
+        self.active_app_identity(owner, installation)
+            .await
+            .map(|(_, label)| label)
     }
 
     pub async fn app_request_names(&self, owner: &str, installation: &str) -> AppRequestNames {
