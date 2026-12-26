@@ -147,7 +147,6 @@ pub enum LocalDaemonResponse {
     AppViewInspected { installation_id: String, target_id: String, generation: String, development: bool, catalog_json: String },
     AppConfirmationInputChunk { interaction_id: String, offset: u64, total_bytes: u64, chunk: String, next_offset: Option<u64> },
     AppOAuthFlow(AppOAuthFlowSummary),
-    AppViewOpened { installation_id: String, target_id: String, origin: String, bound_agent_id: Option<String>, },
     /// The user's panel choice for the App's views in this session.
     AppViewPanelSet { installation_id: String, placement: Option<crate::session::AppPanelPlacement>, minimized: bool, },
     AppLogs { installation_id: String, entries: Vec<AppLogEntrySummary>, },

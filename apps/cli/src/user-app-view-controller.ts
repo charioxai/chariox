@@ -99,7 +99,7 @@ export function createUserAppViewController(deps: {
     })
   }
   async function handle(args: string[]): Promise<boolean> {
-    const appOpen = args[0] === "open" && args.length === 2
+    const appOpen = args[0] === "open" && args.length === 2 && Boolean(args[1]) && !args[1]!.startsWith("--")
     if (!appOpen && args[0] !== "view" && args[0] !== "views") return false
     const client = deps.client()
     const [action, ...rest] = appOpen ? ["open", args[1]!] : args[0] === "views" ? ["list", ...args.slice(1)] : args.slice(1)

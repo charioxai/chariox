@@ -298,50 +298,6 @@ fn app_worker_control_and_automation_shapes_are_versioned_and_owner_free() {
 }
 
 #[test]
-fn app_view_shapes_are_versioned_and_name_no_owner_or_asset() {
-    assert_eq!(
-        LOCAL_DAEMON_PROTOCOL_VERSION,
-        crate::test_support::expected_local_protocol_version()
-    );
-    let request = LocalDaemonRequest::OpenAppView(OpenAppViewRequest {
-        session_id: "session-1".into(),
-        installation_id: "todo".into(),
-    });
-    let response = LocalDaemonResponse::AppViewOpened {
-        installation_id: "todo".into(),
-        target_id: "target-1".into(),
-        origin: "https://a0.app.chariox.internal".into(),
-        bound_agent_id: Some("agent-1".into()),
-    };
-    let encoded = serde_json::to_vec(&request).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<LocalDaemonRequest>(&encoded).unwrap(),
-        request
-    );
-    let snapshot = serde_json::json!({"request": request, "response": response});
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
-    );
-    assert_eq!(
-        digest,
-        "8b9cf870eb8455654f2fb9c2e9bd719d938f17cd0363108b511d96d973e63d7b"
-    );
-    assert!(
-        serde_json::from_value::<LocalDaemonRequest>(serde_json::json!({
-            "OpenAppView": {"session_id": "s", "installation_id": "todo", "owner_id": "other"}
-        }))
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<LocalDaemonRequest>(serde_json::json!({
-            "OpenAppView": {"session_id": "s", "installation_id": "todo", "assets": []}
-        }))
-        .is_err()
-    );
-}
-
-#[test]
 fn app_view_panel_choice_shape_is_versioned() {
     assert_eq!(
         LOCAL_DAEMON_PROTOCOL_VERSION,

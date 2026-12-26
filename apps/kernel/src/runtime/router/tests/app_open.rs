@@ -18,13 +18,6 @@ async fn request(
         .await
 }
 
-fn open(session_id: &str) -> LocalDaemonRequest {
-    LocalDaemonRequest::OpenAppView(crate::local::OpenAppViewRequest {
-        session_id: session_id.into(),
-        installation_id: "installed".into(),
-    })
-}
-
 #[test]
 fn removed_room_app_tab_requests_fail_closed_while_installations_list() {
     std::thread::Builder::new()
@@ -85,12 +78,6 @@ async fn app_open_drill() {
     };
     assert_eq!(installations[0].installation_id, "installed");
     assert!(installations[0].active_release.is_some());
-
-    let err = request(&router, open(&room)).await.unwrap_err();
-    assert!(
-        matches!(err, DaemonError::AppViewUnavailable { .. }),
-        "{err:?}"
-    );
 
     let inspect = LocalDaemonRequest::InspectAppView(crate::local::InspectAppViewRequest {
         session_id: room.clone(),

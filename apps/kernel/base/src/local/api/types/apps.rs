@@ -977,15 +977,6 @@ pub struct UninstallAppRequest {
     pub delete_data: bool,
 }
 
-/// Opens the installation's view as a managed Tab in the session's Room
-/// browser. The kernel serves only the active release's signed UI files.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenAppViewRequest {
-    pub session_id: String,
-    pub installation_id: String,
-}
-
 /// Protocol 380: the user's choice for an App's agent panel in this session:
 /// where it sits and whether it is minimized. It wins over the App's own
 /// placement; omitted fields keep their current value, and `reset` first

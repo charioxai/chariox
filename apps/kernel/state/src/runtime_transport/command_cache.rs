@@ -398,7 +398,6 @@ pub fn request_is_cacheable(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::StartAppOAuth(_)
             | LocalDaemonRequest::GetAppOAuthStatus(_)
             | LocalDaemonRequest::CancelAppOAuth(_)
-            | LocalDaemonRequest::OpenAppView(_)
             | LocalDaemonRequest::SetAppViewPanel(_)
             | LocalDaemonRequest::UninstallApp(_)
             | LocalDaemonRequest::CreateAppInboxRoute(_)
