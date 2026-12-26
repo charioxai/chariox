@@ -397,7 +397,8 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
           const targetNode = findNode(cmd.node ?? "")
           if (!targetNode) return failCommand("node_not_found", `No node "${cmd.node ?? ""}" in this workflow.`)
           const endpointId = crypto.randomUUID()
-          const alias = cmd.alias?.trim() ? workflowAlias(cmd.alias) : nextEndpointAlias(targetNode.public_label || targetNode.id, (workflow.endpoints ?? []).map(item => item.alias))
+          const targetAgent = session.agents?.find(item => item.id === targetNode.agent_id)
+          const alias = cmd.alias?.trim() ? workflowAlias(cmd.alias) : nextEndpointAlias(workflowNodeDisplayName(targetNode, targetAgent?.alias, targetNode.id), (workflow.endpoints ?? []).map(item => item.alias))
           return runAsync("workflow_endpoint_failed", async () => {
             await controller.design({ kind: "endpoint_add", workflow_id: workflow.id, endpoint: { id: endpointId, alias, entry_node_id: targetNode.id } })
             return { workflow: workflow.id, action: "add", endpoint: endpointId, alias, node: targetNode.id }
