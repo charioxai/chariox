@@ -6,7 +6,46 @@ use chariox_app_runtime::{
 };
 use rusqlite::{Connection, Transaction};
 use serde_json::Value;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+
+/// Clock sampled during one App inbox delivery pass.
+///
+/// Production passes use [`AppInboxClock::live`], which advances monotonically from the pass start
+/// without falling behind wall time. Tests can supply a caller-controlled clock via
+/// [`AppInboxClock::from_fn`] so deadline transitions are deterministic regardless of host load.
+#[derive(Clone)]
+pub struct AppInboxClock {
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl AppInboxClock {
+    pub fn live(base_now_ms: u64) -> Self {
+        let started = std::time::Instant::now();
+        Self {
+            now: Arc::new(move || {
+                base_now_ms
+                    .saturating_add(started.elapsed().as_millis() as u64)
+                    .max(crate::session::unix_epoch_ms())
+            }),
+        }
+    }
+
+    pub fn from_fn(now: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        Self { now: Arc::new(now) }
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        (self.now)()
+    }
+}
+
+impl std::fmt::Debug for AppInboxClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppInboxClock")
+            .field("now_ms", &self.now_ms())
+            .finish()
+    }
+}
 
 pub enum AppInboxOperation {
     CreateRoute {
@@ -73,8 +112,7 @@ pub enum AppInboxOperation {
     },
     ClaimDelivery {
         sequence: i64,
-        base_now_ms: u64,
-        base_instant: std::time::Instant,
+        clock: AppInboxClock,
     },
     ExpireClaimed {
         sequence: i64,
@@ -290,18 +328,12 @@ fn apply(
             tx.commit()?;
             Ok(AppInboxOutcome::Due(due))
         }
-        AppInboxOperation::ClaimDelivery {
-            sequence,
-            base_now_ms,
-            base_instant,
-        } => {
+        AppInboxOperation::ClaimDelivery { sequence, clock } => {
             // Sample a fresh clock at claim execution time inside the durable writer
             // so time spent waiting in the writer queue is included in the expiry check.
             // `claim_delivery_in` returns `expires_at_ms` directly via RETURNING and
             // propagates any read/decode error before commit, rolling back `in_flight=1`.
-            let writer_now_ms = base_now_ms
-                .saturating_add(base_instant.elapsed().as_millis() as u64)
-                .max(crate::session::unix_epoch_ms());
+            let writer_now_ms = clock.now_ms();
             let tx = connection.transaction()?;
             let expires_at_ms = app_inbox::claim_delivery_in(&tx, sequence, writer_now_ms)?;
             tx.commit()?;

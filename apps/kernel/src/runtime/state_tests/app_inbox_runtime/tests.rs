@@ -641,8 +641,12 @@ async fn two_item_page_crossing_both_deadlines_delivers_first_and_never_invokes_
         .unwrap();
     wait(|| control.active_app_lease("alice", "installed").is_some()).await;
 
-    // Phase 1: two-item page where item 1's slow handler (200ms) crosses both items' deadlines.
-    let seed_now_1 = crate::session::unix_epoch_ms();
+    // Phase 1: two-item page driven by the pass's own clock (synthetic epoch decoupled from
+    // wall time) so host load before item 1 is claimed can never expire it prematurely.
+    // Once item 1 is dispatched, the clock crosses both items' shared deadline so item 1
+    // finishes and settles delivered while item 2 expires at claim without starting.
+    let pass_now_1 = 1_000_000u64;
+    let deadline = pass_now_1 + 60_000;
     for (occ, text) in [("occ-1", "slow"), ("occ-2", "must-not-run")] {
         store
             .app_inbox(AppInboxOperation::Accept {
@@ -652,12 +656,10 @@ async fn two_item_page_crossing_both_deadlines_delivers_first_and_never_invokes_
                 occurrence_id: occ.into(),
                 payload: json!({"text": text}),
                 generation: 1,
-                now_ms: seed_now_1,
+                now_ms: pass_now_1,
             })
             .unwrap();
     }
-    let pass_now_1 = crate::session::unix_epoch_ms();
-    let deadline = pass_now_1 + 80;
     {
         let db = rusqlite::Connection::open(store.path()).unwrap();
         db.execute(
@@ -667,7 +669,20 @@ async fn two_item_page_crossing_both_deadlines_delivers_first_and_never_invokes_
         .unwrap();
     }
 
-    state.app_inbox_pass(pass_now_1).await;
+    let phase1_samples = Arc::new(AtomicUsize::new(0));
+    let phase1_clock = AppInboxClock::from_fn({
+        let samples = Arc::clone(&phase1_samples);
+        move || {
+            // Samples 0..4 cover Due, plan_app_delivery, ClaimDelivery(occ-1), and dispatch(occ-1);
+            // once occ-1 is dispatched, subsequent samples (settle + ClaimDelivery(occ-2)) are past deadline.
+            if samples.fetch_add(1, Ordering::AcqRel) < 4 {
+                pass_now_1
+            } else {
+                deadline + 1
+            }
+        }
+    });
+    state.app_inbox_pass_with_clock(phase1_clock).await;
 
     let phase1 = counts(&state);
     assert_eq!(phase1.delivered, 1, "item 1 must settle delivered");
@@ -703,9 +718,8 @@ async fn two_item_page_crossing_both_deadlines_delivers_first_and_never_invokes_
     // Phase 2: full inbox at capacity where a concurrent Accept arrives past the deadline while
     // item 1 (`cap-1`) is claimed and in-flight; item 1 stays protected and settles delivered,
     // while unclaimed `cap-2` expires and is never invoked.
-    // Insert all MAX_PENDING rows first, then arm their shared expiry deadline right before the pass
-    // so fsync time across 1024 inserts cannot expire `cap-1` before `app_inbox_pass` starts.
-    let seed_now_2 = crate::session::unix_epoch_ms();
+    let pass_now_2 = 2_000_000u64;
+    let deadline_2 = pass_now_2 + 60_000;
     store
         .app_inbox(AppInboxOperation::Accept {
             owner: "alice".into(),
@@ -714,7 +728,7 @@ async fn two_item_page_crossing_both_deadlines_delivers_first_and_never_invokes_
             occurrence_id: "cap-1".into(),
             payload: json!({"text": "slow"}),
             generation: 1,
-            now_ms: seed_now_2,
+            now_ms: pass_now_2,
         })
         .unwrap();
     store
@@ -725,7 +739,7 @@ async fn two_item_page_crossing_both_deadlines_delivers_first_and_never_invokes_
             occurrence_id: "cap-2".into(),
             payload: json!({"text": "must-not-run"}),
             generation: 1,
-            now_ms: seed_now_2,
+            now_ms: pass_now_2,
         })
         .unwrap();
     for i in 2..chariox_app_runtime::app_inbox::MAX_PENDING {
@@ -737,12 +751,10 @@ async fn two_item_page_crossing_both_deadlines_delivers_first_and_never_invokes_
                 occurrence_id: format!("cap-fill-{i}"),
                 payload: json!({"text": format!("fill-{i}")}),
                 generation: 1,
-                now_ms: seed_now_2,
+                now_ms: pass_now_2,
             })
             .unwrap();
     }
-    let pass_now_2 = crate::session::unix_epoch_ms();
-    let deadline_2 = pass_now_2 + 80;
     {
         let db = rusqlite::Connection::open(store.path()).unwrap();
         db.execute(
@@ -752,11 +764,24 @@ async fn two_item_page_crossing_both_deadlines_delivers_first_and_never_invokes_
         .unwrap();
     }
 
+    let phase2_now = Arc::new(AtomicU64::new(pass_now_2));
+    let phase2_samples = Arc::new(AtomicUsize::new(0));
+    let phase2_clock = AppInboxClock::from_fn({
+        let now = Arc::clone(&phase2_now);
+        let samples = Arc::clone(&phase2_samples);
+        move || {
+            if samples.fetch_add(1, Ordering::AcqRel) < 4 {
+                now.load(Ordering::Acquire)
+            } else {
+                deadline_2 + 50
+            }
+        }
+    });
     let pass_task = tokio::spawn({
         let state = state.clone();
-        async move { state.app_inbox_pass(pass_now_2).await }
+        async move { state.app_inbox_pass_with_clock(phase2_clock).await }
     });
-    // Wait until the real worker has recorded `cap-1` (which happens right before its 200ms sleep),
+    // Wait until the real worker has recorded `cap-1` (right before its 200ms handler sleep),
     // guaranteeing `cap-1` is claimed and in-flight when the capacity Accept arrives past `deadline_2`.
     wait(|| {
         frames()
@@ -764,6 +789,7 @@ async fn two_item_page_crossing_both_deadlines_delivers_first_and_never_invokes_
             .any(|f| f["method"] == "events.deliver" && f["params"]["occurrence_id"] == "cap-1")
     })
     .await;
+    phase2_now.store(deadline_2 + 50, Ordering::Release);
     store
         .app_inbox(AppInboxOperation::Accept {
             owner: "alice".into(),
@@ -1008,10 +1034,14 @@ async fn queued_claim_and_generation_validation_crossing_deadline_expire_before_
     wait(|| control.active_app_lease("alice", "installed").is_some()).await;
 
     // 1. A queued ClaimDelivery whose deadline passes before execution inside the durable writer
-    //    is refused and expired by the writer's fresh clock (not claimed with its stale base_now_ms).
-    let base_now = crate::session::unix_epoch_ms();
-    let base_instant = std::time::Instant::now();
-    let deadline_1 = base_now + 80;
+    //    is refused and expired by the writer's clock sample (not claimed with a stale timestamp).
+    let base_now = chariox_app_runtime::app_inbox::PENDING_LIFETIME_MS + 3_000_000;
+    let deadline_1 = base_now + 60_000;
+    let clock_1_now = Arc::new(AtomicU64::new(base_now));
+    let clock_1 = AppInboxClock::from_fn({
+        let now = Arc::clone(&clock_1_now);
+        move || now.load(Ordering::Acquire)
+    });
     let AppInboxOutcome::Accepted(Accepted::New(queued_seq)) = store
         .app_inbox(AppInboxOperation::Accept {
             owner: "alice".into(),
@@ -1026,25 +1056,24 @@ async fn queued_claim_and_generation_validation_crossing_deadline_expire_before_
     else {
         panic!("expected new occurrence");
     };
-    tokio::time::sleep(Duration::from_millis(130)).await;
+    clock_1_now.store(deadline_1 + 1, Ordering::Release);
     let outcome = store
         .app_inbox(AppInboxOperation::ClaimDelivery {
             sequence: queued_seq,
-            base_now_ms: base_now,
-            base_instant,
+            clock: clock_1,
         })
         .unwrap();
     assert_eq!(
         outcome,
         AppInboxOutcome::Claimed(None),
-        "writer fresh clock must refuse and expire a claim that crossed its deadline"
+        "writer clock sample must refuse and expire a claim that crossed its deadline"
     );
     assert_eq!(counts(&state).expired, 1);
 
-    // 2. Generation/schema validation runs BEFORE claiming; if validation crosses the deadline,
-    //    the subsequent claim expires the row and never invokes the worker handler.
-    let pass_now = crate::session::unix_epoch_ms();
-    let deadline_2 = pass_now + 80;
+    // 2. Generation/schema validation runs BEFORE claiming; if the clock crosses the deadline
+    //    before ClaimDelivery executes, the claim expires the row and never invokes the worker.
+    let pass_now = chariox_app_runtime::app_inbox::PENDING_LIFETIME_MS + 4_000_000;
+    let deadline_2 = pass_now + 60_000;
     let AppInboxOutcome::Accepted(Accepted::New(gen_seq)) = store
         .app_inbox(AppInboxOperation::Accept {
             owner: "alice".into(),
@@ -1068,17 +1097,27 @@ async fn queued_claim_and_generation_validation_crossing_deadline_expire_before_
     .unwrap();
     drop(db);
 
-    state
-        .owned
-        .pending_app_inbox_settlements
-        .still_accepted_delay_ms
-        .store(140, std::sync::atomic::Ordering::Release);
-    state.app_inbox_pass(pass_now).await;
-    state
-        .owned
-        .pending_app_inbox_settlements
-        .still_accepted_delay_ms
-        .store(0, std::sync::atomic::Ordering::Release);
+    let phase2_samples = Arc::new(AtomicUsize::new(0));
+    let clock_2 = AppInboxClock::from_fn({
+        let samples = Arc::clone(&phase2_samples);
+        move || {
+            // Samples 0..2 cover Due and plan_app_delivery; sample 2 is ClaimDelivery inside the
+            // durable writer after `still_accepted` finishes.
+            if samples.fetch_add(1, Ordering::AcqRel) < 2 {
+                pass_now
+            } else {
+                deadline_2 + 1
+            }
+        }
+    });
+    state.app_inbox_pass_with_clock(clock_2).await;
+
+    // 3. Production AppInboxClock::live advances monotonically and never lags wall time.
+    let wall_now = crate::session::unix_epoch_ms();
+    let live_clock = AppInboxClock::live(wall_now);
+    assert!(live_clock.now_ms() >= wall_now);
+    let future_base = wall_now.saturating_add(60_000);
+    assert!(AppInboxClock::live(future_base).now_ms() >= future_base);
 
     let final_counts = counts(&state);
     assert_eq!(final_counts.delivered, 0);
