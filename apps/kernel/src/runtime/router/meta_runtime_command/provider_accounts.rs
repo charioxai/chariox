@@ -18,7 +18,7 @@ pub(super) fn account_copy_request(tokens: &[String]) -> Result<LocalDaemonReque
         }
         [_, accounts, verb, provider, profile] if accounts == "accounts" && verb == "remove" => {
             Ok(LocalDaemonRequest::RemoveProviderAccountProfile(
-                crate::local::RemoveProviderAccountProfileRequest {
+                crate::local::api::RemoveProviderAccountProfileRequest {
                     provider: provider.clone(),
                     account_profile: profile.clone(),
                 },
