@@ -36,7 +36,7 @@ import {
 } from "@chariox/terminal-domain"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { formatCallDuration, formatDialNumber, kernelSupportsRemoteCallAudio } from "@chariox/terminal-domain/phone"
-import { agentCallAudioControlPendingKey, agentCallAudioPendingKey, type ActiveAgentCallEntry, type ActivePersonCallEntry, type ActiveRemoteCallEntry } from "../../data/use-active-agent-calls.js"
+import { agentCallAudioControlPendingKey, agentCallAudioPendingKey, agentCallHangupPendingKey, type ActiveAgentCallEntry, type ActivePersonCallEntry, type ActiveRemoteCallEntry } from "../../data/use-active-agent-calls.js"
 import type { InboxEntry } from "../../data/use-person-inbox.js"
 import {
   useRemoteCallAudio,
@@ -456,6 +456,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   entry,
   currentMs,
   pending,
+  hangingUp,
   reconnecting,
   audioDisabled,
   waitingAudio,
@@ -473,6 +474,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   readonly entry: ActiveAgentCallEntry
   readonly currentMs: number
   readonly pending: boolean
+  readonly hangingUp: boolean
   readonly reconnecting: boolean
   readonly audioDisabled: boolean
   readonly waitingAudio: "mute" | "speaker" | null
@@ -569,7 +571,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
             Take over
           </button> : null}
           {/* On the right in every state of a call: a second press in the same place never ends it. */}
-          <HangUpButton busy={pending} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
+          <HangUpButton busy={hangingUp} disabled={pending || hangingUp} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
         </div>
       </div>
     </CallScreen>
@@ -981,6 +983,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
       {activeFullAgent ? (() => {
         const reconnecting = activeFullAgent.reconnecting === true
         const pending = pendingAgentCallKeys.has(activeFullAgent.key)
+        const hangingUp = pendingAgentCallKeys.has(agentCallHangupPendingKey(activeFullAgent.key))
         const controlsDisabled = pending || reconnecting
         const audioSupported = activeFullAgent.call.state === "dialing"
           || activeFullAgent.call.state === "ringing_out"
@@ -998,6 +1001,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             entry={activeFullAgent}
             currentMs={currentMs}
             pending={controlsDisabled}
+            hangingUp={hangingUp}
             reconnecting={reconnecting}
             audioDisabled={audioDisabled}
             waitingAudio={waitingAudio}

@@ -63,6 +63,8 @@ const agentCallFailureFallback = (action: "hangup" | "take_over"): string =>
 /** Pending key used while switching mute/speaker on an agent call so Hang up remains actionable. */
 export const agentCallAudioPendingKey = (entryKey: string): string => `${entryKey}\u0000audio`
 export const agentCallAudioControlPendingKey = (entryKey: string, control: "mute" | "speaker"): string => `${entryKey}\u0000audio\u0000${control}`
+/** Pending key set only while Hang up itself is in flight, so Take over or reconnect never spins Hang up. */
+export const agentCallHangupPendingKey = (entryKey: string): string => `${entryKey}\u0000hangup`
 
 /** How long a failed action/audio line on a running agent call stays before clearing (row 2241). */
 export const agentCallErrorDismissMs = 5_000
@@ -444,7 +446,13 @@ export function useActiveAgentCalls(
     "phone.agent-call",
     (entry, _action, _onCall) => entry.key,
     async (entry, action, onCall) => {
-      setPending(current => new Set(current).add(entry.key))
+      const hangupKey = action === "hangup" ? agentCallHangupPendingKey(entry.key) : null
+      setPending(current => {
+        const next = new Set(current)
+        next.add(entry.key)
+        if (hangupKey) next.add(hangupKey)
+        return next
+      })
       clearTimedError(actionErrorTimersRef.current, setActionErrors, entry.key)
       try {
         const request = action === "hangup" ? callHangupRequest(entry.call.call_id) : callTakeOverRequest(entry.call.call_id)
@@ -467,6 +475,7 @@ export function useActiveAgentCalls(
         setPending(current => {
           const next = new Set(current)
           next.delete(entry.key)
+          if (hangupKey) next.delete(hangupKey)
           return next
         })
       }

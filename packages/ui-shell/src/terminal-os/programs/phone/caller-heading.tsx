@@ -127,7 +127,7 @@ ${contactAvatarStyles}
   position: relative; grid-column: 2; width: calc(68 * var(--px)); height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding: 0;
   display: grid; place-items: center; border-radius: 50%; corner-shape: round;
 }
-.terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true][aria-busy="true"] { cursor: progress; }
+.terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true][aria-busy="true"] { opacity: 1; cursor: progress; }
 .terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true][aria-busy="true"] > .icon { opacity: 0.55; }
 .terminal-os ${callSurface} .phone-conversation-actions > button.button-danger[data-solid=true][aria-busy="true"]::after {
   content: ""; position: absolute; inset: calc(var(--px) * -3); border-radius: 50%;
@@ -161,7 +161,15 @@ export const CallerAvatar = memo(function CallerAvatar({ name, photo }: { readon
   )
 })
 
-export const HangUpButton = memo(function HangUpButton({ busy, onHangup }: { readonly busy: boolean; readonly onHangup: () => void }) {
+export const HangUpButton = memo(function HangUpButton({
+  busy,
+  disabled = busy,
+  onHangup,
+}: {
+  readonly busy: boolean
+  readonly disabled?: boolean
+  readonly onHangup: () => void
+}) {
   return (
     <ActionButton
       kind="danger"
@@ -170,7 +178,7 @@ export const HangUpButton = memo(function HangUpButton({ busy, onHangup }: { rea
       data-action="phone-hangup"
       aria-label="Hang up"
       aria-busy={busy || undefined}
-      disabled={busy}
+      disabled={disabled || busy}
       onClick={onHangup}
     >
       <Icon name="phone" />

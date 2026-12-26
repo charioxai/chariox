@@ -1803,6 +1803,32 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "true", "Speaker reflects confirmed speaker: true immediately")
   assert.equal(muteBtn.getAttribute("aria-pressed"), "false")
 
+  // 2b. Take over in flight disables Hang up WITHOUT setting aria-busy; only Hang up sets aria-busy.
+  const takeOverBtn = screen.querySelector<HTMLButtonElement>("[data-choice-id='take_over']")!
+  let resolveTakeOver!: (value: unknown) => void
+  nextReply = () => new Promise(resolve => { resolveTakeOver = resolve })
+  await act(async () => { takeOverBtn.click() })
+  assert.deepEqual(sent.pop(), { Call: { command: { op: "take_over", call_id: "call-agent-1406" } } })
+  assert.equal(hangupBtn.disabled, true, "Hang up disables while Take over is in flight")
+  assert.equal(hangupBtn.getAttribute("aria-busy"), null, "Take over in flight must not spin Hang up")
+  await act(async () => {
+    resolveTakeOver({ Call: { result: { event: "call", call: wireCall(speakerOn), lines: [], next_seq: 0 } } })
+  })
+  assert.equal(hangupBtn.disabled, false)
+  assert.equal(hangupBtn.getAttribute("aria-busy"), null)
+
+  let resolveHangupAction!: (value: unknown) => void
+  nextReply = () => new Promise(resolve => { resolveHangupAction = resolve })
+  await act(async () => { hangupBtn.click() })
+  assert.deepEqual(sent.pop(), { Call: { command: { op: "hangup", call_id: "call-agent-1406" } } })
+  assert.equal(hangupBtn.disabled, true, "Hang up disables while its own request is in flight")
+  assert.equal(hangupBtn.getAttribute("aria-busy"), "true", "Hang up sets aria-busy when Hang up itself is in flight")
+  await act(async () => {
+    resolveHangupAction({ Call: { result: { event: "call", call: wireCall(speakerOn), lines: [], next_seq: 0 } } })
+  })
+  assert.equal(hangupBtn.disabled, false)
+  assert.equal(hangupBtn.getAttribute("aria-busy"), null, "Hang up clears aria-busy after reply")
+
   // 3. Clicking Mute preserves speaker: true and the label says the agent is muted.
   const mutedAndSpeaker = { ...speakerOn, muted: true }
   nextReply = async () => ({ Call: { result: { event: "call", call: wireCall(mutedAndSpeaker), lines: [], next_seq: 0 } } })
@@ -2966,6 +2992,7 @@ test("reconnecting call banners render a quiet Reconnecting badge and disable ca
   assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-action='phone-mute']")?.disabled, true)
   assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")?.disabled, true)
   assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, true)
+  assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.getAttribute("aria-busy"), null, "reconnecting must not spin Hang up")
   assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='take_over']")?.disabled, true)
   assert.equal(fullScreen.querySelector<HTMLInputElement>("[data-phone-call-prompt] input")?.disabled, true)
 })

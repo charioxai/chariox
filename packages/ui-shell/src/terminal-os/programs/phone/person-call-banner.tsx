@@ -77,7 +77,7 @@ export const personCallBannerStyles = `
   border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 25%, transparent); border-top-color: currentColor;
   animation: phone-control-spin calc(var(--ms) * 900) linear infinite; will-change: transform;
 }
-.terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"][aria-busy="true"] { cursor: progress; }
+.terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"][aria-busy="true"] { opacity: 1; cursor: progress; }
 @media (prefers-reduced-motion: reduce) {
   .terminal-os .person-call-banner-actions > .person-call-control[aria-busy="true"]::after,
   .terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"][aria-busy="true"]::after {
