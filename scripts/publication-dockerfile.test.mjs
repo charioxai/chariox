@@ -275,3 +275,10 @@ test("kernel runtime images install the mandatory process sampler", async () => 
     assert.ok(runtime.includes("RUN node /usr/local/lib/chariox/check-process-sampler.mjs"), `${path} must check a real launched process in the image`)
   }
 })
+
+test("publication runtime image installs and verifies bubblewrap for provider state confinement", () => {
+  const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "))
+  assert.match(runtime, /\bbubblewrap\b/, "docker/publication/Dockerfile must install bubblewrap in its runtime stage")
+  assert.match(runtime, /bwrap --version/, "docker/publication/Dockerfile must verify bwrap is executable")
+  assert.match(runtime, /setpriv --version/, "docker/publication/Dockerfile must verify setpriv is executable")
+})
