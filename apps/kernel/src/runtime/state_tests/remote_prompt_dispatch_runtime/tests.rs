@@ -5798,7 +5798,12 @@ mod projection_drain {
         } = &output_event;
         assert!(provider_run.is_some(), "worker status should project");
         assert_eq!(output_chunks.len(), 1);
-        assert_eq!(notices, &["LIVE_RECOVERY_NOTICE_ONCE"]);
+        assert_eq!(
+            notices,
+            &[crate::transport::relay_peer::RelayProjectedNotice::status(
+                "LIVE_RECOVERY_NOTICE_ONCE",
+            )]
+        );
         assert!(completions.is_empty());
         let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
             output_chunks,

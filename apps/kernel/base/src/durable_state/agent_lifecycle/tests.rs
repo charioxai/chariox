@@ -1608,14 +1608,15 @@ fn row2174_finish_provider_event_submit_classifies_receipt_notice_kind() {
     ))) else {
         panic!()
     };
-    f.apply(Operation::Attempt {
+    f.apply(Operation::BindSubmission {
         room: "room".into(),
         agent: "parent".into(),
         sequence: ev_ok.sequence,
         prompt: "p-ok".into(),
         target: None,
         run: "run-1".into(),
-        epoch: 1,
+        submit_epoch: 1,
+        before_send: true,
         now: 2,
     });
     let accepted = finish_provider_event_submit(
@@ -1626,7 +1627,11 @@ fn row2174_finish_provider_event_submit_classifies_receipt_notice_kind() {
             agent_id: "parent".into(),
             provider_run_id: "run-1".into(),
             prompt_id: "p-ok".into(),
-            result: Ok(()),
+            result: Ok(crate::provider::ProviderPromptSubmitAcknowledgement {
+                resume_state: crate::provider::ProviderResumeState::default(),
+            }),
+            settlement_retry_attempt: 0,
+            failure: crate::provider::DeliveryFailureReport::Unreported,
         },
     )
     .unwrap()
@@ -1646,14 +1651,15 @@ fn row2174_finish_provider_event_submit_classifies_receipt_notice_kind() {
     ))) else {
         panic!()
     };
-    f.apply(Operation::Attempt {
+    f.apply(Operation::BindSubmission {
         room: "room".into(),
         agent: "parent".into(),
         sequence: ev_conflict.sequence,
         prompt: "p-conflict".into(),
         target: Some("running".into()),
         run: "run-1".into(),
-        epoch: 1,
+        submit_epoch: 1,
+        before_send: true,
         now: 3,
     });
     let conflict = finish_provider_event_submit(
@@ -1665,6 +1671,8 @@ fn row2174_finish_provider_event_submit_classifies_receipt_notice_kind() {
             provider_run_id: "run-1".into(),
             prompt_id: "p-conflict".into(),
             result: Err(DaemonError::OpenCodeSteerConflict),
+            settlement_retry_attempt: 0,
+            failure: crate::provider::DeliveryFailureReport::Unreported,
         },
     )
     .unwrap()

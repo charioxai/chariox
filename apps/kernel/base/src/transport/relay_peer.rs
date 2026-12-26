@@ -290,7 +290,9 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// (`AppConfirmationFrame.group_name`, `.labels`), and the person's Allow, Ask or Off is decided at home.
 /// Peer 474 (local 1052, row 1482): the person's contacts between the kernels of one owner (`ReadContactChanges`,
 /// `ContactsChanged`, `ReadContactPhoto`), each of which keeps a full copy.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 481;
+/// Peer 482 (local 1106, row 2174): `RelayPeerEvent::LeasedRuntimeProjection.notices` carries
+/// `RelayProjectedNotice { message, notice_kind }` so leased worker `Error`/`Status` kinds survive projection.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 482;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -2343,6 +2345,26 @@ pub struct RelayProjectedPrompt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayProjectedNotice {
+    pub message: String,
+    #[serde(default)]
+    pub notice_kind: crate::history::RuntimeNoticeKind,
+}
+
+impl RelayProjectedNotice {
+    pub fn new(message: impl Into<String>, notice_kind: crate::history::RuntimeNoticeKind) -> Self {
+        Self {
+            message: message.into(),
+            notice_kind,
+        }
+    }
+
+    pub fn status(message: impl Into<String>) -> Self {
+        Self::new(message, crate::history::RuntimeNoticeKind::Status)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RelayPeerEvent {
     LeasedRuntimeProjection {
@@ -2354,7 +2376,7 @@ pub enum RelayPeerEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         prompts: Vec<RelayProjectedPrompt>,
         output_chunks: Vec<RelayProjectedOutputChunk>,
-        notices: Vec<String>,
+        notices: Vec<RelayProjectedNotice>,
         completions: Vec<RelayProjectedCompletion>,
     },
 }
@@ -2583,7 +2605,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "e725bfb4f89b8986d93820ab10c8233550a353a24226fb8d71d775439b96e4c2",
+            "5b8f0a05390bdd978aae6e930004963a36f0670d24aebdba1123eaee84dd709a",
         );
     }
 

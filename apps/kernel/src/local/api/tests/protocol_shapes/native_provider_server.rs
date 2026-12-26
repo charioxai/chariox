@@ -18,7 +18,7 @@ fn native_provider_server_snapshot_and_hash() {
     let bytes = include_bytes!("native-provider-server-1069.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "4d57b8575bc0bd745fe6c5937c0f22024bf7388d2cfe6d441bf1e0a754ba1d75"
+        "5fcaa89efc6715e4bd8e5acfaf77898ff605c55dc69a35b510f1ee5c8b65117d"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

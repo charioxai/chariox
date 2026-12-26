@@ -1,6 +1,6 @@
 {
   "local_protocol": 1106,
-  "peer_protocol": 481,
+  "peer_protocol": 482,
   "request": {
     "StartManagedContextTransfer": {
       "interactive": true,

@@ -4,7 +4,7 @@
     "MP-10"
   ],
   "local_protocol": 1106,
-  "peer_protocol": 481,
+  "peer_protocol": 482,
   "allocation": "Local 1088 (relay peer unchanged): additive `layers_included` in the answer to a region's display_subscribe: its pixels are cut out of the screen, so what the page draws over the region is in them",
   "request": {
     "KernelBrowser": {

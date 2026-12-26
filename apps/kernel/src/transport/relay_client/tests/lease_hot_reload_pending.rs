@@ -298,7 +298,7 @@ fn ends_after_the_hot_reload(
                 .into_iter()
                 .map(|end| (end.home_prompt_id, end.failure)),
         );
-        told.extend(notices);
+        told.extend(notices.into_iter().map(|notice| notice.message));
     }
     // As restart recovery does when it ends: the leased agent's reserved run is let go.
     crate::hot_reload::end_unclaimed_providers();

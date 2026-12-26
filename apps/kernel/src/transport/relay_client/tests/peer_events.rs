@@ -154,7 +154,9 @@ async fn incoming_peer_events_project_runtime_to_the_home_session() {
             merge_key: Some("assistant-1".to_string()),
             bytes: b"remote output".to_vec(),
         }],
-        notices: vec!["remote notice".to_string()],
+        notices: vec![crate::transport::relay_peer::RelayProjectedNotice::status(
+            "remote notice",
+        )],
         completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
             model_usage: Vec::new(),
             background_notifications: Vec::new(),

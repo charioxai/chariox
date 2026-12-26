@@ -506,7 +506,12 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     .as_deref()
                     .is_none_or(|record_provider_run_id| record_provider_run_id == provider_run_id)
             })
-            .map(|record| record.message)
+            .map(|record| {
+                crate::transport::relay_peer::RelayProjectedNotice::new(
+                    record.message,
+                    record.notice_kind,
+                )
+            })
             .collect::<Vec<_>>();
         let mut prompts = Vec::new();
         let mut latest_home_origin_prompt_key = history_cursor.latest_home_prompt_key.clone();
@@ -1106,7 +1111,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 usage.accounting = None;
                 run.set_usage(usage);
                 tracing::warn!(%error, provider_run_id, "could not read leased turn accounting");
-                notices.push(format!("Leased turn accounting is unavailable: {error}"));
+                notices.push(crate::transport::relay_peer::RelayProjectedNotice::status(
+                    format!("Leased turn accounting is unavailable: {error}"),
+                ));
             }
         }
         Ok(Some((
@@ -1531,12 +1538,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
             );
         }
         for notice in notices {
-            self.app.record_notice_for_agent(
+            self.app.record_notice_for_agent_with_kind(
                 session_id,
                 Some(projected_provider_run_id.as_str()),
                 Some(agent_id),
                 recipient_attachment_ids.clone(),
-                notice.clone(),
+                notice.notice_kind,
+                notice.message.clone(),
             );
         }
         outcome.notification_failed = completions
@@ -2580,7 +2588,9 @@ mod explicit_completion_tests {
         assert_eq!(
             notices
                 .iter()
-                .filter(|notice| notice.starts_with("Leased turn accounting is unavailable:"))
+                .filter(|notice| notice
+                    .message
+                    .starts_with("Leased turn accounting is unavailable:"))
                 .count(),
             1
         );
@@ -2623,9 +2633,9 @@ mod explicit_completion_tests {
             "already delivered output is not duplicated"
         );
         assert_eq!(recovered_completions, completions);
-        assert!(!recovered_notices
-            .iter()
-            .any(|notice| notice.starts_with("Leased turn accounting is unavailable:")));
+        assert!(!recovered_notices.iter().any(|notice| notice
+            .message
+            .starts_with("Leased turn accounting is unavailable:")));
         let recovered = provider_run.unwrap();
         assert_eq!(
             recovered.turn_accounting_model(),
@@ -3255,12 +3265,44 @@ mod explicit_completion_tests {
                 .expect("the notices should be projected");
             let RelayPeerEvent::LeasedRuntimeProjection { notices, .. } = event;
             notices
+                .into_iter()
+                .map(|notice| notice.message)
+                .collect::<Vec<_>>()
         };
         assert_eq!(
             notices(&mut app, &changed),
             ["Model changed.", "For the whole Room."]
         );
         assert_eq!(notices(&mut app, &other), ["For the whole Room."]);
+
+        app.record_internal_notice_for_agent(
+            &session,
+            None,
+            Some(changed.backing_agent_id.as_str()),
+            everyone.clone(),
+            "Internal worker bookkeeping.",
+        );
+        app.record_error_notice_for_agent(
+            &session,
+            None,
+            Some(changed.backing_agent_id.as_str()),
+            everyone,
+            "Provider launch failed on worker.",
+        );
+        let (_, event) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection(&changed.id, "no-run", false)
+            .unwrap()
+            .expect("non-internal worker notices should project");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            notices: drained, ..
+        } = event;
+        assert_eq!(
+            drained,
+            vec![crate::transport::relay_peer::RelayProjectedNotice::new(
+                "Provider launch failed on worker.",
+                crate::history::RuntimeNoticeKind::Error,
+            )]
+        );
     }
 
     #[test]
@@ -5366,7 +5408,9 @@ mod mp11_projection_admission_tests {
                     provider_run: None,
                     prompts: Vec::new(),
                     output_chunks: Vec::new(),
-                    notices: vec!["foreign-notice".into()],
+                    notices: vec![crate::transport::relay_peer::RelayProjectedNotice::status(
+                        "foreign-notice",
+                    )],
                     completions: Vec::new(),
                 },
             )

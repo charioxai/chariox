@@ -463,7 +463,7 @@ pub fn drain_claude_events(
             Ok(ClaudeRuntimeMessage::StdoutParseError(error)) => {
                 state.turn_watchdog.record_runtime_message(Instant::now());
                 batch
-                    .notices
+                    .internal_notices
                     .push(format!("Claude stdout parse warning: {error}"));
             }
             Ok(ClaudeRuntimeMessage::Stderr(line)) => {
