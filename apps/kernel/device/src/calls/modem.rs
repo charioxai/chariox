@@ -1903,24 +1903,6 @@ impl ModemBackend for MockModemBackend {
         })
     }
 
-    fn read_sim_home_mcc(&self, sim_id: &str) -> ModemFuture<'_, Option<String>> {
-        let sim_id = sim_id.to_string();
-        Box::pin(async move {
-            if validate_numeric_object_id(&sim_id, "sim").is_err() {
-                return Ok(None);
-            }
-            let timeout = self.timeout.min(Duration::from_secs(2));
-            let stdout = match self
-                .run_mmcli_with_timeout(vec!["-J".to_string(), "-i".to_string(), sim_id], timeout)
-                .await
-            {
-                Ok(stdout) => stdout,
-                Err(_) => return Ok(None),
-            };
-            Ok(parse_sim_home_mcc_json(&stdout))
-        })
-    }
-
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall> {
         let modem_id = modem_id.to_string();
         let number = number.to_string();
