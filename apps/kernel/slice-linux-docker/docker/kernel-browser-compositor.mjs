@@ -25,9 +25,9 @@ export function jpegDimensions(bytes) {
   return null;
 }
 export class CompositorSource {
-  constructor({connection,sessionId,tab,scale,policy,screenshot,protect,allowed,width=1280,height=800,format='png',quality=80,unprotectedRaw=false,hasher=unprotectedRaw?null:new PortableEncoder(),acquire=async()=>async()=>{},timing=()=>{},now=()=>performance.now(),nowWall=()=>Date.now()}) {
-    Object.assign(this,{connection,sessionId,tab,scale,policy,screenshot,protect:unprotectedRaw?null:protect,allowed,width,height,format,quality,unprotectedRaw:Boolean(unprotectedRaw),hasher,acquire,timing,now,nowWall});
-    this.listeners=new Set();this.latest=null;this.serial=0;this.regionRevision=0;this.attested=false;this.closed=false;this.changedAt=now();this.fenced=false;this.fenceAt=0;this.sampling=0;this.ignoreUntil=-Infinity;this.motionStreak=0;this.ignoreIdleUntil=-Infinity;this.pendingImage=null;this.hashing=false;
+  constructor({connection,sessionId,tab,scale,policy,screenshot,protect,allowed,width=1280,height=800,format='png',quality=80,unprotectedRaw=false,initialKickMs=150,hasher=unprotectedRaw?null:new PortableEncoder(),acquire=async()=>async()=>{},timing=()=>{},now=()=>performance.now(),nowWall=()=>Date.now()}) {
+    Object.assign(this,{connection,sessionId,tab,scale,policy,screenshot,protect:unprotectedRaw?null:protect,allowed,width,height,format,quality,unprotectedRaw:Boolean(unprotectedRaw),initialKickMs,hasher,acquire,timing,now,nowWall});
+    this.listeners=new Set();this.latest=null;this.serial=0;this.regionRevision=0;this.attested=false;this.closed=false;this.changedAt=now();this.fenced=false;this.fenceAt=0;this.sampling=0;this.ignoreUntil=-Infinity;this.motionStreak=0;this.ignoreIdleUntil=-Infinity;this.pendingImage=null;this.hashing=false;this.kickTimer=null;
   }
   subscribe(listener){this.listeners.add(listener);return()=>this.listeners.delete(listener)}
   async start() {
@@ -64,6 +64,7 @@ export class CompositorSource {
         const stamp=message.params?.metadata?.timestamp;
         if(Number.isFinite(stamp)&&stamp*1000<this.fenceAt)return;
         if(!this.attested||this.closed||this.fenced||!this.allowed(this.policy))return;
+        clearTimeout(this.kickTimer);this.kickTimer=null;
         const signature=createHash('sha256').update(data).digest('hex');
         this.masks='[]';
         if(this.latest?.signature!==signature){this.motionStreak=this.now()-this.changedAt<90?this.motionStreak+1:1;this.serial++;this.changedAt=this.now();}
@@ -84,6 +85,11 @@ export class CompositorSource {
         this.fenceAt=this.nowWall();
         this.attested=true;
         await this.connection.send('Page.startScreencast',{format:'jpeg',quality:this.quality,maxWidth:this.width,maxHeight:this.height,everyNthFrame:1},this.sessionId);
+        // Row 2347: on a static page (especially after resize), Chrome may only replay a pre-fence screencast frame or stay idle.
+        // If no valid post-fence screencast frame arrives promptly, bounded JPEG captures nudge the compositor and supply the initial frame.
+        if(!this.closed&&!this.fenced&&!this.latest&&Number.isFinite(this.initialKickMs)&&this.initialKickMs>=0){
+          this.scheduleInitialKick(this.initialKickMs,0);
+        }
         return this;
       }
       await this.connection.send('Page.startScreencast',{format:'png',maxWidth:this.width,maxHeight:this.height,everyNthFrame:1},this.sessionId);
@@ -132,8 +138,45 @@ export class CompositorSource {
     if(this.closed||this.fenced||!this.attested||!this.allowed(this.policy))return null;
     return this.latest?.serial>after?this.latest:null;
   }
+  scheduleInitialKick(delayMs,attempt){
+    clearTimeout(this.kickTimer);this.kickTimer=null;
+    if(this.closed||this.fenced||this.latest||attempt>=4)return;
+    this.kickTimer=setTimeout(()=>{this.kickTimer=null;void this.captureInitialUnprotectedFrame(attempt);},delayMs);
+    this.kickTimer.unref?.();
+  }
+  async captureInitialUnprotectedFrame(attempt=0){
+    if(this.closed||this.fenced||!this.attested||this.latest||!this.allowed(this.policy))return;
+    if(this.sampling){this.scheduleInitialKick(Math.min(1200,Math.max(50,this.initialKickMs)*2**(attempt+1)),attempt+1);return;}
+    const rev=this.regionRevision;
+    // Viewport capture at native scale with no clip changes no presentation; bypass CapturePresentationFence
+    // so a busy renderer cannot open or strand the shared fence and freeze another playing Browser pane.
+    const reply=await this.connection.send(
+      'Page.captureScreenshot',
+      {format:'jpeg',quality:this.quality,optimizeForSpeed:true,captureBeyondViewport:false},
+      this.sessionId,
+      {timeoutMs:2500,presentationUnchanged:true},
+    ).catch(()=>null);
+    if(this.closed||this.fenced||!this.attested||this.latest||!this.allowed(this.policy))return;
+    if(this.regionRevision!==rev){
+      this.scheduleInitialKick(Math.min(1200,Math.max(50,this.initialKickMs)*2**(attempt+1)),attempt+1);
+      return;
+    }
+    const data=reply?.data;
+    const geometry=typeof data==='string'&&data.length<=4*1024*1024?jpegDimensions(Buffer.from(data,'base64')):null;
+    if(!geometry||geometry.width!==this.width||geometry.height!==this.height){
+      this.scheduleInitialKick(Math.min(1200,Math.max(50,this.initialKickMs)*2**(attempt+1)),attempt+1);
+      return;
+    }
+    const signature=createHash('sha256').update(data).digest('hex');
+    this.masks='[]';
+    this.motionStreak=1;this.serial++;this.changedAt=this.now();
+    this.latest={data_base64:data,[displayMaskRegions]:[],signature,width:this.width,height:this.height,motion:true,tab_id:this.tab.tab_id,document_id:this.tab.document_id,serial:this.serial};
+    this.lastFrame=data;
+    for(const listener of this.listeners)if(!this.closed&&!this.fenced&&this.attested&&this.allowed(this.policy))listener(this.latest);
+  }
   close(){
     if(this.closing)return this.closing;
+    clearTimeout(this.kickTimer);this.kickTimer=null;
     this.closed=true;this.attested=false;this.latest=null;this.pendingImage=null;this.off?.();this.off=null;this.listeners.clear();
     this.closing=(async()=>{try{
       const results=await Promise.allSettled([this.connection.send('Page.stopScreencast',{},this.sessionId).catch(()=>{}),this.hasher?.close?.()]);
