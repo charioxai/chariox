@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 use crate::provider::claude_runtime::{drain_claude_events, process::write_json_line};
 use std::time::{Duration, Instant};
@@ -34,9 +37,12 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
                 process_label: "claude:stream-json".into(),
                 pty_target: None,
                 pty_program: Some("python3".into()),
-                pty_args: vec!["-c".into(), format!(
-                    "import sys,time; sys.stdin.readline(); print({invocation:?},flush=True); time.sleep(0.2); {allocation}; time.sleep(30)"
-                )],
+                pty_args: vec![
+                    "-c".into(),
+                    format!(
+                        "import sys,time; sys.stdin.readline(); print({invocation:?},flush=True); time.sleep(0.2); {allocation}; time.sleep(30)"
+                    ),
+                ],
                 pty_env: Default::default(),
                 pty_env_remove: Vec::new(),
                 working_directory: None,
@@ -138,9 +144,11 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
     assert_eq!(payload["error"], reason);
     assert_eq!(payload["tool"], "Bash");
     assert_eq!(payload["input"]["command"], "bounded allocation");
-    assert!(activity
-        .take_failed_provider_tools(heavy_run.id(), &reason)
-        .is_empty());
+    assert!(
+        activity
+            .take_failed_provider_tools(heavy_run.id(), &reason)
+            .is_empty()
+    );
     assert!(
         sibling_alive,
         "the unrelated Claude stream must remain alive"
@@ -153,6 +161,7 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
 #[cfg(target_os = "linux")]
 #[test]
 fn claude_the_memory_controller_killed_ends_its_turn_naming_the_limit() {
+    crate::test_support::isolated_env_test!();
     let parent = crate::test_support::TestTempDir::new("claude-oom-cgroup");
     std::fs::write(parent.path().join("cgroup.subtree_control"), "memory\n").unwrap();
     let _delegated = crate::runtime::process_resources::override_delegated_parent_for_test(
