@@ -1250,3 +1250,84 @@ fn row_2214_stored_policy_ignores_removed_outbound_fields_and_does_not_serialize
     assert!(raw.get("outbound_allowed_numbers").is_none(), "{raw}");
     assert_eq!(saved.blocked_numbers, vec!["+14155550199".to_string()]);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn row_2464_mmcli_roaming_reads_sim_home_mcc_and_qualifies_local_contact_number() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("calls-row2464-mmcli");
+    let script = dir.path().join("mmcli");
+    let log = dir.path().join("dial.log");
+    let state = dir.path().join("state.txt");
+    std::fs::write(&state, "roaming-fi").unwrap();
+
+    let body = format!(
+        r#"#!/bin/sh
+STATE=$(cat '{state}')
+case "$*" in
+  "-J -L")
+    echo '{{"modem-list":["/org/freedesktop/ModemManager1/Modem/0"]}}' ;;
+  "-J -m 0")
+    if [ "$STATE" = "roaming-fi" ]; then
+      echo '{{"modem":{{"dbus-path":"/org/freedesktop/ModemManager1/Modem/0","generic":{{"state":"registered","own-numbers":[],"sim":"/org/freedesktop/ModemManager1/SIM/0"}},"3gpp":{{"operator-code":"26201","registration-state":"roaming"}},"voice":{{"emergency-only":"no"}}}}}}'
+    else
+      echo '{{"modem":{{"dbus-path":"/org/freedesktop/ModemManager1/Modem/0","generic":{{"state":"registered","own-numbers":[],"sim":"--"}},"3gpp":{{"operator-code":"26201","registration-state":"roaming"}},"voice":{{"emergency-only":"no"}}}}}}'
+    fi ;;
+  "-J -i 0")
+    echo '{{"sim":{{"dbus-path":"/org/freedesktop/ModemManager1/SIM/0","properties":{{"operator-code":"24405","imsi":"244050000000001"}}}}}}' ;;
+  "-J -m 0 --voice-list-calls")
+    echo '{{"modem.voice.call":[]}}' ;;
+  "-m 0 --voice-create-call=number="*)
+    NUM=${{3#--voice-create-call=number=}}
+    echo "$NUM" >> '{log}'
+    CID=$(wc -l < '{log}' | tr -d ' ')
+    echo "Successfully created new call: /org/freedesktop/ModemManager1/Call/$CID" ;;
+  "-m 0 -o "*" --start")
+    echo "started" ;;
+  "-J -m 0 -o "*)
+    CID=$5
+    NUM=$(sed -n "${{CID}}p" '{log}')
+    echo "{{\"call\":{{\"dbus-path\":\"/org/freedesktop/ModemManager1/Call/$CID\",\"properties\":{{\"number\":\"$NUM\",\"direction\":\"outgoing\",\"state\":\"dialing\"}}}}}}" ;;
+  "-m 0 -o "*" --hangup")
+    echo "hungup" ;;
+  *) exit 1 ;;
+esac
+"#,
+        state = state.display(),
+        log = log.display(),
+    );
+    std::fs::write(&script, body).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let backend = Arc::new(MmcliModemBackend::with_binary(
+        script.display().to_string(),
+        Duration::from_secs(5),
+    ));
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service = CallService::with_backend_and_bridge(dir.path(), backend, bridge);
+    service.refresh_modem().await.unwrap();
+
+    let placed = service
+        .place("040 555 0101", crate::local::CallActor::Owner)
+        .await
+        .expect("roaming dial succeeds");
+    assert_eq!(placed.number.as_deref(), Some("+358405550101"));
+
+    // When nothing reliable identifies the home country while roaming, dial as saved.
+    std::fs::write(&state, "roaming-unknown").unwrap();
+    let placed_unknown = service
+        .place("600 555 019", crate::local::CallActor::Owner)
+        .await
+        .expect("unknown-home roaming dial succeeds");
+    assert_eq!(placed_unknown.number.as_deref(), Some("600555019"));
+
+    let dialled: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(dialled, vec!["+358405550101", "600555019"]);
+}

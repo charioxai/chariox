@@ -81,6 +81,27 @@ pub struct ModemInfo {
     pub state: String,
     pub own_numbers: Vec<String>,
     pub voice_capable: bool,
+    /// Numeric SIM id extracted from `modem.generic.sim` (`/org/freedesktop/ModemManager1/SIM/<id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_id: Option<String>,
+    /// Optional 3-digit home mobile country code (MCC) read from the SIM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_home_mcc: Option<String>,
+    /// Currently registered 3GPP network operator PLMN (`modem.3gpp.operator-code`, first 3 digits = visited MCC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_operator_code: Option<String>,
+    /// 3GPP registration state (`modem.3gpp.registration-state`, e.g. `"home"` or `"roaming"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_state: Option<String>,
+}
+
+impl ModemInfo {
+    /// Whether the modem explicitly reports roaming registration on a foreign network.
+    pub fn is_roaming(&self) -> bool {
+        self.registration_state
+            .as_deref()
+            .is_some_and(|state| state.trim().eq_ignore_ascii_case("roaming"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +204,11 @@ pub trait ModemBackend: Send + Sync {
         _deadline: Instant,
         _retry_delays: &'static [Duration],
     ) -> ModemFuture<'_, Option<Result<(), DaemonError>>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Reads the SIM's 3-digit home mobile country code (MCC) when available.
+    /// Never fails a call; returns `Ok(None)` when the SIM is absent or cannot be read.
+    fn read_sim_home_mcc(&self, _sim_id: &str) -> ModemFuture<'_, Option<String>> {
         Box::pin(async { Ok(None) })
     }
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall>;
@@ -933,6 +959,24 @@ impl ModemBackend for MmcliModemBackend {
         })
     }
 
+    fn read_sim_home_mcc(&self, sim_id: &str) -> ModemFuture<'_, Option<String>> {
+        let sim_id = sim_id.to_string();
+        Box::pin(async move {
+            if validate_numeric_object_id(&sim_id, "sim").is_err() {
+                return Ok(None);
+            }
+            let timeout = self.timeout.min(Duration::from_secs(2));
+            let stdout = match self
+                .run_mmcli_with_timeout(vec!["-J".to_string(), "-i".to_string(), sim_id], timeout)
+                .await
+            {
+                Ok(stdout) => stdout,
+                Err(_) => return Ok(None),
+            };
+            Ok(parse_sim_home_mcc_json(&stdout))
+        })
+    }
+
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall> {
         let modem_id = modem_id.to_string();
         let number = number.to_string();
@@ -1162,6 +1206,21 @@ pub fn parse_modem_detail_json(json: &str) -> Result<ModemInfo, DaemonError> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let sim_id = generic
+        .and_then(|node| node.get("sim"))
+        .and_then(Value::as_str)
+        .and_then(non_placeholder_str)
+        .filter(|path| path != "/")
+        .and_then(|path| extract_dbus_object_id(&path, "sim").ok());
+    let gpp = modem.get("3gpp");
+    let network_operator_code = gpp
+        .and_then(|node| node.get("operator-code"))
+        .and_then(Value::as_str)
+        .and_then(non_placeholder_str);
+    let registration_state = gpp
+        .and_then(|node| node.get("registration-state"))
+        .and_then(Value::as_str)
+        .and_then(non_placeholder_str);
     let voice_capable = modem.get("voice").is_some_and(|node| !node.is_null());
 
     Ok(ModemInfo {
@@ -1172,7 +1231,29 @@ pub fn parse_modem_detail_json(json: &str) -> Result<ModemInfo, DaemonError> {
         state,
         own_numbers,
         voice_capable,
+        sim_id,
+        sim_home_mcc: None,
+        network_operator_code,
+        registration_state,
     })
+}
+
+/// Parses `mmcli -J -i <sim_id>` output and returns the SIM's 3-digit home MCC
+/// from `sim.properties.operator-code` or `sim.properties.imsi`.
+pub fn parse_sim_home_mcc_json(json: &str) -> Option<String> {
+    let value = parse_json(json).ok()?;
+    let props = value.get("sim")?.get("properties")?;
+    for key in ["operator-code", "imsi"] {
+        if let Some(mcc) = props
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(non_placeholder_str)
+            .and_then(|raw| super::dial_country::extract_mcc(&raw).map(str::to_owned))
+        {
+            return Some(mcc);
+        }
+    }
+    None
 }
 
 fn parse_qrtr_port_node(raw: &str) -> Option<u32> {
@@ -1462,7 +1543,28 @@ impl MockModemBackend {
             state: "registered".to_string(),
             own_numbers: vec!["+14155550100".to_string()],
             voice_capable: true,
+            sim_id: None,
+            sim_home_mcc: None,
+            network_operator_code: None,
+            registration_state: None,
         }])
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_network_context(
+        &self,
+        own_numbers: Vec<String>,
+        sim_home_mcc: Option<&str>,
+        network_operator_code: Option<&str>,
+        registration_state: Option<&str>,
+    ) {
+        let mut state = self.lock();
+        if let Some(modem) = state.modems.first_mut() {
+            modem.own_numbers = own_numbers;
+            modem.sim_home_mcc = sim_home_mcc.map(str::to_owned);
+            modem.network_operator_code = network_operator_code.map(str::to_owned);
+            modem.registration_state = registration_state.map(str::to_owned);
+        }
     }
 
     pub fn with_modems(modems: Vec<ModemInfo>) -> Self {
@@ -1798,6 +1900,24 @@ impl ModemBackend for MockModemBackend {
             let state = self.lock();
             Self::ensure_modem_exists(&state, &modem_id)?;
             Ok(state.calls.get(&(modem_id, call_id)).cloned())
+        })
+    }
+
+    fn read_sim_home_mcc(&self, sim_id: &str) -> ModemFuture<'_, Option<String>> {
+        let sim_id = sim_id.to_string();
+        Box::pin(async move {
+            if validate_numeric_object_id(&sim_id, "sim").is_err() {
+                return Ok(None);
+            }
+            let timeout = self.timeout.min(Duration::from_secs(2));
+            let stdout = match self
+                .run_mmcli_with_timeout(vec!["-J".to_string(), "-i".to_string(), sim_id], timeout)
+                .await
+            {
+                Ok(stdout) => stdout,
+                Err(_) => return Ok(None),
+            };
+            Ok(parse_sim_home_mcc_json(&stdout))
         })
     }
 
