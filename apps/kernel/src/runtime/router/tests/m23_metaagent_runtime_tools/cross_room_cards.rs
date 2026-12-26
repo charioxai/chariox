@@ -80,17 +80,22 @@ fn room_agents_pages_the_owners_agents_with_parent_links() {
 }
 async fn owner_agents() {
     let world = coordinator("owner-agents").await;
+    let sent = room_command(&world, "a", "prompt b keep working").await;
+    assert!(sent.ok, "{sent:?}");
     let result = room_command(&world, "q", "room agents").await;
     assert!(result.ok, "{result:?}");
     let rows = result.payload["response"]["agents"].as_array().unwrap();
+    let agent = |name: &str| {
+        rows.iter()
+            .find(|row| row["id"] == world.ids[name])
+            .unwrap()
+    };
+    assert_eq!(agent("b")["is_processing"], true);
+    assert_eq!(agent("s")["is_processing"], false);
     for (child, parent) in [("b", "a"), ("s", "a"), ("d", "b")] {
-        let row = rows
-            .iter()
-            .find(|row| row["id"] == world.ids[child])
-            .unwrap();
+        let row = agent(child);
         assert_eq!(row["parent_agent_id"], world.ids[parent]);
         assert_eq!(row["room_id"], world.room);
-        assert_eq!(row["is_processing"], false);
         assert!(row.get("work").is_none());
     }
     assert!(rows
@@ -102,10 +107,11 @@ async fn owner_agents() {
         rows[1]["id"].as_str().unwrap()
     );
     let next = room_command(&world, "q", &format!("room agents --after {cursor}")).await;
-    assert_eq!(
-        next.payload["response"]["agents"].as_array().unwrap(),
-        &rows[2..]
-    );
+    let remaining = next.payload["response"]["agents"].as_array().unwrap();
+    assert!(remaining
+        .iter()
+        .map(|row| &row["id"])
+        .eq(rows[2..].iter().map(|row| &row["id"])));
 }
 
 #[test]
