@@ -838,6 +838,21 @@ impl BargeInDetector {
         self.noise_floor_dbfs
     }
 
+    pub fn observed_idle(&self) -> bool {
+        self.observed_idle
+    }
+
+    /// Seeds the adaptive noise floor from an already-open microphone stream (such as the
+    /// wake-word listener) so post-wake speech starting at byte 0 is detected immediately.
+    pub fn with_initial_noise_floor(mut self, floor_dbfs: f32) -> Self {
+        if self.adaptive {
+            self.noise_floor_dbfs =
+                floor_dbfs.clamp(CALL_MIN_NOISE_FLOOR_DBFS, CALL_MAX_NOISE_FLOOR_DBFS);
+            self.observed_idle = true;
+        }
+        self
+    }
+
     pub fn last_utterance_stats(&self) -> Option<VadUtteranceStats> {
         self.last_stats
     }

@@ -25,21 +25,41 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
 use crate::calls::caller_voice::{CallerVoiceCheck, VoiceMatch};
-use crate::dictation::streaming::VAD_FRAME_BYTES;
+use crate::dictation::streaming::{BargeInDetector, VAD_FRAME_BYTES};
 
 /// 16 kHz mono s16le audio format shared with `press_to_talk`, `owner_voice`, and the KWS worker.
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const BYTES_PER_SECOND: usize = (SAMPLE_RATE as usize) * 2;
 /// Startup ready frame emitted once the KWS worker has loaded the model.
 pub const READY_FRAME: [u8; 4] = *b"RDY0";
-/// Trigger frame followed by `<u32 le byte_len>` (`<= MAX_TRIGGER_PCM_BYTES`) and raw s16le PCM.
+/// Trigger frame followed by `<u64 le end_offset>`, `<u32 le byte_len>` (`<= MAX_TRIGGER_PCM_BYTES`), and raw s16le PCM.
 pub const HEARD_FRAME: [u8; 4] = *b"HRD0";
+/// Header length of an `HRD0` trigger frame (`4` magic + `8` stream byte offset + `4` PCM length).
+const HEARD_HEADER_BYTES: usize = 16;
 /// Maximum rolling trigger audio returned by the KWS worker (`2.0 s` of 16 kHz mono s16le).
 pub const MAX_TRIGGER_PCM_BYTES: usize = BYTES_PER_SECOND * 2;
-/// Extra post-wake speech buffered strictly in memory when the wake phrase alone returns `NotSure` (`0.5 s`).
+/// Rolling in-memory `Zeroizing` tail (`2.0 s` / 64 KB) of bytes written to the KWS worker stdin,
+/// matching the OS pipe / KWS decode lag window so words spoken right after "Hey phone" are not
+/// lost when `worker.stdin` closes on `HRD0`.
+pub const KWS_LAG_TAIL_BYTES: usize = BYTES_PER_SECOND * 2;
+/// Hard cap (`10.0 s` / 320 KB) on the strictly-in-memory `Zeroizing` post-wake buffer held only
+/// after `HRD0` while owner-voice verification runs (covers up to 2 s KWS lag + 4 s `NotSure`
+/// pause-and-speech wait + 4 s ARM64 Pass 1/Pass 2 CPU check).
+pub const MAX_POST_WAKE_BUFFER_BYTES: usize = BYTES_PER_SECOND * 10;
+/// Maximum wall time for owner-voice verification (Pass 1 + optional `NotSure` speech wait + Pass 2)
+/// before timing out and zeroing all buffered audio.
+pub const OWNER_VERIFY_TIMEOUT: Duration = Duration::from_secs(8);
+/// Active post-wake speech buffered strictly in memory when the wake phrase alone returns `NotSure` (`0.5 s`).
 pub const EXTRA_VOICE_CHECK_BYTES: usize = BYTES_PER_SECOND / 2;
-/// Maximum wait for the extra `0.5 s` post-wake speech window before rejecting an uncertain speaker.
-pub const EXTRA_VOICE_CHECK_TIMEOUT: Duration = Duration::from_millis(800);
+/// Maximum wait from `HRD0` for active post-wake speech on `NotSure` (`4.0 s`), allowing natural
+/// pauses of `0.5` to `3.0 s` after `"Hey phone"` plus `0.5 s` of active speech before rejecting.
+pub const EXTRA_VOICE_CHECK_TIMEOUT: Duration = Duration::from_secs(4);
+/// Minimum active speech (`120 ms` = 6 × 20 ms frames) required to attempt Pass 2 if the `NotSure`
+/// wait expires on a very short command; pure silence (`0` active frames) is always rejected.
+const MIN_FOLLOW_UP_SPEECH_BYTES: usize = VAD_FRAME_BYTES * 6;
+/// Pre-roll lead kept ahead of speech onset (`0.4 s` = 12,800 B) when trimming long dead pause
+/// silence after a `NotSure` follow-up pass succeeds.
+const FOLLOW_UP_PRE_ROLL_LEAD_BYTES: usize = (BYTES_PER_SECOND * 4) / 10;
 /// Maximum wait for the KWS worker to emit `RDY0` after spawn.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Interval to confirm the pinned PipeWire source still exists while streaming.
@@ -150,9 +170,12 @@ pub enum WakeOutcome {
         /// Raw wake-word PCM (`<= 2 s`) kept strictly in memory so the whole-sentence voice check
         /// verifies `"Hey phone"` plus the spoken request while STT sees only the request words.
         trigger_pcm: Vec<u8>,
-        /// Any post-wake speech buffered in memory during voice verification, to prepend before
-        /// live dictation so no spoken words are lost.
+        /// Post-wake speech buffered strictly in memory from the end of `"Hey phone"` through
+        /// owner-voice verification, to prepend before live dictation so one-breath words stay whole.
         pre_roll: Vec<u8>,
+        /// Quiet room noise floor measured before `"Hey phone"` so post-wake dictation starts
+        /// calibrated even when byte 0 of `pre_roll` is already speech.
+        room_noise_floor_dbfs: Option<f32>,
         /// Milliseconds from `HRD0` arrival to owner-voice acceptance.
         wake_to_verified_ms: u64,
         /// True when the wake phrase alone was too short (`NotSure`) and up to 0.5 s of following
@@ -210,7 +233,16 @@ pub async fn read_ready_frame<R: AsyncRead + Unpin + ?Sized>(
     Ok(())
 }
 
-/// Cancel-safe streaming parser for `HRD0` + `<u32 le len>` + `<len bytes>` trigger frames.
+/// One decoded `HRD0` wake trigger from the KWS worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeardTrigger {
+    /// Stream byte offset in `worker.stdin` where the wake phrase ended.
+    pub end_offset: u64,
+    /// Raw PCM (`<= 2 s`) ending with the wake phrase for in-memory owner-voice verification.
+    pub trigger_pcm: Vec<u8>,
+}
+
+/// Cancel-safe streaming parser for `HRD0` + `<u64 le end_offset>` + `<u32 le len>` + `<len bytes>`.
 /// Preserves partial reads across `tokio::select!` cancellations without losing bytes.
 pub struct HeardFrameBuffer {
     buf: Vec<u8>,
@@ -225,11 +257,11 @@ impl Default for HeardFrameBuffer {
 impl HeardFrameBuffer {
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(8 + 4096),
+            buf: Vec::with_capacity(HEARD_HEADER_BYTES + 4096),
         }
     }
 
-    fn try_parse(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+    fn try_parse(&mut self) -> std::io::Result<Option<HeardTrigger>> {
         if self.buf.len() < 4 {
             return Ok(None);
         }
@@ -239,23 +271,37 @@ impl HeardFrameBuffer {
                 "unexpected wake-word trigger header",
             ));
         }
-        if self.buf.len() < 8 {
+        if self.buf.len() < HEARD_HEADER_BYTES {
             return Ok(None);
         }
-        let len = u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) as usize;
+        let end_offset = u64::from_le_bytes([
+            self.buf[4],
+            self.buf[5],
+            self.buf[6],
+            self.buf[7],
+            self.buf[8],
+            self.buf[9],
+            self.buf[10],
+            self.buf[11],
+        ]);
+        let len =
+            u32::from_le_bytes([self.buf[12], self.buf[13], self.buf[14], self.buf[15]]) as usize;
         if len == 0 || len > MAX_TRIGGER_PCM_BYTES || !len.is_multiple_of(2) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "wake-word trigger length out of range",
             ));
         }
-        let total = 8 + len;
+        let total = HEARD_HEADER_BYTES + len;
         if self.buf.len() < total {
             return Ok(None);
         }
-        let pcm = self.buf[8..total].to_vec();
+        let trigger_pcm = self.buf[HEARD_HEADER_BYTES..total].to_vec();
         self.buf.drain(..total);
-        Ok(Some(pcm))
+        Ok(Some(HeardTrigger {
+            end_offset,
+            trigger_pcm,
+        }))
     }
 
     /// Reads the next complete trigger frame from `stdout`.
@@ -263,11 +309,11 @@ impl HeardFrameBuffer {
     pub async fn read_next<R: AsyncRead + Unpin + ?Sized>(
         &mut self,
         stdout: &mut R,
-    ) -> std::io::Result<Option<Vec<u8>>> {
+    ) -> std::io::Result<Option<HeardTrigger>> {
         let mut tmp = [0u8; 4096];
         loop {
-            if let Some(pcm) = self.try_parse()? {
-                return Ok(Some(pcm));
+            if let Some(trigger) = self.try_parse()? {
+                return Ok(Some(trigger));
             }
             let read = stdout.read(&mut tmp).await?;
             if read == 0 {
@@ -284,11 +330,11 @@ impl HeardFrameBuffer {
     }
 }
 
-/// Reads one `HRD0` + `<u32 le len>` + `<len bytes>` trigger frame from a KWS worker's stdout.
+/// Reads one `HRD0` + `<u64 le end_offset>` + `<u32 le len>` + `<len bytes>` trigger frame.
 /// Returns `Ok(None)` on clean EOF.
 pub async fn read_heard_frame<R: AsyncRead + Unpin + ?Sized>(
     stdout: &mut R,
-) -> std::io::Result<Option<Vec<u8>>> {
+) -> std::io::Result<Option<HeardTrigger>> {
     HeardFrameBuffer::new().read_next(stdout).await
 }
 
@@ -557,62 +603,406 @@ pub fn refused_voice_spoken_for_language(language: &str) -> &'static str {
     }
 }
 
+fn append_bounded(buf: &mut Zeroizing<Vec<u8>>, data: &[u8], cap: usize) -> usize {
+    let cap = cap & !1;
+    if cap == 0 || data.is_empty() {
+        return 0;
+    }
+    buf.extend_from_slice(data);
+    let len = buf.len();
+    if len > cap {
+        let drop_bytes = ((len - cap + 1) & !1).min(len);
+        buf.drain(..drop_bytes);
+        return drop_bytes;
+    }
+    0
+}
+
+/// Voice-band 1-pole high-pass (~120 Hz) + adaptive room-floor tracker used ONLY in memory to
+/// distinguish active post-wake speech from quiet room silence during a `NotSure` pause wait
+/// (e.g., `"Hey phone."` + 0.5–3.0 s pause at 1 m phone loudness `-41..-46 dBFS` over `-65 dBFS`
+/// Mic1 DC+50 Hz room noise). Never modifies the PCM bytes handed to `owner_voice` or Whisper.
+struct FollowUpSpeechTracker {
+    prev_x: f32,
+    prev_y: f32,
+    floor_dbfs: f32,
+    warmup_frames: usize,
+    observed_idle: bool,
+    steady_high_frames: usize,
+    steady_anchor_dbfs: f32,
+    idle_pending: Zeroizing<Vec<u8>>,
+    in_burst: bool,
+    pending_onset: Option<(usize, [u8; VAD_FRAME_BYTES])>,
+    quiet_in_burst: usize,
+}
+
+impl FollowUpSpeechTracker {
+    const HPF_ALPHA: f32 = 0.954;
+    const INITIAL_FLOOR_DBFS: f32 = -72.0;
+    const MIN_FLOOR_DBFS: f32 = -80.0;
+    const MAX_FLOOR_DBFS: f32 = -36.0;
+    const ONSET_MARGIN_DB: f32 = 8.5;
+    const ONSET_MIN_DBFS: f32 = -62.0;
+    const ONSET_MAX_DBFS: f32 = -28.0;
+    const CONTINUE_HYSTERESIS_DB: f32 = 3.5;
+    const CONTINUE_MIN_DBFS: f32 = -65.5;
+    const WARMUP_FRAMES: usize = 5;
+    const BURST_HANGOVER_FRAMES: usize = 10;
+    /// Steady ambient noise band (`±4.0 dB` for `1.5 s` = 75 × 20 ms frames) triggers upward floor
+    /// recovery so a fan/AC turning on never locks the noise floor at a stale quiet-room estimate.
+    const STEADY_RECOVER_BAND_DB: f32 = 4.0;
+    const STEADY_RECOVER_FRAMES: usize = 75;
+
+    fn new(initial_floor_dbfs: Option<f32>) -> Self {
+        let seeded = initial_floor_dbfs.is_some();
+        let floor_dbfs = initial_floor_dbfs
+            .unwrap_or(Self::INITIAL_FLOOR_DBFS)
+            .clamp(Self::MIN_FLOOR_DBFS, Self::MAX_FLOOR_DBFS);
+        Self {
+            prev_x: 0.0,
+            prev_y: 0.0,
+            floor_dbfs,
+            warmup_frames: if seeded { Self::WARMUP_FRAMES } else { 0 },
+            observed_idle: seeded,
+            steady_high_frames: 0,
+            steady_anchor_dbfs: floor_dbfs,
+            idle_pending: Zeroizing::new(Vec::with_capacity(VAD_FRAME_BYTES)),
+            in_burst: false,
+            pending_onset: None,
+            quiet_in_burst: 0,
+        }
+    }
+
+    fn floor_dbfs(&self) -> Option<f32> {
+        self.observed_idle.then_some(self.floor_dbfs)
+    }
+
+    fn hpf_frame_dbfs(&mut self, frame: &[u8]) -> f32 {
+        let mut sum_sq = 0.0_f64;
+        let mut count = 0usize;
+        for pair in frame.as_chunks::<2>().0 {
+            let x = f32::from(i16::from_le_bytes(*pair)) / 32768.0;
+            let y = Self::HPF_ALPHA * (self.prev_y + x - self.prev_x);
+            self.prev_x = x;
+            self.prev_y = y;
+            sum_sq += f64::from(y) * f64::from(y);
+            count += 1;
+        }
+        if count == 0 || sum_sq <= 1e-18 {
+            return -96.0;
+        }
+        (10.0 * (sum_sq / count as f64).log10() as f32).max(-96.0)
+    }
+
+    fn observe_idle_frame(&mut self, frame: &[u8; VAD_FRAME_BYTES]) {
+        let db = self.hpf_frame_dbfs(frame);
+        if db <= -95.0 {
+            self.steady_high_frames = 0;
+            return;
+        }
+        if self.warmup_frames < Self::WARMUP_FRAMES {
+            self.floor_dbfs = if self.warmup_frames == 0 {
+                db.clamp(Self::MIN_FLOOR_DBFS, Self::MAX_FLOOR_DBFS)
+            } else {
+                (self.floor_dbfs * 0.5 + db * 0.5).clamp(Self::MIN_FLOOR_DBFS, Self::MAX_FLOOR_DBFS)
+            };
+            self.warmup_frames += 1;
+            self.observed_idle = true;
+            return;
+        }
+        let onset_thr = (self.floor_dbfs + Self::ONSET_MARGIN_DB)
+            .clamp(Self::ONSET_MIN_DBFS, Self::ONSET_MAX_DBFS);
+        if db < onset_thr {
+            self.steady_high_frames = 0;
+            let alpha = if db < self.floor_dbfs { 0.08 } else { 0.02 };
+            self.floor_dbfs = (self.floor_dbfs * (1.0 - alpha) + db * alpha)
+                .clamp(Self::MIN_FLOOR_DBFS, Self::MAX_FLOOR_DBFS);
+            self.observed_idle = true;
+        } else if self.steady_high_frames > 0
+            && (db - self.steady_anchor_dbfs).abs() <= Self::STEADY_RECOVER_BAND_DB
+        {
+            self.steady_anchor_dbfs = self.steady_anchor_dbfs * 0.85 + db * 0.15;
+            self.steady_high_frames += 1;
+            if self.steady_high_frames >= Self::STEADY_RECOVER_FRAMES {
+                self.floor_dbfs = self
+                    .steady_anchor_dbfs
+                    .clamp(Self::MIN_FLOOR_DBFS, Self::MAX_FLOOR_DBFS);
+                self.steady_high_frames = 0;
+                self.observed_idle = true;
+            }
+        } else {
+            self.steady_anchor_dbfs = db;
+            self.steady_high_frames = 1;
+        }
+    }
+
+    /// Updates only the room noise floor while waiting for `HRD0` (buffers at most one partial
+    /// 20 ms frame in `Zeroizing` memory so non-640 B PipeWire reads never drop bytes or reset HPF).
+    fn observe_idle_pcm(&mut self, mut pcm: &[u8]) {
+        if !self.idle_pending.is_empty() {
+            let need = VAD_FRAME_BYTES - self.idle_pending.len();
+            let take = need.min(pcm.len());
+            self.idle_pending.extend_from_slice(&pcm[..take]);
+            pcm = &pcm[take..];
+            if self.idle_pending.len() == VAD_FRAME_BYTES {
+                let mut frame = [0u8; VAD_FRAME_BYTES];
+                frame.copy_from_slice(&self.idle_pending);
+                self.idle_pending.clear();
+                self.observe_idle_frame(&frame);
+            }
+        }
+        let (frames, rem) = pcm.as_chunks::<VAD_FRAME_BYTES>();
+        for frame in frames {
+            self.observe_idle_frame(frame);
+        }
+        if !rem.is_empty() {
+            self.idle_pending.extend_from_slice(rem);
+        }
+    }
+
+    /// Evaluates one 20 ms frame at `frame_start` inside `post_wake`, appending confirmed active
+    /// speech frames into `active_speech` (up to `target_bytes`) and recording `first_active_byte`.
+    fn push_post_wake_frame(
+        &mut self,
+        frame_start: usize,
+        frame: &[u8],
+        active_speech: &mut Zeroizing<Vec<u8>>,
+        first_active_byte: &mut Option<usize>,
+        target_bytes: usize,
+    ) {
+        if frame.len() != VAD_FRAME_BYTES || active_speech.len() >= target_bytes {
+            return;
+        }
+        let db = self.hpf_frame_dbfs(frame);
+        let onset_thr = (self.floor_dbfs + Self::ONSET_MARGIN_DB)
+            .clamp(Self::ONSET_MIN_DBFS, Self::ONSET_MAX_DBFS);
+        let cont_thr = (onset_thr - Self::CONTINUE_HYSTERESIS_DB).max(Self::CONTINUE_MIN_DBFS);
+
+        if self.in_burst {
+            if db >= cont_thr {
+                self.quiet_in_burst = 0;
+                let need = (target_bytes - active_speech.len()).min(frame.len()) & !1;
+                active_speech.extend_from_slice(&frame[..need]);
+            } else {
+                self.quiet_in_burst += 1;
+                if self.quiet_in_burst >= Self::BURST_HANGOVER_FRAMES {
+                    self.in_burst = false;
+                    self.quiet_in_burst = 0;
+                }
+            }
+            return;
+        }
+
+        if db >= onset_thr {
+            if let Some((prev_start, prev_frame)) = self.pending_onset.take() {
+                // Two consecutive 20 ms voice-band frames above threshold: real speech onset,
+                // ignoring isolated 20 ms clicks/pops during a pause.
+                self.in_burst = true;
+                self.quiet_in_burst = 0;
+                first_active_byte.get_or_insert(prev_start);
+                let need1 = (target_bytes - active_speech.len()).min(prev_frame.len()) & !1;
+                active_speech.extend_from_slice(&prev_frame[..need1]);
+                let need2 = (target_bytes - active_speech.len()).min(frame.len()) & !1;
+                active_speech.extend_from_slice(&frame[..need2]);
+            } else {
+                let mut copy = [0u8; VAD_FRAME_BYTES];
+                copy.copy_from_slice(frame);
+                self.pending_onset = Some((frame_start, copy));
+            }
+        } else {
+            self.pending_onset = None;
+            if db > -95.0 {
+                let alpha = if db < self.floor_dbfs { 0.08 } else { 0.02 };
+                self.floor_dbfs = (self.floor_dbfs * (1.0 - alpha) + db * alpha)
+                    .clamp(Self::MIN_FLOOR_DBFS, Self::MAX_FLOOR_DBFS);
+                self.observed_idle = true;
+            }
+        }
+    }
+
+    fn adjust_for_drop(&mut self, dropped: usize) {
+        if let Some((start, _)) = &mut self.pending_onset {
+            *start = start.saturating_sub(dropped);
+        }
+    }
+}
+
+async fn compare_while_buffering(
+    owner_voice: &Arc<dyn CallerVoiceCheck>,
+    speech: Vec<u8>,
+    recorder: &mut (dyn AsyncRead + Send + Unpin),
+    post_wake: &mut Zeroizing<Vec<u8>>,
+    first_active_byte: &mut Option<usize>,
+    deadline: tokio::time::Instant,
+) -> Option<VoiceMatch> {
+    let compare = owner_voice.compare(speech);
+    tokio::pin!(compare);
+    let mut chunk = [0u8; VAD_FRAME_BYTES];
+    let mut eof = false;
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut compare => return res.ok(),
+            () = tokio::time::sleep_until(deadline) => return None,
+            read = recorder.read(&mut chunk), if !eof => match read {
+                Ok(0) | Err(_) => eof = true,
+                Ok(n) => {
+                    let dropped = append_bounded(post_wake, &chunk[..n], MAX_POST_WAKE_BUFFER_BYTES);
+                    if let Some(onset) = first_active_byte.as_mut() {
+                        *onset = onset.saturating_sub(dropped);
+                    }
+                }
+            },
+        }
+    }
+}
+
 /// Verifies that the wake word (and, only when the wake phrase returns `NotSure`, up to
-/// `extra_bytes` of immediately following speech) belongs to the owner — strictly in memory.
-/// Zero audio leaves the phone unless this returns `VoiceGateOutcome::Accepted`.
+/// `extra_bytes` of active post-wake speech arriving within `extra_timeout` across pauses of
+/// `0.5` to `3.0 s`) belongs to the owner — strictly in memory.
+/// Concurrently drains `recorder` into the bounded `Zeroizing` `post_wake` buffer while
+/// verification runs so both one-breath and paused requests are preserved; on rejection or
+/// timeout, `post_wake`, `active_speech`, and `trigger_pcm` are zeroed and dropped immediately
+/// and zero audio leaves the phone.
+#[allow(clippy::too_many_arguments)]
 pub async fn verify_wake_owner_voice(
     trigger_pcm: Vec<u8>,
+    mut post_wake: Zeroizing<Vec<u8>>,
     recorder: &mut (dyn AsyncRead + Send + Unpin),
     owner_voice: &Arc<dyn CallerVoiceCheck>,
+    room_hpf_floor_dbfs: Option<f32>,
     extra_bytes: usize,
     extra_timeout: Duration,
+    verify_timeout: Duration,
 ) -> VoiceGateOutcome {
     let mut trigger_pcm = Zeroizing::new(trigger_pcm);
-    match owner_voice.compare(trigger_pcm.to_vec()).await {
-        Ok(VoiceMatch::Fits) => {
+    let verify_started = tokio::time::Instant::now();
+    let verify_deadline = verify_started + verify_timeout;
+    let mut first_active_byte: Option<usize> = None;
+    match compare_while_buffering(
+        owner_voice,
+        trigger_pcm.to_vec(),
+        recorder,
+        &mut post_wake,
+        &mut first_active_byte,
+        verify_deadline,
+    )
+    .await
+    {
+        Some(VoiceMatch::Fits) => {
             return VoiceGateOutcome::Accepted {
                 trigger_pcm: std::mem::take(&mut *trigger_pcm),
-                pre_roll: Vec::new(),
+                pre_roll: std::mem::take(&mut *post_wake),
                 used_follow_up: false,
             };
         }
-        Ok(VoiceMatch::AnotherVoice) | Err(_) => return VoiceGateOutcome::Rejected,
-        Ok(VoiceMatch::NotSure) => {}
+        Some(VoiceMatch::AnotherVoice) | None => return VoiceGateOutcome::Rejected,
+        Some(VoiceMatch::NotSure) => {}
     }
 
-    if extra_bytes == 0 {
+    let target_bytes = extra_bytes & !1;
+    if target_bytes == 0 {
         return VoiceGateOutcome::Rejected;
     }
 
-    // Wake phrase alone was too short (`NotSure`): gather up to `extra_bytes` of following
-    // speech strictly in memory, then verify combined `[trigger_pcm, follow_up]`.
-    let mut follow_up = Zeroizing::new(Vec::with_capacity(extra_bytes));
+    // Wake phrase alone was uncertain (`NotSure`): collect active voice-band speech strictly in
+    // memory (scanning any one-breath speech already buffered during Pass 1 first, then waiting
+    // up to `extra_timeout` from `HRD0` across pauses of 0.5-3.0 s) so Pass 2 checks real speech
+    // rather than pause silence.
+    let mut tracker = FollowUpSpeechTracker::new(room_hpf_floor_dbfs);
+    let mut active_speech = Zeroizing::new(Vec::with_capacity(target_bytes));
+    let mut scan_pos: usize = 0;
+
+    let scan_buffered = |post_wake: &Zeroizing<Vec<u8>>,
+                         scan_pos: &mut usize,
+                         tracker: &mut FollowUpSpeechTracker,
+                         active_speech: &mut Zeroizing<Vec<u8>>,
+                         first_active_byte: &mut Option<usize>| {
+        while *scan_pos + VAD_FRAME_BYTES <= post_wake.len() && active_speech.len() < target_bytes {
+            let start = *scan_pos;
+            let frame = &post_wake[start..start + VAD_FRAME_BYTES];
+            tracker.push_post_wake_frame(
+                start,
+                frame,
+                active_speech,
+                first_active_byte,
+                target_bytes,
+            );
+            *scan_pos += VAD_FRAME_BYTES;
+        }
+    };
+
+    scan_buffered(
+        &post_wake,
+        &mut scan_pos,
+        &mut tracker,
+        &mut active_speech,
+        &mut first_active_byte,
+    );
+
     let mut chunk = [0u8; VAD_FRAME_BYTES];
-    let deadline = tokio::time::Instant::now() + extra_timeout;
-    while follow_up.len() < extra_bytes {
-        let want = (extra_bytes - follow_up.len()).min(chunk.len());
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let follow_deadline = (verify_started + extra_timeout).min(verify_deadline);
+    while active_speech.len() < target_bytes {
+        let remaining = follow_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        match tokio::time::timeout(remaining, recorder.read(&mut chunk[..want])).await {
+        match tokio::time::timeout(remaining, recorder.read(&mut chunk)).await {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-            Ok(Ok(read)) => follow_up.extend_from_slice(&chunk[..read]),
+            Ok(Ok(read)) => {
+                let dropped =
+                    append_bounded(&mut post_wake, &chunk[..read], MAX_POST_WAKE_BUFFER_BYTES);
+                if dropped > 0 {
+                    scan_pos = scan_pos.saturating_sub(dropped);
+                    if let Some(onset) = first_active_byte.as_mut() {
+                        *onset = onset.saturating_sub(dropped);
+                    }
+                    tracker.adjust_for_drop(dropped);
+                }
+                scan_buffered(
+                    &post_wake,
+                    &mut scan_pos,
+                    &mut tracker,
+                    &mut active_speech,
+                    &mut first_active_byte,
+                );
+            }
         }
     }
-    if follow_up.is_empty() {
+
+    let min_required = target_bytes.min(MIN_FOLLOW_UP_SPEECH_BYTES);
+    if active_speech.len() < min_required {
         return VoiceGateOutcome::Rejected;
     }
 
-    let mut combined = Zeroizing::new(Vec::with_capacity(trigger_pcm.len() + follow_up.len()));
+    let mut combined = Zeroizing::new(Vec::with_capacity(trigger_pcm.len() + active_speech.len()));
     combined.extend_from_slice(&trigger_pcm);
-    combined.extend_from_slice(&follow_up);
-    match owner_voice.compare(combined.to_vec()).await {
-        Ok(VoiceMatch::Fits) => VoiceGateOutcome::Accepted {
-            trigger_pcm: std::mem::take(&mut *trigger_pcm),
-            pre_roll: std::mem::take(&mut *follow_up),
-            used_follow_up: true,
-        },
+    combined.extend_from_slice(&active_speech);
+    drop(active_speech);
+
+    match compare_while_buffering(
+        owner_voice,
+        std::mem::take(&mut *combined),
+        recorder,
+        &mut post_wake,
+        &mut first_active_byte,
+        verify_deadline,
+    )
+    .await
+    {
+        Some(VoiceMatch::Fits) => {
+            if let Some(onset) = first_active_byte {
+                let trim_to = onset.saturating_sub(FOLLOW_UP_PRE_ROLL_LEAD_BYTES) & !1;
+                if trim_to > 0 && trim_to <= post_wake.len() {
+                    post_wake.drain(..trim_to);
+                }
+            }
+            VoiceGateOutcome::Accepted {
+                trigger_pcm: std::mem::take(&mut *trigger_pcm),
+                pre_roll: std::mem::take(&mut *post_wake),
+                used_follow_up: true,
+            }
+        }
         _ => VoiceGateOutcome::Rejected,
     }
 }
@@ -625,6 +1015,7 @@ pub struct WakeTimings {
     pub source_retry_interval: Duration,
     pub extra_voice_bytes: usize,
     pub extra_voice_timeout: Duration,
+    pub owner_verify_timeout: Duration,
 }
 
 impl Default for WakeTimings {
@@ -635,6 +1026,7 @@ impl Default for WakeTimings {
             source_retry_interval: SOURCE_RETRY_INTERVAL,
             extra_voice_bytes: EXTRA_VOICE_CHECK_BYTES,
             extra_voice_timeout: EXTRA_VOICE_CHECK_TIMEOUT,
+            owner_verify_timeout: OWNER_VERIFY_TIMEOUT,
         }
     }
 }
@@ -726,10 +1118,15 @@ pub async fn wait_for_wake(
 
         let mut pinned_lost = false;
         let mut heard_buf = HeardFrameBuffer::new();
+        let mut stream_bytes_sent: u64 = 0;
+        let mut sent_tail: Zeroizing<Vec<u8>> =
+            Zeroizing::new(Vec::with_capacity(KWS_LAG_TAIL_BYTES));
+        let mut room_vad = BargeInDetector::for_phone_call();
+        let mut room_hpf = FollowUpSpeechTracker::new(None);
         loop {
             enum Step {
                 Audio(std::io::Result<usize>),
-                Heard(std::io::Result<Option<Vec<u8>>>),
+                Heard(std::io::Result<Option<HeardTrigger>>),
                 CheckSource,
             }
             let step = {
@@ -759,41 +1156,91 @@ pub async fn wait_for_wake(
                     if stdin.write_all(&chunk[..read]).await.is_err() {
                         break;
                     }
+                    let _ = room_vad.feed_pcm(&chunk[..read]);
+                    room_hpf.observe_idle_pcm(&chunk[..read]);
+                    append_bounded(&mut sent_tail, &chunk[..read], KWS_LAG_TAIL_BYTES);
+                    stream_bytes_sent = stream_bytes_sent.saturating_add(read as u64);
                 }
                 Step::Heard(Ok(None)) | Step::Heard(Err(_)) => {
                     break;
                 }
-                Step::Heard(Ok(Some(trigger_pcm))) => {
+                Step::Heard(Ok(Some(HeardTrigger {
+                    end_offset,
+                    trigger_pcm,
+                }))) => {
                     let detected_at = Instant::now();
-                    match verify_wake_owner_voice(
-                        trigger_pcm,
-                        &mut *recorder,
-                        &owner_voice,
-                        timings.extra_voice_bytes,
-                        timings.extra_voice_timeout,
-                    )
-                    .await
-                    {
-                        VoiceGateOutcome::Accepted {
+                    // Post-wake buffering begins strictly at the wake word: recover only the bytes
+                    // already read past `end_offset` while the KWS worker was decoding.
+                    let mut post_wake = Zeroizing::new(Vec::new());
+                    let tail_start = stream_bytes_sent.saturating_sub(sent_tail.len() as u64);
+                    if end_offset < stream_bytes_sent {
+                        let start_in_tail =
+                            (end_offset.saturating_sub(tail_start) as usize).min(sent_tail.len());
+                        if start_in_tail < sent_tail.len() {
+                            append_bounded(
+                                &mut post_wake,
+                                &sent_tail[start_in_tail..],
+                                MAX_POST_WAKE_BUFFER_BYTES,
+                            );
+                        }
+                    }
+                    let mut mic_lost_during_verify = false;
+                    let gate = {
+                        let verify = verify_wake_owner_voice(
+                            trigger_pcm,
+                            post_wake,
+                            &mut *recorder,
+                            &owner_voice,
+                            room_hpf.floor_dbfs(),
+                            timings.extra_voice_bytes,
+                            timings.extra_voice_timeout,
+                            timings.owner_verify_timeout,
+                        );
+                        tokio::pin!(verify);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                outcome = &mut verify => break Some(outcome),
+                                _ = source_check.tick() => {
+                                    if !monitor.source_present(&target).await {
+                                        mic_lost_during_verify = true;
+                                        break None;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if mic_lost_during_verify {
+                        // Microphone lock took over: drop & zero all buffered audio at once.
+                        pinned_lost = true;
+                        break;
+                    }
+                    match gate {
+                        Some(VoiceGateOutcome::Accepted {
                             trigger_pcm,
                             pre_roll,
                             used_follow_up,
-                        } => {
+                        }) => {
                             let wake_to_verified_ms =
                                 u64::try_from(detected_at.elapsed().as_millis())
                                     .unwrap_or(u64::MAX);
+                            let room_noise_floor_dbfs = room_vad
+                                .observed_idle()
+                                .then(|| room_vad.noise_floor_dbfs());
                             worker.close_stdin();
                             drop(worker);
                             return WakeOutcome::Woke {
                                 recorder,
                                 trigger_pcm,
                                 pre_roll,
+                                room_noise_floor_dbfs,
                                 wake_to_verified_ms,
                                 used_follow_up,
                             };
                         }
-                        VoiceGateOutcome::Rejected => {
-                            // Discarded in memory; zero audio leaves the phone.
+                        Some(VoiceGateOutcome::Rejected) | None => {
+                            // Zero and drop the lag tail immediately so rejected audio does not linger.
+                            sent_tail = Zeroizing::new(Vec::with_capacity(KWS_LAG_TAIL_BYTES));
                         }
                     }
                 }
