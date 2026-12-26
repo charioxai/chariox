@@ -15,9 +15,41 @@ use crate::error::DaemonError;
 pub const CLOUD_TTS_SAMPLE_RATE_HZ: u32 = 24_000;
 /// Hard ceiling on PCM bytes accepted from a cloud voice response (60s at 24 kHz mono s16le).
 pub const CLOUD_TTS_MAX_AUDIO_BYTES: usize = CLOUD_TTS_SAMPLE_RATE_HZ as usize * 2 * 60;
+/// First streamed PCM chunk threshold (40 ms at 24 kHz mono s16le) so playback starts promptly.
+pub const CLOUD_TTS_FIRST_CHUNK_BYTES: usize = CLOUD_TTS_SAMPLE_RATE_HZ as usize * 2 / 25;
+/// Subsequent streamed PCM chunk target (100 ms at 24 kHz mono s16le).
+pub const CLOUD_TTS_STREAM_CHUNK_BYTES: usize = CLOUD_TTS_SAMPLE_RATE_HZ as usize * 2 / 10;
 
+const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1/audio/speech";
+const DEFAULT_ELEVENLABS_URL: &str =
+    "https://api.elevenlabs.io/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=pcm_24000";
 const DEFAULT_OPENAI_VOICE: &str = "alloy";
 const DEFAULT_ELEVENLABS_VOICE_ID: &str = "21m00Tcm4TlvDq8ikWAM";
+
+/// Environment variable that points OpenAI cloud TTS at a loopback stand-in for drills.
+pub const OPENAI_TTS_ENDPOINT_OVERRIDE_ENV: &str = "CHARIOX_VOICE_TTS_ENDPOINT_OPENAI";
+/// Environment variable that points ElevenLabs cloud TTS at a loopback stand-in for drills.
+pub const ELEVENLABS_TTS_ENDPOINT_OVERRIDE_ENV: &str = "CHARIOX_VOICE_TTS_ENDPOINT_ELEVENLABS";
+
+/// Accepts only `http://` loopback URLs so API keys can never be diverted off-host.
+pub(crate) fn loopback_tts_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("http://")?;
+    if rest.is_empty() || rest.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return None;
+    }
+    let authority = rest.split('/').next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let is_loopback = authority.starts_with("127.0.0.1:")
+        || authority == "127.0.0.1"
+        || authority.starts_with("[::1]:")
+        || authority == "[::1]"
+        || authority.starts_with("localhost:")
+        || authority == "localhost";
+    is_loopback.then(|| trimmed.to_owned())
+}
 
 /// HTTP adapter for optional cloud speech synthesis services.
 #[derive(Debug, Clone)]
@@ -37,11 +69,17 @@ fn cloud_tts_agent() -> ureq::Agent {
 
 impl Default for CloudVoiceServices {
     fn default() -> Self {
+        let openai_url = std::env::var(OPENAI_TTS_ENDPOINT_OVERRIDE_ENV)
+            .ok()
+            .and_then(|v| loopback_tts_endpoint(&v))
+            .unwrap_or_else(|| DEFAULT_OPENAI_URL.to_string());
+        let elevenlabs_url = std::env::var(ELEVENLABS_TTS_ENDPOINT_OVERRIDE_ENV)
+            .ok()
+            .and_then(|v| loopback_tts_endpoint(&v))
+            .unwrap_or_else(|| DEFAULT_ELEVENLABS_URL.to_string());
         Self {
-            openai_url: "https://api.openai.com/v1/audio/speech".to_string(),
-            elevenlabs_url:
-                "https://api.elevenlabs.io/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=pcm_24000"
-                    .to_string(),
+            openai_url,
+            elevenlabs_url,
             agent: cloud_tts_agent(),
         }
     }
@@ -68,14 +106,13 @@ impl CloudVoiceServices {
         }
     }
 
-    pub fn synthesize(
+    fn send_tts_request(
         &self,
         provider: VoiceProvider,
         key: &str,
         text: &str,
         voice: Option<&str>,
-        first_sound: impl FnOnce(),
-    ) -> Result<SynthesizedAudio, DaemonError> {
+    ) -> Result<ureq::Response, DaemonError> {
         let key = key.trim();
         if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(refuse(
@@ -131,9 +168,9 @@ impl CloudVoiceServices {
             VoiceProvider::Local => unreachable!(),
         };
 
-        let response = match request.send_bytes(&body_bytes) {
-            Ok(response) if response.status() == 200 => response,
-            Ok(_) => return Err(failed()),
+        match request.send_bytes(&body_bytes) {
+            Ok(response) if response.status() == 200 => Ok(response),
+            Ok(_) => Err(failed()),
             Err(ureq::Error::Status(status, response)) => {
                 let mut err_bytes = Vec::new();
                 let _ = response
@@ -147,7 +184,7 @@ impl CloudVoiceServices {
                     .or_else(|| json.pointer("/error/code"))
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
-                return Err(
+                Err(
                     if status == 429
                         || status == 402
                         || matches!(
@@ -171,37 +208,109 @@ impl CloudVoiceServices {
                     } else {
                         failed()
                     },
-                );
+                )
             }
-            Err(ureq::Error::Transport(_)) => return Err(network()),
-        };
+            Err(ureq::Error::Transport(_)) => Err(network()),
+        }
+    }
 
+    /// Streams raw 24 kHz mono s16le PCM chunks directly as they arrive from the HTTP response,
+    /// maintaining 2-byte sample alignment across reads. Returning `false` from `on_chunk` cancels
+    /// reading immediately.
+    pub fn synthesize_streaming(
+        &self,
+        provider: VoiceProvider,
+        key: &str,
+        text: &str,
+        voice: Option<&str>,
+        first_sound: impl FnOnce(),
+        mut on_chunk: impl FnMut(Vec<u8>) -> bool,
+    ) -> Result<u32, DaemonError> {
+        let response = self.send_tts_request(provider, key, text, voice)?;
         let mut sound = response
             .into_reader()
             .take(CLOUD_TTS_MAX_AUDIO_BYTES as u64 + 1);
-        let mut pcm = vec![0; 4_096];
-        let first = sound.read(&mut pcm).map_err(|_| network())?;
-        pcm.truncate(first);
-        if first > 0 {
-            first_sound();
-            sound.read_to_end(&mut pcm).map_err(|_| network())?;
+        let mut read_buf = [0u8; CLOUD_TTS_STREAM_CHUNK_BYTES];
+        let mut pending = Vec::with_capacity(CLOUD_TTS_STREAM_CHUNK_BYTES + 1);
+        let mut total_bytes: usize = 0;
+        let mut first_sound = Some(first_sound);
+        let mut emitted_any = false;
+
+        loop {
+            let read_len = sound.read(&mut read_buf).map_err(|_| network())?;
+            if read_len == 0 {
+                break;
+            }
+            total_bytes += read_len;
+            if total_bytes > CLOUD_TTS_MAX_AUDIO_BYTES {
+                return Err(refuse(
+                    "voice_output_too_long",
+                    "The voice service returned audio exceeding the maximum length.",
+                    false,
+                ));
+            }
+            if let Some(notify) = first_sound.take() {
+                notify();
+            }
+            pending.extend_from_slice(&read_buf[..read_len]);
+            let target = if emitted_any {
+                CLOUD_TTS_STREAM_CHUNK_BYTES
+            } else {
+                CLOUD_TTS_FIRST_CHUNK_BYTES
+            };
+            if pending.len() >= target {
+                let emit_len = pending.len() & !1;
+                if emit_len > 0 {
+                    let tail = pending.split_off(emit_len);
+                    let chunk = std::mem::replace(&mut pending, tail);
+                    emitted_any = true;
+                    if !on_chunk(chunk) {
+                        return Err(refuse(
+                            "voice_cancelled",
+                            "Speech synthesis was cancelled.",
+                            false,
+                        ));
+                    }
+                }
+            }
         }
-        if pcm.len() > CLOUD_TTS_MAX_AUDIO_BYTES {
-            return Err(refuse(
-                "voice_output_too_long",
-                "The voice service returned audio exceeding the maximum length.",
-                false,
-            ));
+
+        if !pending.len().is_multiple_of(2) {
+            pending.pop();
         }
-        if !pcm.len().is_multiple_of(2) {
-            pcm.pop();
+        if !pending.is_empty() {
+            emitted_any = true;
+            if !on_chunk(pending) {
+                return Err(refuse(
+                    "voice_cancelled",
+                    "Speech synthesis was cancelled.",
+                    false,
+                ));
+            }
         }
-        if pcm.is_empty() {
+        if !emitted_any {
             return Err(failed());
         }
+        Ok(CLOUD_TTS_SAMPLE_RATE_HZ)
+    }
+
+    pub fn synthesize(
+        &self,
+        provider: VoiceProvider,
+        key: &str,
+        text: &str,
+        voice: Option<&str>,
+        first_sound: impl FnOnce(),
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        let mut pcm = Vec::new();
+        let sample_rate_hz =
+            self.synthesize_streaming(provider, key, text, voice, first_sound, |chunk| {
+                pcm.extend_from_slice(&chunk);
+                true
+            })?;
         Ok(SynthesizedAudio {
             pcm,
-            sample_rate_hz: CLOUD_TTS_SAMPLE_RATE_HZ,
+            sample_rate_hz,
         })
     }
 }
