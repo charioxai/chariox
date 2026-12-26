@@ -25,7 +25,7 @@ function parseArgs(argv) {
   const options = {
     image: null,
     kernelBin: null,
-    baseImage: "debian:trixie",
+    baseImage: "node:22-trixie-slim",
     nodeImage: null,
     timeoutMs: 45_000,
   }
