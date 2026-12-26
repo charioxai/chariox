@@ -18,6 +18,8 @@ export const endlessAnimations = [
   ".ap-image-loading",
   '.prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state]',
   '.prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="speaking"] .voice-bar',
+  ".phone-folded-voice",
+  ".phone-folded-voice .voice-bar",
   ".app-view-progress-bar",
   ".files-transfer-spinner",
   ".store-progress-ring",

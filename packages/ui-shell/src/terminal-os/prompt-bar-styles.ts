@@ -78,7 +78,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-5 { animation-delay: calc(var(--ms) * 40); }
 @keyframes voice-talk-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.72; } }
 @keyframes voice-talk-wave { 0%, 100% { transform: scaleY(0.55); } 50% { transform: scaleY(1.18); } }
-@media (prefers-reduced-motion: reduce) { .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state], .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"] .voice-bar { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state], .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"] .voice-bar, .terminal-os .phone-folded-voice[data-voice-state], .terminal-os .phone-folded-voice .voice-bar { animation: none; } }
 .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-microphone"].muted { color: var(--muted); }
 .terminal-os .prompt-model-mode { flex: 0 0 auto; padding: 0 var(--density-pad-block); border: var(--rule); border-radius: var(--tooltip-radius); background: var(--surface-selected); color: var(--ink); font-weight: 500; white-space: nowrap; }
 @media (max-width: 700px) {

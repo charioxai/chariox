@@ -17,6 +17,7 @@ export interface PromptVoiceConversationProps {
   readonly phone: boolean
   readonly onBeforeStart: () => void
   readonly onActiveChange?: ((active: boolean) => void) | undefined
+  readonly onStateChange?: ((state: VoiceConversationState | "connecting" | null) => void) | undefined
   readonly onSpeakerChange?: ((speaker: boolean | null) => void) | undefined
   readonly speakerControlRef?: MutableRefObject<((speaker: boolean) => void) | null> | undefined
   readonly onMicMutedChange?: ((muted: boolean | null) => void) | undefined
@@ -49,6 +50,7 @@ export default function PromptVoiceConversation({
   phone,
   onBeforeStart,
   onActiveChange,
+  onStateChange,
   onSpeakerChange,
   speakerControlRef,
   onMicMutedChange,
@@ -135,6 +137,10 @@ export default function PromptVoiceConversation({
     : starting
       ? "connecting"
       : undefined
+  useEffect(() => {
+    onStateChange?.(voiceState ?? null)
+    return () => { onStateChange?.(null) }
+  }, [onStateChange, voiceState])
   const speakerOn = active ? active.speaker : true
   const voiceSpeaker = active ? (active.speaker ? "on" : "muted") : undefined
   const label = voiceState ? "End live voice conversation" : "Talk"

@@ -346,3 +346,47 @@ test("Row 1248: prompt bar speaker icon mutes and unmutes live Talk output while
   assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "read-aloud preference remained muted after Talk ended")
   assert.equal(shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length, 0, "no spurious read_aloud started")
 })
+
+test("folded phone prompt during Talk shows live Talk state and End button without blocking folding, and End stops the microphone", async t => {
+  const audio = fakeAudioDriver()
+  const shell = await mount(t, { compact: true, voiceAudioDriver: audio.driver })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+  await settle(60)
+
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const talkBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")!
+  await act(async () => { talkBtn.click() })
+  await settle(60)
+  assert.equal(audio.isCapturing(), true, "mic capturing while Talk runs")
+  assert.equal(talkBtn.dataset.voiceState, "listening")
+
+  // Folding the prompt bar stays allowed while Talk is running.
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='hide-prompt']")!.click() })
+  await settle(40)
+  assert.equal(bar.getAttribute("data-phone-folded"), "true", "folding is not blocked during Talk")
+  assert.ok(shell.doc.querySelector("[data-action='show-prompt']"), "Show prompt remains in the folded bar")
+
+  const foldedEnd = shell.doc.querySelector<HTMLButtonElement>("[data-action='end-voice-conversation']")
+  assert.ok(foldedEnd, "folded bar renders Talk state and End button while Talk runs")
+  assert.equal(foldedEnd.dataset.voiceState, "listening")
+  assert.match(foldedEnd.textContent ?? "", /Listening/)
+  assert.match(foldedEnd.textContent ?? "", /End/)
+
+  // Live state updates (e.g. speaking) reflect on the folded button.
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "state", state: "speaking" })
+  })
+  await settle(30)
+  assert.equal(foldedEnd.dataset.voiceState, "speaking")
+  assert.match(foldedEnd.textContent ?? "", /Speaking/)
+
+  // Clicking End on the folded bar stops the microphone and ends Talk while staying folded.
+  await act(async () => { foldedEnd.click() })
+  await settle(60)
+  assert.equal(audio.isCapturing(), false, "End on folded bar stops mic capture")
+  assert.ok(shell.kernel.voiceConversations.some(cmd => cmd.op === "end"), "End dispatches VoiceConversation.end")
+  assert.equal(shell.doc.querySelector("[data-action='end-voice-conversation']"), null, "folded Talk button disappears once Talk ends")
+  assert.equal(bar.getAttribute("data-phone-folded"), "true", "prompt bar stays folded after ending Talk")
+})

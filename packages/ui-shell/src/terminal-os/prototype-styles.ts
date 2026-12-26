@@ -271,7 +271,7 @@ export const prototypeStyles = `
 .terminal-os .room-window-settings-menu .danger, .terminal-os .room-window-settings-menu .danger > .icon { color: var(--danger); }
 .terminal-os .room-name-form input { width: 100%; box-sizing: border-box; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--paper); color: var(--ink); font: inherit; }
 .terminal-os .prompt-bar { grid-area: prompt; z-index: 90; display: flex; flex-direction: column; justify-content: flex-end; gap: calc(var(--density-pad-block) / 2); min-width: 0; padding: var(--size-7) var(--size-9); border-top: var(--rule); background: var(--chrome); backdrop-filter: blur(var(--size-20)); }
-.terminal-os .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, style) { display: none; }
+.terminal-os .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, .phone-folded-voice, style) { display: none; }
 .terminal-os .agent-work-stack { container-type: inline-size; display: grid; min-width: 0; min-height: 0; max-height: 50%; flex: 0 1 auto; grid-auto-rows: minmax(var(--size-30), auto); gap: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: 0; border-top: var(--rule); scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent; scrollbar-width: thin; }
 .terminal-os .agent-work-stack[data-has-work-choice="true"] { grid-auto-rows: max-content; align-content: start; max-height: 65%; }
 .terminal-os .agent-pane.pane-active .agent-work-stack { background: var(--pane-active-surface); }

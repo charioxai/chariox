@@ -1036,6 +1036,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const voiceConversationSpeakerControlRef = useRef<((speaker: boolean) => void) | null>(null)
   const voiceConversationMicMuteControlRef = useRef<((muted: boolean) => void) | null>(null)
   const [voiceConversationActive, setVoiceConversationActive] = useState(false)
+  const [voiceConversationState, setVoiceConversationState] = useState<"connecting" | "listening" | "thinking" | "speaking" | null>(null)
   const [voiceConversationSpeaker, setVoiceConversationSpeaker] = useState<boolean | null>(null)
   const [voiceConversationMicMuted, setVoiceConversationMicMuted] = useState<boolean | null>(null)
   const [voiceConversationProblem, setVoiceConversationProblem] = useState<string | null>(null)
@@ -1945,7 +1946,37 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const targetEl = event.target as Element
       if (phone.active && phone.focused && targetEl.closest(".prompt-box button, .prompt-settings button") && !targetEl.closest("[data-action='toggle-microphone'], [data-action='cancel-dictation']")) event.preventDefault()
     }}>
-    {phone.active && phone.folded ? <button type="button" className="phone-show-prompt" data-action="show-prompt" onClick={() => { flushSync(() => phone.fold(false)); input.current?.focus() }}>Show prompt</button> : null}
+    {phone.active && phone.folded ? (
+      <>
+        {voiceConversationState ? (() => {
+          const stateText = voiceConversationState === "connecting" ? "Connecting" : voiceConversationState === "listening" ? "Listening" : voiceConversationState === "thinking" ? "Thinking" : "Speaking"
+          return (
+            <button
+              type="button"
+              className="phone-folded-voice"
+              data-action="end-voice-conversation"
+              data-voice-state={voiceConversationState}
+              data-voice-speaker={voiceConversationSpeaker === null ? undefined : voiceConversationSpeaker ? "on" : "muted"}
+              aria-label={`End live voice conversation (${stateText})`}
+              onMouseDown={event => { event.preventDefault() }}
+              onPointerDown={event => { event.preventDefault() }}
+              onClick={() => { voiceConversationEndRef.current?.() }}
+            >
+              <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+                <line className="voice-bar voice-bar-1" x1="4" y1="10" x2="4" y2="14" />
+                <line className="voice-bar voice-bar-2" x1="8" y1="6" x2="8" y2="18" />
+                <line className="voice-bar voice-bar-3" x1="12" y1="4" x2="12" y2="20" />
+                <line className="voice-bar voice-bar-4" x1="16" y1="7" x2="16" y2="17" />
+                <line className="voice-bar voice-bar-5" x1="20" y1="10" x2="20" y2="14" />
+              </svg>
+              <span className="phone-folded-voice-state">{stateText}</span>
+              <span className="phone-folded-voice-end">End</span>
+            </button>
+          )
+        })() : null}
+        <button type="button" className="phone-show-prompt" data-action="show-prompt" onClick={() => { flushSync(() => phone.fold(false)); input.current?.focus() }}>Show prompt</button>
+      </>
+    ) : null}
     <SkillPickerMenu key={`skills:${id}`} phone={phone.active} picker={skills} />
     {dictationProblem || voiceConversationProblem ? <DictationBanner problem={dictationProblem ?? voiceConversationProblem} actionLabel={dictationProblem && dictation.canUnmuteMic ? "Unmute" : undefined} actionBusy={dictationProblem ? dictation.unmuting : undefined} onAction={dictationProblem && dictation.canUnmuteMic ? () => { void dictation.unmuteAndRetry() } : undefined} onDismiss={() => { setDictationProblem(null); setVoiceConversationProblem(null) }} /> : null}
     <div
@@ -2014,7 +2045,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         <span className="prompt-toolbar">
           <PromptFileInput inputRef={fileInput} onFiles={onFileInput} />
           <Suspense fallback={null}><PromptSound navigator={navigator} storage={storage} principal={principal} focusedAgent={agent} kernelId={dictationKernel} openVoiceSettings={openDictationSettings} notify={notify} player={voicePlayer} dictationRecorder={dictationRecorder} speakerBridgeRef={voiceSpeaker} isDictating={dictation.phase !== "idle"} suspended={voiceConversationActive} liveTalkSpeaker={voiceConversationSpeaker} liveTalkSpeakerControlRef={voiceConversationSpeakerControlRef} onBargeIn={handoff => { if (phone.active) input.current?.blur(); else input.current?.focus(); dictation.startFromBargeIn(handoff) }} /></Suspense>
-          <Suspense fallback={null}><PromptVoiceConversation navigator={navigator} target={agent ?? (() => { const fallback = recipientLive.defaultOn(deskMachine); return fallback?.session_id && fallback.agent_id ? { kernelId: fallback.kernel_id, sessionId: fallback.session_id, agentId: fallback.agent_id } : null })()} phone={phone.active} onBeforeStart={() => { setVoiceConversationActive(true); setVoiceConversationProblem(null); voiceSpeaker.current?.stopNow(); if (dictation.phase !== "idle") cancelDictationSession() }} onActiveChange={setVoiceConversationActive} onSpeakerChange={setVoiceConversationSpeaker} speakerControlRef={voiceConversationSpeakerControlRef} onMicMutedChange={setVoiceConversationMicMuted} micMuteControlRef={voiceConversationMicMuteControlRef} onProblem={setVoiceConversationProblem} endRef={voiceConversationEndRef} notify={notify} audioDriver={voiceAudioDriver} /></Suspense>
+          <Suspense fallback={null}><PromptVoiceConversation navigator={navigator} target={agent ?? (() => { const fallback = recipientLive.defaultOn(deskMachine); return fallback?.session_id && fallback.agent_id ? { kernelId: fallback.kernel_id, sessionId: fallback.session_id, agentId: fallback.agent_id } : null })()} phone={phone.active} onBeforeStart={() => { setVoiceConversationActive(true); setVoiceConversationState("connecting"); setVoiceConversationProblem(null); voiceSpeaker.current?.stopNow(); if (dictation.phase !== "idle") cancelDictationSession() }} onActiveChange={setVoiceConversationActive} onStateChange={setVoiceConversationState} onSpeakerChange={setVoiceConversationSpeaker} speakerControlRef={voiceConversationSpeakerControlRef} onMicMutedChange={setVoiceConversationMicMuted} micMuteControlRef={voiceConversationMicMuteControlRef} onProblem={setVoiceConversationProblem} endRef={voiceConversationEndRef} notify={notify} audioDriver={voiceAudioDriver} /></Suspense>
           {phone.active ? <PhonePromptLayoutSlot bar={phone.bar} navigator={navigator} kernelId={dictationKernel} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} /> : null}
           {voiceConversationMicMuted !== null ? (
             <button ref={microphone} type="button" className={`prompt-icon-button${voiceConversationMicMuted ? " muted" : ""}`} data-action="toggle-microphone" data-voice-mic-muted={voiceConversationMicMuted ? "true" : "false"} data-tooltip={voiceConversationMicMuted ? "Unmute microphone" : "Mute microphone"} aria-label={voiceConversationMicMuted ? "Unmute microphone" : "Mute microphone"} aria-pressed={voiceConversationMicMuted} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={() => { voiceConversationMicMuteControlRef.current?.(!voiceConversationMicMuted) }}>
