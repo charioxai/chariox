@@ -34,6 +34,7 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
   // A restored Room has left the kernel's list: forget it here too, so it shows again if it is archived again.
   useEffect(() => { setRestoring(current => { const keep = new Set(listed.split("\n")); const next = new Set([...current].filter(key => keep.has(key))); return next.size === current.size ? current : next }) }, [listed])
   const rows = all.filter(row => !restoring.has(rowKey(row)))
+  const loading = rows.length === 0 && kernels.some(kernel => kernel.connectivity.state === "connected" && !byKernel.has(kernel.id))
   const restore = useKeyedAction("settings.restore-room", rowKey, async (row: ArchivedRoomRow) => {
     setRestoring(current => new Set(current).add(rowKey(row)))
     const result = await restoreArchivedRoom(navigator, row.kernelId, row.room.id)
@@ -41,5 +42,5 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
     setRestoring(current => { const next = new Set(current); next.delete(rowKey(row)); return next })
     navigator.roomNotice.update(() => `Couldn’t restore ${(row.room.alias ?? row.room.id)}; it stays archived. ${result.reason}`)
   })
-  return { rows, restore }
+  return { rows, loading, restore }
 }

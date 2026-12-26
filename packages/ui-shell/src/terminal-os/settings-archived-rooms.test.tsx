@@ -68,3 +68,41 @@ test("See archive is the expanded panel's last line: it opens Settings at Archiv
   assert.ok(shell.doc.querySelector("[data-agents-panel]") === null, "an unpinned panel closes")
   assert.equal(shell.doc.querySelector("[data-settings-section='archived']")?.getAttribute("aria-current"), "true")
 })
+
+test("row 2587: Settings > Archived Rooms shows an empty-state message when there are no archived Rooms and after restoring the last one", async t => {
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus(ready) })
+  await shell.click("[data-dock-item='settings']")
+  await shell.click("[data-settings-section='archived']")
+  await settle()
+
+  const empty = shell.doc.querySelector("[data-archived-rooms] [data-archived-rooms-empty]")
+  assert.ok(empty, "empty Archived Rooms pane must render an empty-state message")
+  assert.equal(empty.textContent, "No archived Rooms yet.")
+  assert.equal(shell.doc.querySelectorAll("[data-archived-room]").length, 0)
+
+  // When a Room is archived, the empty state disappears and the Room row renders.
+  await act(async () => {
+    shell.kernel.archivedRooms = [{ id: "room-only", alias: "Temp room", project_id: null, archived_at_ms: Date.now() }]
+    await shell.kernel.pushResources()
+  })
+  await settle()
+  assert.equal(shell.doc.querySelector("[data-archived-rooms-empty]"), null, "empty state hides when archived Rooms exist")
+  assert.equal(shell.doc.querySelectorAll("[data-archived-room]").length, 1)
+
+  // Restoring the last archived Room brings the empty-state message back immediately.
+  await shell.click("[data-archived-room='room-only'] button")
+  await settle()
+  assert.equal(shell.doc.querySelectorAll("[data-archived-room]").length, 0)
+  assert.equal(shell.doc.querySelector("[data-archived-rooms-empty]")?.textContent, "No archived Rooms yet.")
+})
+
+test("row 2587: Settings > Archived Rooms does not spin forever when no machine is connected", async t => {
+  const shell = await mount(t)
+  await shell.click("[data-dock-item='settings']")
+  await shell.click("[data-settings-section='archived']")
+  await settle()
+
+  assert.equal(shell.doc.querySelector("[data-archived-rooms] [data-loading-mark]"), null)
+  assert.equal(shell.doc.querySelector("[data-archived-rooms] [data-archived-rooms-empty]")?.textContent, "No archived Rooms yet.")
+})
