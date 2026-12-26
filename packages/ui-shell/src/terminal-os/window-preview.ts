@@ -12,8 +12,9 @@ const mayHaveScrollOffset = (el: Element) =>
   (el.childElementCount > 0 || el.localName === "textarea" || el.localName === "pre")
 /** What a window holds but does not show: a hidden part, a closed dialog, an agent's pane beside the ones in view. */
 const notShown = "[hidden], dialog:not([open]), [data-out-of-view]"
-/** Copy only the presented DOM and media. The kernel's admitted mirror remains the sole browser viewer. */
-export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void }) {
+/** Copy only the presented DOM and media. The kernel's admitted mirror remains the sole browser viewer.
+ * A `still` preview is one picture of the source as it is now; it follows no change and costs nothing afterwards. */
+export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void; readonly still?: boolean }) {
   const view = source.ownerDocument.defaultView!
   const nodes = new Map<Node, Node>()
   const formNodes = new Map<HTMLElement, HTMLElement>()
@@ -267,7 +268,7 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
       if (target.height !== canvas.height) target.height = canvas.height
       target.getContext("2d")?.drawImage(canvas, 0, 0)
     }
-    for (const [video, target] of videoNodes) {
+    if (!options?.still) for (const [video, target] of videoNodes) {
       if (target.srcObject !== video.srcObject) {
         target.srcObject = video.srcObject; target.muted = true; target.autoplay = true
         if (target.srcObject) void target.play().catch(() => {})
@@ -351,24 +352,45 @@ export function windowPreview(source: HTMLElement, surface: HTMLElement, options
     paint(true, !needsAttach)
     if (notify) options?.onRefresh?.()
   }
+  const stopFollowing = () => {
+    closed = true; observer.disconnect()
+    source.removeEventListener("scroll", scroll, scrollOptions)
+    source.removeEventListener("input", onFormEvent, formEventOptions)
+    source.removeEventListener("change", onFormEvent, formEventOptions)
+    for (const root of roots) {
+      root.removeEventListener("scroll", scroll, scrollOptions)
+      root.removeEventListener("input", onFormEvent, formEventOptions)
+      root.removeEventListener("change", onFormEvent, formEventOptions)
+    }
+    for (const frame of frames) frame.removeEventListener("load", loaded)
+  }
+  // The source's stream may stop as soon as the still picture covers it: hold the frame, never the stream.
+  // The frame is the copy's poster: a mirrored page runs no script and Chrome paints no canvas in it.
+  const holdVideoFrames = () => {
+    for (const [video, copy] of videoNodes) {
+      if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) continue
+      try {
+        const frame = view.document.createElement("canvas")
+        frame.width = video.videoWidth; frame.height = video.videoHeight
+        frame.getContext("2d")?.drawImage(video, 0, 0)
+        const poster = frame.toDataURL("image/webp", 0.8)
+        if (poster.startsWith("data:image/")) copy.poster = poster
+      } catch {
+        // Cross-origin or unreadable video frames cannot be exported to a data URL; keep the element without a live stream.
+      }
+    }
+    videoNodes.clear()
+  }
   refresh()
+  if (options?.still) { stopFollowing(); holdVideoFrames() }
   // Only canvas and video paint frames without DOM mutations or form events.
   // Form controls sync via capture input/change listeners; stylesheets sync on refresh/mutations.
-  const needsFrameSync = () => canvasNodes.size > 0 || videoNodes.size > 0
+  const needsFrameSync = () => !options?.still && (canvasNodes.size > 0 || videoNodes.size > 0)
   return {
     paint: () => paint(false),
     needsFrameSync,
     close() {
-      closed = true; observer.disconnect()
-      source.removeEventListener("scroll", scroll, scrollOptions)
-      source.removeEventListener("input", onFormEvent, formEventOptions)
-      source.removeEventListener("change", onFormEvent, formEventOptions)
-      for (const root of roots) {
-        root.removeEventListener("scroll", scroll, scrollOptions)
-        root.removeEventListener("input", onFormEvent, formEventOptions)
-        root.removeEventListener("change", onFormEvent, formEventOptions)
-      }
-      for (const frame of frames) frame.removeEventListener("load", loaded)
+      stopFollowing()
       for (const copy of videoNodes.values()) copy.srcObject = null
       nodes.clear(); formNodes.clear(); canvasNodes.clear(); videoNodes.clear(); styleNodes.clear(); styleCache.clear(); scrolledNodes.clear()
       documents.clear(); roots.clear(); frames.clear(); sheets.clear()
