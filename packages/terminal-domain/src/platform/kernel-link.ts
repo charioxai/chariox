@@ -105,13 +105,20 @@ export const uiSurfaceSentinel = "__ui_surface__"
 export function announcesMissedEvents(event: KernelEventRecord): boolean {
   if (event.event === "replay_gap" || event.event === "transport_reconnect_completed") return true
   if (event.event !== "transport_resumed") return false
-  const resume = event as { readonly source?: unknown; readonly resumed_from_event_id?: unknown }
+  const resume = event as { readonly session_id?: unknown; readonly source?: unknown; readonly resumed_from_event_id?: unknown }
+  // UI surface and non-unlock resource-feed resumes are owned by their dedicated hubs and do not imply missed Room/catalog events.
+  if (resume.session_id === uiSurfaceSentinel) return false
+  if (resume.session_id === kernelResourcesSentinel && resume.source !== "device_unlocked") return false
+  // The shared link emits one `device_unlocked` event on `kernelResourcesSentinel`; sibling resumes tagged with `device_unlocked` must not repeat it.
+  if (resume.session_id !== kernelResourcesSentinel && resume.source === "device_unlocked") return false
   return !(resume.source === "carrier_switch" && resume.resumed_from_event_id !== null && resume.resumed_from_event_id !== undefined)
 }
 
 /** Whether the event is the shared link's word that this device's own screen was unlocked, so its kernel answers and sends again. */
 export const announcesUnlock = (event: KernelEventRecord): boolean =>
-  event.event === "transport_resumed" && (event as { readonly source?: unknown }).source === "device_unlocked"
+  event.event === "transport_resumed"
+  && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel
+  && (event as { readonly source?: unknown }).source === "device_unlocked"
 
 /** The state of a device's own screen lock that a `kernel_resource_changed` event carries; null for every other event. */
 export function deviceLockedIn(event: KernelEventRecord): boolean | null {

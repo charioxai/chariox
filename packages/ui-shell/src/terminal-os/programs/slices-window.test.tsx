@@ -27,7 +27,17 @@ test("a start says how long it has run, and a failed one says why", () => {
   assert.equal(sliceStartFailure(slice({ status: "unhealthy", last_operation: "restart_reconcile", last_error: "x y" })), null)
 })
 
-async function openWindow(t: TestContext, machine: { slice: SliceRecord; starts?: readonly unknown[]; slow?: number; start: () => Promise<unknown> }) {
+async function openWindow(
+  t: TestContext,
+  machine: {
+    slice: SliceRecord
+    starts?: readonly unknown[]
+    slow?: number
+    start: () => Promise<unknown>
+    stop?: () => Promise<unknown>
+    remove?: () => Promise<unknown>
+  },
+) {
   const dom = new JSDOM(`<!doctype html><div id="root"></div>`, { url: "https://chariox.test/" })
   const globals = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Element: dom.window.Element, Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true }
   const before = Object.fromEntries(Object.keys(globals).map(key => [key, (globalThis as Record<string, unknown>)[key]]))
@@ -37,11 +47,22 @@ async function openWindow(t: TestContext, machine: { slice: SliceRecord; starts?
   const root = createRoot(dom.window.document.getElementById("root")!)
   t.after(async () => { await act(async () => root.unmount()); dom.window.close(); Object.assign(globalThis, before) })
   const notices: string[] = []
+  let removed = false
   const navigator = {
     requestKernel: async (_kernel: KernelId, request: Record<string, unknown>) => {
-      if ("ListSlices" in request) return { SlicesListed: { slices: [machine.slice], starts: machine.starts ?? [] } }
+      if ("ListSlices" in request) return { SlicesListed: { slices: removed ? [] : [machine.slice], starts: removed ? [] : (machine.starts ?? []) } }
       if ("GetSliceLogs" in request) return { SliceLogs: { entries: [] } }
       if ("StartSlice" in request) return machine.start()
+      if ("StopSlice" in request) return machine.stop ? machine.stop() : { SliceStopped: { slice: machine.slice } }
+      if ("DeleteSlice" in request) {
+        if (machine.remove) {
+          const reply = await machine.remove()
+          if (typeof reply === "object" && reply !== null && "SliceDeleted" in reply) removed = true
+          return reply
+        }
+        removed = true
+        return { SliceDeleted: { slice: machine.slice } }
+      }
       if (machine.slow) await new Promise(resolve => setTimeout(resolve, machine.slow))
       return { Slice: { slice: machine.slice } }
     },
@@ -59,8 +80,10 @@ async function openWindow(t: TestContext, machine: { slice: SliceRecord; starts?
   await settle()
   const row = () => dom.window.document.querySelector<HTMLElement>("[data-slice-row='slice-1']")!
   return {
-    notices, settle, row,
+    dom, notices, settle, row,
     start: async () => { await act(async () => { row().querySelector<HTMLButtonElement>("[data-slice-action='start']")!.click() }); await settle() },
+    stop: async () => { await act(async () => { row().querySelector<HTMLButtonElement>("[data-slice-action='stop']")!.click() }); await settle() },
+    remove: async () => { await act(async () => { row().querySelector<HTMLButtonElement>("[data-slice-action='remove']")!.click() }); await settle() },
   }
 }
 
@@ -114,4 +137,48 @@ test("a slice another client started shows its progress", async t => {
 test("the reason of a failed start stays on the row", async t => {
   const view = await openWindow(t, { slice: slice({ status: "unhealthy", last_operation: "start", last_error: "the disk is full" }), start: async () => ({}) })
   assert.match(view.row().querySelector("[data-slice-start-failure]")!.textContent!, /the disk is full/)
+})
+
+test("a failed-start slice can be stopped and removed from the Slices window without a confirmation card", async t => {
+  let deleteCalls = 0
+  const machine = {
+    slice: slice({ status: "unhealthy", last_operation: "start", last_error: "slice Docker provisioner not found at /missing" }),
+    start: async (): Promise<unknown> => ({}),
+    stop: async (): Promise<unknown> => {
+      machine.slice = slice({ status: "stopped", last_operation: "stop" })
+      return { SliceStopped: { slice: machine.slice } }
+    },
+    remove: async (): Promise<unknown> => {
+      deleteCalls += 1
+      return { SliceDeleted: { slice: machine.slice } }
+    },
+  }
+  const view = await openWindow(t, machine)
+  await act(async () => { view.row().querySelector<HTMLButtonElement>("[data-slice-inspect='slice-1']")!.click() })
+  await view.settle()
+  assert.ok(view.dom.window.document.querySelector("[data-slice-detail='slice-1']"), "detail opens before removal")
+
+  await view.stop()
+  assert.equal(view.row().dataset.sliceStatus, "stopped")
+
+  await view.remove()
+  assert.equal(deleteCalls, 1, "Remove sends DeleteSlice immediately with no confirmation card")
+  assert.deepEqual(view.notices, [])
+  assert.ok(view.dom.window.document.querySelector("[data-slice-row='slice-1']") === null, "removed slice row disappears")
+  assert.ok(view.dom.window.document.querySelector("[data-slice-detail='slice-1']") === null, "removed slice detail closes")
+  assert.ok(view.dom.window.document.querySelector("[data-slices-empty]") !== null, "empty placeholder renders after last slice is removed")
+})
+
+test("a refused slice removal keeps the row and explains why", async t => {
+  const machine = {
+    slice: slice({ status: "running" }),
+    start: async (): Promise<unknown> => ({}),
+    remove: async (): Promise<unknown> => ({ Error: { message: "slice `qa` still has 1 active agent(s)" } }),
+  }
+  const view = await openWindow(t, machine)
+  await view.remove()
+  assert.equal(view.notices.length, 1)
+  assert.match(view.notices[0]!, /^Couldn’t remove qa:.*1 active agent/)
+  assert.doesNotMatch(view.notices[0]!, /It’s back to/)
+  assert.ok(view.dom.window.document.querySelector("[data-slice-row='slice-1']"))
 })

@@ -281,7 +281,7 @@ fn provider_account_auth_error_shape_is_versioned() {
     assert_eq!(actual, expected);
     assert_eq!(
         format!("{:x}", Sha256::digest(serde_json::to_vec(&actual).unwrap())),
-        "bc4f25510ffc5cff9a54a6afaad567516f9c8e27c44ed0cad0aab83508cfe34d"
+        "38f4c1e4b1b7e96eda9f5f90734c703a516bafc9545574e0e49f0c9c504ae4b9"
     );
 }
 

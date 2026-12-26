@@ -45,10 +45,10 @@ for (const kind of kinds) {
 
   test(`RW-B-02 ${kind}: a second secondary view stacks as a tab of the focused group instead of replacing it`, () => {
     const w = windowOf(kind)
-    const opened = openRoomView(openRoomView(select(w.state, w, "collaborators"), w.windowId, w.tabId, "browser"), w.windowId, w.tabId, "vault")
-    assert.deepEqual(groupsOf(opened, w.tabId), [["collaborators", "browser", "vault"]])
-    assert.equal(roomLayoutOf(tabOf(opened, w.tabId)).groups[0]!.active, "vault")
-    assert.equal(roomLayoutOf(tabOf(opened, w.tabId)).panelSection, "vault")
+    const opened = openRoomView(openRoomView(select(w.state, w, "collaborators"), w.windowId, w.tabId, "browser"), w.windowId, w.tabId, "history")
+    assert.deepEqual(groupsOf(opened, w.tabId), [["collaborators", "browser", "history"]])
+    assert.equal(roomLayoutOf(tabOf(opened, w.tabId)).groups[0]!.active, "history")
+    assert.equal(roomLayoutOf(tabOf(opened, w.tabId)).panelSection, "history")
   })
 
   test(`RW-B-03 ${kind}: selecting a tab activates it, selecting the main view keeps every secondary view`, () => {
@@ -84,12 +84,12 @@ for (const kind of kinds) {
 
   test(`RW-B-06 ${kind}: dropping a tile on another combines them, dropping a tab on its own tile splits it below`, () => {
     const w = windowOf(kind)
-    let state = arrangeRoomViewTiles(select(openRoomView(openRoomView(w.state, w.windowId, w.tabId, "browser"), w.windowId, w.tabId, "vault"), w, "collaborators"), w.windowId, w.tabId)
-    assert.deepEqual(groupsOf(state, w.tabId), [["browser"], ["vault"], ["collaborators"]])
+    let state = arrangeRoomViewTiles(select(openRoomView(openRoomView(w.state, w.windowId, w.tabId, "browser"), w.windowId, w.tabId, "history"), w, "collaborators"), w.windowId, w.tabId)
+    assert.deepEqual(groupsOf(state, w.tabId), [["browser"], ["history"], ["collaborators"]])
     state = moveRoomView(state, w.windowId, w.tabId, "collaborators", 0, { wholeGroup: true })
-    assert.deepEqual(groupsOf(state, w.tabId), [["browser", "collaborators"], ["vault"]])
+    assert.deepEqual(groupsOf(state, w.tabId), [["browser", "collaborators"], ["history"]])
     state = moveRoomView(state, w.windowId, w.tabId, "collaborators", 0, { split: true })
-    assert.deepEqual(groupsOf(state, w.tabId), [["browser"], ["collaborators"], ["vault"]])
+    assert.deepEqual(groupsOf(state, w.tabId), [["browser"], ["collaborators"], ["history"]])
     assert.equal(moveRoomView(state, w.windowId, w.tabId, main, 0), state, "the main view is never moved")
   })
 
@@ -133,15 +133,15 @@ test("RW-B-09 removing a view from the Room takes it out of every window's list 
   let state = openWindow(first.state, { id: "", title: "Flow", kind: "workflow", kernel: "k1", roomId: "r1", workflowId: "w1" })
   const workflowFrame = activeDesk(state).windows.at(-1)!
   const workflow = { windowId: workflowFrame.id, tabId: activeTabForFrame(workflowFrame).id }
-  state = openRoomView(openRoomView(state, workflow.windowId, workflow.tabId, "browser"), workflow.windowId, workflow.tabId, "vault")
+  state = openRoomView(openRoomView(state, workflow.windowId, workflow.tabId, "browser"), workflow.windowId, workflow.tabId, "history")
   state = select(openRoomView(state, first.windowId, first.tabId, "browser"), first, "collaborators")
   state = removeRoomView(state, workflow.windowId, workflow.tabId, "browser")
   for (const id of [first.tabId, workflow.tabId]) {
-    assert.deepEqual(roomOpenViews(tabOf(state, id)), ["vault"])
+    assert.deepEqual(roomOpenViews(tabOf(state, id)), ["history"])
     assert.ok(!roomLayoutOf(tabOf(state, id)).groups.some(group => group.ids.includes("browser")))
     assert.ok(!roomViewIds(tabOf(state, id)).includes("browser"))
   }
-  assert.equal(roomLayoutOf(tabOf(state, workflow.tabId)).groups[0]!.active, "vault")
+  assert.equal(roomLayoutOf(tabOf(state, workflow.tabId)).groups[0]!.active, "history")
 })
 
 test("RW-B-10 a header close keeps the view in the Room's list so its row can open it again", () => {
@@ -159,14 +159,14 @@ test("RW-B-11 the arrangement of every window survives a reload and each window 
   let state = openWindow(a.state, { id: "", title: "B", kind: "room", kernel: "k1", roomId: "r2" })
   const bFrame = activeDesk(state).windows.at(-1)!
   const b = { windowId: bFrame.id, tabId: activeTabForFrame(bFrame).id }
-  state = openRoomView(openRoomView(state, a.windowId, a.tabId, "browser"), a.windowId, a.tabId, "vault")
+  state = openRoomView(openRoomView(state, a.windowId, a.tabId, "browser"), a.windowId, a.tabId, "history")
   state = arrangeRoomViewTiles(state, a.windowId, a.tabId)
   state = resizeRoomViews(state, a.windowId, a.tabId, "main", "secondary", 0.3)
   state = toggleRoomViewsFullScreen(state, a.windowId, a.tabId)
   state = select(state, b, "collaborators")
   const restored = decodeShellState(encodeShellState(state, "person"), "person")
   assert.equal(restored.kind, "restored")
-  assert.deepEqual(groupsOf(restored.state, a.tabId), [["browser"], ["vault"]])
+  assert.deepEqual(groupsOf(restored.state, a.tabId), [["browser"], ["history"]])
   assert.equal(roomLayoutOf(tabOf(restored.state, a.tabId)).fullScreen, true)
   assert.equal(roomLayoutOf(tabOf(restored.state, a.tabId)).sizes.main, 0.6)
   assert.deepEqual(groupsOf(restored.state, b.tabId), [["collaborators"]])
@@ -209,7 +209,7 @@ test("RW-B-15 choosing a workflow brings its view forward only when it is not on
 
 test("RW-B-16 a window created after a view was opened starts with the Room's opened views", () => {
   const first = windowOf("room", "r1")
-  const opened = openRoomView(openRoomView(first.state, first.windowId, first.tabId, "browser"), first.windowId, first.tabId, "vault")
+  const opened = openRoomView(openRoomView(first.state, first.windowId, first.tabId, "browser"), first.windowId, first.tabId, "history")
   const another = openWindow(opened, { id: "", title: "Release again", kind: "room", kernel: "k1", roomId: "r1" })
   const anotherFrame = activeDesk(another).windows.at(-1)!
   const anotherTabId = activeTabForFrame(anotherFrame).id
@@ -221,12 +221,12 @@ test("RW-B-16 a window created after a view was opened starts with the Room's op
   const unrelated = openWindow(tabbed, { id: "", title: "Other", kind: "room", kernel: "k1", roomId: "r2" })
   const unrelatedTabId = activeTabForFrame(activeDesk(unrelated).windows.at(-1)!).id
   for (const id of [anotherTabId, flowTabId, tabbedTabId]) {
-    assert.deepEqual(roomOpenViews(tabOf(unrelated, id)), ["browser", "vault"], id)
-    assert.deepEqual(roomViewIds(tabOf(unrelated, id)).slice(-2), ["browser", "vault"], id)
+    assert.deepEqual(roomOpenViews(tabOf(unrelated, id)), ["browser", "history"], id)
+    assert.deepEqual(roomViewIds(tabOf(unrelated, id)).slice(-2), ["browser", "history"], id)
   }
   assert.deepEqual(roomOpenViews(tabOf(unrelated, unrelatedTabId)), [], "another Room starts empty")
   const removed = removeRoomView(unrelated, anotherFrame.id, anotherTabId, "browser")
-  for (const id of [first.tabId, anotherTabId, flowTabId, tabbedTabId]) assert.deepEqual(roomOpenViews(tabOf(removed, id)), ["vault"], id)
+  for (const id of [first.tabId, anotherTabId, flowTabId, tabbedTabId]) assert.deepEqual(roomOpenViews(tabOf(removed, id)), ["history"], id)
 })
 
 for (const kind of kinds) {

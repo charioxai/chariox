@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The kernel sends a bounded WAV upload to the selected speech service.
 //! Provider error bodies and transport errors are never returned: they can echo credentials.
 use std::borrow::Cow;
@@ -257,6 +259,17 @@ impl SpeechServices {
         pcm: &[u8],
         languages: &RecognitionLanguages,
     ) -> Result<String, DaemonError> {
+        self.transcribe_with_hints(provider, key, pcm, languages, &[])
+    }
+
+    pub fn transcribe_with_hints(
+        &self,
+        provider: DictationProvider,
+        key: &str,
+        pcm: &[u8],
+        languages: &RecognitionLanguages,
+        hints: &[String],
+    ) -> Result<String, DaemonError> {
         let key = Self::validate_key(key)?;
         let Some(trimmed) = trim_remote_pcm(pcm) else {
             return Ok(String::new());
@@ -268,9 +281,11 @@ impl SpeechServices {
                 key,
                 trimmed,
                 languages,
+                hints,
                 Some(self.final_timeout),
             )?;
-            return Ok(filter_unexpected_script(&text, languages));
+            let filtered = filter_unexpected_script(&text, languages);
+            return Ok(super::hints::strip_prompt_echo(&filtered, hints));
         }
         let mut parts = Vec::with_capacity(chunks.len());
         for chunk in chunks {
@@ -282,11 +297,13 @@ impl SpeechServices {
                 key,
                 trimmed_chunk,
                 languages,
+                hints,
                 Some(self.final_timeout),
             )?;
             let filtered = filter_unexpected_script(&part, languages);
-            if !filtered.is_empty() {
-                parts.push(filtered);
+            let cleaned = super::hints::strip_prompt_echo(&filtered, hints);
+            if !cleaned.is_empty() {
+                parts.push(cleaned);
             }
         }
         Ok(parts.join(" "))
@@ -301,6 +318,17 @@ impl SpeechServices {
         pcm: &[u8],
         languages: &RecognitionLanguages,
     ) -> Result<String, DaemonError> {
+        self.transcribe_partial_with_hints(provider, key, pcm, languages, &[])
+    }
+
+    pub fn transcribe_partial_with_hints(
+        &self,
+        provider: DictationProvider,
+        key: &str,
+        pcm: &[u8],
+        languages: &RecognitionLanguages,
+        hints: &[String],
+    ) -> Result<String, DaemonError> {
         let key = Self::validate_key(key)?;
         let Some(trimmed) = trim_remote_pcm(pcm) else {
             return Ok(String::new());
@@ -310,9 +338,11 @@ impl SpeechServices {
             key,
             trimmed,
             languages,
+            hints,
             Some(REMOTE_PARTIAL_TIMEOUT),
         )?;
-        Ok(filter_unexpected_script(&text, languages))
+        let filtered = filter_unexpected_script(&text, languages);
+        Ok(super::hints::strip_prompt_echo(&filtered, hints))
     }
 
     fn transcribe_trimmed_with_timeout(
@@ -321,6 +351,7 @@ impl SpeechServices {
         key: &str,
         trimmed: &[u8],
         languages: &RecognitionLanguages,
+        hints: &[String],
         timeout: Option<Duration>,
     ) -> Result<String, DaemonError> {
         let (url, model_field, model) = match provider {
@@ -343,16 +374,10 @@ impl SpeechServices {
                 },
                 language,
             );
-        } else if provider == DictationProvider::Openai {
-            if let RecognitionLanguages::Only(candidates) = languages {
-                if candidates.len() >= 2 {
-                    field(
-                        &mut body,
-                        &boundary,
-                        "prompt",
-                        &language_constraint_prompt(candidates),
-                    );
-                }
+        }
+        if provider == DictationProvider::Openai {
+            if let Some(prompt) = super::hints::openai_prompt(languages, hints) {
+                field(&mut body, &boundary, "prompt", &prompt);
             }
         }
         if provider == DictationProvider::Elevenlabs {

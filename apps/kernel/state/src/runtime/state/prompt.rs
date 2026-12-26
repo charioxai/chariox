@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local prompt completion and queued-prompt advancement.
 //!
 //! This module owns local prompt completion once provider output settlement arrives, plus the
@@ -861,6 +863,15 @@ impl KernelRuntimeOwnedState {
                 provider_termination,
                 failure,
             );
+        if settlement_status == crate::git_observer::CompletedTurnSettlementStatus::Completed {
+            self.voice
+                .replies()
+                .publish_turn_complete(session_id, agent_id);
+        } else {
+            self.voice
+                .replies()
+                .publish_turn_cancelled(session_id, agent_id);
+        }
     }
 }
 

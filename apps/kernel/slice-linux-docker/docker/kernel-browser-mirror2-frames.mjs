@@ -161,7 +161,7 @@ export class MirrorFrames {
     const child = await this.world(host, frame, stream.id);
     const loaderId = await this.loaderId(child);
     const snap = await this.snapshot(child, loaderId, policy, tab, slot, stream, holdBulk);
-    const entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true, pendingSheets: [...(snap.deferredRawSheets ?? [])] };
+    const entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true, opaqueCount: Number.isInteger(snap.opaque_count) ? snap.opaque_count : 0, pendingSheets: [...(snap.deferredRawSheets ?? [])] };
     stream.frames.set(owner, entry); stream.frameSlots.set(slot, entry);
     const records = snap.nodes.map(r => rebaseRecord(r, slot));
     // The child's own fragment (its header) is its document record's (protocol 503).
@@ -228,7 +228,7 @@ export class MirrorFrames {
   hostWorld(stream, entry) { return entry.hostSlot ? stream.frameSlots.get(entry.hostSlot)?.child : this.mirror.parentWorld(stream); }
   // Deltas of attached children; a navigated child is re-snapshotted under its owner.
   async drain(stream, policy, tab, holdBulk = false) {
-    const out = { ops: [], sheetOps: [], resources: [], changed: [] };
+    const out = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
     // Each child attached when the credit began, once: a re-mounted child re-enters the map and is drained next credit.
     for (const [owner, entry] of [...stream.frames]) {
       if (stream.frames.get(owner) !== entry) continue; // forgotten with the child that hosted it
@@ -242,6 +242,11 @@ export class MirrorFrames {
         delete raw.closed_candidates; delete raw.full_pending; // Controller-private discovery signal never enters the strict rebased delta schema.
         // Row 486: a child frame's media playing joins the page's header (a player in a cross-origin frame plays for its Tab).
         entry.playing = raw.media_playing === true; delete raw.media_playing;
+        if (Number.isInteger(raw.opaque_count)) {
+          if (raw.opaque_count > (entry.opaqueCount ?? 0)) out.opaqueGrew = true;
+          entry.opaqueCount = raw.opaque_count;
+        }
+        delete raw.opaque_count;
         const delta = rebaseDelta(raw, entry.slot), ops = [], resources = [...delta.resources];
         // A frame the child added is attached from the child's world, like the page's own.
         for (const op of delta.ops) {

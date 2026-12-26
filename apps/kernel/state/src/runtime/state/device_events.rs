@@ -169,8 +169,12 @@ impl KernelRuntimeState {
                 }
                 let now = device.mobile_data_cut().await;
                 if now != cut {
+                    let regained = cut && !now;
                     cut = now;
                     calls.changes().record_change();
+                    if regained {
+                        crate::outbound_dial::notify_network_regained();
+                    }
                 }
                 tokio::select! {
                     () = calls.changes().wait_for_change_after(seen) => {}
@@ -186,6 +190,9 @@ impl KernelRuntimeState {
         match signal {
             DeviceSignal::Present => self.ensure_device_source().map(drop),
             DeviceSignal::Event(event) => {
+                if event == DeviceEvent::ConnectivityRegained {
+                    crate::outbound_dial::notify_network_regained();
+                }
                 // Registered again with every event: the owner may have changed since the
                 // start (a kernel linked to an account), and an event is rare.
                 let source = self.ensure_device_source()?;

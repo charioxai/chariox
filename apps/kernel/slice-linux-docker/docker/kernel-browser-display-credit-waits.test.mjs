@@ -1,9 +1,12 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1449: verify displayPushCredit and DisplayStream.waitUnparked honor AbortSignal and cancel
 // timers/waiters immediately when refining settles or a source subscription fires synchronously.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DisplayStream } from "./kernel-browser-display.mjs";
-import { displayPushCredit } from "./kernel-browser-display-credit.mjs";
+import { displayCredit, displayPushCredit } from "./kernel-browser-display-credit.mjs";
+import { encodePng } from "./kernel-browser-pixels.mjs";
 
 function makeParkedStream() {
   return new DisplayStream({
@@ -186,4 +189,125 @@ test("Row 1449: displayPushCredit unsubscribes synchronous regionScreencast subs
   );
   assert.equal(subscribeCalls, 1);
   assert.equal(unsubscribed, 1, "synchronous subscribe callback must still invoke returned unsubscribe");
+});
+
+test("resting non-native display delivers exact still once without re-running frame decode or capture, and wakes on scroll/press/change", async () => {
+  const pngA = encodePng(2, 2, Buffer.from([10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255]));
+  const pngB = encodePng(2, 2, Buffer.from([40, 50, 60, 255, 40, 50, 60, 255, 40, 50, 60, 255, 40, 50, 60, 255]));
+  const pngC = encodePng(2, 2, Buffer.from([70, 80, 90, 255, 70, 80, 90, 255, 70, 80, 90, 255, 70, 80, 90, 255]));
+  let currentPng = pngA;
+  let exactCaptures = 0;
+  let pngDecodes = 0;
+  let cropRevision = 0;
+  let serial = 1;
+  const policy = { unknown: false, values: [], targets: [] };
+  const tab = { tab_id: "tab-1", target_id: "t1", document_id: "doc-1" };
+  const regionSource = {
+    tab,
+    connection: {},
+    sessionId: "s1",
+    policy,
+    regionRevision: 0,
+    closed: false,
+    changedAt: -1000,
+    preencoded: false,
+    valid: () => true,
+    allowed: (p) => p === policy,
+    subscribe: () => () => {},
+    sample: () => ({ serial, tab_id: tab.tab_id, document_id: tab.document_id, width: 2, height: 2, motion: true }),
+    exactCapture: async () => {
+      exactCaptures++;
+      return { data_base64: currentPng, width: 2, height: 2, document_id: tab.document_id, crop_revision: cropRevision };
+    },
+  };
+  const stream = new DisplayStream({
+    subscription_id: "sub-rest",
+    tab_id: tab.tab_id,
+    observed_by: "owner",
+    codec: "avc1.420033",
+    bitrate: 2_000_000,
+    device_scale_factor: 1,
+    css_width: 2,
+    css_height: 2,
+  }, {
+    encoder: { encode: async () => ({ key: true, data_base64: "vid" }), close: async () => {} },
+    timing: (stage) => { if (stage === "png_decode") pngDecodes++; },
+  });
+  Object.assign(stream, {
+    document_id: tab.document_id,
+    previous: { width: 2, height: 2, signature: "video-1", pixels: null },
+    exact: false,
+    sequence: 1,
+    compositorSerial: 1,
+    compositorRegionRevision: 0,
+    regionSource,
+    regionLease: { isAlive: () => true },
+    regionCurrent: async () => true,
+    regionWindow: { isCurrent: () => true },
+    regionCropRevision: () => cropRevision,
+    producer: {
+      source: regionSource,
+      frames: [],
+      holdsVideo: false,
+      feedback() {},
+      take: () => null,
+      retireUnsent() {},
+      invalidate() {},
+      close: async () => {},
+    },
+  });
+  const host = {
+    generation: 1,
+    protection: policy,
+    compositors: new Map(),
+    inputEpochs: new Map([[tab.tab_id, 0]]),
+    inputChangedAt: new Map([[tab.tab_id, -1000]]),
+    compositorFor: async () => regionSource,
+    timing: Object.assign(() => {}, { event: () => {} }),
+  };
+  try {
+    // 1. Trigger initial exact capture once quietMs has elapsed (changedAt = 0, performance.now() > 300).
+    const r0 = await displayCredit(host, stream, { generation: 1, after_sequence: 1 });
+    assert.equal(r0.frame_sent, false);
+    assert.ok(stream.refiner?.active, "initial quiet credit starts exact capture");
+    await stream.refiner.active;
+    const r1 = await displayCredit(host, stream, { generation: 1, after_sequence: 1 });
+    assert.equal(r1.frame_sent, true, "settled exact still is delivered");
+    assert.equal(stream.exact, true);
+    assert.equal(exactCaptures, 1);
+    const decodesAfterSettle = pngDecodes;
+
+    // 2. Repeated resting credits must not re-capture or re-enter stream.frame()/png_decode.
+    for (let i = 0; i < 10; i++) {
+      const r = await displayCredit(host, stream, { generation: 1, after_sequence: stream.sequence });
+      assert.equal(r.frame_sent, false);
+    }
+    assert.equal(exactCaptures, 1, "resting display must not re-run exactCapture");
+    assert.equal(pngDecodes, decodesAfterSettle, "resting display must not re-enter stream.frame()/png_decode");
+
+    // 3. In-place scroll (cropRevision increment) wakes one fresh exact capture and delivers sharp frame.
+    cropRevision = 1;
+    currentPng = pngB;
+    const rs0 = await displayCredit(host, stream, { generation: 1, after_sequence: stream.sequence });
+    assert.equal(rs0.frame_sent, false);
+    assert.ok(stream.refiner.active, "cropRevision change wakes exact capture");
+    await stream.refiner.active;
+    const rs1 = await displayCredit(host, stream, { generation: 1, after_sequence: stream.sequence });
+    assert.equal(rs1.frame_sent, true, "scroll-updated sharp frame is delivered");
+    assert.equal(exactCaptures, 2);
+
+    // 4. Press/input (epoch change) with new visual frame wakes one fresh exact capture.
+    host.inputEpochs.set(tab.tab_id, 1);
+    serial = 2;
+    currentPng = pngC;
+    const rp0 = await displayCredit(host, stream, { generation: 1, after_sequence: stream.sequence });
+    assert.equal(rp0.frame_sent, false);
+    assert.ok(stream.refiner.active, "input epoch + serial change wakes exact capture");
+    await stream.refiner.active;
+    const rp1 = await displayCredit(host, stream, { generation: 1, after_sequence: stream.sequence });
+    assert.equal(rp1.frame_sent, true, "post-input sharp frame is delivered");
+    assert.equal(exactCaptures, 3);
+  } finally {
+    await stream.close();
+  }
 });

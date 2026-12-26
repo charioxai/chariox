@@ -9,6 +9,7 @@ pub mod alsa_bridge;
 pub mod answering;
 mod book;
 pub mod bridge;
+mod call_output;
 pub mod callaudiod;
 pub mod caller_voice;
 pub mod context;
@@ -266,8 +267,13 @@ pub struct CallService {
     ending_unaccepted: tokio::sync::Mutex<()>,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
-    /// Told whenever an action on a call is over, for a decline that waits for a running answer.
+    /// Told whenever an action on a call is over, for a decline or take-over that waits for a running answer.
     answer_over: tokio::sync::Notify,
+    /// Told whenever a decline or take-over interrupts a running answer, so slow setup steps stop at once.
+    answer_interrupted: tokio::sync::Notify,
+    /// In-flight `open_parts` calls keyed by kernel call id; flips to `true` once `kit.open` finishes and drops any
+    /// unused streams, so remote take-over never opens streams concurrently on the same live bridge handle.
+    pending_voice_opens: Mutex<BTreeMap<String, tokio::sync::watch::Receiver<bool>>>,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
     /// ends while its audio starts never keeps the audio.
     audio_ops: Arc<tokio::sync::Mutex<()>>,
@@ -486,6 +492,11 @@ impl CallService {
             std::time::Duration::from_millis(10),
             std::time::Duration::from_millis(20),
         ];
+        service.live_voice.mid_call_retry_backoffs = vec![
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(30),
+        ];
         service.into_arc()
     }
 
@@ -623,6 +634,7 @@ impl CallService {
                 sessions: crate::voice_capabilities::DuplexSessionManager::new(),
                 vault: None,
                 start_retry_backoffs: live_voice::default_start_retry_backoffs(),
+                mid_call_retry_backoffs: live_voice::default_mid_call_retry_backoffs(),
                 early_replies: live_voice::early_replies(),
             },
             openings,
@@ -645,6 +657,8 @@ impl CallService {
             ending_unaccepted: tokio::sync::Mutex::new(()),
             reconciling: tokio::sync::Mutex::new(()),
             answer_over: tokio::sync::Notify::new(),
+            answer_interrupted: tokio::sync::Notify::new(),
+            pending_voice_opens: Mutex::new(BTreeMap::new()),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-support"))]
             test_parts: None,

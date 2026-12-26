@@ -228,7 +228,7 @@ function talkStatus(state: LockTalk["state"]): string {
   if (state === "heard") return "You said"
   if (state === "thinking") return "Thinking…"
   if (state === "answering" || state === "answered") return "Answer"
-  if (state === "waits_for_unlock") return "Unlock the phone to go on."
+  if (state === "waits_for_unlock") return "Enter your PIN to continue."
   if (state === "nothing_heard") return "Nothing heard."
   if (state === "no_microphone") return "The microphone gives no sound. Check that it is not muted."
   if (state === "no_speech_model") return "Unlock, then set up speech recognition in Settings → Voice."
@@ -537,6 +537,17 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     : MIN_PIN_LEN
   const isFourDigit = targetPinLength === MIN_PIN_LEN
 
+  // When a spoken turn asks for the PIN, wake the screen and open the number pad directly so the
+  // person enters their PIN and the held action runs immediately without repeating the request.
+  useLayoutEffect(() => {
+    if (talk?.state !== "waits_for_unlock" || !pinConfigured || shellOnlyLock) return
+    setError(null)
+    setTalkMode(false)
+    setIdleBlanked(false)
+    setLocalWokeKernelBlank(true)
+    setStage("pin")
+  }, [talk?.state, pinConfigured, shellOnlyLock])
+
   const unlockWithoutPin = async (opts?: { readonly talk?: boolean; readonly target?: LockScreenNotificationTarget | null }) => {
     if (submittingRef.current || lock.busy || shellOnlyLock) return
     submittingRef.current = true
@@ -578,6 +589,9 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   }
 
   const returnToCover = () => {
+    if (talk?.state === "waits_for_unlock") {
+      void lock.talk(false)
+    }
     setPin("")
     setError(null)
     setTalkMode(false)
@@ -1119,7 +1133,13 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
             <div className="device-lock-glyph" aria-hidden="true">
               <IconLock size={16} stroke={2} />
             </div>
-            <h1 className="device-lock-pin-title">{talkMode ? "Unlock to talk" : "Enter Passcode"}</h1>
+            <h1 className="device-lock-pin-title">
+              {talk?.state === "waits_for_unlock"
+                ? "Enter PIN to continue"
+                : talkMode
+                  ? "Unlock to talk"
+                  : "Enter Passcode"}
+            </h1>
             <div
               className="device-lock-dots"
               role="status"

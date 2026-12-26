@@ -5,6 +5,7 @@ import { MarkerType, type Edge, type Node } from "@xyflow/react"
 import type { WorkflowPromptNode } from "@chariox/terminal-domain"
 import { readAgentExtensionGrants } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
+import { workflowNodeAgentName, workflowNodeCustomAlias, workflowNodeDisplayName } from "./workflow-node-name.js"
 
 export type GraphData = {
   inspectorType: "node" | "endpoint" | "exit"
@@ -87,11 +88,16 @@ export function projectWorkflowGraph(session: RuntimeSessionSummary, workflow: R
     const targetSides = entryNodeIds.has(node.id)
       ? (targetSet ? (targetSet.has("left") ? [...targetSet] : [...targetSet, "left" as const]) : ["left" as const])
       : (targetSet ? [...targetSet] : [])
+    const nameSource = { id: node.id, public_label: node.public_label || prompt?.name, agent_id: node.agent_id ?? prompt?.agentId }
+    const label = workflowNodeDisplayName(nameSource, agent?.alias, "Agent")
+    const customAlias = workflowNodeCustomAlias(nameSource)
+    const agentName = workflowNodeAgentName(agent?.alias, node.agent_id ?? prompt?.agentId)
+    const detail = customAlias && agentName && customAlias !== agentName ? agentName : ""
     return {
       id: node.id, type: "agent", position: layout?.nodes?.[node.id] ?? { x: 295 + index * 245, y: index % 2 ? 255 : 105 },
       // Its size is known: the node is drawn on the canvas's first frame instead of hidden until React Flow has measured it.
       selected: node.id === selectedNodeId, style: { width: agentNodeSize.width, height: agentNodeSize.height }, initialWidth: agentNodeSize.width, initialHeight: agentNodeSize.height,
-      data: { sourceSides, targetSides, inspectorType: "node", label: node.public_label || prompt?.name || node.id, agentId: node.agent_id ?? prompt?.agentId, provider: [agent?.provider, agent?.variant].filter(Boolean).join(" · "), detail: agent?.alias || node.public_label || "", working, extensions: readAgentExtensionGrants(agent), extensionsActive: extensionsNodeId === node.id },
+      data: { sourceSides, targetSides, inspectorType: "node", label, agentId: node.agent_id ?? prompt?.agentId, provider: [agent?.provider, agent?.variant].filter(Boolean).join(" · "), detail, working, extensions: readAgentExtensionGrants(agent), extensionsActive: extensionsNodeId === node.id },
     }
   })
   for (const [index, endpoint] of rawEndpoints.entries()) {

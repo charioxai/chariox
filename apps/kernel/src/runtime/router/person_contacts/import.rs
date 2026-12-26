@@ -1,4 +1,7 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! vCard files into the contacts and out of them.
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use tokio::io::AsyncReadExt as _;
@@ -9,7 +12,9 @@ use crate::local::{
     ContactDetails, ContactImportAction, ContactImportPreviewItem, PersonContactsResult,
 };
 use crate::person_contacts::import::{plan, read, CardBecomes, ImportPlan, ImportedCard};
-use crate::person_contacts::BookCards;
+use crate::person_contacts::{BookCards, ShownContacts};
+use crate::runtime::state::address_book::ContactWriteTarget;
+use crate::runtime::state::person_contacts::{records_of_cards_with_photos, SavedImportUndo};
 use crate::runtime::state::KernelRuntimeState;
 
 /// The largest file, and text, one import reads.
@@ -23,11 +28,24 @@ pub(super) async fn preview(
     path: Option<String>,
 ) -> Result<PersonContactsResult, DaemonError> {
     let text = load(vcard_text, path).await?;
+    let book_cards = match state.contact_write_target().await? {
+        ContactWriteTarget::PhoneAddressBook(cards) => Some(cards),
+        ContactWriteTarget::CharioxStore => None,
+    };
     let state = state.clone();
     in_background(move || {
         let (cards, skipped) = read(&text);
-        let shown = state.person_contacts()?;
-        let planned = plan(shown.people(), &cards, String::new);
+        let planned = match book_cards {
+            Some(book_cards) => {
+                let records = records_of_cards_with_photos(&book_cards);
+                let shown = ShownContacts::new(&records, 0);
+                plan(shown.people(), &cards, String::new)
+            }
+            None => {
+                let shown = state.person_contacts()?;
+                plan(shown.people(), &cards, String::new)
+            }
+        };
         let counts = Counts::new(&planned, skipped);
         Ok(PersonContactsResult::ImportPreview {
             total_in_file: counts.total,
@@ -68,29 +86,62 @@ pub(super) async fn import(
     path: Option<String>,
 ) -> Result<PersonContactsResult, DaemonError> {
     let text = load(vcard_text, path).await?;
-    let state = state.clone();
-    in_background(move || {
-        let (mut cards, skipped) = read(&text);
-        keep_photos(&state, &mut cards)?;
-        let mut planned = None;
-        state.change_person_contacts(|shown| {
-            let mut plan = plan(shown.people(), &cards, || uuid::Uuid::new_v4().to_string());
-            let changes = std::mem::take(&mut plan.changes);
-            planned = Some(plan);
-            Ok(changes)
-        })?;
-        let planned = planned.expect("the change was planned");
-        let counts = Counts::new(&planned, skipped);
-        Ok(PersonContactsResult::Imported {
-            batch_id: state.remember_contact_import(planned.undo),
-            total_in_file: counts.total,
-            created: counts.new,
-            merged: counts.more,
-            unchanged: counts.nothing,
-            skipped: counts.skipped,
-        })
-    })
-    .await
+    match state.contact_write_target().await? {
+        ContactWriteTarget::PhoneAddressBook(book_cards) => {
+            let (book_cards, planned, photos, skipped) = in_background(move || {
+                let (mut cards, skipped) = read(&text);
+                let mut photos = HashMap::new();
+                for card in &mut cards {
+                    if let (Some(sha), Some(bytes)) = (&card.details.photo, card.photo.take()) {
+                        photos.insert(sha.clone(), bytes);
+                    }
+                }
+                let records = records_of_cards_with_photos(&book_cards);
+                let shown = ShownContacts::new(&records, 0);
+                let planned = plan(shown.people(), &cards, || uuid::Uuid::new_v4().to_string());
+                Ok((book_cards, planned, photos, skipped))
+            })
+            .await?;
+            let counts = Counts::new(&planned, skipped);
+            let undo = state
+                .apply_book_import(&book_cards, planned.changes, &photos)
+                .await?;
+            Ok(PersonContactsResult::Imported {
+                batch_id: state.remember_contact_import(SavedImportUndo::PhoneBook(undo)),
+                total_in_file: counts.total,
+                created: counts.new,
+                merged: counts.more,
+                unchanged: counts.nothing,
+                skipped: counts.skipped,
+            })
+        }
+        ContactWriteTarget::CharioxStore => {
+            let state = state.clone();
+            in_background(move || {
+                let (mut cards, skipped) = read(&text);
+                keep_photos(&state, &mut cards)?;
+                let mut planned = None;
+                state.change_person_contacts(|shown| {
+                    let mut plan =
+                        plan(shown.people(), &cards, || uuid::Uuid::new_v4().to_string());
+                    let changes = std::mem::take(&mut plan.changes);
+                    planned = Some(plan);
+                    Ok(changes)
+                })?;
+                let planned = planned.expect("the change was planned");
+                let counts = Counts::new(&planned, skipped);
+                Ok(PersonContactsResult::Imported {
+                    batch_id: state.remember_contact_import(SavedImportUndo::Chariox(planned.undo)),
+                    total_in_file: counts.total,
+                    created: counts.new,
+                    merged: counts.more,
+                    unchanged: counts.nothing,
+                    skipped: counts.skipped,
+                })
+            })
+            .await
+        }
+    }
 }
 
 /// Before a contact names them. Nothing is imported when they find no room.
@@ -104,16 +155,19 @@ fn keep_photos(state: &KernelRuntimeState, cards: &mut [ImportedCard]) -> Result
     Ok(())
 }
 
-pub(super) fn undo(
+pub(super) async fn undo(
     state: &KernelRuntimeState,
     batch_id: String,
 ) -> Result<PersonContactsResult, DaemonError> {
-    let (removed, restored, kept) = state.undo_contact_import(&batch_id)?.ok_or_else(|| {
-        refusal(
-            "contacts_import_not_found",
-            "That import cannot be undone any more: it was undone already, it is too long ago, or Chariox was restarted since.",
-        )
-    })?;
+    let (removed, restored, kept) = state
+        .undo_contact_import(&batch_id)
+        .await?
+        .ok_or_else(|| {
+            refusal(
+                "contacts_import_not_found",
+                "That import cannot be undone any more: it was undone already, it is too long ago, or Chariox was restarted since.",
+            )
+        })?;
     Ok(PersonContactsResult::ImportUndone {
         batch_id,
         removed: count(removed),
@@ -127,9 +181,19 @@ pub(super) async fn export(
     ids: Option<Vec<String>>,
     offset: Option<u32>,
 ) -> Result<PersonContactsResult, DaemonError> {
+    let names = super::read_names(state).await?;
+    if let Some(missing) = names.missing {
+        let missing_any = match &ids {
+            None => true,
+            Some(ids) => ids.iter().any(|id| names.contacts.with_id(id).is_none()),
+        };
+        if missing_any {
+            return Err(super::book_missing(missing));
+        }
+    }
     let state = state.clone();
     in_background(move || {
-        let shown = state.person_contacts()?;
+        let shown = names.contacts;
         let people = match &ids {
             None => shown.people().iter().collect(),
             Some(ids) => ids

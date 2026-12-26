@@ -372,3 +372,265 @@ test("Row 1647: a running turn that already fills the pane opens at its end whil
   })
   assert.equal(ctrl.scrollTop, atEnd(), "the pane must stay at the end when the prompt is drawn")
 })
+
+test("Row 2476: usePaneScroll binary-searches turns in remember(), coalesces touchmove/scroll bursts, and flushes trailing state", async t => {
+  const prevHidden = Object.getOwnPropertyDescriptor(document, "hidden")
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => false })
+  t.after(() => {
+    if (prevHidden) Object.defineProperty(document, "hidden", prevHidden)
+    else delete (document as { hidden?: boolean }).hidden
+  })
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  const frames = installFrameStub(t)
+
+  const TURN_COUNT = 40
+  const TURN_HEIGHT = 250
+  const VIEW_HEIGHT = 600
+  let scrollTop = TURN_COUNT * TURN_HEIGHT - VIEW_HEIGHT
+  let turnRectReads = 0
+  let paneCompleteEvents = 0
+  let paneEl: HTMLDivElement | null = null
+  let latestAway = false
+  let latestAwayStart = false
+
+  function MultiTurnHarness({ revision }: { readonly revision: string }) {
+    const area = useRef<HTMLDivElement | null>(null)
+    const follow = usePaneScroll(area, revision, `t-${TURN_COUNT - 1}`, false, revision, false)
+    latestAway = follow.away
+    latestAwayStart = follow.awayStart
+    return (
+      <div
+        ref={node => {
+          area.current = node
+          if (node && node !== paneEl) {
+            paneEl = node
+            Object.defineProperty(node, "clientWidth", { configurable: true, get: () => 390 })
+            Object.defineProperty(node, "clientHeight", { configurable: true, get: () => VIEW_HEIGHT })
+            Object.defineProperty(node, "scrollHeight", { configurable: true, get: () => TURN_COUNT * TURN_HEIGHT })
+            Object.defineProperty(node, "scrollTop", {
+              configurable: true,
+              get: () => scrollTop,
+              set: (v: number) => { scrollTop = Math.max(0, Math.min(TURN_COUNT * TURN_HEIGHT - VIEW_HEIGHT, Number(v) || 0)) },
+            })
+            node.getBoundingClientRect = () => box(0, 390, VIEW_HEIGHT)
+            node.addEventListener("pane-complete", () => { paneCompleteEvents += 1 })
+          }
+        }}
+        className="agent-terminal ap"
+        {...follow.events}
+      >
+        {Array.from({ length: TURN_COUNT }, (_, idx) => (
+          <article
+            key={idx}
+            className="ap-turn"
+            data-turn-id={`t-${idx}`}
+            ref={el => {
+              if (!el) return
+              el.getBoundingClientRect = () => {
+                turnRectReads += 1
+                return box(idx * TURN_HEIGHT - scrollTop, 390, TURN_HEIGHT)
+              }
+            }}
+          >
+            <div
+              className="pane-transcript-prompt"
+              data-turn-prompt=""
+              ref={el => {
+                if (!el) return
+                el.getBoundingClientRect = () => box(idx * TURN_HEIGHT + 10 - scrollTop, 390, 40)
+              }}
+            >
+              Prompt {idx}
+            </div>
+          </article>
+        ))}
+      </div>
+    )
+  }
+
+  await act(async () => {
+    root.render(<MultiTurnHarness revision="r40" />)
+    frames.flush()
+  })
+  const pane = container.querySelector<HTMLDivElement>(".agent-terminal")!
+  assert.ok(pane)
+
+  // Rapid burst of 15 touchmove + scroll events scrolling up near turn 35:
+  // must binary-search turns (O(log N) rect reads, not 15 * 40 = 600), and coalesce pane-complete dispatches.
+  const ViewEvent = pane.ownerDocument.defaultView!.Event
+  turnRectReads = 0
+  paneCompleteEvents = 0
+  await act(async () => {
+    for (let i = 1; i <= 15; i++) {
+      scrollTop = TURN_COUNT * TURN_HEIGHT - VIEW_HEIGHT - i * 40
+      pane.dispatchEvent(new ViewEvent("touchmove", { bubbles: true }))
+      pane.dispatchEvent(new ViewEvent("scroll"))
+    }
+  })
+  assert.equal(paneCompleteEvents, 1, "rapid touchmove burst dispatches pane-complete once, not per pixel")
+  assert.ok(turnRectReads > 0 && turnRectReads < TURN_COUNT, `binary search + coalescing should read fewer than one full linear scan (${TURN_COUNT}) across 15 scroll events, got ${turnRectReads}`)
+  assert.equal(latestAway, true, "leaving the end marks pane away immediately")
+  assert.equal(latestAwayStart, true, "first prompt above viewport marks awayStart")
+
+  // Trailing timer flushes awayStart=false even if scrollend never fires after scrolling near top.
+  await act(async () => {
+    scrollTop = 5
+    pane.dispatchEvent(new ViewEvent("scroll"))
+  })
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 110))
+  })
+  assert.equal(latestAwayStart, false, "trailing flush updates awayStart once first prompt is visible")
+})
+
+test("Row 2476: resize() during rapid scroll burst never snaps scrollTop back, scrollTop=0 refreshes anchor for pageOlder, and DOM turn insertion invalidates firstPrompt cache", async t => {
+  const prevHidden = Object.getOwnPropertyDescriptor(document, "hidden")
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => false })
+  t.after(() => {
+    if (prevHidden) Object.defineProperty(document, "hidden", prevHidden)
+    else delete (document as { hidden?: boolean }).hidden
+  })
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  const frames = installFrameStub(t)
+
+  const TURN_COUNT = 20
+  const TURN_HEIGHT = 250
+  const VIEW_HEIGHT = 600
+  let extraAboveHeight = 0
+  let extraBelowHeight = 0
+  let scrollTop = TURN_COUNT * TURN_HEIGHT - VIEW_HEIGHT
+  let paneEl: HTMLDivElement | null = null
+  let latestAwayStart = false
+
+  function StreamScrollHarness({ outputRev }: { readonly outputRev: string }) {
+    const area = useRef<HTMLDivElement | null>(null)
+    const follow = usePaneScroll(area, "r20", `t-${TURN_COUNT - 1}`, true, outputRev, false)
+    latestAwayStart = follow.awayStart
+    return (
+      <div
+        ref={node => {
+          area.current = node
+          if (node && node !== paneEl) {
+            paneEl = node
+            Object.defineProperty(node, "clientWidth", { configurable: true, get: () => 390 })
+            Object.defineProperty(node, "clientHeight", { configurable: true, get: () => VIEW_HEIGHT })
+            Object.defineProperty(node, "scrollHeight", {
+              configurable: true,
+              get: () => extraAboveHeight + TURN_COUNT * TURN_HEIGHT + extraBelowHeight,
+            })
+            Object.defineProperty(node, "scrollTop", {
+              configurable: true,
+              get: () => scrollTop,
+              set: (v: number) => {
+                const max = Math.max(0, extraAboveHeight + TURN_COUNT * TURN_HEIGHT + extraBelowHeight - VIEW_HEIGHT)
+                scrollTop = Math.max(0, Math.min(max, Number(v) || 0))
+              },
+            })
+            node.getBoundingClientRect = () => box(0, 390, VIEW_HEIGHT)
+          }
+        }}
+        className="agent-terminal ap"
+        {...follow.events}
+      >
+        {Array.from({ length: TURN_COUNT }, (_, idx) => (
+          <article
+            key={idx}
+            className="ap-turn"
+            data-turn-id={`t-${idx}`}
+            ref={el => {
+              if (!el) return
+              el.getBoundingClientRect = () => box(extraAboveHeight + idx * TURN_HEIGHT - scrollTop, 390, TURN_HEIGHT)
+            }}
+          >
+            <div
+              className="pane-transcript-prompt"
+              data-turn-prompt=""
+              ref={el => {
+                if (!el) return
+                el.getBoundingClientRect = () => box(extraAboveHeight + idx * TURN_HEIGHT + 10 - scrollTop, 390, 40)
+              }}
+            >
+              Prompt {idx}
+            </div>
+          </article>
+        ))}
+      </div>
+    )
+  }
+
+  await act(async () => {
+    root.render(<StreamScrollHarness outputRev="o0" />)
+    frames.flush()
+  })
+  const pane = container.querySelector<HTMLDivElement>(".agent-terminal")!
+  const ViewEvent = pane.ownerDocument.defaultView!.Event
+  const ViewWheelEvent = pane.ownerDocument.defaultView!.WheelEvent
+
+  // 1. User wheels up (person(true) records pre-scroll anchor), browser applies scroll delta within 1 ms,
+  //    then streaming output grows below the viewport and triggers resize() inside the 80 ms window.
+  //    scrollTop must stay at the user's scrolled position and NEVER snap back.
+  await act(async () => {
+    pane.dispatchEvent(new ViewWheelEvent("wheel", { bubbles: true, deltaY: -80 }))
+    scrollTop -= 80
+    pane.dispatchEvent(new ViewEvent("scroll"))
+    extraBelowHeight += 60
+    root.render(<StreamScrollHarness outputRev="o1" />)
+    frames.flush()
+  })
+  const expectedAfterWheel = TURN_COUNT * TURN_HEIGHT - VIEW_HEIGHT - 80
+  assert.equal(scrollTop, expectedAfterWheel, "streaming resize() within 80 ms of wheel scroll must not rubber-band scrollTop")
+
+  // Multiple rapid touchmove + scroll steps interleaved with streaming resize() every step.
+  await act(async () => {
+    for (let step = 1; step <= 4; step++) {
+      pane.dispatchEvent(new ViewEvent("touchmove", { bubbles: true }))
+      scrollTop -= 30
+      pane.dispatchEvent(new ViewEvent("scroll"))
+      extraBelowHeight += 25
+      root.render(<StreamScrollHarness outputRev={`o${step + 1}`} />)
+      frames.flush()
+    }
+  })
+  assert.equal(scrollTop, expectedAfterWheel - 120, "rapid scroll steps during live streaming must not snap back")
+
+  // 2. Scroll to scrollTop = 0 within 80 ms (no scrollend), then pageOlder prepends 500 px above:
+  //    boundary scroll must have refreshed anchor so resize() shifts scrollTop down by +500 px.
+  await act(async () => {
+    scrollTop = 0
+    pane.dispatchEvent(new ViewEvent("scroll"))
+    extraAboveHeight += 500
+    root.render(<StreamScrollHarness outputRev="o-older" />)
+    frames.flush()
+  })
+  assert.equal(scrollTop, 500, "boundary scroll to scrollTop=0 must refresh anchor so prepended turns compensate drift")
+
+  // 3. DOM turn insertion before turn 0 without changing revision invalidates firstPromptRef cache.
+  await act(async () => {
+    scrollTop = 480
+    pane.dispatchEvent(new ViewEvent("scroll"))
+    await new Promise(resolve => setTimeout(resolve, 95))
+  })
+  assert.equal(latestAwayStart, false, "before prepending, turn 0 sits inside viewport at scrollTop=480 with 500px above")
+  await act(async () => {
+    const prepended = pane.ownerDocument.createElement("article")
+    prepended.className = "ap-turn"
+    prepended.dataset.turnId = "t-prepended"
+    prepended.getBoundingClientRect = () => box(-300, 390, 250)
+    const prompt = pane.ownerDocument.createElement("div")
+    prompt.setAttribute("data-turn-prompt", "")
+    prompt.getBoundingClientRect = () => box(-290, 390, 40)
+    prepended.append(prompt)
+    pane.prepend(prepended)
+    await Promise.resolve()
+    scrollTop = 470
+    pane.dispatchEvent(new ViewEvent("scroll"))
+    await new Promise(resolve => setTimeout(resolve, 95))
+  })
+  assert.equal(latestAwayStart, true, "DOM turn prepend must invalidate firstPromptRef so awayStart reflects the new first prompt")
+})

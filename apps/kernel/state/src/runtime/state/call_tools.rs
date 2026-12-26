@@ -501,11 +501,22 @@ impl KernelRuntimeState {
                 let (_, conversation) = self.bound_call(&agent)?;
                 let (heard, spoken) = conversation.speak(&text, wait).await;
                 let not_said = spoken == 0 && !text.trim().is_empty();
+                let unsaid = conversation.take_unsaid_sentences();
                 let mut payload = heard_payload(heard, spoken, conversation.take_voice_lines());
                 if let Some(hint) = conversation.take_voice_hint() {
                     payload["caller_voice"] = serde_json::json!(hint);
                 }
-                if not_said {
+                if !unsaid.is_empty() {
+                    let skipped = format!(
+                        "The phone's voice could not say part of your reply: {}",
+                        unsaid.join(" ")
+                    );
+                    payload["not_said"] = serde_json::json!(if not_said {
+                        format!("{NOT_SAID} {skipped}")
+                    } else {
+                        skipped
+                    });
+                } else if not_said {
                     payload["not_said"] = serde_json::json!(NOT_SAID);
                 }
                 payload

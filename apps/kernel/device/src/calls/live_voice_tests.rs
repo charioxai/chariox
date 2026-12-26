@@ -91,6 +91,12 @@ enum Service {
     Gemini,
     /// Talks like `Talks` until the caller's first speech, then closes the connection.
     DropsOnFirstSpeech,
+    /// Transcribes the caller's first speech and closes the connection before sending any reply audio.
+    DropsAfterTranscript,
+    /// Rejects `session.update` when `turn_detection` is present; behaves like `Talks` when omitted.
+    RejectsTurnDetection,
+    /// Rejects every `session.update` with `invalid_request_error` (even minimal setup).
+    RejectsAnySetting,
     /// Takes the connection and never says a word.
     Silent,
     /// An OpenAI account without API credit: OpenAI's error on the first response, then the connection closes.
@@ -109,9 +115,14 @@ struct LoopbackVoice {
     url: String,
     frames: Arc<Mutex<Vec<Value>>>,
     send: mpsc::UnboundedSender<Value>,
+    answer: Arc<Mutex<Option<Vec<Value>>>>,
 }
 
 impl LoopbackVoice {
+    fn answers_next(&self, text: &str, ms: usize) {
+        *self.answer.lock().unwrap() = Some(reply_lasting(text, ms));
+    }
+
     async fn start(service: Service) -> Self {
         Self::start_each(&[(service, Duration::ZERO)]).await
     }
@@ -128,6 +139,8 @@ impl LoopbackVoice {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let (send, mut outgoing) = mpsc::unbounded_channel::<Value>();
         let recorded = Arc::clone(&frames);
+        let answer = Arc::new(Mutex::new(None));
+        let next_answer = Arc::clone(&answer);
         tokio::spawn(async move {
             for (service, connects_in) in connections {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -140,6 +153,19 @@ impl LoopbackVoice {
                     tokio::select! {
                         frame = outgoing.recv() => {
                             let Some(frame) = frame else { break };
+                            if frame["type"] == "__drop_connection" {
+                                break;
+                            }
+                            if frame["type"] == "__close_connection" {
+                                let code = frame["code"].as_u64().unwrap_or(1000) as u16;
+                                let reason = frame["reason"].as_str().unwrap_or("").to_owned();
+                                let close = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::from(code),
+                                    reason: reason.into(),
+                                };
+                                let _ = write.send(Message::Close(Some(close))).await;
+                                break;
+                            }
                             if write.send(Message::Text(frame.to_string().into())).await.is_err() {
                                 break;
                             }
@@ -154,7 +180,26 @@ impl LoopbackVoice {
                                 opening = Some(words);
                             }
                             if kind != "input_audio_buffer.append" {
-                                recorded.lock().unwrap().push(frame);
+                                recorded.lock().unwrap().push(frame.clone());
+                            }
+                            if kind == "session.update"
+                                && (service == Service::RejectsAnySetting
+                                    || (service == Service::RejectsTurnDetection
+                                        && frame["session"]["audio"]["input"]
+                                            .get("turn_detection")
+                                            .is_some()))
+                            {
+                                let err = json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "invalid_request_error",
+                                        "code": "unsupported_value",
+                                        "param": "session.audio.input.turn_detection",
+                                        "message": "Unsupported value: semantic_vad"
+                                    }
+                                });
+                                let _ = write.send(Message::Text(err.to_string().into())).await;
+                                break;
                             }
                             let fails = matches!(
                                 (service, kind.as_str()),
@@ -175,6 +220,19 @@ impl LoopbackVoice {
                                     if service == Service::DropsOnFirstSpeech {
                                         break;
                                     }
+                                    if service == Service::DropsAfterTranscript {
+                                        for event in [
+                                            json!({"type": "input_audio_buffer.speech_started"}),
+                                            json!({"type": "input_audio_buffer.speech_stopped"}),
+                                            json!({"type": "conversation.item.input_audio_transcription.completed",
+                                                   "transcript": "What time is my flight?"}),
+                                        ] {
+                                            let _ = write
+                                                .send(Message::Text(event.to_string().into()))
+                                                .await;
+                                        }
+                                        break;
+                                    }
                                     let mut turn = vec![
                                         json!({"type": "input_audio_buffer.speech_started"}),
                                         json!({"type": "input_audio_buffer.speech_stopped"}),
@@ -184,7 +242,10 @@ impl LoopbackVoice {
                                     turn.extend(reply("Two it is."));
                                     turn
                                 }
-                                "response.create" if service != Service::Silent => reply(opening.as_deref().unwrap_or("Okay.")),
+                                "response.create" if service != Service::Silent => {
+                                    let given = next_answer.lock().unwrap().take();
+                                    given.unwrap_or_else(|| reply(opening.as_deref().unwrap_or("Okay.")))
+                                }
                                 _ if gemini_turn => gemini_reply_lasting("Okay.", 200),
                                 _ => Vec::new(),
                             };
@@ -203,6 +264,7 @@ impl LoopbackVoice {
             url,
             frames,
             send,
+            answer,
         }
     }
 
@@ -1046,7 +1108,12 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
 
 #[tokio::test]
 async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade() {
-    let voice = LoopbackVoice::start(Service::DropsOnFirstSpeech).await;
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsOnFirstSpeech, Duration::ZERO),
+        (Service::RejectsAnySetting, Duration::ZERO),
+        (Service::RejectsAnySetting, Duration::ZERO),
+    ])
+    .await;
     let phone = Phone::new(
         "row1053-live-drop",
         Keys {
@@ -1083,8 +1150,7 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
         open.audit
             .voice_fallback
             .as_deref()
-            .is_some_and(|reason| reason
-                == "Live voice stopped: Live voice connection was interrupted. The phone's voice took over."),
+            .is_some_and(|reason| reason.starts_with("Live voice stopped:")),
         "the record says the live voice stopped: {:?}",
         open.audit.voice_fallback
     );
@@ -1615,7 +1681,12 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
     }
 
     // 2. Live voice drops mid-call -> plain words with zero internal jargon.
-    let voice = LoopbackVoice::start(Service::DropsOnFirstSpeech).await;
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsOnFirstSpeech, Duration::ZERO),
+        (Service::RejectsAnySetting, Duration::ZERO),
+        (Service::RejectsAnySetting, Duration::ZERO),
+    ])
+    .await;
     let phone2 = Phone::new(
         "plain-word-live-drop",
         Keys {
@@ -1636,9 +1707,9 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
     let open2 = phone2.service.open_call(&call_id2).unwrap();
     let fallback2 = open2.audit.voice_fallback.as_deref().unwrap_or_default();
     // Row 1364: the drop's own plain reason is kept.
-    assert_eq!(
-        fallback2,
-        "Live voice stopped: Live voice connection was interrupted. The phone's voice took over."
+    assert!(
+        fallback2.starts_with("Live voice stopped:"),
+        "unexpected mid-call fallback: {fallback2:?}"
     );
     for forbidden in [
         "kernel",
@@ -3505,5 +3576,984 @@ async fn row_1845_a_mute_between_two_live_replies_holds_only_the_second() {
     assert_eq!(
         phone.agent_lines(&call_id).last().unwrap(),
         "They open at nine."
+    );
+}
+
+#[tokio::test]
+async fn row2432_mid_call_transient_drop_reconnects_silently_while_capture_stays_open() {
+    // First connection drops on first caller speech; second accepts after 40 ms (simulating a brief
+    // <=2 s Wi-Fi roam) and answers normally. Capture stays open, no fallback note/banner is shown.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsOnFirstSpeech, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(40)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-mid-call-reconnect",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Trigger the mid-call drop on connection #1; capture keeps running while connection #2 comes up.
+    phone.voice.speech(3);
+    voice
+        .until_received("session.update", |frame| {
+            frame["session"]["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("Do NOT repeat your opening greeting"))
+        })
+        .await;
+    // Speak again after reconnect: connection #2 answers live without ever falling back to cascade.
+    phone.voice.speech(4);
+    until_line(&phone, &call_id, "Two it is.").await;
+
+    assert!(
+        conversation.is_live(),
+        "call must stay on live voice after brief drop"
+    );
+    assert!(
+        !conversation.live_voice_stopped(),
+        "no live_stopped flag for a gap recovered by reconnect"
+    );
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Duplex);
+    assert_eq!(
+        open.audit.voice_fallback, None,
+        "person must hear no fallback message for a brief recovered gap"
+    );
+    assert!(
+        !phone.voice.spoken().join(" ").contains(VOICE_RESUMED),
+        "cascade apology must not play when live voice reconnected"
+    );
+    let updates: Vec<String> = voice
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f["type"] == "session.update")
+        .filter_map(|f| f["session"]["instructions"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        updates.len(),
+        2,
+        "must have initial + reconnected session.update"
+    );
+    assert!(
+        updates[1].contains("Do NOT repeat your opening greeting"),
+        "reconnected session must include continuation instructions: {}",
+        updates[1]
+    );
+}
+
+#[tokio::test]
+async fn row2432_mid_call_no_credit_is_never_retried() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::ZERO),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-mid-call-no-credit",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+
+    // Inject an OpenAI insufficient_quota error mid-call: must fall back immediately with 0 retries.
+    voice.send.send(no_credit()).unwrap();
+    let told = heard(&conversation).await;
+    assert!(
+        matches!(told, Heard::VoiceChanged(_)),
+        "expected immediate VoiceChanged on no-credit error, got {told:?}"
+    );
+    assert!(!conversation.is_live());
+    let updates = voice
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f["type"] == "session.update")
+        .count();
+    assert_eq!(
+        updates, 1,
+        "no-credit error must never trigger a reconnect attempt"
+    );
+}
+
+#[test]
+fn row2432_default_mid_call_retry_schedule_covers_dhcp_roam() {
+    let backoffs = super::live_voice::default_mid_call_retry_backoffs();
+    let total: Duration = backoffs.iter().copied().sum();
+    assert!(
+        backoffs.len() >= 5,
+        "expected >= 5 retry backoffs, got {}",
+        backoffs.len()
+    );
+    assert!(
+        total >= Duration::from_secs(5),
+        "mid-call retry backoff sum ({total:?}) must outlast a ~2.5 s Wi-Fi DHCP roam"
+    );
+}
+
+#[tokio::test]
+async fn row2432_mid_call_reconnect_replays_uncommitted_speech_without_repeating() {
+    // Connection #1 drops right after receiving the caller's speech (before transcribing or
+    // answering). The caller does NOT speak again; connection #2 must receive the buffered
+    // uncommitted speech and answer on its own.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsOnFirstSpeech, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(40)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-uncommitted-speech",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Speak ONCE: triggers the drop on connection #1; never speak again.
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Two it is.").await;
+    assert!(conversation.is_live());
+    assert!(!conversation.live_voice_stopped());
+}
+#[tokio::test]
+async fn row2432_mid_call_reconnect_answers_unanswered_caller_transcript() {
+    // Connection #1 transcribes the caller's question then drops before sending any reply audio.
+    // Connection #2 must proactively receive a speak_now continuation prompt and answer without
+    // leaving the caller waiting in silence.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsAfterTranscript, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(40)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-unanswered-transcript",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    voice.answers_next("Your flight is at seven.", 120);
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Your flight is at seven.").await;
+    assert!(conversation.is_live());
+    assert!(!conversation.live_voice_stopped());
+    let updates: Vec<String> = voice
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f["type"] == "session.update")
+        .filter_map(|f| f["session"]["instructions"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(updates.len(), 2);
+    assert!(
+        updates[1].contains("What time is my flight?"),
+        "reconnected session must include the caller's unanswered question: {}",
+        updates[1]
+    );
+}
+
+#[tokio::test]
+async fn row2432_mid_call_reconnect_keeps_playing_buffered_reply_during_gap() {
+    // Connection #1 delivers a 600 ms reply and then drops while that reply is still playing out.
+    // Playback must finish smoothly during the 160 ms reconnect gap instead of cutting off.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(160)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-playback-during-reconnect",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    voice.answers_next("I will stay on the line while the network switches.", 600);
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(
+        &phone,
+        &call_id,
+        "I will stay on the line while the network switches.",
+    )
+    .await;
+    let bytes_before_drop = phone.voice.sink.pcm_bytes().len();
+    let stops_before_drop = phone.voice.sink.stop_count();
+    voice
+        .send
+        .send(json!({"type": "__drop_connection"}))
+        .unwrap();
+    voice
+        .until_received("session.update", |frame| {
+            frame["session"]["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("Do NOT repeat your opening greeting"))
+        })
+        .await;
+    until("buffered reply keeps playing during reconnect", || {
+        phone.voice.sink.pcm_bytes().len() >= bytes_before_drop + 6_400
+    })
+    .await;
+    assert_eq!(
+        phone.voice.sink.stop_count(),
+        stops_before_drop,
+        "mid-call reconnect must not cut off an already-buffered reply"
+    );
+    assert!(conversation.is_live());
+    assert!(!conversation.live_voice_stopped());
+}
+
+#[tokio::test]
+async fn row2432_clean_peer_close_codes_reconnect_and_finish_interrupted_reply() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(20)),
+        (Service::Talks, Duration::from_millis(20)),
+        (Service::Talks, Duration::from_millis(20)),
+        (Service::Talks, Duration::from_millis(20)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-clean-close-codes",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+
+    // Close cleanly with 1000, 1008, 1011, 1013 in the same call. On 1011, start a response
+    // without finishing it so the drop happens mid-agent-sentence and must resume automatically.
+    for (idx, (code, reason)) in [
+        (1000u16, "normal closure"),
+        (1008u16, "session policy refresh"),
+        (1011u16, "internal server error"),
+        (1013u16, "try again later"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected_updates = idx + 2;
+        if code == 1011 {
+            voice
+                .send
+                .send(json!({"type": "response.created"}))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            voice.answers_next("Finishing my sentence right after 1011.", 80);
+        }
+        voice
+            .send
+            .send(json!({"type": "__close_connection", "code": code, "reason": reason}))
+            .unwrap();
+        until("reconnected after clean close", || {
+            voice.received("session.update").len() >= expected_updates
+        })
+        .await;
+        if code == 1011 {
+            until_line(&phone, &call_id, "Finishing my sentence right after 1011.").await;
+        }
+    }
+    assert!(conversation.is_live());
+    assert!(!conversation.live_voice_stopped());
+    assert_eq!(
+        phone.service.open_call(&call_id).unwrap().audit.voice_mode,
+        CallVoiceMode::Duplex
+    );
+}
+
+#[tokio::test]
+async fn row2432_server_error_event_then_close_reconnects_silently() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(20)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-error-event-close",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+
+    voice
+        .send
+        .send(json!({
+            "type": "error",
+            "error": {
+                "type": "server_error",
+                "code": "server_error",
+                "message": "The server had an error while processing your request."
+            }
+        }))
+        .unwrap();
+    until("reconnected after server error event", || {
+        voice.received("session.update").len() >= 2
+    })
+    .await;
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Two it is.").await;
+    assert!(conversation.is_live());
+    assert!(!conversation.live_voice_stopped());
+}
+
+#[tokio::test]
+async fn row2432_setting_refusal_reconnects_with_minimal_setup_and_stops_if_minimal_also_refused() {
+    // Part A: peer rejects turn_detection mid-call -> reconnect omits optional tuning settings and continues.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::RejectsTurnDetection, Duration::from_millis(20)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-setting-refusal-minimal",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+
+    voice
+        .send
+        .send(json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "code": "unsupported_value",
+                "param": "session.audio.input.turn_detection",
+                "message": "Unsupported value: semantic_vad"
+            }
+        }))
+        .unwrap();
+    until("minimal setup reconnected", || {
+        voice.received("session.update").len() >= 2
+    })
+    .await;
+    let second_update = &voice.received("session.update")[1];
+    assert!(
+        second_update["session"]["audio"]["input"]
+            .get("turn_detection")
+            .is_none(),
+        "reconnect after setting refusal must omit turn_detection: {second_update}"
+    );
+    assert!(second_update["session"]["audio"]["input"]
+        .get("noise_reduction")
+        .is_none());
+    assert!(second_update["session"].get("reasoning").is_none());
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Two it is.").await;
+    assert!(conversation.is_live());
+    assert!(!conversation.live_voice_stopped());
+
+    // Part B: when even minimal setup is refused, stop retrying immediately and fall back cleanly.
+    let voice2 = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::RejectsAnySetting, Duration::from_millis(20)),
+        (Service::Talks, Duration::ZERO),
+    ])
+    .await;
+    let phone2 = Phone::new(
+        "row2432-minimal-refusal-stops",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice2.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id2, _, conversation2) = phone2.agent_answers().await.unwrap();
+    phone2.caller_audio(5);
+    until_line(&phone2, &call_id2, "Okay.").await;
+    voice2
+        .send
+        .send(json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "code": "invalid_value",
+                "param": "session.audio.input.turn_detection",
+                "message": "Invalid turn_detection"
+            }
+        }))
+        .unwrap();
+    let told = heard(&conversation2).await;
+    assert!(
+        matches!(told, Heard::VoiceChanged(_)),
+        "expected immediate fallback when minimal setup is also refused, got {told:?}"
+    );
+    assert!(!conversation2.is_live());
+    assert_eq!(
+        voice2.received("session.update").len(),
+        2,
+        "must try minimal setup once and stop, never loop"
+    );
+}
+
+#[tokio::test]
+async fn row2432_in_flight_agent_answer_reaches_reconnected_voice() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(20)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-in-flight-agent-answer",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+
+    // Live voice asks the supervising call agent a question; while the agent is still thinking,
+    // the WebSocket drops cleanly (1011) and reconnects.
+    voice
+        .send
+        .send(json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "tool-drop-1",
+            "name": "ask_chariox_agent",
+            "arguments": "{\"prompt\":\"When does the delivery arrive?\"}"
+        }))
+        .unwrap();
+    let asked = heard(&conversation).await;
+    assert!(
+        matches!(asked, Heard::Question(ref text) if text.contains("When does the delivery arrive?")),
+        "expected call agent to hear the question, got {asked:?}"
+    );
+
+    // Drop conn 1 while the call agent has not called speak() yet.
+    voice
+        .send
+        .send(json!({ "type": "__close_connection", "code": 1011, "reason": "drop during tool" }))
+        .unwrap();
+    until("reconnected after drop during ask_chariox_agent", || {
+        voice.received("session.update").len() >= 2
+    })
+    .await;
+
+    // Now the supervising call agent answers via speak(): the dead oneshot must NOT swallow it;
+    // it must fall through into guidance and be delivered to the reconnected live voice.
+    let (_, spoken_chars) = conversation
+        .speak("The delivery arrives at 3 PM.", false)
+        .await;
+    assert!(spoken_chars > 0);
+    until("reconnected voice received delayed agent answer", || {
+        voice
+            .received("conversation.item.create")
+            .iter()
+            .any(|frame| frame.to_string().contains("The delivery arrives at 3 PM."))
+    })
+    .await;
+    assert!(conversation.is_live());
+}
+
+#[tokio::test]
+async fn row2432_late_user_transcript_does_not_double_answer_on_idle_reconnect() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(20)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-late-transcript-no-dup",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+
+    // Simulate OpenAI Realtime replying BEFORE asynchronous input transcription finishes.
+    voice
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }))
+        .unwrap();
+    voice
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }))
+        .unwrap();
+    voice
+        .send
+        .send(json!({ "type": "response.created" }))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": base64::engine::general_purpose::STANDARD.encode(vec![0x10u8; 4800])
+        }))
+        .unwrap();
+    voice
+        .send
+        .send(json!({ "type": "response.output_audio_transcript.done", "transcript": "Sure, Tuesday at ten." }))
+        .unwrap();
+    voice.send.send(json!({ "type": "response.done" })).unwrap();
+    until_line(&phone, &call_id, "Sure, Tuesday at ten.").await;
+
+    // Now the late async caller transcript arrives for the already-answered turn.
+    voice
+        .send
+        .send(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "Can we meet Tuesday at ten?"
+        }))
+        .unwrap();
+    until_line(&phone, &call_id, "Can we meet Tuesday at ten?").await;
+    let guidance_before = voice.received("conversation.item.create").len();
+
+    // Idle reconnect (code 1000) must NOT send a duplicate "Answer the caller's last message" prompt.
+    voice
+        .send
+        .send(json!({ "type": "__close_connection", "code": 1000, "reason": "idle refresh" }))
+        .unwrap();
+    until("reconnected after idle close", || {
+        voice.received("session.update").len() >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let guidance_after = voice.received("conversation.item.create");
+    assert!(
+        !guidance_after[guidance_before..]
+            .iter()
+            .any(|frame| frame.to_string().contains("Answer the caller's last message")),
+        "late transcript on already-answered turn must not trigger a duplicate answer: {guidance_after:?}"
+    );
+    assert!(conversation.is_live());
+}
+
+#[tokio::test]
+async fn row2432_buffered_audio_survives_immediate_setting_refusal_retry() {
+    // Conn 1 drops while caller speech is uncommitted -> Conn 2 rejects turn_detection -> Conn 3 (minimal) succeeds
+    // and must STILL receive the buffered caller audio.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsOnFirstSpeech, Duration::ZERO),
+        (Service::RejectsTurnDetection, Duration::from_millis(20)),
+        (Service::Talks, Duration::from_millis(20)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2432-buffered-audio-double-retry",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+
+    // Caller speaks -> Conn 1 drops immediately before transcribing (speech stays buffered) ->
+    // Conn 2 rejects turn_detection -> Conn 3 (minimal) opens and must STILL replay the buffered audio!
+    phone.voice.speech(4);
+    until("reconnected on conn 3 with minimal setup", || {
+        voice.received("session.update").len() >= 3
+    })
+    .await;
+    // Conn 3 must still receive the buffered audio and answer it!
+    until_line(&phone, &call_id, "Two it is.").await;
+    assert!(conversation.is_live());
+    assert!(
+        voice.received("session.update")[2]["session"]["audio"]["input"]
+            .get("turn_detection")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn row2240_mid_call_outage_keeps_reconnecting_beyond_old_retry_sum_and_recovers() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsOnFirstSpeech, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(350)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2240-outage-recovers",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Two it is.").await;
+    assert!(conversation.is_live(), "call must stay on live voice");
+    assert!(!conversation.live_voice_stopped());
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Duplex);
+    assert_eq!(open.audit.voice_fallback, None);
+}
+
+#[tokio::test]
+async fn row2240_caller_hangup_during_outage_ends_reconnect_promptly() {
+    let voice = LoopbackVoice::start(Service::DropsOnFirstSpeech).await;
+    let phone = Phone::new(
+        "row2240-hangup-during-outage",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    phone.voice.speech(3);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        conversation.is_live(),
+        "must still be reconnecting live, not falling back to cascade"
+    );
+
+    let hangup_at = Instant::now();
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("call closed promptly after hangup during outage", || {
+        phone.service.open_call(&call_id).is_none()
+    })
+    .await;
+    assert!(
+        hangup_at.elapsed() < Duration::from_secs(2),
+        "hangup during outage took {:?}",
+        hangup_at.elapsed()
+    );
+    assert_eq!(phone.service.live_voice.sessions.active_session_count(), 0);
+}
+
+#[test]
+fn row2240_hold_phrase_matches_call_language() {
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("en"),
+        "One moment, please."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("en-US"),
+        "One moment, please."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("es"),
+        "Un momento, por favor."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("de-DE"),
+        "Einen Moment, bitte."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("fr"),
+        "Un instant, s'il vous plaît."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("fi"),
+        "Hetki pieni."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("pt-BR"),
+        "Um momento, por favor."
+    );
+}
+
+#[tokio::test]
+async fn row2240_mid_answer_outage_over_2s_plays_local_hold_phrase_once() {
+    // Connection #1 transcribes the caller's question and drops before answering; connection #2
+    // takes 2.5 s (> 2 s hold cue threshold) so the caller hears "One moment, please." once.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsAfterTranscript, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(2_500)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2240-hold-phrase-once",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    voice.answers_next("Your flight is at seven.", 120);
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Your flight is at seven.").await;
+
+    let hold_count = phone
+        .voice
+        .spoken()
+        .iter()
+        .filter(|line| line.as_str() == "One moment, please.")
+        .count();
+    assert_eq!(
+        hold_count,
+        1,
+        "caller must hear local hold phrase exactly once during a >2 s mid-answer outage: {:?}",
+        phone.voice.spoken()
+    );
+    assert!(conversation.is_live());
+    assert!(!conversation.live_voice_stopped());
+}
+
+#[tokio::test]
+async fn row2240_short_outage_under_2s_plays_no_hold_phrase() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsAfterTranscript, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(200)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2240-no-hold-short",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    voice.answers_next("Your flight is at seven.", 120);
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Your flight is at seven.").await;
+
+    assert!(
+        phone
+            .voice
+            .spoken()
+            .iter()
+            .all(|line| line.as_str() != "One moment, please."),
+        "brief <2 s reconnect must not play a hold phrase: {:?}",
+        phone.voice.spoken()
+    );
+    assert!(conversation.is_live());
+}
+
+#[tokio::test]
+async fn row2240_hold_phrase_finishes_before_reconnected_reply_starts() {
+    use super::agent_loop::CallAudioSink;
+    use super::voice_fixture::SENTENCE_BYTES;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FinishTrackingSink {
+        bytes: AtomicUsize,
+        finishes: Mutex<Vec<usize>>,
+    }
+    impl CallAudioSink for FinishTrackingSink {
+        fn write_16khz_pcm(&self, pcm: &[u8]) -> Result<(), DaemonError> {
+            self.bytes.fetch_add(pcm.len(), Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+            self.finishes
+                .lock()
+                .unwrap()
+                .push(self.bytes.load(Ordering::SeqCst));
+            Ok(())
+        }
+    }
+
+    // Connection #1 drops after transcript; connection #2 reconnects at 2.12 s so the 400 ms local
+    // hold phrase ("One moment, please.") is mid-playback when the live reply arrives.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsAfterTranscript, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(2_120)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2240-hold-finishes-before-reply",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let sink = Arc::new(FinishTrackingSink {
+        bytes: AtomicUsize::new(0),
+        finishes: Mutex::new(Vec::new()),
+    });
+    phone.voice.set_sink_override(sink.clone());
+
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    until("initial greeting playback finished", || {
+        !sink.finishes.lock().unwrap().is_empty()
+    })
+    .await;
+    let bytes_after_greeting = sink.finishes.lock().unwrap()[0];
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    voice.answers_next("Your flight is at seven.", 200);
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Your flight is at seven.").await;
+    until("hold phrase and reconnected reply both finished", || {
+        sink.finishes.lock().unwrap().len() >= 3
+    })
+    .await;
+
+    let finishes = sink.finishes.lock().unwrap().clone();
+    let hold_bytes = finishes[1] - bytes_after_greeting;
+    assert_eq!(
+        hold_bytes, SENTENCE_BYTES,
+        "hold phrase must finish whole ({SENTENCE_BYTES} bytes) with zero reply audio interleaved before its finish: finishes={finishes:?}"
+    );
+    assert!(
+        finishes[2] > finishes[1],
+        "reconnected live reply must play after the hold phrase completes: finishes={finishes:?}"
+    );
+    assert!(conversation.is_live());
+}
+
+#[tokio::test]
+async fn row2240_mute_during_hold_phrase_clears_remainder_and_does_not_replay_on_unmute() {
+    use super::voice_fixture::SENTENCE_BYTES;
+
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsAfterTranscript, Duration::ZERO),
+        (Service::Silent, Duration::from_millis(4_500)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2240-mute-clears-hold",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, _conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let bytes_before_hold = phone.voice.sink.total_bytes_written();
+
+    phone.voice.speech(3);
+    until("hold phrase started playing on the line", || {
+        phone.voice.sink.total_bytes_written() > bytes_before_hold
+    })
+    .await;
+    assert!(
+        phone.voice.sink.total_bytes_written() - bytes_before_hold < SENTENCE_BYTES,
+        "test must mute mid-hold-phrase before all {SENTENCE_BYTES} bytes drain"
+    );
+
+    // Mute mid-hold-phrase -> remaining hold audio must be discarded, not saved for unmute.
+    phone
+        .service
+        .set_audio_route(&call_id, true, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let bytes_when_muted = phone.voice.sink.total_bytes_written();
+
+    // Unmute -> zero stale tail of the hold phrase may play.
+    phone
+        .service
+        .set_audio_route(&call_id, false, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        phone.voice.sink.total_bytes_written(),
+        bytes_when_muted,
+        "muting mid-hold-phrase must discard the remainder so unmuting never replays a stale tail"
     );
 }

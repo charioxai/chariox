@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -40,6 +40,26 @@ const ADDRESS_MEMORY: Duration = Duration::from_secs(10 * 60);
 
 static CONNECTED_ADDRESSES: Mutex<Option<HashMap<String, (SocketAddr, Instant)>>> =
     Mutex::new(None);
+
+static NETWORK_REGAINED: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+
+fn network_regained_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    NETWORK_REGAINED.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+/// Signals waiting reconnect loops that the machine reported its network back,
+/// clearing cached peer addresses so fresh dials start at once.
+pub fn notify_network_regained() {
+    clear_connected_addresses();
+    let tx = network_regained_tx();
+    let next = tx.borrow().wrapping_add(1);
+    let _ = tx.send(next);
+}
+
+/// Subscribes to machine network-regained notifications.
+pub fn subscribe_network_regained() -> tokio::sync::watch::Receiver<u64> {
+    network_regained_tx().subscribe()
+}
 
 pub type WebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -324,6 +344,19 @@ pub async fn connect_websocket(
     connect_websocket_with_resolver(request, dns::system().clone()).await
 }
 
+/// Connects a live-voice duplex websocket with `TCP_USER_TIMEOUT` so a silently blackholed
+/// Wi-Fi roam aborts the dead socket in seconds instead of hanging for Linux's default RTO.
+#[allow(
+    clippy::result_large_err,
+    reason = "tungstenite fixes the handshake error type"
+)]
+pub(crate) async fn connect_duplex_websocket(
+    request: impl IntoClientRequest,
+    user_timeout: Duration,
+) -> Result<(WebSocket, Response), Error> {
+    connect_websocket_with_options(request, dns::system().clone(), Some(user_timeout)).await
+}
+
 #[allow(
     clippy::result_large_err,
     reason = "tungstenite fixes the handshake error type"
@@ -331,6 +364,18 @@ pub async fn connect_websocket(
 async fn connect_websocket_with_resolver(
     request: impl IntoClientRequest,
     resolver: dns::Resolver,
+) -> Result<(WebSocket, Response), Error> {
+    connect_websocket_with_options(request, resolver, None).await
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "tungstenite fixes the handshake error type"
+)]
+async fn connect_websocket_with_options(
+    request: impl IntoClientRequest,
+    resolver: dns::Resolver,
+    user_timeout: Option<Duration>,
 ) -> Result<(WebSocket, Response), Error> {
     let request = request.into_client_request()?;
     let uri = request.uri();
@@ -352,6 +397,9 @@ async fn connect_websocket_with_resolver(
         .map_err(Error::Io)?;
     socket.set_nodelay(true)?;
     bound_unsent_bytes(&socket)?;
+    if let Some(timeout) = user_timeout {
+        set_tcp_user_timeout(&socket, timeout)?;
+    }
     client_async_tls_with_config(request, socket, None, None).await
 }
 
@@ -388,6 +436,33 @@ fn bound_unsent_bytes(socket: &TcpStream) -> io::Result<()> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn bound_unsent_bytes(_socket: &TcpStream) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_tcp_user_timeout(socket: &TcpStream, timeout: Duration) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    const TCP_USER_TIMEOUT: libc::c_int = 18;
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX) as libc::c_uint;
+    // SAFETY: the descriptor is a live TCP socket owned by `socket`, and `ms` is a `c_uint`.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_USER_TIMEOUT,
+            std::ptr::addr_of!(ms).cast(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_tcp_user_timeout(_socket: &TcpStream, _timeout: Duration) -> io::Result<()> {
     Ok(())
 }
 

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -422,7 +424,7 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
         PartialHypothesis {
             text: String::new(),
             stable_prefix: String::new(),
-            language: crate::dictation::languages::phone_language(),
+            language: String::new(),
             processed_bytes: 0,
         }
     );
@@ -517,14 +519,13 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
     };
     assert_eq!(text, "Hello world how are you.");
     assert_eq!(language, "en");
-    let phone = Some(crate::dictation::languages::phone_language());
     assert_eq!(
         engine.calls(),
         vec![
-            (8_000, phone.clone()),
-            (16_000, phone.clone()),
-            (24_000, phone.clone()),
-            (24_000 + 2 * super::WHISPER_PAD_SAMPLES, phone)
+            (8_000, None),
+            (16_000, None),
+            (24_000, None),
+            (24_000 + 2 * super::WHISPER_PAD_SAMPLES, None)
         ]
     );
     assert!(
@@ -1383,8 +1384,8 @@ async fn concurrent_transcribe_partial_returns_cached_immediately_without_queuin
         PartialHypothesis {
             text: String::new(),
             stable_prefix: String::new(),
-            // Nobody chose: the phone's language (row 1246).
-            language: crate::dictation::languages::phone_language(),
+            // Nobody chose: automatic detection (row 2446), so no forced language label yet.
+            language: String::new(),
             processed_bytes: 0,
         }
     );

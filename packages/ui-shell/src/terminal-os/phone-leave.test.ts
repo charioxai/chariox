@@ -103,7 +103,8 @@ test("row 1394: no style holds or outranks the way in of a phone sheet", () => {
 })
 
 test("row 1394: every phone sheet has the one shade of the design tokens, starts at the screen's edge and leaves together with its shade", () => {
-  assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-phone-sheet="true"\] \{ background: var\(--sheet-shade\); \}/)
+  assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-phone-sheet="true"\]::before \{[^}]*background: var\(--sheet-shade\);[^}]*will-change: opacity;/)
+  assert.doesNotMatch(phoneWorkSheetStyles, /@keyframes phone-shade-(?:comes|leaves) \{[^}]*background-color/, "phone shade animations must stay compositor-only opacity without full-screen background-color repaints (row 2476)")
   assert.match(phoneWorkSheetStyles, /@keyframes phone-sheet-comes \{ 0% \{ opacity: 0\.01; transform: none; \} 0\.1% \{ opacity: 1; transform: translate3d\(0, var\(--sheet-way, 100dvh\), 0\); \} \}/, "drawn unseen in its place first, then up from the edge")
   const curve = (name: string) => new RegExp(`animation: ${name} var\\(--move-duration\\) (cubic-bezier\\([^)]*\\))`).exec(phoneWorkSheetStyles)?.[1]
   assert.ok(curve("phone-sheet-leaves")); assert.equal(curve("phone-shade-leaves"), curve("phone-sheet-leaves"))
@@ -125,7 +126,8 @@ test("row 1394: every kind of phone sheet and menu moves out and lets every touc
       page.innerHTML = `<div class="shell">${html}</div>`
       for (const part of page.querySelectorAll(".shell *")) assert.equal(declared(phoneWorkSheetStyles, part, "pointer-events").at(-1), "none", `${kind}: ${part.className} takes no touch`)
       assert.match(declared(phoneWorkSheetStyles, page.querySelector("[data-moves]")!, "animation").at(-1) ?? "", /^phone-sheet-leaves /, `${kind} moves out`)
-      for (const shade of page.querySelectorAll(".shell-overlay, .phone-menu-scrim")) assert.match(declared(phoneWorkSheetStyles, shade, "animation").at(-1) ?? "", /^phone-shade-leaves /, `${kind}: its shade goes with it`)
+      for (const shade of page.querySelectorAll(".shell-overlay")) assert.match(declared(phoneWorkSheetStyles, shade, "animation").at(-1) ?? "", /^phone-dialog-stays /, `${kind}: overlay stays for animationend while ::before fades`)
+      for (const scrim of page.querySelectorAll(".phone-menu-scrim")) assert.match(declared(phoneWorkSheetStyles, scrim, "animation").at(-1) ?? "", /^phone-shade-leaves /, `${kind}: its scrim goes with it`)
       assert.deepEqual([...page.querySelectorAll("[hidden]")].flatMap(node => declared(terminalOsStyles, node, "display")).filter(value => value === "none"), [], `${kind} is seen on its way out`)
     }
   } finally { page.remove() }

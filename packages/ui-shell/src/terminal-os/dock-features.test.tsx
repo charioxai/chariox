@@ -253,6 +253,54 @@ test("row 1071: the agent totals alone open Start and name each state", async t 
   assert.equal(start_.getAttribute("aria-expanded"), "true")
 })
 
+for (const compact of [true, false]) {
+  test(`row 2448: working Assistant counts as 1 and activates the Start spinner on ${compact ? "phone" : "desktop"}, then stops when idle`, async t => {
+    const shell = await start(t, {
+      compact,
+      beforeStart: ({ kernel }) => {
+        kernel.unread = false
+        kernel.removedIds.add("agent-1")
+        kernel.assistants = [{
+          assistant_id: "asst-1",
+          name: "Assistant",
+          provider: "claude",
+          is_default: true,
+          thread: { session_id: "hidden-asst-1", agent_id: "ag-asst-1" },
+          created_at_ms: 1,
+          activity: "working",
+        }]
+      },
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    const start_ = shell.doc.querySelector("[data-dock-start]")!
+    assert.equal(start_.getAttribute("aria-label"), "Agents: 1 working, 0 waiting, 0 blocked, 0 done, 0 idle")
+    const workingItem = start_.querySelector<HTMLElement>("[data-total='working']")
+    assert.ok(workingItem, "working total item renders when only an Assistant is working")
+    assert.ok(!workingItem.classList.contains("zero"), "working total item is active (not .zero) so spinner turns")
+    assert.ok(workingItem.querySelector(".room-card-state.working"), "working spinner element renders")
+    assert.equal(workingItem.querySelector("strong")?.textContent, "1")
+
+    // Transition the Assistant to idle: working drops to 0 and spinner stops (.zero on phone, removed on desktop).
+    shell.kernel.assistants = [{ ...shell.kernel.assistants[0]!, activity: "idle" }]
+    await act(async () => {
+      shell.kernel.emit({
+        event: "room_list_rows_changed",
+        inventory_version: "v-asst-idle",
+        assistants: shell.kernel.assistants,
+      })
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    assert.equal(start_.getAttribute("aria-label"), "Agents: 0 working, 0 waiting, 0 blocked, 0 done, 1 idle")
+    if (compact) {
+      const idleWorking = start_.querySelector<HTMLElement>("[data-total='working']")!
+      assert.ok(idleWorking.classList.contains("zero"), "phone working item returns to .zero when nobody works")
+      assert.equal(idleWorking.querySelector("strong")?.textContent, "0")
+    } else {
+      assert.equal(start_.querySelector("[data-total='working']"), null, "desktop hides working spinner when nobody works")
+    }
+  })
+}
+
 test("the keyboard goes to Start when the agents panel closes with the focused control in it", async t => {
   const shell = await start(t), start_ = shell.doc.querySelector<HTMLElement>("[data-dock-start]")!, hint = shell.doc.querySelector(".app-tooltip")!
   // The test page does not know which focus came by keyboard; here every one did.
@@ -532,7 +580,7 @@ test("N3 Settings has Extensions, Skills and Slices sections, each showing its v
   await shell.openRoom()
   await shell.click("[data-dock-item='settings']")
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
-  assert.deepEqual([...shell.doc.querySelectorAll<HTMLElement>("[data-focused='true'] [data-settings-section]")].map(row => row.dataset.settingsSection), ["about", "appearance", "notification-settings", "machines", "updates", "apps", "accounts", "dictation", "archived", "extensions", "skills", "slices"])
+  assert.deepEqual([...shell.doc.querySelectorAll<HTMLElement>("[data-focused='true'] [data-settings-section]")].map(row => row.dataset.settingsSection), ["about", "appearance", "notification-settings", "machines", "updates", "apps", "accounts", "dictation", "archived", "addresses", "extensions", "skills", "slices"])
   await shell.click("[data-focused='true'] [data-settings-section='extensions']")
   assert.ok(shell.doc.querySelector("[data-focused='true'] [data-settings-program='extensions'] [data-extensions-window]"))
   assert.ok(shell.doc.querySelector("[data-focused='true'] [data-settings-program='extensions'] select[aria-label='Machine']") === null, "Settings has no machine picker: Extensions shows the machine selected in the top bar")

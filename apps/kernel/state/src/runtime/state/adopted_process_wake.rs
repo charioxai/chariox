@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Commands the kernel did not start but tracks as an agent's wait (rows 554 and 868):
 //!
 //! - the agent hands the kernel the PID of a command it started in its own shell
@@ -132,6 +134,16 @@ fn runs_a_tool_command(
     }
 }
 
+/// OpenCode 2 runs its shell commands below a daemon of its own, which it starts with the first
+/// one and keeps: the daemon is no command, each process directly below it is one.
+fn runs_the_commands(provider: &str, pid: u32) -> bool {
+    provider == "opencode"
+        && matches!(
+            identity::arguments(pid).as_slice(),
+            [program, mode, ..] if program.rsplit('/').next() == Some("opencode-pty") && mode == "daemon"
+        )
+}
+
 /// Whether `provider` starts the agent's turn itself when a background command of its shell tool
 /// ends (Claude's task notifications).
 fn provider_wakes_for_its_commands(provider: &str) -> bool {
@@ -155,7 +167,8 @@ fn provider_process_groups(
 }
 
 /// What `pid` below the provider stands for: the highest process between it and the provider
-/// that runs a tool command, or `None` when it is the provider's own.
+/// that runs a tool command, or `None` when it is the provider's own. Below a daemon that runs the
+/// provider's commands it is the one the daemon started.
 fn tool_unit(
     provider: &str,
     chain: &[u32],
@@ -163,6 +176,12 @@ fn tool_unit(
     provider_groups: &BTreeSet<u32>,
     explicit_handover: bool,
 ) -> Option<u32> {
+    if let Some(daemon) = chain
+        .iter()
+        .rposition(|pid| runs_the_commands(provider, *pid))
+    {
+        return daemon.checked_sub(1).map(|command| chain[command]);
+    }
     chain.iter().rev().copied().find(|pid| {
         stats.get(pid).is_some_and(|stat| {
             runs_a_tool_command(
@@ -305,6 +324,7 @@ pub fn left_running(
                     }
                 }
             }
+            None if runs_the_commands(provider, pid) => {}
             None => found.push(Background {
                 pid,
                 start_ticks: stat.start_ticks,
@@ -389,6 +409,14 @@ pub fn handed_over(
             "PID {pid} started before your provider did, so it is another process that reuses the PID; {yours}"
         ));
     }
+    let own_process = || {
+        format!(
+            "PID {pid} is your provider's own process (a server it keeps), not a command; {yours}"
+        )
+    };
+    if runs_the_commands(provider, pid) {
+        return Err(own_process());
+    }
     if let Some(chain) = below.as_ref() {
         let stats: HashMap<u32, identity::Stat> = chain
             .iter()
@@ -398,9 +426,7 @@ pub fn handed_over(
         if cfg!(any(target_os = "linux", target_os = "macos"))
             && tool_unit(provider, chain, &stats, &provider_groups, true).is_none()
         {
-            return Err(format!(
-                "PID {pid} is your provider's own process (a server it keeps), not a command; {yours}"
-            ));
+            return Err(own_process());
         }
     }
     Ok(Background {

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1127: fail-first tests for clipped direct VideoFrame + WebCodecs capture
 // (rotated landscape phone 912x513 video clipped in 912x356 viewport, and video scrolled half out of view).
 import test from 'node:test';
@@ -485,6 +487,30 @@ test('Row 1127: push-delivery credit after scroll (isSteady()=false) runs publis
     assert.equal(display.regionLease.isAlive(), false, 'push credit after clipping scroll must retire the old lease so viewer re-subscribes at the new visible crop');
     assert.equal(h.host.displays.has(result.subscription_id), false, 'retired display must be removed from host.displays');
   } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('row 2271: a film picture goes out while a page copy holds the line of the place checks', async () => {
+  const h = makeRegionHarness({ viewport: { width: 432, height: 912 }, box: [0, 80, 432, 243] });
+  h.host.inputEpochs = new Map(); h.host.inputChangedAt = new Map(); h.host.scrolling = new Map();
+  h.host.compositorFor = async (_tab, s) => s.regionSource;
+  const result = await subscribeScreencastRegion(h.host, {
+    op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+    codecs: ['chariox-relay-binary-v96', 'chariox-video-dependencies-v1'],
+    target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+  }, 'scope-1', undefined, { Screencast: h.FakeScreencast });
+  let copied;
+  try {
+    const display = h.host.displays.get(result.subscription_id);
+    assert.equal(display.regionSource.preencoded, true, 'the film comes from its own element');
+    await new Promise(resolve => setTimeout(resolve, 260));
+    h.stream.chain = new Promise(resolve => { copied = resolve; });
+    const credit = displayCredit(h.host, display, { tab_id: 'tab-1', generation: 1, after_sequence: 0, push: { reset: false } }, new AbortController().signal);
+    const reply = await Promise.race([credit, new Promise(resolve => setTimeout(resolve, 500, 'waits for the page copy'))]);
+    assert.equal(reply.frame_sent, true, String(reply));
+  } finally {
+    copied?.();
     for (const s of [...h.host.displays.values()]) await s.close();
   }
 });

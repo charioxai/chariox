@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: a person's input while the page's renderer is busy (a 16 MB parse) cannot pass the
 // renderer-bound fences (document, focus, sensitive-field reads). A fence that timed out before anything was
 // dispatched reached no page, so the input waits here in order and is admitted through the same fences once the
@@ -26,8 +28,8 @@ const samePlace = (a, b) => a.input?.kind === 'mirror' && b.input?.kind === 'mir
 export class BusyInputQueue {
   // `lane` names the surface an input acts on (the page, or Chrome's own band): each observer has one queue per lane, so an
   // input that waits for the page's renderer never holds back the band's keys, which do not depend on it.
-  constructor(run, reply, { retryMs = 500, limit = LIMIT, ttlMs = TTL_MS, staleMs = STALE_MS, sameDocument = () => false, refusal = () => null, away = () => false, event = () => {}, lane = () => '' } = {}) {
-    Object.assign(this, { run, reply, retryMs, limit, ttlMs, staleMs, sameDocument, refusal, away, event, lane }); this.queues = new Map(); this.attempts = new Set(); this.stopped = false;
+  constructor(run, reply, { retryMs = 500, limit = LIMIT, ttlMs = TTL_MS, staleMs = STALE_MS, sameDocument = () => false, away = () => false, event = () => {}, lane = () => '' } = {}) {
+    Object.assign(this, { run, reply, retryMs, limit, ttlMs, staleMs, sameDocument, away, event, lane }); this.queues = new Map(); this.attempts = new Set(); this.stopped = false;
   }
 
   /** How many inputs of `key` (an observer) wait, across its lanes. One held for a page that is being left holds nothing else up: not counted. */
@@ -44,9 +46,6 @@ export class BusyInputQueue {
     try { return await this.run(command, { ...options, signal }); }
     catch (error) {
       if (this.stopped || signal.aborted || !busy(error)) throw error;
-      // Row 1768: parked, it would count as done and then be dropped with the page that is being left.
-      const refused = this.refusal(command);
-      if (refused) throw refused;
       const waiting = this.queues.get(slot);
       if (waiting) return this.park(waiting, command, options, error);
       const created = { key, slot, entries: [], draining: false };

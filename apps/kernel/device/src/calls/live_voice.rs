@@ -16,6 +16,11 @@ use crate::dictation::streaming::{
 use crate::error::DaemonError;
 use crate::local::CallVoiceStage;
 use crate::voice_capabilities::duplex::{AgentToolInvoker, BoxFuture, DuplexGuidance};
+pub use crate::voice_capabilities::reconnect::is_retryable_start_error;
+use crate::voice_capabilities::reconnect::{
+    self, DropDecision, ReconnectParams, ReconnectPolicy, ReconnectPump, ReconnectResult,
+    ResumePrompt, TranscriptTurn, TurnReplyTracker,
+};
 use crate::voice_capabilities::{
     DuplexAction, DuplexMark, DuplexSessionManager, ReplyUsage, StartDuplexSessionRequest, TurnEnd,
 };
@@ -47,6 +52,37 @@ const EARLY_WORDS_CHUNK: usize = 5;
 /// How long a new live voice has to start its opening line. A voice that cannot talk (no credit, a refused key, a
 /// service error) fails within it, before the call depends on it.
 const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// After this much silence while reconnecting mid-answer, play one short local hold phrase offline.
+pub(crate) const RECONNECT_HOLD_CUE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Offline local voice used to play one short hold phrase when live voice reconnects silently
+/// for more than [`RECONNECT_HOLD_CUE_DELAY`] in the middle of an answer.
+#[derive(Clone)]
+pub struct LocalHoldVoice {
+    pub tts: Arc<dyn crate::voice::engine::TtsEngine>,
+    pub voice_dir: std::path::PathBuf,
+    pub voice: crate::voice::catalog::VoiceSpec,
+}
+
+/// Short, true local hold sentence in the call's language (played at most once per outage).
+pub(super) fn reconnect_hold_phrase(language: &str) -> &'static str {
+    let primary = language
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "es" => "Un momento, por favor.",
+        "de" => "Einen Moment, bitte.",
+        "fr" => "Un instant, s'il vous plaît.",
+        "it" => "Un momento, per favore.",
+        "pt" => "Um momento, por favor.",
+        "fi" => "Hetki pieni.",
+        "nl" => "Een moment, alstublieft.",
+        _ => "One moment, please.",
+    }
+}
 
 /// Default retry backoffs when Live Voice fails transiently on call start.
 pub fn default_start_retry_backoffs() -> Vec<std::time::Duration> {
@@ -56,11 +92,18 @@ pub fn default_start_retry_backoffs() -> Vec<std::time::Duration> {
     ]
 }
 
+/// Default retry backoffs when an active Live Voice session drops mid-call
+/// (covers both ~0.5 s fast AP roams and ~2.5-5 s DHCP/interface switches).
+pub fn default_mid_call_retry_backoffs() -> Vec<std::time::Duration> {
+    reconnect::default_mid_session_retry_backoffs()
+}
+
 /// The live voice models an agent call can talk through, with the Vault their keys are in.
 pub struct LiveVoiceKit {
     pub sessions: Arc<DuplexSessionManager>,
     pub vault: Option<UserCredentialVaultConfig>,
     pub start_retry_backoffs: Vec<std::time::Duration>,
+    pub mid_call_retry_backoffs: Vec<std::time::Duration>,
     /// Replies start before it is certain that the caller has finished, and wait unheard until it is (row 1334).
     pub early_replies: bool,
 }
@@ -313,6 +356,14 @@ pub fn live_voice_instructions(brief: &LiveVoiceBrief<'_>) -> String {
     )
 }
 
+#[derive(Clone)]
+struct ReconnectPlan {
+    vault: Option<UserCredentialVaultConfig>,
+    voice: Option<String>,
+    instructions: String,
+    retry_backoffs: Vec<std::time::Duration>,
+}
+
 /// A connected live voice session of one call.
 pub struct LiveCall {
     sessions: Arc<DuplexSessionManager>,
@@ -324,6 +375,7 @@ pub struct LiveCall {
     pub stand_in: bool,
     early_replies: bool,
     actions: broadcast::Receiver<DuplexAction>,
+    reconnect: Option<Box<ReconnectPlan>>,
 }
 
 impl LiveVoiceKit {
@@ -342,8 +394,8 @@ impl LiveVoiceKit {
                 provider_id: provider_id.to_owned(),
                 room_session_id: conversation.session_id.clone(),
                 agent_id: conversation.agent_id.clone(),
-                voice,
-                instructions: Some(instructions),
+                voice: voice.clone(),
+                instructions: Some(instructions.clone()),
                 vault: self.vault.clone(),
                 invoker: Arc::new(AskTheCallAgent(Arc::clone(conversation))),
                 turn_end: if self.early_replies {
@@ -362,6 +414,12 @@ impl LiveVoiceKit {
             stand_in: started.summary.endpoint_overridden,
             early_replies: self.early_replies,
             actions: started.actions,
+            reconnect: Some(Box::new(ReconnectPlan {
+                vault: self.vault.clone(),
+                voice,
+                instructions,
+                retry_backoffs: self.mid_call_retry_backoffs.clone(),
+            })),
         })
     }
 }
@@ -579,6 +637,7 @@ pub async fn run_live_voice(
     capture: Box<dyn CallAudioCapture>,
     sink: Arc<dyn CallAudioSink>,
     deadline: tokio::time::Instant,
+    local_hold: LocalHoldVoice,
 ) -> LiveEnd {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let (frame_tx, mut frame_rx) = mpsc::channel(CAPTURE_CHANNEL_CAPACITY);
@@ -625,6 +684,7 @@ pub async fn run_live_voice(
     let mut uplink_dropped_frames = 0u64;
     let mut warm_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut spoke = false;
+    let mut hold_outbound: VecDeque<u8> = VecDeque::new();
     let mut reply = ReplyProgress::default();
     // A reply on the line that has not finished playing: a caller who starts now interrupts it.
     let mut reply_playing = false;
@@ -753,35 +813,9 @@ pub async fn run_live_voice(
             }
         }
     };
-    let mut uplink_resampler = Pcm16Resampler::new(DEFAULT_CALL_SAMPLE_RATE_HZ, live.input_rate_hz);
-    // Decouple uplink WebSocket audio sends from the playback tick so network stalls never starve `aplay`.
-    let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(CAPTURE_CHANNEL_CAPACITY);
-    let (uplink_err_tx, uplink_err_rx) = oneshot::channel::<DaemonError>();
-    let mut uplink_err_rx = Some(uplink_err_rx);
-    let uplink_task = {
-        let sessions = Arc::clone(&live.sessions);
-        let owner_id = live.owner_id.clone();
-        let session_id = live.session_id.clone();
-        tokio::spawn(async move {
-            while let Some(pcm) = uplink_rx.recv().await {
-                if let Err(error) = sessions
-                    .send_audio_pcm16(&owner_id, &session_id, &pcm)
-                    .await
-                {
-                    let _ = uplink_err_tx.send(error);
-                    break;
-                }
-            }
-        })
-    };
-    for frames in early.frames.make_contiguous().chunks(EARLY_WORDS_CHUNK) {
-        let pcm = uplink_resampler.process(&frames.concat());
-        if !pcm.is_empty() && uplink_tx.try_send(pcm).is_err() {
-            uplink_dropped_frames += frames.len() as u64;
-        }
-    }
     // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
     let mut held: Option<String> = None;
+    let mut pending_quiet_guidance: Option<String> = None;
     let mut caller_voiced_at: Option<Instant> = None;
     // The phone's own ear for words: it follows the noise of the line.
     let mut caller_voice = BargeInDetector::for_phone_call();
@@ -792,314 +826,604 @@ pub async fn run_live_voice(
     let mut dropped_replies = 0u32;
     let mut dropped_usage = ReplyUsage::default();
     let mut line_quiet_since = Instant::now();
-    let failure: Option<DaemonError> = 'voice: loop {
-        if conversation.cancelled() {
-            break None;
+    let mut early_frames = early;
+    let mut uncommitted_caller_audio;
+    let mut turn_tracker = TurnReplyTracker::default();
+    let mut pending_resume: Option<ResumePrompt> = None;
+    let mut policy = ReconnectPolicy::new(if live.early_replies {
+        TurnEnd::Early
+    } else {
+        TurnEnd::Certain
+    });
+    let failure: Option<String> = 'session: loop {
+        let session_started_at = Instant::now();
+        let mut session_healthy = false;
+        let mut uplink_resampler =
+            Pcm16Resampler::new(DEFAULT_CALL_SAMPLE_RATE_HZ, live.input_rate_hz);
+        // Decouple uplink WebSocket audio sends from the playback tick so network stalls never starve `aplay`.
+        let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(CAPTURE_CHANNEL_CAPACITY);
+        let (uplink_err_tx, uplink_err_rx) = oneshot::channel::<DaemonError>();
+        let mut uplink_err_rx = Some(uplink_err_rx);
+        let uplink_task = {
+            let sessions = Arc::clone(&live.sessions);
+            let owner_id = live.owner_id.clone();
+            let session_id = live.session_id.clone();
+            tokio::spawn(async move {
+                while let Some(pcm) = uplink_rx.recv().await {
+                    if let Err(error) = sessions
+                        .send_audio_pcm16(&owner_id, &session_id, &pcm)
+                        .await
+                    {
+                        let _ = uplink_err_tx.send(error);
+                        break;
+                    }
+                }
+            })
+        };
+        // Keep replayed audio in uncommitted_caller_audio until committed so an immediate drop
+        // on the new session (e.g. setting rejection) never loses buffered caller words.
+        uncommitted_caller_audio = std::mem::take(&mut early_frames);
+        for frames in uncommitted_caller_audio
+            .frames
+            .make_contiguous()
+            .chunks(EARLY_WORDS_CHUNK)
+        {
+            let pcm = uplink_resampler.process(&frames.concat());
+            if !pcm.is_empty() && uplink_tx.try_send(pcm).is_err() {
+                uplink_dropped_frames += frames.len() as u64;
+            }
         }
-        let has_uplink_err_rx = uplink_err_rx.is_some();
-        tokio::select! {
-            uplink_err = async {
-                uplink_err_rx.as_mut().expect("guarded").await
-            }, if has_uplink_err_rx => {
-                uplink_err_rx = None;
-                if let Ok(error) = uplink_err {
-                    break Some(error);
+        let initial_session_failure = if let Some(resume) = pending_resume {
+            let prompt_text = match resume {
+                ResumePrompt::UnansweredUser => {
+                    "Answer the caller's last message now without repeating your opening greeting."
                 }
+                ResumePrompt::InterruptedReply => {
+                    "Your previous reply was interrupted mid-sentence by a brief connection drop. \
+                     Briefly finish your answer naturally without repeating your opening greeting."
+                }
+            };
+            let resume_answer = DuplexGuidance::new(prompt_text).with_speak_now(true);
+            match live
+                .sessions
+                .send_guidance(&live.owner_id, &live.session_id, resume_answer)
+                .await
+            {
+                Ok(()) => {
+                    pending_resume = None;
+                    turn_tracker.mark_resume_sent();
+                    response_active = true;
+                    None
+                }
+                Err(error) => Some(error),
             }
-            frame = frame_rx.recv() => {
-                // The call's audio ended or broke: the call service ends the call.
-                let Some(frame) = frame else { break None };
-                let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
-                conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
-                // Not every service says that the caller speaks again after a finished reply.
-                caller_voice.feed_pcm(&frame);
-                only_first_words &= !voiced;
-                reply.caller_frame(
-                    caller_voice.voiced_frame(),
-                    caller_turn_open && (voiced || caller_voice.voiced_frame()),
-                    response_active,
-                    conversation.is_muted(),
-                );
-                conversation.caller_sound(&frame, voiced);
-                if voiced {
-                    caller_voiced_at = Some(Instant::now());
-                    // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
-                    // folded in: the voice says it on its own turn once the caller stops, before the call ends.
-                    if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
-                        let guidance = DuplexGuidance::new(text);
-                        if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
-                            break Some(error);
-                        }
-                    }
-                }
-                let pcm = uplink_resampler.process(&frame);
-                if !pcm.is_empty() {
-                    if let Err(mpsc::error::TrySendError::Full(_)) = uplink_tx.try_send(pcm) {
-                        uplink_dropped_frames += 1;
-                    }
-                }
-            }
-            _ = tick.tick() => {
-                if tokio::time::Instant::now() >= deadline {
+        } else {
+            None
+        };
+        let session_failure: Option<DaemonError> = if let Some(error) = initial_session_failure {
+            Some(error)
+        } else {
+            'voice: loop {
+                if conversation.cancelled() {
                     break None;
                 }
-                // It shapes the voice's next answer and is never a reason to speak.
-                if let Some(text) = conversation.take_quiet_guidance() {
-                    let guidance = DuplexGuidance::new(text);
-                    if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
-                        break Some(error);
-                    }
-                }
-                if let Some(text) = conversation.take_speech() {
-                    held = Some(match held.take() {
-                        Some(earlier) => format!("{earlier} {text}"),
-                        None => text,
-                    });
-                }
-                if let Some(turn) = caller_turn.finished(caller_voiced_at, Instant::now()) {
-                    let now = Instant::now();
-                    crate::logging::info_with_fields(
-                        "calls.voice.turn",
-                        "the caller has finished",
-                        serde_json::json!({
-                            "call_id": conversation.call_id,
-                            "silent_ms": caller_voiced_at.map(|at| millis(now.saturating_duration_since(at))),
-                            "service_ended_ms_ago": millis(turn.since_service),
-                            "words_known": turn.text.is_some(),
-                        }),
-                    );
-                    conversation.time(|timer| timer.endpoint(now));
-                    if let Some(text) = turn.text {
-                        conversation.caller_said_live(text);
-                    }
-                    // A session that is gone says so itself, with its reason.
-                    let _ = live.sessions.release_reply(&live.owner_id, &live.session_id).await;
-                }
-                let caller_speaking = caller_turn_open
-                    || caller_turn.waiting()
-                    || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
-                let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
-                // A mute takes the voice from the caller at the sink; the person hears the reply out that is on the line.
-                let muted = conversation.is_muted();
-                if muted || response_active || !outbound.is_empty() || caller_speaking {
-                    line_quiet_since = Instant::now();
-                } else if line_quiet_since.elapsed() >= pause {
-                    if let Some(text) = held.take() {
-                        let guidance = DuplexGuidance::new(text).with_speak_now(true);
-                        if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
+                let has_uplink_err_rx = uplink_err_rx.is_some();
+                tokio::select! {
+                    uplink_err = async {
+                        uplink_err_rx.as_mut().expect("guarded").await
+                    }, if has_uplink_err_rx => {
+                        uplink_err_rx = None;
+                        if let Ok(error) = uplink_err {
                             break Some(error);
                         }
-                        // The voice owns the turn from the guidance until its reply has played.
-                        response_active = true;
                     }
-                }
-                if !outbound.is_empty() {
-                    if !write_due_playback(
-                        &mut outbound,
-                        &mut pacer,
-                        sink.as_ref(),
-                        &conversation,
-                        &mut spoke,
-                        &mut reply,
-                        &mut reply_playing,
-                        audio_verbose,
-                        &mut verbose_tick_counter,
-                        last_downlink_in_hz,
-                    ) {
-                        break 'voice None;
-                    }
-                } else if response_active {
-                    pacer.note_tick(Instant::now());
-                } else {
-                    pacer.reset_burst();
-                }
-                let waits = reply.waits(conversation.is_muted());
-                if reply_playing && (waits || (outbound.is_empty() && !response_active)) {
-                    reply_playing = false;
-                    let _ = sink.finish_turn_playback();
-                    conversation.time(|timer| timer.reply_finished());
-                }
-                let talks = !waits && (response_active || !outbound.is_empty());
-                conversation.set_speaking(talks || held.is_some(), None);
-            }
-            action = live.actions.recv() => match action {
-                Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
-                    only_first_words = false;
-                    if reply.replaced_by_the_new_one() {
-                        outbound.truncate(reply.earlier);
-                    }
-                    conversation.time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, Instant::now()));
-                    last_downlink_in_hz = sample_rate_hz;
-                    let resampler = match downlink_resampler.as_mut() {
-                        Some(existing) if existing.from_hz() == sample_rate_hz => existing,
-                        _ => {
-                            downlink_resampler = Some(Pcm16Resampler::new(
-                                sample_rate_hz,
-                                DEFAULT_CALL_SAMPLE_RATE_HZ,
-                            ));
-                            downlink_resampler.as_mut().expect("just inserted")
-                        }
-                    };
-                    let in_bytes = pcm.len();
-                    let mut resampled = resampler.process(&pcm);
-                    outbound_hpf.process_in_place(&mut resampled);
-                    let out_bytes = resampled.len();
-                    outbound.extend(resampled);
-                    if audio_verbose {
-                        crate::logging::info_with_fields(
-                            "calls.audio.verbose",
-                            "tts chunk resampled",
-                            serde_json::json!({
-                                "call_id": conversation.call_id,
-                                "in_hz": sample_rate_hz,
-                                "out_hz": DEFAULT_CALL_SAMPLE_RATE_HZ,
-                                "in_bytes": in_bytes,
-                                "out_bytes": out_bytes,
-                                "outbound_bytes": outbound.len(),
-                            }),
+                    frame = frame_rx.recv() => {
+                        // The call's audio ended or broke: the call service ends the call.
+                        let Some(frame) = frame else { break None };
+                        let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
+                        conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
+                        // Not every service says that the caller speaks again after a finished reply.
+                        caller_voice.feed_pcm(&frame);
+                        only_first_words &= !voiced;
+                        reply.caller_frame(
+                            caller_voice.voiced_frame(),
+                            caller_turn_open && (voiced || caller_voice.voiced_frame()),
+                            response_active,
+                            conversation.is_muted(),
                         );
-                    }
-                    // Flush the first due frames immediately on burst start rather than waiting up
-                    // to 20 ms for the next pacer tick (row 1334).
-                    if !reply.begun
-                        && outbound.len() >= VAD_FRAME_BYTES
-                        && !write_due_playback(
-                            &mut outbound,
-                            &mut pacer,
-                            sink.as_ref(),
-                            &conversation,
-                            &mut spoke,
-                            &mut reply,
-                            &mut reply_playing,
-                            audio_verbose,
-                            &mut verbose_tick_counter,
-                            last_downlink_in_hz,
-                        ) {
-                            break 'voice None;
-                    }
-                }
-                Ok(DuplexAction::StopPlayback) => {
-                    // The service stops its reply whenever the caller starts; it is an interruption only when the
-                    // caller talked over a reply that was still playing, not over one that waits for the unmute.
-                    let muted = conversation.is_muted();
-                    let waiting = reply.waits_finished(outbound.len(), response_active, muted);
-                    let was_playing = reply_playing
-                        || if waiting {
-                            reply.earlier > 0
-                        } else {
-                            response_active || !outbound.is_empty()
-                        };
-                    if !reply.waits(muted) && (response_active || !outbound.is_empty()) {
-                        conversation.barged_in();
-                    }
-                    if waiting {
-                        // A noise can have made the service think so: the answer is in doubt, not gone.
-                        outbound.drain(..reply.earlier);
-                        reply.doubted(muted);
-                    } else {
-                        reply.interrupted(muted);
-                        outbound.clear();
-                    }
-                    pacer.reset_burst();
-                    if let Some(resampler) = downlink_resampler.as_mut() {
-                        resampler.reset();
-                    }
-                    outbound_hpf.reset();
-                    if was_playing {
-                        let _ = sink.stop_playback();
-                    } else {
-                        let _ = sink.reset_finished_playback();
-                    }
-                    schedule_warm_sink(&mut warm_task, &sink);
-                    response_active = false;
-                    reply_playing = false;
-                }
-                Ok(DuplexAction::Transcript { role, text }) => {
-                    if role.eq_ignore_ascii_case("user") {
-                        if let Some(text) = caller_turn.caller_said(text) {
-                            conversation.caller_said_live(text);
-                        }
-                        only_first_words = false;
-                        if reply.outdated_by_words(response_active) {
-                            outbound.truncate(reply.earlier);
-                        }
-                    } else {
-                        reply.said(text, &conversation);
-                    }
-                }
-                Ok(DuplexAction::Mark(mark)) => {
-                    let now = Instant::now();
-                    let talks = !reply.waits(conversation.is_muted()) && (response_active || !outbound.is_empty());
-                    match mark {
-                        DuplexMark::CallerSpeechStarted => {
-                            caller_turn_open = true;
-                            caller_turn.caller_started();
-                            conversation.time(|timer| timer.caller_started());
-                            conversation.set_speaking(talks || held.is_some(), Some(true));
-                        }
-                        DuplexMark::CallerSpeechStopped => {
-                            caller_turn_open = false;
-                            if live.early_replies {
-                                caller_turn.service_stopped(now);
-                            } else {
-                                conversation.time(|timer| timer.endpoint(now));
+                        conversation.caller_sound(&frame, voiced);
+                        if voiced {
+                            caller_voiced_at = Some(Instant::now());
+                            // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
+                            // folded in: the voice says it on its own turn once the caller stops, before the call ends.
+                            if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
+                                let guidance = DuplexGuidance::new(text.clone());
+                                if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
+                                    held = Some(text);
+                                    break Some(error);
+                                }
                             }
-                            conversation.set_speaking(talks || held.is_some(), Some(false));
                         }
-                        DuplexMark::CallerWords => {
-                            // The service also understands a caller too quiet for the loudness check above.
+                        let pcm = uplink_resampler.process(&frame);
+                        if voiced && !uncommitted_caller_audio.voiced {
+                            turn_tracker.on_user_speech_activity();
+                        }
+                        uncommitted_caller_audio.hear(frame, voiced);
+                        if !pcm.is_empty() {
+                            if let Err(mpsc::error::TrySendError::Full(_)) = uplink_tx.try_send(pcm) {
+                                uplink_dropped_frames += 1;
+                            }
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if tokio::time::Instant::now() >= deadline {
+                            break None;
+                        }
+                        // It shapes the voice's next answer and is never a reason to speak.
+                        if pending_quiet_guidance.is_none() {
+                            pending_quiet_guidance = conversation.take_quiet_guidance();
+                        }
+                        if let Some(text) = pending_quiet_guidance.take() {
+                            let guidance = DuplexGuidance::new(text.clone());
+                            if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
+                                pending_quiet_guidance = Some(text);
+                                break Some(error);
+                            }
+                        }
+                        if let Some(text) = conversation.take_speech() {
+                            held = Some(match held.take() {
+                                Some(earlier) => format!("{earlier} {text}"),
+                                None => text,
+                            });
+                        }
+                        if let Some(turn) = caller_turn.finished(caller_voiced_at, Instant::now()) {
+                            let now = Instant::now();
+                            crate::logging::info_with_fields(
+                                "calls.voice.turn",
+                                "the caller has finished",
+                                serde_json::json!({
+                                    "call_id": conversation.call_id,
+                                    "silent_ms": caller_voiced_at.map(|at| millis(now.saturating_duration_since(at))),
+                                    "service_ended_ms_ago": millis(turn.since_service),
+                                    "words_known": turn.text.is_some(),
+                                }),
+                            );
+                            conversation.time(|timer| timer.endpoint(now));
+                            if let Some(text) = turn.text {
+                                conversation.caller_said_live(text);
+                                uncommitted_caller_audio = EarlyWords::default();
+                                turn_tracker.on_user_transcript_committed(
+                                    response_active || !outbound.is_empty(),
+                                );
+                            }
+                            // A session that is gone says so itself, with its reason.
+                            let _ = live.sessions.release_reply(&live.owner_id, &live.session_id).await;
+                        }
+                        let caller_speaking = caller_turn_open
+                            || caller_turn.waiting()
+                            || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
+                        let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
+                        // A mute takes the voice from the caller at the sink; the person hears the reply out that is on the line.
+                        let muted = conversation.is_muted();
+                        if muted || response_active || !outbound.is_empty() || caller_speaking {
+                            line_quiet_since = Instant::now();
+                        } else if line_quiet_since.elapsed() >= pause {
+                            if let Some(text) = held.take() {
+                                let guidance = DuplexGuidance::new(text.clone()).with_speak_now(true);
+                                if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
+                                    held = Some(text);
+                                    break Some(error);
+                                }
+                                // The voice owns the turn from the guidance until its reply has played.
+                                response_active = true;
+                            }
+                        }
+                        if muted {
+                            hold_outbound.clear();
+                        }
+                        if !hold_outbound.is_empty() {
+                            if !drain_hold_outbound(
+                                &mut hold_outbound,
+                                &mut pacer,
+                                sink.as_ref(),
+                                &conversation,
+                                &mut spoke,
+                            ) {
+                                break 'voice None;
+                            }
+                        } else if !outbound.is_empty() {
+                            if !write_due_playback(
+                                &mut outbound,
+                                &mut pacer,
+                                sink.as_ref(),
+                                &conversation,
+                                &mut spoke,
+                                &mut reply,
+                                &mut reply_playing,
+                                audio_verbose,
+                                &mut verbose_tick_counter,
+                                last_downlink_in_hz,
+                            ) {
+                                break 'voice None;
+                            }
+                        } else if response_active {
+                            pacer.note_tick(Instant::now());
+                        } else {
+                            pacer.reset_burst();
+                        }
+                        let waits = reply.waits(conversation.is_muted());
+                        if reply_playing && (waits || (outbound.is_empty() && !response_active)) {
+                            reply_playing = false;
+                            let _ = sink.finish_turn_playback();
+                            conversation.time(|timer| timer.reply_finished());
+                        }
+                        let talks = (!waits && (response_active || !outbound.is_empty()))
+                            || (!conversation.is_muted() && !hold_outbound.is_empty());
+                        conversation.set_speaking(talks || held.is_some(), None);
+                    }
+                    action = live.actions.recv() => match action {
+                        Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
                             only_first_words = false;
-                            if reply.outdated_by_words(response_active) {
+                            turn_tracker.on_audio_played(reply.waits(conversation.is_muted()));
+                            session_healthy = true;
+                            if reply.replaced_by_the_new_one() {
                                 outbound.truncate(reply.earlier);
                             }
-                        }
-                        DuplexMark::CallerWordless => caller_turn.wordless(),
-                        DuplexMark::ResponseStarted => {
-                            // An answer means the caller's turn is over, also for a service that never marks its end.
-                            caller_turn_open = false;
-                            response_active = true;
-                            reply.started(outbound.len());
-                            if outbound.is_empty() {
-                                pacer.reset_burst();
+                            conversation.time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, Instant::now()));
+                            last_downlink_in_hz = sample_rate_hz;
+                            let resampler = match downlink_resampler.as_mut() {
+                                Some(existing) if existing.from_hz() == sample_rate_hz => existing,
+                                _ => {
+                                    downlink_resampler = Some(Pcm16Resampler::new(
+                                        sample_rate_hz,
+                                        DEFAULT_CALL_SAMPLE_RATE_HZ,
+                                    ));
+                                    downlink_resampler.as_mut().expect("just inserted")
+                                }
+                            };
+                            let in_bytes = pcm.len();
+                            let mut resampled = resampler.process(&pcm);
+                            outbound_hpf.process_in_place(&mut resampled);
+                            let out_bytes = resampled.len();
+                            outbound.extend(resampled);
+                            if audio_verbose {
+                                crate::logging::info_with_fields(
+                                    "calls.audio.verbose",
+                                    "tts chunk resampled",
+                                    serde_json::json!({
+                                        "call_id": conversation.call_id,
+                                        "in_hz": sample_rate_hz,
+                                        "out_hz": DEFAULT_CALL_SAMPLE_RATE_HZ,
+                                        "in_bytes": in_bytes,
+                                        "out_bytes": out_bytes,
+                                        "outbound_bytes": outbound.len(),
+                                    }),
+                                );
+                            }
+                            // Flush the first due frames immediately on burst start rather than waiting up
+                            // to 20 ms for the next pacer tick (row 1334), unless a local hold phrase is
+                            // still finishing on the line.
+                            if !reply.begun
+                                && hold_outbound.is_empty()
+                                && outbound.len() >= VAD_FRAME_BYTES
+                                && !write_due_playback(
+                                    &mut outbound,
+                                    &mut pacer,
+                                    sink.as_ref(),
+                                    &conversation,
+                                    &mut spoke,
+                                    &mut reply,
+                                    &mut reply_playing,
+                                    audio_verbose,
+                                    &mut verbose_tick_counter,
+                                    last_downlink_in_hz,
+                                ) {
+                                    break 'voice None;
                             }
                         }
-                        DuplexMark::ResponseFinished => {
-                            response_active = false;
-                            reply.finished(conversation.is_muted());
+                        Ok(DuplexAction::StopPlayback) => {
+                            // The service stops its reply whenever the caller starts; it is an interruption only when the
+                            // caller talked over a reply that was still playing, not over one that waits for the unmute.
+                            let muted = conversation.is_muted();
+                            let waiting = reply.waits_finished(outbound.len(), response_active, muted);
+                            let was_playing = reply_playing
+                                || if waiting {
+                                    reply.earlier > 0
+                                } else {
+                                    response_active || !outbound.is_empty()
+                                };
+                            if !reply.waits(muted) && (response_active || !outbound.is_empty()) {
+                                conversation.barged_in();
+                            }
+                            if waiting {
+                                // A noise can have made the service think so: the answer is in doubt, not gone.
+                                outbound.drain(..reply.earlier);
+                                reply.doubted(muted);
+                            } else {
+                                reply.interrupted(muted);
+                                outbound.clear();
+                                hold_outbound.clear();
+                            }
+                            pacer.reset_burst();
                             if let Some(resampler) = downlink_resampler.as_mut() {
-                                let mut tail = resampler.flush();
-                                outbound_hpf.process_in_place(&mut tail);
-                                outbound.extend(tail);
                                 resampler.reset();
                             }
                             outbound_hpf.reset();
+                            if was_playing {
+                                let _ = sink.stop_playback();
+                            } else {
+                                let _ = sink.reset_finished_playback();
+                            }
+                            schedule_warm_sink(&mut warm_task, &sink);
+                            response_active = false;
+                            reply_playing = false;
+                            turn_tracker.on_stop_playback();
                         }
-                    }
+                        Ok(DuplexAction::Transcript { role, text }) => {
+                            session_healthy = true;
+                            if role.eq_ignore_ascii_case("user") {
+                                if let Some(text) = caller_turn.caller_said(text) {
+                                    conversation.caller_said_live(text);
+                                    uncommitted_caller_audio = EarlyWords::default();
+                                    turn_tracker.on_user_transcript_committed(
+                                        response_active || !outbound.is_empty(),
+                                    );
+                                }
+                                only_first_words = false;
+                                if reply.outdated_by_words(response_active) {
+                                    outbound.truncate(reply.earlier);
+                                }
+                            } else {
+                                reply.said(text, &conversation);
+                            }
+                        }
+                        Ok(DuplexAction::Mark(mark)) => {
+                            let now = Instant::now();
+                            let talks = !reply.waits(conversation.is_muted()) && (response_active || !outbound.is_empty());
+                            match mark {
+                                DuplexMark::CallerSpeechStarted => {
+                                    caller_turn_open = true;
+                                    caller_turn.caller_started();
+                                    turn_tracker.on_user_speech_activity();
+                                    conversation.time(|timer| timer.caller_started());
+                                    conversation.set_speaking(talks || held.is_some(), Some(true));
+                                }
+                                DuplexMark::CallerSpeechStopped => {
+                                    caller_turn_open = false;
+                                    if live.early_replies {
+                                        caller_turn.service_stopped(now);
+                                    } else {
+                                        conversation.time(|timer| timer.endpoint(now));
+                                    }
+                                    conversation.set_speaking(talks || held.is_some(), Some(false));
+                                }
+                                DuplexMark::CallerWords => {
+                                    // The service also understands a caller too quiet for the loudness check above.
+                                    only_first_words = false;
+                                    turn_tracker.on_user_speech_activity();
+                                    if reply.outdated_by_words(response_active) {
+                                        outbound.truncate(reply.earlier);
+                                    }
+                                }
+                                DuplexMark::CallerWordless => caller_turn.wordless(),
+                                DuplexMark::ResponseStarted => {
+                                    // An answer means the caller's turn is over, also for a service that never marks its end.
+                                    let held_early =
+                                        live.early_replies && (caller_turn_open || caller_turn.waiting());
+                                    caller_turn_open = false;
+                                    uncommitted_caller_audio = EarlyWords::default();
+                                    response_active = true;
+                                    turn_tracker.on_response_started(held_early);
+                                    reply.started(outbound.len());
+                                    if outbound.is_empty() && hold_outbound.is_empty() {
+                                        pacer.reset_burst();
+                                    }
+                                }
+                                DuplexMark::ResponseFinished => {
+                                    response_active = false;
+                                    reply.finished(conversation.is_muted());
+                                    turn_tracker
+                                        .on_response_finished(reply.waits(conversation.is_muted()));
+                                    if let Some(resampler) = downlink_resampler.as_mut() {
+                                        let mut tail = resampler.flush();
+                                        outbound_hpf.process_in_place(&mut tail);
+                                        outbound.extend(tail);
+                                        resampler.reset();
+                                    }
+                                    outbound_hpf.reset();
+                                }
+                            }
+                        }
+                        Ok(DuplexAction::ReplyDropped(usage)) => {
+                            dropped_replies += 1;
+                            dropped_usage += usage;
+                        }
+                        Ok(DuplexAction::GuidanceApplied { .. } | DuplexAction::AgentToolCompleted { .. }) => {}
+                        Ok(DuplexAction::Closed { reason }) => {
+                            break Some(closed(reason.unwrap_or_else(|| SESSION_CLOSED.to_owned())));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => {
+                            break Some(closed("The live voice session ended unexpectedly.".to_owned()));
+                        }
+                    },
                 }
-                Ok(DuplexAction::ReplyDropped(usage)) => {
-                    dropped_replies += 1;
-                    dropped_usage += usage;
+            }
+        };
+
+        drop(uplink_tx);
+        uplink_task.abort();
+        // The caller was still in the middle of a turn: their last words count too.
+        if let Some(text) = caller_turn.take_text() {
+            conversation.caller_said_live(text);
+            uncommitted_caller_audio = EarlyWords::default();
+            turn_tracker.on_user_transcript_committed(response_active || !outbound.is_empty());
+        }
+        caller_turn = CallerTurn::default();
+        let was_mid_reply =
+            response_active || matches!(pending_resume, Some(ResumePrompt::InterruptedReply));
+        let session_reason = match session_failure {
+            Some(error) => {
+                let raw = reconnect::resolve_drop_reason(reason(&error), &mut live.actions).await;
+                let resolved_err = closed(raw);
+                Some(live.failure(&resolved_err))
+            }
+            None => None,
+        };
+        let _ = live
+            .sessions
+            .stop_session(&live.owner_id, &live.session_id)
+            .await;
+        let Some(drop_reason) = session_reason else {
+            let _ = sink.stop_playback();
+            outbound.clear();
+            break 'session None;
+        };
+        if conversation.ended().is_some()
+            || conversation.cancelled()
+            || tokio::time::Instant::now() >= deadline
+        {
+            let _ = sink.stop_playback();
+            outbound.clear();
+            break 'session None;
+        }
+        let Some(plan) = live.reconnect.clone() else {
+            let _ = sink.stop_playback();
+            outbound.clear();
+            break 'session Some(drop_reason);
+        };
+        let (turn_end, allow_setting_retry, minimal_setup) = match policy.on_drop(
+            &drop_reason,
+            session_healthy,
+            session_started_at.elapsed(),
+            "calls.voice",
+            &conversation.call_id,
+        ) {
+            DropDecision::Retry {
+                turn_end,
+                allow_setting_retry,
+                minimal_setup,
+            } => (turn_end, allow_setting_retry, minimal_setup),
+            DropDecision::Stop(final_reason) => {
+                let _ = sink.stop_playback();
+                outbound.clear();
+                break 'session Some(final_reason);
+            }
+        };
+        early_frames = std::mem::take(&mut uncommitted_caller_audio);
+        let hold_cue = (was_mid_reply || turn_tracker.awaiting_reply() || early_frames.voiced)
+            .then(|| {
+                let phrase = reconnect_hold_phrase(&local_hold.voice.language);
+                ReconnectHoldCue {
+                    voice: local_hold.clone(),
+                    phrase,
+                    delay: RECONNECT_HOLD_CUE_DELAY,
+                    silence_since: None,
+                    last_caller_voice: None,
+                    triggered: false,
+                    synth: None,
                 }
-                Ok(DuplexAction::GuidanceApplied { .. } | DuplexAction::AgentToolCompleted { .. }) => {}
-                Ok(DuplexAction::Closed { reason }) => {
-                    break Some(closed(reason.unwrap_or_else(|| SESSION_CLOSED.to_owned())));
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => {
-                    break Some(closed("The live voice session ended unexpectedly.".to_owned()));
+            });
+        let mut pump = CallReconnectPump {
+            conversation: &conversation,
+            frame_rx: &mut frame_rx,
+            early: &mut early_frames,
+            caller_voice: &mut caller_voice,
+            playback: ReconnectPlayback {
+                outbound: &mut outbound,
+                hold_outbound: &mut hold_outbound,
+                pacer: &mut pacer,
+                sink: sink.as_ref(),
+                spoke: &mut spoke,
+                reply: &mut reply,
+                reply_playing: &mut reply_playing,
+                audio_verbose,
+                verbose_tick_counter: &mut verbose_tick_counter,
+                last_downlink_in_hz,
+                tick: &mut tick,
+            },
+            hold_cue,
+            deadline,
+        };
+        let params = ReconnectParams {
+            sessions: &live.sessions,
+            retry_backoffs: &plan.retry_backoffs,
+            budget: None,
+            stagger: reconnect::MID_SESSION_RECONNECT_STAGGER,
+            outer_deadline: Some(deadline),
+            initial_reason: &drop_reason,
+            timeout_reason: None,
+            allow_setting_retry,
+            minimal_setup,
+            log_component: "calls.voice",
+            scope_id: &conversation.call_id,
+        };
+        let owner_id = live.owner_id.clone();
+        let provider_id = live.provider_id.clone();
+        let sessions_ref = Arc::clone(&live.sessions);
+        let early_replies_next = !minimal_setup && live.early_replies;
+        let outcome = reconnect::reconnect_duplex_session(
+            params,
+            || {
+                let instructions =
+                    reconnect_instructions(&plan.instructions, &conversation.live_lines());
+                StartDuplexSessionRequest {
+                    owner_id: owner_id.clone(),
+                    provider_id: provider_id.clone(),
+                    room_session_id: conversation.session_id.clone(),
+                    agent_id: conversation.agent_id.clone(),
+                    voice: plan.voice.clone(),
+                    instructions: Some(instructions),
+                    vault: plan.vault.clone(),
+                    invoker: Arc::new(AskTheCallAgent(Arc::clone(&conversation))),
+                    turn_end,
                 }
             },
+            &mut pump,
+        )
+        .await;
+        match outcome {
+            ReconnectResult::Reconnected(reconnected) => {
+                live = LiveCall {
+                    sessions: sessions_ref,
+                    owner_id,
+                    session_id: reconnected.summary.session_id,
+                    input_rate_hz: reconnected.summary.input_sample_rate_hz,
+                    provider_id,
+                    stand_in: reconnected.summary.endpoint_overridden,
+                    early_replies: early_replies_next,
+                    actions: reconnected.actions,
+                    reconnect: Some(plan),
+                };
+                response_active = false;
+                caller_turn_open = false;
+                if outbound.is_empty() {
+                    reply = ReplyProgress::default();
+                    reply_playing = false;
+                    pacer.reset_burst();
+                    conversation.set_speaking(false, Some(false));
+                }
+                downlink_resampler = None;
+                outbound_hpf.reset();
+                pending_resume = turn_tracker.plan_resume(early_frames.voiced, was_mid_reply);
+                schedule_warm_sink(&mut warm_task, &sink);
+                continue 'session;
+            }
+            ReconnectResult::Failed(final_reason) => {
+                let _ = sink.stop_playback();
+                outbound.clear();
+                break 'session Some(final_reason);
+            }
+            ReconnectResult::Ended => {
+                let _ = sink.stop_playback();
+                outbound.clear();
+                break 'session None;
+            }
         }
     };
 
-    drop(uplink_tx);
-    uplink_task.abort();
     if let Some(task) = warm_task.take() {
         let _ = task.await;
-    }
-    // The caller was still in the middle of a turn: their last words count too.
-    if let Some(text) = caller_turn.take_text() {
-        conversation.caller_said_live(text);
     }
     crate::logging::info_with_fields(
         "calls.voice",
@@ -1123,12 +1447,6 @@ pub async fn run_live_voice(
         interrupted,
     );
 
-    let failure = failure.map(|error| live.failure(&error));
-    let _ = sink.stop_playback();
-    let _ = live
-        .sessions
-        .stop_session(&live.owner_id, &live.session_id)
-        .await;
     let capture = stop_reading(&stop_flag, frame_rx, reader).await;
     conversation.set_speaking(false, Some(false));
     match (failure, capture) {
@@ -1155,6 +1473,293 @@ pub async fn run_live_voice(
         }
         (_, None) => LiveEnd::Ended,
     }
+}
+
+struct ReconnectHoldCue {
+    voice: LocalHoldVoice,
+    phrase: &'static str,
+    delay: std::time::Duration,
+    silence_since: Option<Instant>,
+    last_caller_voice: Option<Instant>,
+    triggered: bool,
+    synth: Option<tokio::task::JoinHandle<Result<Vec<u8>, DaemonError>>>,
+}
+
+impl Drop for ReconnectHoldCue {
+    fn drop(&mut self) {
+        if let Some(task) = self.synth.take() {
+            task.abort();
+        }
+    }
+}
+
+struct CallReconnectPump<'a> {
+    conversation: &'a Arc<AgentConversation>,
+    frame_rx: &'a mut mpsc::Receiver<Vec<u8>>,
+    early: &'a mut EarlyWords,
+    caller_voice: &'a mut BargeInDetector,
+    playback: ReconnectPlayback<'a>,
+    hold_cue: Option<ReconnectHoldCue>,
+    deadline: tokio::time::Instant,
+}
+
+impl CallReconnectPump<'_> {
+    fn maybe_trigger_hold_cue(&mut self) {
+        let Some(cue) = self.hold_cue.as_mut() else {
+            return;
+        };
+        if cue.triggered {
+            return;
+        }
+        if !self.playback.outbound.is_empty()
+            || !self.playback.hold_outbound.is_empty()
+            || self.conversation.is_muted()
+            || cue
+                .last_caller_voice
+                .is_some_and(|at| at.elapsed() < CALLER_HANGOVER)
+        {
+            cue.silence_since = None;
+            return;
+        }
+        let since = *cue.silence_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < cue.delay {
+            return;
+        }
+        cue.triggered = true;
+        let voice = cue.voice.clone();
+        let phrase = cue.phrase;
+        cue.synth = Some(tokio::task::spawn_blocking(move || {
+            let audio = voice
+                .tts
+                .synthesize(&voice.voice_dir, &voice.voice, phrase)?;
+            let mut pcm = if audio.sample_rate_hz == DEFAULT_CALL_SAMPLE_RATE_HZ {
+                audio.pcm
+            } else {
+                let mut resampler =
+                    Pcm16Resampler::new(audio.sample_rate_hz, DEFAULT_CALL_SAMPLE_RATE_HZ);
+                resampler.process(&audio.pcm)
+            };
+            let mut hpf = TelephonyHighPass::new(DEFAULT_CALL_SAMPLE_RATE_HZ);
+            hpf.process_in_place(&mut pcm);
+            Ok(pcm)
+        }));
+    }
+}
+
+impl ReconnectPump for CallReconnectPump<'_> {
+    fn is_ended(&self) -> bool {
+        self.conversation.ended().is_some()
+            || self.conversation.cancelled()
+            || tokio::time::Instant::now() >= self.deadline
+    }
+
+    fn run_until_ended(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                if self.is_ended() {
+                    return;
+                }
+                let has_synth = self
+                    .hold_cue
+                    .as_ref()
+                    .is_some_and(|cue| cue.synth.is_some());
+                tokio::select! {
+                    frame = self.frame_rx.recv() => {
+                        let Some(frame) = frame else { return };
+                        let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
+                        if voiced {
+                            if let Some(cue) = self.hold_cue.as_mut() {
+                                cue.last_caller_voice = Some(Instant::now());
+                                cue.silence_since = None;
+                            }
+                        }
+                        self.conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
+                        self.caller_voice.feed_pcm(&frame);
+                        self.conversation.caller_sound(&frame, voiced);
+                        self.early.hear(frame, voiced);
+                    }
+                    synth_res = async {
+                        self.hold_cue
+                            .as_mut()
+                            .expect("guarded by has_synth")
+                            .synth
+                            .as_mut()
+                            .expect("guarded by has_synth")
+                            .await
+                    }, if has_synth => {
+                        let (phrase, language) = {
+                            let cue = self.hold_cue.as_mut().expect("guarded by has_synth");
+                            cue.synth = None;
+                            (cue.phrase, cue.voice.voice.language.clone())
+                        };
+                        match synth_res {
+                            Ok(Ok(pcm)) if !pcm.is_empty() && !self.conversation.is_muted() => {
+                                crate::logging::info_with_fields(
+                                    "calls.voice",
+                                    "played local reconnect hold phrase",
+                                    serde_json::json!({
+                                        "call_id": self.conversation.call_id,
+                                        "phrase": phrase,
+                                        "language": language,
+                                        "pcm_bytes": pcm.len(),
+                                    }),
+                                );
+                                self.playback.hold_outbound.extend(pcm);
+                                if !self.playback.pump(self.conversation) {
+                                    return;
+                                }
+                            }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(error)) => {
+                                crate::logging::warn_with_fields(
+                                    "calls.voice",
+                                    "local reconnect hold phrase unavailable",
+                                    serde_json::json!({
+                                        "call_id": self.conversation.call_id,
+                                        "phrase": phrase,
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                            }
+                            Err(error) => {
+                                crate::logging::warn_with_fields(
+                                    "calls.voice",
+                                    "local reconnect hold phrase task failed",
+                                    serde_json::json!({
+                                        "call_id": self.conversation.call_id,
+                                        "phrase": phrase,
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    _ = self.playback.tick.tick() => {
+                        if !self.playback.pump(self.conversation) {
+                            return;
+                        }
+                        self.maybe_trigger_hold_cue();
+                    }
+                }
+            }
+        })
+    }
+}
+
+struct ReconnectPlayback<'a> {
+    outbound: &'a mut VecDeque<u8>,
+    hold_outbound: &'a mut VecDeque<u8>,
+    pacer: &'a mut PlaybackPacer,
+    sink: &'a dyn CallAudioSink,
+    spoke: &'a mut bool,
+    reply: &'a mut ReplyProgress,
+    reply_playing: &'a mut bool,
+    audio_verbose: bool,
+    verbose_tick_counter: &'a mut u64,
+    last_downlink_in_hz: u32,
+    tick: &'a mut tokio::time::Interval,
+}
+
+impl ReconnectPlayback<'_> {
+    fn pump(&mut self, conversation: &AgentConversation) -> bool {
+        if !self.outbound.is_empty()
+            && !write_due_playback(
+                self.outbound,
+                self.pacer,
+                self.sink,
+                conversation,
+                self.spoke,
+                self.reply,
+                self.reply_playing,
+                self.audio_verbose,
+                self.verbose_tick_counter,
+                self.last_downlink_in_hz,
+            )
+        {
+            return false;
+        }
+        if conversation.is_muted() {
+            self.hold_outbound.clear();
+        }
+        if self.outbound.is_empty()
+            && !self.hold_outbound.is_empty()
+            && !drain_hold_outbound(
+                self.hold_outbound,
+                self.pacer,
+                self.sink,
+                conversation,
+                self.spoke,
+            )
+        {
+            return false;
+        }
+        let waits = self.reply.waits(conversation.is_muted());
+        if *self.reply_playing && (waits || self.outbound.is_empty()) {
+            *self.reply_playing = false;
+            let _ = self.sink.finish_turn_playback();
+            conversation.time(|timer| timer.reply_finished());
+        }
+        let talks = (!waits && !self.outbound.is_empty())
+            || (!conversation.is_muted() && !self.hold_outbound.is_empty());
+        conversation.set_speaking(talks, None);
+        true
+    }
+}
+
+fn drain_hold_outbound(
+    hold_outbound: &mut VecDeque<u8>,
+    pacer: &mut PlaybackPacer,
+    sink: &dyn CallAudioSink,
+    conversation: &AgentConversation,
+    spoke: &mut bool,
+) -> bool {
+    let due = pacer.frames_due(Instant::now());
+    for _ in 0..due {
+        if conversation.is_muted() {
+            hold_outbound.clear();
+            break;
+        }
+        if hold_outbound.is_empty() {
+            break;
+        }
+        let len = VAD_FRAME_BYTES.min(hold_outbound.len());
+        let frame: Vec<u8> = hold_outbound.drain(..len).collect();
+        conversation.set_speaking(true, None);
+        if sink.write_16khz_pcm(&frame).is_err() {
+            return false;
+        }
+        pacer.record_frame_written();
+        *spoke = true;
+    }
+    if hold_outbound.is_empty() && !conversation.is_muted() {
+        let _ = sink.finish_turn_playback();
+    }
+    true
+}
+
+fn reconnect_instructions(base: &str, lines: &[crate::local::CallTranscriptLine]) -> String {
+    use crate::local::CallTranscriptSpeaker;
+    let turns: Vec<TranscriptTurn> = lines
+        .iter()
+        .filter(|line| line.is_final)
+        .filter_map(|line| {
+            let role = match line.speaker {
+                CallTranscriptSpeaker::Caller => "Caller",
+                CallTranscriptSpeaker::Agent => "Assistant",
+                CallTranscriptSpeaker::PersonInstruction | CallTranscriptSpeaker::Note => {
+                    return None
+                }
+            };
+            let text = line.text.trim();
+            (!text.is_empty()).then(|| TranscriptTurn {
+                role,
+                text: text.to_owned(),
+            })
+        })
+        .collect();
+    reconnect::build_reconnect_instructions(base, "call", &turns, None)
 }
 
 fn millis(duration: std::time::Duration) -> u64 {
@@ -1465,6 +2070,7 @@ fn is_person_facing_reason(reason: &str) -> bool {
         || trimmed.starts_with("OpenAI refused the saved API key.")
         || trimmed.starts_with("OpenAI is limiting requests from this account.")
         || trimmed.starts_with("This OpenAI account cannot use the live voice model.")
+        || trimmed.starts_with("OpenAI rejected a session setting")
         || trimmed.starts_with("OpenAI ended the live voice:")
         || trimmed.starts_with("The speech service rejected the API key.")
         || trimmed.starts_with("The speech service refused the call:")
@@ -1493,67 +2099,6 @@ fn ensure_sentence_punct(text: &str) -> String {
     } else {
         format!("{trimmed}.")
     }
-}
-
-fn is_actionable_account_reason(reason: &str) -> bool {
-    let trimmed = reason.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    for forbidden in [
-        "kernel",
-        "duplex speech",
-        "voice_duplex",
-        "runtime events",
-        "bounded recovery",
-        "ws://",
-        "wss://",
-    ] {
-        if lower.contains(forbidden) {
-            return false;
-        }
-    }
-    trimmed.starts_with("Your OpenAI account has no API credit.")
-        || trimmed.starts_with("OpenAI refused the saved API key.")
-        || trimmed.starts_with("OpenAI is limiting requests from this account.")
-        || trimmed.starts_with("This OpenAI account cannot use the live voice model.")
-        || trimmed.starts_with("The speech service rejected the API key.")
-        || trimmed.starts_with("The speech service refused the call:")
-        || trimmed.starts_with("The speech service API key")
-        || trimmed.starts_with("Could not read the voice service API key from the Vault.")
-        || trimmed.contains("Settings → Voice")
-        || trimmed.contains("Settings -> Voice")
-}
-
-/// True when a live-voice start error looks transient (network/connect/TLS/WS/opening timeout)
-/// and is worth a short bounded retry before falling back to the phone's local voice.
-/// Account, credit, key, vault, and model-configuration refusals never retry.
-pub fn is_retryable_start_error(reason: &str) -> bool {
-    if is_actionable_account_reason(reason) {
-        return false;
-    }
-    let lower = reason.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    for non_retryable in [
-        "vault",
-        "no key",
-        "no api key",
-        "not configured",
-        "unsupported",
-        "invalid api key",
-        "insufficient_quota",
-        "no api credit",
-        "refused the saved api key",
-        "rejected the api key",
-    ] {
-        if lower.contains(non_retryable) {
-            return false;
-        }
-    }
-    true
 }
 
 /// Person-facing note when live voice could not start before the call began.

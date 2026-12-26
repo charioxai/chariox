@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-10 first-visit bytes: a web font travels as the glyphs the page can show, not as the whole face. Decoded, subset
 // and encoded again by HarfBuzz and the WOFF2 codec in wasm (apps/kernel/vendor/font-subset).
 import { createHash } from 'node:crypto';
@@ -9,6 +11,12 @@ const BROTLI_QUALITY = 9, IDLE_MS = 20_000, KEPT_FACES = 32;
 // What any page may show after it loads, whatever the text it started with: ASCII, the no-break space, typographic
 // punctuation, the euro sign and the trade mark sign.
 const STANDARD_RANGES = [[0x20, 0x7e], [0xa0, 0xa0], [0x2010, 0x2027], [0x2030, 0x203a], [0x20ac, 0x20ac], [0x2122, 0x2122]];
+const isStandardCodePoint = code => (code >= 0x20 && code <= 0x7e) || code === 0x09 || code === 0x0a || code === 0x0d || STANDARD_RANGES.some(([first, last]) => code >= first && code <= last);
+export function needsFontGlyphs(text) {
+  if (typeof text !== 'string') return false;
+  for (const char of text) if (!isStandardCodePoint(char.codePointAt(0))) return true;
+  return false;
+}
 // The letters later text will bring: a script the page really uses (this many distinct letters in one 128-code-point
 // block, fewer for Latin-1 and Latin Extended-A, whose accents any language of the page may add) keeps its whole block;
 // a stray character keeps itself only. Ideographs (the large blocks from U+3000) always keep themselves only.

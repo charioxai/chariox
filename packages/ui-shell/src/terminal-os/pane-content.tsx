@@ -6,7 +6,7 @@ import { ShellLink, KioskLinkContext } from "./shell-link.js"
 import { createContext, createElement, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { closingMarkup } from "../markdown/markdown-math.js"
 import { cachedMath, mathKey, requestMath } from "../markdown/math-render.js"
-import { settleStreamingMarkdown } from "./streaming-markdown.js"
+import { findStableMarkdownSplit, hasMarkdownRefDef, settleStreamingMarkdown } from "./streaming-markdown.js"
 import type { Env, MarkdownIt, Token } from "markdown-it"
 import { useMarkdownLibrary } from "./markdown-library-chunk.js"
 import { PaneClipboardContext } from "./pane-clipboard.js"
@@ -67,12 +67,109 @@ const MarkdownSource = memo(function MarkdownSource({ text, loading }: { readonl
   return <div className="ap-md" data-markdown-pending={loading ? "" : undefined}>{text.split(/\n{2,}/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}</div>
 })
 
-const ParsedMarkdown = memo(function ParsedMarkdown({ markdown, text }: { readonly markdown: MarkdownIt; readonly text: string }) {
-  const streaming = useContext(PaneStreamingContext)
-  const blocks = useMemo(() => markdownBlocks(markdown, fenceVisualizeLines(fenceRawSvg(withoutDirectiveMarks(streaming ? settleStreamingMarkdown(text) : text), streaming), streaming)), [markdown, text, streaming])
+function prepareMarkdownText(text: string, streaming: boolean): string {
+  return fenceVisualizeLines(fenceRawSvg(withoutDirectiveMarks(streaming ? settleStreamingMarkdown(text) : text), streaming), streaming)
+}
+
+interface StreamingMarkdownCache {
+  readonly markdown: MarkdownIt
+  readonly prefix: string
+  readonly prefixBlocks: readonly MarkdownBlockProps[]
+  readonly prefixImages: ReadonlySet<string>
+  readonly hasRef: boolean
+}
+
+function mergeImageSets(a: ReadonlySet<string>, b: ReadonlySet<string>): { readonly set: ReadonlySet<string>; readonly key: string } {
+  if (b.size === 0) return { set: a, key: a.size > 0 ? [...a].join("\0") : "" }
+  if (a.size === 0) return { set: b, key: [...b].join("\0") }
+  const merged = new Set(a)
+  for (const item of b) merged.add(item)
+  return { set: merged, key: [...merged].join("\0") }
+}
+
+/** Pure full-document markdown block parser (used directly by non-streaming renders and streaming equivalence checks). */
+export function parseMarkdownBlocksFull(markdown: MarkdownIt, text: string, streaming: boolean): readonly MarkdownBlockProps[] {
+  return markdownBlocks(markdown, prepareMarkdownText(text, streaming))
+}
+
+export function renderMarkdownBlocksView(blocks: readonly MarkdownBlockProps[], streaming: boolean): ReactNode {
   // A stopped answer's mark follows its last line of text; one that ends in code, a table or a quote takes it on a line of its own.
   const endsInText = ["paragraph_open", "heading_open", "bullet_list_open", "ordered_list_open"].includes(blocks.at(-1)?.tokens[0]?.type ?? "paragraph_open")
   return <div className={`ap-md${endsInText ? "" : " ap-ends-block"}`}>{blocks.map((block, index) => <MarkdownBlock key={index} streaming={streaming} writing={streaming && index === blocks.length - 1} {...block} />)}</div>
+}
+
+const ParsedMarkdown = memo(function ParsedMarkdown({ markdown, text }: { readonly markdown: MarkdownIt; readonly text: string }) {
+  const streaming = useContext(PaneStreamingContext)
+  const streamCacheRef = useRef<StreamingMarkdownCache | null>(null)
+  const blocks = useMemo(() => {
+    if (!streaming) {
+      streamCacheRef.current = null
+      return markdownBlocks(markdown, prepareMarkdownText(text, false))
+    }
+    const prev = streamCacheRef.current
+    // Incremental streaming parse (row 2476): keep already-closed blocks parsed and only re-parse the active tail
+    // unless a Markdown link reference definition (`[id]: url`) appears, which could resolve references in earlier blocks.
+    if (prev && prev.markdown === markdown && !prev.hasRef && text.startsWith(prev.prefix)) {
+      const delta = text.slice(prev.prefix.length)
+      if (!hasMarkdownRefDef(delta)) {
+        const splitInDelta = findStableMarkdownSplit(delta)
+        let nextPrefix = prev.prefix
+        let nextPrefixBlocks = prev.prefixBlocks
+        let nextPrefixImages = prev.prefixImages
+        let tailText = delta
+        if (splitInDelta > 0) {
+          const newlyClosed = delta.slice(0, splitInDelta)
+          const added = markdownBlocks(markdown, prepareMarkdownText(newlyClosed, false))
+          const addedImages = added[0]?.shownImages ?? EMPTY_IMAGES
+          nextPrefix = prev.prefix + newlyClosed
+          if (addedImages.size > 0 && nextPrefixImages.size > 0) {
+            const merged = mergeImageSets(nextPrefixImages, addedImages)
+            nextPrefixImages = merged.set
+            nextPrefixBlocks = [...prev.prefixBlocks, ...added].map(b => ({ ...b, shownImages: merged.set, imagesKey: merged.key }))
+          } else if (addedImages.size > 0) {
+            nextPrefixImages = addedImages
+            const key = [...addedImages].join("\0")
+            nextPrefixBlocks = [...prev.prefixBlocks.map(b => ({ ...b, shownImages: addedImages, imagesKey: key })), ...added]
+          } else if (nextPrefixImages.size > 0) {
+            const key = [...nextPrefixImages].join("\0")
+            nextPrefixBlocks = [...prev.prefixBlocks, ...added.map(b => ({ ...b, shownImages: nextPrefixImages, imagesKey: key }))]
+          } else {
+            nextPrefixBlocks = [...prev.prefixBlocks, ...added]
+          }
+          tailText = delta.slice(splitInDelta)
+        }
+        streamCacheRef.current = { markdown, prefix: nextPrefix, prefixBlocks: nextPrefixBlocks, prefixImages: nextPrefixImages, hasRef: false }
+        const tailBlocks = tailText ? markdownBlocks(markdown, prepareMarkdownText(tailText, true)) : []
+        const tailImages = tailBlocks[0]?.shownImages ?? EMPTY_IMAGES
+        if (nextPrefixBlocks.length === 0) return tailBlocks
+        if (tailImages.size === 0 && nextPrefixImages.size === 0) return [...nextPrefixBlocks, ...tailBlocks]
+        const merged = mergeImageSets(nextPrefixImages, tailImages)
+        if (tailImages.size === 0) {
+          return [...nextPrefixBlocks, ...tailBlocks.map(b => ({ ...b, shownImages: merged.set, imagesKey: merged.key }))]
+        }
+        return [...nextPrefixBlocks, ...tailBlocks].map(b => ({ ...b, shownImages: merged.set, imagesKey: merged.key }))
+      }
+    }
+    const hasRef = hasMarkdownRefDef(text)
+    if (!hasRef) {
+      const splitAt = findStableMarkdownSplit(text)
+      if (splitAt > 0) {
+        const prefix = text.slice(0, splitAt)
+        const tail = text.slice(splitAt)
+        const prefixBlocks = markdownBlocks(markdown, prepareMarkdownText(prefix, false))
+        const prefixImages = prefixBlocks[0]?.shownImages ?? EMPTY_IMAGES
+        streamCacheRef.current = { markdown, prefix, prefixBlocks, prefixImages, hasRef: false }
+        const tailBlocks = tail ? markdownBlocks(markdown, prepareMarkdownText(tail, true)) : []
+        const tailImages = tailBlocks[0]?.shownImages ?? EMPTY_IMAGES
+        if (tailImages.size === 0 && prefixImages.size === 0) return [...prefixBlocks, ...tailBlocks]
+        const merged = mergeImageSets(prefixImages, tailImages)
+        return [...prefixBlocks, ...tailBlocks].map(b => ({ ...b, shownImages: merged.set, imagesKey: merged.key }))
+      }
+    }
+    streamCacheRef.current = { markdown, prefix: "", prefixBlocks: [], prefixImages: EMPTY_IMAGES, hasRef }
+    return markdownBlocks(markdown, prepareMarkdownText(text, true))
+  }, [markdown, text, streaming])
+  return renderMarkdownBlocksView(blocks, streaming)
 })
 
 // An agent asked for an inline chart often writes the <svg> element itself rather than a ```svg fence; one starting a line

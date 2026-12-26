@@ -42,7 +42,7 @@ function fakeAudioDriver() {
   }
 }
 
-test("Row 1248: Prompt bar Talk button starts a live voice conversation, renders floating pill with live state/captions/controls across window switches, and ends cleanly", async t => {
+test("Row 1248: Prompt bar Talk button starts a live voice conversation with no pill, shows state on the Talk icon, uses Prompt bar speaker/mic icons, and ends on second press", async t => {
   const audio = fakeAudioDriver()
   const shell = await mount(t, { voiceAudioDriver: audio.driver })
   await act(async () => { shell.kernel.setStatus(connected) })
@@ -55,33 +55,28 @@ test("Row 1248: Prompt bar Talk button starts a live voice conversation, renders
   assert.equal(talkBtn.disabled, false, "Talk button is enabled when a Room agent is focused")
   assert.equal(talkBtn.getAttribute("aria-pressed"), "false")
 
-  // 2. Clicking Talk sends VoiceConversation.start, starts mic capture, and mounts the floating pill.
+  // 2. Clicking Talk sends VoiceConversation.start, starts mic capture, and renders NO floating pill.
   await act(async () => { talkBtn.click() })
   await settle(60)
   assert.equal(shell.kernel.voiceConversations[0]?.op, "start", "clicking Talk dispatches VoiceConversation.start")
   assert.equal(audio.isCapturing(), true, "live voice conversation starts mic uplink")
   assert.equal(talkBtn.getAttribute("aria-pressed"), "true")
+  assert.equal(talkBtn.dataset.voiceState, "listening")
+  assert.equal(shell.doc.querySelector("[data-voice-conversation-pill]"), null, "no floating pill is rendered")
 
-  const pill = () => shell.doc.querySelector<HTMLElement>("[data-voice-conversation-pill]")
-  assert.ok(pill(), "floating voice conversation pill renders while active")
-  assert.equal(pill()!.dataset.voiceState, "listening")
-  assert.match(pill()!.textContent ?? "", /Listening/)
-
-  // 3. Uplink PCM frames stream to the kernel; live captions, state transitions, audio, and barge-in stop_playback drive the pill.
+  // 3. Uplink PCM frames stream to the kernel; state transitions, audio, and barge-in stop_playback drive the Talk icon & downlink.
   await act(async () => { audio.emitMic(new Float32Array(640).fill(0.25), 16_000) })
   await settle(30)
   assert.ok(shell.kernel.voiceConversations.some(cmd => cmd.op === "push_audio"), "mic frames stream as push_audio")
 
   await act(async () => {
     shell.kernel.emitVoiceConversation("voice-1", { kind: "state", state: "speaking" })
-    shell.kernel.emitVoiceConversation("voice-1", { kind: "caption", line: 1, speaker: "person", text: "Check the build." })
-    shell.kernel.emitVoiceConversation("voice-1", { kind: "caption", line: 2, speaker: "voice", text: "The build is green." })
     shell.kernel.emitVoiceConversation("voice-1", { kind: "audio", seq: 1, sample_rate_hz: 24_000, pcm_base64: btoa("\x01\x00\x02\x00") })
   })
   await settle(30)
-  assert.equal(pill()!.dataset.voiceState, "speaking")
-  assert.match(pill()!.querySelector("[data-voice-captions]")?.textContent ?? "", /Check the build\./)
-  assert.match(pill()!.querySelector("[data-voice-captions]")?.textContent ?? "", /The build is green\./)
+  assert.equal(talkBtn.dataset.voiceState, "speaking")
+  assert.equal(talkBtn.dataset.voiceSpeaker, "on")
+  assert.equal(talkBtn.querySelectorAll(".voice-bar").length, 5, "Talk icon keeps five waveform bars without extra text or elements")
   assert.equal(audio.played.length, 1, "downlink audio frame plays")
 
   await act(async () => {
@@ -90,20 +85,34 @@ test("Row 1248: Prompt bar Talk button starts a live voice conversation, renders
   await settle(20)
   assert.equal(audio.downlinkStops, 1, "barge-in stop_playback halts downlink audio")
 
-  // 4. Floating pill stays visible when switching to another window (Voice everywhere).
+  // 3b. While reconnecting, Talk leaves "speaking", shows "Reconnecting", and returns to "listening" once recovered.
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "state", state: "reconnecting" })
+  })
+  await settle(20)
+  assert.equal(talkBtn.dataset.voiceState, "reconnecting")
+  assert.equal(talkBtn.dataset.tooltip, "Reconnecting — press to end")
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "state", state: "listening" })
+  })
+  await settle(20)
+  assert.equal(talkBtn.dataset.voiceState, "listening")
+
+  // 4. Talk stays active when switching to another window (Voice everywhere).
   await shell.click("[data-dock-item='files']")
   await settle(30)
-  assert.ok(pill(), "floating voice conversation pill remains visible across window switches")
+  assert.equal(talkBtn.getAttribute("aria-pressed"), "true", "Talk remains active across window switches")
 
-  // 5. Mic mute & speaker toggle controls work inside the pill.
-  const micMuteBtn = pill()!.querySelector<HTMLButtonElement>("[data-action='voice-conversation-mute']")!
-  const speakerBtn = pill()!.querySelector<HTMLButtonElement>("[data-action='voice-conversation-speaker']")!
-  assert.ok(micMuteBtn && speakerBtn, "pill exposes mic mute and speaker controls")
+  // 5. Prompt bar microphone & speaker icons control mic mute and output mute during Talk.
+  const micMuteBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-microphone']")!
+  const speakerBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")!
+  assert.ok(micMuteBtn && speakerBtn, "Prompt bar exposes mic mute and speaker controls")
 
   const pushesBeforeMute = shell.kernel.voiceConversations.filter(cmd => cmd.op === "push_audio").length
   await act(async () => { micMuteBtn.click() })
   await settle(20)
   assert.equal(micMuteBtn.getAttribute("aria-pressed"), "true")
+  assert.equal(micMuteBtn.dataset.voiceMicMuted, "true")
   await act(async () => { audio.emitMic(new Float32Array(640).fill(0.5), 16_000) })
   await settle(20)
   assert.equal(shell.kernel.voiceConversations.filter(cmd => cmd.op === "push_audio").length, pushesBeforeMute, "muted mic sends no push_audio frames")
@@ -111,19 +120,36 @@ test("Row 1248: Prompt bar Talk button starts a live voice conversation, renders
   await act(async () => { speakerBtn.click() })
   await settle(30)
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "true")
+  assert.equal(talkBtn.dataset.voiceSpeaker, "muted", "Talk icon reflects muted speaker so speaking-while-muted differs from audible speaking")
   assert.ok(shell.kernel.voiceConversations.some(cmd => cmd.op === "set_speaker" && cmd.speaker === false), "speaker toggle dispatches set_speaker(false)")
 
-  // 6. Clicking End tears down the conversation, stops mic uplink, removes the pill, and sends VoiceConversation.end.
-  const endBtn = pill()!.querySelector<HTMLButtonElement>("[data-action='voice-conversation-end']")!
-  await act(async () => { endBtn.click() })
+  // 6. Pressing Talk a second time tears down the conversation, stops mic uplink, and sends VoiceConversation.end.
+  await act(async () => { talkBtn.click() })
   await settle(40)
-  assert.ok(pill() === null, "pill unmounts after ending conversation")
   assert.equal(audio.isCapturing(), false, "mic uplink stopped on end")
-  assert.ok(shell.kernel.voiceConversations.some(cmd => cmd.op === "end" && cmd.conversation_id === "voice-1"), "End sends VoiceConversation.end")
+  assert.ok(shell.kernel.voiceConversations.some(cmd => cmd.op === "end" && cmd.conversation_id === "voice-1"), "second Talk press sends VoiceConversation.end")
   assert.equal(talkBtn.getAttribute("aria-pressed"), "false")
+  assert.equal(talkBtn.dataset.voiceState, undefined)
+
+  // 7. Re-focus the Room, start again, and when the line drops after reconnect gives up, show the actionable message.
+  await shell.openRoom()
+  await settle(40)
+  await act(async () => { talkBtn.click() })
+  await settle(40)
+  const secondId = shell.kernel.voiceConversations.filter(cmd => cmd.op === "start").length
+  await act(async () => {
+    shell.kernel.emitVoiceConversation(`voice-${secondId}`, { kind: "ended", reason: "Live voice connection was interrupted." })
+  })
+  await settle(40)
+  assert.equal(talkBtn.getAttribute("aria-pressed"), "false")
+  assert.equal(talkBtn.dataset.voiceState, undefined)
+  assert.match(
+    shell.doc.querySelector("[data-dictation-problem]")?.textContent ?? "",
+    /The talk ended because the line dropped\. Press Talk to go on\./,
+  )
 })
 
-test("Row 1248 (phone compact): Talk entry works in phone layout and surfaces kernel refusal cleanly", async t => {
+test("Row 1248 (phone compact): Talk entry works in phone layout and surfaces kernel refusal in the one-line prompt banner", async t => {
   const audio = fakeAudioDriver()
   const shell = await mount(t, { compact: true, voiceAudioDriver: audio.driver })
   await act(async () => { shell.kernel.setStatus(connected) })
@@ -133,19 +159,19 @@ test("Row 1248 (phone compact): Talk entry works in phone layout and surfaces ke
   const talkBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")
   assert.ok(talkBtn, "phone prompt bar renders Talk button")
 
-  // Simulate kernel refusing start -> plain-language toast shown, no stuck pill.
+  // Simulate kernel refusing start -> plain-language single-line banner above prompt, no pill.
   const origSend = shell.kernel.send.bind(shell.kernel)
   shell.kernel.send = async <T,>(req: Parameters<typeof origSend>[0]): Promise<T> => {
     if ("VoiceConversation" in req) throw new Error("Voice conversation unavailable right now.")
     return origSend<T>(req)
   }
   await act(async () => { talkBtn.click() })
-  await settle(40)
-  assert.ok(shell.doc.querySelector("[data-voice-conversation-pill]") === null)
-  assert.match(shell.doc.querySelector(".toast")?.textContent ?? "", /Voice conversation unavailable right now\./)
+  await settle(60)
+  assert.equal(shell.doc.querySelector("[data-voice-conversation-pill]"), null)
+  assert.match(shell.doc.querySelector("[data-dictation-problem]")?.textContent ?? "", /Voice conversation unavailable right now\./)
 })
 
-test("Row 1248: step-by-step badge, mic permission error stays captioned, and in-flight start cancelled by unmount ends cleanly", async t => {
+test("Row 1248: step-by-step engine attribute, mic permission error in prompt banner, and in-flight start cancelled by dictation ends cleanly", async t => {
   const failingMicDriver: LiveAudioDriver = {
     startDownlink() { return { playFrame() {}, stop() {} } },
     async startUplink() { throw new Error("Microphone permission denied.") },
@@ -172,19 +198,16 @@ test("Row 1248: step-by-step badge, mic permission error stays captioned, and in
         started_at_unix_ms: 1000,
       },
     })
-    shell.kernel.emitVoiceConversation("voice-1", { kind: "caption", line: 1, speaker: "voice", text: "Captions still work." })
   })
-  await settle(30)
+  await settle(60)
 
-  const pill = shell.doc.querySelector<HTMLElement>("[data-voice-conversation-pill]")!
-  assert.equal(pill.dataset.voiceEngine, "step_by_step")
-  assert.match(pill.querySelector(".voice-pill-mode")?.textContent ?? "", /Step-by-step/)
-  assert.match(pill.querySelector("[data-voice-mic-error]")?.textContent ?? "", /Microphone permission denied\./)
-  assert.match(pill.querySelector("[data-voice-captions]")?.textContent ?? "", /Captions still work\./)
+  assert.equal(shell.doc.querySelector("[data-voice-conversation-pill]"), null, "no floating pill")
+  assert.equal(talkBtn.dataset.voiceEngine, "step_by_step")
+  assert.match(shell.doc.querySelector("[data-dictation-problem]")?.textContent ?? "", /Microphone permission denied\./)
 
   // End the first session, then verify an in-flight start cancelled by starting dictation sends VoiceConversation.end
   // as soon as the kernel's start reply arrives instead of leaking a live voice session.
-  await act(async () => { pill.querySelector<HTMLButtonElement>("[data-action='voice-conversation-end']")!.click() })
+  await act(async () => { talkBtn.click() })
   await settle(30)
 
   let releaseStart!: (value: unknown) => void
@@ -198,6 +221,7 @@ test("Row 1248: step-by-step badge, mic permission error stays captioned, and in
 
   await act(async () => { talkBtn.click() })
   await settle(20)
+  assert.equal(talkBtn.dataset.voiceState, "connecting", "Talk icon shows connecting state while start is in flight")
   // Start dictation while Talk's start() is still awaiting the kernel response.
   await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-microphone']")!.click() })
   await settle(20)
@@ -220,7 +244,7 @@ test("Row 1248: step-by-step badge, mic permission error stays captioned, and in
     })
     await new Promise(resolve => setTimeout(resolve, 40))
   })
-  assert.ok(shell.doc.querySelector("[data-voice-conversation-pill]") === null, "cancelled in-flight start does not mount pill")
+  assert.equal(talkBtn.dataset.voiceState, undefined, "cancelled in-flight start returns Talk icon to idle")
   assert.ok(
     shell.kernel.voiceConversations.some(cmd => cmd.op === "end" && cmd.conversation_id === "voice-late"),
     "late-resolving start after cancellation immediately ends the kernel conversation",
@@ -258,16 +282,14 @@ test("Row 1248: unmuted read-aloud suspends during Talk and resumes automaticall
     shell.kernel.emitVoiceConversation("voice-1", { kind: "ended", reason: "replaced" })
   })
   await settle(30)
-  assert.ok(shell.doc.querySelector("[data-voice-conversation-pill]"), "Talk pill is active")
+  assert.equal(talkBtn.dataset.voiceState, "listening", "Talk icon is active")
   assert.equal(muteBtn.getAttribute("aria-pressed"), "false", "speaker button keeps the person's unmuted choice during Talk")
   assert.ok(playerStops >= 1, "read-aloud playback stopped when Talk started")
 
   // 3. End Talk -> read-aloud automatically resumes with a fresh feed (voice-3) and plays the next reply aloud.
-  await act(async () => {
-    shell.doc.querySelector<HTMLButtonElement>("[data-action='voice-conversation-end']")!.click()
-  })
+  await act(async () => { talkBtn.click() })
   await settle(60)
-  assert.ok(shell.doc.querySelector("[data-voice-conversation-pill]") === null, "Talk pill closed")
+  assert.equal(talkBtn.dataset.voiceState, undefined, "Talk ended")
   const readAlouds = shell.kernel.voiceConversations.filter(c => c.op === "read_aloud")
   assert.equal(readAlouds.length, 2, "ending Talk automatically opens a fresh read_aloud feed for the focused agent")
 
@@ -276,4 +298,108 @@ test("Row 1248: unmuted read-aloud suspends during Talk and resumes automaticall
   })
   await settle(40)
   assert.equal(playedReadAloud.length, 1, "subsequent reply after Talk ends plays aloud without toggling mute")
+})
+
+test("Row 1248: prompt bar speaker icon mutes and unmutes live Talk output while Talk goes on, without altering read-aloud preference", async t => {
+  const audio = fakeAudioDriver()
+  const shell = await mount(t, { voiceAudioDriver: audio.driver })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+  await settle(60)
+
+  const muteBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")!
+  const talkBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")!
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "read-aloud starts muted")
+
+  // Start Talk -> live talk starts with speaker on, so prompt bar speaker reflects unmuted live output.
+  await act(async () => { talkBtn.click() })
+  await settle(60)
+  assert.equal(talkBtn.dataset.voiceState, "listening", "Talk is active")
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "false", "prompt speaker reflects live Talk speaker=true")
+
+  // Play one live audio frame.
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "audio", seq: 1, sample_rate_hz: 24_000, pcm_base64: btoa("\x01\x00\x02\x00") })
+  })
+  assert.equal(audio.played.length, 1, "live audio plays while speaker is on")
+
+  // Click the prompt bar speaker icon -> mutes live Talk output immediately, Talk keeps going.
+  await act(async () => { muteBtn.click() })
+  await settle(40)
+  assert.ok(
+    shell.kernel.voiceConversations.some(c => c.op === "set_speaker" && c.speaker === false),
+    "prompt bar speaker icon sends set_speaker(false) for active Talk",
+  )
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "prompt speaker shows muted during Talk")
+  assert.ok(audio.downlinkStops >= 1, "live downlink stops immediately on mute")
+  assert.equal(talkBtn.dataset.voiceState, "listening", "Talk stays active while output is muted")
+
+  // Incoming audio while muted is dropped.
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "audio", seq: 2, sample_rate_hz: 24_000, pcm_base64: btoa("\x01\x00\x02\x00") })
+  })
+  assert.equal(audio.played.length, 1, "audio dropped while live Talk speaker is muted")
+
+  // Click prompt bar speaker icon again -> unmutes live Talk output.
+  await act(async () => { muteBtn.click() })
+  await settle(40)
+  assert.ok(
+    shell.kernel.voiceConversations.some(c => c.op === "set_speaker" && c.speaker === true),
+    "prompt bar speaker icon sends set_speaker(true) for active Talk",
+  )
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "false", "prompt speaker shows unmuted again")
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "audio", seq: 3, sample_rate_hz: 24_000, pcm_base64: btoa("\x01\x00\x02\x00") })
+  })
+  assert.equal(audio.played.length, 2, "live audio resumes after unmuting via prompt bar speaker icon")
+
+  // End Talk -> prompt bar speaker returns to stored read-aloud preference (still muted) and does not start read_aloud.
+  await act(async () => { talkBtn.click() })
+  await settle(60)
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "read-aloud preference remained muted after Talk ended")
+  assert.equal(shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length, 0, "no spurious read_aloud started")
+})
+
+test("folded phone prompt during Talk shows live Talk state and End button without blocking folding, and End stops the microphone", async t => {
+  const audio = fakeAudioDriver()
+  const shell = await mount(t, { compact: true, voiceAudioDriver: audio.driver })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+  await settle(60)
+
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const talkBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")!
+  await act(async () => { talkBtn.click() })
+  await settle(60)
+  assert.equal(audio.isCapturing(), true, "mic capturing while Talk runs")
+  assert.equal(talkBtn.dataset.voiceState, "listening")
+
+  // Folding the prompt bar stays allowed while Talk is running.
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='hide-prompt']")!.click() })
+  await settle(40)
+  assert.equal(bar.getAttribute("data-phone-folded"), "true", "folding is not blocked during Talk")
+  assert.ok(shell.doc.querySelector("[data-action='show-prompt']"), "Show prompt remains in the folded bar")
+
+  const foldedEnd = shell.doc.querySelector<HTMLButtonElement>("[data-action='end-voice-conversation']")
+  assert.ok(foldedEnd, "folded bar renders Talk state and End button while Talk runs")
+  assert.equal(foldedEnd.dataset.voiceState, "listening")
+  assert.match(foldedEnd.textContent ?? "", /Listening/)
+  assert.match(foldedEnd.textContent ?? "", /End/)
+
+  // Live state updates (e.g. speaking) reflect on the folded button.
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "state", state: "speaking" })
+  })
+  await settle(30)
+  assert.equal(foldedEnd.dataset.voiceState, "speaking")
+  assert.match(foldedEnd.textContent ?? "", /Speaking/)
+
+  // Clicking End on the folded bar stops the microphone and ends Talk while staying folded.
+  await act(async () => { foldedEnd.click() })
+  await settle(60)
+  assert.equal(audio.isCapturing(), false, "End on folded bar stops mic capture")
+  assert.ok(shell.kernel.voiceConversations.some(cmd => cmd.op === "end"), "End dispatches VoiceConversation.end")
+  assert.equal(shell.doc.querySelector("[data-action='end-voice-conversation']"), null, "folded Talk button disappears once Talk ends")
+  assert.equal(bar.getAttribute("data-phone-folded"), "true", "prompt bar stays folded after ending Talk")
 })

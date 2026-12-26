@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MD-DISPLAY-02/04: exact work cannot block input or commit an overtaken source.
 import test from 'node:test';import assert from 'node:assert/strict';import {NativeRefiner} from './kernel-browser-refiner.mjs';
 import {PixelWorker} from './kernel-browser-pixel-worker.mjs';
@@ -21,28 +23,44 @@ test('MD-DISPLAY native read is asynchronous, bounded and invalidated before com
 test('MD-DISPLAY native verification errors follow awaited failure path',async()=>{const r=new NativeRefiner(async()=>{throw Error('fixture')},{quietMs:80,now:()=>200,pixels:{async close(){}}});r.request(binding,0,()=>true);await r.active;assert.throws(()=>r.request(binding,0,()=>true),/verification failed/);await r.close()});
 test('MD-DISPLAY close waits for owned verification and never publishes its result',async()=>{let release,closed=false;const r=new NativeRefiner(()=>new Promise(ok=>release=ok),{quietMs:80,now:()=>200,pixels:{async run(){return {}},async close(){closed=true}}});r.request(binding,0,()=>true);const closing=r.close();await Promise.resolve();assert.equal(closed,false);release({data_base64:'x'});await closing;assert.equal(closed,true);assert.equal(r.latest,null)});
 
-test('MD-DISPLAY unchanged JPEG serial still rechecks fine PNG detail at deadline/input epoch',async()=>{
+test('MD-DISPLAY a resting non-native binding refines once and wakes only on serial, input epoch, crop or source change',async()=>{
  let now=200,value=1,reads=0;
- const source={},initial={...binding,source};
+ const source={},initial={...binding,source,native:false,cropRevision:0};
  const r=new NativeRefiner(async()=>{reads++;return{data_base64:String(value)}},{quietMs:80,now:()=>now,pixels:{run:async(_op,{data})=>({pixels:Buffer.from(data)}),close:async()=>{}}});
  try{
-  r.request(initial,0,()=>true);await r.active;assert.equal(r.latest.pixels.pixels.toString(),'1');
-  value=2;now=451;r.request(initial,0,()=>true);await r.active;
+  r.request(initial,0,()=>true);await r.active;assert.equal(reads,1);assert.equal(r.latest.pixels.pixels.toString(),'1');
+  // Resting for 10 seconds with unchanged binding must not capture again on a clock.
+  for(const t of [451,1000,5000,10000]){
+   now=t;
+   const exact=r.request(initial,0,()=>true);
+   assert.equal(r.active,null,'resting non-native binding must not restart exact capture on a clock');
+   assert.equal(exact?.pixels?.pixels.toString(),'1');
+  }
+  assert.equal(reads,1,'resting page runs exact capture once, never on a periodic timer');
+  // A press/scroll (input epoch change) wakes a fresh exact capture once quiet.
+  value=2;r.request({...initial,epoch:2},now-80,()=>true);await r.active;
   assert.equal(reads,2);assert.equal(r.latest.pixels.pixels.toString(),'2');
-  value=3;r.request({...initial,epoch:2},0,()=>true);await r.active;
-  assert.equal(r.latest.pixels.pixels.toString(),'3');
-  r.request({...initial,source:{}},0,()=>true);assert.equal(r.latest,null,'same serial on a different source cannot reuse exact pixels');await r.active;
+  // A visual change (serial change) wakes a fresh exact capture once quiet.
+  value=3;r.request({...initial,epoch:2,serial:2},now-80,()=>true);await r.active;
+  assert.equal(reads,3);assert.equal(r.latest.pixels.pixels.toString(),'3');
+  // An in-place scroll/crop move (cropRevision change) wakes a fresh exact capture once quiet.
+  value=4;r.request({...initial,epoch:2,serial:2,cropRevision:1},now-80,()=>true);await r.active;
+  assert.equal(reads,4);assert.equal(r.latest.pixels.pixels.toString(),'4');
+  // A new source (e.g. resize or leaving fullscreen) invalidates immediately and captures once quiet.
+  value=5;assert.equal(r.request({...initial,epoch:2,serial:2,cropRevision:1,source:{}},now-80,()=>true),null,'same serial on a different source cannot reuse exact pixels');
+  await r.active;assert.equal(reads,5);assert.equal(r.latest.pixels.pixels.toString(),'5');
  }finally{await r.close()}
 });
 
-test('MD-DISPLAY cached repair RGB avoids tile re-encoding but never skips deadline capture',async()=>{
+test('MD-DISPLAY cached repair RGB avoids tile re-encoding across invalidated bindings with identical pixels',async()=>{
  let now=200,reads=0,preparations=0,value=1;
  const r=new NativeRefiner(async()=>{reads++;return{data_base64:'png'}},{quietMs:80,now:()=>now,prepareTiles:true,pixels:{
   async run(kind){if(kind==='decode')return{width:1,height:1,pixels:Buffer.from([value,2,3,255])};preparations++;return['prepared-'+value]},async close(){}}});
  try{
-  r.request(binding,0,()=>true);await r.active;assert.equal(preparations,1);
-  now=451;r.request(binding,0,()=>true);await r.active;assert.equal(reads,2);assert.equal(preparations,1);
-  value=2;now=702;r.request(binding,0,()=>true);await r.active;assert.equal(reads,3);assert.equal(preparations,2);
+  r.request(binding,0,()=>true);await r.active;assert.equal(reads,1);assert.equal(preparations,1);
+  // Input epoch change re-captures, but identical RGB reuses prepared tiles.
+  now=451;r.request({...binding,epoch:2},0,()=>true);await r.active;assert.equal(reads,2);assert.equal(preparations,1);
+  value=2;now=702;r.request({...binding,epoch:3},0,()=>true);await r.active;assert.equal(reads,3);assert.equal(preparations,2);
  }finally{await r.close()}
 });
 
@@ -71,7 +89,7 @@ test('MP-08/MP-10 exact capture waits through a normal typing cadence',async()=>
  try{for(let at=100;at<=1000;at+=100){now=at;r.request({...binding,epoch:at},at,()=>true)}assert.equal(reads,0);now=1299;r.request({...binding,epoch:1000},1000,()=>true);assert.equal(reads,0);now=1300;r.request({...binding,epoch:1000},1000,()=>true);await r.active;assert.equal(reads,1)}finally{await r.close()}
 });
 
-test('MP-08/MP-11 native exact byte serial settles once; lossy fallback still verifies hidden changes',async()=>{
+test('MP-08/MP-11 native and non-native bindings settle once while resting and re-capture on change',async()=>{
  let now=300,captures=0,pixel='one';
  const r=new NativeRefiner(async()=>({data_base64:pixel}),{now:()=>now,pixels:{run:async(op,{data})=>({pixels:Buffer.from(data),width:1,height:1}),close:async()=>{}}});
  const binding={source:{},document:'d',policy:{},epoch:0,serial:1,native:true};
@@ -81,8 +99,11 @@ test('MP-08/MP-11 native exact byte serial settles once; lossy fallback still ve
   now=3000;r.request(binding,0,()=>true);await r.active;assert.equal(captures,1,'native exact bytes and serial already attest this unchanged source');
   r.request({...binding,serial:2},0,()=>true);await r.active;assert.equal(captures,2);
   const fallback={...binding,native:false};r.request(fallback,0,()=>true);await r.active;
-  pixel='hidden RGB';now+=300;r.request(fallback,0,()=>true);await r.active;
-  assert.equal(captures,4);assert.equal(r.latest.pixels.pixels.toString(),'hidden RGB','same lossy serial cannot suppress exact deadline verification');
+  assert.equal(captures,3);
+  pixel='resting';now+=3000;r.request(fallback,0,()=>true);assert.equal(r.active,null,'resting non-native binding must not poll on a clock');
+  assert.equal(captures,3);
+  pixel='changed';r.request({...fallback,serial:3},now-300,()=>true);await r.active;
+  assert.equal(captures,4);assert.equal(r.latest.pixels.pixels.toString(),'changed','new serial still refines to exact pixels');
  }finally{await r.close()}
 });
 

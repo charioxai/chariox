@@ -749,18 +749,197 @@ async fn a_broken_voice_ends_the_agents_call() {
         .agent_answers("+491701234567", "Take a message.", None)
         .await;
     phone.caller_starts(&conversation).await;
+
+    let wait_failed_count = |expected: usize| {
+        let tts = phone.voice.tts.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while tts.failed_calls.lock().unwrap().len() < expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {expected} failed TTS attempts, saw {:?}",
+                    tts.failed_calls.lock().unwrap()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+
+    // 1. Transient TTS outage mid-reply: Sentence 1 plays, then TTS breaks before Sentence 2.
+    //    The call stays up across multiple retries, Sentences 2 & 3 are kept in order and spoken
+    //    once voice recovers, and Sentence 1 is never spoken twice.
+    let hold_first = phone.voice.tts.hold("First sentence before outage.");
+    let multi_turn = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move {
+            conversation
+                .speak(
+                    "First sentence before outage. Second sentence kept during outage. Third sentence after recovery.",
+                    true,
+                )
+                .await
+        })
+    };
+    let wait_first_started = Instant::now() + Duration::from_secs(5);
+    while !phone
+        .voice
+        .tts
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s == "First sentence before outage.")
+    {
+        assert!(
+            Instant::now() < wait_first_started,
+            "first sentence did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Break TTS transiently before releasing sentence 1 so sentence 2 fails synthesis.
     phone
         .voice
         .tts
         .broken
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(hold_first);
 
+    // Wait through 3+ failed retry attempts on sentence 2 (proving no arbitrary 3-clip hangup).
+    wait_failed_count(3).await;
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::Active,
+        "transient TTS outage must keep the active call open across retries"
+    );
+
+    // Restore voice: sentence 2 and sentence 3 must be spoken in order without repeating sentence 1.
+    phone
+        .voice
+        .tts
+        .broken
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    phone.until_spoken("Third sentence after recovery.").await;
+    phone.until_quiet(&conversation).await;
+    let spoken = phone.voice.tts.calls.lock().unwrap().clone();
+    let s1_count = spoken
+        .iter()
+        .filter(|s| s.as_str() == "First sentence before outage.")
+        .count();
+    let s2_count = spoken
+        .iter()
+        .filter(|s| s.as_str() == "Second sentence kept during outage.")
+        .count();
+    let s3_count = spoken
+        .iter()
+        .filter(|s| s.as_str() == "Third sentence after recovery.")
+        .count();
+    assert_eq!(s1_count, 1, "sentence 1 must never be repeated: {spoken:?}");
+    assert_eq!(
+        s2_count, 1,
+        "sentence 2 must be kept and spoken once: {spoken:?}"
+    );
+    assert_eq!(
+        s3_count, 1,
+        "sentence 3 must be kept and spoken once: {spoken:?}"
+    );
+    phone.voice.caller_says("Got all three sentences.");
+    assert_eq!(
+        multi_turn.await.unwrap().0,
+        Heard::Reply("Got all three sentences.".into())
+    );
+
+    // 2. A caller who speaks during a transient TTS outage interrupts the waiting sentences and
+    //    their speech still reaches the agent.
+    phone
+        .voice
+        .tts
+        .broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed_before_barge = phone.voice.tts.failed_calls.lock().unwrap().len();
+    let barge_turn = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move {
+            conversation
+                .speak("Waiting sentence that caller interrupts.", true)
+                .await
+        })
+    };
+    wait_failed_count(failed_before_barge + 1).await;
+    phone.voice.caller_says("Hold on, I can hear you now.");
+    assert_eq!(
+        barge_turn.await.unwrap().0,
+        Heard::Interrupted("Hold on, I can hear you now.".into()),
+        "caller speech during transient TTS outage must interrupt and reach the agent"
+    );
+    phone
+        .voice
+        .tts
+        .broken
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 3. An unrecoverable voice error (no voice can come back, retryable=false) ends the call
+    //    immediately with a clear reason.
+    phone
+        .voice
+        .tts
+        .permanent_broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let pcm_before_broken = phone.voice.sink.pcm_bytes().len();
     let (heard, _) = conversation.speak("Can I take a message?", true).await;
-
     assert_eq!(heard, Heard::Ended(ConversationEnd::CallEnded));
+    assert_eq!(
+        phone.voice.sink.pcm_bytes().len(),
+        pcm_before_broken,
+        "no broken audio played before ending the call"
+    );
     phone
         .assert_voice_stopped(&call_id, &modem_call, &conversation)
         .await;
+}
+
+#[tokio::test]
+async fn hangup_works_immediately_while_cascade_voice_is_retrying() {
+    let phone = Phone::new("calls-agent-hangup-during-retry").await;
+    let (call_id, modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+
+    phone
+        .voice
+        .tts
+        .broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let waiting = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("First. Second.", true).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while phone.voice.tts.failed_calls.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "expected retry attempts");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let hangup_at = Instant::now();
+    let ended = phone.service.hangup(&call_id, person()).await.unwrap();
+    assert_eq!(
+        waiting.await.unwrap().0,
+        Heard::Ended(ConversationEnd::CallEnded)
+    );
+    assert!(
+        hangup_at.elapsed() < Duration::from_secs(1),
+        "Hang up during fallback voice retry took {:?}",
+        hangup_at.elapsed()
+    );
+    assert_eq!(
+        ended.state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp
+        }
+    );
+    assert!(phone.service.open_call(&call_id).is_none());
+    assert!(!phone.bridge.is_bridged(&modem_call));
+    assert!(conversation.ended().is_some());
 }
 
 #[tokio::test]
@@ -1519,5 +1698,42 @@ async fn row_1981_a_caller_waits_for_the_agent_only_while_no_answer_is_on_its_wa
     assert!(
         !conversation.caller_waits_for_the_agent(),
         "nobody waits for the answer any more"
+    );
+}
+
+#[test]
+fn row2498_sentence_not_said_records_transcript_note_and_delivers_once_to_agent() {
+    let conversation = AgentConversation::new(
+        "call-2498-unsaid".into(),
+        "session-2498".into(),
+        "agent-1".into(),
+        "Answer the call.".into(),
+        Box::new(|| {}),
+    );
+    conversation.sentence_not_said("Timed out first.");
+    conversation.sentence_not_said("   ");
+    conversation.sentence_not_said("Empty second.");
+
+    let unsaid = conversation.take_unsaid_sentences();
+    assert_eq!(
+        unsaid,
+        vec!["Timed out first.".to_string(), "Empty second.".to_string()]
+    );
+    assert!(
+        conversation.take_unsaid_sentences().is_empty(),
+        "unsaid sentences are delivered once per speak result"
+    );
+    let notes: Vec<String> = conversation
+        .live_lines()
+        .into_iter()
+        .filter(|line| line.speaker == crate::local::CallTranscriptSpeaker::Note)
+        .map(|line| line.text)
+        .collect();
+    assert_eq!(
+        notes,
+        vec![
+            "Could not speak sentence: Timed out first.".to_string(),
+            "Could not speak sentence: Empty second.".to_string(),
+        ]
     );
 }

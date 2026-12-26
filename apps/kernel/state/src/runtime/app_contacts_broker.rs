@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The person's contacts for an App that holds `capabilities.contacts: "read"`: a search, one contact, and who has an
 //! address or a number. Nothing here changes a contact, and an App gets no note. A refusal never quotes what the App
 //! asked for, which can be a name or a number.
@@ -7,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::app_event_routing_broker::RoutingHostSlot;
+use super::state::person_contacts::{book_missing_error, primary_contact_id, NamesNow};
 use crate::local::{ContactDetails, ContactEmail, ContactPhone};
-use crate::person_contacts::{Person, ShownContacts};
+use crate::person_contacts::Person;
 
 const MOST_PEOPLE: usize = 50;
 const PEOPLE: usize = 20;
@@ -61,7 +64,7 @@ impl From<&Person> for AppPerson {
     fn from(person: &Person) -> Self {
         let details = ContactDetails::from(&person.details);
         Self {
-            id: person.ids[0].clone(),
+            id: primary_contact_id(person).to_owned(),
             name: details.name,
             organization: details.organization,
             other_names: details.aliases,
@@ -105,16 +108,14 @@ impl AppContactsBroker {
                 false,
             ));
         }
-        let contacts = host
-            .state
-            .contacts_for_names()
-            .await
-            .ok_or_else(unavailable)?;
-        answer(&contacts, &request.method, request.params)
+        let names = host.state.names_now().await.ok_or_else(unavailable)?;
+        answer(&names, &request.method, request.params)
     }
 }
 
-fn answer(contacts: &ShownContacts, method: &str, params: Value) -> Result<Value, RemoteError> {
+fn answer(names: &NamesNow, method: &str, params: Value) -> Result<Value, RemoteError> {
+    let contacts = &names.contacts;
+    let missing_error = |missing| refused("UNAVAILABLE", book_missing_error(missing).1, true);
     let people = |found: Vec<&Person>, limit: usize| {
         let people: Vec<AppPerson> = found.into_iter().take(limit).map(AppPerson::from).collect();
         json!({ "people": people })
@@ -123,21 +124,49 @@ fn answer(contacts: &ShownContacts, method: &str, params: Value) -> Result<Value
         "contacts.search" => {
             let Search { query, limit } = read(params)?;
             let limit = limit.unwrap_or(PEOPLE).clamp(1, MOST_PEOPLE);
-            Ok(people(contacts.matching(&query), limit))
+            let found = contacts.matching(&query);
+            if let Some(missing) = names.missing {
+                if query.trim().is_empty() || found.is_empty() {
+                    return Err(missing_error(missing));
+                }
+            }
+            Ok(people(found, limit))
         }
         "contacts.get" => {
             let Get { id } = read(params)?;
-            Ok(json!({ "person": contacts.with_id(&id).map(AppPerson::from) }))
+            let person = contacts.with_id(&id);
+            if person.is_none() {
+                if let Some(missing) = names.missing {
+                    return Err(missing_error(missing));
+                }
+            }
+            Ok(json!({ "person": person.map(AppPerson::from) }))
         }
         "contacts.lookup" => match read(params)? {
             Lookup {
                 email: Some(email),
                 number: None,
-            } => Ok(people(contacts.with_email(&email), MOST_PEOPLE)),
+            } => {
+                let found = contacts.with_email(&email);
+                if found.is_empty() {
+                    if let Some(missing) = names.missing {
+                        return Err(missing_error(missing));
+                    }
+                }
+                Ok(people(found, MOST_PEOPLE))
+            }
             Lookup {
                 email: None,
                 number: Some(number),
-            } => Ok(people(contacts.with_number(&number), MOST_PEOPLE)),
+            } => {
+                let found = contacts.with_number(&number);
+                if found.is_empty() {
+                    if let Some(missing) = names.missing {
+                        return Err(missing_error(missing));
+                    }
+                }
+                Ok(people(found, MOST_PEOPLE))
+            }
             _ => Err(invalid()),
         },
         _ => Err(refused(
@@ -171,6 +200,9 @@ fn refused(code: &str, message: &str, retryable: bool) -> RemoteError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::person_contacts::ShownContacts;
+    use crate::runtime::state::person_contacts::BookMissing;
+    use std::sync::Arc;
 
     /// Made-up contacts only.
     fn contacts() -> ShownContacts {
@@ -204,7 +236,7 @@ mod tests {
 
     #[test]
     fn an_app_finds_people_and_sees_no_note() {
-        let contacts = contacts();
+        let contacts = NamesNow::with_missing(Arc::new(contacts()), None);
         let ask = |method: &str, params: Value| answer(&contacts, method, params);
         assert_eq!(
             names(ask("contacts.search", json!({ "query": "person" }))),
@@ -238,7 +270,7 @@ mod tests {
 
     #[test]
     fn a_refusal_quotes_nothing_and_no_call_changes_a_contact() {
-        let contacts = contacts();
+        let contacts = NamesNow::with_missing(Arc::new(contacts()), None);
         for (method, params) in [
             ("contacts.search", json!({ "query": 5, "Person A": 1 })),
             (
@@ -277,5 +309,58 @@ mod tests {
         assert_eq!(ask(None).await, "CAPABILITY_DENIED");
         // With it, it only waits for the machine to be ready.
         assert_eq!(ask(Some(ContactsAccess::Read)).await, "UNAVAILABLE");
+    }
+
+    #[test]
+    fn an_unreadable_or_unloaded_address_book_is_reported_not_empty() {
+        for missing in [BookMissing::Unreadable, BookMissing::NotLoadedYet] {
+            let state = NamesNow::with_missing(Arc::new(contacts()), Some(missing));
+            assert_eq!(
+                answer(&state, "contacts.search", json!({ "query": "missing" }))
+                    .unwrap_err()
+                    .code,
+                "UNAVAILABLE"
+            );
+            assert_eq!(
+                answer(&state, "contacts.search", json!({ "query": "" }))
+                    .unwrap_err()
+                    .code,
+                "UNAVAILABLE"
+            );
+            assert_eq!(
+                answer(&state, "contacts.get", json!({ "id": "missing" }))
+                    .unwrap_err()
+                    .code,
+                "UNAVAILABLE"
+            );
+            assert_eq!(
+                answer(
+                    &state,
+                    "contacts.lookup",
+                    json!({ "email": "missing@example.org" })
+                )
+                .unwrap_err()
+                .code,
+                "UNAVAILABLE"
+            );
+            assert_eq!(
+                answer(
+                    &state,
+                    "contacts.lookup",
+                    json!({ "number": "+99 100 29999" })
+                )
+                .unwrap_err()
+                .code,
+                "UNAVAILABLE"
+            );
+            assert_eq!(
+                names(answer(
+                    &state,
+                    "contacts.search",
+                    json!({ "query": "Person A" })
+                )),
+                ["Person A"]
+            );
+        }
     }
 }

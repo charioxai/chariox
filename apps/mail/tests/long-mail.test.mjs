@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { MAX_QUOTED_BYTES, composeBodyWithSignatureAndQuote } from '../ui/components/utils.mjs';
@@ -14,8 +16,8 @@ before(async () => { packed = await startPackedMail(); });
 after(() => packed?.stop());
 
 /** Mail's machine gives the email in pieces of 10,000 letters, 20 people and 20 files. */
-async function openLong(t, text, html = '', broken = null, linksListed = false) {
-  const opened = await packed.open(t);
+async function openLong(t, text, html = '', broken = null, linksListed = false, openOptions = {}) {
+  const opened = await packed.open(t, openOptions);
   await opened.page.evaluate(({ text: whole, html: page, people: all, files: allFiles, PIECE: size, broken: from }) => {
     window.broken = from;
     const known = window.answers.mail_read();
@@ -179,3 +181,87 @@ for (const [theme, chosen, host] of [['dark', 'light', ['#f4efe6', '#c9c2b6', '#
     });
   }
 }
+
+// Row 1745: a formatted HTML email grows to the height of its content instead of scrolling in a small fixed box.
+const longNewsletter = Array.from({ length: 80 }, (_, i) =>
+  `<p>Offer ${i + 1}: Long text about offer ${i + 1} that goes on for a while. <a href="https://shop.example.test/offer/${i + 1}">See it</a></p>`
+).join('');
+
+for (const width of [1280, 360]) {
+  test(`a long formatted email grows to its content height without a nested scrollbar or link list (${width} px)`, inChrome, async (t) => {
+    const { mail } = await openLong(t, 'plain fallback', longNewsletter, null, false, { width });
+    const frame = mail.locator('.reader-html-frame');
+    await frame.waitFor({ timeout: 5000 });
+    await mail.waitForFunction(() => {
+      const el = document.querySelector('.reader-html-frame');
+      return Boolean(el && el.getBoundingClientRect().height > 1000);
+    }, null, { timeout: 5000 });
+    const measured = await frame.evaluate((el) => ({
+      height: Math.round(el.getBoundingClientRect().height),
+      linksBarCount: document.querySelectorAll('.reader-links-bar').length,
+    }));
+    const inner = await mail.frameLocator('.reader-html-frame').locator('body').evaluate(() => ({
+      scrollHeight: document.documentElement.scrollHeight,
+      clientHeight: document.documentElement.clientHeight,
+    }));
+    assert.equal(measured.linksBarCount, 0, 'no duplicate link button list below the email');
+    assert.ok(measured.height >= inner.scrollHeight - 2, `iframe height ${measured.height} must fit full content ${inner.scrollHeight}`);
+    assert.ok(inner.scrollHeight <= inner.clientHeight + 2, `email frame must not trap content in an inner scrollbar (${inner.scrollHeight} > ${inner.clientHeight})`);
+  });
+}
+
+test('a formatted email with 100vh/100% height, html padding, body margins and clobbered body name fits without a scrollbar or resize loop', inChrome, async (t) => {
+  const quirky = [
+    '<style>html, body { height: 100%; min-height: 100vh; padding: 24px; } body { display: block; margin: 20px 0; } p { margin: 24px 0; }</style>',
+    '<img name="body"><form name="body"></form><p>Short note.</p>',
+  ].join('');
+  const { mail } = await openLong(t, 'Short note.', quirky, null, false);
+  const frame = mail.locator('.reader-html-frame');
+  await frame.waitFor({ timeout: 5000 });
+  await mail.waitForTimeout(400);
+  const h1 = Math.round((await frame.boundingBox()).height);
+  await mail.waitForTimeout(300);
+  const h2 = Math.round((await frame.boundingBox()).height);
+  const inner = await mail.frameLocator('.reader-html-frame').locator(':root').evaluate((root) => ({
+    scrollHeight: root.scrollHeight,
+    clientHeight: root.clientHeight,
+  }));
+  assert.equal(h2, h1, 'frame height must stabilize without growing forever');
+  assert.ok(h1 < 260, `short quirky email stayed compact (got ${h1}px)`);
+  assert.ok(inner.scrollHeight <= inner.clientHeight + 2, `email frame must include html padding and body margins (${inner.scrollHeight} > ${inner.clientHeight})`);
+});
+
+test('a truncated formatted newsletter grows again when "Show the whole email" loads the rest, and ignores height messages from other frames', inChrome, async (t) => {
+  // Exceed 512 KiB so Mail stops after the initial excerpt and offers "Show the whole email".
+  const hugeHtml = Array.from({ length: 6500 }, (_, i) =>
+    `<p>Offer ${i + 1}: Long text about offer ${i + 1} that goes on for a while. <a href="https://shop.example.test/o/${i + 1}">See it</a></p>`
+  ).join('');
+  const { mail } = await openLong(t, 'plain fallback', hugeHtml, null, false);
+  const more = mail.getByRole('button', { name: /^Show the whole email/ });
+  await more.waitFor({ timeout: 10_000 });
+  const frame = mail.locator('.reader-html-frame');
+  await mail.waitForFunction(() => {
+    const el = document.querySelector('.reader-html-frame');
+    return Boolean(el && el.getBoundingClientRect().height > 1000);
+  }, null, { timeout: 5000 });
+  const beforeH = Math.round((await frame.boundingBox()).height);
+
+  // A spoofed { height } from another iframe must be ignored.
+  await mail.evaluate(() => {
+    const other = document.createElement('iframe');
+    document.body.append(other);
+    window.dispatchEvent(new MessageEvent('message', { source: other.contentWindow, data: { height: 99999 } }));
+    other.remove();
+  });
+  await mail.waitForTimeout(100);
+  assert.equal(Math.round((await frame.boundingBox()).height), beforeH, 'spoofed height from another frame is ignored');
+
+  await more.click();
+  await more.waitFor({ state: 'detached', timeout: 10_000 });
+  await mail.waitForFunction((prev) => {
+    const el = document.querySelector('.reader-html-frame');
+    return Boolean(el && el.getBoundingClientRect().height > prev + 1000);
+  }, beforeH, { timeout: 10_000 });
+  const afterH = Math.round((await frame.boundingBox()).height);
+  assert.ok(afterH > beforeH + 1000, `frame height grew after loading the rest (${beforeH} -> ${afterH})`);
+});
