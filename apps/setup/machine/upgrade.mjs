@@ -1,8 +1,12 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-11: isolated signed release upgrade/rollback transaction.
-import { lstat, readlink, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { lstat, readlink, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { command, regular } from "./remote.mjs"
 const FORMAT = "chariox.machine-install.v1"
+const digestOf = bytes => `sha256:${createHash("sha256").update(bytes).digest("hex")}`
 const fail = message => { throw new Error(message) }
 const metadata = path => lstat(path).catch(error => error.code === "ENOENT" ? null : Promise.reject(error))
 async function activate(root, digest) {
@@ -21,14 +25,29 @@ async function replaceMarker(path, marker) {
   await writeFile(pending, JSON.stringify(marker), { mode: 0o600, flag: "wx" })
   await rename(pending, path)
 }
-export async function recoverUpgrade({ root, markerPath, marker, r, service, stage, verify, serviceManager }) {
+async function replaceUnit(unitPath, content) {
+  if (typeof content !== "string" || Buffer.byteLength(content) > 65536) fail("invalid service definition")
+  const pending = `${unitPath}.new`
+  if (await metadata(pending)) { await regular(pending); await rm(pending) }
+  await writeFile(pending, content, { mode: 0o600, flag: "wx" })
+  await rename(pending, unitPath)
+}
+export async function recoverUpgrade({ root, markerPath, marker, r, service, unitPath, stage, verify, serviceManager }) {
       const journalPath = join(root, "upgrade.json")
       if (await metadata(journalPath)) {
         const journal = JSON.parse(await regular(journalPath))
-        if (journal?.previous?.format !== FORMAT || journal.previous.installId !== r.installId || journal.previous.port !== r.port || journal.previous.service !== service || journal.previous.unitDigest !== marker.unitDigest || !/^sha256:[a-f0-9]{64}$/.test(journal.previous.releaseDigest) || !/^sha256:[a-f0-9]{64}$/.test(journal.target)) fail("invalid upgrade recovery journal")
+        const hasUnitUpdate = journal?.nextUnitDigest !== undefined
+        const unitDigestMatches = journal?.previous?.unitDigest === marker.unitDigest
+          || (hasUnitUpdate && journal.nextUnitDigest === marker.unitDigest)
+        if (journal?.previous?.format !== FORMAT || journal.previous.installId !== r.installId || journal.previous.port !== r.port || journal.previous.service !== service || !unitDigestMatches || !/^sha256:[a-f0-9]{64}$/.test(journal.previous.releaseDigest) || !/^sha256:[a-f0-9]{64}$/.test(journal.target) || (hasUnitUpdate && !/^sha256:[a-f0-9]{64}$/.test(journal.nextUnitDigest))) fail("invalid upgrade recovery journal")
+        if (hasUnitUpdate && (typeof journal.previous.unitContent !== "string" || digestOf(Buffer.from(journal.previous.unitContent)) !== journal.previous.unitDigest)) fail("invalid upgrade recovery journal")
         await verify(join(root, "releases", journal.previous.releaseDigest.slice(7)), journal.previous.releaseDigest, root, stage)
         await serviceManager(["disable", "--now", service])
         await activate(root, journal.previous.releaseDigest)
+        if (hasUnitUpdate && unitPath) {
+          await replaceUnit(unitPath, journal.previous.unitContent)
+          await serviceManager(["daemon-reload"])
+        }
         await replaceMarker(markerPath, journal.previous)
         marker = journal.previous
         await serviceManager(["enable", "--now", service])
@@ -36,7 +55,7 @@ export async function recoverUpgrade({ root, markerPath, marker, r, service, sta
       }
   return marker
 }
-export async function upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env, service }) {
+export async function upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env, service, unitPath, nextUnit }) {
       const invoke = kernelCommand ?? (async args => JSON.parse(await command(join(root, "current", kernelPath), args, true, undefined, env)))
       const previousIdentity = await invoke(["--owner-managed-ready"])
       if (!previousIdentity?.connected) fail("current kernel must be ready before upgrade")
@@ -45,20 +64,35 @@ export async function upgradeRelease({ root, markerPath, marker, r, image, manif
       if (await metadata(destination)) await verify(destination, r.releaseDigest, root, stage)
       else await rename(image, destination)
       const previous = marker
-      await writeFile(journalPath, JSON.stringify({ previous, target: r.releaseDigest }), { flag: "wx", mode: 0o600 })
+      const updatingUnit = typeof nextUnit === "string" && unitPath && nextUnit !== previous.unitContent
+      let nextUnitDigest
+      if (updatingUnit) {
+        if (Buffer.byteLength(nextUnit) > 65536) fail("invalid service definition")
+        if (typeof previous.unitContent !== "string" || digestOf(Buffer.from(previous.unitContent)) !== previous.unitDigest) fail("cannot safely update service definition without verified prior unit")
+        nextUnitDigest = digestOf(Buffer.from(nextUnit))
+      }
+      await writeFile(journalPath, JSON.stringify({ previous, target: r.releaseDigest, ...(updatingUnit ? { nextUnitDigest } : {}) }), { flag: "wx", mode: 0o600 })
       try {
         await serviceManager(["disable", "--now", service])
         await activate(root, r.releaseDigest)
+        if (updatingUnit) {
+          await replaceUnit(unitPath, nextUnit)
+          await serviceManager(["daemon-reload"])
+        }
         await serviceManager(["enable", "--now", service])
         // Upgrade/repair never re-enroll or replace mutable identity/state.
         const ready = await invoke(["--owner-managed-ready"])
         if (!ready?.connected || ["kernelId", "machineId", "userId", "publicKeyThumbprint"].some(key => ready[key] !== previousIdentity[key])) fail("upgraded kernel did not become relay-ready")
-        await replaceMarker(markerPath, { ...previous, releaseDigest: r.releaseDigest, sourceCommit: manifest.sourceCommit, sourceTree: manifest.sourceTree })
+        await replaceMarker(markerPath, { ...previous, releaseDigest: r.releaseDigest, sourceCommit: manifest.sourceCommit, sourceTree: manifest.sourceTree, ...(updatingUnit ? { unitDigest: nextUnitDigest, unitContent: nextUnit } : {}) })
         await rm(journalPath)
         return { installId: r.installId, status: "upgraded", releaseDigest: r.releaseDigest }
       } catch (error) {
         await serviceManager(["disable", "--now", service])
         await activate(root, previous.releaseDigest)
+        if (updatingUnit) {
+          await replaceUnit(unitPath, previous.unitContent)
+          await serviceManager(["daemon-reload"])
+        }
         await replaceMarker(markerPath, previous)
         await serviceManager(["enable", "--now", service])
         await rm(journalPath)
