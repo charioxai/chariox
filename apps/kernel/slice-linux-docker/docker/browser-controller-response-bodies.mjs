@@ -2,6 +2,10 @@
 // Bodies stay in Chromium until requested. No new fetch, headers or credentials.
 const MAX = 4096;
 export const MAX_RESPONSE_BODY_BYTES = 4 * 1024 * 1024;
+// Bound how long Mirror2 holds off Page.getResourceContent fallback for an in-flight
+// response: long enough for real progressive JPEGs to finish, short enough that a
+// stalled server still falls back to whatever bytes Chromium already buffered.
+export const INFLIGHT_FALLBACK_WAIT_MS = 4_000;
 // Chromium's default response cache is much larger than our reader. Keep two
 // readable bodies per session; eviction already uses the ordinary resource path.
 export const responseBufferLimits = Object.freeze({
@@ -12,8 +16,18 @@ const key = (...parts) => JSON.stringify(parts);
 const url = value => typeof value === 'string' && value.length <= 8192 && /^https?:\/\//.test(value);
 const cacheableStatus = status => status === undefined || (status >= 200 && status < 300 && status !== 204 && status !== 205 && status !== 206) || status === 304;
 const cacheableMethod = method => method !== 'HEAD' && method !== 'OPTIONS';
+const isEndlessStream = response => {
+  if (!response || typeof response !== 'object') return false;
+  if (typeof response.mimeType === 'string' && response.mimeType.toLowerCase().trimStart().startsWith('multipart/x-mixed-replace')) return true;
+  if (response.headers && typeof response.headers === 'object') {
+    for (const [name, value] of Object.entries(response.headers)) {
+      if (name.toLowerCase() === 'content-type' && typeof value === 'string' && value.toLowerCase().trimStart().startsWith('multipart/x-mixed-replace')) return true;
+    }
+  }
+  return false;
+};
 export class BrowserResponseBodies {
-  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); }
+  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); this.settled = 0; }
   clear() { this.requests.clear(); this.loaded.clear(); this.frames.clear(); }
   drop(sessionId) {
     for (const [id, entry] of this.requests) if (entry.sessionId === sessionId) this.requests.delete(id);
@@ -118,11 +132,19 @@ export class BrowserResponseBodies {
     if (typeof p?.requestId !== 'string') return;
     const id = key(sessionId, p.requestId);
     if (method === 'Network.requestWillBeSent' || method === 'Network.responseReceived') {
-      const entry = this.requests.get(id) ?? { sessionId, requestId: p.requestId, urls: new Set() };
+      const entry = this.requests.get(id) ?? { sessionId, requestId: p.requestId, urls: new Set(), startedAt: Date.now() };
       const address = p.request?.url ?? p.response?.url;
       if (url(address) && entry.urls.size < 8) entry.urls.add(address);
       if (typeof p.request?.method === 'string') entry.method = p.request.method.toUpperCase();
       if (typeof p.response?.status === 'number') entry.status = p.response.status;
+      if (method === 'Network.responseReceived') {
+        // Anchor body-streaming grace window at response headers so redirects/TTFB do not consume it.
+        entry.responseAt ??= Date.now();
+        if (!entry.stream && isEndlessStream(p.response)) {
+          entry.stream = true;
+          this.settled++;
+        }
+      }
       if (typeof p.frameId === 'string') entry.frameId = p.frameId;
       if (typeof p.loaderId === 'string') entry.loaderId = p.loaderId;
       if (typeof p.type === 'string') entry.type = p.type;
@@ -130,13 +152,16 @@ export class BrowserResponseBodies {
       if (this.requests.size > MAX) this.requests.delete(this.requests.keys().next().value);
     } else if (method === 'Network.loadingFinished') {
       const entry = this.requests.get(id); this.requests.delete(id);
+      if (entry) this.settled++;
       if (!entry || !entry.frameId || !entry.loaderId || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) return;
       for (const address of entry.urls) {
         const lookup = key(sessionId, entry.frameId, entry.loaderId, address);
         this.loaded.delete(lookup); this.loaded.set(lookup, entry);
         if (this.loaded.size > MAX) this.loaded.delete(this.loaded.keys().next().value);
       }
-    } else if (method === 'Network.loadingFailed') this.requests.delete(id);
+    } else if (method === 'Network.loadingFailed') {
+      if (this.requests.delete(id)) this.settled++;
+    }
   }
   // Row 342 F3: the stylesheets this document has finished loading, known from Network events (the browser's, not the
   // page's: a page busy with its own load does not delay the list), so their bodies can be read before the snapshot names them.
@@ -165,10 +190,45 @@ export class BrowserResponseBodies {
     }
   }
   forgetFonts(world) { for (const entry of this.loaded.values()) if (entry.sessionId === world.sessionId) entry.ahead = undefined; }
+  candidates(world) {
+    const documentId = world?.documentId ?? world?.frame?.loaderId;
+    if (!documentId || typeof world?.frame?.id !== 'string') return [];
+    return [{ frameId: world.frame.id, loaderId: documentId }, ...this.sameOriginChildren(world).reverse()];
+  }
+  hasInFlight(world, address) {
+    const list = this.candidates(world);
+    if (!list.length) return false;
+    const allowed = new Set(list.map(c => key(c.frameId, c.loaderId)));
+    for (const entry of this.requests.values()) {
+      if (entry.sessionId !== world.sessionId || !entry.frameId || !entry.loaderId) continue;
+      if (entry.stream || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) continue;
+      if (!allowed.has(key(entry.frameId, entry.loaderId))) continue;
+      if (entry.urls.has(address)) return true;
+    }
+    return false;
+  }
+  pendingUntil(world, address, now = Date.now(), maxWaitMs = INFLIGHT_FALLBACK_WAIT_MS) {
+    const list = this.candidates(world);
+    if (!list.length) return 0;
+    const allowed = new Set(list.map(c => key(c.frameId, c.loaderId)));
+    let until = 0;
+    for (const entry of this.requests.values()) {
+      if (entry.sessionId !== world.sessionId || !entry.frameId || !entry.loaderId) continue;
+      if (entry.stream || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) continue;
+      if (!allowed.has(key(entry.frameId, entry.loaderId))) continue;
+      if (!entry.urls.has(address)) continue;
+      const anchor = entry.responseAt ?? entry.startedAt ?? now;
+      const expiresAt = anchor + maxWaitMs;
+      if (expiresAt > now && expiresAt > until) until = expiresAt;
+    }
+    return until;
+  }
+  isPending(world, address, now = Date.now(), maxWaitMs = INFLIGHT_FALLBACK_WAIT_MS) {
+    return this.pendingUntil(world, address, now, maxWaitMs) > 0;
+  }
   async read(world, address, maxBytes = MAX_RESPONSE_BODY_BYTES) {
-    const documentId = world.documentId ?? world.frame?.loaderId;
-    if (!documentId || typeof world.frame?.id !== 'string') return null;
-    const candidates = [{ frameId: world.frame.id, loaderId: documentId }, ...this.sameOriginChildren(world).reverse()];
+    const candidates = this.candidates(world);
+    if (!candidates.length) return null;
     for (const candidate of candidates) {
       const lookup = key(world.sessionId, candidate.frameId, candidate.loaderId, address), entry = this.loaded.get(lookup);
       if (!entry) continue;

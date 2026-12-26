@@ -9121,3 +9121,214 @@ test('Row 2564: scroll_to refreshes kernel pointer hover via 1px nudge+return wh
   await afterLeaveScroll.perform();
   assert.deepEqual(mouseMoves, [], 'scroll_to after leave must not re-hover');
 });
+
+test('materialize waits while an image request is in-flight instead of caching partial Page.getResourceContent bytes', async () => {
+  const bodies = new BrowserResponseBodies();
+  const obs = (method, params) => bodies.observe({ sessionId: 'S', method, params });
+  const photo = 'https://www.debian.org/Pics/debconf26_group_photo.jpg';
+  const partialJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x11)]);
+  const fullJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(128, 0x22), Buffer.from([0xff, 0xd9])]);
+  let getResourceContentCalls = 0;
+  const world = {
+    sessionId: 'S',
+    ref: 'obs',
+    frame: { id: 'F', loaderId: 'D1', url: 'https://www.debian.org/' },
+    connection: {
+      async send(method, params) {
+        if (method === 'Page.getResourceTree') return { frameTree: { frame: { id: 'F' }, resources: [{ url: photo }] } };
+        if (method === 'Page.getResourceContent') {
+          getResourceContentCalls++;
+          return { base64Encoded: true, content: partialJpeg.toString('base64') };
+        }
+        if (method === 'Network.getResponseBody' && params.requestId === 'req-photo') {
+          return { base64Encoded: true, body: fullJpeg.toString('base64') };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    },
+  };
+  const mirror = new Mirror2({ host: { browser: { responseBodies: bodies } } });
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loadedCount()')) return 3;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) return { near: [['r1', 684, 420, 287280]], all: ['r1'], hidden: [] };
+    throw new Error(`unexpected eval ${expr}`);
+  };
+  const stream = {
+    tab_id: 't1',
+    document_id: 'D1',
+    issued: 1,
+    acked: 1,
+    movedAt: 0,
+    pageScroll: '[0,0]',
+    frameSlots: new Map(),
+    resources: new Map([['r1', { key: 'r1', kind: 'image', url: photo, state: 'new', tries: 0, sent: false }]]),
+  };
+
+  // Start the image download: headers received, body still streaming (not finished yet).
+  obs('Network.requestWillBeSent', { requestId: 'req-photo', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: photo, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-photo', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: photo, status: 200 } });
+
+  // While in-flight, materialize must NOT read partial bytes from Page.getResourceContent or cache entry as ok.
+  const whileInFlight = await mirror.materialize(world, stream, null, 3);
+  assert.equal(whileInFlight.length, 0, 'must not emit truncated in-flight image');
+  assert.equal(getResourceContentCalls, 0, 'must not call Page.getResourceContent while request is pending');
+  assert.equal(stream.resources.get('r1').state, 'waiting');
+
+  // Once Network.loadingFinished arrives (even with unchanged page loadedCount=3), materialize retries and emits full bytes.
+  obs('Network.loadingFinished', { requestId: 'req-photo' });
+  const afterFinish = await mirror.materialize(world, stream, null, 3);
+  assert.equal(afterFinish.length, 1, 'must emit image once loadingFinished arrives');
+  assert.equal(Buffer.from(afterFinish[0].data_base64, 'base64').equals(fullJpeg), true, 'must emit complete JPEG bytes');
+  assert.equal(getResourceContentCalls, 0);
+
+  // A slow/hung download falls back to provisional Page.getResourceContent bytes once pendingUntil expires,
+  // and later replaces those provisional bytes with the complete response when Network.loadingFinished arrives.
+  const hungPhoto = 'https://www.debian.org/Pics/hung_photo.jpg';
+  stream.resources.set('r2', { key: 'r2', kind: 'image', url: hungPhoto, state: 'new', tries: 0, sent: false });
+  world.connection.send = async (method, params) => {
+    if (method === 'Page.getResourceTree') return { frameTree: { frame: { id: 'F' }, resources: [{ url: hungPhoto }] } };
+    if (method === 'Page.getResourceContent') {
+      getResourceContentCalls++;
+      return { base64Encoded: true, content: partialJpeg.toString('base64') };
+    }
+    if (method === 'Network.getResponseBody' && params.requestId === 'req-hung') {
+      return { base64Encoded: true, body: fullJpeg.toString('base64') };
+    }
+    throw new Error(`unexpected ${method}`);
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loadedCount()')) return 3;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) return { near: [['r2', 684, 420, 287280]], all: ['r2'], hidden: [] };
+    throw new Error(`unexpected eval ${expr}`);
+  };
+  obs('Network.requestWillBeSent', { requestId: 'req-hung', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: hungPhoto, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-hung', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: hungPhoto, status: 200, mimeType: 'image/jpeg' } });
+  const beforeExpiry = await mirror.materialize(world, stream, null, 3);
+  assert.equal(beforeExpiry.length, 0, 'slow request still waits before bounded expiry');
+  assert.ok(stream.resources.get('r2').pendingUntil > Date.now(), 'waiting entry records pendingUntil');
+  // Expire the request timestamp and verify materialize delivers provisional fallback bytes.
+  const reqEntry = [...bodies.requests.values()].find(e => e.requestId === 'req-hung');
+  reqEntry.startedAt = Date.now() - 10_000;
+  reqEntry.responseAt = Date.now() - 10_000;
+  stream.resources.get('r2').pendingUntil = Date.now() - 1;
+  const afterExpiry = await mirror.materialize(world, stream, null, 3);
+  assert.equal(afterExpiry.length, 1, 'slow/hung request must deliver provisional fallback after bounded wait');
+  assert.equal(Buffer.from(afterExpiry[0].data_base64, 'base64').equals(partialJpeg), true);
+  assert.equal(stream.resources.get('r2').provisional, true, 'timed-out fallback bytes stay marked provisional');
+  assert.equal(getResourceContentCalls, 1);
+
+  // When the slow download later finishes (after the 4 s provisional preview), full bytes replace the provisional ones.
+  obs('Network.loadingFinished', { requestId: 'req-hung' });
+  const afterLateFinish = await mirror.materialize(world, stream, null, 3);
+  assert.equal(afterLateFinish.length, 1, 'completed response must replace earlier provisional fallback bytes');
+  assert.equal(Buffer.from(afterLateFinish[0].data_base64, 'base64').equals(fullJpeg), true, 'replacement must deliver complete JPEG bytes');
+  assert.equal(stream.resources.get('r2').provisional, false, 'provisional flag clears once complete bytes arrive');
+});
+
+test('batched provisional replacements apply both full bodies even when the second read resolves before the first', async () => {
+  const bodies = new BrowserResponseBodies();
+  const obs = (method, params) => bodies.observe({ sessionId: 'S', method, params });
+  const urlA = 'https://www.debian.org/Pics/slow_a.jpg';
+  const urlB = 'https://www.debian.org/Pics/slow_b.jpg';
+  const partialA = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x11)]);
+  const partialB = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x22)]);
+  const fullA = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(128, 0xaa), Buffer.from([0xff, 0xd9])]);
+  const fullB = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(128, 0xbb), Buffer.from([0xff, 0xd9])]);
+
+  let releaseFirstRead;
+  const firstReadGate = new Promise(resolve => { releaseFirstRead = resolve; });
+  let secondReadResolved = false;
+
+  const world = {
+    sessionId: 'S',
+    frame: { id: 'F', loaderId: 'D1' },
+    documentId: 'D1',
+    ref: 'obs',
+    connection: {
+      send: async (method, params) => {
+        if (method === 'Page.getResourceTree') {
+          return { frameTree: { frame: { id: 'F' }, resources: [{ url: urlA }, { url: urlB }] } };
+        }
+        if (method === 'Page.getResourceContent') {
+          const buf = params.url === urlA ? partialA : partialB;
+          return { content: buf.toString('base64'), base64Encoded: true };
+        }
+        if (method === 'Network.getResponseBody') {
+          if (params.requestId === 'req-b') {
+            secondReadResolved = true;
+            queueMicrotask(() => releaseFirstRead());
+            return { body: fullB.toString('base64'), base64Encoded: true };
+          }
+          if (params.requestId === 'req-a') {
+            await firstReadGate;
+            return { body: fullA.toString('base64'), base64Encoded: true };
+          }
+        }
+        throw new Error(`unexpected CDP ${method}`);
+      },
+    },
+  };
+
+  const mirror = new Mirror2({ host: { browser: { responseBodies: bodies } } });
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loadedCount()')) return 2;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) {
+      return {
+        near: [['r1', 320, 240, 76800], ['r2', 320, 240, 76800]],
+        hidden: [],
+        all: ['r1', 'r2'],
+      };
+    }
+    return null;
+  };
+  const stream = {
+    tab_id: 'tab-1',
+    document_id: 'D1',
+    issued: 1,
+    movedAt: 0,
+    pageScroll: '0,0',
+    scrollEpoch: 0,
+    loadedCount: -1,
+    frameSlots: new Map(),
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'image', url: urlA, state: 'new', tries: 0, sent: false }],
+      ['r2', { key: 'r2', kind: 'image', url: urlB, state: 'new', tries: 0, sent: false }],
+    ]),
+  };
+
+  // Both slow images time out past 4 s and deliver provisional previews.
+  obs('Network.requestWillBeSent', { requestId: 'req-a', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: urlA, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-a', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: urlA, status: 200, mimeType: 'image/jpeg' } });
+  obs('Network.requestWillBeSent', { requestId: 'req-b', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: urlB, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-b', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: urlB, status: 200, mimeType: 'image/jpeg' } });
+  for (const req of bodies.requests.values()) {
+    req.startedAt = Date.now() - 10_000;
+    req.responseAt = Date.now() - 10_000;
+  }
+  const previews = await mirror.materialize(world, stream, null, 2);
+  assert.equal(previews.length, 2, 'both expired slow images deliver provisional previews');
+  assert.equal(stream.resources.get('r1').provisional, true);
+  assert.equal(stream.resources.get('r2').provisional, true);
+
+  // Simulate viewer ack pruning of the provisional preview bytes (line 1425): resource buffer is freed,
+  // while url and provisionalResourceId remain so late completion can still replace the preview.
+  for (const entry of [stream.resources.get('r1'), stream.resources.get('r2')]) {
+    entry.resource = entry.preview = null;
+    if (!entry.provisional) entry.url = '';
+  }
+
+  // Both finish together; startReading prefetches r2 alongside r1, and r2 resolves BEFORE r1.
+  obs('Network.loadingFinished', { requestId: 'req-a' });
+  obs('Network.loadingFinished', { requestId: 'req-b' });
+  const replacements = await mirror.materialize(world, stream, null, 2);
+  assert.equal(secondReadResolved, true, 'second prefetched read must have resolved while awaiting first');
+  assert.equal(replacements.length, 2, 'both completed images must replace their provisional previews');
+  const byKey = new Map(replacements.map(r => [r.key, Buffer.from(r.data_base64, 'base64')]));
+  assert.equal(byKey.get('r1')?.equals(fullA), true, 'r1 must receive complete bytes');
+  assert.equal(byKey.get('r2')?.equals(fullB), true, 'r2 must receive complete bytes even after out-of-order prefetch');
+  assert.equal(stream.resources.get('r1').provisional, false);
+  assert.equal(stream.resources.get('r2').provisional, false);
+});
