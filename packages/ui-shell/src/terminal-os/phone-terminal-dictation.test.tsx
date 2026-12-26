@@ -136,8 +136,11 @@ test("Row 2431: PhoneTerminalKeys renders Dictate button in idle state and swaps
   assert.equal(host.querySelector("[data-dictation-problem]") !== null, true, "dictation error renders DictationBanner")
 
   const { phoneTerminalStyles } = await import("./phone-terminal-styles.js")
+  const { phoneKeyboardStyles } = await import("./phone-keyboard/keyboard-styles.js")
   assert.match(phoneTerminalStyles, /\.phone-terminal-keys\[data-terminal-dictating="true"\]\s*\{\s*height:\s*auto;\s*min-height:\s*var\(--touch-target\)/, "dictating terminal key bar allows pill to grow past 44px so 44px Stop/Cancel buttons stay inside the pill border")
   assert.doesNotMatch(phoneTerminalStyles, /\.phone-terminal-keys\s*>\s*\.dictation-inline\s*\{[^}]*height:\s*100%/, "dictation-inline must not be clamped to 100% of a 44px bar")
+  assert.match(phoneKeyboardStyles, /\[data-inapp-keyboard-scope="terminal"\]\s+\.phone-terminal-keys\s*\{\s*bottom:\s*calc\(var\(--px\)\s*\*\s*285\s*\+\s*env\(safe-area-inset-bottom\)\s*\+\s*var\(--density-gap\)\)/, "terminal key row clears the 285px in-app keyboard with a density-gap margin so lower borders stay unclipped")
+  assert.match(phoneTerminalStyles, /max\(calc\(var\(--terminal-keyboard,0px\)\s*\+\s*var\(--density-gap\)\),var\(--phone-prompt-reserve,4rem\)\)/, "terminal key row also keeps a density-gap margin above the system keyboard")
 })
 
 test("Row 2431: phone keyboard dictate key shows mic icon for a focused Terminal and dictates into Terminal instead of typing @", async t => {
@@ -272,18 +275,8 @@ test("Row 2431: RoomTerminal and MachineTerminal dictate directly into terminal 
   })
   await settle(150)
 
-  const roomMic = hostEl.querySelector<HTMLButtonElement>('[data-terminal-key="Dictate"][data-action="terminal-dictate"]')
-  assert.equal(roomMic !== null, true, "RoomTerminal renders phone Dictate button")
+  // When PhoneKeyboardHost is open on the focused RoomTerminal, only the keyboard's mic is shown (never two mics).
   assert.equal(hostEl.querySelector('[data-room-terminal-screen="term-room-1"]')?.getAttribute("data-terminal-keys"), "true")
-  await act(async () => { roomMic!.click() })
-  await settle(100)
-  const roomStop = hostEl.querySelector<HTMLButtonElement>('[data-action="terminal-dictation-stop"]')
-  assert.equal(roomStop !== null, true, "RoomTerminal enters listening state with inline Stop button")
-  await act(async () => { roomStop!.click() })
-  await settle(120)
-  assert.deepEqual(roomSent, ["git status"], "RoomTerminal sends dictated words directly to PTY without trailing Enter")
-
-  // Also trigger via phone keyboard dictate key when RoomTerminal's textarea is tapped!
   const termTa = hostEl.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea")!
   assert.equal(termTa !== null, true, "RoomTerminal mounts xterm helper textarea")
   await act(async () => {
@@ -293,13 +286,29 @@ test("Row 2431: RoomTerminal and MachineTerminal dictate directly into terminal 
   await settle(80)
   const kbdDictate = hostEl.querySelector<HTMLElement>('[data-key-action="dictate"]')
   assert.equal(kbdDictate?.getAttribute("aria-label"), "Dictate", "phone keyboard shows Dictate when RoomTerminal is active")
+  assert.equal(hostEl.querySelector('[data-terminal-key="Dictate"]') === null, true, "key row hides its duplicate microphone while the Chariox keyboard is open")
   await tapKeyboardAction(hostEl, "dictate")
   await settle(100)
+  const roomStop1 = hostEl.querySelector<HTMLButtonElement>('[data-action="terminal-dictation-stop"]')
+  assert.equal(roomStop1 !== null, true, "phone keyboard dictate key starts RoomTerminal dictation")
+  await act(async () => { roomStop1!.click() })
+  await settle(120)
+  assert.deepEqual(roomSent, ["git status"], "phone keyboard dictate key sends dictated words directly into RoomTerminal PTY without trailing Enter")
+
+  // Folding the Chariox keyboard away restores the key-row microphone so exactly one mic stays reachable.
+  const dismissBtn = hostEl.querySelector<HTMLButtonElement>(".phone-inapp-kbd-dismiss")
+  assert.equal(dismissBtn !== null, true, "in-app keyboard renders dismiss button")
+  await act(async () => { dismissBtn!.click() })
+  await settle(80)
+  const roomMic = hostEl.querySelector<HTMLButtonElement>('[data-terminal-key="Dictate"][data-action="terminal-dictate"]')
+  assert.equal(roomMic !== null, true, "key-row microphone reappears once the Chariox keyboard is folded away")
+  await act(async () => { roomMic!.click() })
+  await settle(100)
   const roomStop2 = hostEl.querySelector<HTMLButtonElement>('[data-action="terminal-dictation-stop"]')
-  assert.equal(roomStop2 !== null, true, "phone keyboard dictate key starts RoomTerminal dictation")
+  assert.equal(roomStop2 !== null, true, "RoomTerminal enters listening state via key-row mic when keyboard is folded")
   await act(async () => { roomStop2!.click() })
   await settle(120)
-  assert.deepEqual(roomSent, ["git status", "git status"], "phone keyboard dictate key sends dictated words directly into RoomTerminal PTY")
+  assert.deepEqual(roomSent, ["git status", "git status"], "key-row mic sends dictated words directly to PTY without trailing Enter")
 
   // 2) MachineTerminal on phone: mic button dictates directly into MachineTerminal PTY
   const machineSent: string[] = []

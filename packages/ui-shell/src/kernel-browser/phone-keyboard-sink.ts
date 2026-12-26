@@ -35,12 +35,14 @@ type HardwareKeyListener = (key: string) => void
 const registeredTargets = new WeakMap<HTMLElement, BrowserKeyboardTarget>()
 const activeListeners = new Set<ActiveListener>()
 const visibleListeners = new Set<ActiveListener>()
+const dictateListeners = new Set<() => void>()
 const focusListeners = new Set<FocusListener>()
 const tapListeners = new Set<TapListener>()
 const hardwareKeyListeners = new Set<HardwareKeyListener>()
 
 let phoneKeyboardActive = false
 let phoneKeyboardVisible = false
+let phoneKeyboardDictateActive = false
 let currentMirrorTarget: BrowserKeyboardTarget | null = null
 
 export function setPhoneKeyboardActive(active: boolean): void {
@@ -49,6 +51,7 @@ export function setPhoneKeyboardActive(active: boolean): void {
   if (!active) {
     currentMirrorTarget = null
     setPhoneKeyboardVisible(false)
+    setPhoneKeyboardDictateActive(false)
   }
   for (const listener of [...activeListeners]) listener(active)
 }
@@ -80,6 +83,23 @@ export function subscribePhoneKeyboardVisible(listener: ActiveListener): () => v
   listener(phoneKeyboardVisible)
   return () => {
     visibleListeners.delete(listener)
+  }
+}
+
+export function setPhoneKeyboardDictateActive(active: boolean): void {
+  if (phoneKeyboardDictateActive === active) return
+  phoneKeyboardDictateActive = active
+  for (const listener of [...dictateListeners]) listener()
+}
+
+export function isPhoneKeyboardDictateActive(): boolean {
+  return phoneKeyboardDictateActive
+}
+
+export function subscribePhoneKeyboardDictateActive(listener: () => void): () => void {
+  dictateListeners.add(listener)
+  return () => {
+    dictateListeners.delete(listener)
   }
 }
 

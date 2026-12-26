@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useLayoutEffect, useRef } from "react"
+import { memo, useLayoutEffect, useRef, useSyncExternalStore } from "react"
+import { isPhoneKeyboardDictateActive, subscribePhoneKeyboardDictateActive } from "../kernel-browser/phone-keyboard-sink.js"
 import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
 import { DictationBanner } from "./dictation-banner.js"
@@ -67,6 +68,12 @@ export const PhoneTerminalKeys = memo(function PhoneTerminalKeys({
     }
   }, [])
   const dictating = dictation !== undefined && dictation.phase !== "idle"
+  const keyboardOwnsDictate = useSyncExternalStore(
+    subscribePhoneKeyboardDictateActive,
+    isPhoneKeyboardDictateActive,
+    () => false,
+  )
+  const showRowMic = dictation !== undefined && !keyboardOwnsDictate
   return <div ref={keysRow} role="toolbar" aria-label="Terminal keys" className="phone-terminal-keys" data-terminal-dictating={dictating ? "true" : undefined} onPointerDown={event => event.preventDefault()}>
     {dictation?.problem ? (
       <DictationBanner
@@ -89,7 +96,7 @@ export const PhoneTerminalKeys = memo(function PhoneTerminalKeys({
     ) : <>
       <ActionControl action="room.terminal"><button type="button" data-terminal-key="Ctrl" aria-pressed={ctrl} onClick={toggle}>Ctrl</button></ActionControl>
       {keys.map(key => <ActionControl key={key.name} action="room.terminal"><button type="button" data-terminal-key={key.name} aria-label={key.name} onClick={() => pressKey(key.sequence)}>{"icon" in key ? <Icon name={key.icon} /> : key.label}</button></ActionControl>)}
-      {dictation ? (
+      {showRowMic ? (
         <ActionControl action="room.terminal">
           <button
             type="button"

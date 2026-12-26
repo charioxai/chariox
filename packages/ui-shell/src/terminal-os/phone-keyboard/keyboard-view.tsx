@@ -12,6 +12,7 @@ import {
   getBrowserKeyboardTarget,
   getCurrentMirrorKeyboardTarget,
   setPhoneKeyboardActive,
+  setPhoneKeyboardDictateActive,
   setPhoneKeyboardVisible,
   subscribeBrowserHardwareKey,
   subscribeBrowserKeyboardFocus,
@@ -404,29 +405,39 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
   // Keep prompt bar (for prompt focus) or .shell (for window/browser/terminal inputs) synchronized without mutating .shell on prompt typing.
   useLayoutEffect(() => {
     const shown = Boolean(visible && activeTarget)
+    const ownsDictate = Boolean(shown && activeTarget?.kind === "browser" && activeTarget.target.dictate)
     setPhoneKeyboardVisible(shown)
+    setPhoneKeyboardDictateActive(ownsDictate)
     if (shown && activeTarget) {
       const promptBar = activeTarget.kind === "field" ? activeTarget.field.closest<HTMLElement>(".prompt-bar") : null
       if (promptBar) {
         applyShellInset(promptBar, "prompt")
         return () => {
           setPhoneKeyboardVisible(false)
+          setPhoneKeyboardDictateActive(false)
           applyShellInset(promptBar, null)
         }
       }
       const container = insetContainer()
-      if (!container) return () => setPhoneKeyboardVisible(false)
+      if (!container) return () => {
+        setPhoneKeyboardVisible(false)
+        setPhoneKeyboardDictateActive(false)
+      }
       const scope = activeTarget.kind === "browser"
         ? activeTarget.target.element.closest("[data-room-terminal-screen]") ? "terminal" : "browser"
         : "window"
       applyShellInset(container, scope)
       return () => {
         setPhoneKeyboardVisible(false)
+        setPhoneKeyboardDictateActive(false)
         applyShellInset(container, null)
       }
     }
     applyShellInset(insetTargetRef.current, null)
-    return () => setPhoneKeyboardVisible(false)
+    return () => {
+      setPhoneKeyboardVisible(false)
+      setPhoneKeyboardDictateActive(false)
+    }
   }, [visible, activeTarget, applyShellInset, insetContainer])
 
   // Cache key elements per layout mode/lang so pointerdown avoids querySelector on every tap.
