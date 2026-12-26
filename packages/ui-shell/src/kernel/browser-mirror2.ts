@@ -579,6 +579,7 @@ export class BrowserMirror2Renderer {
   private scrollAnsweredAt = -Infinity
   private kernelOwnsScroll = true
   private applied = new WeakMap<Node, [number, number]>() // kernel-applied positions (their scroll events are not viewer input)
+  private scrollSentByTarget = new WeakMap<Node, [number, number]>() // last viewer scroll position queued per scroller (dedups trailing async scroll event after synchronous wheel write)
   private deferred = new Map<Node, [number, number]>() // latest kernel position per scroller that arrived while that scroller scrolled
   private deferredRoot: [number, number] | null = null
   private lastKernelRootScroll: [number, number] | null = null
@@ -592,7 +593,7 @@ export class BrowserMirror2Renderer {
   private deferredFlushTimer: ReturnType<typeof setTimeout> | undefined
   private atRestAnchor: { base: [number, number]; timer: ReturnType<typeof setTimeout> } | null = null
   private scrollCooldownSuppressed = false // after a click/key handoff: the in-flight scroll_to answer ends viewer ownership at once
-  private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), doc => this.placeKept && doc === this.doc)
+  private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), doc => this.placeKept && doc === this.doc, el => this.wheelWritten(el))
   private scrollPendingForDoc(): boolean {
     return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId)
       || this.queue.some(q => q.action.kind === 'scroll_to' && q.epoch.document_id === this.documentId)
@@ -1407,6 +1408,10 @@ export class BrowserMirror2Renderer {
             }
             this.inputReplies.delete(replied); this.moveReplies.delete(replied); this.focusOutcomes.delete(replied); this.rootScrollReplies.delete(next)
             const scrollDone = this.scrollReplies.delete(next)
+            if (next.action.kind === 'scroll_to') {
+              const target = next.action.node_id === null ? this.doc : this.dom.get(next.action.node_id)
+              if (echoFailed && target) this.scrollSentByTarget.delete(target)
+            }
             if (next.action.kind === 'scroll_to' && next.action.node_id === null) {
               if (!echoFailed) this.rootScrollIncluded = Math.max(this.rootScrollIncluded, next.serial)
               else if (next.serial === this.rootScrollExpected) this.rootScrollExpected = 0 // it never arrives: the kernel's position counts
@@ -2110,7 +2115,7 @@ export class BrowserMirror2Renderer {
       const [kx, ky] = this.lastKernelRootScroll
       if (Math.abs(view.scrollX - kx) >= 1 || Math.abs(view.scrollY - ky) >= 1) {
         const prev = this.applying; this.applying = true
-        try { scrollInstantly(view, kx, ky); this.applied.set(this.doc, [view.scrollX, view.scrollY]) }
+        try { scrollInstantly(view, kx, ky); this.applied.set(this.doc, [view.scrollX, view.scrollY]); this.scrollSentByTarget.delete(this.doc) }
         finally { this.applying = prev }
       }
     }, 180)
@@ -2158,6 +2163,7 @@ export class BrowserMirror2Renderer {
     this.localScrollByTarget = new WeakMap()
     this.scrollAnsweredByTarget = new WeakMap()
     this.kernelOwnsByTarget = new WeakMap()
+    this.scrollSentByTarget = new WeakMap()
     this.deferredRoot = null
     this.clearDeferredScrollFlush()
     this.scrollCooldownSuppressed = false
@@ -2170,11 +2176,13 @@ export class BrowserMirror2Renderer {
       if (view) {
         scrollInstantly(view, x, y)
         this.applied.set(doc, [view.scrollX, view.scrollY])
+        this.scrollSentByTarget.delete(doc)
       }
       return
     }
     if (element.scrollLeft !== x || element.scrollTop !== y) scrollInstantly(element, x, y)
     this.applied.set(element, [element.scrollLeft, element.scrollTop])
+    this.scrollSentByTarget.delete(element)
   }
   private applyDeferredScrolls(force: boolean): void {
     for (const [element, [x, y]] of [...this.deferred.entries()] as Array<[Element, [number, number]]>) {
@@ -2216,6 +2224,7 @@ export class BrowserMirror2Renderer {
         this.deferredRoot = null
         view.scrollTo({ left: x, top: y, behavior: 'instant' as ScrollBehavior })
         this.applied.set(this.doc, [view.scrollX, view.scrollY])
+        this.scrollSentByTarget.delete(this.doc)
       }
       if (this.positionDue() && !this.targetScrolling(this.doc)) { this.positionAskedFor = this.rootScrollExpected; this.onPositionDue?.() }
     } finally { this.applying = false }
@@ -2915,41 +2924,66 @@ export class BrowserMirror2Renderer {
     if (rehover && targets.size) this.schedulePostScrollHover()
     if (!this.scrollSyncPending()) this.regionSlots?.scrollSynced?.()
   }
+  private wheelWritten(el: Element): void {
+    if (this.disposed || this.applying) return
+    const doc = el.ownerDocument
+    const target: Node = el === doc.scrollingElement || el === doc.documentElement || el === doc.body ? doc : el
+    const now: [number, number] = target === doc ? [doc.defaultView?.scrollX ?? 0, doc.defaultView?.scrollY ?? 0] : [el.scrollLeft, el.scrollTop]
+    this.recordLocalScroll(target, now, true)
+  }
   private scrolled = (event: Event): void => {
     const target = event.target as Node, kernel = this.applied.get(target)
-    const now = target.nodeType === 9 ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0] : [(target as Element).scrollLeft, (target as Element).scrollTop]
+    const now: [number, number] = target.nodeType === 9 ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0] : [(target as Element).scrollLeft, (target as Element).scrollTop]
     if (this.applying || kernel && Math.abs(kernel[0] - now[0]!) < 1 && Math.abs(kernel[1] - now[1]!) < 1) return
+    this.recordLocalScroll(target, now, false)
+  }
+  private recordLocalScroll(target: Node, now: readonly [number, number], fromWheel: boolean): void {
     this.applied.delete(target)
     // The viewer's own scroll is the last writer of this scroller.
     this.deferred.delete(target); if (target.nodeType === 9) this.deferred.delete((target as Document).documentElement)
     if (target === this.doc) { this.deferredRoot = null; this.clearAtRestAnchor() }
     const at = performance.now()
-    this.localScrollAt = at; this.kernelOwnsScroll = false; this.scrollCooldownSuppressed = false; this.scrollTargets.add(target)
+    this.localScrollAt = at; this.kernelOwnsScroll = false; this.scrollCooldownSuppressed = false
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
-    if (target === this.doc) { this.localRootScrollAt = at; this.keepPlaceWhileScrolling() }
-    // Flush the first scroll in a frame via microtask (avoiding an extra +16.7ms rAF delay after
-    // Mirror2Wheel's own rAF step), then pace follow-up scrolls within the same frame to the next rAF.
-    if (!this.scrollFrame && !this.scrollFlushQueued) {
-      this.scrollFlushQueued = true
-      const pace = () => {
-        this.scrollFrame = requestAnimationFrame(() => {
-          this.scrollFrame = 0
-          if (!this.disposed && this.scrollTargets.size) { this.flushScrollTargets(); pace() }
+    if (target === this.doc) {
+      this.localRootScrollAt = at
+      if (!fromWheel) this.keepPlaceWhileScrolling()
+    }
+    const sent = this.scrollSentByTarget.get(target)
+    const alreadySent = !fromWheel && !!sent && sent[0] === now[0] && sent[1] === now[1]
+    if (!alreadySent) {
+      this.scrollTargets.add(target)
+      // Flush the first scroll in a frame via microtask (avoiding an extra +16.7ms rAF delay after
+      // Mirror2Wheel's own rAF step), then pace follow-up scrolls within the same frame to the next rAF.
+      if (!this.scrollFrame && !this.scrollFlushQueued) {
+        this.scrollFlushQueued = true
+        const pace = () => {
+          this.scrollFrame = requestAnimationFrame(() => {
+            this.scrollFrame = 0
+            if (!this.disposed && this.scrollTargets.size) { this.flushScrollTargets(); pace() }
+          })
+        }
+        queueMicrotask(() => {
+          this.scrollFlushQueued = false
+          if (this.disposed || !this.scrollTargets.size) return
+          this.flushScrollTargets()
+          if (!this.scrollFrame) pace()
         })
       }
-      queueMicrotask(() => {
-        this.scrollFlushQueued = false
-        if (this.disposed || !this.scrollTargets.size) return
-        this.flushScrollTargets()
-        if (!this.scrollFrame) pace()
-      })
     }
     this.regionSlots?.suspendForScroll?.(target)
   }
   private sendScrollPosition(target: Node): void {
     const doc = target.nodeType === 9 ? target as Document : null, id = this.ids.get(target)
-    if (doc) this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x: doc.defaultView?.scrollX ?? 0, y: doc.defaultView?.scrollY ?? 0 })
-    else if (id) this.enqueue({ kind: 'scroll_to', node_id: id, x: (target as Element).scrollLeft, y: (target as Element).scrollTop })
+    if (doc) {
+      const x = doc.defaultView?.scrollX ?? 0, y = doc.defaultView?.scrollY ?? 0
+      this.scrollSentByTarget.set(target, [x, y])
+      this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x, y })
+    } else if (id) {
+      const x = (target as Element).scrollLeft, y = (target as Element).scrollTop
+      this.scrollSentByTarget.set(target, [x, y])
+      this.enqueue({ kind: 'scroll_to', node_id: id, x, y })
+    }
   }
 
   // A wheel step the kernel's page takes (an opaque region) must add to the scroll the steps before it began: the viewer's
@@ -3894,7 +3928,7 @@ export class BrowserMirror2Renderer {
       // Release kept boxes and attach fonts before settling gutters and scroll positions so scroll clamping sees the final layout
       // height and initial resets avoid laying out twice.
       if (packet.snapshot_complete === true) this.releaseKept()
-      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel() }
+      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel(); this.scrollSentByTarget = new WeakMap() }
       for (const [element, x, y] of scrolls) {
         const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
         const target: Node = doc ?? element
@@ -3921,6 +3955,7 @@ export class BrowserMirror2Renderer {
           if (!actualDy) return false
           this.wheel.shift(this.doc!, 0, actualDy)
           this.applied.set(this.doc!, [view.scrollX, view.scrollY])
+          this.scrollSentByTarget.delete(this.doc!)
           if (syncKernel && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)) {
             anchoredRoot = [view.scrollX, view.scrollY]
           }
@@ -3932,14 +3967,14 @@ export class BrowserMirror2Renderer {
           const holdBase = this.atRestAnchor?.base
           const holdActive = !!holdBase && !kernelRootChanged && holdBase[0] === packet.scroll[0] && holdBase[1] === packet.scroll[1]
           if (freshAtOrigin) {
-            this.applied.set(this.doc, [0, 0])
+            this.applied.set(this.doc, [0, 0]); this.scrollSentByTarget.delete(this.doc)
           } else if (!force && !rootScroll && !kernelRootChanged && applyScrollAnchor(false)) {
             this.holdAtRestAnchor([packet.scroll[0]!, packet.scroll[1]!])
           } else if (holdActive) {
             // Keep the bounded speculative at-rest anchor across interleaved non-shifting packets
             // until Blink's deferred scroll reconciliation arrives or the timer reconciles back.
           } else if (force || rootScroll || held || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
-            scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
+            scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY]); this.scrollSentByTarget.delete(this.doc)
           }
         } else {
           this.clearAtRestAnchor()

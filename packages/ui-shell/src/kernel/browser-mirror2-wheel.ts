@@ -139,11 +139,13 @@ export class Mirror2Wheel {
   private frame = 0
   private readonly onTick: FrameRequestCallback = () => this.tick()
   // `anchored`: Chrome itself keeps the place of this document's own scroller when its content changes (scroll anchoring).
-  constructor(private request: (fn: FrameRequestCallback) => number, private cancelFrame: (handle: number) => void, private anchored: (doc: Document) => boolean = () => false) {}
-  private write(glide: Glide): void {
-    const { el } = glide, options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
+  // `onWrite`: notifies the renderer synchronously whenever a wheel glide moves a scroller, closing the gap before the async scroll event.
+  constructor(private request: (fn: FrameRequestCallback) => number, private cancelFrame: (handle: number) => void, private anchored: (doc: Document) => boolean = () => false, private onWrite?: (el: Element) => void) {}
+  private write(glide: Glide, notify = true): void {
+    const { el } = glide, [px, py] = position(el), options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
     if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
     glide.at = position(el)
+    if (notify && (glide.at[0] !== px || glide.at[1] !== py)) this.onWrite?.(el)
   }
   // False when a native keyboard, scrollbar or layout move owns the position now. A page Chrome held in place under the glide
   // goes on from there with its remaining travel.
@@ -248,7 +250,7 @@ export class Mirror2Wheel {
       if (!this.follows(glide)) continue // moved by something else: not ours to finish
       glide.x += glide.rx; glide.y += glide.ry
       this.dropRemainder(glide)
-      this.write(glide)
+      this.write(glide, false)
       moved.push(el)
     }
     this.glides.clear()
