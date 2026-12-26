@@ -224,7 +224,10 @@ ${shell} .agent-pane.pane-active {
     filter: var(--frost);
     pointer-events: none;
   }
-  ${shell} .desktop-home[inert] + .window-layer > .window-frame:not([data-floating]) { backdrop-filter: none; }
+  /* Tiled windows drop backdrop-filter (shared ::before blurs once); keep them isolated with a
+     no-op filter layer so an asymmetric border-radius frame beside filtered siblings does not
+     zero .shell's wallpaper alpha under ANGLE or during SVG capture. */
+  ${shell} .desktop-home[inert] + .window-layer > .window-frame:not([data-floating]) { backdrop-filter: none; filter: opacity(1); }
   .terminal-os[data-look="original"] .shell {
     ${wall("radial-gradient(ellipse 32% 20% at 40% 34%, color-mix(in srgb, var(--tint) 48%, transparent) 35%, transparent), ")}
   }
