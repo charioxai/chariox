@@ -92,9 +92,13 @@ export type NewRoomCreate =
   | { readonly ready: true; readonly options: NewRoomOptions; readonly projectName: string | null }
   | { readonly ready: false; readonly reason: string }
 
+export type NewRoomUnreadyAction = "accounts"
+
 export interface NewRoomForm {
   readonly rows: readonly NewRoomRow[]
   readonly create: NewRoomCreate
+  /** Action that resolves the current create blocker, when one exists. */
+  readonly createAction?: NewRoomUnreadyAction
 }
 
 export interface NewRoomFormInput {
@@ -263,22 +267,23 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
     text("collaborations", "Collaborations", String(picks.collaborators?.length ?? 0)),
   ]
 
-  const reason = ((): string | null => {
-    if (catalog === null || (!knownProvider && defaults === null) || launch.projects === null) return `Connecting to ${input.kernelName}…`
-    if (project === "new" && !projectName) return "Name the new Project"
-    if (!sliceOptions.some(option => option.value === slice)) return "Choose an available slice"
-    if (provider === null) return "No provider is signed in on this machine"
-    if (accounts !== null && profiles.length === 0 && !freeOpenCodeNoAccount) return `${formatBackendProviderLabel(provider)} has no account on this machine. Sign in to it there first`
-    if (modelCatalog === null) return provider && account ? launch.accountCatalogProblems?.[launchCatalogScopeKey({ provider, account })] ?? "Reading this account’s models…" : "Reading this account’s models…"
-    if (model === null) return `${formatBackendProviderLabel(provider)} offers no model on this machine`
+  const blocker = ((): { readonly reason: string; readonly action?: NewRoomUnreadyAction } | null => {
+    if (catalog === null || (!knownProvider && defaults === null) || launch.projects === null) return { reason: `Connecting to ${input.kernelName}…` }
+    if (project === "new" && !projectName) return { reason: "Name the new Project" }
+    if (!sliceOptions.some(option => option.value === slice)) return { reason: "Choose an available slice" }
+    if (provider === null) return { reason: "No provider is signed in on this machine", action: "accounts" }
+    if (accounts !== null && profiles.length === 0 && !freeOpenCodeNoAccount) return { reason: `${formatBackendProviderLabel(provider)} has no account on this machine. Sign in to it there first`, action: "accounts" }
+    if (modelCatalog === null) return { reason: provider && account ? launch.accountCatalogProblems?.[launchCatalogScopeKey({ provider, account })] ?? "Reading this account’s models…" : "Reading this account’s models…" }
+    if (model === null) return { reason: `${formatBackendProviderLabel(provider)} offers no model on this machine` }
     if (fallbackProvider && accounts !== null && account !== null && picks.account === undefined) {
       const signedOut = signedOutAccountWarning(provider, accounts, account, model.id)
-      if (signedOut) return signedOut
+      if (signedOut) return { reason: signedOut, action: "accounts" }
     }
-    if (!workspaceId || !worktree) return "This machine has no workspace ready for a new Room"
-    if (account === null) return `Connecting to ${input.kernelName}…`
+    if (!workspaceId || !worktree) return { reason: "This machine has no workspace ready for a new Room" }
+    if (account === null) return { reason: `Connecting to ${input.kernelName}…` }
     return null
   })()
+  const reason = blocker?.reason ?? null
   const create: NewRoomCreate = reason !== null || provider === null || model === null || account === null || variant === null || workspaceId === null || worktree === null
     ? { ready: false, reason: reason ?? `Connecting to ${input.kernelName}…` }
     : {
@@ -297,5 +302,5 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
           ...(followsKernelDefault ? { followsKernelDefault: true as const } : {}),
         },
       }
-  return { rows, create }
+  return blocker?.action ? { rows, create, createAction: blocker.action } : { rows, create }
 }
