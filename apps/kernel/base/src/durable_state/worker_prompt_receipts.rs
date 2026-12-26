@@ -46,6 +46,26 @@ pub struct WorkerPromptReceiptRecord {
 pub struct WorkerPromptReceiptStore {
     durable_state: crate::durable_state::DurableKernelStateStore,
     records: BTreeMap<(String, String), WorkerPromptReceiptRecord>,
+    /// Chronological acceptance order of home prompts per leased agent.
+    accepted_order: BTreeMap<String, Vec<String>>,
+}
+
+fn note_accepted_order(
+    accepted_order: &mut BTreeMap<String, Vec<String>>,
+    record: &WorkerPromptReceiptRecord,
+) {
+    if record.receipt.phase != WorkerPromptReceiptPhase::Accepted {
+        return;
+    }
+    let prompts = accepted_order
+        .entry(record.leased_agent_id.clone())
+        .or_default();
+    if !prompts
+        .iter()
+        .any(|id| id == &record.receipt.home_prompt_id)
+    {
+        prompts.push(record.receipt.home_prompt_id.clone());
+    }
 }
 
 impl WorkerPromptReceiptStore {
@@ -59,6 +79,7 @@ impl WorkerPromptReceiptStore {
         durable_state: crate::durable_state::DurableKernelStateStore,
     ) -> Result<Self, ReplayFailure> {
         let mut records: BTreeMap<(String, String), WorkerPromptReceiptRecord> = BTreeMap::new();
+        let mut accepted_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for event in durable_state.load_restore_events_by_kind(EVENT_KIND)? {
             let record: WorkerPromptReceiptRecord =
                 serde_json::from_value(event.payload).map_err(|error| {
@@ -96,11 +117,13 @@ impl WorkerPromptReceiptStore {
                     ReplayFailure::at_event(event.kind, event.event_id, event.sequence, error)
                 })?;
             }
+            note_accepted_order(&mut accepted_order, &record);
             records.insert(key, record);
         }
         Ok(Self {
             durable_state,
             records,
+            accepted_order,
         })
     }
 
@@ -111,6 +134,32 @@ impl WorkerPromptReceiptStore {
     ) -> Option<&WorkerPromptReceiptRecord> {
         self.records
             .get(&(leased_agent_id.to_string(), home_prompt_id.to_string()))
+    }
+
+    /// Accepted receipts for `leased_agent_id` in chronological acceptance order.
+    pub fn accepted_records_for_leased_agent(
+        &self,
+        leased_agent_id: &str,
+    ) -> Vec<&WorkerPromptReceiptRecord> {
+        let Some(order) = self.accepted_order.get(leased_agent_id) else {
+            return Vec::new();
+        };
+        order
+            .iter()
+            .filter_map(|home_prompt_id| {
+                self.records
+                    .get(&(leased_agent_id.to_string(), home_prompt_id.clone()))
+                    .filter(|record| record.receipt.phase == WorkerPromptReceiptPhase::Accepted)
+            })
+            .collect()
+    }
+
+    /// Most recently accepted home prompt id on `leased_agent_id`.
+    pub fn latest_accepted_home_prompt_id(&self, leased_agent_id: &str) -> Option<&str> {
+        self.accepted_order
+            .get(leased_agent_id)
+            .and_then(|order| order.last())
+            .map(String::as_str)
     }
 
     /// The provider run the worker accepted its own prompt `backing_prompt_id` for.
@@ -191,6 +240,7 @@ impl WorkerPromptReceiptStore {
                 message: error.to_string(),
             })?,
         )?;
+        note_accepted_order(&mut self.accepted_order, &record);
         self.records.insert(key, record.clone());
         Ok(record)
     }
