@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The shared ceiling (PC-06, PC-07): nobody is stopped while the pool has
 //! room; under pressure exactly one command yields, never its owner's root.
 use super::*;
@@ -305,7 +307,12 @@ fn dropping_a_workload_ends_the_commands_admission_stopped() {
         domain(&pool, "stopped", false),
         &[("job", "sh -c 'sleep 60 & wait'".into())],
     );
-    let tree = super::session_sweep::descendants(workload.child.id() as i32);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut tree = super::session_sweep::descendants(workload.child.id() as i32);
+    while tree.len() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        tree = super::session_sweep::descendants(workload.child.id() as i32);
+    }
     assert!(tree.len() >= 2, "the command did not start: {tree:?}");
     for pid in &tree {
         // SAFETY: a positive PID of this test's own process tree.
