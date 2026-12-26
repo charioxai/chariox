@@ -9034,3 +9034,81 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('Row 2082: noteLists copies op.children so two children ops for one select in a packet do not mutate the first op', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const connection = { isOpen: () => true, send: async () => ({}), subscribe: () => () => {} };
+  const host = {
+    generation: 1,
+    protection: { unknown: false, values: [], targets: [] },
+    tabs: new Map([['t1', { tab_id: 't1', target_id: 'T', document_id: 'D', url: 'https://site.example/' }]]),
+    scales: new Map([['t1', 1]]),
+    pageSize: () => ({ width: 800, height: 600 }),
+    viewport: () => ({ device_scale_factor: 1, css_width: 800, css_height: 600 }),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D']]),
+      sessionsByTarget: new Map([['T', 's1']]),
+    },
+  };
+  const service = new MirrorService(host);
+  const mirror = service.v2;
+  const stream = mirror.stream({
+    id: 'm-r2082', scope: 'owner', audience: 'owner', tab_id: 't1',
+    expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  service.streams.set('m-r2082', stream);
+  stream.document_id = 'D';
+  stream.issued = 1;
+  stream.acked = 1;
+  stream.resetAt = 1;
+  stream.lists = new Map([['n3', { tag: 'select', text: '', label: '', children: [], at: 1 }]]);
+  stream.introduced = new Map([['n3', 1]]);
+  stream.identity = new Map();
+  stream.header = {
+    title: 'Site', url: 'https://site.example/', snapshot_complete: 'true', font_failures: '[]',
+    scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null',
+    page_wheel: 'false', media_playing: 'false',
+  };
+  const world = {
+    connection, sessionId: 's1', contextId: 1, ref: 'obs', quirks: false,
+    frame: { id: 'T', loaderId: 'D', url: 'https://site.example/' },
+  };
+  stream.world = world;
+  mirror.ensureWorld = async () => world;
+  mirror.protectTargets = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.frames = {
+    attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }),
+    drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }),
+    project: (_, s) => s,
+    opaqueBoxes: async () => [],
+    hasPendingSheets: () => false,
+  };
+  const firstChildren = ['n4'];
+  const secondChildren = ['n4', 'n6'];
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('obs.drain')) {
+      return {
+        title: 'Site',
+        ops: [
+          { op: 'children', id: 'n3', children: firstChildren, nodes: [{ id: 'n4', parent: 'n3', tag: 'option', attrs: { label: '' } }, { id: 'n5', parent: 'n4', text: 'one' }] },
+          { op: 'children', id: 'n3', children: secondChildren, nodes: [{ id: 'n6', parent: 'n3', tag: 'option', attrs: { label: '' } }, { id: 'n7', parent: 'n6', text: 'two' }] },
+        ],
+        sheets: [], resources: [], changed: [], scroll: [0, 0], focused: null, focus_visible: false,
+        selection: null, fragment: null, snapshot_complete: true, font_failures: [], opaque: false, loaded: 0,
+      };
+    }
+    if (expr.includes('.loadedCount()')) return 0;
+    return {};
+  };
+  const raw = await mirror.packet(stream, { subscription_id: 'm-r2082', generation: 1, after_sequence: 1, wait_ms: 0 }, 'owner', undefined, Date.now() + 5000);
+  const pkt = raw.encoding === 'deflate'
+    ? JSON.parse(inflateRawSync(Buffer.from(raw.packet_base64, 'base64'), { finishFlush: zlib.Z_SYNC_FLUSH }).toString('utf8'))
+    : raw;
+  assert.deepEqual(firstChildren, ['n4'], 'first children op array must not be mutated in place');
+  assert.deepEqual(pkt.ops.filter(o => o.op === 'children').map(o => o.children), [['n4'], ['n4', 'n6']], 'wire packet must preserve both children ops');
+  assert.deepEqual(stream.lists.get('n3').children, ['n4', 'n6'], 'tracked list children must match final op');
+});
