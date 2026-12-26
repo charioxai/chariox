@@ -1,9 +1,14 @@
-//! Row 1079: a Bluetooth pairing asks the owner on one card every client shows, and BlueZ gets
-//! the first answer. Nothing is trusted before a yes.
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Row 1079 & Row 2248: the owner and the owner's own agents pair Bluetooth devices without a
+//! pre-pair confirmation card, and the owner's own agents can answer a device-initiated code or
+//! confirmation card. Outside agents and guests still wait for the owner's yes and cannot answer
+//! pairing cards. Nothing is trusted before pairing finishes.
 use super::tests::fixture;
 use crate::device::bluetooth_tests::{comparing_phone, entering_phone, just_works_phone, Phone};
 use crate::local::{
     BluetoothCommand, DeviceCommand, DeviceRequest, KernelConnectionClass, LocalDaemonRequest,
+    RespondToInteractionRequest,
 };
 use crate::runtime::command::KernelCommand;
 use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
@@ -23,6 +28,12 @@ fn caller(class: KernelConnectionClass) -> KernelCommand {
     let mut caller = KernelCommand::from_local_request("bluetooth-owner", None, None, &request);
     caller.caller.connection_class = Some(class);
     caller
+}
+
+fn guest_caller(class: KernelConnectionClass) -> KernelCommand {
+    let mut cmd = caller(class);
+    cmd.caller.user_id = Some("room-guest-user".into());
+    cmd
 }
 
 /// The owner's open pairing card, once it is up.
@@ -136,7 +147,7 @@ async fn the_owners_dont_pair_answer_reaches_bluez_and_nothing_is_trusted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agents_pairing_waits_for_the_owners_card_before_bluez_is_asked() {
+async fn an_owners_agent_just_works_pairing_pairs_and_trusts_with_no_card() {
     crate::test_support::isolated_env_test!();
     let f = fixture();
     let state = &f.state;
@@ -144,10 +155,138 @@ async fn an_agents_pairing_waits_for_the_owners_card_before_bluez_is_asked() {
     let owner = state.owned.config_projection.local_owner_user_id();
     let caller = caller(KernelConnectionClass::KernelAgent);
 
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state.device_request_for_caller(&phone.services, &caller, pair()),
+    )
+    .await
+    .expect("owner's agent pairing must not stall waiting on a pre-pair card")
+    .unwrap();
+
+    assert!(trusted(&phone));
+    assert!(
+        state.open_kernel_wide_inbox_interactions(&owner).is_empty(),
+        "no pre-pair confirmation card should be raised for an owner's agent pairing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owners_agent_can_answer_a_bluetooth_devices_code_and_confirmation_card() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let state = &f.state;
+    let owner = state.owned.config_projection.local_owner_user_id();
+    let agent_caller = caller(KernelConnectionClass::KernelAgent);
+
+    // 1. Hardware asks to enter a PIN/code: the owner's agent answers via chariox_kernel_request.
+    let phone = entering_phone().await;
+    let answer_code = async {
+        let open = card(state, &owner).await;
+        assert_eq!(open.message(), "Enter the code Keyboard K380 shows.");
+        let answered = f
+            .router
+            .dispatch_authenticated_runtime_tool_call(
+                "sudo-fixture-bearer",
+                "chariox_kernel_request",
+                serde_json::json!({
+                    "request": {
+                        "RespondToInteraction": {
+                            "session_id": ACCESS_INTERACTION_SCOPE,
+                            "interaction_id": open.id(),
+                            "choice_id": "code",
+                            "custom_reply": "004321"
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert!(
+            answered.as_ref().is_ok_and(|res| res.ok),
+            "owner's agent should be allowed to answer a Bluetooth device PIN card: {answered:?}"
+        );
+    };
+    let (result, ()) = tokio::join!(
+        state.device_request_for_caller(&phone.services, &agent_caller, pair()),
+        answer_code
+    );
+    let crate::local::DeviceResult::Bluetooth { bluetooth } = result.unwrap() else {
+        panic!("expected the Bluetooth state");
+    };
+    assert!(bluetooth
+        .devices
+        .iter()
+        .any(|d| d.address == KEYBOARD && d.paired));
+    assert!(trusted(&phone));
+
+    // 2. Hardware asks to confirm a displayed passkey: the owner's agent can confirm it too.
+    let phone = comparing_phone().await;
+    let answer_compare = async {
+        let open = card(state, &owner).await;
+        assert_eq!(open.message(), "Check that Keyboard K380 shows 004321.");
+        let answered = f
+            .router
+            .dispatch_authenticated_runtime_tool_call(
+                "sudo-fixture-bearer",
+                "chariox_kernel_request",
+                serde_json::json!({
+                    "request": {
+                        "RespondToInteraction": {
+                            "session_id": ACCESS_INTERACTION_SCOPE,
+                            "interaction_id": open.id(),
+                            "choice_id": "pair"
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert!(
+            answered.as_ref().is_ok_and(|res| res.ok),
+            "owner's agent should be allowed to confirm a Bluetooth device passkey card: {answered:?}"
+        );
+    };
+    let (result, ()) = tokio::join!(
+        state.device_request_for_caller(&phone.services, &agent_caller, pair()),
+        answer_compare
+    );
+    result.unwrap();
+    assert!(trusted(&phone));
+
+    // 3. Non-Bluetooth access cards in ACCESS_INTERACTION_SCOPE remain terminal-only.
+    let refused = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({
+                "request": {
+                    "RespondToInteraction": {
+                        "session_id": ACCESS_INTERACTION_SCOPE,
+                        "interaction_id": "access-grant-decision-1",
+                        "choice_id": "allow"
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "non-Bluetooth access cards must remain terminal-only: {refused:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_external_agents_pairing_still_waits_for_the_owners_card_and_cannot_answer_codes() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let state = &f.state;
+    let phone = just_works_phone().await;
+    let owner = state.owned.config_projection.local_owner_user_id();
+    let ext_caller = caller(KernelConnectionClass::ExternalAgent);
+
     let answer = async {
-        let card = card(state, &owner).await;
+        let open = card(state, &owner).await;
         assert_eq!(
-            card.message(),
+            open.message(),
             "An agent asks to pair Keyboard K380 with this machine."
         );
         assert!(
@@ -155,12 +294,28 @@ async fn an_agents_pairing_waits_for_the_owners_card_before_bluez_is_asked() {
                 .bluez_log()
                 .iter()
                 .any(|entry| entry.starts_with("Pair")),
-            "BlueZ is not asked before the owner answers"
+            "BlueZ is not asked before the owner answers for an external agent"
+        );
+        // External agent cannot answer its own Bluetooth pairing card.
+        let answer_req = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+            session_id: ACCESS_INTERACTION_SCOPE.into(),
+            interaction_id: open.id().into(),
+            choice_id: "pair".into(),
+            custom_reply: None,
+            passkey: None,
+            passkey_remember_minutes: None,
+        });
+        let mut ext_answer =
+            KernelCommand::from_local_request("ext-answer", None, None, &answer_req);
+        ext_answer.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
+        assert!(
+            f.router.dispatch(ext_answer, answer_req).await.is_err(),
+            "outside agent must not answer Bluetooth pairing cards"
         );
         state
             .resolve_terminal_runtime_interaction(
                 ACCESS_INTERACTION_SCOPE,
-                card.id(),
+                open.id(),
                 "do_not_pair",
                 None,
                 Some(&owner),
@@ -169,7 +324,7 @@ async fn an_agents_pairing_waits_for_the_owners_card_before_bluez_is_asked() {
             .unwrap();
     };
     let (result, ()) = tokio::join!(
-        state.device_request_for_caller(&phone.services, &caller, pair()),
+        state.device_request_for_caller(&phone.services, &ext_caller, pair()),
         answer
     );
 
@@ -186,21 +341,43 @@ async fn an_agents_pairing_waits_for_the_owners_card_before_bluez_is_asked() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agents_pairing_the_owner_allows_pairs_and_trusts() {
+async fn a_guest_callers_pairing_still_waits_for_the_owners_card_and_cannot_answer_codes() {
     crate::test_support::isolated_env_test!();
     let f = fixture();
     let state = &f.state;
     let phone = just_works_phone().await;
     let owner = state.owned.config_projection.local_owner_user_id();
-    let caller = caller(KernelConnectionClass::KernelAgent);
+    let guest = guest_caller(KernelConnectionClass::KernelAgent);
 
     let answer = async {
-        let card = card(state, &owner).await;
+        let open = card(state, &owner).await;
+        assert_eq!(
+            open.message(),
+            "An agent asks to pair Keyboard K380 with this machine."
+        );
+        // Guest cannot answer Bluetooth pairing cards even with a reach-shaped caller id.
+        let answer_req = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+            session_id: ACCESS_INTERACTION_SCOPE.into(),
+            interaction_id: open.id().into(),
+            choice_id: "pair".into(),
+            custom_reply: None,
+            passkey: None,
+            passkey_remember_minutes: None,
+        });
+        let mut guest_answer =
+            KernelCommand::from_local_request("guest-answer", None, None, &answer_req);
+        guest_answer.caller.connection_class = Some(KernelConnectionClass::KernelAgent);
+        guest_answer.caller.caller_id = "reach:fake-guest-run".into();
+        guest_answer.caller.user_id = Some("room-guest-user".into());
+        assert!(
+            f.router.dispatch(guest_answer, answer_req).await.is_err(),
+            "guest caller must not answer Bluetooth pairing cards"
+        );
         state
             .resolve_terminal_runtime_interaction(
                 ACCESS_INTERACTION_SCOPE,
-                card.id(),
-                "pair",
+                open.id(),
+                "do_not_pair",
                 None,
                 Some(&owner),
             )
@@ -208,12 +385,16 @@ async fn an_agents_pairing_the_owner_allows_pairs_and_trusts() {
             .unwrap();
     };
     let (result, ()) = tokio::join!(
-        state.device_request_for_caller(&phone.services, &caller, pair()),
+        state.device_request_for_caller(&phone.services, &guest, pair()),
         answer
     );
 
-    result.unwrap();
-    assert!(trusted(&phone));
+    let refusal = result.unwrap_err();
+    assert!(
+        matches!(&refusal, crate::error::DaemonError::MachineRequest { code, .. } if code == "bluetooth_pairing_declined"),
+        "{refusal:?}"
+    );
+    assert!(!trusted(&phone));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -247,6 +428,128 @@ async fn the_code_the_owner_types_into_the_card_reaches_bluez() {
         answer
     );
 
-    result.unwrap();
+    let crate::local::DeviceResult::Bluetooth { bluetooth } = result.unwrap() else {
+        panic!("expected the Bluetooth state");
+    };
+    assert!(bluetooth
+        .devices
+        .iter()
+        .any(|d| d.address == KEYBOARD && d.paired));
+    assert!(trusted(&phone));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forwarded_outside_agent_with_terminal_class_waits_for_owners_card_and_pairs_when_allowed()
+{
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let state = &f.state;
+    let phone = just_works_phone().await;
+    let owner = state.owned.config_projection.local_owner_user_id();
+    let mut forwarded_outside = caller(KernelConnectionClass::Terminal);
+    forwarded_outside.caller.user_id = Some(owner.clone());
+    forwarded_outside.forwarded_for_agent =
+        Some(crate::runtime::command::ForwardedAgent::OutsideChariox);
+
+    let answer = async {
+        let open = card(state, &owner).await;
+        assert_eq!(
+            open.message(),
+            "An agent asks to pair Keyboard K380 with this machine."
+        );
+        assert!(
+            !phone
+                .bluez_log()
+                .iter()
+                .any(|entry| entry.starts_with("Pair")),
+            "BlueZ must not be asked before the owner allows a forwarded outside agent"
+        );
+        state
+            .resolve_terminal_runtime_interaction(
+                ACCESS_INTERACTION_SCOPE,
+                open.id(),
+                "pair",
+                None,
+                Some(&owner),
+            )
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        state.device_request_for_caller(&phone.services, &forwarded_outside, pair()),
+        answer
+    );
+    let crate::local::DeviceResult::Bluetooth { bluetooth } = result.unwrap() else {
+        panic!("expected the Bluetooth state");
+    };
+    assert!(bluetooth
+        .devices
+        .iter()
+        .any(|d| d.address == KEYBOARD && d.paired));
+    assert!(trusted(&phone));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forwarded_owners_own_agent_pairs_without_card_and_can_answer_device_codes() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let state = &f.state;
+    let owner = state.owned.config_projection.local_owner_user_id();
+    let mut forwarded_own = caller(KernelConnectionClass::Terminal);
+    forwarded_own.caller.user_id = Some(owner.clone());
+    forwarded_own.forwarded_for_agent = Some(crate::runtime::command::ForwardedAgent::InChariox {
+        kernel: "kernel-laptop".into(),
+        grant_id: "reach:run-1".into(),
+        person_asked: true,
+    });
+
+    // 1. Just Works pairing succeeds with no card.
+    let phone = just_works_phone().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state.device_request_for_caller(&phone.services, &forwarded_own, pair()),
+    )
+    .await
+    .expect("forwarded owner agent pairing must not wait for a card")
+    .unwrap();
+    assert!(trusted(&phone));
+    assert!(state.open_kernel_wide_inbox_interactions(&owner).is_empty());
+
+    // 2. Device PIN card can be answered by the forwarded owner's own agent.
+    let phone = entering_phone().await;
+    let answer = async {
+        let open = card(state, &owner).await;
+        assert_eq!(open.message(), "Enter the code Keyboard K380 shows.");
+        let answer_req = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+            session_id: ACCESS_INTERACTION_SCOPE.into(),
+            interaction_id: open.id().into(),
+            choice_id: "code".into(),
+            custom_reply: Some("004321".into()),
+            passkey: None,
+            passkey_remember_minutes: None,
+        });
+        let mut cmd =
+            KernelCommand::from_local_request("forwarded-own-answer", None, None, &answer_req);
+        cmd.caller.caller_kind = crate::runtime::command::KernelCallerKind::RemoteClient;
+        cmd.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
+        cmd.caller.user_id = Some(owner.clone());
+        cmd.forwarded_for_agent = Some(crate::runtime::command::ForwardedAgent::InChariox {
+            kernel: "kernel-laptop".into(),
+            grant_id: "reach:run-1".into(),
+            person_asked: true,
+        });
+        f.router.dispatch(cmd, answer_req).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        state.device_request_for_caller(&phone.services, &forwarded_own, pair()),
+        answer
+    );
+    let crate::local::DeviceResult::Bluetooth { bluetooth } = result.unwrap() else {
+        panic!("expected the Bluetooth state");
+    };
+    assert!(bluetooth
+        .devices
+        .iter()
+        .any(|d| d.address == KEYBOARD && d.paired));
     assert!(trusted(&phone));
 }

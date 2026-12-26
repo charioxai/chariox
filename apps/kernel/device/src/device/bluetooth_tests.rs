@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Bluetooth against a BlueZ stand-in served on a private D-Bus with BlueZ's own object paths,
 //! interfaces and property names, listed through an object manager at `/` like BlueZ's.
 use super::test_bus::PrivateBus;
@@ -81,6 +83,12 @@ enum Link {
     /// The same with a PIN code shown as text (DisplayPinCode).
     #[cfg(test)]
     TypePinOnDevice,
+    /// BlueZ asks RequestAuthorization for the device being paired.
+    #[cfg(test)]
+    Authorize,
+    /// BlueZ asks RequestAuthorization for a different device than the one being paired.
+    #[cfg(test)]
+    AuthorizeForeign,
 }
 
 /// The code BlueZ hands the agent; shown with its leading zeros.
@@ -380,6 +388,22 @@ impl Device {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
                 self.bonded()
+            }
+            #[cfg(test)]
+            Link::Authorize | Link::AuthorizeForeign => {
+                let target = if self.link == Link::Authorize {
+                    device
+                } else {
+                    OwnedObjectPath::try_from(device_path(HCI0, SPEAKER)).unwrap()
+                };
+                match self
+                    .ask_agent(&sender, "RequestAuthorization", &(target,))
+                    .await
+                {
+                    None => Err(no_agent()),
+                    Some(Ok(_)) => self.bonded(),
+                    Some(Err(answer)) => Err(agent_refused(&answer)),
+                }
             }
         }
     }
@@ -1706,4 +1730,42 @@ async fn an_unanswered_passkey_to_type_on_the_device_ends_the_pairing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_pin_code_to_type_on_the_device_ends_the_pairing() {
     an_unanswered_code_to_type_on_the_device_ends_the_pairing(Link::TypePinOnDevice).await;
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_authorization_allows_target_device_and_rejects_foreign_device() {
+    let matching = phone(Setup {
+        link: Link::Authorize,
+        ..Setup::default()
+    })
+    .await;
+    let person = Person::default();
+    let state = matching
+        .pair_asking(KEYBOARD, Some(person.answering(None)))
+        .await
+        .unwrap();
+    assert!(paired(&state, KEYBOARD));
+    assert!(
+        person.asked().is_empty(),
+        "target device needs no extra card"
+    );
+    assert!(matching
+        .log()
+        .contains(&format!("Trusted true {}", device_path(HCI0, KEYBOARD))));
+
+    let foreign = phone(Setup {
+        link: Link::AuthorizeForeign,
+        ..Setup::default()
+    })
+    .await;
+    let err = foreign
+        .pair_asking(KEYBOARD, Some(person.answering(None)))
+        .await
+        .unwrap_err();
+    assert_eq!(code(err).0, "bluetooth_pairing_failed");
+    assert!(!foreign
+        .log()
+        .iter()
+        .any(|entry| entry.starts_with("Trusted")));
 }
