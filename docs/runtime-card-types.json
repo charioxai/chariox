@@ -435,6 +435,8 @@
       "device_sim_pin_required_body": "Calls and mobile data stay off until it is unlocked. Enter the PIN in this machine's mobile settings.",
       "device_incoming_calls_failed_title": "Incoming calls may not ring",
       "device_incoming_calls_failed_body": "The mobile connection could not be repaired. Restart this phone to get calls again.",
+      "device_modem_service_failed_title": "Texts and calls stopped working",
+      "device_modem_service_failed_body": "The phone's modem service did not come back, so restart this phone to get texts and calls again.",
       "device_web_older_title": "No remote connection",
       "device_web_older_body": "The web is too old. Update the web to connect.",
       "locked_voice_own_title": "The locked phone answered with its own voice",

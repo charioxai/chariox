@@ -24,17 +24,17 @@ fn registry(health_file: serde_json::Value) -> DeviceRegistry {
         .with_manifest(Manifest::parse(manifest.to_string().as_bytes()).expect("a v1 manifest"))
 }
 
-fn health(notify: bool, updated_at: u64) -> String {
-    let (state, reason) = if notify {
-        ("failed", serde_json::json!("incoming_calls_lost"))
-    } else {
-        ("ok", serde_json::Value::Null)
-    };
+fn health_with_reason(notify: bool, reason: Option<&str>, updated_at: u64) -> String {
+    let state = if notify { "failed" } else { "ok" };
     serde_json::json!({
         "version": 1, "state": state, "reason": reason, "notify": notify,
         "restarts_6h": 2, "restarts_24h": 2, "updated_at": updated_at,
     })
     .to_string()
+}
+
+fn health(notify: bool, updated_at: u64) -> String {
+    health_with_reason(notify, notify.then_some("incoming_calls_lost"), updated_at)
 }
 
 /// Replaces `file` the way a pack does: a finished temporary file renamed over it.
@@ -68,17 +68,16 @@ impl Phone {
         self.temp.path().join("run/chariox/modem-health.json")
     }
 
-    async fn says(&mut self, holds: bool) {
+    async fn says_condition(&mut self, condition: DeviceCondition, holds: bool) {
         let said = tokio::time::timeout(Duration::from_secs(20), self.reported.recv())
             .await
             .expect("the watcher reports within 20 s");
-        assert_eq!(
-            said,
-            Some(DeviceSignal::Condition {
-                condition: DeviceCondition::IncomingCallsFailed,
-                holds
-            })
-        );
+        assert_eq!(said, Some(DeviceSignal::Condition { condition, holds }));
+    }
+
+    async fn says(&mut self, holds: bool) {
+        self.says_condition(DeviceCondition::IncomingCallsFailed, holds)
+            .await;
     }
 
     async fn quiet(&mut self) {
@@ -99,6 +98,9 @@ async fn a_failed_recovery_is_said_once_and_its_end_once() {
     phone.quiet().await;
     write(&phone.file(), &health(false, 1));
     phone.says(false).await;
+    phone
+        .says_condition(DeviceCondition::ModemServiceFailed, false)
+        .await;
     write(&phone.file(), &health(true, 2));
     phone.says(true).await;
     // The pack writes again while it lasts: nothing new for the person.
@@ -109,6 +111,36 @@ async fn a_failed_recovery_is_said_once_and_its_end_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unresponsive_modem_service_reports_its_own_condition_and_clears_on_recovery() {
+    let mut phone = Phone::start(true);
+    phone.quiet().await;
+    write(&phone.file(), &health(false, 1));
+    phone.says(false).await;
+    phone
+        .says_condition(DeviceCondition::ModemServiceFailed, false)
+        .await;
+    write(
+        &phone.file(),
+        &health_with_reason(true, Some("modem_unresponsive"), 2),
+    );
+    phone
+        .says_condition(DeviceCondition::ModemServiceFailed, true)
+        .await;
+    // Repeated writes while unresponsive stay quiet.
+    write(
+        &phone.file(),
+        &health_with_reason(true, Some("modem_unresponsive"), 3),
+    );
+    phone.quiet().await;
+    // Recovery clears ModemServiceFailed without touching IncomingCallsFailed.
+    write(&phone.file(), &health(false, 4));
+    phone
+        .says_condition(DeviceCondition::ModemServiceFailed, false)
+        .await;
+    phone.quiet().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_folder_made_after_the_kernel_started_is_followed() {
     let mut phone = Phone::start(false);
     phone.quiet().await;
@@ -116,6 +148,9 @@ async fn a_folder_made_after_the_kernel_started_is_followed() {
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     write(&file, &health(true, 1));
     phone.says(true).await;
+    phone
+        .says_condition(DeviceCondition::ModemServiceFailed, false)
+        .await;
     // Made again, as when the pack's service is installed anew.
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     phone.quiet().await;
@@ -140,6 +175,9 @@ async fn a_failure_from_before_the_kernel_started_is_said() {
         watcher,
     };
     phone.says(true).await;
+    phone
+        .says_condition(DeviceCondition::ModemServiceFailed, false)
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -148,6 +186,9 @@ async fn a_file_that_says_nothing_usable_changes_nothing() {
     let file = phone.file();
     write(&file, &health(true, 1));
     phone.says(true).await;
+    phone
+        .says_condition(DeviceCondition::ModemServiceFailed, false)
+        .await;
     write(&file, "{\"version\": 1, \"notify\":");
     write(&file, "{\"version\": 1}");
     write(&file, "{\"version\": 2, \"notify\": false}");
