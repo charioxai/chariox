@@ -1349,3 +1349,76 @@ async fn row979_relay_peer_request_refreshes_cloud_identity_and_replays_once_on_
     ));
     server_task.abort();
 }
+
+#[tokio::test]
+async fn managed_slice_relay_token_requests_bypass_active_direct_link() {
+    let worker = crate::config::DaemonConfig::for_tests();
+    let owner = crate::config::DaemonConfig::for_tests();
+    let state = Arc::new(RwLock::new(RelayClientState::default()));
+    let (sender, mut priority_rx, _event_rx) = RelayOutgoingSender::channel(8);
+    let (direct_sender, mut direct_rx) = rtc_dial::RtcDialSender::test_channel();
+    {
+        let mut guard = state.write().await;
+        guard.test_set_connected_sender(sender, "ws://fixture");
+        guard
+            .peer_direct
+            .test_install_link("owner", &owner.relay_public_key, direct_sender);
+    }
+    assert!(state.read().await.peer_direct.has_active_link("owner"));
+
+    let requests = [
+        RelayPeerRequest::ConfirmManagedSliceRelayToken {
+            slice_id: "slice-1".into(),
+            owner_kernel_id: "owner".into(),
+            worker_kernel_id: worker.daemon_id.clone(),
+            activation_nonce: "nonce-1".into(),
+        },
+        RelayPeerRequest::InstallManagedSliceRelayToken {
+            slice_id: "slice-1".into(),
+            owner_kernel_id: "owner".into(),
+            owner_machine_id: "machine-1".into(),
+            activation_nonce: "nonce-1".into(),
+            relay_token: crate::transport::relay_peer::RelayManagedSliceToken::new(
+                "bound-token".into(),
+            ),
+            expires_at_ms: 9_999_999_999_000,
+            relay_recovery_token: crate::transport::relay_peer::RelayManagedSliceToken::new(
+                "recovery-token".into(),
+            ),
+            recovery_expires_at_ms: 9_999_999_999_000,
+        },
+        RelayPeerRequest::RefreshManagedSliceRelayToken {
+            slice_id: "slice-1".into(),
+            owner_kernel_id: "owner".into(),
+            worker_kernel_id: worker.daemon_id.clone(),
+        },
+    ];
+
+    for request in requests {
+        let _waiter = peer_client::enqueue_peer_request_to_known_kernel_via_relay_with_timeout(
+            &worker,
+            &state,
+            ClientTarget {
+                daemon_id: Some("owner".into()),
+                daemon_alias: None,
+            },
+            &owner.relay_public_key,
+            request,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            direct_rx.try_recv().is_err(),
+            "managed slice relay-token control requests must never route over peer_direct"
+        );
+        assert!(
+            matches!(
+                priority_rx.try_recv(),
+                Ok(RelayEnvelope::DaemonPeerRequest { .. })
+            ),
+            "managed slice relay-token control requests must route over the relay socket"
+        );
+    }
+}

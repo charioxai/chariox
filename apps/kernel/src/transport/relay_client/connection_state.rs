@@ -3,6 +3,7 @@
 //! Relay connection state transitions and Cloud presence publication.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,31 @@ const CLOUD_RELAY_PRESENCE_PUBLISH_TIMEOUT: Duration =
 const MANAGED_SLICE_ACTIVATION_EXPECTATION_TTL: Duration = Duration::from_secs(30);
 const MANAGED_SLICE_ACTIVATION_CONFIRMATION_TTL: Duration = Duration::from_secs(30);
 const MANAGED_SLICE_ACTIVATION_CONFIRMATION_MAX_ATTEMPTS: u8 = 3;
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct ManagedSliceActivationSignal {
+    pending: Arc<AtomicBool>,
+    staged: Arc<tokio::sync::Notify>,
+}
+
+impl ManagedSliceActivationSignal {
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub(super) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.staged.notified()
+    }
+
+    fn mark_pending(&self) {
+        self.pending.store(true, Ordering::Release);
+        self.staged.notify_one();
+    }
+
+    fn clear_pending(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct PeerReply {
@@ -70,6 +96,7 @@ pub struct RelayClientState {
     managed_slice_activation_expectations: BTreeMap<String, ManagedSliceRelayActivationExpectation>,
     pending_managed_slice_activation_confirmation:
         Option<PendingManagedSliceActivationConfirmation>,
+    managed_slice_activation_signal: ManagedSliceActivationSignal,
 }
 
 #[cfg(test)]
@@ -352,6 +379,11 @@ impl RelayClientState {
         confirmation: PendingManagedSliceActivationConfirmation,
     ) {
         self.pending_managed_slice_activation_confirmation = Some(confirmation);
+        self.managed_slice_activation_signal.mark_pending();
+    }
+
+    pub(super) fn managed_slice_activation_signal(&self) -> ManagedSliceActivationSignal {
+        self.managed_slice_activation_signal.clone()
     }
 
     pub(crate) fn claim_pending_managed_slice_activation_confirmation(
@@ -366,11 +398,13 @@ impl RelayClientState {
             });
         if expired_or_exhausted {
             self.pending_managed_slice_activation_confirmation = None;
+            self.managed_slice_activation_signal.clear_pending();
             return None;
         }
-        let pending = self
-            .pending_managed_slice_activation_confirmation
-            .as_mut()?;
+        let Some(pending) = self.pending_managed_slice_activation_confirmation.as_mut() else {
+            self.managed_slice_activation_signal.clear_pending();
+            return None;
+        };
         pending.attempts += 1;
         Some(pending.clone())
     }
@@ -401,6 +435,7 @@ impl RelayClientState {
             })
         {
             self.pending_managed_slice_activation_confirmation = None;
+            self.managed_slice_activation_signal.clear_pending();
         }
     }
 
@@ -1007,7 +1042,10 @@ mod tests {
             )
         };
         let mut state = RelayClientState::default();
+        let signal = state.managed_slice_activation_signal();
+        assert!(!signal.has_pending());
         state.stage_managed_slice_activation_confirmation(pending());
+        assert!(signal.has_pending());
         for _ in 0..MANAGED_SLICE_ACTIVATION_CONFIRMATION_MAX_ATTEMPTS {
             assert!(state
                 .claim_pending_managed_slice_activation_confirmation()
@@ -1019,8 +1057,10 @@ mod tests {
         assert!(state
             .pending_managed_slice_activation_confirmation
             .is_none());
+        assert!(!signal.has_pending());
 
         state.stage_managed_slice_activation_confirmation(pending());
+        assert!(signal.has_pending());
         state
             .pending_managed_slice_activation_confirmation
             .as_mut()
@@ -1032,6 +1072,12 @@ mod tests {
         assert!(state
             .pending_managed_slice_activation_confirmation
             .is_none());
+        assert!(!signal.has_pending());
+
+        state.stage_managed_slice_activation_confirmation(pending());
+        assert!(signal.has_pending());
+        state.finish_managed_slice_activation_confirmation("slice-1", "activation-1");
+        assert!(!signal.has_pending());
     }
 
     #[tokio::test]
