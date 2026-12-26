@@ -441,13 +441,41 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Whether `agent_id`'s active turn was started by a verified owner voice on the locked phone
+    /// (or on a phone without a PIN), granting unlocked conversation rights (row 1409).
+    pub fn turn_has_owner_voice_rights(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+    ) -> bool {
+        self.owned
+            .prompt_state_owner
+            .active_prompt_for_agent_snapshot(session, agent_id)
+            .is_some_and(|prompt| self.device_services().is_voice_unlocked_turn(prompt.id()))
+    }
+
+    fn reach_has_owner_voice_rights(&self, caller_id: &str) -> bool {
+        let Some(reach) = self.reach_for_id(caller_id) else {
+            return false;
+        };
+        let Ok(agent) = self.owned.agent_store.get_agent(&reach.agent_id) else {
+            return false;
+        };
+        let Ok(session) = self.owned.session_store.get_session(agent.session_id()) else {
+            return false;
+        };
+        self.turn_has_owner_voice_rights(&session, &reach.agent_id)
+    }
+
     /// For a tool of an agent of this phone.
     pub fn call_texts_for_agent(
         &self,
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> CallTexts {
-        if self.device_services().is_locked() {
+        if self.device_services().is_locked()
+            && !self.turn_has_owner_voice_rights(session, agent_id)
+        {
             CallTexts::Locked
         } else if self.person_asked_at(session, agent_id).is_some() {
             CallTexts::Open
@@ -517,7 +545,8 @@ impl KernelRuntimeState {
             }
             None => Some(self.reach_person_asked(&command.caller.caller_id)),
         };
-        let locked = self.device_services().is_locked();
+        let locked = self.device_services().is_locked()
+            && !self.reach_has_owner_voice_rights(&command.caller.caller_id);
         match person_asked {
             None => CallTexts::OutsideChariox { locked },
             Some(_) if locked => CallTexts::Locked,

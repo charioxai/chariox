@@ -611,6 +611,7 @@ fn parse_settings(rest: &[String]) -> Result<Value, DaemonError> {
                 | LockCommand::Talk { .. }
                 | LockCommand::TalkTo { .. }
                 | LockCommand::SetTalkWhileLocked { .. }
+                | LockCommand::SetHeyPhoneWhileLocked { .. }
         )
     ) {
         return Err(invalid(

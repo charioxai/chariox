@@ -151,7 +151,7 @@ fn client_app_view_protocol_999_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "56843cf7c0546b9af7c8065780fe6e68522d6a5a8d5f95dbbd40f365c5ffe809"
+        "2282e2d219e67ff5e435859c7719f7f9a856d9ccb7af34327df108129c81e38b"
     );
 }
 
