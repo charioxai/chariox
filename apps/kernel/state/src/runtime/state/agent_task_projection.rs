@@ -223,6 +223,100 @@ impl KernelRuntimeOwnedState {
             None => format!("worker kernel `{}`", binding.worker_kernel_id),
         }
     }
+
+    /// The human-readable name a person knows this remote host by (slice name,
+    /// machine alias, OS name, or remembered display name), never a raw kernel
+    /// or machine ID.
+    pub fn remote_machine_display_name(
+        &self,
+        binding: &crate::agent::RemoteAgentBinding,
+    ) -> Option<String> {
+        if let Some(slice) = self
+            .slice_store
+            .resolve_by_worker_kernel_ref(&binding.worker_kernel_id)
+        {
+            if let Some(name) = usable_machine_display_name(Some(&slice.name), binding) {
+                return Some(name);
+            }
+        }
+        let (machines, kernels) = self.notification_inventory_projection.snapshot();
+        if let Some(name) = kernels
+            .iter()
+            .filter(|kernel| kernel.kernel_id == binding.worker_kernel_id)
+            .find_map(|kernel| {
+                usable_machine_display_name(kernel.machine_alias.as_deref(), binding)
+            })
+        {
+            return Some(name);
+        }
+        if !binding.worker_machine_id.is_empty() {
+            if let Some(name) = kernels
+                .iter()
+                .filter(|kernel| kernel.machine_id == binding.worker_machine_id)
+                .find_map(|kernel| {
+                    usable_machine_display_name(kernel.machine_alias.as_deref(), binding)
+                })
+            {
+                return Some(name);
+            }
+        }
+        if let Some(machine) = machines.iter().find(|machine| {
+            (!binding.worker_machine_id.is_empty()
+                && machine.machine_id == binding.worker_machine_id)
+                || machine
+                    .kernels
+                    .iter()
+                    .any(|kernel| kernel.kernel_id == binding.worker_kernel_id)
+        }) {
+            for candidate in [
+                machine.machine_alias.as_deref(),
+                machine.os_machine_name.as_deref(),
+                Some(machine.display_name.as_str()),
+            ] {
+                if let Some(name) = usable_machine_display_name(candidate, binding) {
+                    return Some(name);
+                }
+            }
+        }
+        let inventory = self.notification_inventory_projection.inventory();
+        if !binding.worker_machine_id.is_empty() {
+            if let Some(name) = inventory
+                .offline_machines
+                .iter()
+                .filter(|machine| machine.machine_id == binding.worker_machine_id)
+                .find_map(|machine| {
+                    usable_machine_display_name(Some(&machine.display_name), binding)
+                })
+            {
+                return Some(name);
+            }
+            if let Some(name) = crate::config::DaemonConfig::machine_registry_entries()
+                .into_iter()
+                .filter(|entry| entry.machine_id == binding.worker_machine_id)
+                .find_map(|entry| {
+                    usable_machine_display_name(entry.display_name.as_deref(), binding)
+                })
+            {
+                return Some(name);
+            }
+        }
+        None
+    }
+}
+
+fn usable_machine_display_name(
+    candidate: Option<&str>,
+    binding: &crate::agent::RemoteAgentBinding,
+) -> Option<String> {
+    let name = candidate?.trim();
+    if name.is_empty()
+        || name.chars().any(char::is_control)
+        || name == binding.worker_kernel_id
+        || (!binding.worker_machine_id.is_empty() && name == binding.worker_machine_id)
+    {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 /// Finished tasks a snapshot still carries; a long room must not grow every
@@ -792,6 +886,39 @@ mod tests {
                 before: answer.trim().to_owned(),
                 last: "Done.".into()
             }
+        );
+    }
+
+    #[test]
+    fn row2156_usable_machine_display_name_rejects_raw_ids_and_control_chars() {
+        let binding = crate::agent::RemoteAgentBinding {
+            worker_kernel_id: "kernel-81d9412d7ed0ce49".into(),
+            worker_machine_id: "machine-studio-1".into(),
+            execution_lease_id: "lease-1".into(),
+            leased_agent_id: "leased-1".into(),
+            active_worker_provider_run_id: None,
+            relay_url: None,
+            relay_token: None,
+            relay_peer_protocol_version: None,
+            worker_worktree_id: None,
+        };
+        assert_eq!(
+            usable_machine_display_name(Some("  Studio Mac  "), &binding).as_deref(),
+            Some("Studio Mac")
+        );
+        assert_eq!(usable_machine_display_name(None, &binding), None);
+        assert_eq!(usable_machine_display_name(Some("   "), &binding), None);
+        assert_eq!(
+            usable_machine_display_name(Some("kernel-81d9412d7ed0ce49"), &binding),
+            None
+        );
+        assert_eq!(
+            usable_machine_display_name(Some("machine-studio-1"), &binding),
+            None
+        );
+        assert_eq!(
+            usable_machine_display_name(Some("Studio\nMac"), &binding),
+            None
         );
     }
 }

@@ -566,16 +566,23 @@ impl KernelRuntimeState {
                 prompt.prompt_origin() != crate::session::PromptOrigin::CompletionCheck
             })
         {
+            let lost = self.lost_remote_turn_summary(stale_binding).await;
+            let session = self.owned.session_store.get_session(session_id)?;
+            if self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+                .is_some_and(|prompt| prompt.status() == crate::session::PromptStatus::Cancelling)
+            {
+                return Ok(());
+            }
             return self
                 .settle_lost_remote_prompt_run(
                     session_id,
                     agent_id,
                     stale_binding,
                     stale_provider_run_id,
-                    &format!(
-                        "Worker kernel `{}` lost this turn after accepting it (it restarted or dropped the lease)",
-                        stale_binding.worker_kernel_id
-                    ),
+                    &lost,
                     trigger_error,
                 )
                 .await;
@@ -930,6 +937,34 @@ impl KernelRuntimeState {
                 .end_projected_provider_run(session_id, lost_run)?;
         }
         Ok(())
+    }
+
+    async fn lost_remote_turn_summary(&self, binding: &crate::agent::RemoteAgentBinding) -> String {
+        let machine = self.resolve_remote_machine_display_name(binding).await;
+        match machine.as_deref() {
+            Some(name) => format!("{name} lost this turn"),
+            None => "The other machine lost this turn".to_string(),
+        }
+    }
+
+    async fn resolve_remote_machine_display_name(
+        &self,
+        binding: &crate::agent::RemoteAgentBinding,
+    ) -> Option<String> {
+        if let Some(name) = self.owned.remote_machine_display_name(binding) {
+            return Some(name);
+        }
+        // A kernel with no client watching the machine list may not have cached the relay's
+        // machine names yet; ask once with a short bound before falling back to plain wording.
+        let refresh = self
+            .owned
+            .relay_peer_client
+            .refresh_remote_inventory_projection(
+                self.owned.config_projection.clone(),
+                self.owned.notification_inventory_projection.clone(),
+            );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), refresh).await;
+        self.owned.remote_machine_display_name(binding)
     }
 
     /// The worker accepted this turn and then lost it (`lost` says how), so the
