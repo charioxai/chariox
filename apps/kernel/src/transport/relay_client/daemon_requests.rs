@@ -1356,9 +1356,16 @@ async fn approved_agent_text_outcome(
         unreachable!("the caller matched a Messages send");
     };
     let owner = crate::runtime::command::command_caller_user_id(command);
+    let forwarded_person_asked = matches!(
+        command.forwarded_for_agent,
+        Some(crate::runtime::command::ForwardedAgent::InChariox {
+            person_asked: true,
+            ..
+        })
+    );
     match router
         .runtime_state()
-        .messages_for_approved_agent(&owner, grant_id, request.command)
+        .messages_for_approved_agent(&owner, grant_id, request.command, forwarded_person_asked)
         .await
     {
         Ok(result) => RelayDispatchOutcome::Response(

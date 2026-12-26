@@ -144,10 +144,24 @@ mod tests {
             ask_me: true,
             ..none
         };
+        let person_asked = SaidBefore {
+            person_asked: true,
+            ..none
+        };
+        let person_asked_ask_me = SaidBefore {
+            person_asked: true,
+            ask_me: true,
+            ..none
+        };
         use AgentSwitch::{Allow, Ask, Off};
         for (switch, said, paid, locked, wanted) in [
             (Ask, none, false, false, Some(Text::Ask)),
             (Ask, sudo, false, false, Some(Text::Send)),
+            (Ask, person_asked, false, false, Some(Text::Send)),
+            (Ask, person_asked, false, true, Some(Text::Ask)),
+            (Ask, person_asked, true, false, Some(Text::Ask)),
+            (Ask, person_asked_ask_me, false, false, Some(Text::Ask)),
+            (Off, person_asked, false, false, None),
             (Ask, contact, false, true, Some(Text::Send)),
             (Ask, everyone, false, true, Some(Text::Send)),
             // A number the person chose themselves sends, one that wrote to them does not.

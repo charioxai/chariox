@@ -227,7 +227,7 @@ impl KernelRuntimeState {
         }
         let MessagesCommand::Send { to, body } = &command else {
             return self
-                .messages_for_approved_agent(user, grant_id, command)
+                .messages_for_approved_agent(user, grant_id, command, false)
                 .await;
         };
         let send =
@@ -238,7 +238,7 @@ impl KernelRuntimeState {
             return Ok(result.clone());
         }
         let result = self
-            .messages_for_approved_agent(user, grant_id, command)
+            .messages_for_approved_agent(user, grant_id, command, false)
             .await?;
         *sent = Some(result.clone());
         Ok(result)
@@ -254,6 +254,7 @@ impl KernelRuntimeState {
         user: &str,
         grant_id: &str,
         command: MessagesCommand,
+        forwarded_person_asked: bool,
     ) -> Result<MessagesResult, DaemonError> {
         // The phone and its texts are the kernel owner's.
         if !self.is_gateway_owner(user) {
@@ -268,7 +269,7 @@ impl KernelRuntimeState {
             let said = SaidBefore {
                 sudo: grant_id.starts_with("sudo:"),
                 standing: self.messages_service().standing_send(user, &target)?,
-                person_asked: self.person_asked_in_reach_grant(grant_id),
+                person_asked: forwarded_person_asked,
                 ..Default::default()
             };
             if self.agent_text(&target, said)? == Text::Ask {

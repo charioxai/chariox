@@ -392,6 +392,8 @@ impl KernelGateway {
                     LocalDaemonRequest::Call(_)
                         | LocalDaemonRequest::GetPersonInbox(_)
                         | LocalDaemonRequest::ListInboxCards(_)
+                        | LocalDaemonRequest::Messages(_)
+                        | LocalDaemonRequest::Device(_)
                 ) && directory::reads_person_asked(&kernel)
                     && self.runtime_state.reach_person_asked(&origin.grant_id),
             })

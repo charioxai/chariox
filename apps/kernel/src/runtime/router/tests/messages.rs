@@ -2698,4 +2698,52 @@ fn person_asked_owner_agent_sends_sms_without_card_while_off_paid_guest_and_auto
         "unexpected guest SMS error: {guest_err}"
     );
     assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    // 6) Forwarded cross-kernel SMS (`messages_for_approved_agent`): `forwarded_person_asked = true`
+    //    sends ordinary SMS without refusal, while `false` (autonomous or external grant) stays refused.
+    let forwarded_auto_err = rig
+        .harness
+        .block_on_test_task(async {
+            rig.harness
+                .runtime_state()
+                .messages_for_approved_agent(
+                    &rig.owner,
+                    "reach:remote-run-1",
+                    MessagesCommand::Send {
+                        to: "+12025550303".into(),
+                        body: "Remote autonomous text.".into(),
+                    },
+                    false,
+                )
+                .await
+        })
+        .expect_err("forwarded autonomous reach send must stay refused on Ask");
+    assert_eq!(
+        crate::runtime::kernel_access::Refusal::exact(&forwarded_auto_err),
+        Some(crate::runtime::kernel_access::Refusal::TextNeedsApproval)
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    let forwarded_asked = rig
+        .harness
+        .block_on_test_task(async {
+            rig.harness
+                .runtime_state()
+                .messages_for_approved_agent(
+                    &rig.owner,
+                    "reach:remote-run-1",
+                    MessagesCommand::Send {
+                        to: "+12025550303".into(),
+                        body: "Remote person-asked text.".into(),
+                    },
+                    true,
+                )
+                .await
+        })
+        .expect("forwarded person-asked reach send must succeed without refusal");
+    assert!(
+        matches!(forwarded_asked, MessagesResult::Sent { .. }),
+        "expected MessagesResult::Sent, got {forwarded_asked:?}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 2);
 }

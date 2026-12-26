@@ -148,15 +148,27 @@ impl KernelRuntimeState {
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> bool {
+        let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
+            return false;
+        };
+        if !self.acts_for_kernel_owner(agent.owner_user_id()) || agent.answers_visitor() {
+            return false;
+        }
         self.person_asked_at(session, agent_id).is_some()
     }
 
-    /// Same shared turn-origin check for a `KernelCommand` caller; returns `false` for outside /
-    /// external agents, unknown agents, guest agents, or autonomous turns.
+    /// Same shared turn-origin check for a `KernelCommand` caller; honors forwarded Chariox
+    /// turn origin and returns `false` for outside / external agents, guest-owned agents, or
+    /// autonomous turns.
     pub fn person_asked_in_caller_turn(
         &self,
         caller: &crate::runtime::command::KernelCommand,
     ) -> bool {
+        match &caller.forwarded_for_agent {
+            Some(ForwardedAgent::InChariox { person_asked, .. }) => return *person_asked,
+            Some(ForwardedAgent::OutsideChariox) => return false,
+            None => {}
+        }
         if matches!(
             caller.caller.connection_class,
             Some(crate::local::KernelConnectionClass::ExternalAgent)
@@ -168,15 +180,6 @@ impl KernelRuntimeState {
             return false;
         }
         self.person_asked_in_agent_turn(&agent_id)
-    }
-
-    /// Same shared turn-origin check for a `reach:` grant id; returns `false` for outside /
-    /// external agent grants.
-    pub fn person_asked_in_reach_grant(&self, grant_id: &str) -> bool {
-        let Some(caller) = self.reach_for_id(grant_id) else {
-            return false;
-        };
-        self.person_asked_in_agent_turn(&caller.agent_id)
     }
 
     fn person_asked_in_agent_turn(&self, agent_id: &str) -> bool {
@@ -413,7 +416,7 @@ impl KernelRuntimeState {
     /// The same for a reach caller: what a forwarded request's `OnBehalfOf.person_asked` vouches for.
     pub fn reach_person_asked(&self, grant_id: &str) -> bool {
         self.of_the_reach_turn(grant_id, |session, agent_id| {
-            self.person_asked_at(session, agent_id).is_some()
+            self.person_asked_in_turn(session, agent_id)
         })
     }
 
