@@ -1765,7 +1765,7 @@ async fn row_2224_no_credit_live_voice_and_no_local_voice_refuses_before_accept_
     phone
         .service
         .check_call_voice_ready(
-            "owner-1",
+            OWNER,
             &LiveVoiceSettings {
                 mode: LiveVoiceMode::Auto,
                 provider: Some("openai".into()),
@@ -1788,7 +1788,7 @@ async fn row_2224_no_credit_live_voice_and_no_local_voice_refuses_before_accept_
     let off_err = phone
         .service
         .check_call_voice_ready(
-            "owner-1",
+            OWNER,
             &LiveVoiceSettings {
                 mode: LiveVoiceMode::Off,
                 provider: None,
