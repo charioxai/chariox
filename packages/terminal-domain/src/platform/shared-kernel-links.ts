@@ -19,6 +19,7 @@
 // While a device's own screen is locked, its kernel refuses most questions of the page on it and stops most of
 // its subscriptions. The unlock is therefore announced to every holder like the end of a gap in the events: each
 // reader asks again on the one route it already has (`announcesMissedEvents`), and none keeps a second one.
+import { isKernelTargetAwayMessage } from "@chariox/kernel-transport/kernel-target-away"
 import { announcesMissedEvents, deviceLockedIn, kernelResourcesSentinel, withheldByDeviceLock, type KernelEventRecord } from "./kernel-link.js"
 import { holdRoomAttachment, type RoomAttachment } from "./room-attachment.js"
 import { connectionOfflineMs } from "./kernel-health-policy.js"
@@ -148,6 +149,7 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
     let asking = false
     let failedProbes = 0
     let streamInterrupted = false
+    let targetAwayReason: string | null = null
     let retiredStatus: KernelLinkStatus | null = null
     let reported = false
     const report = (changed: KernelLinkStatus) => { reported = true; observe?.(kernelId, changed) }
@@ -155,7 +157,7 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       if (retiredStatus) return retiredStatus
       const underlying = link.status()
       if (underlying.state === "ready" && failedProbes >= 3 && liveness.now() - heard >= connectionOfflineMs) return { state: "unreachable", reason: "The machine did not answer repeated health checks." }
-      return underlying.state === "ready" && entry.silentSince !== null ? { state: "reconnecting", reason: "The machine is not answering.", since: entry.silentSince, transportReady: true } : underlying
+      return underlying.state === "ready" && entry.silentSince !== null ? { state: "reconnecting", reason: targetAwayReason ?? "The machine is not answering.", since: entry.silentSince, transportReady: true } : underlying
     }
     const announce = () => {
       const now = status()
@@ -163,11 +165,23 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       report(now)
       if (waiting) for (const listener of waiting) listener(now)
     }
+    const errorMessage = (error: unknown) => error instanceof Error ? error.message : typeof error === "string" ? error : ""
+    // The relay itself reported this kernel disconnected: stop advertising ready at once so dots and errors agree.
+    const noteTargetAway = (error: unknown, askedProofs: number) => {
+      if (retiredStatus || proofs !== askedProofs || link.status().state !== "ready") return
+      const message = errorMessage(error)
+      if (!isKernelTargetAwayMessage(message)) return
+      const changed = targetAwayReason === null || entry.silentSince === null
+      targetAwayReason = message
+      entry.silentSince ??= liveness.now()
+      if (changed) { announce(); arm() }
+    }
     const hear = () => {
       if (retiredStatus) return
       heard = liveness.now(); proofs++; failedProbes = 0
-      if (entry.silentSince === null && !streamInterrupted) return
+      if (entry.silentSince === null && targetAwayReason === null && !streamInterrupted) return
       streamInterrupted = false
+      targetAwayReason = null
       entry.silentSince = null
       announce()
       arm()
@@ -209,8 +223,12 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
         return
       }
       // A Room stream can drop while control stays ready. Its next real reply must wake the waiting views too.
-      // Ending a single subscription on an open lane (e.g. device lock) is not a link interruption and recovers on its own subscription.
-      if (event.event === "transport_closed" && source && (event as { readonly closeReason?: unknown }).closeReason !== "kernel subscription ended") streamInterrupted = true
+      if (event.event === "transport_closed") {
+        // Ending a single subscription on an open lane (e.g. device lock) is not a link interruption and recovers on its own subscription.
+        if (source && (event as { readonly closeReason?: unknown }).closeReason !== "kernel subscription ended") streamInterrupted = true
+        const message = (event as { readonly message?: unknown }).message
+        if (typeof message === "string") noteTargetAway(message, proofs)
+      }
       // Transport notifications originate in the client and cannot prove the kernel is alive.
       if (!event.event.startsWith("transport_") && event.event !== "display_transport_lost") hear()
       // The kernel's own heartbeat is the presence evidence Cloud itself counts: whoever remembers presence refreshes it here.
@@ -221,6 +239,7 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       if (retiredStatus) return
       // A real change of the transport replaces any suspicion; a link that is ready again was just heard.
       entry.silentSince = null
+      targetAwayReason = null
       streamInterrupted = false
       heard = liveness.now(); proofs++; failedProbes = 0
       const waiting = listeners.size > 0 ? [...listeners] : null
@@ -237,7 +256,7 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       if (retiredStatus) return null
       if (visibility && !visibility.visible()) return null
       if (link.status().state !== "ready") return null
-      if (entry.silentSince !== null || asking || failedProbes > 0) return liveness.tickMs
+      if (asking || failedProbes > 0 || (entry.silentSince !== null && liveness.now() - heard >= liveness.quietMs)) return liveness.tickMs
       return Math.max(liveness.tickMs, liveness.quietMs - (liveness.now() - heard))
     }
     const arm = () => {
@@ -263,7 +282,13 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       const asked = proofs
       link.send(aliveQuestion, { timeoutMs: liveness.answerMs }).then(hear, error => {
         if (refusedByKernel(error)) { hear(); return }
-        if (!retiredStatus && proofs === asked && link.status().state === "ready") { failedProbes++; entry.silentSince = heard; announce() }
+        if (!retiredStatus && proofs === asked && link.status().state === "ready") {
+          failedProbes++
+          entry.silentSince ??= heard
+          const message = errorMessage(error)
+          if (isKernelTargetAwayMessage(message)) targetAwayReason = message
+          announce()
+        }
       }).finally(() => { asking = false; arm() })
     }
     const runScheduled = () => {
@@ -280,12 +305,14 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       link, status, listeners, eventHandlers, terminals: new Map(), silentSince: null, leases: 0,
       send: (async (request: KernelRequest, options?: KernelSendOptions) => {
         const asked = unlocks
+        const askedProofs = proofs
         let answer: unknown
         try { answer = await sent(request, options) } catch (error) {
           if (withheldByDeviceLock(error)) {
             heard = liveness.now(); proofs++; failedProbes = 0
             refusedWhileLocked(asked)
           } else if (refusedByKernel(error)) hear()
+          else noteTargetAway(error, askedProofs)
           throw error
         }
         hear()
@@ -293,11 +320,13 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
       }) as KernelLink["send"],
       watchResources: async watches => {
         const asked = unlocks
+        const askedProofs = proofs
         try {
           const refused = await link.watchResources(watches)
           if (refused.some(withheldByDeviceLock)) refusedWhileLocked(asked)
           return refused
         } catch (error) {
+          noteTargetAway(error, askedProofs)
           if (withheldByDeviceLock(error)) refusedWhileLocked(asked)
           throw error
         }
@@ -308,7 +337,10 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
         entry.terminals.clear()
       },
       retire: () => {
-        retiredStatus = { state: "unreachable", reason: "The machine did not answer repeated connection attempts." }
+        const current = status()
+        retiredStatus = current.state === "needs-update" || current.state === "access-expired"
+          ? current
+          : { state: "unreachable", reason: "The machine did not answer repeated connection attempts." }
         entry.stop()
         announce()
         void link.close()

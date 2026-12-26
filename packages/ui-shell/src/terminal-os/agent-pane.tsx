@@ -45,6 +45,7 @@ import { keepNotice, offerActions } from "./offer-actions.js"
 import { OfferNotices, UsageLimitStripe } from "./lazy-surfaces.js"
 import type { PasskeyPopupState } from "@chariox/terminal-domain"
 import { unreachableNotice, useKernelRestarted } from "./kernel-unreachable.js"
+import { roomOpenFailureText } from "./room-open-failure.js"
 
 const idlePasskeys = createStore<PasskeyPopupState>({ entries: [], focus: null })
 const EMPTY_PASSKEYS: readonly PasskeyPopupState["entries"][number][] = []
@@ -124,8 +125,8 @@ export { AgentDot }
 export interface SubAgentView { readonly path: readonly AgentPathStep[]; readonly open: (agentId: string) => void; readonly settings: ReportedSettings; /** What the child waits on, from its node of the kernel's tree. */ readonly liveness?: RoomLiveness | undefined; /** Public failure reason from the agent tree when the sub-agent failed before or without a failed turn in its transcript. */ readonly reason?: string | undefined }
 
 /** The parts of a Room that its agents' panes show: a pane is drawn again when one of these changes, not with every change of the Room. */
-const paneRoom = ({ interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, error, agents }: RoomState, agentId: string) => ({
-  interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, error,
+const paneRoom = ({ interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, phase, error, agents }: RoomState, agentId: string) => ({
+  interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, phase, error,
   firstAgentId: agents[0]?.id, own: agents.find(agent => agent.id === agentId),
 })
 
@@ -338,7 +339,8 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   const queueKeys = useRef(new Map<string, string>())
   for (const row of placed.queue) if (row.promptId) queueKeys.current.set(row.promptId, `queue:local:${row.id}`)
   const kernelRestarted = useKernelRestarted(navigator, kernelId)
-  const banners = [...agentBanners.filter(banner => !limitedPrompt || banner.stoppedPromptId !== limitedPrompt).map(banner => banner.queuedPromptId && queueKeys.current.has(banner.queuedPromptId) ? { ...banner, id: queueKeys.current.get(banner.queuedPromptId)! } : banner), ...placed.queue.map(row => ({ id: `queue:local:${row.id}`, label: "Queued prompt", text: row.text })), ...agent.status === "unreachable" && !kernelRestarted ? [{ id: "kernel-unreachable", label: "Not reachable", text: unreachableNotice }] : []]
+  const openFailure = transcript ? null : roomOpenFailureText(room.phase, room.error)
+  const banners = [...agentBanners.filter(banner => !limitedPrompt || banner.stoppedPromptId !== limitedPrompt).map(banner => banner.queuedPromptId && queueKeys.current.has(banner.queuedPromptId) ? { ...banner, id: queueKeys.current.get(banner.queuedPromptId)! } : banner), ...placed.queue.map(row => ({ id: `queue:local:${row.id}`, label: "Queued prompt", text: row.text })), ...agent.status === "unreachable" && !kernelRestarted && (transcript || !openFailure) ? [{ id: "kernel-unreachable", label: "Not reachable", text: unreachableNotice }] : []]
   const agentNotices = useAgentNotices(kernelId, roomId, agent.id, limitedPrompt)
   const hasVisibleSubAgents = subAgents !== undefined && subAgents.tree.nodes.some(node => node.hidden !== true)
   const hasRoomWork = banners.length > 0 || audit.length > 0 || requests.length > 0 || offerNotices.length > 0 || limited.length > 0 || sudo.length > 0 || passkeyStripes.length > 0 || hasVisibleSubAgents || agentNotices.entries.length > 0
@@ -459,6 +461,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
           cancelCreatingMachine ? () => { void cancelCreatingMachine(creation.id) } : undefined) : null}
         {creation?.progress ? <p className="pane-transcript-progress" role="status">{creation.progress}</p> : null}
         {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={liveness} hideClock={agent.status === "unreachable" || (!stopping && inlineConfirmOnly)} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
+          : openFailure ? <p className="pane-transcript-progress" role="alert" data-room-open-error>{openFailure}</p>
           : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {subAgent?.reason && !(shownTranscript?.turns.at(-1)?.outcome && turnOutcomeFailed(shownTranscript.turns.at(-1)!.outcome!)) ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{subAgent.reason}</p></div> : null}
         <PendingPrompts rows={placed.turn} starting={agent.starting === true} stopping={stopping} />
