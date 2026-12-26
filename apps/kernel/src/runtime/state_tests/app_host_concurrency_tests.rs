@@ -72,6 +72,7 @@ async fn host_offer_concurrency() {
         new_path.push(":");
         new_path.push(&current_path);
         std::env::set_var("PATH", new_path);
+        std::env::set_var("DISPLAY", ":0");
     }
     let ViewFixture {
         state,

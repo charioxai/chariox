@@ -12,13 +12,17 @@ use chariox_app_runtime::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 pub const MAX_LINK_BYTES: usize = 8 * 1024;
+const CLIPBOARD_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
+const OPEN_LINK_STARTUP_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct AppHostBroker {
@@ -84,24 +88,23 @@ impl AppHostBroker {
             return Err(error("CAPABILITY_REQUIRED"));
         }
         let action = parse_action(method, params)?;
-        let _permit = self
-            .admission
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| error("APP_BUSY"))?;
-        if let Some((authority, budget)) = authority {
-            authority
-                .enqueue(|| {
-                    budget
-                        .check()
-                        .map_err(|_| super::app_view_authority::not_granted())
-                })
-                .map_err(|err| error(&err.code))?;
+        {
+            let _permit = self
+                .admission
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| error("APP_BUSY"))?;
+            if let Some((authority, budget)) = authority {
+                authority
+                    .enqueue(|| {
+                        budget
+                            .check()
+                            .map_err(|_| super::app_view_authority::not_granted())
+                    })
+                    .map_err(|err| error(&err.code))?;
+            }
         }
-        let action_to_run = action.clone();
-        tokio::task::spawn_blocking(move || execute_host_action(&action_to_run))
-            .await
-            .map_err(|_| error("HOST_ACTION_FAILED"))??;
+        execute_host_action(&action).await?;
         let operation_id = format!("host-action-{:032x}", rand::random::<u128>());
         Ok(json!({
             "operationId": operation_id,
@@ -130,48 +133,61 @@ fn caller_context_value(caller: &CallerContext) -> Value {
     }
 }
 
-fn execute_host_action(action: &AppHostAction) -> Result<(), RemoteError> {
+async fn execute_host_action(action: &AppHostAction) -> Result<(), RemoteError> {
     match action {
-        AppHostAction::ClipboardWrite { text } => write_host_clipboard(text),
-        AppHostAction::OpenLink { url } => open_host_link(url),
+        AppHostAction::ClipboardWrite { text } => write_host_clipboard(text).await,
+        AppHostAction::OpenLink { url } => open_host_link(url).await,
     }
 }
 
-fn write_host_clipboard(text: &str) -> Result<(), RemoteError> {
-    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
-        &[("pbcopy", &[])]
-    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        &[
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-        ]
+fn env_non_empty(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+async fn write_host_clipboard(text: &str) -> Result<(), RemoteError> {
+    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+    if cfg!(target_os = "macos") {
+        candidates.push(("pbcopy", &[]));
     } else {
-        &[
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-            ("wl-copy", &[]),
-        ]
-    };
+        if env_non_empty("WAYLAND_DISPLAY") {
+            candidates.push(("wl-copy", &[]));
+        }
+        if env_non_empty("DISPLAY") {
+            candidates.push(("xclip", &["-selection", "clipboard"]));
+            candidates.push(("xsel", &["--clipboard", "--input"]));
+        }
+    }
     for (program, args) in candidates {
         let mut child = match Command::new(program)
-            .args(*args)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
         {
             Ok(child) => child,
             Err(_) => continue,
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            if stdin.write_all(text.as_bytes()).is_err() {
-                let _ = child.wait();
+        let stdin = child.stdin.take();
+        let bytes = text.as_bytes();
+        let outcome = tokio::time::timeout(CLIPBOARD_HELPER_TIMEOUT, async {
+            if let Some(mut stdin) = stdin {
+                stdin.write_all(bytes).await?;
+                stdin.shutdown().await?;
+                drop(stdin);
+            }
+            child.wait().await
+        })
+        .await;
+        match outcome {
+            Ok(Ok(status)) if status.success() => return Ok(()),
+            Ok(Ok(_)) => continue,
+            Ok(Err(_)) | Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
                 continue;
             }
-        }
-        if child.wait().is_ok_and(|status| status.success()) {
-            return Ok(());
         }
     }
     Err(RemoteError {
@@ -181,27 +197,51 @@ fn write_host_clipboard(text: &str) -> Result<(), RemoteError> {
     })
 }
 
-fn open_host_link(url: &str) -> Result<(), RemoteError> {
+async fn open_host_link(url: &str) -> Result<(), RemoteError> {
+    if !cfg!(target_os = "macos") && !env_non_empty("WAYLAND_DISPLAY") && !env_non_empty("DISPLAY")
+    {
+        return Err(RemoteError {
+            code: "LINK_NOT_OPENED".into(),
+            message: "The link could not be opened on this host.".into(),
+            retryable: Some(false),
+        });
+    }
     let program = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
-    let ok = Command::new(program)
+    let mut child = match Command::new(program)
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if ok {
-        Ok(())
-    } else {
-        Err(RemoteError {
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => {
+            return Err(RemoteError {
+                code: "LINK_NOT_OPENED".into(),
+                message: "The link could not be opened on this host.".into(),
+                retryable: Some(false),
+            });
+        }
+    };
+    match tokio::time::timeout(OPEN_LINK_STARTUP_WAIT, child.wait()).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(_)) | Ok(Err(_)) => Err(RemoteError {
             code: "LINK_NOT_OPENED".into(),
             message: "The link could not be opened on this host.".into(),
             retryable: Some(false),
-        })
+        }),
+        // On Linux xdg-open often launches the browser in the foreground and waits for it to
+        // close; detach reaping once the opener has started cleanly.
+        Err(_) => {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            Ok(())
+        }
     }
 }
 
@@ -402,16 +442,23 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn host_actions_execute_on_host_and_fail_explicitly_when_unavailable() {
+    #[tokio::test]
+    async fn host_actions_execute_on_host_and_fail_explicitly_when_unavailable() {
         use std::os::unix::fs::PermissionsExt;
 
-        struct PathGuard(Option<std::ffi::OsString>);
-        impl Drop for PathGuard {
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl EnvGuard {
+            fn capture(keys: &[&'static str]) -> Self {
+                Self(keys.iter().map(|k| (*k, std::env::var_os(k))).collect())
+            }
+        }
+        impl Drop for EnvGuard {
             fn drop(&mut self) {
-                match &self.0 {
-                    Some(val) => std::env::set_var("PATH", val),
-                    None => std::env::remove_var("PATH"),
+                for (k, v) in &self.0 {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
                 }
             }
         }
@@ -453,12 +500,15 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&open_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let _guard = PathGuard(std::env::var_os("PATH"));
+        let _guard = EnvGuard::capture(&["PATH", "WAYLAND_DISPLAY", "DISPLAY"]);
         std::env::set_var("PATH", dir.path());
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+        std::env::remove_var("DISPLAY");
 
         execute_host_action(&AppHostAction::ClipboardWrite {
             text: "agent copied payload".into(),
         })
+        .await
         .expect("host clipboard write must succeed when OS clipboard tool works");
         assert_eq!(
             std::fs::read_to_string(&copied_file).unwrap(),
@@ -468,10 +518,71 @@ mod tests {
         execute_host_action(&AppHostAction::OpenLink {
             url: "https://example.org/docs".into(),
         })
+        .await
         .expect("host link open must succeed when OS opener works");
         assert_eq!(
             std::fs::read_to_string(&opened_file).unwrap(),
             "https://example.org/docs"
+        );
+
+        // Headless Linux (no WAYLAND_DISPLAY or DISPLAY) fails immediately without invoking tools.
+        if !cfg!(target_os = "macos") {
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("DISPLAY");
+            assert_eq!(
+                execute_host_action(&AppHostAction::ClipboardWrite { text: "x".into() })
+                    .await
+                    .unwrap_err()
+                    .code,
+                "CLIPBOARD_UNAVAILABLE"
+            );
+            assert_eq!(
+                execute_host_action(&AppHostAction::OpenLink {
+                    url: "https://example.org/".into()
+                })
+                .await
+                .unwrap_err()
+                .code,
+                "LINK_NOT_OPENED"
+            );
+            std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+        }
+
+        // Stalled clipboard helper times out within CLIPBOARD_HELPER_TIMEOUT; foreground opener
+        // detaches after OPEN_LINK_STARTUP_WAIT instead of blocking indefinitely.
+        let stall_dir = crate::test_support::TestTempDir::new("chariox-r2248-host-stall");
+        let stall_clip = stall_dir.path().join(clip_script);
+        std::fs::write(&stall_clip, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        std::fs::set_permissions(&stall_clip, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stall_open = stall_dir.path().join(open_script);
+        std::fs::write(&stall_open, "#!/bin/sh\nexec /bin/sleep 1\n").unwrap();
+        std::fs::set_permissions(&stall_open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("PATH", stall_dir.path());
+
+        let clip_started = std::time::Instant::now();
+        assert_eq!(
+            execute_host_action(&AppHostAction::ClipboardWrite {
+                text: "stalled".into()
+            })
+            .await
+            .unwrap_err()
+            .code,
+            "CLIPBOARD_UNAVAILABLE"
+        );
+        assert!(
+            clip_started.elapsed() < Duration::from_secs(5),
+            "stalled clipboard helper must time out promptly"
+        );
+
+        let open_started = std::time::Instant::now();
+        execute_host_action(&AppHostAction::OpenLink {
+            url: "https://example.org/foreground".into(),
+        })
+        .await
+        .expect("foreground-blocking link opener must detach cleanly after startup wait");
+        assert!(
+            open_started.elapsed() < Duration::from_millis(1500),
+            "link opener must not block waiting for launched browser exit"
         );
 
         // When no host tool exists on PATH, fail explicitly instead of silently succeeding.
@@ -479,6 +590,7 @@ mod tests {
         std::env::set_var("PATH", empty.path());
         assert_eq!(
             execute_host_action(&AppHostAction::ClipboardWrite { text: "x".into() })
+                .await
                 .unwrap_err()
                 .code,
             "CLIPBOARD_UNAVAILABLE"
@@ -487,6 +599,7 @@ mod tests {
             execute_host_action(&AppHostAction::OpenLink {
                 url: "https://example.org/".into()
             })
+            .await
             .unwrap_err()
             .code,
             "LINK_NOT_OPENED"
