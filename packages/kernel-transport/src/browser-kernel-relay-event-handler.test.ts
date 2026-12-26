@@ -528,6 +528,110 @@ function kernelEventJson(resumedFromEventId: number): string {
   } satisfies KernelEvent)
 }
 
+test("row 2394: coalesces superseded queued kernel_resource_changed snapshots so a waking page never flashes an already-ended answered call", async () => {
+  const firstDecrypt = deferred<string>()
+  const secondDecrypt = deferred<string>()
+  const thirdDecrypt = deferred<string>()
+  const payloads = new Map<string, Promise<string>>([
+    ["calls-active", firstDecrypt.promise],
+    ["inbox-update", secondDecrypt.promise],
+    ["calls-ended", thirdDecrypt.promise],
+  ])
+  const harness = relayEventHandlerHarness({
+    decryptPayload: async (payload) => payloads.get(typeof payload.ciphertext === "string" ? payload.ciphertext : "") ?? Promise.resolve(kernelEventJson(99)),
+  })
+  const subscription: KernelSubscriptionState = {
+    ...sessionSubscription(),
+    key: "kernel_resources:__kernel_resources__:attachment-1",
+    sessionId: "__kernel_resources__",
+    scope: "kernel_resources",
+  }
+  harness.directory.set(subscription)
+  harness.directory.bindRelay(subscription, fakeRelayKeypair(), "sender")
+
+  const first = harness.handler.handle(eventFrame({ eventId: 10, ciphertext: "calls-active" }), "inventory_event")
+  const second = harness.handler.handle(eventFrame({ eventId: 11, ciphertext: "inbox-update" }), "inventory_event")
+  const third = harness.handler.handle(eventFrame({ eventId: 12, ciphertext: "calls-ended" }), "inventory_event")
+
+  firstDecrypt.resolve(JSON.stringify({
+    event: "kernel_resource_changed",
+    resource: "calls",
+    params: {},
+    revision: "rev-10",
+    body: { snapshot: { data: { open_calls: [{ call_id: "c1", state: "active" }] } } },
+  }))
+  secondDecrypt.resolve(JSON.stringify({
+    event: "kernel_resource_changed",
+    resource: "person_inbox",
+    params: {},
+    revision: "rev-11",
+    body: { snapshot: { data: { items: [] } } },
+  }))
+  thirdDecrypt.resolve(JSON.stringify({
+    event: "kernel_resource_changed",
+    resource: "calls",
+    params: {},
+    revision: "rev-12",
+    body: { snapshot: { data: { open_calls: [] } } },
+  }))
+
+  await Promise.all([first, second, third])
+
+  assert.equal(subscription.lastReceivedEventId, 12)
+  const emitted = harness.events.map((item) => {
+    const e = item.event as { readonly resource?: string; readonly revision?: string }
+    return `${e.resource}:${e.revision}`
+  })
+  assert.deepEqual(
+    emitted,
+    ["person_inbox:rev-11", "calls:rev-12"],
+    "superseded queued calls:active snapshot must not emit ahead of queued calls:ended snapshot",
+  )
+
+  // Uncontended live calls snapshot still delivers immediately.
+  payloads.set("calls-live", Promise.resolve(JSON.stringify({
+    event: "kernel_resource_changed",
+    resource: "calls",
+    params: {},
+    revision: "rev-13",
+    body: { snapshot: { data: { open_calls: [{ call_id: "c2", state: "active" }] } } },
+  })))
+  await harness.handler.handle(eventFrame({ eventId: 13, ciphertext: "calls-live" }), "inventory_event")
+  assert.equal(harness.events.length, 3)
+  assert.equal((harness.events[2]!.event as { readonly revision?: string }).revision, "rev-13")
+
+  // If delivering a buffered earlier resource throws, stop before emitting the trailing event or advancing past the failure.
+  let failInbox = true
+  const failHarness = relayEventHandlerHarness({
+    decryptPayload: async (payload) => payloads.get(typeof payload.ciphertext === "string" ? payload.ciphertext : "") ?? Promise.resolve(kernelEventJson(99)),
+    emitKernelEvent: (event) => {
+      if (failInbox && (event as { readonly resource?: string }).resource === "person_inbox") {
+        failInbox = false
+        throw new Error("consumer failure")
+      }
+    },
+  })
+  const sub2: KernelSubscriptionState = {
+    ...sessionSubscription({ lastReceivedEventId: 9 }),
+    key: "kernel_resources:__kernel_resources__:attachment-2",
+    sessionId: "__kernel_resources__",
+    scope: "kernel_resources",
+  }
+  failHarness.directory.set(sub2)
+  failHarness.directory.bindRelay(sub2, fakeRelayKeypair(), "sender")
+  const d1 = deferred<string>()
+  const d2 = deferred<string>()
+  payloads.set("f1", d1.promise)
+  payloads.set("f2", d2.promise)
+  const p1 = failHarness.handler.handle(eventFrame({ eventId: 10, ciphertext: "f1" }), "inventory_event")
+  const p2 = failHarness.handler.handle(eventFrame({ eventId: 11, ciphertext: "f2" }), "inventory_event")
+  d1.resolve(JSON.stringify({ event: "kernel_resource_changed", resource: "person_inbox", params: {}, revision: "r1", body: { snapshot: { data: {} } } }))
+  d2.resolve(JSON.stringify({ event: "kernel_resource_changed", resource: "calls", params: {}, revision: "r2", body: { snapshot: { data: { open_calls: [] } } } }))
+  await Promise.all([p1, p2])
+  assert.equal(sub2.lastReceivedEventId, 9, "cursor must not advance past a failed buffered resource delivery")
+  assert.equal(failHarness.rejections.length, 1)
+})
+
 function deferred<T>(): {
   readonly promise: Promise<T>
   readonly resolve: (value: T) => void
