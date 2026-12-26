@@ -399,26 +399,52 @@ test("a kernel that ends the file early is reported as it was before, with its o
 })
 
 // A kernel that answers each chunk write `delayMs` after it arrives, as a link with a round trip does.
-function slowWrites(delayMs: number, observe: { open: number; peak: number; failAt?: number }) {
+// With `holdUntil`, holds the first `holdUntil` concurrent write replies at a barrier until that many writes are in flight
+// (or a fallback timeout fires), so concurrency checks stay deterministic under CPU load.
+function slowWrites(delayMs: number, observe: { open: number; peak: number; failAt?: number; holdUntil?: number }) {
   return (serve: ReturnType<typeof serveKernelFiles>) => {
     let index = 0
+    let barrierReleased = false
+    const held: Array<() => void> = []
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+    const releaseHeld = () => {
+      if (barrierReleased) return
+      barrierReleased = true
+      clearTimeout(fallbackTimer)
+      fallbackTimer = undefined
+      for (const flush of held.splice(0)) flush()
+    }
     return (socket: WebSocket, frame: FakeKernelFrame) => {
       if (!frame.request.WriteKernelFile) return serve(socket, frame)
       const mine = index++
       observe.peak = Math.max(observe.peak, ++observe.open)
-      const send = socket.send.bind(socket)
-      socket.send = ((text: string) => setTimeout(() => {
+      const origSend = socket.send
+      const rawSend = origSend.bind(socket)
+      const sendReply = (text: string) => {
         observe.open--
-        if (mine === observe.failAt) send(JSON.stringify({ type: "response", request_id: frame.request_id, response: null, error: { code: "file_io_failed", message: "the disk went away", retryable: false } }))
-        else send(text)
-      }, delayMs)) as typeof socket.send
-      serve(socket, frame)
+        if (mine === observe.failAt) rawSend(JSON.stringify({ type: "response", request_id: frame.request_id, response: null, error: { code: "file_io_failed", message: "the disk went away", retryable: false } }))
+        else rawSend(text)
+      }
+      socket.send = ((text: string) => {
+        if (observe.holdUntil && !barrierReleased) {
+          held.push(() => sendReply(text))
+          if (observe.open >= observe.holdUntil) releaseHeld()
+          else if (!fallbackTimer) fallbackTimer = setTimeout(releaseHeld, 2_000)
+          return
+        }
+        setTimeout(() => sendReply(text), delayMs)
+      }) as typeof socket.send
+      try {
+        serve(socket, frame)
+      } finally {
+        socket.send = origSend
+      }
     }
   }
 }
 
 test("put keeps several chunk writes in flight and the file arrives whole", async () => {
-  const observe = { open: 0, peak: 0 }
+  const observe = { open: 0, peak: 0, holdUntil: MIN_WINDOW }
   await withRig(async ({ store, dir, socket, kernel }) => {
     const content = randomBytes(24 * CHUNK + 99)
     await writeFile(join(dir, "big.bin"), content)
@@ -426,9 +452,10 @@ test("put keeps several chunk writes in flight and the file arrives whole", asyn
     assert.equal(result.exit, 0, result.stderr)
     assert.deepEqual(store.files.get("/srv/big.bin"), content)
     assert.ok(observe.peak >= MIN_WINDOW, `at most ${observe.peak} writes were in flight`)
+    assert.equal(observe.open, 0, "in-flight write counter must return to 0 without stacked send wrappers")
     assert.deepEqual(requestsOf(kernel, "WriteKernelFile").map(write => write.offset), Array.from({ length: 25 }, (_, index) => index * CHUNK))
     assert.equal(JSON.parse(result.stdout).bytes_sent_or_received, content.length)
-  }, slowWrites(20, observe))
+  }, slowWrites(10, observe))
 })
 
 test("put that fails in the middle of the window stops and the next run continues where the target stands", async () => {
