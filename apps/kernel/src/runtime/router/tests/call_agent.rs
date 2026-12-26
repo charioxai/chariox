@@ -6752,7 +6752,13 @@ fn row_2464_agent_call_place_qualifies_local_contact_number_abroad_without_confi
     let dialled = place("Aino Niemi").unwrap();
     assert_eq!(dialled["event"], "dialing");
     assert_eq!(dialled["call"]["number"], "+358405550101");
-    let cards = rig.harness.runtime_state().list_person_inbox_cards();
+    let LocalDaemonResponse::PersonInbox { cards, .. } = rig
+        .harness
+        .dispatch(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .unwrap()
+    else {
+        panic!("inbox");
+    };
     assert!(
         !cards
             .iter()
