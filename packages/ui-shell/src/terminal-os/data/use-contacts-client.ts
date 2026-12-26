@@ -108,8 +108,6 @@ export function useContactsData(
   const rememberedFeed = useOptionalResource(contactsFeedResource, kernelId, undefined)
   const hasRemembered = remembered.state === "data"
   const rememberedFeedData = rememberedFeed.state === "data" ? rememberedFeed.data : null
-  const rememberedFeedRef = useRef(rememberedFeedData)
-  rememberedFeedRef.current = rememberedFeedData
 
   const [localContacts, setLocalContacts] = useState<{ readonly kernelId: KernelId | null; readonly contacts: readonly Contact[] } | null>(null)
   const [readsState, setReadsState] = useState<{ readonly kernelId: KernelId | null; readonly count: number }>({ kernelId: null, count: 0 })
@@ -123,7 +121,7 @@ export function useContactsData(
   contactsRef.current = contacts
   const reads = readsState.kernelId === kernelId ? readsState.count : 0
   const failure = failureState?.kernelId === kernelId ? failureState.message : null
-  const book = (localBook && localBook.kernelId === kernelId ? localBook.book : null) ?? rememberedFeedData?.book ?? null
+  const book = rememberedFeedData?.book ?? (localBook && localBook.kernelId === kernelId ? localBook.book : null)
 
   const photos = useMemo(() => client && contactPhotos(sha256 => client.photo(sha256)), [client])
   useEffect(() => () => photos?.release(), [photos])
@@ -137,7 +135,8 @@ export function useContactsData(
   const publishBook = useCallback((targetKernelId: KernelId, next: ContactBookState) => {
     setLocalBook({ kernelId: targetKernelId, book: next })
     if (store) {
-      const prev = rememberedFeedRef.current
+      const current = store.view(contactsFeedResource, targetKernelId, undefined)
+      const prev = current.state === "data" ? current.data : null
       store.put(contactsFeedResource, targetKernelId, undefined, {
         sequence: prev?.sequence ?? 0,
         photos: prev?.photos ?? 0,
