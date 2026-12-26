@@ -117,7 +117,7 @@ query_unit_state() {
 }
 
 wait_unit_stopped() {
-  local limit="${CHARIOX_SETUP_LIFECYCLE_STOP_WAIT_SECONDS:-30}"
+  local limit="${CHARIOX_SETUP_LIFECYCLE_STOP_WAIT_SECONDS:-60}"
   local waited=0
   while [[ "$waited" -lt "$limit" ]]; do
     local state=""
@@ -189,7 +189,7 @@ if [[ "$LEAVE_CLEAN" == "1" ]]; then
 fi
 
 UNIT_STARTED="1"
-"$SSH_HELPER" "systemd-run --user --unit='$UNIT' --property=StandardOutput=file:'$REMOTE_DIR/run.stdout' --property=StandardError=file:'$REMOTE_DIR/run.stderr' $REMOTE_ARGS"
+"$SSH_HELPER" "systemd-run --user --unit='$UNIT' --property=TimeoutStopSec=90 --property=StandardOutput=file:'$REMOTE_DIR/run.stdout' --property=StandardError=file:'$REMOTE_DIR/run.stderr' $REMOTE_ARGS"
 
 POLL_INTERVAL="${CHARIOX_SETUP_LIFECYCLE_POLL_SECONDS:-10}"
 POLL_FAIL_LIMIT="${CHARIOX_SETUP_LIFECYCLE_SSH_FAIL_LIMIT:-6}"
