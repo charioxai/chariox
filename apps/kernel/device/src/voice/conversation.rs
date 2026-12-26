@@ -157,6 +157,66 @@ impl Shared {
             let _ = self.feed.send(VoiceConversationFeedEvent::State { state });
         }
     }
+
+    /// Enters `Speaking` unless the agent is currently `Thinking` (or already `Speaking`).
+    pub fn enter_speaking(&self) {
+        let changed = {
+            let mut view = self.view();
+            if view.state != VoiceConversationState::Thinking
+                && view.state != VoiceConversationState::Speaking
+            {
+                view.state = VoiceConversationState::Speaking;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = self.feed.send(VoiceConversationFeedEvent::State {
+                state: VoiceConversationState::Speaking,
+            });
+        }
+    }
+
+    /// Leaves `Speaking` for `Listening` when a reply finishes cleanly, without disturbing `Thinking`.
+    pub fn leave_speaking(&self) -> bool {
+        let changed = {
+            let mut view = self.view();
+            if view.state == VoiceConversationState::Speaking {
+                view.state = VoiceConversationState::Listening;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = self.feed.send(VoiceConversationFeedEvent::State {
+                state: VoiceConversationState::Listening,
+            });
+        }
+        changed
+    }
+
+    /// Stops playback and leaves `Speaking` when a reply is cut short by a drop, error, cancellation,
+    /// or conversation end, without disturbing `Thinking`.
+    pub fn stop_speaking(&self) -> bool {
+        let was_speaking = {
+            let mut view = self.view();
+            if view.state == VoiceConversationState::Speaking {
+                view.state = VoiceConversationState::Listening;
+                true
+            } else {
+                false
+            }
+        };
+        if was_speaking {
+            let _ = self.feed.send(VoiceConversationFeedEvent::StopPlayback);
+            let _ = self.feed.send(VoiceConversationFeedEvent::State {
+                state: VoiceConversationState::Listening,
+            });
+        }
+        was_speaking
+    }
 }
 
 /// Everything a new read-aloud stream needs; the target was already checked against the caller.
@@ -375,6 +435,7 @@ impl VoiceConversations {
         let (id, follower) = (conversation_id.clone(), Arc::clone(&shared));
         let task = tokio::spawn(async move {
             let reason = super::step_by_step::run(parts, received, Arc::clone(&follower)).await;
+            follower.stop_speaking();
             if let Some(conversations) = conversations.upgrade() {
                 if conversations.open().remove(&id).is_some() {
                     let _ = follower
@@ -610,6 +671,7 @@ impl VoiceConversations {
                 Ok(())
             }
         };
+        conversation.shared.stop_speaking();
         let _ = conversation
             .shared
             .feed
@@ -747,13 +809,15 @@ impl AgentToolInvoker for ThinkingInvoker {
     }
 }
 
-async fn pump_actions(
-    conversations: Weak<VoiceConversations>,
-    conversation_id: String,
-    mut actions: broadcast::Receiver<DuplexAction>,
-    shared: Arc<Shared>,
-) {
-    let mut captions = Captions::default();
+/// Pumps one live duplex session's actions onto `shared` until the session closes.
+/// Every exit out of a reply — completion, barge-in, dropped reply, error, or disconnect —
+/// leaves `VoiceConversationState::Speaking` so a subsequent or reconnected reply emits a
+/// fresh `VoiceConversationFeedEvent::State { state: Speaking }`.
+async fn pump_session_actions(
+    captions: &mut Captions,
+    actions: &mut broadcast::Receiver<DuplexAction>,
+    shared: &Shared,
+) -> String {
     let reason = loop {
         let action = match actions.recv().await {
             Ok(action) => action,
@@ -767,9 +831,7 @@ async fn pump_actions(
                 pcm,
                 sample_rate_hz,
             } => {
-                if shared.view().state != VoiceConversationState::Thinking {
-                    shared.set_state(VoiceConversationState::Speaking);
-                }
+                shared.enter_speaking();
                 if shared.speaker.load(Ordering::SeqCst) {
                     let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
                     let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
@@ -794,19 +856,41 @@ async fn pump_actions(
                 let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
                 shared.set_state(VoiceConversationState::Listening);
             }
-            DuplexAction::Mark(DuplexMark::ResponseFinished) => {
+            DuplexAction::ReplyDropped(_) => {
                 captions.close_line();
-                if shared.view().state == VoiceConversationState::Speaking {
-                    shared.set_state(VoiceConversationState::Listening);
-                }
+                shared.stop_speaking();
             }
+            DuplexAction::Mark(mark) => match mark {
+                DuplexMark::ResponseFinished => {
+                    captions.close_line();
+                    shared.leave_speaking();
+                }
+                DuplexMark::CallerSpeechStarted
+                | DuplexMark::CallerSpeechStopped
+                | DuplexMark::CallerWordless
+                | DuplexMark::CallerWords
+                | DuplexMark::ResponseStarted => {}
+            },
+            DuplexAction::AgentToolCompleted { .. } | DuplexAction::GuidanceApplied { .. } => {}
             DuplexAction::Closed { reason } => {
                 break reason
                     .unwrap_or_else(|| "The voice service closed the conversation.".to_owned());
             }
-            _ => {}
         }
     };
+    captions.close_line();
+    shared.stop_speaking();
+    reason
+}
+
+async fn pump_actions(
+    conversations: Weak<VoiceConversations>,
+    conversation_id: String,
+    mut actions: broadcast::Receiver<DuplexAction>,
+    shared: Arc<Shared>,
+) {
+    let mut captions = Captions::default();
+    let reason = pump_session_actions(&mut captions, &mut actions, &shared).await;
     let Some(conversations) = conversations.upgrade() else {
         return;
     };
@@ -944,6 +1028,8 @@ async fn read_aloud(
             shared.set_state(VoiceConversationState::Listening);
         }
     };
+    captions.close_line();
+    shared.stop_speaking();
     let Some(conversations) = conversations.upgrade() else {
         return;
     };
