@@ -1841,6 +1841,7 @@ export class KernelBrowserHost {
     const deferred = this.deferredRestoreTabs?.get(tabId);
     const blankDoc = deferred?.blankDocId;
     const currentDoc = this.browser.documentIdsByTarget?.get(live.target_id) ?? live.document_id;
+    const waitMs = Number.isFinite(this.deferredCommitWaitMs) && this.deferredCommitWaitMs > 0 ? this.deferredCommitWaitMs : 5_000;
     if (deferred && blankDoc && currentDoc === blankDoc && typeof this.browser.whenDocumentMoves === "function") {
       const watch = this.browser.whenDocumentMoves(live.target_id, blankDoc);
       let onAbort;
@@ -1852,7 +1853,7 @@ export class KernelBrowserHost {
           })
         : null;
       try {
-        await (aborted ? Promise.race([withinMs(watch.promise, 5_000), aborted]) : withinMs(watch.promise, 5_000));
+        await (aborted ? Promise.race([withinMs(watch.promise, waitMs), aborted]) : withinMs(watch.promise, waitMs));
       } finally {
         watch.cancel();
         if (onAbort) signal?.removeEventListener("abort", onAbort);
@@ -1860,16 +1861,19 @@ export class KernelBrowserHost {
       assertNotCancelled(signal);
     }
     const updated = this.tabs.get(tabId) ?? live;
-    const liveDoc = this.browser.documentIdsByTarget?.get(updated.target_id);
+    const liveDoc = this.browser.documentIdsByTarget?.get(updated.target_id) ?? updated.document_id;
+    if (deferred && blankDoc && liveDoc === blankDoc && this.deferredRestoreTabs?.has(tabId)) {
+      throw new BrowserActionError("browser_cdp_timeout", "deferred restored tab is still loading");
+    }
     if (typeof liveDoc === "string" && liveDoc) updated.document_id = liveDoc;
   }
   async resumeDeferredRestore(tabId, { waitForCommit = false, signal } = {}) {
     if (!this.deferredRestoreTabs?.size && !this.resumingRestoreTabs?.size) return false;
     const pending = this.resumingRestoreTabs?.get(tabId);
     if (pending) {
-      const done = await pending;
-      if (waitForCommit && done) await this.waitForDeferredCommit(tabId, signal);
-      return done;
+      const result = await pending;
+      if (waitForCommit && result?.resumed && !result.committed) await this.waitForDeferredCommit(tabId, signal);
+      return Boolean(result?.resumed);
     }
     const deferred = this.deferredRestoreTabs?.get(tabId);
     if (!deferred || deferred.navigated) {
@@ -1880,7 +1884,7 @@ export class KernelBrowserHost {
       const tab = this.tabs.get(tabId);
       if (!tab || !this.browser) {
         this.deferredRestoreTabs.delete(tabId);
-        return false;
+        return { resumed: false, committed: false };
       }
       await this.wakeTarget(tab.target_id);
       const connection = await this.browser.ensureConnection();
@@ -1930,10 +1934,14 @@ export class KernelBrowserHost {
       const live = this.tabs.get(tabId) ?? tab;
       live.url = deferred.url;
       this.stateSignal.notify();
-      return true;
+      return { resumed: true, committed };
     })().finally(() => { this.resumingRestoreTabs?.delete(tabId); });
     this.resumingRestoreTabs?.set(tabId, run);
-    return run;
+    const result = await run;
+    if (waitForCommit && result.resumed && !result.committed) {
+      throw new BrowserActionError("browser_cdp_timeout", "deferred restored tab is still loading");
+    }
+    return result.resumed;
   }
   async resumeQuarantinedRestore(tabId) {
     const url = this.quarantinedRestoreUrls.get(tabId);

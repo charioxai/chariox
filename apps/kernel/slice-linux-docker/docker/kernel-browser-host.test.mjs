@@ -8039,3 +8039,124 @@ test("Row 2372: across restart, background playing audio stops without auto-resu
   assert.equal(afterShow.tabs.find(t => t.tab_id === loudBgId)?.muted, false);
   assert.equal(afterShow.tabs.find(t => t.tab_id === mutedBgId)?.muted, true);
 }));
+
+test("Row 2372 P2: real BrowserCdpClient lets an agent navigate an unvisited deferred tab directly without stale_document_reference or loading the old URL", () => using(async ({ host, sent, pages, connection }, root) => {
+  const frontId = "host-tab-agentnav-front";
+  const bgId = "host-tab-agentnav-bg";
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 4,
+    active_tab_id: frontId,
+    tabs: [
+      { tab_id: frontId, url: "https://front.example/home", title: "Front" },
+      { tab_id: bgId, url: "https://old-saved.example/never-load", title: "Old Saved" },
+    ],
+  }));
+
+  await host.start();
+  const state = await host.request({ op: "state" });
+  const bgTarget = host.tabs.get(bgId).target_id;
+  assert.ok(host.browser.documentIdsByTarget.get(bgTarget)?.startsWith("deferred:"), "unvisited background tab starts with synthetic deferred document_id");
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    const target = session?.replace("session-", "");
+    if (method === "Page.navigate" && target && pages.has(target)) {
+      const loaderId = `doc-nav-${target}`;
+      pages.set(target, { ...pages.get(target), url: params.url, document_id: loaderId });
+      sent.push({ method, params, session });
+      return { frameId: "frame", loaderId };
+    }
+    if (method === "Page.getFrameTree" && target && pages.has(target)) {
+      sent.push({ method, params, session });
+      const page = pages.get(target);
+      return { frameTree: { frame: { id: "frame", url: page.url ?? "about:blank", loaderId: page.document_id ?? `doc-${target}` } } };
+    }
+    return origSend(method, params, session);
+  };
+
+  const navigated = await host.request({
+    op: "navigate",
+    tab_id: bgId,
+    generation: state.generation,
+    url: "https://direct-target.example/new",
+    _agent_input: true,
+  });
+  const navUrls = sent.filter(m => m.method === "Page.navigate").map(m => m.params.url);
+  assert.equal(navUrls.includes("https://old-saved.example/never-load"), false, "direct agent navigate must not load the old saved URL first");
+  assert.equal(navUrls.includes("https://direct-target.example/new"), true, "direct agent navigate must reach the requested URL");
+  assert.equal(pages.get(bgTarget)?.url, "https://direct-target.example/new");
+  assert.equal(navigated.tabs.find(t => t.tab_id === bgId)?.url, "https://direct-target.example/new");
+}, { realCdp: true }));
+
+test("Row 2372 P2: commit-wait timeout on slow deferred restore refuses to snapshot about:blank (both concurrent reader and initiating reader)", () => using(async ({ host, pages, connection }, root) => {
+  const frontId = "host-tab-slow-front";
+  const bgShowId = "host-tab-slow-show";
+  const bgInitId = "host-tab-slow-init";
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 5,
+    active_tab_id: frontId,
+    tabs: [
+      { tab_id: frontId, url: "https://front.example/home", title: "Front" },
+      { tab_id: bgShowId, url: "https://slow-show.example/page", title: "Slow Show" },
+      { tab_id: bgInitId, url: "https://slow-init.example/page", title: "Slow Init" },
+    ],
+  }));
+
+  await host.start();
+  host.deferredCommitWaitMs = 40;
+  const state = await host.request({ op: "state" });
+  let snapCount = 0;
+  const origSnap = host.browser.snapshot.bind(host.browser);
+  host.browser.snapshot = async binding => { snapCount++; return origSnap(binding); };
+
+  // Case 1: show_tab starts a slow restored page whose server has not committed yet (page stays about:blank until late commit).
+  const showTarget = host.tabs.get(bgShowId).target_id;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === "Page.navigate" && params?.url === "https://slow-show.example/page") {
+      return { frameId: "frame-slow", loaderId: pages.get(showTarget)?.document_id };
+    }
+    return origSend(method, params, session);
+  };
+  let resolveMove;
+  host.browser.whenDocumentMoves = () => ({ promise: new Promise(resolve => { resolveMove = resolve; }), cancel() {} });
+  await host.request({ op: "show_tab", tab_id: bgShowId, generation: state.generation });
+  const blankDoc = host.deferredRestoreTabs.get(bgShowId)?.blankDocId;
+  assert.ok(blankDoc, "slow show_tab records blankDocId while commit is pending");
+  host.browser.documentIdsByTarget ??= new Map();
+  host.browser.documentIdsByTarget.set(showTarget, blankDoc);
+
+  await assert.rejects(
+    host.request({ op: "snapshot", tab_id: bgShowId, generation: state.generation, _agent_input: true }),
+    error => error?.code === "browser_cdp_timeout",
+    "concurrent snapshot after commit-wait expiry must fail with browser_cdp_timeout instead of reading about:blank",
+  );
+  assert.equal(snapCount, 0, "snapshot must never execute against uncommitted about:blank");
+
+  // Once the slow server finally commits, a follow-up snapshot succeeds against the committed document.
+  const committedDoc = `${blankDoc}-late-commit`;
+  pages.get(showTarget).url = "https://slow-show.example/page";
+  pages.get(showTarget).document_id = committedDoc;
+  host.browser.documentIdsByTarget.set(showTarget, committedDoc);
+  resolveMove?.();
+  await host.request({ op: "snapshot", tab_id: bgShowId, generation: state.generation, _agent_input: true });
+  assert.equal(snapCount, 1);
+
+  // Case 2: initiating waitForCommit resume (snapshot directly on unvisited tab) times out as still_loading.
+  const origNav = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async () => {
+    throw Object.assign(new Error("browser CDP method Page.navigate timed out after 5000ms"), { code: "browser_cdp_timeout" });
+  };
+  try {
+    await assert.rejects(
+      host.request({ op: "snapshot", tab_id: bgInitId, generation: state.generation, _agent_input: true }),
+      error => error?.code === "browser_cdp_timeout",
+      "initiating snapshot whose deferred navigate timed out must not proceed against about:blank",
+    );
+    assert.equal(snapCount, 1, "initiating snapshot must not execute against uncommitted about:blank");
+    assert.equal(host.deferredRestoreTabs.get(bgInitId)?.navigated, true, "in-flight load stays marked navigated for later reads");
+  } finally {
+    host.browser.navigate = origNav;
+  }
+}));
+
