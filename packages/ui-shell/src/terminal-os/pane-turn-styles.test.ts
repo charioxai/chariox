@@ -32,17 +32,17 @@ test("MP-08 settled turns with content-visibility: auto leave room for multi-dig
   assert.match(freeformMarkdownStyles, /\.freeform-markdown\s+ul\s*\{[^}]*padding-left:\s*1\.5em;/, ".freeform-markdown ul keeps 1.5em")
 })
 
-// Row 1722: at 390 px "sent at 7:14 AM · cancelled after 12s" was cut in both parts at once, because the hidden Edit button kept its
-// own place at the end of the line. On a phone the words get the whole width and wrap when they need more; nothing of them is cut.
-test("row 1722: on a phone the line under a prompt wraps instead of cutting its words, and Edit takes no width of its own", () => {
+// Row 1722 & 2220: at 390 px "sent at 7:14 AM · cancelled after 12s" wraps cleanly instead of clipping, and the always-visible
+// 44 px Edit touch target sits before the clock without pulling the clock into the pencil icon or hiding the clock on focus.
+test("row 1722 & 2220: on a phone the line under a prompt wraps instead of cutting its words, and Edit leaves room before the clock", () => {
   const phone = /@media \(max-width: 700px\) \{\n(\.ap-info > \.ap-meta [\s\S]*?)\n\}\n/.exec(paneStyles)?.[1]
   assert.ok(phone, "the phone has its own rules for the line")
   assert.match(phone, /\.ap-info > \.ap-meta \{ flex-wrap: wrap;/)
-  // 4 px padding on both sides of the icon, 7 px gap to the clock, 4 px pulled out to the left: together no width.
-  assert.match(phone, /\.ap-edit \{ order: -1; margin-left: -4px; margin-right: calc\(-11px - var\(--ap-icon\)\); \}/)
+  assert.match(phone, /\.ap-info > \.ap-meta > \.ap-edit \{ order: -1; \}/, "Edit moves before the clock without overriding the 44px touch-target margins")
+  assert.doesNotMatch(phone, /margin-right:\s*calc\(-11px/, "higher-specificity phone rule must not override touch-target margin and collide pencil with clock")
+  assert.doesNotMatch(phone, /:has\(> \.ap-edit\) > svg \{ visibility: hidden;/, "clock stays visible beside the always-visible phone Edit button")
   assert.match(paneStyles, /\.ap-info \.ap-edit \{[^}]*padding: var\(--size-4\);/)
   assert.match(paneStyles, /\.ap-meta \{[^}]*gap: var\(--size-7\);/)
-  assert.match(phone, /:has\(> \.ap-edit\) > svg \{ visibility: hidden; \}/, "the clock gives its place while Edit shows")
 })
 
 test("choosing a pane in a Room sets its colour only where it shows, never on the conversation, whose every element would inherit it", () => {
