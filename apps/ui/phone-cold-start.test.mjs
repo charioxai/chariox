@@ -17,126 +17,6 @@ const executablePath = [
 
 const origin = "http://127.0.0.1:4173"
 
-const entrySource = `
-import { createDataStore, startNavigator } from "@chariox/terminal-domain"
-import { builtInLook } from "@chariox/terminal-os-model"
-import { startTerminalOs } from "@chariox/ui-shell"
-import { browserClientStorage } from "@chariox/ui-web-platform/browser-client-storage"
-
-const phoneId = "phone-1"
-const lockState = {
-  pin_configured: true,
-  pin_length: 4,
-  locked: false,
-  chariox_locked: false,
-  shell_locked: false,
-  screen_blanked: false,
-  failed_attempts: 0,
-  enforced_for_client: true,
-}
-
-const eventListeners = new Set()
-const statusListeners = new Set()
-let linkStatus = { state: "ready", protocol: 1100 }
-const emit = event => { for (const listener of [...eventListeners]) listener(event) }
-
-const link = {
-  status: () => linkStatus,
-  onStatus: listener => { statusListeners.add(listener); return () => statusListeners.delete(listener) },
-  onEvent: listener => { eventListeners.add(listener); return () => eventListeners.delete(listener) },
-  watchRoomList: async () => {},
-  watchSession: async () => {},
-  unwatchSession: async () => {},
-  openUiSurface: async () => "ui-surface-subscription",
-  watchResources: async watches => {
-    queueMicrotask(() => {
-      for (const watch of watches) {
-        if (watch.resource === "device_area" && watch.params?.area === "lock") {
-          emit({
-            event: "kernel_resource_changed",
-            resource: "device_area",
-            params: { area: "lock" },
-            revision: "r1",
-            body: { snapshot: { data: { result: { op: "lock", lock: lockState } } } },
-          })
-        }
-      }
-    })
-    return []
-  },
-  send: async request => {
-    const dev = request?.Device?.command
-    if (dev?.op === "lock") return { Device: { result: { op: "lock", lock: lockState } } }
-    if (dev?.op === "battery") return { Device: { result: { op: "battery", battery: { percent: 84, charging: false, present: true } } } }
-    if (dev?.op === "wifi") return { Device: { result: { op: "wifi", wifi: { enabled: true, connected: true, ssid: "Home" } } } }
-    if (dev?.op === "mobile") return { Device: { result: { op: "mobile", mobile: { available: false } } } }
-    if (dev?.op === "notifications") return { Device: { result: { op: "notifications", notifications: { do_not_disturb: false } } } }
-    if ("ListSessions" in request) return { SessionsListed: { sessions: [] } }
-    if ("GetPersonInbox" in request) return { PersonInbox: { cards: [], mutes: [], app_rules: [] } }
-    if ("ListAppInstallations" in request) return { AppInstallations: { installations: [], next_cursor: null } }
-    if ("ListAssistants" in request) return { Assistants: { assistants: [] } }
-    if ("GetMachineInfo" in request) return { MachineInfo: { machine_id: "phone", display_name: "Phone", hostname: "phone", os: "linux", arch: "aarch64" } }
-    if ("ListProviders" in request) return { ProvidersListed: { providers: [] } }
-    if ("ListComponentUpdates" in request) return { ComponentUpdatesListed: { entries: [] } }
-    return {}
-  },
-  close: async () => {},
-}
-
-const entry = {
-  kernelId: phoneId,
-  displayName: "Phone",
-  issuer: "cloud",
-  presence: "online",
-  localProtocol: 1100,
-}
-
-const directory = {
-  list: async () => [entry],
-  onChanged: () => () => {},
-}
-
-const identity = {
-  principal: async () => "person-1",
-  lastPrincipal: () => "person-1",
-  userId: () => null,
-}
-
-const themeId = document.documentElement.dataset.theme === "dark" ? "catppuccin-mocha" : "original"
-const lookValue = builtInLook(themeId)
-const look = {
-  current: () => lookValue,
-  subscribe: () => () => {},
-  changeLayout: () => {},
-  reset: () => {},
-  document: () => new Promise(() => {}),
-}
-
-const storage = browserClientStorage()
-const data = createDataStore({ principal: "person-1" })
-const navigator = startNavigator({ directory, openKernelLink: () => link, data })
-
-startTerminalOs(document, {
-  identity,
-  storage,
-  navigator,
-  data,
-  look,
-  localKernelId: phoneId,
-  linkCarriers: { get: () => ({}), subscribe: () => () => {} },
-})
-
-setTimeout(() => {
-  emit({
-    event: "kernel_resource_changed",
-    resource: "device_area",
-    params: { area: "lock" },
-    revision: "r2",
-    body: { snapshot: { data: { result: { op: "lock", lock: lockState } } } },
-  })
-}, 100)
-`
-
 test("cold phone page start with Talk while locked unset shows the home screen with nothing over it", { timeout: 60_000 }, async t => {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
   assert.ok(executablePath)
@@ -145,7 +25,7 @@ test("cold phone page start with Talk while locked unset shows the home screen w
   assert.ok(stylesFile, "built standalone stylesheet must exist in dist/assets")
 
   const bundle = await build({
-    stdin: { contents: entrySource, resolveDir: join(import.meta.dirname, "../../packages/ui-shell") },
+    entryPoints: [join(import.meta.dirname, "src/phone-cold-start-harness.ts")],
     bundle: true,
     write: false,
     format: "esm",
