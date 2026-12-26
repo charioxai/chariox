@@ -458,14 +458,140 @@ impl DropBackoff {
     }
 }
 
+/// Relay settings that determine where and how the connector connects.
+/// Unrelated daemon config updates do not change this key and never end a backoff wait.
+#[derive(Clone, PartialEq)]
+struct RelaySettingsKey {
+    relay_url: Option<String>,
+    relay_token: Option<String>,
+    cloud_relay: Option<crate::config::PersistedCloudRelayProfile>,
+}
+
+impl RelaySettingsKey {
+    fn from_config(config: &crate::config::DaemonConfig) -> Self {
+        Self {
+            relay_url: config.relay_url.clone(),
+            relay_token: config.relay_token.clone(),
+            cloud_relay: config.cloud_relay.clone(),
+        }
+    }
+}
+
+/// The connector's view of dynamic relay settings: waits end early when relay settings actually
+/// change, and the change is kept for the next pass to reset its backoffs (row 2138).
+struct RelaySettingsFollower {
+    receiver: Option<watch::Receiver<RelaySettingsKey>>,
+    last: Option<RelaySettingsKey>,
+    changed: bool,
+}
+
+impl RelaySettingsFollower {
+    fn static_relay() -> Self {
+        Self {
+            receiver: None,
+            last: None,
+            changed: false,
+        }
+    }
+
+    fn observe(router: &CommandRouter) -> Self {
+        let initial = RelaySettingsKey::from_config(&router.relay_config_snapshot());
+        let (sender, receiver) = watch::channel(initial.clone());
+        router.observe_relay_config_updates(move |config| {
+            let next = RelaySettingsKey::from_config(config);
+            sender.send_if_modified(|current| {
+                if *current != next {
+                    *current = next;
+                    true
+                } else {
+                    false
+                }
+            });
+        });
+        Self {
+            receiver: Some(receiver),
+            last: Some(initial),
+            changed: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_receiver(receiver: watch::Receiver<RelaySettingsKey>) -> Self {
+        let last = receiver.borrow().clone();
+        Self {
+            receiver: Some(receiver),
+            last: Some(last),
+            changed: false,
+        }
+    }
+
+    fn note_seen(&mut self, config: &crate::config::DaemonConfig) {
+        if self.receiver.is_some() {
+            self.last = Some(RelaySettingsKey::from_config(config));
+        }
+    }
+
+    fn has_watcher(&self) -> bool {
+        self.receiver.is_some()
+    }
+
+    async fn next_change(&mut self) -> bool {
+        let Some(receiver) = self.receiver.as_mut() else {
+            return std::future::pending().await;
+        };
+        loop {
+            {
+                let current = receiver.borrow_and_update();
+                if self.last.as_ref() != Some(&*current) {
+                    self.last = Some(current.clone());
+                    self.changed = true;
+                    return true;
+                }
+            }
+            if receiver.changed().await.is_err() {
+                self.receiver = None;
+                return false;
+            }
+        }
+    }
+
+    fn take_change(&mut self) -> bool {
+        if let Some(receiver) = self.receiver.as_mut() {
+            let current = receiver.borrow_and_update();
+            if self.last.as_ref() != Some(&*current) {
+                self.last = Some(current.clone());
+                self.changed = true;
+            }
+        }
+        std::mem::take(&mut self.changed)
+    }
+}
+
 /// Waits `delay` before the next attempt. True when shutdown was asked. A change of the network path
-/// ends the wait at once (row 1086): the next pass starts its backoffs over on the new path.
+/// (row 1086) or of the relay settings (row 2138) ends the wait at once: the next pass starts its
+/// backoffs over.
 async fn wait_for_reconnect_delay(
     shutdown: &mut watch::Receiver<bool>,
     path: &mut PathFollower,
+    settings: &mut RelaySettingsFollower,
     delay: Duration,
 ) -> bool {
-    path.wait(shutdown, delay).await
+    if *shutdown.borrow() {
+        return true;
+    }
+    let wait = path.wait(shutdown, delay);
+    tokio::pin!(wait);
+    loop {
+        let watch_settings = settings.has_watcher();
+        tokio::select! {
+            stopped = &mut wait => return stopped,
+            changed = settings.next_change(), if watch_settings => {
+                if changed {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 /// A relay socket that no longer leaves from the machine's current path is replaced at once.
@@ -852,16 +978,12 @@ async fn run_daemon_relay_connector_inner(
             shutdown.clone(),
         ));
     }
-    // Row 2074: without a relay there is nothing to do until the settings change.
-    let settings_changed = Arc::new(tokio::sync::Notify::new());
-    if static_relay.is_none() {
-        let changed = Arc::downgrade(&settings_changed);
-        router.observe_relay_config_updates(move |_| {
-            if let Some(changed) = changed.upgrade() {
-                changed.notify_one();
-            }
-        });
-    }
+    // Rows 2074 & 2138: watch relay settings so idle and backoff waits end as soon as they change.
+    let mut settings = if static_relay.is_none() {
+        RelaySettingsFollower::observe(&router)
+    } else {
+        RelaySettingsFollower::static_relay()
+    };
     let mut missing_relay_config_reported = false;
     let mut reconnect_attempt = 0_u32;
     let mut token_refresh_failures = 0_u32;
@@ -899,6 +1021,25 @@ async fn run_daemon_relay_connector_inner(
             drop_backoff = DropBackoff::default();
             registration_backoff = registration::RefusalBackoff::default();
         }
+        // Row 2138: a change of the relay settings means what failed on the old relay/token says
+        // nothing about the new one, so renewal and reconnect start over without delay.
+        if settings.take_change() {
+            crate::logging::info_with_fields(
+                "daemon.relay_client",
+                "relay settings changed; reconnecting now",
+                serde_json::json!({
+                    "reconnect_attempt": reconnect_attempt,
+                    "token_refresh_failures": token_refresh_failures,
+                    "refused_failures": refused_failures,
+                }),
+            );
+            reconnect_attempt = 0;
+            token_refresh_failures = 0;
+            refused_failures = 0;
+            refresh_error = None;
+            drop_backoff = DropBackoff::default();
+            registration_backoff = registration::RefusalBackoff::default();
+        }
         // Every pass starts disconnected: before a first connect, after a failed one, and while
         // waiting for a token or a relay configuration. The list shows what the kernel remembers
         // and ages it, whatever stalls the connect.
@@ -908,6 +1049,7 @@ async fn run_daemon_relay_connector_inner(
 
         if static_relay.is_none() {
             let config = router.relay_config_snapshot();
+            settings.note_seen(&config);
             if should_refresh_cloud_relay(&config) {
                 let cloud_refresh_started = Instant::now();
                 match bounded_cloud_relay_refresh(
@@ -993,7 +1135,7 @@ async fn run_daemon_relay_connector_inner(
                 }
                 record_relay_reconnect(&router, &relay_url, problem.reason(), delay);
                 token_refresh_failures = token_refresh_failures.saturating_add(1);
-                if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
+                if wait_for_reconnect_delay(shutdown, &mut path, &mut settings, delay).await {
                     break 'connector;
                 }
                 continue;
@@ -1019,6 +1161,7 @@ async fn run_daemon_relay_connector_inner(
 
         let (relay_url, mut active_relay_token, heartbeat) = {
             let config = router.relay_config_snapshot();
+            settings.note_seen(&config);
             if let Some(static_relay) = static_relay.as_ref() {
                 (
                     static_relay.relay_url.clone(),
@@ -1065,21 +1208,28 @@ async fn run_daemon_relay_connector_inner(
                             MissingRelayConfigDisposition::LocalIdle => IDLE_PASS_INTERVAL,
                         });
                         tokio::pin!(wait);
-                        tokio::select! {
-                            changed = shutdown.changed() => {
-                                if changed.is_ok() && *shutdown.borrow() {
-                                    disconnect_relay(
-                                        &state,
-                                        "shutdown while relay configuration unavailable",
-                                        presence,
-                                    )
-                                    .await;
-                                    break 'connector;
+                        loop {
+                            let watch_settings = settings.has_watcher();
+                            tokio::select! {
+                                changed = shutdown.changed() => {
+                                    if changed.is_ok() && *shutdown.borrow() {
+                                        disconnect_relay(
+                                            &state,
+                                            "shutdown while relay configuration unavailable",
+                                            presence,
+                                        )
+                                        .await;
+                                        break 'connector;
+                                    }
+                                }
+                                _ = &mut wait => break,
+                                // A change made since this pass read the settings is kept for here.
+                                changed = settings.next_change(), if watch_settings => {
+                                    if changed {
+                                        break;
+                                    }
                                 }
                             }
-                            _ = &mut wait => {}
-                            // A change made since this pass read the settings is kept for here.
-                            () = settings_changed.notified() => {}
                         }
                         continue;
                     }
@@ -1106,7 +1256,7 @@ async fn run_daemon_relay_connector_inner(
             );
             record_relay_reconnect(&router, &relay_url, "relay refused the token", delay);
             refused_failures = refused_failures.saturating_add(1);
-            if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
+            if wait_for_reconnect_delay(shutdown, &mut path, &mut settings, delay).await {
                 break 'connector;
             }
             continue;
@@ -1150,7 +1300,7 @@ async fn run_daemon_relay_connector_inner(
                 let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                 record_relay_reconnect(&router, &relay_url, "relay connect timed out", delay);
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
-                if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
+                if wait_for_reconnect_delay(shutdown, &mut path, &mut settings, delay).await {
                     break 'connector;
                 }
                 continue;
@@ -1278,7 +1428,9 @@ async fn run_daemon_relay_connector_inner(
                             let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                             record_relay_reconnect(&router, &relay_url, &reason, delay);
                             reconnect_attempt = reconnect_attempt.saturating_add(1);
-                            if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
+                            if wait_for_reconnect_delay(shutdown, &mut path, &mut settings, delay)
+                                .await
+                            {
                                 break 'connector;
                             }
                             continue;
@@ -1294,7 +1446,8 @@ async fn run_daemon_relay_connector_inner(
                         if let Some(presence) = presence.filter(|_| changed) {
                             presence.publish(false, "relay registration refused");
                         }
-                        if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
+                        if wait_for_reconnect_delay(shutdown, &mut path, &mut settings, delay).await
+                        {
                             break 'connector;
                         }
                         continue;
@@ -1313,7 +1466,9 @@ async fn run_daemon_relay_connector_inner(
                             let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                             record_relay_reconnect(&router, &relay_url, &error, delay);
                             reconnect_attempt = reconnect_attempt.saturating_add(1);
-                            if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
+                            if wait_for_reconnect_delay(shutdown, &mut path, &mut settings, delay)
+                                .await
+                            {
                                 break 'connector;
                             }
                             continue;
@@ -1696,6 +1851,9 @@ async fn run_daemon_relay_connector_inner(
                                 .await
                                 {
                                     Ok(Some(registration)) => {
+                                        // In-place token rotation stays on this connection; record
+                                        // it so a later drop on this token still backs off.
+                                        settings.note_seen(&config);
                                         heartbeat_registration = Some(registration);
                                         crate::logging::info_with_fields(
                                             "daemon.relay_client",
@@ -1856,7 +2014,7 @@ async fn run_daemon_relay_connector_inner(
                 };
                 record_relay_reconnect(&router, &relay_url, reconnect_reason, delay);
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
-                if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
+                if wait_for_reconnect_delay(shutdown, &mut path, &mut settings, delay).await {
                     break 'connector;
                 }
             }
@@ -1875,7 +2033,7 @@ async fn run_daemon_relay_connector_inner(
                 let delay = relay_reconnect_delay(&daemon_id, reconnect_attempt);
                 record_relay_reconnect(&router, &relay_url, "relay socket connect failed", delay);
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
-                if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
+                if wait_for_reconnect_delay(shutdown, &mut path, &mut settings, delay).await {
                     break 'connector;
                 }
             }

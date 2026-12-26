@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
@@ -318,7 +320,16 @@ async fn reconnect_delay_returns_false_after_delay() {
     let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let mut path = stable_network_path();
-    assert!(!wait_for_reconnect_delay(&mut shutdown_rx, &mut path, Duration::from_millis(1)).await);
+    let mut settings = RelaySettingsFollower::static_relay();
+    assert!(
+        !wait_for_reconnect_delay(
+            &mut shutdown_rx,
+            &mut path,
+            &mut settings,
+            Duration::from_millis(1)
+        )
+        .await
+    );
 }
 
 #[tokio::test]
@@ -326,7 +337,14 @@ async fn reconnect_delay_exits_on_shutdown() {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let wait = tokio::spawn(async move {
         let mut path = stable_network_path();
-        wait_for_reconnect_delay(&mut shutdown_rx, &mut path, Duration::from_secs(30)).await
+        let mut settings = RelaySettingsFollower::static_relay();
+        wait_for_reconnect_delay(
+            &mut shutdown_rx,
+            &mut path,
+            &mut settings,
+            Duration::from_secs(30),
+        )
+        .await
     });
 
     shutdown_tx.send(true).expect("shutdown should send");
@@ -335,6 +353,74 @@ async fn reconnect_delay_exits_on_shutdown() {
         .await
         .expect("wait should observe shutdown")
         .expect("wait task should finish"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_2138_reconnect_delay_ends_on_relay_settings_change_only() {
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let mut path = stable_network_path();
+    let initial = RelaySettingsKey {
+        relay_url: Some("wss://old.example.test".into()),
+        relay_token: Some("old-token".into()),
+        cloud_relay: None,
+    };
+    let (settings_tx, settings_rx) = watch::channel(initial.clone());
+    let mut settings = RelaySettingsFollower::from_receiver(settings_rx);
+
+    // Re-sending identical relay settings must not cut a backoff wait short.
+    let same = tokio::spawn({
+        let tx = settings_tx.clone();
+        let initial = initial.clone();
+        async move {
+            sleep(Duration::from_secs(1)).await;
+            let _ = tx.send(initial);
+        }
+    });
+    let started = tokio::time::Instant::now();
+    assert!(
+        !wait_for_reconnect_delay(
+            &mut shutdown_rx,
+            &mut path,
+            &mut settings,
+            Duration::from_secs(5),
+        )
+        .await
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "identical relay settings must not end the wait"
+    );
+    assert!(!settings.take_change());
+    same.await.unwrap();
+
+    // Changing relay_url or relay_token ends a long backoff wait at once and is consumed once.
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(1)).await;
+        settings_tx
+            .send(RelaySettingsKey {
+                relay_url: Some("wss://new.example.test".into()),
+                relay_token: Some("new-token".into()),
+                cloud_relay: None,
+            })
+            .unwrap();
+        std::future::pending::<()>().await;
+    });
+    let started = tokio::time::Instant::now();
+    assert!(
+        !wait_for_reconnect_delay(
+            &mut shutdown_rx,
+            &mut path,
+            &mut settings,
+            Duration::from_secs(60),
+        )
+        .await
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "changed relay settings must end the backoff wait at once"
+    );
+    assert!(settings.take_change());
+    assert!(!settings.take_change(), "settings change is taken once");
 }
 
 #[test]
