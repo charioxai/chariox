@@ -190,6 +190,18 @@ async fn ending_the_room_ends_its_sub_agents() {
 // needs worker threads of its own to be observable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stuck_orphan_cleanup_does_not_hold_back_due_wakes() {
+    a_due_wake_fires_beside_a_held_registry(false).await;
+}
+
+/// Row 2193: a waiting-command event looks its owner up in the process registry.
+/// While the registry is held, delivering that event must not stall due wakes,
+/// and once the registry clears, the event is still delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_wait_beside_a_held_registry_does_not_hold_back_due_wakes() {
+    a_due_wake_fires_beside_a_held_registry(true).await;
+}
+
+async fn a_due_wake_fires_beside_a_held_registry(process_wait: bool) {
     use crate::durable_state::agent_lifecycle::{AgentWake, Operation};
     let tree = tree("cascade-stuck-sweep").await;
     // g's parent c1 is gone, so g is an orphan; r and c2 are live.
@@ -198,12 +210,44 @@ async fn a_stuck_orphan_cleanup_does_not_hold_back_due_wakes() {
         .await
         .unwrap();
     let registry = crate::runtime::process_resources::hold_registry_for_test();
+    let (room, agent) = (tree.room.as_str(), tree.ids["r"].as_str());
+    if process_wait {
+        use crate::local::{EventTarget, LocalDaemonRequest, SubscribeEventsRequest};
+        use crate::runtime::process_resources::{
+            push_wait_event, SessionProcessOwner, SessionProcessState, WaitChange, WaitEvent,
+        };
+        tree.runtime
+            .outside_part_request(
+                "follower-2193",
+                true,
+                Some(USER),
+                &LocalDaemonRequest::SubscribeEvents(SubscribeEventsRequest {
+                    targets: vec![EventTarget {
+                        kernel: tree.runtime.owned.config_projection.snapshot().daemon_id,
+                        session_id: room.into(),
+                        agent_id: Some(agent.into()),
+                    }],
+                    sources: Vec::new(),
+                    like: None,
+                }),
+            )
+            .unwrap();
+        push_wait_event(WaitEvent {
+            keys: vec!["a-workload-of-nobody".into()],
+            process_id: "waiting-process-2193".into(),
+            change: WaitChange::Resumed { waited_ms: 1 },
+            state: SessionProcessState::Running,
+            owner: Some((
+                room.to_string(),
+                SessionProcessOwner::Agent(agent.to_string()),
+            )),
+        });
+    }
     let scheduler = {
         let runtime = tree.runtime.clone();
         tokio::spawn(async move { runtime.run_agent_wake_scheduler().await })
     };
     let store = &tree.runtime.owned.durable_state_store;
-    let (room, agent) = (tree.room.as_str(), tree.ids["r"].as_str());
     let now = crate::session::unix_epoch_ms();
     store
         .agent_lifecycle(Operation::Begin {
@@ -268,14 +312,45 @@ async fn a_stuck_orphan_cleanup_does_not_hold_back_due_wakes() {
         }
     })
     .await;
+    let delivered = if process_wait {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let has_event = store
+                    .outside_list("follower-2193", None, 100)
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|list| {
+                        list.events.iter().any(|event| {
+                            matches!(
+                                &event.value,
+                                crate::local::OutsideEventValue::Process { process_id, .. }
+                                    if process_id == "waiting-process-2193"
+                            )
+                        })
+                    });
+                if has_event {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    } else {
+        true
+    };
     scheduler.abort();
     let _ = scheduler.await;
     assert!(
         fired.is_ok(),
-        "a due timer must fire while an orphan's cleanup waits"
+        "a due timer must fire while an orphan's cleanup or process-wait lookup waits"
     );
     assert!(
         ended.is_ok(),
         "the orphan is ended once its cleanup can run"
+    );
+    assert!(
+        delivered,
+        "the process-wait event must still be delivered once the registry clears"
     );
 }
