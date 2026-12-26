@@ -4183,6 +4183,7 @@ export class BrowserMirror2Renderer {
         // A frame's child is its document: rebuild the frame's own document.
         if (this.records.get(op.id)?.kind === 'frame') {
           const nested = (node as HTMLIFrameElement).contentDocument
+          if (this.lastFullscreen.active || nested?.querySelector?.('[chariox-fullscreen]')) this.fullscreenDirty = true
           if (nested) this.forgetTree(nested)
           this.hydrateFrames([{ frame: node as HTMLIFrameElement, id: op.id }], op.nodes, scrolls)
           break
@@ -4221,9 +4222,12 @@ export class BrowserMirror2Renderer {
           this.forgetTree(child); container.removeChild(child)
         }
         if (detachedFullscreen) {
+          this.fullscreenDirty = true
           const detachedDoc = node.nodeType === 9 ? node as Document : node.ownerDocument
           if (detachedDoc) syncFullscreenPatches(detachedDoc)
           if (this.doc && detachedDoc !== this.doc) syncFullscreenPatches(this.doc)
+        } else if (this.lastFullscreen.active) {
+          this.fullscreenDirty = true
         }
         const ordered = headPrefix.length ? [...headPrefix, ...desired] : desired
         for (let i = 0; i < ordered.length; i++) if (container.childNodes[i] !== ordered[i]) {

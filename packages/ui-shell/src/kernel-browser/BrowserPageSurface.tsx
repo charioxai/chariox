@@ -299,7 +299,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       setMirrorFrameSize(resizer?.applied(wanted)??wanted)
     }
     const resize=(measured?: { readonly width: number; readonly height: number })=>{
-      if(!active||suspendedRef.current)return
+      if(!active)return
+      if(suspendedRef.current){syncRotation({width:0,height:0},false);return}
       const raw=measured??area()
       const box=logicalBox(raw)
       syncRotation(raw,box.rotated)

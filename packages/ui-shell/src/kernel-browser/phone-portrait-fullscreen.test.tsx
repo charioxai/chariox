@@ -6,8 +6,10 @@ import { createRoot } from "react-dom/client"
 import { BrowserMirror2Renderer } from "../kernel/browser-mirror2.js"
 import type { Mirror2FullscreenState, Mirror2Packet, Mirror2WirePacket } from "../kernel/browser-mirror2-types.js"
 import { BrowserPageSurface } from "./BrowserPageSurface.js"
-import type { BrowserView } from "./controller.js"
+import { KernelBrowserController, type BrowserView } from "./controller.js"
 import { browserInputPoint } from "./input.js"
+import { KernelBrowserModal } from "./modal.js"
+import { phoneBrowserStyles } from "./phone-browser-pages.js"
 import { webFeatureMinimumProtocolVersion } from "@chariox/kernel-transport/web-feature-protocol"
 
 function allowJsdomIframeContent(dom: JSDOM) {
@@ -47,7 +49,7 @@ function makePacket(
     ops?: Mirror2Packet["ops"]
   },
 ): Mirror2Packet {
-  return {
+    return {
     wire: 2,
     subscription_id: "sub-2424",
     tab_id: "tab-2424",
@@ -59,7 +61,7 @@ function makePacket(
     snapshot_complete: true,
     root: options.reset ? "n1" : undefined,
     nodes: options.nodes,
-    ops: options.ops,
+    ops: options.ops as Mirror2Packet["ops"],
     scroll: [0, 0],
     focused: null,
     selection: null,
@@ -78,7 +80,7 @@ function makeWirePacket(
     width?: number
     height?: number
     nodes?: unknown[]
-    ops?: Mirror2Packet["ops"]
+    ops?: unknown[]
   },
 ): Mirror2WirePacket {
   return {
@@ -93,7 +95,7 @@ function makeWirePacket(
     snapshot_complete: true,
     root: options.reset ? "n1" : undefined,
     nodes: options.nodes as unknown as Mirror2Packet["nodes"],
-    ops: options.ops,
+    ops: options.ops as unknown as Mirror2Packet["ops"],
     scroll: [0, 0],
     focused: null,
     selection: null,
@@ -185,11 +187,15 @@ test("Row 2424: portrait phone BrowserPageSurface rotates 90deg and resizes kern
   let panel = { width: 432, height: 912 }
   const resizeCallbacks: Array<(entries?: unknown[]) => void> = []
   const origRect = dom.window.HTMLElement.prototype.getBoundingClientRect
+  const origOffsetWidth = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "offsetWidth")
+  const origOffsetHeight = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "offsetHeight")
   dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({
     x: 0, y: 0, left: 0, top: 0, right: panel.width, bottom: panel.height,
     width: panel.width, height: panel.height,
     toJSON() { return this },
   }) as DOMRect
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetWidth", { configurable: true, get() { return panel.width } })
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetHeight", { configurable: true, get() { return panel.height } })
   let rafSeq = 1
   const rafTimers = new Map<number, ReturnType<typeof setTimeout>>()
   dom.window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
@@ -305,6 +311,8 @@ test("Row 2424: portrait phone BrowserPageSurface rotates 90deg and resizes kern
     const mount = dom.window.document.getElementById("mount")!
     const root = createRoot(mount)
     const fsSeen: Mirror2FullscreenState[] = []
+    const onFs = (state: Mirror2FullscreenState) => fsSeen.push(state)
+    const noop = () => {}
     const waitPoll = async (): Promise<(packet: Mirror2WirePacket) => void> => {
       const deadline = Date.now() + 1500
       while (pendingPolls.length === 0 && Date.now() < deadline) await new Promise(r => setTimeout(r, 10))
@@ -312,6 +320,7 @@ test("Row 2424: portrait phone BrowserPageSurface rotates 90deg and resizes kern
       assert.ok(deliver, "mirror_next poll waiting")
       return deliver
     }
+    try {
     await act(async () => {
       root.render(
         <BrowserPageSurface
@@ -319,9 +328,9 @@ test("Row 2424: portrait phone BrowserPageSurface rotates 90deg and resizes kern
           current={true}
           layoutSettled={true}
           rotateLandscapeFullscreen={true}
-          onFullscreen={state => fsSeen.push(state)}
-          onMode={() => {}}
-          onError={() => {}}
+          onFullscreen={onFs}
+          onMode={noop}
+          onError={noop}
         />,
       )
     })
@@ -376,24 +385,93 @@ test("Row 2424: portrait phone BrowserPageSurface rotates 90deg and resizes kern
     })
     assert.equal(surface.dataset.fullscreenRotated, undefined, "physically landscape phone must not double-rotate")
 
-    // Return phone to portrait and exit fullscreen -> clean restore to 432x912
+    // Return phone to portrait, replace <video> inside fullscreen #player via children op -> portrait unrotates!
     await act(async () => {
       panel = { width: 432, height: 912 }
       for (const cb of resizeCallbacks) cb([{ contentRect: panel }])
       await new Promise(r => setTimeout(r, 60))
       const deliver = await waitPoll()
-      deliver(makeWirePacket(5, { ops: [{ op: "state", id: "n4", state: { fullscreen: false } }] }))
+      deliver(makeWirePacket(5, {
+        ops: [{
+          op: "children",
+          id: "n4",
+          children: ["n6"],
+          nodes: [[6, 0, 5, { "chariox-intrinsic": "720x1280" }, { tag: "video", size: [432, 768] }]],
+        }],
+      }))
       await new Promise(r => setTimeout(r, 80))
     })
+    assert.deepEqual(fsSeen.at(-1), { active: true, orientation: "portrait" }, "swapped <video> via children op re-evaluates fullscreen orientation")
+    assert.equal(surface.dataset.fullscreenRotated, undefined)
+
+    // Switch back to landscape <video> via children op, then detach #player via children op on <body> -> clears fullscreen & rotation!
+    await act(async () => {
+      const deliver = await waitPoll()
+      deliver(makeWirePacket(6, {
+        ops: [{
+          op: "children",
+          id: "n4",
+          children: ["n7"],
+          nodes: [[7, 0, 5, { "chariox-intrinsic": "1280x720" }, { tag: "video", size: [912, 432] }]],
+        }],
+      }))
+      await new Promise(r => setTimeout(r, 80))
+    })
+    assert.equal(surface.dataset.fullscreenRotated, "90")
+    await act(async () => {
+      const deliver = await waitPoll()
+      deliver(makeWirePacket(7, { ops: [{ op: "children", id: "n3", children: [], nodes: [] }] }))
+      await new Promise(r => setTimeout(r, 80))
+    })
+    assert.deepEqual(fsSeen.at(-1), { active: false, orientation: "any" }, "detaching [chariox-fullscreen] via children op clears fullscreen")
     assert.equal(surface.dataset.fullscreenRotated, undefined)
     assert.equal(inputs.style.transform, "")
     assert.deepEqual(resizes.at(-1), { width: 432, height: 912 })
 
-    await act(async () => { root.unmount(); rejectPolls() })
+    // Re-enter fullscreen via reset packet, then suspend -> clears rotation cleanly!
+    await act(async () => {
+      const deliver = await waitPoll()
+      deliver(makeWirePacket(8, {
+        reset: true,
+        width: 432,
+        height: 912,
+        nodes: [
+          [1, 0, 1],
+          [1, 1, "html"],
+          [1, 1, "body"],
+          [1, 1, "div", { id: "player" }, { state: { fullscreen: true } }],
+          [1, 1, 5, { "chariox-intrinsic": "1280x720" }, { tag: "video", size: [912, 432] }],
+        ],
+      }))
+      await new Promise(r => setTimeout(r, 80))
+    })
+    assert.equal(surface.dataset.fullscreenRotated, "90")
+    await act(async () => {
+      root.render(
+        <BrowserPageSurface
+          view={view}
+          current={true}
+          suspended={true}
+          layoutSettled={true}
+          rotateLandscapeFullscreen={true}
+          onFullscreen={onFs}
+          onMode={noop}
+          onError={noop}
+        />,
+      )
+      await new Promise(r => setTimeout(r, 60))
+    })
+    assert.equal(surface.dataset.fullscreenRotated, undefined, "suspended layer clears 90deg rotation")
+    assert.equal(inputs.style.transform, "")
+    } finally {
+      await act(async () => { root.unmount(); rejectPolls() })
+    }
   } finally {
     dom.window.HTMLCanvasElement.prototype.getContext = origGetContext
     restoreSandbox()
     dom.window.HTMLElement.prototype.getBoundingClientRect = origRect
+    if (origOffsetWidth) Object.defineProperty(dom.window.HTMLElement.prototype, "offsetWidth", origOffsetWidth)
+    if (origOffsetHeight) Object.defineProperty(dom.window.HTMLElement.prototype, "offsetHeight", origOffsetHeight)
     for (const [k, d] of restore) {
       if (d) Object.defineProperty(globalThis, k, d)
       else delete (globalThis as Record<string, unknown>)[k]
@@ -409,4 +487,162 @@ test("Row 2424: browserInputPoint inverse-rotates 90deg clockwise canvas coordin
   assert.deepEqual(browserInputPoint(bounds, 400, 100, viewport, 90), { x: 100, y: 32 })
   // Portrait bottom-left (20, 880) maps to landscape (x = 880, y = 432 - 20 = 412).
   assert.deepEqual(browserInputPoint(bounds, 20, 880, viewport, 90), { x: 880, y: 412 })
+})
+
+test("Row 2424: phone fullscreen CSS hides .phone-controls inside display:contents .phone-bar-host", () => {
+  assert.match(
+    phoneBrowserStyles,
+    /\.terminal-os\[data-phone-browser-fullscreen="true"\]\s+\.shell\s*>\s*\.phone-bar-host\s*>\s*:is\(\.phone-controls,\s*\.phone-bar\)\s*\{\s*display:\s*none;\s*\}/,
+  )
+})
+
+test("Row 2424: switching back to a retained fullscreen tab restores data-phone-browser-fullscreen on .terminal-os", async () => {
+  const dom = new JSDOM("<!doctype html><body><div class=\"terminal-os\"><div id=\"mount\"></div></div></body>", {
+    pretendToBeVisual: true,
+    url: "https://chariox.test/",
+  })
+  const restoreSandbox = allowJsdomIframeContent(dom)
+  const origGetContext = dom.window.HTMLCanvasElement.prototype.getContext
+  const origRect = dom.window.HTMLElement.prototype.getBoundingClientRect
+  const origOffsetWidth = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "offsetWidth")
+  const origOffsetHeight = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, "offsetHeight")
+  dom.window.HTMLCanvasElement.prototype.getContext = (() => ({
+    clearRect() {}, drawImage() {}, fillRect() {}, setTransform() {}, save() {}, restore() {},
+  })) as unknown as typeof dom.window.HTMLCanvasElement.prototype.getContext
+  dom.window.HTMLElement.prototype.getBoundingClientRect = function () {
+    return { x: 0, y: 0, left: 0, top: 0, right: 432, bottom: 912, width: 432, height: 912, toJSON() {} } as DOMRect
+  }
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetWidth", { configurable: true, get() { return 432 } })
+  Object.defineProperty(dom.window.HTMLElement.prototype, "offsetHeight", { configurable: true, get() { return 912 } })
+  const matchMedia = () => ({ matches: true, media: "", onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })
+  Object.defineProperty(dom.window, "matchMedia", { configurable: true, writable: true, value: matchMedia })
+  const globals: Record<string, unknown> = {
+    window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Element: dom.window.Element,
+    Node: dom.window.Node, CustomEvent: dom.window.CustomEvent, Event: dom.window.Event, MouseEvent: dom.window.MouseEvent,
+    MutationObserver: dom.window.MutationObserver,
+    DOMMatrixReadOnly: class { m11 = 1; m12 = 0; m21 = 0; m22 = 1; m41 = 0; m42 = 0; constructor() {} },
+    matchMedia,
+    requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id: number) => clearTimeout(id),
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+    IntersectionObserver: class {
+      private cb: (entries: Array<{ isIntersecting: boolean; intersectionRatio: number; intersectionRect: DOMRectReadOnly }>) => void
+      constructor(cb: (entries: Array<{ isIntersecting: boolean; intersectionRatio: number; intersectionRect: DOMRectReadOnly }>) => void) { this.cb = cb }
+      observe() { this.cb([{ isIntersecting: true, intersectionRatio: 1, intersectionRect: { x: 0, y: 0, left: 0, top: 0, right: 432, bottom: 912, width: 432, height: 912, toJSON() {} } as DOMRectReadOnly }]) }
+      unobserve() {} disconnect() {}
+    },
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  const restore = new Map<string, PropertyDescriptor | undefined>()
+  for (const [k, v] of Object.entries(globals)) {
+    restore.set(k, Object.getOwnPropertyDescriptor(globalThis, k))
+    Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v })
+  }
+
+  const pendingPolls = new Map<string, Array<(p: Mirror2WirePacket) => void>>()
+  const rejectAll = () => {
+    for (const q of pendingPolls.values()) while (q.length) q.shift()!(makeWirePacket(99, {}))
+  }
+  let root: ReturnType<typeof createRoot> | null = null
+  try {
+    let activeTabId = "tab-a"
+    const tabA = { tab_id: "tab-a", url: "https://a.test/", title: "Tab A", document_id: "doc-a" }
+    const tabB = { tab_id: "tab-b", url: "https://b.test/", title: "Tab B", document_id: "doc-b" }
+    const client = {
+      localDaemonProtocolVersion: webFeatureMinimumProtocolVersion,
+      async send<T>(request: unknown): Promise<T> {
+        const cmd = (request as { KernelBrowser?: { command?: Record<string, unknown> } }).KernelBrowser?.command
+        if (!cmd) return {} as T
+        const tabId = String(cmd.tab_id ?? activeTabId)
+        if (cmd.op === "state" || cmd.op === "state_wait" || cmd.op === "start" || cmd.op === "focus" || cmd.op === "activate") {
+          if ((cmd.op === "focus" || cmd.op === "activate") && typeof cmd.tab_id === "string") activeTabId = cmd.tab_id
+          if (cmd.op === "state_wait" && typeof cmd.after_revision === "number" && cmd.after_revision >= 1) {
+            return await new Promise<T>(resolve => {
+              const list = pendingPolls.get("__state__") ?? []
+              list.push(() => resolve({ KernelBrowser: { result: { generation: 1, revision: 2, active_tab_id: activeTabId, tabs: [tabA, tabB] } } } as T))
+              pendingPolls.set("__state__", list)
+            })
+          }
+          return { KernelBrowser: { result: { generation: 1, revision: 1, active_tab_id: activeTabId, tabs: [tabA, tabB] } } } as T
+        }
+        if (cmd.op === "mirror_subscribe") {
+          return { KernelBrowser: { result: { subscription_id: `sub-${tabId}`, generation: 1 } } } as T
+        }
+        if (cmd.op === "mirror_next") {
+          if (cmd.after_sequence === 0) {
+            return {
+              KernelBrowser: {
+                result: {
+                  ...makeWirePacket(1, {
+                    reset: true,
+                    width: 432,
+                    height: 912,
+                    nodes: tabId === "tab-a"
+                      ? [[1, 0, 1], [1, 1, "html"], [1, 1, "body"], [1, 1, "div", { id: "player" }], [1, 1, 5, { "chariox-intrinsic": "1280x720" }, { tag: "video", size: [432, 242] }]]
+                      : [[1, 0, 1], [1, 1, "html"], [1, 1, "body"], [1, 1, "p"]],
+                  }),
+                  subscription_id: `sub-${tabId}`,
+                  tab_id: tabId,
+                  document_id: tabId === "tab-a" ? "doc-a" : "doc-b",
+                },
+              },
+            } as T
+          }
+          return await new Promise<T>(resolve => {
+            const list = pendingPolls.get(tabId) ?? []
+            list.push(packet => resolve({ KernelBrowser: { result: { ...packet, subscription_id: `sub-${tabId}`, tab_id: tabId, document_id: tabId === "tab-a" ? "doc-a" : "doc-b" } } } as T))
+            pendingPolls.set(tabId, list)
+          })
+        }
+        return { KernelBrowser: { result: {} } } as T
+      },
+    }
+
+    const controller = new KernelBrowserController({ client: () => client as never, bindingKey: () => "phone", withoutBand: true, focused: true })
+
+    const osRoot = dom.window.document.querySelector(".terminal-os") as HTMLElement
+    root = createRoot(dom.window.document.getElementById("mount")!)
+    await act(async () => {
+      root!.render(<KernelBrowserModal controller={controller} open embedded />)
+    })
+    await act(async () => {
+      const deadline = Date.now() + 1500
+      while ((pendingPolls.get("tab-a")?.length ?? 0) === 0 && Date.now() < deadline) await new Promise(r => setTimeout(r, 10))
+    })
+
+    // Enter fullscreen on Tab A -> .terminal-os gets data-phone-browser-fullscreen="true"
+    await act(async () => {
+      pendingPolls.get("tab-a")!.shift()!(makeWirePacket(2, { ops: [{ op: "state", id: "n4", state: { fullscreen: true } }] }))
+      await new Promise(r => setTimeout(r, 80))
+    })
+    assert.equal(osRoot.dataset.phoneBrowserFullscreen, "true", "Tab A fullscreen sets data-phone-browser-fullscreen")
+
+    // Switch to Tab B (not fullscreen) -> .terminal-os clears data-phone-browser-fullscreen while Tab A stays retained
+    await act(async () => {
+      await controller.selectTab("tab-b")
+      await new Promise(r => setTimeout(r, 80))
+    })
+    assert.equal(osRoot.dataset.phoneBrowserFullscreen, undefined, "switching to non-fullscreen Tab B clears phone fullscreen")
+
+    // Switch back to retained fullscreen Tab A -> .terminal-os restores data-phone-browser-fullscreen="true"!
+    await act(async () => {
+      await controller.selectTab("tab-a")
+      await new Promise(r => setTimeout(r, 80))
+    })
+    assert.equal(osRoot.dataset.phoneBrowserFullscreen, "true", "switching back to retained fullscreen Tab A restores data-phone-browser-fullscreen")
+    const surfaceA = dom.window.document.querySelector('[data-browser-tab="tab-a"]') as HTMLElement
+    assert.equal(surfaceA?.dataset.fullscreenRotated, "90", "retained Tab A also rotates 90deg")
+  } finally {
+    if (root) await act(async () => { root!.unmount(); rejectAll() })
+    dom.window.HTMLCanvasElement.prototype.getContext = origGetContext
+    restoreSandbox()
+    dom.window.HTMLElement.prototype.getBoundingClientRect = origRect
+    if (origOffsetWidth) Object.defineProperty(dom.window.HTMLElement.prototype, "offsetWidth", origOffsetWidth)
+    if (origOffsetHeight) Object.defineProperty(dom.window.HTMLElement.prototype, "offsetHeight", origOffsetHeight)
+    for (const [k, d] of restore) {
+      if (d) Object.defineProperty(globalThis, k, d)
+      else delete (globalThis as Record<string, unknown>)[k]
+    }
+    dom.window.close()
+  }
 })

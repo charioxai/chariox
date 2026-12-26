@@ -63,7 +63,8 @@ export const phoneBrowserStyles = `
   .terminal-os .shell:not([data-phone-prompt-folded="true"]) .workspace-browser { padding: 0 0 var(--phone-prompt-reserve, calc(var(--px) * 64)); }
   /* Row 2424: when a mirrored page enters fullscreen on the phone, hide phone shell chrome so the film uses the entire glass. */
   .terminal-os[data-phone-browser-fullscreen="true"] > .phone-status-bar { display: none; }
-  .terminal-os[data-phone-browser-fullscreen="true"] .shell > :is(.phone-bar-host, .phone-controls, .prompt-bar, .dock, .phone-connectivity-notice) { display: none; }
+  .terminal-os[data-phone-browser-fullscreen="true"] .shell > :is(.phone-bar-host, .phone-controls, .phone-bar, .prompt-bar, .dock, .phone-connectivity-notice),
+  .terminal-os[data-phone-browser-fullscreen="true"] .shell > .phone-bar-host > :is(.phone-controls, .phone-bar) { display: none; }
   .terminal-os[data-phone-browser-fullscreen="true"] .shell .window-body { padding-top: 0; }
   .terminal-os[data-phone-browser-fullscreen="true"] .shell .window-body::after { display: none; }
   .terminal-os[data-phone-browser-fullscreen="true"] .shell .workspace-browser,

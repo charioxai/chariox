@@ -135,3 +135,13 @@ test("row 1394: a page replaced under two fingers ends the pinch, for nothing he
   layer.replaceChildren(surface.ownerDocument.createElement("iframe")); zoom.attach()
   assert.ok(!("pageZoomHeld" in surface.dataset))
 })
+
+test("Row 2424: two-finger touchmove in a rotated fullscreen iframe does not start pinch-zoom via joined()", async t => {
+  const { surface, layer, touch, painted } = phone(t)
+  surface.dataset.fullscreenRotated = "90"
+  const move = touch("touchmove", [[120, 300], [260, 300]])
+  await painted()
+  assert.equal(move.defaultPrevented, false, "rotated fullscreen touchmove is not claimed by pinch-zoom")
+  assert.equal("pageZoomHeld" in surface.dataset, false, "pageZoomHeld must not be set while rotated")
+  assert.equal(layer.style.transform, "", "pinch-zoom must not write transform while rotated")
+})

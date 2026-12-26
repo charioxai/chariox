@@ -264,7 +264,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }
   useLayoutEffect(() => { if (incoming && paintedKeys.current.has(viewKey(incoming))) setShown(incoming) }, [incoming, setShown])
   const [paintMode,setPaintMode]=useState<BrowserPaintMode|null>(null),[preview,setPreview]=useState<NavigationPreview|null>(null),[displayError,setDisplayError]=useState<string|null>(null),[bandError,setBandError]=useState<string|null>(null)
-  const [pageFullscreen,setPageFullscreen]=useState<{key:string;state:Mirror2FullscreenState}|null>(null)
+  const [fullscreenByKey,setFullscreenByKey]=useState<Record<string,Mirror2FullscreenState>>({})
   // Only the Tab being shown reports its mode and errors; a hidden, retained one stays quiet.
   const [modeReports,setModeReports]=useState(0)
   const bandNavigation = useBandNavigation(paintMode, current?.tab.document_id, modeReports, current?.tab.url)
@@ -301,17 +301,24 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const onPlaying=useCallback((view:BrowserView,playing:boolean)=>controller.notePlaying(view,playing),[controller])
   const onPageFullscreen=useCallback((state:Mirror2FullscreenState,view:BrowserView)=>{
     const key=viewKey(view)
-    setPageFullscreen(previous=>{
-      if(!state.active)return previous?.key===key?null:previous
-      if(!isCurrent(view))return previous
-      return previous?.key===key&&previous.state.active===state.active&&previous.state.orientation===state.orientation?previous:{key,state}
+    setFullscreenByKey(previous=>{
+      const existing=previous[key]
+      if(!state.active){
+        if(!existing)return previous
+        const next={...previous}
+        delete next[key]
+        return next
+      }
+      if(existing&&existing.active===state.active&&existing.orientation===state.orientation)return previous
+      return {...previous,[key]:state}
     })
-  },[isCurrent])
+  },[])
   const onGeneration=useCallback((tab:string,from:number,to:number)=>controller.follow(tab,from,to),[controller])
   const onActivity=useCallback((shown:BrowserView)=>controller.claimTab(shown.tab.tab_id),[controller])
   const onPainted=useCallback((view:BrowserView)=>{const paintedKey=viewKey(view);paintedKeys.current.add(paintedKey);controller.presented(view.attachmentRevision);const pending=pendingClaim.current;if(pending&&pending.tabId===view.tab.tab_id&&pending.key===paintedKey){cancelPendingClaim();if(controller.current&&controller.current.tab.tab_id===view.tab.tab_id&&viewKey(controller.current)===paintedKey){controller.claimTab(view.tab.tab_id,true)}}setShown(previous=>previous&&controller.current&&viewKey(controller.current)===paintedKey?view:previous)},[controller,cancelPendingClaim])
-  useEffect(()=>{modeStateRef.current={...modeStateRef.current,paintMode:null,displayError:null};setPaintMode(null);setDisplayError(null);setPageFullscreen(null)},[current?.tab.tab_id,current?.generation,current?.attachmentRevision])
-  const phoneFullscreenActive = Boolean(phone && open && !suspendSurfaces && current && pageFullscreen?.key === viewKey(current) && pageFullscreen.state.active)
+  useEffect(()=>{setFullscreenByKey({})},[controller])
+  useEffect(()=>{modeStateRef.current={...modeStateRef.current,paintMode:null,displayError:null};setPaintMode(null);setDisplayError(null)},[current?.tab.tab_id,current?.generation,current?.attachmentRevision])
+  const phoneFullscreenActive = Boolean(phone && open && !suspendSurfaces && current && fullscreenByKey[viewKey(current)]?.active)
   useLayoutEffect(() => {
     if (!phoneFullscreenActive) return
     const osRoot = windowElement.current?.closest<HTMLElement>(".terminal-os")
