@@ -1,6 +1,6 @@
 // MP-11: supplementary diagnostics privacy regression.
 import test from 'node:test';import assert from 'node:assert/strict';
-import {hostErrorLabel,mirrorExceptionReason,hostFailureMessage,browserLaunchFailureReason,decodeExitSignal,extractChromiumFatalLocation,classifyBrowserExit,browserExitLogLine,browserExitSummary,isCrashExit} from './kernel-browser-error-label.mjs';
+import {hostErrorLabel,mirrorExceptionReason,hostFailureMessage,machineCannotStart,browserLaunchFailureReason,decodeExitSignal,extractChromiumFatalLocation,classifyBrowserExit,browserExitLogLine,browserExitSummary,isCrashExit} from './kernel-browser-error-label.mjs';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {nativeReadbackFailure} from './kernel-browser-native-readback.mjs';
 test('MP-11 ordinary unprefixed failures retain public source location without private data',()=>{
@@ -104,7 +104,15 @@ test('MP-08/MP-10/MP-11 normalized controller failures retain declared public co
 
 // MP-08/MP-10/MP-11 the real private desktop failed before Chromium existed on the fresh host.
 test('owned desktop failures retain fixed prerequisite and readiness causes privately',()=>{
- for(const name of ['bwrap','Xvfb','dbus-daemon','openbox','setxkbmap'])assert.match(hostFailureMessage({message:`MP-08: owned desktop prerequisite unavailable (${name})`}),new RegExp('desktop_prerequisite_'+name.toLowerCase().replaceAll('-','_')+'_unavailable'));
+ for(const name of ['bwrap','Xvfb','dbus-daemon','openbox','setxkbmap']){
+  const error={message:`MP-08: owned desktop prerequisite unavailable (${name})`};
+  assert.match(hostFailureMessage(error),new RegExp('desktop_prerequisite_'+name.toLowerCase().replaceAll('-','_')+'_unavailable'));
+  assert.equal(machineCannotStart(error),true,`row 2480: missing ${name} is a lasting start refusal`);
+ }
+ assert.equal(machineCannotStart({message:'MP-08: desktop executable unavailable'}),true);
+ assert.equal(machineCannotStart({message:'MP-08: physical key channel unavailable (Pillow missing)'}),true);
+ assert.equal(machineCannotStart({message:'MP-08: physical key channel unavailable (Xlib missing)'}),true);
+ assert.equal(machineCannotStart({message:'MP-08: desktop readiness timeout'}),false,'transient readiness timeout is not a lasting refusal');
  assert.match(hostFailureMessage({message:'MP-08: desktop child exited before readiness'}),/desktop_child_exited_before_readiness/);
  assert.match(hostFailureMessage({message:'MP-08: AT-SPI bus configuration unavailable'}),/desktop_at_spi_configuration_unavailable/);
  assert.match(hostFailureMessage({message:'MP-08: desktop failed to become ready (openbox, exit 1)'}),/desktop_openbox_failed_to_start/);
