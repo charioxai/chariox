@@ -1636,3 +1636,90 @@ fn the_page_opened_after_a_sign_out_shows_the_rooms_made_while_linked() {
         }
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn hot_reload_hands_over_local_ui_session_cookie_while_normal_stop_does_not() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let endpoint_path = endpoint_dir.path().join("local-ui.json");
+
+        // 1. Open a session cookie and record its original timestamp.
+        let handle = kernel
+            .direct
+            .enable_local_ui(ui_dir.path().to_path_buf(), endpoint_path.clone())
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let ticket = mint_ticket(port, handle.owner_secret()).await;
+        let (cookie, _) = redeem_ticket(port, &ticket).await;
+        let cookie_value = cookie
+            .strip_prefix(&format!("{LOCAL_UI_COOKIE_NAME}="))
+            .expect("cookie value")
+            .to_owned();
+        let original_ts = *kernel
+            .direct
+            .local_ui_state()
+            .expect("local ui state")
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&cookie_value)
+            .expect("session recorded");
+
+        // 2. Drop during a prepared hot reload -> in-memory handover keeps cookie + timestamp.
+        let prepared = crate::hot_reload::PreparedForTests::new();
+        drop(handle);
+        crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
+
+        let reloaded = kernel
+            .direct
+            .enable_local_ui(ui_dir.path().to_path_buf(), endpoint_path.clone())
+            .await
+            .expect("re-enable local ui after hot reload");
+        let reloaded_port = reloaded.port();
+        let adopted_ts = *kernel
+            .direct
+            .local_ui_state()
+            .expect("reloaded local ui state")
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&cookie_value)
+            .expect("cookie must survive hot reload");
+        assert_eq!(
+            adopted_ts, original_ts,
+            "session timestamp must stay unchanged"
+        );
+
+        let ws_nonce_req = format!(
+            "POST {LOCAL_UI_WS_NONCE_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{reloaded_port}\r\nOrigin: http://127.0.0.1:{reloaded_port}\r\nCookie: {cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let resp = raw_http(reloaded_port, &ws_nonce_req).await;
+        assert_eq!(
+            parse_http_status(&resp),
+            200,
+            "handed-over cookie must mint a fresh ws nonce after hot reload: {resp}"
+        );
+
+        // 3. Drop during a normal stop (no prepared swap) -> nothing handed over.
+        drop(reloaded);
+        let cold_started = kernel
+            .direct
+            .enable_local_ui(ui_dir.path().to_path_buf(), endpoint_path)
+            .await
+            .expect("re-enable local ui after normal stop");
+        let cold_port = cold_started.port();
+        let cold_req = format!(
+            "POST {LOCAL_UI_WS_NONCE_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{cold_port}\r\nOrigin: http://127.0.0.1:{cold_port}\r\nCookie: {cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let cold_resp = raw_http(cold_port, &cold_req).await;
+        assert_eq!(
+            parse_http_status(&cold_resp),
+            403,
+            "normal stop must never hand over local UI sessions: {cold_resp}"
+        );
+    });
+}

@@ -95,6 +95,10 @@ struct Handover {
     // A memory file holding the unlocked Vault keys, so a program update does
     // not lock the Vault again. Keys never reach the handover file.
     vault_fd: Option<i32>,
+    // A memory file holding live local UI session cookies, so an open page
+    // stays signed in across an in-place kernel restart. Tokens never reach
+    // the handover file or disk.
+    local_ui_sessions_fd: Option<i32>,
     listeners: BTreeMap<String, i32>,
 }
 
@@ -118,6 +122,7 @@ impl Handover {
             waiting_tool_calls: Vec::new(),
             credentials_fd: None,
             vault_fd: None,
+            local_ui_sessions_fd: None,
             listeners: lock(&LISTENERS).clone(),
         }
     }
@@ -142,6 +147,7 @@ impl Handover {
             )
             .chain(self.credentials_fd)
             .chain(self.vault_fd)
+            .chain(self.local_ui_sessions_fd)
             .chain(self.listeners.values().copied())
             .collect()
     }
@@ -421,6 +427,7 @@ struct Start {
 }
 
 static START: OnceLock<Start> = OnceLock::new();
+static RECEIVED_LOCAL_UI_SESSIONS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static RECEIVED_ADMISSION: Mutex<Vec<crate::runtime::process_resources::HeldCommand>> =
     Mutex::new(Vec::new());
 static RECEIVED_JOBS: Mutex<Vec<crate::runtime::process_resources::ReleasedJobs>> =
@@ -554,6 +561,9 @@ pub fn receive() {
     }
     if let Some(fd) = handover.vault_fd {
         receive_vault_unlocks(fd);
+    }
+    if let Some(fd) = handover.local_ui_sessions_fd {
+        receive_local_ui_sessions(fd);
     }
     for fd in handover.listeners.values() {
         set_close_on_exec(*fd, true);
@@ -858,6 +868,75 @@ fn send_vault_unlocks() -> std::io::Result<Option<i32>> {
         return Ok(None);
     }
     memory_file_for_next_program(c"chariox-handover-vault", &body).map(Some)
+}
+
+/// Stages live local UI session cookies for the kernel that replaces this one.
+/// Ignored when no hot reload is prepared, so crashes and normal stops never
+/// hand sessions over.
+pub fn stage_local_ui_sessions(sessions: &BTreeMap<String, u64>) {
+    let mut guard = lock(&PREPARED);
+    let Some(prepared) = guard.as_mut() else {
+        return;
+    };
+    if sessions.is_empty() {
+        prepared.local_ui_sessions = None;
+        return;
+    }
+    match serde_json::to_vec(sessions) {
+        Ok(body) => {
+            prepared.local_ui_sessions = Some(zeroize::Zeroizing::new(body));
+        }
+        Err(error) => {
+            crate::logging::error_with_fields(
+                "hot_reload",
+                "the local UI sessions could not be serialized for handover",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
+    }
+}
+
+/// Takes the live local UI sessions handed over by the previous kernel, if any.
+pub fn take_local_ui_sessions() -> BTreeMap<String, u64> {
+    std::mem::take(&mut *lock(&RECEIVED_LOCAL_UI_SESSIONS))
+}
+
+/// Reads the local UI sessions the previous program left and closes the
+/// descriptor: it is read once. Corrupt data is ignored safely.
+fn receive_local_ui_sessions(fd: i32) {
+    use std::io::Read;
+    // SAFETY: the previous program named this memory file for this handover alone.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut body = zeroize::Zeroizing::new(Vec::new());
+    let restored = match file.read_to_end(&mut body) {
+        Ok(_) => serde_json::from_slice::<BTreeMap<String, u64>>(&body)
+            .map(|sessions| {
+                *lock(&RECEIVED_LOCAL_UI_SESSIONS) = sessions;
+            })
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(error) = restored {
+        crate::logging::error_with_fields(
+            "hot_reload.receive",
+            "the local UI sessions could not be restored; open pages will sign in again",
+            serde_json::json!({ "error": error }),
+        );
+    }
+}
+
+/// Hands live local UI sessions to the next program in an in-memory descriptor
+/// it inherits, or none when there are no sessions to keep.
+fn send_local_ui_sessions(
+    body: Option<zeroize::Zeroizing<Vec<u8>>>,
+) -> std::io::Result<Option<i32>> {
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    if body.is_empty() {
+        return Ok(None);
+    }
+    memory_file_for_next_program(c"chariox-handover-local-ui", &body).map(Some)
 }
 
 /// Hands the providers' credentials to the next program in a descriptor it
@@ -1665,6 +1744,7 @@ impl PreparedForTests {
             path: PathBuf::new(),
             offered_ptys: BTreeMap::new(),
             local_job_guards: Vec::new(),
+            local_ui_sessions: None,
             program: None,
         });
         Self
@@ -1705,11 +1785,19 @@ pub fn pass_prepared_document_to_next_program_for_tests(
     prepared: PreparedForTests,
     edit: impl FnOnce(&mut serde_json::Value),
 ) {
-    let mut handover =
-        std::mem::take(&mut lock(&PREPARED).as_mut().expect("a prepared swap").handover);
+    let (mut handover, local_ui_sessions) = {
+        let mut guard = lock(&PREPARED);
+        let prepared_ref = guard.as_mut().expect("a prepared swap");
+        (
+            std::mem::take(&mut prepared_ref.handover),
+            prepared_ref.local_ui_sessions.take(),
+        )
+    };
     drop(prepared);
     hand_over_unclaimed_providers(&mut handover);
     hand_over_retiring(&mut handover);
+    handover.local_ui_sessions_fd =
+        send_local_ui_sessions(local_ui_sessions).expect("local UI sessions hand over");
     let mut document = serde_json::to_value(Handover {
         format: HANDOVER_FORMAT,
         ..handover
@@ -1719,6 +1807,9 @@ pub fn pass_prepared_document_to_next_program_for_tests(
     let body = serde_json::to_vec(&document).expect("the handover is written");
     lock(&LEASED_RUNS).clear();
     let mut read = read_handover(&body).expect("the next program reads the handover");
+    if let Some(fd) = read.handover.local_ui_sessions_fd {
+        receive_local_ui_sessions(fd);
+    }
     split_deferred_stop_providers(&mut read.handover);
     *lock(&UNCLAIMED_RUNS) = read
         .handover
@@ -2056,6 +2147,7 @@ struct Prepared {
     path: PathBuf,
     offered_ptys: BTreeMap<String, crate::pty::PtyHandover>,
     local_job_guards: Vec<crate::room_exec::JobExecGuard>,
+    local_ui_sessions: Option<zeroize::Zeroizing<Vec<u8>>>,
     program: Option<PathBuf>,
 }
 
@@ -2074,6 +2166,7 @@ impl Prepared {
             path,
             offered_ptys: BTreeMap::new(),
             local_job_guards: Vec::new(),
+            local_ui_sessions: None,
             program,
         }
     }
@@ -2864,6 +2957,21 @@ fn replace_program() -> Option<String> {
             ))
         }
     }
+    match send_local_ui_sessions(prepared.local_ui_sessions.take()) {
+        Ok(fd) => prepared.handover.local_ui_sessions_fd = fd,
+        Err(error) => {
+            return Some(format!(
+                "the local UI sessions could not be handed over: {error}"
+            ))
+        }
+    }
+    // SAFETY: `local_ui_sessions_fd` was created in this function and is owned
+    // until `exec_in_place` replaces the process; on any error or stop before
+    // `exec`, dropping this guard closes the memory descriptor immediately.
+    let _local_ui_sessions_guard = prepared
+        .handover
+        .local_ui_sessions_fd
+        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
     if let Err(error) = write_private(&prepared.path, &prepared.handover) {
         return Some(format!("the handover could not be written: {error}"));
     }
@@ -3821,11 +3929,63 @@ mod tests {
     fn handover_file_names_the_descriptor_not_the_keys() {
         let handover = Handover {
             vault_fd: Some(9),
+            local_ui_sessions_fd: Some(11),
             ..Handover::default()
         };
         let json = serde_json::to_string(&handover).unwrap();
         assert!(json.contains("\"vault_fd\":9"));
+        assert!(json.contains("\"local_ui_sessions_fd\":11"));
         assert!(!json.contains("key"));
+    }
+
+    #[test]
+    fn local_ui_sessions_hand_over_in_memory_with_timestamps_unchanged() {
+        let _ = take_local_ui_sessions();
+        let mut sessions = BTreeMap::new();
+        sessions.insert("cookie-alpha-secret".to_owned(), 1_700_000_001_234);
+        sessions.insert("cookie-beta-secret".to_owned(), 1_700_000_009_876);
+
+        let prepared = PreparedForTests::new();
+        stage_local_ui_sessions(&sessions);
+
+        let mut captured_doc = None;
+        pass_prepared_document_to_next_program_for_tests(prepared, |doc| {
+            captured_doc = Some(doc.to_string());
+        });
+        let doc = captured_doc.expect("handover document written");
+        assert!(
+            !doc.contains("cookie-alpha-secret") && !doc.contains("cookie-beta-secret"),
+            "session cookies must never reach the handover JSON document: {doc}"
+        );
+        assert!(
+            doc.contains("\"local_ui_sessions_fd\":"),
+            "handover document must name the in-memory descriptor: {doc}"
+        );
+
+        assert_eq!(take_local_ui_sessions(), sessions);
+        assert!(
+            take_local_ui_sessions().is_empty(),
+            "received local UI sessions must be consumed once"
+        );
+    }
+
+    #[test]
+    fn local_ui_sessions_are_not_handed_over_without_a_prepared_swap() {
+        let _ = take_local_ui_sessions();
+        let mut sessions = BTreeMap::new();
+        sessions.insert("cookie-stopped-secret".to_owned(), 1_700_000_005_000);
+        // No prepared swap (normal stop or crash): staging is a no-op.
+        stage_local_ui_sessions(&sessions);
+        assert!(take_local_ui_sessions().is_empty());
+
+        // Staging during a prepared swap that is later dropped (stop) clears it.
+        {
+            let _prepared = PreparedForTests::new();
+            stage_local_ui_sessions(&sessions);
+        }
+        let prepared = PreparedForTests::new();
+        pass_prepared_to_next_program_for_tests(prepared);
+        assert!(take_local_ui_sessions().is_empty());
     }
 
     /// The program a reload in these tests would replace the test with: it only says so.
