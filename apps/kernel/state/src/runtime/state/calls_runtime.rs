@@ -559,6 +559,7 @@ impl KernelRuntimeState {
                 .unwrap_or_else(|| command_context.caller.caller_id.clone()),
         };
         let calls = &self.owned.calls;
+        let mut reconcile_after_ok = false;
         let changed = match command {
             CallCommand::Status => {
                 return Ok(CallResult::Status {
@@ -631,17 +632,19 @@ impl KernelRuntimeState {
                 call_id,
                 handler: CallHandlerChoice::Person,
             } => {
+                reconcile_after_ok = true;
                 let answered = if from_the_phone(self.device_services(), command_context) {
                     calls.answer(&call_id, actor).await
                 } else {
                     calls.answer_for_remote(&call_id, actor).await
                 };
-                self.or_read_calls_again(answered).await?
+                self.reconcile_on_err(answered).await?
             }
             CallCommand::Answer {
                 call_id,
                 handler: CallHandlerChoice::Agent { instruction },
             } => {
+                reconcile_after_ok = true;
                 self.require_call_internet(true).await?;
                 if self.call_agent_finishes_call_before()
                     && calls.begin_agent_wait(&call_id).is_some()
@@ -667,13 +670,16 @@ impl KernelRuntimeState {
                 let answered = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await;
-                let (call, _) = self.or_read_calls_again(answered).await?;
+                let (call, _) = self.reconcile_on_err(answered).await?;
                 match calls.open_call(&call.call_id) {
                     Some(open)
                         if open.state == CallState::Active
                             && matches!(open.handler, crate::local::CallHandler::Agent { .. }) =>
                     {
-                        self.submit_call_prompt(&binding, &call, None).await?;
+                        if let Err(error) = self.submit_call_prompt(&binding, &call, None).await {
+                            self.reconcile_calls(ModemSignal::Calls).await;
+                            return Err(error);
+                        }
                         call
                     }
                     Some(open) => open,
@@ -681,23 +687,29 @@ impl KernelRuntimeState {
                 }
             }
             CallCommand::TakeOver { call_id } => {
-                if from_the_phone(self.device_services(), command_context) {
-                    calls.take_over(&call_id, actor).await?
+                let taken = if from_the_phone(self.device_services(), command_context) {
+                    calls.take_over(&call_id, actor).await
                 } else {
-                    calls.take_over_for_remote(&call_id, actor).await?
-                }
+                    calls.take_over_for_remote(&call_id, actor).await
+                };
+                self.reconcile_on_err(taken).await?
             }
             CallCommand::HandToAgent {
                 call_id,
                 instruction,
             } => {
-                self.hand_call_to_agent(&call_id, &instruction, actor, true)
-                    .await?
-                    .0
+                let handed = self
+                    .hand_call_to_agent(&call_id, &instruction, actor, true)
+                    .await;
+                self.reconcile_on_err(handed).await?.0
             }
             CallCommand::AttachAudio { call_id } => {
-                let (attached, call) = calls.attach_remote_audio(&call_id).await?;
+                let attached = calls.attach_remote_audio(&call_id).await;
+                let (attached, call) = self.reconcile_on_err(attached).await?;
                 self.publish_calls(vec![call]).await;
+                if calls.needs_reconcile() {
+                    self.spawn_reconcile_calls();
+                }
                 return Ok(CallResult::AudioAttached {
                     call_id: attached.call_id,
                     stream_id: attached.stream_id,
@@ -720,9 +732,10 @@ impl KernelRuntimeState {
                 stream_id,
                 hand_to_phone,
             } => {
-                calls
+                let detached = calls
                     .detach_remote_audio(&call_id, &stream_id, hand_to_phone)
-                    .await?
+                    .await;
+                self.reconcile_on_err(detached).await?
             }
             CallCommand::Instruct { call_id, text } => {
                 // Stored and shown without publishing: a ringing call's card is already up.
@@ -749,8 +762,14 @@ impl KernelRuntimeState {
                     .await;
             }
             CallCommand::SetPolicy { policy } => return self.set_call_policy(policy).await,
-            CallCommand::Decline { call_id } => calls.decline(&call_id, actor).await?,
-            CallCommand::Hangup { call_id } => calls.hangup(&call_id, actor).await?,
+            CallCommand::Decline { call_id } => {
+                self.reconcile_on_err(calls.decline(&call_id, actor).await)
+                    .await?
+            }
+            CallCommand::Hangup { call_id } => {
+                self.reconcile_on_err(calls.hangup(&call_id, actor).await)
+                    .await?
+            }
             CallCommand::Unsupported => {
                 return Err(call_error(
                     "call_unsupported_operation",
@@ -766,7 +785,10 @@ impl KernelRuntimeState {
                 call_id,
                 muted,
                 speaker,
-            } => calls.set_audio_route(&call_id, muted, speaker).await?,
+            } => {
+                self.reconcile_on_err(calls.set_audio_route(&call_id, muted, speaker).await)
+                    .await?
+            }
             CallCommand::Read { call_id, after_seq } => {
                 let (call, lines) =
                     match calls.open_call(&call_id) {
@@ -833,6 +855,13 @@ impl KernelRuntimeState {
         };
         let lines = calls.lines(&changed.call_id, 0);
         self.publish_calls(vec![changed.clone()]).await;
+        if (reconcile_after_ok && !matches!(changed.state, CallState::Ended { .. }))
+            || calls.needs_reconcile()
+        {
+            // Run after `publish_calls` so an `Ended` discovered on the modem can never be
+            // overwritten by the action's own snapshot (row 2094).
+            self.spawn_reconcile_calls();
+        }
         Ok(call_reply(changed, lines))
     }
 
@@ -1809,20 +1838,23 @@ impl KernelRuntimeState {
         }
     }
 
-    /// While an answer runs, a call that may be the same one listed again gets no card. Once the answer is over the
-    /// modem is read again if it failed or such a call was held back, so that call is never lost.
-    pub async fn or_read_calls_again<T>(
+    /// Reconciles the modem synchronously when a call action fails, so a call that ended or was
+    /// listed again while `tracked.acting` skipped modem signals is reflected immediately.
+    pub async fn reconcile_on_err<T>(
         &self,
-        answered: Result<T, DaemonError>,
+        outcome: Result<T, DaemonError>,
     ) -> Result<T, DaemonError> {
-        if answered.is_err() {
+        if outcome.is_err() {
             self.reconcile_calls(ModemSignal::Calls).await;
-        } else if self.owned.calls.has_held_back() {
-            // The answered call does not wait for this.
-            let state = self.clone();
-            tokio::spawn(async move { state.reconcile_calls(ModemSignal::Calls).await });
         }
-        answered
+        outcome
+    }
+
+    /// Reads the modem's calls in the background after an action succeeds and its own snapshot has
+    /// been published, without blocking the caller's RPC reply (row 2094).
+    pub fn spawn_reconcile_calls(&self) {
+        let state = self.clone();
+        tokio::spawn(async move { state.reconcile_calls(ModemSignal::Calls).await });
     }
 
     /// Stores each changed call, rings for a new ringing one, closes the card of one that stopped ringing, and
@@ -2072,8 +2104,12 @@ impl KernelRuntimeState {
                         _ => "answered",
                     };
                     log_card_closed(&call_id, reason);
+                    let ended = matches!(call.state, CallState::Ended { .. });
                     state.publish_calls(vec![call]).await;
-                    if state.owned.calls.has_held_back() {
+                    // Modem signals skipped this call while the action ran; look at the modem
+                    // again whenever the call stayed open (or another call was skipped/held back)
+                    // so a hang-up from that window is never missed (row 2094).
+                    if !ended || state.owned.calls.needs_reconcile() {
                         state.reconcile_calls(ModemSignal::Calls).await;
                     }
                 }
@@ -2257,8 +2293,9 @@ impl KernelRuntimeState {
                         // The card comes again with all its choices.
                         close_card();
                     }
+                    let ended = matches!(call.state, CallState::Ended { .. });
                     state.publish_calls(vec![call]).await;
-                    if state.owned.calls.has_held_back() {
+                    if !ended || state.owned.calls.needs_reconcile() {
                         state.reconcile_calls(ModemSignal::Calls).await;
                     }
                 }
@@ -2316,6 +2353,7 @@ impl KernelRuntimeState {
         match calls.reconcile_for_watcher(minute_of_day_now()).await {
             Ok((mut changed, approved)) => {
                 let mut failed = Vec::new();
+                let mut answered_here = false;
                 for ringing in approved {
                     let id = &ringing.call_id;
                     // Not in this loop: it also has to see the caller give up.
@@ -2329,7 +2367,10 @@ impl KernelRuntimeState {
                         .agent_answers_incoming(id, None, CallActor::Policy)
                         .await
                     {
-                        Ok(answered) => changed.push(answered),
+                        Ok(answered) => {
+                            answered_here = true;
+                            changed.push(answered);
+                        }
                         Err(DaemonError::RelayTransport { code, .. })
                             if code == crate::calls::answering::PERSON_TOOK_OVER
                                 || code == crate::calls::answering::DECLINED_FIRST => {}
@@ -2343,7 +2384,7 @@ impl KernelRuntimeState {
                         }
                     }
                 }
-                if !failed.is_empty() || calls.has_held_back() {
+                if answered_here || !failed.is_empty() || calls.needs_reconcile() {
                     // The modem may have listed the call again, or another caller rang, while the agent's answer ran.
                     if let Ok(mut again) = calls.reconcile(minute_of_day_now()).await {
                         changed.append(&mut again);

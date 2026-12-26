@@ -718,9 +718,10 @@ impl KernelRuntimeState {
             .calls
             .answer_by_agent(&call_id, binding, actor)
             .await;
-        let (call, _) = self.or_read_calls_again(answered).await?;
+        let (call, _) = self.reconcile_on_err(answered).await?;
         self.show_call_in_room(agent.session.id(), &agent.agent_id, &call);
         self.publish_calls(vec![call.clone()]).await;
+        self.spawn_reconcile_calls();
         Ok(serde_json::json!({ "event": "answered", "call": call }))
     }
 
@@ -984,15 +985,16 @@ impl KernelRuntimeState {
                     let actor = CallActor::Person {
                         client: "hand-over card".into(),
                     };
-                    let call = if self.owned.calls.take_pending_remote_card(call_id) {
-                        self.owned
-                            .calls
-                            .take_over_for_remote(call_id, actor)
-                            .await?
+                    let taken = if self.owned.calls.take_pending_remote_card(call_id) {
+                        self.owned.calls.take_over_for_remote(call_id, actor).await
                     } else {
-                        self.owned.calls.take_over(call_id, actor).await?
+                        self.owned.calls.take_over(call_id, actor).await
                     };
+                    let call = self.reconcile_on_err(taken).await?;
                     self.publish_calls(vec![call]).await;
+                    if self.owned.calls.needs_reconcile() {
+                        self.spawn_reconcile_calls();
+                    }
                     HandOver::Accepted
                 }
                 Some(_) => HandOver::Declined,

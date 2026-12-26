@@ -199,6 +199,14 @@ impl CallService {
         !self.lock().held_back.is_empty()
     }
 
+    /// Whether a call was held back during an answer, or a modem signal skipped a call whose own
+    /// action was still running. Either means the modem must be read again once the action ends
+    /// (row 2094).
+    pub fn needs_reconcile(&self) -> bool {
+        let state = self.lock();
+        !state.held_back.is_empty() || state.reconcile_skipped_acting
+    }
+
     /// Answers a call taken with `begin_answer`. `tracked` follows the call when ModemManager lists it again. For the
     /// kernel's call voice the phone's microphone is off before each try (row 1904).
     pub async fn answer_ringing(
