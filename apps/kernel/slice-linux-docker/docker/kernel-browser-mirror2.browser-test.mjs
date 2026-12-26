@@ -56,7 +56,11 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
       return reply.result.value;
     };
     // about:blank is "complete" too: wait for the fixture document itself.
-    for (let i = 0; i < 400 && await evaluate("location.protocol === 'http:' && document.readyState === 'complete'").catch(() => false) !== true; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    const { waitForComplete = true, ...subscribeOptions } = initialOptions;
+    const readyCheck = waitForComplete
+      ? "location.protocol === 'http:' && document.readyState === 'complete'"
+      : "location.protocol === 'http:'";
+    for (let i = 0; i < 400 && await evaluate(readyCheck).catch(() => false) !== true; i++) await new Promise(resolve => setTimeout(resolve, 25));
     await host.request({ op: "state" });
     const subscribe = async (extra = {}) => {
       const { subscription_id } = await host.request({ op: "mirror_subscribe", tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2, ...extra });
@@ -71,7 +75,7 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
       const input = async (sequence, action) => host.request({ op: "input", tab_id: opened.tab_id, generation: opened.generation, document_id: host.tabs.get(opened.tab_id).document_id, input: { kind: "mirror", subscription_id, sequence, action } });
       return { next, input, subscription_id, generation: opened.generation };
     };
-    const { next, input, subscription_id, generation } = await subscribe(initialOptions);
+    const { next, input, subscription_id, generation } = await subscribe(subscribeOptions);
     await run({ next, evaluate, host, input, subscribe, subscription_id, generation, tab_id: opened.tab_id, requested });
   } finally {
     await host.stop();
@@ -182,23 +186,31 @@ test("MP-10: a reset carries the page's document mode, so the viewer frame lays 
     }, { "/": { type: "text/html", body: doctype + table } });
 });
 test("MP-10: a streaming page whose document mode changes from initial CSS1Compat to quirks or limited-quirks after an early snapshot resyncs with its final mode", async () => {
-  for (const [doctype, mode] of [["", "quirks"], ['<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">', "limited-quirks"]])
+  for (const [doctype, mode] of [["", "quirks"], ['<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">', "limited-quirks"]]) {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
     await mirrored("", async ({ next }) => {
-      let seenMode;
-      for (let i = 0; i < 8; i++) {
-        const packet = await next(i ? 600 : 0);
-        if (packet.reset) seenMode = packet.document_mode;
-        if (seenMode === mode && packet.snapshot_complete) break;
-      }
-      assert.equal(seenMode, mode, `streaming ${mode} page must resync to document_mode=${mode}`);
+      try {
+        const initial = await next();
+        assert.equal(initial.reset, true, `initial early snapshot for ${mode} must be a reset`);
+        assert.equal(initial.document_mode, undefined, `early snapshot while streaming ${mode} must start in no-quirks before doctype/html arrives`);
+        release();
+        let settledReset = null;
+        for (let i = 0; i < 10; i++) {
+          const packet = await next(600);
+          if (packet.reset && packet.document_mode === mode) { settledReset = packet; break; }
+        }
+        assert.ok(settledReset, `streaming ${mode} page must emit a subsequent reset with document_mode=${mode}`);
+      } finally { release(); }
     }, {
       "/": (_req, res) => {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         // Leading whitespace commits the navigation while Chromium's parser is still in initial CSS1Compat mode.
         res.write(" ");
-        setTimeout(() => { res.end(`${doctype}<html><body><video width="100" height="100"></video><div>settled</div></body></html>`); }, 350);
+        held.then(() => { if (!res.writableEnded) res.end(`${doctype}<html><body><video width="100" height="100"></video><div>settled</div></body></html>`); });
       },
-    });
+    }, { waitForComplete: false });
+  }
 });
 test("MP-08/MP-10: the kernel reports the cursor the page shows at a point (for a page shown as video)", () => mirrored(
   `<body style="margin:0;font:16px/20px sans-serif"><a href="/x" style="position:absolute;left:0;top:0;width:200px;height:20px;display:block">link</a>
