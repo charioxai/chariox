@@ -253,7 +253,7 @@
     },
     {
       "name": "mail_accounts",
-      "description": "List configured mail accounts, sync status, and whether any account's sign-in has ended",
+      "description": "List configured mail accounts (including each account's senderName and any configured signatureText), sync status, and whether any account's sign-in has ended",
       "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
     },
     {
@@ -466,7 +466,7 @@
     },
     {
       "name": "mail_draft",
-      "description": "Create or update a draft, open it visibly in Mail Compose unless openCompose is false, and return its canonical sendSnapshot",
+      "description": "Create or update a draft, open it visibly in Mail Compose unless openCompose is false, and return its canonical sendSnapshot. When drafting in the owner's name, end with the owner's name (from their profile or the account's senderName) without asking; if no name is known, end cleanly without a dangling closing greeting.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

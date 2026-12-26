@@ -2084,3 +2084,153 @@ async fn row_463_switching_assistant_provider_away_and_back_restores_conversatio
         assert_eq!(agent.provider_resume_state().claude_session_id(), None);
     }
 }
+
+/// Row 2552: emails written in the owner's name must end with the owner's own name (from profile
+/// or mail sender name) without asking, or end cleanly without a dangling greeting when unknown;
+/// SMS tools must not add a signature unless asked.
+#[test]
+fn row_2552_assistant_and_sms_instructions_cover_email_sign_off_and_sms_no_signature() {
+    let instructions =
+        include_str!("../../../../base/src/provider/assistant_runtime_instructions.md");
+    assert!(
+        instructions.contains("end it with their own name")
+            && instructions.contains("dangling closing greeting"),
+        "assistant instructions must cover email sign-off and unknown-name fallback"
+    );
+    assert!(
+        instructions.contains("do not add a signature to an SMS unless asked"),
+        "assistant instructions must forbid unrequested SMS signatures"
+    );
+
+    let sms_specs = crate::transport::runtime_tools::messages_tool_specs();
+    for tool in [
+        crate::transport::runtime_tools::MESSAGES_SEND,
+        crate::transport::runtime_tools::MESSAGES_PROPOSE_REPLY,
+    ] {
+        let spec = sms_specs
+            .iter()
+            .find(|spec| spec.name == tool)
+            .unwrap_or_else(|| panic!("missing SMS tool spec `{tool}`"));
+        assert!(
+            spec.description.contains("Do not add a closing signature"),
+            "SMS tool `{tool}` must state not to add a closing signature unless asked"
+        );
+    }
+}
+
+/// Row 2552: an Assistant turn receives `<chariox-owner-profile>` from Contacts My Card first,
+/// falling back to the Chariox profile slug, while Room agents and CompletionCheck turns do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2552_assistant_hidden_context_carries_owner_name_from_my_card_or_profile() {
+    let home = crate::test_support::TestWorktree::new("assistants_owner_profile_2552");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    config.room_agent_tools = true;
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        api_url: "https://cloud.example.test".to_string(),
+        email: "elena@example.test".to_string(),
+        account_id: "account-2552".to_string(),
+        user_id: "user-2552".to_string(),
+        account_slug: "elena-vance".to_string(),
+        realm_id: "realm-2552".to_string(),
+        relay_url: "wss://relay.example.test".to_string(),
+        issuer_id: "issuer-2552".to_string(),
+        ..Default::default()
+    });
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let (provider, model) = CHOICES;
+    let AssistantsResult::Ensured { assistant, .. } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "ensure_default", "provider": provider, "model": model,
+        }),
+    )
+    .await
+    else {
+        panic!("an assistant")
+    };
+
+    // Normal Room agent for comparison (must NOT receive assistant owner profile context).
+    let (room_session, room_agent) = {
+        let mut app = app.lock().await;
+        crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                home.path().to_string_lossy(),
+                home.path().to_string_lossy(),
+            ))
+            .expect("room session")
+    };
+    let _ = room_session;
+
+    let runtime = router.runtime_state().clone();
+
+    // 1. Without My Card, Assistant falls back to sanitized cloud_relay.account_slug ("Elena Vance").
+    let from_profile = runtime.owned.with_assistant_owner_profile_context(
+        &assistant.thread.agent_id,
+        crate::session::PromptOrigin::Chariox,
+        "base".to_string(),
+        None,
+    );
+    assert!(
+        from_profile.contains(
+            "<chariox-owner-profile>The owner's name is Elena Vance.</chariox-owner-profile>"
+        ),
+        "expected profile fallback owner name, got: {from_profile}"
+    );
+
+    // 2. Idempotent when already present, omitted on CompletionCheck, and omitted for Room agents.
+    let deduped = runtime.owned.with_assistant_owner_profile_context(
+        &assistant.thread.agent_id,
+        crate::session::PromptOrigin::Chariox,
+        from_profile.clone(),
+        Some("Other Name".to_string()),
+    );
+    assert_eq!(deduped, from_profile);
+
+    let assessment = runtime.owned.with_assistant_owner_profile_context(
+        &assistant.thread.agent_id,
+        crate::session::PromptOrigin::CompletionCheck,
+        "base".to_string(),
+        Some("Elena Vance".to_string()),
+    );
+    assert_eq!(assessment, "base");
+
+    let room_ctx = runtime.owned.with_assistant_owner_profile_context(
+        room_agent.id(),
+        crate::session::PromptOrigin::Chariox,
+        "base".to_string(),
+        Some("Elena Vance".to_string()),
+    );
+    assert_eq!(room_ctx, "base");
+
+    // 3. Contacts My Card (is_me: true) takes priority over cloud_relay.account_slug.
+    let details = crate::person_contacts::Details {
+        name: "Sofía Navarro".to_string(),
+        is_me: true,
+        ..Default::default()
+    };
+    runtime
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "my-card-2552".to_string(),
+                    details: details.clone(),
+                },
+            ])
+        })
+        .expect("save My Card");
+
+    let resolved = runtime.resolve_assistant_owner_display_name().await;
+    assert_eq!(resolved.as_deref(), Some("Sofía Navarro"));
+    let from_my_card = runtime.owned.with_assistant_owner_profile_context(
+        &assistant.thread.agent_id,
+        crate::session::PromptOrigin::Chariox,
+        String::new(),
+        resolved,
+    );
+    assert_eq!(
+        from_my_card,
+        "<chariox-owner-profile>The owner's name is Sofía Navarro.</chariox-owner-profile>"
+    );
+}
