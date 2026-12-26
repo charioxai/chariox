@@ -32,7 +32,7 @@ import { filesStyles, phoneFilesStyles } from "./files-styles.js"
 
 const filesHeadStyles = `${inventoryTableStyles}${filesStyles}${phoneFilesStyles}`
 warmHeadStyle("files-browser", filesHeadStyles)
-import { sameRow, type FilesAction, type FilesState, type FilesView } from "./files-state.js"
+import { freshMachineState, sameRow, type FilesAction, type FilesState, type FilesView } from "./files-state.js"
 import { FilesLayouts, FilesToolbar } from "./files-toolbar.js"
 import { FilesPathBar, FilesPathPlace } from "./files-path-bar.js"
 import { activeFolderSync, FilesSyncPanel } from "./files-sync.js"
@@ -91,7 +91,14 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
     if (target) dispatch({ type: "previewSelection", kernel: target.files.kernelId, path: target.path, disposition: !target.kind ? "remove" : phone ? "select" : "restore", ...(target.observed ? { observed: target.observed } : {}) })
   }, [dispatch, phone])
   const home = useResource(filesHomeResource, kernel.id, undefined)
-  const machine = state.machines[kernel.id]
+  // A machine opens in the folder it was asked for, else its home: the one the layer remembers at once, else the one the kernel names. One the window already showed keeps its folder.
+  const rememberedHome = home.state === "data" ? home.data.path : null
+  const initialFolder = start ?? rememberedHome
+  const storedMachine = state.machines[kernel.id]
+  const machine = useMemo(
+    () => storedMachine ?? (initialFolder ? freshMachineState(initialFolder) : undefined),
+    [storedMachine, initialFolder],
+  )
   const actions = useFilesActions(registry, files, kernel.id, device)
   const clipboard = useStore(registry.clipboard)
   const folderSyncsState = useResource(filesFolderSyncsResource, kernel.id, undefined)
@@ -117,29 +124,27 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
   const [startRefusal, setStartRefusal] = useState<string | null>(null)
   const [typingPath, setTypingPath] = useState(false)
 
-  // A machine opens in the folder it was asked for, else its home: the one the layer remembers at once, else the one the kernel names. One the window already showed keeps its folder.
-  const rememberedHome = home.state === "data" ? home.data.path : null
   useEffect(() => {
-    if (machine) return
-    if (!start && rememberedHome) { dispatch({ type: "start", kernel: kernel.id, folder: rememberedHome }); return }
+    if (storedMachine) return
+    if (initialFolder) { dispatch({ type: "start", kernel: kernel.id, folder: initialFolder }); return }
     let live = true
     setStartRefusal(null)
-    void (start ? Promise.resolve(start) : files.home()).then(folder => { if (live) dispatch({ type: "start", kernel: kernel.id, folder }) }, error => { if (live) { reportUiError("files.home", error); setStartRefusal(plainFailureText(error, "This folder could not be opened.")) } })
+    void files.home().then(folder => { if (live) dispatch({ type: "start", kernel: kernel.id, folder }) }, error => { if (live) { reportUiError("files.home", error); setStartRefusal(plainFailureText(error, "This folder could not be opened.")) } })
     return () => { live = false }
-  }, [files, machine === undefined, start, rememberedHome])
+  }, [files, kernel.id, storedMachine === undefined, initialFolder])
   // The kernel keeps the jobs after a window closes: a window that opens lists them again. Uploads and downloads belong to the window that started them.
   useEffect(() => { void files.refreshTransfers().catch(error => reportUiError("files.transfers", error)) }, [files])
   useEffect(() => { void files.refreshFolderSyncs().catch(() => { /* older kernels without folder sync stay quiet */ }) }, [files])
   // A request is shown once, when it arrives; the window's state remembers which one that was, so drawing the view again later does not reopen it.
   useEffect(() => {
-    if (!request || !machine || request.nonce <= state.request) return
+    if (!request || !storedMachine || request.nonce <= state.request) return
     // The kernel says what the path is: a folder opens in the Finder, a file in the viewer, and a path that is gone is told in the viewer.
     let live = true
     const { path, line, nonce, view } = request
     void files.stat(path).then(info => live && dispatch(info.kind === "directory" ? { type: "enter", kernel: kernel.id, folder: info.path, request: nonce } : { type: "reveal", kernel: kernel.id, path: info.path, line, request: nonce, ...(view ? { view } : {}) }),
       error => { if (live) dispatch(error instanceof FileMissing ? { type: "show", kernel: kernel.id, path, request: nonce } : { type: "reveal", kernel: kernel.id, path, line, request: nonce, ...(view ? { view } : {}) }) })
     return () => { live = false }
-  }, [request, files, kernel.id, state.request, machine === undefined, dispatch])
+  }, [request, files, kernel.id, state.request, storedMachine === undefined, dispatch])
 
   const folder = machine?.folder ?? null
   const columns = !phone && folder !== null && state.view === "finder" && state.mode === "columns" ? pathChain(folder) : []
@@ -258,7 +263,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
     }
     if (command.kind === "filesNavigate") {
       envelope.handled = true
-      if (!machine) { envelope.code = "files_not_ready"; envelope.message = "The Files window is still loading its starting folder."; return }
+      if (!storedMachine) { envelope.code = "files_not_ready"; envelope.message = "The Files window is still loading its starting folder."; return }
       const known = entryOf(command.path)
       const shouldOpen = command.open === true || (command.open !== false && known !== undefined && known.kind !== "directory")
       if (shouldOpen) {
@@ -370,7 +375,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
   })
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (!machine || isTyping(event.target) || event.defaultPrevented) return
+    if (!storedMachine || isTyping(event.target) || event.defaultPrevented) return
     const command = event.ctrlKey || event.metaKey
     // Ctrl+L, or Cmd+L on a Mac, as in a browser's address bar: the path bar becomes a field for a typed path.
     if (command && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "l" && !phone) { event.preventDefault(); setTypingPath(true); return }

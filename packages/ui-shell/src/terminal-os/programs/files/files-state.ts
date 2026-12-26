@@ -70,7 +70,8 @@ export type FilesAction =
   | { readonly type: "reveal"; readonly kernel: KernelId; readonly path: string; readonly line?: number | null; readonly request?: number; readonly view?: FilesView }
 
 const EMPTY_STRINGS: readonly string[] = []
-const fresh = (folder: string): MachineState => ({ folder, treeRoot: folder, expanded: EMPTY_STRINGS, selection: EMPTY_STRINGS, chosenRow: null, pendingSelection: null, anchor: null, active: null, line: null, tabs: EMPTY_STRINGS })
+export const freshMachineState = (folder: string): MachineState => ({ folder, treeRoot: folder, expanded: EMPTY_STRINGS, selection: EMPTY_STRINGS, chosenRow: null, pendingSelection: null, anchor: null, active: null, line: null, tabs: EMPTY_STRINGS })
+const fresh = freshMachineState
 export function restoreFilesState(place: FilesLocation | null): FilesState {
   if (!place) return initialFilesState
   const { kernel, folder, view, mode, treeRoot, expanded, active, tabs } = place
