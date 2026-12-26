@@ -2349,6 +2349,143 @@ class KioskScreenTests(unittest.TestCase):
         self.assertTrue(ctrl5.screen_off)
         self.assertEqual(talks5, [True, False])
 
+    def test_row_2561_hey_phone_wake_talk_lights_panel_and_power_cancels_cleanly(self):
+        # 1. Locked and dark: wake_talk switches the physical panel ON, stays locked, and keeps lit while listening;
+        #    once the answer finishes (page_listens=False), idle darkens the panel just like double press.
+        ctrl, events, scheduled, _rel, talks = self._talking_controller(True)
+        ctrl._request_blank(5.0)
+        self.assertTrue(ctrl.display_off)
+        self.assertTrue(ctrl.screen_off)
+        events.clear()
+
+        self.assertEqual(ctrl.on_wake_talk(10.0), "wake_talk")
+        self.assertFalse(ctrl.display_off, "physical panel must be switched on")
+        self.assertFalse(ctrl.screen_off)
+        self.assertTrue(ctrl.locked, "phone must stay locked")
+        self.assertIn("display_on", events, "must drive the real display power callback")
+        self.assertEqual(talks, [], "wake_talk must not spoof a double-press talk_pressed_ms")
+        self.assertFalse(ctrl.cover_visible, "lock screen must uncover immediately when lock paint is confirmed")
+
+        ctrl.on_page_listens(True, 10.1)
+        self.assertIsNone(ctrl.on_idle_timeout(30.0), "stays lit while listening and answering")
+        ctrl.on_page_listens(False, 31.0)
+        self.assertEqual(scheduled[-1], ("schedule", 7.0))
+        self.assertEqual(ctrl.on_idle_timeout(38.0), "blank", "goes dark after answer ends")
+        self.assertTrue(ctrl.display_off)
+
+        # 2. Trap check: after wake_talk lights the panel, the FIRST Power press cancels and darkens the panel.
+        self.assertEqual(ctrl.on_wake_talk(50.0), "wake_talk")
+        self.assertFalse(ctrl.display_off)
+        ctrl.on_page_listens(True, 50.1)
+        self.assertIsNone(ctrl.on_power_key(1, 55.0))
+        self.assertEqual(ctrl.on_power_key(0, 55.06), "blank")
+        self.assertTrue(ctrl.screen_off)
+        self.assertTrue(ctrl.display_off)
+
+        # 3. Trap check: the 2nd press of a double-press that STARTS listening must never count as cancel,
+        #    while the next single Power press cancels and darkens the panel.
+        ctrl2, _ev2, _sc2, _re2, talks2 = self._talking_controller(True)
+        ctrl2._request_blank(5.0)
+        self.assertEqual(self._press_twice(ctrl2, 10.0), ("wake", "talk"))
+        self.assertIsNone(ctrl2.on_power_key(0, 10.35), "release of 2nd press must never cancel")
+        self.assertFalse(ctrl2.display_off)
+        self.assertTrue(ctrl2.talking)
+        ctrl2.on_page_listens(True, 10.5)
+        self.assertIsNone(ctrl2.on_power_key(1, 12.0))
+        self.assertEqual(ctrl2.on_power_key(0, 12.05), "blank")
+        self.assertTrue(ctrl2.display_off)
+        self.assertEqual(talks2[1:], [None])
+
+        # 4. Call or unlock wins over wake_talk.
+        ctrl3, ev3, _sc3, _re3, _t3 = self._talking_controller(True)
+        ctrl3._request_blank(5.0)
+        ctrl3.on_call_ringing(True, 6.0)
+        ev3.clear()
+        self.assertIsNone(ctrl3.on_wake_talk(6.1))
+        self.assertEqual(ev3, [])
+
+        ctrl4, ev4, _sc4, _re4, _t4 = self._talking_controller(False)
+        ctrl4._request_blank(5.0)
+        ev4.clear()
+        self.assertIsNone(ctrl4.on_wake_talk(6.1))
+        self.assertEqual(ev4, [])
+
+        # 5. Real socket round-trip: ScreenGuard._kernel_says receives "wake_talk" and powers on the panel.
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = pathlib.Path(tmp) / ks.KIOSK_SOCKET_NAME
+            guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+            guard.screen_state_path = pathlib.Path(tmp) / "chariox-kiosk-screen.json"
+            guard.use = None
+            guard._blanked = True
+            guard._talk_pressed_ms = None
+            guard._told_calls = ()
+            guard._drawn_call = None
+            power_calls = []
+
+            class FakeOutputPower:
+                def set_power(self, on):
+                    power_calls.append(on)
+                    return True
+
+            guard.output_power = FakeOutputPower()
+            ctrl5, _e5, _s5, _r5 = self._make_controller()
+            ctrl5._set_display_power = guard._set_display_power
+            ctrl5.set_initial_lock(True, True, 0.0)
+            ctrl5.on_page_shows((True, False), 0.0)
+            ctrl5._request_blank(1.0)
+            self.assertEqual(power_calls, [False])
+            self.assertTrue(json.loads(guard.screen_state_path.read_text())["screen_blanked"])
+            guard.controller = ctrl5
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
+            srv.bind(str(sock_path))
+            guard._kiosk_socket = srv
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as cli:
+                    cli.sendto(json.dumps("wake_talk").encode(), str(sock_path))
+                self.assertTrue(guard._kernel_says(srv.fileno(), 0))
+                self.assertEqual(power_calls, [False, True], "panel power must switch ON from wake_talk datagram")
+                self.assertFalse(json.loads(guard.screen_state_path.read_text())["screen_blanked"])
+                self.assertTrue(ctrl5.locked)
+            finally:
+                srv.close()
+
+        # 6. Unlocked reading after mic-button finish (talking=False, page_listens=True):
+        #    Power stops reading via stop_talk without locking or blanking.
+        stops = []
+        ctrl6, ev6, _sc6, _re6 = self._make_controller(stop_talk=lambda: stops.append("stop"))
+        ctrl6.set_initial_lock(False, True, 0.0)
+        ctrl6.on_page_shows((False, False), 0.0)
+        ctrl6.on_page_listens(True, 5.0)
+        self.assertIsNone(ctrl6.on_power_key(1, 6.0))
+        self.assertEqual(ctrl6.on_power_key(0, 6.05), "stop_talk")
+        self.assertEqual(stops, ["stop"])
+        self.assertFalse(ctrl6.screen_off)
+        self.assertEqual(ev6, [])
+
+        # 7. Full unlocked sequence: double-press starts talk (talking=True), page_listens stays
+        #    True across mic-button finish (which cleared kernel talk_press=None), then FIRST Power
+        #    press while reading must emit explicit stop_talk and clear talking without locking.
+        stops7 = []
+        talks7 = []
+        ctrl7, ev7, _sc7, _re7 = self._make_controller(
+            talk=talks7.append, stop_talk=lambda: stops7.append("stop")
+        )
+        ctrl7.set_initial_lock(False, True, 0.0)
+        ctrl7.on_page_shows((False, False), 0.0)
+        ctrl7.on_power_key(1, 10.0)
+        ctrl7.on_power_key(0, 10.05)
+        self.assertEqual(ctrl7.on_power_key(1, 10.20), "talk")
+        ctrl7.on_power_key(0, 10.25)
+        self.assertTrue(ctrl7.talking)
+        ctrl7.on_page_listens(True, 10.4)
+        self.assertIsNone(ctrl7.on_power_key(1, 15.0))
+        self.assertEqual(ctrl7.on_power_key(0, 15.05), "stop_talk")
+        self.assertEqual(stops7, ["stop"], "must send explicit stop_talk even when talking=True")
+        self.assertFalse(ctrl7.talking)
+        self.assertEqual(talks7, [True, False])
+        self.assertFalse(ctrl7.screen_off)
+        self.assertEqual(ev7, [])
+
 
 if __name__ == "__main__":
     unittest.main()

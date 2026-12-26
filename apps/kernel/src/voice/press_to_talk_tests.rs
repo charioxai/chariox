@@ -1842,3 +1842,283 @@ async fn second_press_and_ordinary_sentences_stay_just_as_fast() {
     let wait = waited(&long, "Send an email to Bruno Alvarez about tomorrow.").await;
     assert!(normal.contains(&wait), "long ordinary sentence: {wait:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn row_2557_326033dd_matrix_and_guards() {
+    struct NoEarlyWords;
+    impl CallTranscriber for NoEarlyWords {
+        fn early_decode(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let mut fg = 0usize;
+            let mut bg = 0usize;
+            for frame in sound.as_chunks::<VAD_FRAME_BYTES>().0 {
+                let db = crate::dictation::streaming::pcm16_rms_dbfs(frame);
+                if db >= -31.0 {
+                    fg += 1;
+                } else if db >= -46.0 {
+                    bg += 1;
+                }
+            }
+            // 45 frames = 900 ms: strictly above the intentional 400 ms lead + 300 ms tail
+            // consonant padding (35 frames = 700 ms) so trimmed utterances report owner-only
+            // while untrimmed background chatter (hundreds of frames) flags bg_chatter.
+            let out = match (fg >= 10, bg >= 45) {
+                (true, true) => "owner_sentence bg_chatter".to_owned(),
+                (true, false) => "owner_sentence".to_owned(),
+                (false, true) => "bg_chatter".to_owned(),
+                (false, false) => "quiet_owner".to_owned(),
+            };
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(out)
+            })
+        }
+    }
+
+    fn db_to_level(db: f32) -> i16 {
+        (32768.0 * 10.0_f32.powf(db / 20.0))
+            .round()
+            .clamp(1.0, 32767.0) as i16
+    }
+
+    fn varying_tail(levels_db: &[f32], step_ms: u64, total_ms: u64) -> Vec<(i16, u64)> {
+        let mut out = Vec::new();
+        let mut ms = 0u64;
+        let mut idx = 0usize;
+        while ms < total_ms {
+            let chunk = step_ms.min(total_ms - ms);
+            out.push((db_to_level(levels_db[idx % levels_db.len()]), chunk));
+            ms += chunk;
+            idx += 1;
+        }
+        out
+    }
+
+    async fn run_case(
+        name: &str,
+        parts: &[(i16, u64)],
+        speech_end_ms: u64,
+        floor: Option<f32>,
+    ) -> (Duration, LockTalk) {
+        let (reader, _) = microphone(parts);
+        let started = Instant::now();
+        let last =
+            listen_with_noise_floor(reader, Arc::new(NoEarlyWords), None, floor, |_| {}).await;
+        let took = started.elapsed();
+        let tail_ms = took.as_millis() as i64 - speech_end_ms as i64 - 50;
+        let capped = took >= Duration::from_secs(29);
+        println!(
+            "R2557_CASE | {name:<54} | floor={:<6} | took={:>6}ms | tail={:>+6}ms | cap={} | state={:?} | words={}",
+            floor.map_or("DP".to_owned(), |f| format!("{f:.1}")),
+            took.as_millis(),
+            tail_ms,
+            capped,
+            last.state,
+            last.words
+        );
+        (took, last)
+    }
+
+    let spk_27 = db_to_level(-27.0);
+    let spk_50 = db_to_level(-50.0);
+    let spk_54 = db_to_level(-54.0);
+    let quiet_66 = db_to_level(-66.0);
+    let quiet_65 = db_to_level(-65.0);
+
+    // 1) Deciding case (Req 4 room range -61..-53 dB & -56.8..-53.8 dB & -58.3 dB without voices)
+    let room_61_53 = varying_tail(&[-61.0, -58.3, -55.5, -53.0, -55.5, -58.3], 200, 32_000);
+    let mut seq_r4 = vec![(db_to_level(-58.3), 400), (spk_27, 1_800)];
+    seq_r4.extend_from_slice(&room_61_53);
+
+    let (t_hp65, _) = run_case("req4_room_-61..-53_HP_fl-65", &seq_r4, 2_200, Some(-65.0)).await;
+    let (t_hp62, _) = run_case("req4_room_-61..-53_HP_fl-62", &seq_r4, 2_200, Some(-62.0)).await;
+    let (t_hp58, _) = run_case("req4_room_-61..-53_HP_fl-58", &seq_r4, 2_200, Some(-58.0)).await;
+    let (t_dp, _) = run_case("req4_room_-61..-53_DP_none", &seq_r4, 2_200, None).await;
+
+    let room_568_538 = varying_tail(&[-56.8, -55.3, -53.8, -55.3], 200, 32_000);
+    let mut seq_172 = vec![(db_to_level(-55.3), 400), (spk_27, 1_800)];
+    seq_172.extend_from_slice(&room_568_538);
+    let (t_172, _) = run_case(
+        "req4_room_-56.8..-53.8_HP_fl-62",
+        &seq_172,
+        2_200,
+        Some(-62.0),
+    )
+    .await;
+
+    // 2) (a) Quiet room
+    let seq_quiet = vec![(quiet_66, 400), (spk_27, 1_800), (quiet_66, 6_000)];
+    let (t_a, l_a) = run_case("a_quiet_-66_HP_fl-66", &seq_quiet, 2_200, Some(-66.0)).await;
+
+    // 3) (b) Steady noise -50 / -45 / -40 dB
+    for db in [-50.0_f32, -45.0, -40.0] {
+        let mut seq = vec![(db_to_level(db), 400), (spk_27, 1_800)];
+        // Add +/-2.5 dB realistic mic ripple so steady fan/AC is not artificially flat to 0.0 dB
+        seq.extend(varying_tail(&[db - 1.5, db, db + 1.5, db], 100, 32_000));
+        let _ = run_case(
+            &format!("b_steady_{db:.0}_HP_fl-62"),
+            &seq,
+            2_200,
+            Some(-62.0),
+        )
+        .await;
+    }
+
+    // 4) (c) Background talkers 6..15 dB quieter (-42, -39, -33 dB behind -27 dB)
+    let mut bg_42 = vec![(db_to_level(-42.0), 600), (spk_27, 1_800)];
+    bg_42.extend(varying_tail(&[-42.0, -48.0, -40.0, -46.0], 160, 32_000));
+    let (t_c15, l_c15) = run_case(
+        "c_bgtalker_-42_(-15dB)_HP_fl-62",
+        &bg_42,
+        2_400,
+        Some(-62.0),
+    )
+    .await;
+
+    let mut bg_39 = vec![(db_to_level(-39.0), 600), (spk_27, 1_800)];
+    bg_39.extend(varying_tail(&[-39.0, -46.0, -38.0, -45.0], 160, 32_000));
+    let (t_c12, l_c12) = run_case(
+        "c_bgtalker_-39_(-12dB)_HP_fl-62",
+        &bg_39,
+        2_400,
+        Some(-62.0),
+    )
+    .await;
+
+    let mut bg_33 = vec![(db_to_level(-33.0), 600), (spk_27, 1_800)];
+    bg_33.extend(varying_tail(&[-33.0, -44.0, -33.0, -44.0], 160, 32_000));
+    let _ = run_case("c_bgtalker_-33_(-6dB)_HP_fl-62", &bg_33, 2_400, Some(-62.0)).await;
+
+    // 5) (d) Floor handed over too LOW (-68 in -55 room) and too HIGH (-42 in -65 room)
+    let mut seq_low = vec![(db_to_level(-55.0), 400), (spk_27, 1_800)];
+    seq_low.extend(varying_tail(&[-57.0, -55.0, -53.0, -55.0], 200, 32_000));
+    let (t_dlow, _) = run_case(
+        "d_floor_too_low_-68_in_-55_HP",
+        &seq_low,
+        2_200,
+        Some(-68.0),
+    )
+    .await;
+    let (t_dhigh, l_dhigh) = run_case(
+        "d_floor_too_high_-42_in_-65_HP",
+        &seq_quiet,
+        2_200,
+        Some(-42.0),
+    )
+    .await;
+
+    // 6) Quiet 1 m speakers (-50 and -54 dB)
+    let seq_q50_quiet = vec![(quiet_65, 400), (spk_50, 1_800), (quiet_65, 6_000)];
+    let (t_q50, l_q50) = run_case(
+        "guard_quiet_1m_-50_in_-65_HP",
+        &seq_q50_quiet,
+        2_200,
+        Some(-65.0),
+    )
+    .await;
+    let seq_q54_quiet = vec![(quiet_65, 400), (spk_54, 1_800), (quiet_65, 6_000)];
+    let (t_q54, l_q54) = run_case(
+        "guard_quiet_1m_-54_in_-65_HP",
+        &seq_q54_quiet,
+        2_200,
+        Some(-65.0),
+    )
+    .await;
+    let mut seq_q50_var = vec![(db_to_level(-58.3), 400), (spk_50, 1_800)];
+    seq_q50_var.extend_from_slice(&room_61_53);
+    let _ = run_case(
+        "guard_quiet_-50_in_-61..-53_HP_fl-65",
+        &seq_q50_var,
+        2_200,
+        Some(-65.0),
+    )
+    .await;
+
+    // 7) Mid-sentence hesitations: 0.8 s and 1.0 s (HP + DP)
+    let seq_h08 = vec![
+        (quiet_66, 400),
+        (spk_27, 1_000),
+        (quiet_66, 800),
+        (spk_27, 1_000),
+        (quiet_66, 6_000),
+    ];
+    let (t_h08_hp, _) = run_case(
+        "guard_hesitation_0.8s_HP_fl-62",
+        &seq_h08,
+        3_200,
+        Some(-62.0),
+    )
+    .await;
+    let (t_h08_dp, _) = run_case("guard_hesitation_0.8s_DP_none", &seq_h08, 3_200, None).await;
+
+    let seq_h10 = vec![
+        (quiet_66, 400),
+        (spk_27, 1_000),
+        (quiet_66, 1_000),
+        (spk_27, 1_000),
+        (quiet_66, 6_000),
+    ];
+    let (t_h10_hp, _) = run_case(
+        "guard_hesitation_1.0s_HP_fl-62",
+        &seq_h10,
+        3_400,
+        Some(-62.0),
+    )
+    .await;
+    let (t_h10_dp, _) = run_case("guard_hesitation_1.0s_DP_none", &seq_h10, 3_400, None).await;
+
+    // Assertions that MUST fail on unmodified 326033dd and PASS after the repair:
+    assert!(
+        t_hp65 < Duration::from_secs(5),
+        "req4 HP floor -65 hung: {t_hp65:?}"
+    );
+    assert!(
+        t_hp62 < Duration::from_secs(5),
+        "req4 HP floor -62 hung: {t_hp62:?}"
+    );
+    assert!(
+        t_hp58 < Duration::from_secs(5),
+        "req4 HP floor -58 hung: {t_hp58:?}"
+    );
+    assert!(
+        t_172 < Duration::from_secs(5),
+        "req4 -56.8..-53.8 HP hung: {t_172:?}"
+    );
+    assert!(t_dp < Duration::from_secs(5), "req4 DP hung: {t_dp:?}");
+    assert!(t_a < Duration::from_secs(5) && l_a.state == LockTalkState::Heard);
+    assert!(
+        t_c15 < Duration::from_secs(6) && l_c15.words == "owner_sentence",
+        "bg -42 leaked: {t_c15:?} {:?}",
+        l_c15.words
+    );
+    assert!(
+        t_c12 < Duration::from_secs(6) && l_c12.words == "owner_sentence",
+        "bg -39 leaked: {t_c12:?} {:?}",
+        l_c12.words
+    );
+    assert!(
+        t_dlow < Duration::from_secs(5),
+        "floor too low hung: {t_dlow:?}"
+    );
+    assert!(t_dhigh < Duration::from_secs(5) && l_dhigh.state == LockTalkState::Heard);
+    assert!(t_q50 < Duration::from_secs(5) && l_q50.state == LockTalkState::Heard);
+    assert!(t_q54 < Duration::from_secs(5) && l_q54.state == LockTalkState::Heard);
+    assert!(
+        t_h08_hp >= Duration::from_millis(4_300) && t_h08_hp < Duration::from_secs(6),
+        "0.8s HP cut: {t_h08_hp:?}"
+    );
+    assert!(
+        t_h08_dp >= Duration::from_millis(4_300) && t_h08_dp < Duration::from_secs(6),
+        "0.8s DP cut: {t_h08_dp:?}"
+    );
+    assert!(
+        t_h10_hp >= Duration::from_millis(4_500) && t_h10_hp < Duration::from_secs(6),
+        "1.0s HP cut: {t_h10_hp:?}"
+    );
+    assert!(
+        t_h10_dp >= Duration::from_millis(4_500) && t_h10_dp < Duration::from_secs(6),
+        "1.0s DP cut: {t_h10_dp:?}"
+    );
+}

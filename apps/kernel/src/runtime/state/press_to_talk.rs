@@ -3,7 +3,88 @@ use std::sync::Arc;
 
 use super::KernelRuntimeState;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use crate::device::TalkStopSource;
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use crate::local::{LockTalk, LockTalkState};
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use std::future::Future as _;
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use std::time::{Duration, Instant};
+
+/// Wraps an `AsyncRead` audio stream so a button tap while listening can close the recorder
+/// immediately with EOF (`Ok(0)`), causing `voice::press_to_talk::listen_once` to finalize and
+/// transcribe everything spoken so far without waiting for silence.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub(super) struct FinishableAudio<S> {
+    inner: Option<S>,
+    finish: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl<S> FinishableAudio<S> {
+    pub(super) fn new(inner: S, finish: tokio::sync::oneshot::Receiver<()>) -> Self {
+        Self {
+            inner: Some(inner),
+            finish: Some(finish),
+        }
+    }
+
+    pub(super) fn closed() -> Self {
+        Self {
+            inner: None,
+            finish: None,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FinishableAudio<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(finish) = self.finish.as_mut() {
+            if std::pin::Pin::new(finish).poll(cx).is_ready() {
+                self.inner = None;
+                self.finish = None;
+                return std::task::Poll::Ready(Ok(()));
+            }
+        }
+        match self.inner.as_mut() {
+            Some(inner) => std::pin::Pin::new(inner).poll_read(cx, buf),
+            None => std::task::Poll::Ready(Ok(())),
+        }
+    }
+}
+
+/// Logs one structured line for every way listening or reading ends (event + elapsed_ms only;
+/// never words or answers).
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub(super) fn log_talk_end(phase: &str, trigger: &str, reason: &str, elapsed: Duration) {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    crate::logging::info_with_fields(
+        "voice.press_to_talk",
+        "talk phase ended",
+        serde_json::json!({
+            "phase": phase,
+            "trigger": trigger,
+            "reason": reason,
+            "elapsed_ms": elapsed_ms,
+        }),
+    );
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub(super) fn listening_result_reason(state: LockTalkState) -> &'static str {
+    match state {
+        LockTalkState::Heard => "finished",
+        LockTalkState::NothingHeard => "limit",
+        _ => "error",
+    }
+}
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use crate::voice::{
     answer_voice::AnswerVoice,
@@ -325,17 +406,29 @@ impl KernelRuntimeState {
                     // Row 2429: the kernel decides whether the phone was unlocked at press 1,
                     // never the page.
                     let started_unlocked = !device.is_locked();
+                    let trigger = if started_unlocked {
+                        "double_press_unlocked"
+                    } else {
+                        "double_press"
+                    };
+                    let turn_started = Instant::now();
                     let read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
                     let mut interrupted_by_press_change = false;
                     tokio::select! {
                         biased;
-                        changed = presses.changed() => {
+                        // Only a NEW press replaces this turn; clearing talk_press to None is
+                        // handled inside talk_* via talk_stop_event so a button tap while
+                        // listening can finish & transcribe words so far instead of aborting.
+                        changed = presses.wait_for(|next| next.is_some() && *next != Some(pressed_ms)) => {
                             if changed.is_err() {
                                 return;
                             }
+                            log_talk_end("listening", trigger, "new_press", turn_started.elapsed());
                             interrupted_by_press_change = true;
                         }
-                        () = self.call_opens() => {}
+                        () = self.call_opens() => {
+                            log_talk_end("listening", trigger, "call", turn_started.elapsed());
+                        }
                         () = async {
                             if started_unlocked {
                                 self.talk_while_unlocked(mic_owner, read_aloud_pause).await;
@@ -399,20 +492,25 @@ impl KernelRuntimeState {
     ) {
         let device = self.device_services();
         device.lock_to_talk().await;
-        let unlocked = async {
-            let mut locked = device.subscribe_lock_changes();
-            // The sender lives as long as the device services do.
-            let _ = locked.wait_for(|locked| !locked).await;
-            device.show_talk(None);
-        };
+        let mut talk_stops = device.subscribe_talk_stop_event();
+        let _ = *talk_stops.borrow_and_update();
+        let wait_notice_dismiss =
+            async |talk_stops: &mut tokio::sync::watch::Receiver<(u64, TalkStopSource)>| {
+                let mut locked = device.subscribe_lock_changes();
+                tokio::select! {
+                    _ = locked.wait_for(|locked| !locked) => {}
+                    _ = talk_stops.changed() => {}
+                }
+                device.show_talk(None);
+            };
         if !device.talks_while_locked() {
             device.show_talk(Some(LockTalk::new(LockTalkState::TurnedOff)));
-            return unlocked.await;
+            return wait_notice_dismiss(&mut talk_stops).await;
         }
         let owner = self.kernel_owner_user_id();
         let Some(agent) = self.talk_agent(&owner) else {
             device.show_talk(Some(LockTalk::new(LockTalkState::NoAgent)));
-            return unlocked.await;
+            return wait_notice_dismiss(&mut talk_stops).await;
         };
         // Behind a PIN the phone answers its owner only. Without one, a swipe opens it for anybody.
         let voice = if device.is_pin_configured() {
@@ -422,7 +520,7 @@ impl KernelRuntimeState {
                 .and_then(|voice| voice.check_for_microphone(&owner))
             else {
                 device.show_talk(Some(LockTalk::new(LockTalkState::VoiceNotRecorded)));
-                return unlocked.await;
+                return wait_notice_dismiss(&mut talk_stops).await;
             };
             Some(voice)
         } else {
@@ -431,35 +529,148 @@ impl KernelRuntimeState {
         // An Assistant's program starts while the person still talks, so that the first question does not wait for it. An
         // ordinary agent's starts with the question.
         self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
-        let mut unlocked = std::pin::pin!(unlocked);
-        let (heard, stt_offline) = tokio::select! {
-            () = &mut unlocked => return,
-            heard = async {
-                let _mic_guard = mic_owner.lock().await;
-                self.listen_on_lock_screen(&agent.name, voice).await
-            } => heard,
+        let listen_started = Instant::now();
+        let finish_flag = Arc::new(AtomicBool::new(false));
+        let finish_slot: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mut unlocked_rx = device.subscribe_lock_changes();
+        let listen = async {
+            let _mic_guard = mic_owner.lock().await;
+            self.listen_on_lock_screen(
+                &agent.name,
+                voice,
+                Arc::clone(&finish_flag),
+                Arc::clone(&finish_slot),
+            )
+            .await
         };
-        let answer = async {
-            if heard.state == LockTalkState::Heard {
-                self.answer_aloud(&owner, &agent, heard.words.clone(), stt_offline)
-                    .await;
-            } else if heard.state == LockTalkState::Failed && stt_offline {
-                let lang = self.owned.voice.local_voice_language(&owner);
-                let fallback = crate::voice::press_to_talk::offline_spoken_reply(&lang);
-                self.speak_locked_line(
-                    &owner,
-                    &agent,
-                    &heard.words,
-                    LockTalkState::Failed,
-                    fallback,
-                )
-                .await;
-            } else {
-                device.show_talk(Some(heard));
+        tokio::pin!(listen);
+        let (heard, stt_offline) = loop {
+            tokio::select! {
+                biased;
+                changed = unlocked_rx.wait_for(|locked| !locked) => {
+                    if changed.is_ok() {
+                        log_talk_end("listening", "double_press", "unlock", listen_started.elapsed());
+                    }
+                    device.show_talk(None);
+                    return;
+                }
+                changed = talk_stops.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let source = talk_stops.borrow_and_update().1;
+                    let can_finish = source == TalkStopSource::Button
+                        && !finish_flag.load(Ordering::SeqCst)
+                        && device.talk().is_none_or(|t| t.state == LockTalkState::Listening);
+                    if can_finish {
+                        finish_flag.store(true, Ordering::SeqCst);
+                        if let Some(tx) = finish_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        log_talk_end("listening", "double_press", "button", listen_started.elapsed());
+                        continue;
+                    }
+                    log_talk_end("listening", "double_press", source.as_str(), listen_started.elapsed());
+                    device.show_talk(None);
+                    return;
+                }
+                heard = &mut listen => break heard,
+            }
+        };
+        let finished_by_button = finish_flag.load(Ordering::SeqCst);
+        if !finished_by_button {
+            log_talk_end(
+                "listening",
+                "double_press",
+                listening_result_reason(heard.state),
+                listen_started.elapsed(),
+            );
+        }
+        if finished_by_button
+            && matches!(
+                heard.state,
+                LockTalkState::NoMicrophone | LockTalkState::NothingHeard
+            )
+        {
+            device.show_talk(None);
+            drop(read_aloud_pause);
+            return;
+        }
+        if heard.state == LockTalkState::Heard {
+            let reading_started = Instant::now();
+            let answer = self.answer_aloud(&owner, &agent, heard.words.clone(), stt_offline);
+            tokio::pin!(answer);
+            let mut clear_on_unlock = device.subscribe_lock_changes();
+            let mut cleared = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = talk_stops.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let source = talk_stops.borrow_and_update().1;
+                        log_talk_end("reading", "double_press", source.as_str(), reading_started.elapsed());
+                        device.show_talk(None);
+                        drop(read_aloud_pause);
+                        return;
+                    }
+                    changed = clear_on_unlock.wait_for(|is_locked| !*is_locked), if !cleared => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        device.show_talk(None);
+                        cleared = true;
+                    }
+                    () = &mut answer => {
+                        log_talk_end("reading", "double_press", "finished", reading_started.elapsed());
+                        break;
+                    }
+                }
             }
             drop(read_aloud_pause);
-        };
-        tokio::join!(answer, unlocked);
+            if !cleared && device.is_locked() {
+                wait_notice_dismiss(&mut talk_stops).await;
+            } else {
+                device.show_talk(None);
+            }
+        } else if heard.state == LockTalkState::Failed && stt_offline {
+            let reading_started = Instant::now();
+            let lang = self.owned.voice.local_voice_language(&owner);
+            let fallback = crate::voice::press_to_talk::offline_spoken_reply(&lang);
+            let speak = self.speak_locked_line(
+                &owner,
+                &agent,
+                &heard.words,
+                LockTalkState::Failed,
+                fallback,
+            );
+            tokio::select! {
+                changed = talk_stops.changed() => {
+                    if changed.is_ok() {
+                        let source = talk_stops.borrow_and_update().1;
+                        log_talk_end("reading", "double_press", source.as_str(), reading_started.elapsed());
+                    }
+                    device.show_talk(None);
+                    drop(read_aloud_pause);
+                    return;
+                }
+                () = speak => {
+                    log_talk_end("reading", "double_press", "finished", reading_started.elapsed());
+                }
+            }
+            drop(read_aloud_pause);
+            wait_notice_dismiss(&mut talk_stops).await;
+        } else {
+            device.show_talk(Some(heard));
+            drop(read_aloud_pause);
+            wait_notice_dismiss(&mut talk_stops).await;
+        }
     }
 
     /// Row 2429: double press on an unlocked phone talks to the focused agent without locking it.
@@ -471,6 +682,8 @@ impl KernelRuntimeState {
         read_aloud_pause: crate::voice::conversation::ReadAloudPause,
     ) {
         let device = self.device_services();
+        let mut talk_stops = device.subscribe_talk_stop_event();
+        let _ = *talk_stops.borrow_and_update();
         let locked_in_between = async {
             let mut locked = device.subscribe_lock_changes();
             let _ = locked.wait_for(|locked| *locked).await;
@@ -479,27 +692,89 @@ impl KernelRuntimeState {
         let owner = self.kernel_owner_user_id();
         let Some(agent) = self.talk_agent(&owner) else {
             device.show_talk(Some(LockTalk::new(LockTalkState::NoAgent)));
-            locked_in_between.await;
+            tokio::select! {
+                () = &mut locked_in_between => {}
+                _ = talk_stops.changed() => {}
+            }
             device.show_talk(None);
             return;
         };
         self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
+        let listen_started = Instant::now();
+        let finish_flag = Arc::new(AtomicBool::new(false));
+        let finish_slot: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
         // No owner-voice gate while unlocked; if the phone locks before the person finishes
         // speaking, stop listening immediately so unverified speech never runs under locked rules.
-        let (heard, stt_offline) = tokio::select! {
-            () = &mut locked_in_between => {
-                device.show_talk(None);
-                return;
-            }
-            heard = async {
-                let _mic_guard = mic_owner.lock().await;
-                self.listen_while_unlocked(&agent.name).await
-            } => heard,
+        let listen = async {
+            let _mic_guard = mic_owner.lock().await;
+            self.listen_while_unlocked(
+                &agent.name,
+                Arc::clone(&finish_flag),
+                Arc::clone(&finish_slot),
+            )
+            .await
         };
+        tokio::pin!(listen);
+        let (heard, stt_offline) = loop {
+            tokio::select! {
+                biased;
+                () = &mut locked_in_between => {
+                    log_talk_end("listening", "double_press_unlocked", "lock", listen_started.elapsed());
+                    device.show_talk(None);
+                    return;
+                }
+                changed = talk_stops.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let source = talk_stops.borrow_and_update().1;
+                    let can_finish = source == TalkStopSource::Button
+                        && !finish_flag.load(Ordering::SeqCst)
+                        && device.talk().is_none_or(|t| t.state == LockTalkState::Listening);
+                    if can_finish {
+                        finish_flag.store(true, Ordering::SeqCst);
+                        if let Some(tx) = finish_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        log_talk_end("listening", "double_press_unlocked", "button", listen_started.elapsed());
+                        continue;
+                    }
+                    log_talk_end("listening", "double_press_unlocked", source.as_str(), listen_started.elapsed());
+                    device.show_talk(None);
+                    return;
+                }
+                heard = &mut listen => break heard,
+            }
+        };
+        let finished_by_button = finish_flag.load(Ordering::SeqCst);
+        if !finished_by_button {
+            log_talk_end(
+                "listening",
+                "double_press_unlocked",
+                listening_result_reason(heard.state),
+                listen_started.elapsed(),
+            );
+        }
         if device.is_locked() {
             device.show_talk(None);
             return;
         }
+        if finished_by_button
+            && matches!(
+                heard.state,
+                LockTalkState::NoMicrophone | LockTalkState::NothingHeard
+            )
+        {
+            device.show_talk(None);
+            drop(read_aloud_pause);
+            return;
+        }
+        let reading_started = Instant::now();
         let answered = async {
             if heard.state == LockTalkState::Heard {
                 self.answer_while_unlocked(&owner, &agent, heard.words.clone(), stt_offline)
@@ -520,23 +795,44 @@ impl KernelRuntimeState {
             }
         };
         tokio::select! {
+            biased;
             () = &mut locked_in_between => {
+                log_talk_end("reading", "double_press_unlocked", "lock", reading_started.elapsed());
                 device.show_talk(None);
                 return;
             }
-            () = answered => {}
+            changed = talk_stops.changed() => {
+                if changed.is_ok() {
+                    let source = talk_stops.borrow_and_update().1;
+                    log_talk_end("reading", "double_press_unlocked", source.as_str(), reading_started.elapsed());
+                }
+                device.show_talk(None);
+                drop(read_aloud_pause);
+                return;
+            }
+            () = answered => {
+                log_talk_end("reading", "double_press_unlocked", "finished", reading_started.elapsed());
+            }
         }
         drop(read_aloud_pause);
-        // Keep the answer visible until the person ends it on the power key or taps Close
-        // (cancelling via `presses.changed()`), or until the phone locks.
-        locked_in_between.await;
+        // Keep the answer visible until the person ends it on the power key or taps Close,
+        // or until the phone locks.
+        tokio::select! {
+            () = &mut locked_in_between => {}
+            _ = talk_stops.changed() => {}
+        }
         device.show_talk(None);
     }
 
     /// Row 2429 + #4318: unlocked speech capture with single audio retry, showing Listening only
     /// once audio really arrives, leaving locked `listen_on_lock_screen` untouched.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn listen_while_unlocked(&self, agent: &str) -> (LockTalk, bool) {
+    async fn listen_while_unlocked(
+        &self,
+        agent: &str,
+        finish_flag: Arc<AtomicBool>,
+        finish_slot: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    ) -> (LockTalk, bool) {
         use crate::voice::press_to_talk::{listen_with_retry, record};
         let device = self.device_services();
         // Clear any earlier press notice so a new double press starts afresh and only shows Listening once audio arrives.
@@ -564,15 +860,21 @@ impl KernelRuntimeState {
                 device.show_talk(Some(named(talk)));
             }
         };
-        let heard = named(
-            listen_with_retry(
-                || record(&recorder_tool, &runtime_dir),
-                Arc::clone(&transcriber),
-                None,
-                show,
-            )
-            .await,
-        );
+        let open = || {
+            if finish_flag.load(Ordering::SeqCst) {
+                return Ok(FinishableAudio::closed());
+            }
+            let rec = record(&recorder_tool, &runtime_dir)?;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *finish_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            if finish_flag.load(Ordering::SeqCst) {
+                if let Some(tx) = finish_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(());
+                }
+            }
+            Ok(FinishableAudio::new(rec, rx))
+        };
+        let heard = named(listen_with_retry(open, Arc::clone(&transcriber), None, show).await);
         (heard, transcriber.remote_network_failed())
     }
 
@@ -735,6 +1037,8 @@ impl KernelRuntimeState {
         &self,
         agent: &str,
         voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
+        finish_flag: Arc<AtomicBool>,
+        finish_slot: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     ) -> (LockTalk, bool) {
         use crate::voice::press_to_talk::{listen_with_retry, record};
         let device = self.device_services();
@@ -760,15 +1064,21 @@ impl KernelRuntimeState {
         let locked = self.device_services_arc();
         self.load_speech(voice.clone(), move || locked.is_locked());
         let show = |talk| device.show_talk(Some(named(talk)));
-        let heard = named(
-            listen_with_retry(
-                || record(&recorder_tool, &runtime_dir),
-                Arc::clone(&transcriber),
-                voice,
-                show,
-            )
-            .await,
-        );
+        let open = || {
+            if finish_flag.load(Ordering::SeqCst) {
+                return Ok(FinishableAudio::closed());
+            }
+            let rec = record(&recorder_tool, &runtime_dir)?;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *finish_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            if finish_flag.load(Ordering::SeqCst) {
+                if let Some(tx) = finish_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(());
+                }
+            }
+            Ok(FinishableAudio::new(rec, rx))
+        };
+        let heard = named(listen_with_retry(open, Arc::clone(&transcriber), voice, show).await);
         (heard, transcriber.remote_network_failed())
     }
 
@@ -1826,5 +2136,27 @@ mod tests {
             .await
             .unwrap();
         runner.abort();
+    }
+
+    #[tokio::test]
+    async fn finishable_audio_returns_eof_immediately_when_button_triggers_finish() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let mut audio = super::FinishableAudio::new(reader, finish_rx);
+
+        writer.write_all(b"abcd").await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = audio.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"abcd");
+
+        // Trigger "I have finished" while the writer is still open and idle -> must return EOF.
+        finish_tx.send(()).unwrap();
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(1), audio.read(&mut buf))
+            .await
+            .expect("FinishableAudio must not block after finish signal")
+            .unwrap();
+        assert_eq!(eof, 0);
     }
 }

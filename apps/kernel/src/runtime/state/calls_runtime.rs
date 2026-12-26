@@ -2049,6 +2049,11 @@ impl KernelRuntimeState {
                     hang_ups.spawn(async move { state.hang_up_on_display_program(&call_id).await });
                     continue;
                 }
+                Ok(KioskPress::StopTalk) => {
+                    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                    self.device_services().stop_talk_from_power();
+                    continue;
+                }
                 Err(error) => Err(error.to_string()),
             };
             if let Err(error) = refused {

@@ -104,6 +104,7 @@ pub(crate) fn modem_was_silent(error: &DaemonError) -> bool {
 }
 
 pub(crate) use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
+pub(crate) use lock::TalkStopSource;
 pub(crate) use pairing::{
     PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,
 };
@@ -788,6 +789,16 @@ impl DeviceServices {
 
     pub(crate) fn subscribe_talk_stop(&self) -> tokio::sync::watch::Receiver<u64> {
         self.lock.subscribe_talk_stop()
+    }
+
+    pub(crate) fn subscribe_talk_stop_event(
+        &self,
+    ) -> tokio::sync::watch::Receiver<(u64, TalkStopSource)> {
+        self.lock.subscribe_talk_stop_event()
+    }
+
+    pub(crate) fn stop_talk_from_power(&self) {
+        self.lock.stop_talk_from_power();
     }
 
     pub(crate) fn cancel_pin_wait(&self) {

@@ -9,13 +9,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncRead;
 
+use super::press_to_talk::{listening_result_reason, log_talk_end, FinishableAudio};
 use super::KernelRuntimeState;
-use crate::device::DeviceServices;
-use crate::local::LockTalkState;
+use crate::device::{DeviceServices, TalkStopSource};
+use crate::local::{LockTalk, LockTalkState};
 use crate::voice::press_to_talk::record_pinned;
 use crate::voice::wake_word::{
     wait_for_wake, BoxFuture, KwsModelPaths, PreRollAudio, ProcessKwsWorkerFactory, WakeOutcome,
@@ -63,7 +64,7 @@ impl KernelRuntimeState {
         let mut hey_phone = device.subscribe_hey_phone_changes();
         let mut locked = device.subscribe_lock_changes();
         let mut presses = device.subscribe_talk_press();
-        let mut talk_stops = device.subscribe_talk_stop();
+        let mut talk_stops = device.subscribe_talk_stop_event();
         let mut pinned_source: Option<String> = None;
 
         loop {
@@ -377,69 +378,113 @@ impl KernelRuntimeState {
                     "used_follow_up": used_follow_up,
                 }),
             );
+            // Light the physical panel the same way double press does and show the listening page
+            // immediately while staying locked.
+            crate::calls::kiosk_screen::tell(&crate::calls::kiosk_screen::KioskWord::WakeTalk);
+            device.show_talk(Some(LockTalk {
+                agent: agent.name.clone(),
+                ..LockTalk::new(LockTalkState::Listening)
+            }));
 
             self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
             let _ = *talk_stops.borrow_and_update();
             let _read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
-            let stream = PreRollAudio::new(pre_roll, recorder);
-            let hey_phone_turned_off_dict = async {
-                loop {
-                    if !device.hey_phone_while_locked() {
-                        return true;
+            let listen_started = Instant::now();
+            let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut finish_tx = Some(finish_tx);
+            let mut finished_by_button = false;
+            let stream = FinishableAudio::new(PreRollAudio::new(pre_roll, recorder), finish_rx);
+            // Owner voice already passed in memory before opening dictation.
+            let listen =
+                self.listen_on_lock_screen_from(&agent.name, stream, None, room_noise_floor_dbfs);
+            tokio::pin!(listen);
+            let talk_result = loop {
+                let hey_phone_turned_off_dict = async {
+                    loop {
+                        if !device.hey_phone_while_locked() {
+                            return true;
+                        }
+                        if hey_phone.changed().await.is_err() {
+                            return false;
+                        }
                     }
-                    if hey_phone.changed().await.is_err() {
-                        return false;
+                };
+                tokio::select! {
+                    biased;
+                    () = self.call_opens() => {
+                        log_talk_end("listening", "hey_phone", "call", listen_started.elapsed());
+                        device.show_talk(None);
+                        break None;
                     }
-                }
-            };
-            let talk_result = tokio::select! {
-                biased;
-                () = self.call_opens() => {
-                    device.show_talk(None);
-                    None
-                }
-                changed = presses.wait_for(|pressed| pressed.is_some()) => {
-                    if changed.is_err() {
-                        return;
+                    changed = presses.wait_for(|pressed| pressed.is_some()) => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        log_talk_end("listening", "hey_phone", "new_press", listen_started.elapsed());
+                        device.show_talk(None);
+                        break None;
                     }
-                    device.show_talk(None);
-                    None
-                }
-                turned_off = hey_phone_turned_off_dict => {
-                    if !turned_off {
-                        return;
+                    turned_off = hey_phone_turned_off_dict => {
+                        if !turned_off {
+                            return;
+                        }
+                        log_talk_end("listening", "hey_phone", "switch_off", listen_started.elapsed());
+                        pinned_source = None;
+                        device.show_talk(None);
+                        break None;
                     }
-                    pinned_source = None;
-                    device.show_talk(None);
-                    None
-                }
-                changed = talk_stops.changed() => {
-                    if changed.is_err() {
-                        return;
+                    changed = talk_stops.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let source = talk_stops.borrow_and_update().1;
+                        let can_finish = source == TalkStopSource::Button
+                            && finish_tx.is_some()
+                            && device.talk().is_none_or(|t| t.state == LockTalkState::Listening);
+                        if can_finish {
+                            finished_by_button = true;
+                            if let Some(tx) = finish_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            log_talk_end("listening", "hey_phone", "button", listen_started.elapsed());
+                            continue;
+                        }
+                        log_talk_end("listening", "hey_phone", source.as_str(), listen_started.elapsed());
+                        device.show_talk(None);
+                        break None;
                     }
-                    device.show_talk(None);
-                    None
-                }
-                changed = locked.wait_for(|is_locked| !*is_locked) => {
-                    if changed.is_err() {
-                        return;
+                    changed = locked.wait_for(|is_locked| !*is_locked) => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        log_talk_end("listening", "hey_phone", "unlock", listen_started.elapsed());
+                        device.show_talk(None);
+                        break None;
                     }
-                    device.show_talk(None);
-                    None
+                    heard = &mut listen => break Some(heard),
                 }
-                // Owner voice already passed in memory before opening dictation.
-                heard = self.listen_on_lock_screen_from(
-                    &agent.name,
-                    stream,
-                    None,
-                    room_noise_floor_dbfs,
-                ) => Some(heard),
             };
             // Release microphone ownership as soon as dictation ends or is cancelled.
             drop(mic_guard);
 
             if let Some((heard, stt_offline)) = talk_result {
-                if heard.state == LockTalkState::Heard {
+                if !finished_by_button {
+                    log_talk_end(
+                        "listening",
+                        "hey_phone",
+                        listening_result_reason(heard.state),
+                        listen_started.elapsed(),
+                    );
+                }
+                if finished_by_button
+                    && matches!(
+                        heard.state,
+                        LockTalkState::NoMicrophone | LockTalkState::NothingHeard
+                    )
+                {
+                    device.show_talk(None);
+                } else if heard.state == LockTalkState::Heard {
+                    let reading_started = Instant::now();
                     let answer = self.answer_aloud(&owner, &agent, heard.words, stt_offline);
                     tokio::pin!(answer);
                     let mut clear_on_unlock = device.subscribe_lock_changes();
@@ -458,6 +503,7 @@ impl KernelRuntimeState {
                         tokio::select! {
                             biased;
                             () = self.call_opens() => {
+                                log_talk_end("reading", "hey_phone", "call", reading_started.elapsed());
                                 device.show_talk(None);
                                 break;
                             }
@@ -465,12 +511,14 @@ impl KernelRuntimeState {
                                 if changed.is_err() {
                                     return;
                                 }
+                                log_talk_end("reading", "hey_phone", "new_press", reading_started.elapsed());
                                 break;
                             }
                             turned_off = hey_phone_turned_off_ans => {
                                 if !turned_off {
                                     return;
                                 }
+                                log_talk_end("reading", "hey_phone", "switch_off", reading_started.elapsed());
                                 pinned_source = None;
                                 device.show_talk(None);
                                 break;
@@ -479,6 +527,8 @@ impl KernelRuntimeState {
                                 if changed.is_err() {
                                     return;
                                 }
+                                let source = talk_stops.borrow_and_update().1;
+                                log_talk_end("reading", "hey_phone", source.as_str(), reading_started.elapsed());
                                 device.show_talk(None);
                                 break;
                             }
@@ -490,6 +540,7 @@ impl KernelRuntimeState {
                                 cleared = true;
                             }
                             () = &mut answer => {
+                                log_talk_end("reading", "hey_phone", "finished", reading_started.elapsed());
                                 if !device.is_locked() {
                                     device.show_talk(None);
                                 }
@@ -498,16 +549,28 @@ impl KernelRuntimeState {
                         }
                     }
                 } else if heard.state == LockTalkState::Failed && stt_offline {
+                    let reading_started = Instant::now();
                     let lang = self.owned.voice.local_voice_language(&owner);
                     let fallback = crate::voice::press_to_talk::offline_spoken_reply(&lang);
-                    self.speak_locked_line(
+                    let speak = self.speak_locked_line(
                         &owner,
                         &agent,
                         &heard.words,
                         LockTalkState::Failed,
                         fallback,
-                    )
-                    .await;
+                    );
+                    tokio::select! {
+                        changed = talk_stops.changed() => {
+                            if changed.is_ok() {
+                                let source = talk_stops.borrow_and_update().1;
+                                log_talk_end("reading", "hey_phone", source.as_str(), reading_started.elapsed());
+                            }
+                            device.show_talk(None);
+                        }
+                        () = speak => {
+                            log_talk_end("reading", "hey_phone", "finished", reading_started.elapsed());
+                        }
+                    }
                 } else if device.is_locked() {
                     device.show_talk(Some(heard));
                 }

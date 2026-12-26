@@ -459,6 +459,7 @@ class ScreenController:
         cancel_cover_release,
         show_neutral=lambda ringing: None,
         talk=lambda on: None,
+        stop_talk=lambda: None,
         ring_screen_shown=lambda call: None,
         schedule_unlocked_blank=lambda secs: None,
         cancel_unlocked_blank=lambda: None,
@@ -478,6 +479,7 @@ class ScreenController:
         self._cancel_cover_release = cancel_cover_release
         self._show_neutral = show_neutral
         self._talk = talk
+        self._stop_talk = stop_talk
         self._ring_screen_shown = ring_screen_shown
         self._schedule_unlocked_blank = schedule_unlocked_blank
         self._cancel_unlocked_blank = cancel_unlocked_blank
@@ -987,11 +989,16 @@ class ScreenController:
                 and (now - self._talk_started_at) < 2.0
             ):
                 self._cancel_unlocked_blank_timer()
+                self._stop_talk()
                 self._end_talk()
                 return "stop_talk"
             # The kernel ignored the double press (e.g. a Room Talk was already running) so the
             # talk panel never appeared; clear stale talking state and let this press lock normally.
             self._end_talk()
+        elif not self.locked and not started_off and self.page_listens:
+            self._cancel_unlocked_blank_timer()
+            self._stop_talk()
+            return "stop_talk"
         self._short_press_ended_at = at
         if not started_off:
             # Press began while awake: even if the kernel persisted device-lock.json and
@@ -1063,6 +1070,19 @@ class ScreenController:
             self._wake(now, absorb_touch=True)
         else:
             self._arm_idle(now)
+
+    def on_wake_talk(self, now):
+        """Accepted 'Hey phone': light the locked panel the same way a double press does."""
+        if not self.locked or not self._may_talk():
+            return None
+        if self.screen_off:
+            self._wake(now, absorb_touch=False)
+            return "wake_talk"
+        if self.cover_visible and not self._waits_for_page():
+            self._uncover(now)
+        else:
+            self._arm_idle(now)
+        return "already_awake"
 
     def on_touch(self, is_down, now):
         if self.screen_off:
@@ -1299,6 +1319,7 @@ class ScreenGuard:
             cancel_cover_release=self._cancel_cover_release,
             show_neutral=self._show_neutral,
             talk=self._talk,
+            stop_talk=self._stop_talk,
             ring_screen_shown=self._ring_screen_shown,
             schedule_unlocked_blank=self._schedule_unlocked_blank,
             cancel_unlocked_blank=self._cancel_unlocked_blank,
@@ -1357,6 +1378,9 @@ class ScreenGuard:
     def _talk(self, on):
         self._talk_pressed_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000 if on else None
         self._write_state()
+
+    def _stop_talk(self):
+        self._tell_kernel("stop_talk")
 
     def _make_cover(self):
         Gtk = self._Gtk
@@ -1789,10 +1813,12 @@ class ScreenGuard:
             word = json.loads(self._kiosk_socket.recv(65536))
         except BlockingIOError:
             return True
-        if "drawn" in word:
+        if word == "wake_talk":
+            self.controller.on_wake_talk(time.monotonic())
+        elif isinstance(word, dict) and "drawn" in word:
             self._drawn_call = word["drawn"]
             self._update_ring_screen()
-        else:
+        elif isinstance(word, dict) and "calls" in word:
             self._told_calls = word["calls"]
             self.controller.on_call_waits(any(call["card"] for call in self._told_calls), time.monotonic())
             if self.controller.cover_neutral:

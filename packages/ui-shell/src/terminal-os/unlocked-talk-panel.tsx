@@ -205,13 +205,13 @@ export const UnlockedTalkPanel = memo(function UnlockedTalkPanel({
         <div className="unlocked-talk-titles">
           {talk.agent ? <h2 className="unlocked-talk-agent" data-unlocked-talk-agent>{talk.agent}</h2> : null}
           <p className="unlocked-talk-status" role="status" data-unlocked-talk-status>
-            {stopping ? "Stopping…" : unlockedTalkStatus(talk.state)}
+            {stopping ? (listening ? "Understanding…" : "Stopping…") : unlockedTalkStatus(talk.state)}
           </p>
         </div>
         <ToolbarButton
           className="unlocked-talk-close"
           data-action="unlocked-talk-stop"
-          label={running ? "Stop" : "Close"}
+          label={listening ? "Done speaking" : running ? "Stop" : "Close"}
           disabled={stopping}
           onClick={onDismiss}
         >

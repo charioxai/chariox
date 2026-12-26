@@ -109,6 +109,25 @@ impl LockRuntime {
     }
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TalkStopSource {
+    Button,
+    Power,
+    DarkScreen,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl TalkStopSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Button => "button",
+            Self::Power => "power",
+            Self::DarkScreen => "dark_screen",
+        }
+    }
+}
+
 struct LockInner {
     state_path: PathBuf,
     spoken_turns: super::spoken_turns::SpokenTurns,
@@ -126,6 +145,8 @@ struct LockInner {
     talk_press: tokio::sync::watch::Sender<Option<u64>>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk_stop: tokio::sync::watch::Sender<u64>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    talk_stop_event: tokio::sync::watch::Sender<(u64, TalkStopSource)>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk: Mutex<Option<crate::local::LockTalk>>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -177,6 +198,8 @@ impl LockController {
             talk_press: tokio::sync::watch::channel(None).0,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk_stop: tokio::sync::watch::channel(0u64).0,
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            talk_stop_event: tokio::sync::watch::channel((0u64, TalkStopSource::Button)).0,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk: Mutex::new(None),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -238,14 +261,63 @@ impl LockController {
         self.0.talk_stop.subscribe()
     }
 
+    /// Fires alongside `talk_stop` with the exact source (`Button`, `Power`, or `DarkScreen`).
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn talk_recording_in_progress(&self) -> bool {
+    pub(crate) fn subscribe_talk_stop_event(
+        &self,
+    ) -> tokio::sync::watch::Receiver<(u64, TalkStopSource)> {
+        self.0.talk_stop_event.subscribe()
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn record_talk_stop(&self, source: TalkStopSource) {
+        *self
+            .0
+            .last_talk_ended_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+        self.0
+            .talk_stop
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
+        self.0.talk_stop_event.send_modify(|(seq, kind)| {
+            *seq = seq.wrapping_add(1);
+            *kind = source;
+        });
+        crate::logging::info_with_fields(
+            "voice.press_to_talk",
+            "talk stop received",
+            serde_json::json!({ "source": source.as_str() }),
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn clear_talk_press_and_stop(&self, source: TalkStopSource) {
+        self.0.talk_press.send_if_modified(|known| {
+            if known.is_some() {
+                *known = None;
+                true
+            } else {
+                false
+            }
+        });
+        self.record_talk_stop(source);
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn stop_talk_from_power(&self) {
+        self.clear_talk_press_and_stop(TalkStopSource::Power);
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn talk_in_progress(&self) -> bool {
         self.talk().is_some_and(|talk| {
             matches!(
                 talk.state,
                 crate::local::LockTalkState::Listening
                     | crate::local::LockTalkState::Understanding
                     | crate::local::LockTalkState::Heard
+                    | crate::local::LockTalkState::Thinking
+                    | crate::local::LockTalkState::Answering
             )
         })
     }
@@ -266,18 +338,16 @@ impl LockController {
             *known = pressed_ms;
             changed
         });
-        if !ended && went_dark && pressed_ms.is_none() && self.talk_recording_in_progress() {
+        if !ended && went_dark && pressed_ms.is_none() && self.talk_in_progress() {
             ended = true;
         }
         if ended {
-            *self
-                .0
-                .last_talk_ended_at
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
-            self.0
-                .talk_stop
-                .send_modify(|seq| *seq = seq.wrapping_add(1));
+            let source = if went_dark {
+                TalkStopSource::DarkScreen
+            } else {
+                TalkStopSource::Power
+            };
+            self.record_talk_stop(source);
         }
     }
 
@@ -626,12 +696,7 @@ impl LockController {
                     self.cancel_pin_wait();
                     if !waiting_for_pin {
                         #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-                        {
-                            self.set_talk_press(None);
-                            self.0
-                                .talk_stop
-                                .send_modify(|seq| *seq = seq.wrapping_add(1));
-                        }
+                        self.clear_talk_press_and_stop(TalkStopSource::Button);
                     }
                 } else {
                     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -2133,5 +2198,38 @@ mod row_1409_talk_stop_tests {
             talk_stop.has_changed().unwrap(),
             "stopping a Hey phone turn must fire talk_stop even when talk_press was None"
         );
+    }
+
+    #[tokio::test]
+    async fn talk_stop_event_distinguishes_button_power_and_dark_screen() {
+        let dir = TestTempDir::new("chariox-row2557-talk-stop-source");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        let mut events = lock.subscribe_talk_stop_event();
+        let _ = *events.borrow_and_update();
+
+        // Button tap while listening -> Button (lets runtime finish & transcribe).
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        lock.run_command(LockCommand::Talk { on: false }, None, async { false })
+            .await
+            .unwrap();
+        assert!(events.has_changed().unwrap());
+        assert_eq!(events.borrow_and_update().1, TalkStopSource::Button);
+
+        // Power key while unlocked talk panel is showing -> Power (cancel/stop).
+        lock.stop_talk_from_power();
+        assert!(events.has_changed().unwrap());
+        assert_eq!(events.borrow_and_update().1, TalkStopSource::Power);
+
+        // Dark screen while Hey phone is listening (talk_press=None) -> DarkScreen (cancel).
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        lock.update_talk_press(None, true);
+        assert!(events.has_changed().unwrap());
+        assert_eq!(events.borrow_and_update().1, TalkStopSource::DarkScreen);
+
+        // Dark screen while Hey phone is reading/answering -> DarkScreen (stops reading).
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Answering)));
+        lock.update_talk_press(None, true);
+        assert!(events.has_changed().unwrap());
+        assert_eq!(events.borrow_and_update().1, TalkStopSource::DarkScreen);
     }
 }

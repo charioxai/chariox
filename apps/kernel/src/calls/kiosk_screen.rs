@@ -22,6 +22,8 @@ pub(crate) enum KioskWord {
     Drawn(String),
     /// Every call that rings or is answered now, the oldest first.
     Calls(Vec<KioskCall>),
+    /// Accepted "Hey phone": light the locked panel the same way a double press does.
+    WakeTalk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -44,6 +46,8 @@ pub(crate) enum KioskPress {
     Answer(String),
     Decline(String),
     HangUp(String),
+    /// Power key pressed once while an unlocked talk panel is showing: stop talk without locking.
+    StopTalk,
     /// No press: the display program has just started and knows no call yet.
     Started,
 }
