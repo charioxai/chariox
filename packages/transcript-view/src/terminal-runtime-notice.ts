@@ -13,20 +13,25 @@ const terminalFailureNoticePatterns = [
   /^(?:unauthorized|invalid api key|api key (?:is )?invalid)\b/i,
 ]
 
+// Internal kernel plumbing and legacy single-word task-transition lines stay out of the conversation;
+// every other runtime notice the kernel writes is shown to the person as status unless it is an error or corrective reply.
 const terminalPaneSuppressedNoticePatterns = [
   /^A queued message from attachment `[^`]+` was added to agent `[^`]+` in session `[^`]+` as `[^`]+`\. Queue depth is now \d+\.$/i,
-]
-
-// MP-08 / MP-09 / MP-10 / MP-11 G17: kernel lifecycle notices are public status.
-const terminalTaskStatusNoticePatterns = [
-  /^Long wait: task .+ has made no progress for 15 minutes$/i,
-  /^Blocked: /i,
+  /^Attachment `[^`]+` (?:queued prompt|steered queued prompt|cancelled queued prompt|updated queued prompt|requested cancellation of active (?:remote )?prompt|updated configuration for session) /i,
+  /^Recovered accepted queued steer `[^`]+` from its exact worker receipt\.$/i,
+  /^Agent inbox: event \d+ from /i,
+  /^Event \d+ is durable and pending:/i,
+  /^.+: (?:Working|Waiting|Done|Paused|Idle)\.$/i,
 ]
 
 const terminalWorkflowCorrectiveOutcomePatterns = [
   /^Workflow run `[^`]+` produced no structured output on attempt \d+\/\d+; a corrective turn was scheduled\.$/i,
   /^Workflow run `[^`]+` final output failed validation on attempt \d+\/\d+; a corrective turn was scheduled:/i,
 ]
+
+function terminalRuntimeNoticeIsSuppressed(message: string): boolean {
+  return terminalPaneSuppressedNoticePatterns.some((pattern) => pattern.test(message))
+}
 
 export function terminalRuntimeNoticeEffect(message: string): TerminalRuntimeNoticeEffect {
   return terminalFailureNoticePatterns.some((pattern) => pattern.test(message.trim()))
@@ -36,16 +41,21 @@ export function terminalRuntimeNoticeEffect(message: string): TerminalRuntimeNot
 }
 
 export function terminalRuntimeNoticeShouldRenderInAgentPane(message: string): boolean {
+  if (typeof message !== "string") {
+    return false
+  }
   const trimmed = message.trim()
-  return trimmed.length > 0
-    && (terminalRuntimeNoticeEffect(trimmed) === "failure"
-      || terminalWorkflowCorrectiveOutcomePatterns.some((pattern) => pattern.test(trimmed))
-      || terminalRuntimeNoticeIsTaskStatus(trimmed))
-    && !terminalPaneSuppressedNoticePatterns.some((pattern) => pattern.test(trimmed))
+  return trimmed.length > 0 && !terminalRuntimeNoticeIsSuppressed(trimmed)
 }
 
 export function terminalRuntimeNoticeIsTaskStatus(message: string): boolean {
-  return terminalTaskStatusNoticePatterns.some((pattern) => pattern.test(message.trim()))
+  if (typeof message !== "string") {
+    return false
+  }
+  const trimmed = message.trim()
+  return trimmed.length > 0
+    && !terminalRuntimeNoticeIsSuppressed(trimmed)
+    && terminalRuntimeNoticeEntryRole(trimmed) === "status"
 }
 
 export function terminalRuntimeNoticeEntryRole(message: string): "assistant" | "error" | "status" {
