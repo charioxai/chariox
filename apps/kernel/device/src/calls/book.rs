@@ -13,10 +13,13 @@ use crate::local::{
     CallHandler, CallModemState, CallSnapshot, CallState, CallVoiceMode,
 };
 
+use super::agent_call::CallEndCause;
 use super::answering::{ended_by_refusal, listed_again, AnswerInterrupt, AnswerStep};
 use super::bridge::CallAudioUse;
 use super::emergency::normalize_dial_number;
 use super::modem::{ModemCall, ModemCallDirection, ModemCallState};
+use super::qmi_voice::{numbers_match, QmiCallEndRecord, QmiVoiceCallEndReason, QmiVoiceDirection};
+use super::watcher::{ModemCallStateChanged, ModemCallStateReason};
 use super::{is_call_already_gone_error, refuse, CallService, InboundDecision};
 
 /// One open call: its modem identity and what clients see.
@@ -123,15 +126,103 @@ fn outgoing_snapshot(call: &ModemCall, number: &str, now_ms: u64) -> CallSnapsho
     snapshot
 }
 
-/// How a call the modem ended by itself ended, from what we last saw of it.
-fn modem_end_reason(previous: CallState, state_reason: Option<&str>) -> CallEndReason {
-    if matches!(state_reason, Some("error" | "audio-setup-failed")) {
+const MAX_REMEMBERED_MODEM_STATE_CHANGES: usize = 64;
+const MAX_REMEMBERED_QMI_END_REASONS: usize = 32;
+const QMI_END_REASON_MAX_AGE_MS: u64 = 30_000;
+
+/// How a call the modem ended by itself ended, preserving ModemManager `StateReason` and QMI call end reason (row 2542).
+fn modem_end_reason(
+    previous: CallState,
+    direction: CallDirection,
+    state_reason: Option<ModemCallStateReason>,
+    qmi_end_reason: Option<QmiVoiceCallEndReason>,
+) -> CallEndReason {
+    if matches!(
+        state_reason,
+        Some(ModemCallStateReason::Error | ModemCallStateReason::AudioSetupFailed)
+    ) {
         return CallEndReason::Dropped;
     }
     match previous {
         CallState::RingingIn => CallEndReason::Missed,
+        CallState::Active => CallEndReason::RemoteEnded,
+        CallState::Dialing | CallState::RingingOut if direction == CallDirection::Outgoing => {
+            if let Some(qmi) = qmi_end_reason {
+                if qmi.is_no_answer() {
+                    return CallEndReason::RemoteEnded;
+                }
+                if qmi.is_operator_or_network_failure() {
+                    return CallEndReason::Dropped;
+                }
+            }
+            if state_reason == Some(ModemCallStateReason::RefusedOrBusy) {
+                return CallEndReason::Dropped;
+            }
+            // Ended while still dialing (never even reached RingingOut): terminated by the operator/network before alerting.
+            if previous == CallState::Dialing {
+                return CallEndReason::Dropped;
+            }
+            CallEndReason::RemoteEnded
+        }
         _ => CallEndReason::RemoteEnded,
     }
+}
+
+fn take_matching_qmi_end_reason(
+    records: &mut std::collections::VecDeque<QmiCallEndRecord>,
+    direction: CallDirection,
+    number: Option<&str>,
+    now_ms: u64,
+) -> Option<QmiVoiceCallEndReason> {
+    records
+        .retain(|record| now_ms.saturating_sub(record.observed_at_ms) <= QMI_END_REASON_MAX_AGE_MS);
+    let wanted_dir = match direction {
+        CallDirection::Outgoing => QmiVoiceDirection::Mo,
+        CallDirection::Incoming => QmiVoiceDirection::Mt,
+    };
+    let index = records.iter().rposition(|record| {
+        let dir_ok =
+            record.direction == wanted_dir || record.direction == QmiVoiceDirection::Unknown;
+        if !dir_ok {
+            return false;
+        }
+        match (number, record.number.as_deref()) {
+            (Some(expected), Some(actual)) => numbers_match(expected, actual),
+            (None, None) => true,
+            // Some modems omit remote_party_number on the final END indication when only one call exists.
+            (_, None) => true,
+            _ => false,
+        }
+    })?;
+    records.remove(index).map(|record| record.end_reason)
+}
+
+fn resolve_modem_state_reason(
+    mmcli_reason: Option<&str>,
+    watched: Option<&ModemCallStateChanged>,
+) -> Option<ModemCallStateReason> {
+    let from_mmcli = mmcli_reason
+        .and_then(ModemCallStateReason::from_mmcli_str)
+        .filter(|reason| *reason != ModemCallStateReason::Unknown);
+    from_mmcli.or_else(|| {
+        watched
+            .map(|change| change.reason)
+            .filter(|reason| *reason != ModemCallStateReason::Unknown)
+    })
+}
+
+fn effective_previous_state(
+    previous: CallState,
+    watched: Option<&ModemCallStateChanged>,
+) -> CallState {
+    if previous == CallState::Dialing {
+        if let Some(change) = watched {
+            if change.old_state == Some(ModemCallState::RingingOut) {
+                return CallState::RingingOut;
+            }
+        }
+    }
+    previous
 }
 
 impl CallService {
@@ -163,9 +254,36 @@ impl CallService {
         service.modem_ended.clear();
         service.kernel_ended.clear();
         service.held_back.clear();
+        service.modem_state_changes.clear();
+        service.qmi_end_reasons.clear();
         drop(service);
         self.modem_searches.send_replace(failed);
         state
+    }
+
+    /// Records a ModemManager `Call.StateChanged` signal before the coalesced `mmcli` read runs so fast call
+    /// deletions never drop the termination reason (row 2542).
+    pub fn record_modem_state_changed(&self, change: ModemCallStateChanged) {
+        let mut state = self.lock();
+        if state.modem_state_changes.len() >= MAX_REMEMBERED_MODEM_STATE_CHANGES
+            && !state.modem_state_changes.contains_key(&change.call_id)
+        {
+            if let Some(oldest) = state.modem_state_changes.keys().next().cloned() {
+                state.modem_state_changes.remove(&oldest);
+            }
+        }
+        state
+            .modem_state_changes
+            .insert(change.call_id.clone(), change);
+    }
+
+    /// Records a call end reason from `QMI_VOICE_ALL_CALL_STATUS_IND` (`0x002E`) (row 2542).
+    pub fn record_qmi_call_end_reason(&self, record: QmiCallEndRecord) {
+        let mut state = self.lock();
+        if state.qmi_end_reasons.len() >= MAX_REMEMBERED_QMI_END_REASONS {
+            state.qmi_end_reasons.pop_front();
+        }
+        state.qmi_end_reasons.push_back(record);
     }
 
     /// Moves with each search for the voice modem: true when no list of modems came back.
@@ -323,24 +441,80 @@ impl CallService {
                     }))
                 .then(|| listed_again(&modem_calls, &state.calls, tracked))
                 .flatten();
-                let tracked = state.calls.get_mut(&call_id).expect("listed key");
                 if let Some(again) = again {
+                    let tracked = state.calls.get_mut(&call_id).expect("listed key");
                     let old = tracked.follow(&again.id);
                     tracked.answer = AnswerStep::None;
                     state.kernel_ended.insert(old);
                     continue;
                 }
-                let before = tracked.snapshot.clone();
+                let (tracked_modem_call_id, before) = {
+                    let tracked = state.calls.get(&call_id).expect("listed key");
+                    (tracked.modem_call_id.clone(), tracked.snapshot.clone())
+                };
+                let watched = state
+                    .modem_state_changes
+                    .get(&tracked_modem_call_id)
+                    .cloned();
+                let mut end_cause: Option<CallEndCause> = None;
                 match seen.map(|call| (call.state, call.state_reason.as_deref())) {
                     None => {
-                        let reason = modem_end_reason(before.state, None);
+                        let modem_state_reason = resolve_modem_state_reason(None, watched.as_ref());
+                        let qmi_end_reason = take_matching_qmi_end_reason(
+                            &mut state.qmi_end_reasons,
+                            before.direction,
+                            before.number.as_deref(),
+                            now_ms,
+                        );
+                        let effective_before =
+                            effective_previous_state(before.state, watched.as_ref());
+                        let reason = modem_end_reason(
+                            effective_before,
+                            before.direction,
+                            modem_state_reason,
+                            qmi_end_reason,
+                        );
+                        let tracked = state.calls.get_mut(&call_id).expect("listed key");
                         end(&mut tracked.snapshot, reason, None, now_ms);
+                        end_cause = Some(CallEndCause {
+                            reason,
+                            answered: before.answered_at_ms.is_some(),
+                            modem_state_reason,
+                            qmi_end_reason,
+                        });
+                        let modem_call_id = tracked.modem_call_id.clone();
+                        state.modem_state_changes.remove(&modem_call_id);
                     }
                     Some((ModemCallState::Terminated, state_reason)) => {
-                        let reason = modem_end_reason(before.state, state_reason);
+                        let modem_state_reason =
+                            resolve_modem_state_reason(state_reason, watched.as_ref());
+                        let qmi_end_reason = take_matching_qmi_end_reason(
+                            &mut state.qmi_end_reasons,
+                            before.direction,
+                            before.number.as_deref(),
+                            now_ms,
+                        );
+                        let effective_before =
+                            effective_previous_state(before.state, watched.as_ref());
+                        let reason = modem_end_reason(
+                            effective_before,
+                            before.direction,
+                            modem_state_reason,
+                            qmi_end_reason,
+                        );
+                        let tracked = state.calls.get_mut(&call_id).expect("listed key");
                         end(&mut tracked.snapshot, reason, None, now_ms);
+                        end_cause = Some(CallEndCause {
+                            reason,
+                            answered: before.answered_at_ms.is_some(),
+                            modem_state_reason,
+                            qmi_end_reason,
+                        });
+                        let modem_call_id = tracked.modem_call_id.clone();
+                        state.modem_state_changes.remove(&modem_call_id);
                     }
                     Some((ModemCallState::Active, _)) => {
+                        let tracked = state.calls.get_mut(&call_id).expect("listed key");
                         if before.state != CallState::Active {
                             tracked.snapshot.state = CallState::Active;
                             tracked.snapshot.answered_at_ms.get_or_insert(now_ms);
@@ -355,10 +529,12 @@ impl CallService {
                         }
                     }
                     Some((ModemCallState::RingingOut, _)) => {
+                        let tracked = state.calls.get_mut(&call_id).expect("listed key");
                         tracked.snapshot.state = CallState::RingingOut;
                     }
                     Some(_) => {}
                 }
+                let tracked = state.calls.get(&call_id).expect("listed key");
                 if tracked.snapshot != before {
                     if tracked.snapshot.state != before.state {
                         crate::logging::info_with_fields(
@@ -368,8 +544,24 @@ impl CallService {
                                 "call_id": tracked.snapshot.call_id,
                                 "direction": tracked.snapshot.direction,
                                 "state": tracked.snapshot.state,
+                                "modem_state_reason": end_cause
+                                    .as_ref()
+                                    .and_then(|c| c.modem_state_reason)
+                                    .map(|r| r.as_mmcli_str()),
+                                "qmi_end_reason": end_cause
+                                    .as_ref()
+                                    .and_then(|c| c.qmi_end_reason)
+                                    .map(|r| serde_json::json!({ "code": r.code(), "name": r.name() })),
                             }),
                         );
+                    }
+                    if let Some(cause) = end_cause {
+                        ended.push((
+                            tracked.snapshot.call_id.clone(),
+                            tracked.modem_id.clone(),
+                            tracked.modem_call_id.clone(),
+                            Some(cause),
+                        ));
                     }
                     changed.push(tracked.snapshot.clone());
                 }
@@ -485,24 +677,32 @@ impl CallService {
             }
             state.calls.retain(|_, tracked| {
                 let open = !matches!(tracked.snapshot.state, CallState::Ended { .. });
-                if !open {
+                if !open
+                    && !ended
+                        .iter()
+                        .any(|(id, _, _, _)| id == &tracked.snapshot.call_id)
+                {
                     ended.push((
                         tracked.snapshot.call_id.clone(),
                         tracked.modem_id.clone(),
                         tracked.modem_call_id.clone(),
+                        None,
                     ));
                 }
                 open
             });
-            for (_, modem_id, modem_call_id) in &ended {
+            for (_, modem_id, modem_call_id, _) in &ended {
                 state
                     .kernel_ended
                     .insert((modem_id.clone(), modem_call_id.clone()));
             }
         }
-        for (call_id, modem_id, modem_call_id) in ended {
+        for (call_id, modem_id, modem_call_id, cause) in ended {
             self.stop_remote_audio(&call_id, "call_ended");
-            self.stop_agent_voice(&call_id);
+            match cause {
+                Some(cause) => self.stop_agent_voice_with_cause(&call_id, cause),
+                None => self.stop_agent_voice(&call_id),
+            }
             self.release_bridge(modem_id, modem_call_id).await;
         }
         for call_id in agent_answered {
@@ -685,11 +885,37 @@ impl CallService {
             }
         };
         if let Some(TrackedCall { mut snapshot, .. }) = closed {
-            self.lock()
-                .kernel_ended
-                .insert((modem_id.to_string(), modem_call_id.to_string()));
-            let reason = modem_end_reason(snapshot.state, None);
-            end(&mut snapshot, reason, None, crate::session::unix_epoch_ms());
+            let now_ms = crate::session::unix_epoch_ms();
+            let (reason, cause) = {
+                let mut state = self.lock();
+                state
+                    .kernel_ended
+                    .insert((modem_id.to_string(), modem_call_id.to_string()));
+                let watched = state.modem_state_changes.remove(modem_call_id);
+                let modem_state_reason = resolve_modem_state_reason(None, watched.as_ref());
+                let qmi_end_reason = take_matching_qmi_end_reason(
+                    &mut state.qmi_end_reasons,
+                    snapshot.direction,
+                    snapshot.number.as_deref(),
+                    now_ms,
+                );
+                let effective_before = effective_previous_state(snapshot.state, watched.as_ref());
+                let reason = modem_end_reason(
+                    effective_before,
+                    snapshot.direction,
+                    modem_state_reason,
+                    qmi_end_reason,
+                );
+                let cause = CallEndCause {
+                    reason,
+                    answered: snapshot.answered_at_ms.is_some(),
+                    modem_state_reason,
+                    qmi_end_reason,
+                };
+                (reason, cause)
+            };
+            end(&mut snapshot, reason, None, now_ms);
+            self.stop_agent_voice_with_cause(&snapshot.call_id, cause);
             self.unpublished
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())

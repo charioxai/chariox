@@ -22,9 +22,115 @@ use std::time::{Duration, Instant};
 use super::policy::normalize_phone_number;
 
 pub const QMI_SERVICE_VOICE: u32 = 0x09;
+pub const QMI_VOICE_MSG_IND_REGISTER: u16 = 0x0003;
 pub const QMI_VOICE_MSG_END_CALL: u16 = 0x0021;
+pub const QMI_VOICE_MSG_ALL_CALL_STATUS_IND: u16 = 0x002E;
 pub const QMI_VOICE_MSG_GET_ALL_CALL_INFO: u16 = 0x002F;
 pub const QMI_VOICE_MSG_MANAGE_CALLS: u16 = 0x0031;
+
+/// `QMI_VOICE_ALL_CALL_STATUS_IND` (`0x002E`) TLV tags from `voice_service_v02` / `libqmi`.
+pub const QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_INFO: u8 = 0x01;
+pub const QMI_VOICE_TLV_ALL_CALL_STATUS_REMOTE_PARTY_NUMBER: u8 = 0x10;
+pub const QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_END_REASON: u8 = 0x14;
+/// `QMI_VOICE_GET_ALL_CALL_INFO_RESP` (`0x002F`) optional call-end-reason TLV tag.
+pub const QMI_VOICE_TLV_GET_ALL_CALL_INFO_CALL_END_REASON: u8 = 0x15;
+
+/// `QmiVoiceCallEndReason` (`u16` LE on wire) from `libqmi` `qmi-enums-voice.h` / Qualcomm `voice_service_v02`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QmiVoiceCallEndReason(pub u16);
+
+impl QmiVoiceCallEndReason {
+    pub const OFFLINE: Self = Self(0);
+    pub const NO_SERVICE: Self = Self(21);
+    pub const RELEASE_NORMAL: Self = Self(25);
+    pub const CLIENT_END: Self = Self(29);
+    pub const INCOMING_REJECTED: Self = Self(102);
+    pub const SETUP_REJECTED: Self = Self(103);
+    pub const NETWORK_END: Self = Self(104);
+    pub const NO_FUNDS: Self = Self(105);
+    pub const NO_GW_SERVICE: Self = Self(106);
+    pub const CALL_BARRED: Self = Self(115);
+    pub const REJECTED_BY_USER: Self = Self(134);
+    pub const REJECTED_BY_NETWORK: Self = Self(135);
+    pub const RESOURCES_NOT_AVAILABLE: Self = Self(140);
+    pub const UNASSIGNED_NUMBER: Self = Self(141);
+    pub const OPERATOR_DETERMINED_BARRING: Self = Self(144);
+    pub const NORMAL_CALL_CLEARING: Self = Self(145);
+    pub const USER_BUSY: Self = Self(146);
+    pub const NO_USER_RESPONDING: Self = Self(147);
+    pub const USER_ALERTING_NO_ANSWER: Self = Self(148);
+    pub const CALL_REJECTED: Self = Self(149);
+    pub const DESTINATION_OUT_OF_ORDER: Self = Self(152);
+    pub const FACILITY_REJECTED: Self = Self(154);
+    pub const TEMPORARY_FAILURE: Self = Self(159);
+
+    pub fn code(self) -> u16 {
+        self.0
+    }
+
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            0 => "offline",
+            21 => "no_service",
+            25 => "release_normal",
+            29 => "client_end",
+            102 => "incoming_rejected",
+            103 => "setup_rejected",
+            104 => "network_end",
+            105 => "no_funds",
+            106 => "no_gw_service",
+            115 => "call_barred",
+            134 => "rejected_by_user",
+            135 => "rejected_by_network",
+            140 => "resources_not_available",
+            141 => "unassigned_number",
+            144 => "operator_determined_barring",
+            145 => "normal_call_clearing",
+            146 => "user_busy",
+            147 => "no_user_responding",
+            148 => "user_alerting_no_answer",
+            149 => "call_rejected",
+            152 => "destination_out_of_order",
+            154 => "facility_rejected",
+            159 => "temporary_failure",
+            _ => "unknown",
+        }
+    }
+
+    /// True when the far party rang out without answering.
+    pub fn is_no_answer(self) -> bool {
+        matches!(
+            self,
+            Self::NO_USER_RESPONDING | Self::USER_ALERTING_NO_ANSWER
+        )
+    }
+
+    /// True when the operator/network or baseband terminated/rejected the call rather than normal clearing or ring-out.
+    pub fn is_operator_or_network_failure(self) -> bool {
+        !self.is_no_answer()
+            && !matches!(
+                self,
+                Self::RELEASE_NORMAL | Self::CLIENT_END | Self::NORMAL_CALL_CLEARING
+            )
+    }
+}
+
+/// One call end reason extracted from `QMI_VOICE_ALL_CALL_STATUS_IND` (`0x002E`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QmiCallEndRecord {
+    pub qmi_call_id: u8,
+    pub direction: QmiVoiceDirection,
+    pub number: Option<String>,
+    pub end_reason: QmiVoiceCallEndReason,
+    pub observed_at_ms: u64,
+}
+
+/// Parsed `QMI_VOICE_ALL_CALL_STATUS_IND` (`0x002E`) indication payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QmiVoiceAllCallStatusIndication {
+    pub calls: Vec<QmiVoiceCallInfo>,
+    pub end_reasons: Vec<(u8, QmiVoiceCallEndReason)>,
+}
 
 /// `call_type_enum_v02` IP/IMS values from Qualcomm `voice_service_common_v02.h` and `libqmi`
 /// `qmi-enums-voice.h` (`0x00` = CS VOICE, `0x02` = VOICE_IP, `0x03` = VT, `0x09` = EMERGENCY,
@@ -135,6 +241,7 @@ pub struct QmiVoiceCallInfo {
     pub call_type: u8,
     pub direction: QmiVoiceDirection,
     pub number: Option<String>,
+    pub end_reason: Option<QmiVoiceCallEndReason>,
 }
 
 impl QmiVoiceCallInfo {
@@ -419,25 +526,26 @@ pub fn encode_end_call_request(
     )
 }
 
+/// Encodes `QMI_VOICE_IND_REGISTER_REQ` (`0x0003`) enabling `Call Notification Events` (TLV `0x13` = 1).
+pub fn encode_ind_register_call_events_request(txn_id: u16) -> Vec<u8> {
+    encode_qmi_request(txn_id, QMI_VOICE_MSG_IND_REGISTER, &[(0x13, &[1u8])])
+}
+
 #[derive(Debug)]
-struct ParsedQmiResponse<'a> {
+struct ParsedQmiPacket<'a> {
+    flags: u8,
     msg_id: u16,
     txn_id: u16,
     tlvs: Vec<(u8, &'a [u8])>,
 }
 
-fn parse_qmi_response(packet: &[u8]) -> Result<ParsedQmiResponse<'_>, QmiTransportError> {
+fn parse_qmi_packet(packet: &[u8]) -> Result<ParsedQmiPacket<'_>, QmiTransportError> {
     if packet.len() < 7 {
         return Err(QmiTransportError::Protocol(
             "QMI response shorter than 7-byte header".into(),
         ));
     }
     let flags = packet[0];
-    if flags != 0x02 {
-        return Err(QmiTransportError::Protocol(format!(
-            "unexpected QMI service flags 0x{flags:02x}"
-        )));
-    }
     let txn_id = u16::from_le_bytes([packet[1], packet[2]]);
     let msg_id = u16::from_le_bytes([packet[3], packet[4]]);
     let tlv_len = u16::from_le_bytes([packet[5], packet[6]]) as usize;
@@ -466,11 +574,23 @@ fn parse_qmi_response(packet: &[u8]) -> Result<ParsedQmiResponse<'_>, QmiTranspo
         tlvs.push((tag, &packet[cursor..cursor + len]));
         cursor += len;
     }
-    Ok(ParsedQmiResponse {
+    Ok(ParsedQmiPacket {
+        flags,
         msg_id,
         txn_id,
         tlvs,
     })
+}
+
+fn parse_qmi_response(packet: &[u8]) -> Result<ParsedQmiPacket<'_>, QmiTransportError> {
+    let parsed = parse_qmi_packet(packet)?;
+    if parsed.flags != 0x02 {
+        return Err(QmiTransportError::Protocol(format!(
+            "unexpected QMI service flags 0x{:02x}",
+            parsed.flags
+        )));
+    }
+    Ok(parsed)
 }
 
 enum QmiResultError {
@@ -479,7 +599,7 @@ enum QmiResultError {
 }
 
 /// Validates mandatory QMI result TLV `0x02` (`qmi_response_type_v01`, 4 bytes).
-fn check_qmi_result(resp: &ParsedQmiResponse<'_>) -> Result<(), QmiResultError> {
+fn check_qmi_result(resp: &ParsedQmiPacket<'_>) -> Result<(), QmiResultError> {
     let Some((_, val)) = resp.tlvs.iter().find(|(tag, _)| *tag == 0x02) else {
         return Err(QmiResultError::MissingOrMalformed(
             "QMI response missing mandatory result TLV 0x02",
@@ -497,6 +617,169 @@ fn check_qmi_result(resp: &ParsedQmiResponse<'_>) -> Result<(), QmiResultError> 
     } else {
         Err(QmiResultError::ServiceError(error))
     }
+}
+
+fn parse_call_info_tlv(val: &[u8], tag: u8) -> Result<Vec<QmiVoiceCallInfo>, QmiTransportError> {
+    if val.is_empty() {
+        return Err(QmiTransportError::Protocol(format!(
+            "QMI call_info TLV 0x{tag:02x} is empty"
+        )));
+    }
+    let count = val[0] as usize;
+    let expected_len = 1 + count * 7;
+    if val.len() != expected_len {
+        return Err(QmiTransportError::Protocol(format!(
+            "QMI call_info TLV 0x{tag:02x} length mismatch (count={count}, len={}, expected={expected_len})",
+            val.len()
+        )));
+    }
+    let mut calls = Vec::with_capacity(count);
+    let mut offset = 1;
+    for _ in 0..count {
+        let id = val[offset];
+        let state = QmiVoiceCallState::from_raw(val[offset + 1]);
+        let call_type = val[offset + 2];
+        let direction = QmiVoiceDirection::from_raw(val[offset + 3]);
+        calls.push(QmiVoiceCallInfo {
+            id,
+            state,
+            call_type,
+            direction,
+            number: None,
+            end_reason: None,
+        });
+        offset += 7;
+    }
+    Ok(calls)
+}
+
+fn apply_remote_party_number_tlv(
+    val: &[u8],
+    tag: u8,
+    calls: &mut [QmiVoiceCallInfo],
+) -> Result<(), QmiTransportError> {
+    if val.is_empty() {
+        return Err(QmiTransportError::Protocol(format!(
+            "QMI remote_party_number TLV 0x{tag:02x} is empty"
+        )));
+    }
+    let count = val[0] as usize;
+    let mut offset = 1;
+    for _ in 0..count {
+        if offset + 3 > val.len() {
+            return Err(QmiTransportError::Protocol(format!(
+                "QMI remote_party_number TLV 0x{tag:02x} entry header truncated"
+            )));
+        }
+        let id = val[offset];
+        let num_len = val[offset + 2] as usize;
+        offset += 3;
+        if offset + num_len > val.len() {
+            return Err(QmiTransportError::Protocol(format!(
+                "QMI remote_party_number TLV 0x{tag:02x} number truncated"
+            )));
+        }
+        let number = String::from_utf8_lossy(&val[offset..offset + num_len])
+            .trim()
+            .to_string();
+        offset += num_len;
+        if !number.is_empty() {
+            if let Some(entry) = calls.iter_mut().find(|call| call.id == id) {
+                entry.number = Some(number);
+            }
+        }
+    }
+    if offset != val.len() {
+        return Err(QmiTransportError::Protocol(format!(
+            "QMI remote_party_number TLV 0x{tag:02x} has trailing bytes (parsed={offset}, len={})",
+            val.len()
+        )));
+    }
+    Ok(())
+}
+
+fn parse_call_end_reason_tlv(
+    val: &[u8],
+    tag: u8,
+) -> Result<Vec<(u8, QmiVoiceCallEndReason)>, QmiTransportError> {
+    if val.is_empty() {
+        return Err(QmiTransportError::Protocol(format!(
+            "QMI call_end_reason TLV 0x{tag:02x} is empty"
+        )));
+    }
+    let count = val[0] as usize;
+    let expected_len = 1 + count * 3;
+    if val.len() != expected_len {
+        return Err(QmiTransportError::Protocol(format!(
+            "QMI call_end_reason TLV 0x{tag:02x} length mismatch (count={count}, len={}, expected={expected_len})",
+            val.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut offset = 1;
+    for _ in 0..count {
+        let call_id = val[offset];
+        let reason = u16::from_le_bytes([val[offset + 1], val[offset + 2]]);
+        out.push((call_id, QmiVoiceCallEndReason(reason)));
+        offset += 3;
+    }
+    Ok(out)
+}
+
+/// Parses a `QMI_VOICE_ALL_CALL_STATUS_IND` (`0x002E`) packet including optional call end reasons (TLV `0x14`).
+pub fn parse_all_call_status_indication(
+    packet: &[u8],
+) -> Result<QmiVoiceAllCallStatusIndication, QmiTransportError> {
+    let ind = parse_qmi_packet(packet)?;
+    if ind.flags != 0x04 {
+        return Err(QmiTransportError::Protocol(format!(
+            "unexpected QMI indication flags 0x{:02x}",
+            ind.flags
+        )));
+    }
+    if ind.msg_id != QMI_VOICE_MSG_ALL_CALL_STATUS_IND {
+        return Err(QmiTransportError::Protocol(format!(
+            "unexpected QMI indication msg=0x{:04x}",
+            ind.msg_id
+        )));
+    }
+    let Some((_, call_info_val)) = ind
+        .tlvs
+        .iter()
+        .find(|(tag, _)| *tag == QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_INFO)
+    else {
+        return Err(QmiTransportError::Protocol(
+            "QMI_VOICE_ALL_CALL_STATUS_IND missing mandatory call_info TLV 0x01".into(),
+        ));
+    };
+    let mut calls = parse_call_info_tlv(call_info_val, QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_INFO)?;
+    if let Some((_, val)) = ind
+        .tlvs
+        .iter()
+        .find(|(tag, _)| *tag == QMI_VOICE_TLV_ALL_CALL_STATUS_REMOTE_PARTY_NUMBER)
+    {
+        apply_remote_party_number_tlv(
+            val,
+            QMI_VOICE_TLV_ALL_CALL_STATUS_REMOTE_PARTY_NUMBER,
+            &mut calls,
+        )?;
+    }
+    let end_reasons = if let Some((_, val)) = ind
+        .tlvs
+        .iter()
+        .find(|(tag, _)| *tag == QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_END_REASON)
+    {
+        let parsed = parse_call_end_reason_tlv(val, QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_END_REASON)?;
+        for &(call_id, reason) in &parsed {
+            if let Some(entry) = calls.iter_mut().find(|call| call.id == call_id) {
+                entry.end_reason = Some(reason);
+            }
+        }
+        parsed
+    } else {
+        Vec::new()
+    };
+    Ok(QmiVoiceAllCallStatusIndication { calls, end_reasons })
 }
 
 pub fn parse_get_all_call_info_response(
@@ -522,75 +805,29 @@ pub fn parse_get_all_call_info_response(
         }
     }
 
-    let mut calls = Vec::new();
-    if let Some((_, val)) = resp.tlvs.iter().find(|(tag, _)| *tag == 0x10) {
-        if val.is_empty() {
-            return Err(QmiTransportError::Protocol(
-                "QMI call_info TLV 0x10 is empty".into(),
-            ));
-        }
-        let count = val[0] as usize;
-        let expected_len = 1 + count * 7;
-        if val.len() != expected_len {
-            return Err(QmiTransportError::Protocol(format!(
-                "QMI call_info TLV 0x10 length mismatch (count={count}, len={}, expected={expected_len})",
-                val.len()
-            )));
-        }
-        let mut offset = 1;
-        for _ in 0..count {
-            let id = val[offset];
-            let state = QmiVoiceCallState::from_raw(val[offset + 1]);
-            let call_type = val[offset + 2];
-            let direction = QmiVoiceDirection::from_raw(val[offset + 3]);
-            calls.push(QmiVoiceCallInfo {
-                id,
-                state,
-                call_type,
-                direction,
-                number: None,
-            });
-            offset += 7;
-        }
-    }
+    let mut calls = if let Some((_, val)) = resp.tlvs.iter().find(|(tag, _)| *tag == 0x10) {
+        parse_call_info_tlv(val, 0x10)?
+    } else {
+        Vec::new()
+    };
 
     if let Some((_, val)) = resp.tlvs.iter().find(|(tag, _)| *tag == 0x11) {
-        if val.is_empty() {
-            return Err(QmiTransportError::Protocol(
-                "QMI remote_party_number TLV 0x11 is empty".into(),
-            ));
-        }
-        let count = val[0] as usize;
-        let mut offset = 1;
-        for _ in 0..count {
-            if offset + 3 > val.len() {
-                return Err(QmiTransportError::Protocol(
-                    "QMI remote_party_number TLV 0x11 entry header truncated".into(),
-                ));
-            }
-            let id = val[offset];
-            let num_len = val[offset + 2] as usize;
-            offset += 3;
-            if offset + num_len > val.len() {
-                return Err(QmiTransportError::Protocol(
-                    "QMI remote_party_number TLV 0x11 number truncated".into(),
-                ));
-            }
-            let number = String::from_utf8_lossy(&val[offset..offset + num_len])
-                .trim()
-                .to_string();
-            offset += num_len;
-            if !number.is_empty() {
-                if let Some(entry) = calls.iter_mut().find(|call| call.id == id) {
-                    entry.number = Some(number);
+        apply_remote_party_number_tlv(val, 0x11, &mut calls)?;
+    }
+
+    if let Some((_, val)) = resp
+        .tlvs
+        .iter()
+        .find(|(tag, _)| *tag == QMI_VOICE_TLV_GET_ALL_CALL_INFO_CALL_END_REASON)
+    {
+        if let Ok(reasons) =
+            parse_call_end_reason_tlv(val, QMI_VOICE_TLV_GET_ALL_CALL_INFO_CALL_END_REASON)
+        {
+            for (call_id, reason) in reasons {
+                if let Some(entry) = calls.iter_mut().find(|call| call.id == call_id) {
+                    entry.end_reason = Some(reason);
                 }
             }
-        }
-        if offset != val.len() {
-            return Err(QmiTransportError::Protocol(format!(
-                "QMI remote_party_number TLV 0x11 has trailing bytes (parsed={offset}, len={})",
-                val.len()
-            )));
         }
     }
 
@@ -1368,6 +1605,118 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
             return Ok(slice.to_vec());
         }
     }
+}
+
+/// Best-effort Linux QRTR listener for `QMI_VOICE_ALL_CALL_STATUS_IND` (`0x002E`) call end reasons.
+/// Exits cleanly on machines without QRTR or when `CHARIOX_DISABLE_QMI_VOICE=1`.
+#[cfg(target_os = "linux")]
+pub async fn follow_qmi_voice_end_reasons<F>(mut on_end_reason: F)
+where
+    F: FnMut(QmiCallEndRecord) + Send + 'static,
+{
+    if std::env::var_os("CHARIOX_DISABLE_QMI_VOICE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = std::sync::Arc::new(QmiCancelToken::new());
+    let cancel_thread = cancel.clone();
+    let reader = tokio::task::spawn_blocking(move || {
+        let transport = QrtrQmiVoiceTransport;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let endpoints = match transport.discover_endpoints(deadline, &cancel_thread) {
+            Ok(endpoints) if !endpoints.is_empty() => endpoints,
+            _ => return,
+        };
+        let endpoint = endpoints[0];
+        let (fd, _) = match QrtrQmiVoiceTransport::open_socket() {
+            Ok(opened) => opened,
+            Err(_) => return,
+        };
+        let dest = SockAddrQrtr {
+            sq_family: QrtrQmiVoiceTransport::AF_QIPCRTR as libc::sa_family_t,
+            sq_node: endpoint.node,
+            sq_port: endpoint.port,
+        };
+        let reg = encode_ind_register_call_events_request(1);
+        let _ = unsafe {
+            libc::sendto(
+                fd.0,
+                reg.as_ptr().cast(),
+                reg.len(),
+                0,
+                (&dest as *const SockAddrQrtr).cast(),
+                std::mem::size_of::<SockAddrQrtr>() as libc::socklen_t,
+            )
+        };
+        let mut buf = [0u8; 4096];
+        while !cancel_thread.is_cancelled() {
+            let mut pfd = libc::pollfd {
+                fd: fd.0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 500) };
+            if rc <= 0 {
+                continue;
+            }
+            let mut from = SockAddrQrtr {
+                sq_family: 0,
+                sq_node: 0,
+                sq_port: 0,
+            };
+            let mut from_len = std::mem::size_of::<SockAddrQrtr>() as libc::socklen_t;
+            let n = unsafe {
+                libc::recvfrom(
+                    fd.0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                    (&mut from as *mut SockAddrQrtr).cast(),
+                    &mut from_len,
+                )
+            };
+            if n < 7 || from.sq_node != endpoint.node || from.sq_port != endpoint.port {
+                continue;
+            }
+            let Ok(ind) = parse_all_call_status_indication(&buf[..n as usize]) else {
+                continue;
+            };
+            let now_ms = crate::session::unix_epoch_ms();
+            for (call_id, end_reason) in ind.end_reasons {
+                let info = ind.calls.iter().find(|c| c.id == call_id);
+                let record = QmiCallEndRecord {
+                    qmi_call_id: call_id,
+                    direction: info
+                        .map(|c| c.direction)
+                        .unwrap_or(QmiVoiceDirection::Unknown),
+                    number: info.and_then(|c| c.number.clone()),
+                    end_reason,
+                    observed_at_ms: now_ms,
+                };
+                if tx.send(record).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    struct CancelGuard(std::sync::Arc<QmiCancelToken>);
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let _guard = CancelGuard(cancel);
+    while let Some(record) = rx.recv().await {
+        on_end_reason(record);
+    }
+    let _ = reader.await;
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn follow_qmi_voice_end_reasons<F>(_on_end_reason: F)
+where
+    F: FnMut(QmiCallEndRecord) + Send + 'static,
+{
 }
 
 /// Non-Linux stub (macOS / Windows never host a Linux QRTR Qualcomm modem).

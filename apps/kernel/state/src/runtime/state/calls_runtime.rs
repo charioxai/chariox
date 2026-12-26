@@ -2408,8 +2408,20 @@ impl KernelRuntimeState {
                     );
                     return;
                 }
+                let qmi_calls = self.owned.calls.clone();
                 tokio::select! {
-                    () = follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)) => {},
+                    () = follow_modem_manager(
+                        "gdbus",
+                        |signal| self.reconcile_calls(signal),
+                        |change| self.owned.calls.record_modem_state_changed(change),
+                    ) => {},
+                    () = async move {
+                        crate::calls::qmi_voice::follow_qmi_voice_end_reasons(move |record| {
+                            qmi_calls.record_qmi_call_end_reason(record);
+                        })
+                        .await;
+                        std::future::pending::<()>().await;
+                    } => {},
                     () = self.repeat_failed_modem_searches() => {},
                     () = self.keep_call_agent_ready() => {},
                     () = self.publish_kernel_ended_calls() => {},

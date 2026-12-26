@@ -13,10 +13,139 @@ use tokio::io::AsyncBufReadExt as _;
 
 use crate::runtime::bounded_process::AsyncChildOwner as _;
 
+use super::modem::ModemCallState;
+
 pub const MODEM_MANAGER_BUS_NAME: &str = "org.freedesktop.ModemManager1";
 const CALL_PATH_PREFIX: &str = "/org/freedesktop/ModemManager1/Call/";
+const STATE_CHANGED_SIGNAL: &str = "org.freedesktop.ModemManager1.Call.StateChanged";
 /// A watcher that died waits this long before it starts again.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
+
+/// `MMCallStateReason` from ModemManager `ModemManager-enums.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModemCallStateReason {
+    Unknown,
+    OutgoingStarted,
+    IncomingNew,
+    Accepted,
+    Terminated,
+    RefusedOrBusy,
+    Error,
+    AudioSetupFailed,
+    Transferred,
+    Deflected,
+}
+
+impl ModemCallStateReason {
+    pub fn from_mm_uint(code: u32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Unknown,
+            1 => Self::OutgoingStarted,
+            2 => Self::IncomingNew,
+            3 => Self::Accepted,
+            4 => Self::Terminated,
+            5 => Self::RefusedOrBusy,
+            6 => Self::Error,
+            7 => Self::AudioSetupFailed,
+            8 => Self::Transferred,
+            9 => Self::Deflected,
+            _ => return None,
+        })
+    }
+
+    pub fn from_mmcli_str(raw: &str) -> Option<Self> {
+        Some(match raw.trim().to_ascii_lowercase().as_str() {
+            "unknown" => Self::Unknown,
+            "outgoing-started" => Self::OutgoingStarted,
+            "incoming-new" => Self::IncomingNew,
+            "accepted" => Self::Accepted,
+            "terminated" => Self::Terminated,
+            "refused-or-busy" => Self::RefusedOrBusy,
+            "error" => Self::Error,
+            "audio-setup-failed" => Self::AudioSetupFailed,
+            "transferred" => Self::Transferred,
+            "deflected" => Self::Deflected,
+            _ => return None,
+        })
+    }
+
+    pub fn as_mmcli_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::OutgoingStarted => "outgoing-started",
+            Self::IncomingNew => "incoming-new",
+            Self::Accepted => "accepted",
+            Self::Terminated => "terminated",
+            Self::RefusedOrBusy => "refused-or-busy",
+            Self::Error => "error",
+            Self::AudioSetupFailed => "audio-setup-failed",
+            Self::Transferred => "transferred",
+            Self::Deflected => "deflected",
+        }
+    }
+}
+
+/// Parsed `org.freedesktop.ModemManager1.Call.StateChanged (old, new, reason)` signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModemCallStateChanged {
+    pub call_id: String,
+    pub old_state: Option<ModemCallState>,
+    pub new_state: ModemCallState,
+    pub reason: ModemCallStateReason,
+}
+
+fn mm_call_state_from_i32(code: i32) -> ModemCallState {
+    match code {
+        1 => ModemCallState::Dialing,
+        2 => ModemCallState::RingingOut,
+        3 => ModemCallState::RingingIn,
+        4 => ModemCallState::Active,
+        5 => ModemCallState::Held,
+        6 => ModemCallState::Waiting,
+        7 => ModemCallState::Terminated,
+        _ => ModemCallState::Unknown,
+    }
+}
+
+fn parse_gdbus_int_arg(raw: &str) -> Option<i32> {
+    let token = raw.split_whitespace().last()?;
+    token.parse::<i32>().ok()
+}
+
+fn parse_gdbus_uint_arg(raw: &str) -> Option<u32> {
+    let token = raw.split_whitespace().last()?;
+    token.parse::<u32>().ok()
+}
+
+/// Extracts `(call_id, old_state, new_state, reason)` from a ModemManager `Call.StateChanged` line.
+pub fn parse_state_changed(line: &str) -> Option<ModemCallStateChanged> {
+    let line = line.trim();
+    let rest = line.strip_prefix(CALL_PATH_PREFIX)?;
+    let (call_id, after_path) = rest.split_once(':')?;
+    let call_id = call_id.trim();
+    if call_id.is_empty() || call_id.contains('/') {
+        return None;
+    }
+    let after_sig = after_path.trim().strip_prefix(STATE_CHANGED_SIGNAL)?.trim();
+    let tuple = after_sig.strip_prefix('(')?.strip_suffix(')')?;
+    let mut parts = tuple.split(',');
+    let old_raw = parts.next()?;
+    let new_raw = parts.next()?;
+    let reason_raw = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let old_code = parse_gdbus_int_arg(old_raw)?;
+    let new_code = parse_gdbus_int_arg(new_raw)?;
+    let reason_code = parse_gdbus_uint_arg(reason_raw)?;
+    let reason = ModemCallStateReason::from_mm_uint(reason_code)?;
+    Some(ModemCallStateChanged {
+        call_id: call_id.to_string(),
+        old_state: (old_code != 0).then(|| mm_call_state_from_i32(old_code)),
+        new_state: mm_call_state_from_i32(new_code),
+        reason,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModemSignal {
@@ -74,11 +203,13 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
 }
 
 /// Follows ModemManager until the task is dropped; the child ends with it (killed by its own PID). `on_signal`
-/// gets `Modems` first, then every change. A monitor that exits is started again after a pause, with a log line.
-pub async fn follow_modem_manager<F, Fut>(gdbus: &str, mut on_signal: F)
+/// gets `Modems` first, then every change; `on_state_changed` receives every `Call.StateChanged` reason in order
+/// before the coalesced `Calls` read runs so fast call deletions never drop the termination cause.
+pub async fn follow_modem_manager<F, Fut, S>(gdbus: &str, mut on_signal: F, mut on_state_changed: S)
 where
     F: FnMut(ModemSignal) -> Fut,
     Fut: Future<Output = ()>,
+    S: FnMut(ModemCallStateChanged),
 {
     loop {
         let mut command = crate::process_spawn::async_command(gdbus);
@@ -112,7 +243,8 @@ where
             let mut lines = tokio::io::BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(signal) = classify(&line) {
-                    if signals.send(signal).is_err() {
+                    let change = parse_state_changed(&line);
+                    if signals.send((signal, change)).is_err() {
                         break;
                     }
                 }
@@ -121,12 +253,18 @@ where
         on_signal(ModemSignal::Modems).await;
         // A call comes with a burst of signals (added, then each property and state change). Everything that
         // arrived while a read ran is one more read, not one read per line: the kernel stays at most one read
-        // behind ModemManager.
-        while let Some(first) = pending.recv().await {
+        // behind ModemManager, while preserving every StateChanged reason from the burst.
+        while let Some((first, first_change)) = pending.recv().await {
             let mut signal = first;
-            while let Ok(next) = pending.try_recv() {
+            if let Some(change) = first_change {
+                on_state_changed(change);
+            }
+            while let Ok((next, next_change)) = pending.try_recv() {
                 if next == ModemSignal::Modems {
                     signal = ModemSignal::Modems;
+                }
+                if let Some(change) = next_change {
+                    on_state_changed(change);
                 }
             }
             on_signal(signal).await;
@@ -281,11 +419,15 @@ mod tests {
         let program = script.display().to_string();
         let seen = reads.clone();
         let follower = tokio::spawn(async move {
-            follow_modem_manager(&program, move |signal| {
-                seen.lock().unwrap().push(signal);
-                // A read of ModemManager on the phone takes a few mmcli runs.
-                async { tokio::time::sleep(Duration::from_millis(200)).await }
-            })
+            follow_modem_manager(
+                &program,
+                move |signal| {
+                    seen.lock().unwrap().push(signal);
+                    // A read of ModemManager on the phone takes a few mmcli runs.
+                    async { tokio::time::sleep(Duration::from_millis(200)).await }
+                },
+                |_| {},
+            )
             .await;
         });
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -336,10 +478,14 @@ mod tests {
         let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
         let program = script.display().to_string();
         let follower = tokio::spawn(async move {
-            follow_modem_manager(&program, move |signal| {
-                let _ = sender.send(signal);
-                async {}
-            })
+            follow_modem_manager(
+                &program,
+                move |signal| {
+                    let _ = sender.send(signal);
+                    async {}
+                },
+                |_| {},
+            )
             .await;
         });
         let mut seen = Vec::new();
@@ -360,6 +506,111 @@ mod tests {
                 ModemSignal::Modems,
                 ModemSignal::Calls
             ]
+        );
+    }
+
+    #[test]
+    fn row_2542_parse_state_changed_preserves_call_id_states_and_reason_uint32() {
+        let refused = parse_state_changed(
+            "/org/freedesktop/ModemManager1/Call/7: org.freedesktop.ModemManager1.Call.StateChanged (1, 7, uint32 5)",
+        )
+        .expect("refused-or-busy");
+        assert_eq!(
+            refused,
+            ModemCallStateChanged {
+                call_id: "7".into(),
+                old_state: Some(ModemCallState::Dialing),
+                new_state: ModemCallState::Terminated,
+                reason: ModemCallStateReason::RefusedOrBusy,
+            }
+        );
+
+        let terminated = parse_state_changed(
+            "/org/freedesktop/ModemManager1/Call/9: org.freedesktop.ModemManager1.Call.StateChanged (int32 2, int32 7, uint32 4)",
+        )
+        .expect("terminated");
+        assert_eq!(
+            terminated,
+            ModemCallStateChanged {
+                call_id: "9".into(),
+                old_state: Some(ModemCallState::RingingOut),
+                new_state: ModemCallState::Terminated,
+                reason: ModemCallStateReason::Terminated,
+            }
+        );
+
+        let err = parse_state_changed(
+            "/org/freedesktop/ModemManager1/Call/10: org.freedesktop.ModemManager1.Call.StateChanged (1, 7, uint32 6)",
+        )
+        .expect("error");
+        assert_eq!(err.reason, ModemCallStateReason::Error);
+        assert_eq!(err.reason.as_mmcli_str(), "error");
+
+        assert_eq!(
+            parse_state_changed(
+                "/org/freedesktop/ModemManager1/Call/3: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.ModemManager1.Call', {}, @as [])"
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn row_2542_burst_coalescing_preserves_state_changed_reason_before_reconcile() {
+        let dir = crate::test_temp_dir::TestTempDir::new("calls-watcher-reason-burst");
+        let script = dir.path().join("gdbus");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             echo \"/org/freedesktop/ModemManager1/Call/4: org.freedesktop.ModemManager1.Call.StateChanged (1, 7, uint32 5)\"\n\
+             echo \"/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.ModemManager1.Modem.Voice.CallDeleted (objectpath '/org/freedesktop/ModemManager1/Call/4',)\"\n\
+             sleep 30\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let seen_changes = changes.clone();
+        let program = script.display().to_string();
+        let follower = tokio::spawn(async move {
+            follow_modem_manager(
+                &program,
+                move |signal| {
+                    let snapshot = seen_changes.lock().unwrap().clone();
+                    let _ = tx.send((signal, snapshot));
+                    async {}
+                },
+                move |change| {
+                    changes.lock().unwrap().push(change);
+                },
+            )
+            .await;
+        });
+        let mut observed_with_reason = false;
+        for _ in 0..4 {
+            let (signal, snapshot) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("signal")
+                .expect("open");
+            if signal == ModemSignal::Calls
+                && snapshot.iter().any(|change| {
+                    change.call_id == "4"
+                        && change.old_state == Some(ModemCallState::Dialing)
+                        && change.new_state == ModemCallState::Terminated
+                        && change.reason == ModemCallStateReason::RefusedOrBusy
+                })
+            {
+                observed_with_reason = true;
+                break;
+            }
+        }
+        follower.abort();
+        assert!(
+            observed_with_reason,
+            "StateChanged reason must be delivered before the coalesced Calls reconcile runs"
         );
     }
 }

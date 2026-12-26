@@ -4571,9 +4571,11 @@ fn row_1967_the_word_of_another_kernels_phone_that_a_call_ended_lets_the_asking_
     });
     let answered = "Your call request call-1 to +49301234567 ended: completed. What was said is kept on the phone only. Read it with the command calls read call-1 '{\"kernel\":\"kernel-phone\"}'. You need not ask the person first. If the phone is locked or its Vault is closed, tell the person: they have to unlock it.";
     let unanswered = "Your call request call-1 to the number ended: no_answer. Nobody answered.";
+    let operator_ended = "Your call request call-1 to +358401234567 ended: dropped. The call did not go through. The operator ended it. Check the SIM's credit or try again.";
     for (number, (message, reads)) in [
         (answered.to_string(), true),
         (unanswered.to_string(), true),
+        (operator_ended.to_string(), true),
         (format!("{answered} Tell me what they said."), false),
         (answered.replace("kernel-phone", "kernel-c"), false),
         (

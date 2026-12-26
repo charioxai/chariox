@@ -454,7 +454,7 @@ test("Recents keeps unsaved numbers out of the address book and does not dial on
 })
 
 for (const [reason, message] of [
-  ["dropped", "The call couldn’t connect. Check your SIM and mobile service, then try again."],
+  ["dropped", "The call did not go through. The operator ended it. Check the SIM's credit or try again."],
   ["remote_ended", "The call ended before it connected. Check the number and try again."],
 ] as const) {
   test(`Phone explains an outgoing attempt that ended before answer (${reason}) and allows retry`, async t => {
@@ -2013,4 +2013,93 @@ test("Row 2259: hanging Mute/Speaker does not wedge keypad or next call after Ha
   await settle()
   assert.equal(Boolean(host.querySelector("[data-phone-incall='call-2259-next-2']")), false, "late takeOver reply must not resurrect ended call-2")
   assert.ok(resolveSpeaker1 !== null)
+})
+
+test("row 2542: outgoing agent call ended by operator before answer shows PhoneWindow banner, PhoneInCall cause, and Recents label", async t => {
+  const client = new FakePhoneClient()
+  const store = createDataStore({ principal: "person", persistence: null })
+  const agentCall: CallSnapshot = {
+    call_id: "call-2542-agent-out",
+    direction: "outbound",
+    number: "+358401234567",
+    state: "dialing",
+    handler: { kind: "agent", instruction: "Book a table" },
+    voice_mode: "cascade",
+    muted: false,
+    speaker: false,
+    started_at_ms: 10_000,
+    missed: false,
+  }
+  client.openCalls = [agentCall]
+  store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: [agentCall], missed_count: 0 })
+
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  assert.ok(host.querySelector("[data-phone-incall='call-2542-agent-out']"), "agent outgoing call is visible while dialing")
+
+  const endedByOperator: CallSnapshot = {
+    ...agentCall,
+    state: "ended",
+    end_reason: "dropped",
+    ended_at_ms: 12_000,
+  }
+  client.openCalls = []
+  client.historyCalls.unshift(endedByOperator)
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, await client.status())
+  })
+  await settle()
+
+  const banner = host.querySelector("[data-phone-error] .phone-error-text")?.textContent
+  assert.equal(
+    banner,
+    "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+    "PhoneWindow must show the operator-ended failure banner for outgoing agent calls",
+  )
+
+  await click("[data-action='dismiss-phone-error']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error]"), null, "Dismiss clears the banner")
+
+  await click("[data-phone-tab='recents']")
+  await settle()
+  const recentSub = host.querySelector("[data-call-log-entry='call-2542-agent-out'] .phone-row-sub")?.textContent ?? ""
+  assert.ok(recentSub.includes("Outgoing · Ended by operator"), `Recents must distinguish operator end, got: ${recentSub}`)
+
+  await click("[data-call-log-entry='call-2542-agent-out'] [data-action='phone-recent-info']")
+  await settle()
+  const detailReason = host.querySelector("[data-call-detail-end-reason]")?.textContent ?? ""
+  assert.ok(
+    detailReason.includes("The call did not go through. The operator ended it. Check the SIM's credit or try again."),
+    `Recent detail must show operator-ended cause, got: ${detailReason}`,
+  )
+
+  // PhoneInCall shows operator cause when rendering an ended unanswered outbound dropped call.
+  const inCallHost = document.createElement("div")
+  document.body.appendChild(inCallHost)
+  const inCallRoot = createRoot(inCallHost)
+  t.after(async () => { await act(async () => { inCallRoot.unmount() }); inCallHost.remove() })
+  await act(async () => {
+    inCallRoot.render(
+      <PhoneInCall
+        call={endedByOperator}
+        contactName="Restaurant"
+        photo={null}
+        lines={[]}
+        nowMs={13_000}
+        busy={false}
+        onToggleMute={() => {}}
+        onToggleSpeaker={() => {}}
+        onSendDtmf={() => {}}
+        onAnswer={() => {}}
+        onDecline={() => {}}
+        onHangup={() => {}}
+        onTakeOver={() => {}}
+      />,
+    )
+  })
+  assert.equal(
+    inCallHost.querySelector("[data-call-status-line]")?.textContent,
+    "The call did not go through. The operator ended it.",
+    "PhoneInCall must distinguish operator termination from generic Call ended",
+  )
 })
