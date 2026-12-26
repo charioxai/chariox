@@ -163,11 +163,9 @@ export const CallerAvatar = memo(function CallerAvatar({ name, photo }: { readon
 
 export const HangUpButton = memo(function HangUpButton({
   busy,
-  disabled = busy,
   onHangup,
 }: {
   readonly busy: boolean
-  readonly disabled?: boolean
   readonly onHangup: () => void
 }) {
   return (
@@ -178,7 +176,7 @@ export const HangUpButton = memo(function HangUpButton({
       data-action="phone-hangup"
       aria-label="Hang up"
       aria-busy={busy || undefined}
-      disabled={disabled || busy}
+      disabled={busy}
       onClick={onHangup}
     >
       <Icon name="phone" />

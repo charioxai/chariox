@@ -165,11 +165,11 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     return () => clearTimeout(timer)
   }, [actionError])
 
-  const perform = async (action: () => Promise<PhoneActionOutcome>, stillShown = () => true) => {
+  const perform = async (action: () => Promise<PhoneActionOutcome | null>, stillShown = () => true) => {
     setActionError(null)
     try {
       const outcome = await action()
-      if (!stillShown()) return
+      if (!stillShown() || !outcome) return
       if (outcome.detail.call.state === "ended") setEndedCallId(outcome.detail.call.call_id)
       const notice = applyOutcome(outcome)
       if (notice) showActionError(notice)
@@ -185,7 +185,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     }
   }
   const callAction = useAction("phone.banner-action", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
-  const hangupAction = useAction("phone.banner-hangup", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
+  const hangupAction = useAction("phone.banner-hangup", (action: () => Promise<PhoneActionOutcome | null>, stillShown?: () => boolean) => perform(action, stillShown))
   const handOverAction = useHandOver(activeCallId, perform)
 
   if (!activeCall) return null

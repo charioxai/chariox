@@ -571,7 +571,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
             Take over
           </button> : null}
           {/* On the right in every state of a call: a second press in the same place never ends it. */}
-          <HangUpButton busy={hangingUp} disabled={pending || hangingUp} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
+          <HangUpButton busy={hangingUp} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
         </div>
       </div>
     </CallScreen>
@@ -710,6 +710,40 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   // A ringing call whose reason led to a settings page rings on as a banner above it.
   const [minimizedIncomingKey, setMinimizedIncomingKey] = useState<string | null>(null)
   const [revealedWhyKeys, setRevealedWhyKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const [pendingRemoteHangups, setPendingRemoteHangups] = useState<ReadonlySet<string>>(() => new Set())
+  const queuedRemoteHangupsRef = useRef<Map<string, { readonly callId: string; readonly run: () => Promise<void> }>>(new Map())
+  const remoteCallKeySummary = bannerRemoteCalls.map(entry => `${entry.key}:${entry.reconnecting ? "1" : "0"}`).join("\n")
+  useEffect(() => {
+    if (queuedRemoteHangupsRef.current.size === 0) return
+    const byKey = new Map(bannerRemoteCalls.map(entry => [entry.key, entry]))
+    const droppedKeys: string[] = []
+    for (const [entryKey, queued] of queuedRemoteHangupsRef.current) {
+      const current = byKey.get(entryKey)
+      if (!current) {
+        queuedRemoteHangupsRef.current.delete(entryKey)
+        droppedKeys.push(entryKey)
+        continue
+      }
+      if (current.reconnecting !== true && current.call.call_id === queued.callId) {
+        queuedRemoteHangupsRef.current.delete(entryKey)
+        void queued.run().finally(() => {
+          setPendingRemoteHangups(prev => {
+            if (!prev.has(entryKey)) return prev
+            const next = new Set(prev)
+            next.delete(entryKey)
+            return next
+          })
+        })
+      }
+    }
+    if (droppedKeys.length > 0) {
+      setPendingRemoteHangups(prev => {
+        const next = new Set(prev)
+        for (const k of droppedKeys) next.delete(k)
+        return next
+      })
+    }
+  }, [remoteCallKeySummary, bannerRemoteCalls])
   const incomingKeys = entries.map(entry => entry.key).join("\n")
   const unavailableIncomingKeys = entries
     .filter(entry => entry.card.kind === "needs_you" && Boolean(entry.card.interaction.call?.agentUnavailable))
@@ -1124,6 +1158,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             const canTakeOver = localCall || kernelSupportsRemoteCallAudio(entry.kernel)
             const takeOverHint = `Take over on ${entry.kernel.name}`
             const pending = pendingAgentCallKeys.has(entry.key)
+            const hangingUp = pendingAgentCallKeys.has(agentCallHangupPendingKey(entry.key))
             const controlsDisabled = pending || reconnecting
             return (
               <div
@@ -1146,7 +1181,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   {canTakeOver && <button type="button" className="button-inverted" data-choice-id="take_over"
                     disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "take_over", localCall)}>Take over</button>}
                   <button type="button" className="button-danger" data-solid="true" data-choice-id="hangup"
-                    disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "hangup", localCall)}>Hang up</button>
+                    aria-busy={hangingUp || undefined}
+                    disabled={hangingUp} onClick={() => onAgentCallAction?.(entry, "hangup", localCall)}>Hang up</button>
                 </div>
                 {entry.actionError ? (
                   <p className="call-guidance-note" role="alert" data-call-action-error>
@@ -1180,7 +1216,30 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                 : muted
                   ? "Muted · audio on this device"
                   : "Audio on this device"
+            const remoteHangingUp = pendingRemoteHangups.has(entry.key)
+            const runRemoteHangup = () => Promise.resolve(
+              onRemoteAudioAction
+                ? onRemoteAudioAction("hangup")
+                : remoteAudioController.hangup().finally(() => onClearClaimedRemoteCall?.()),
+            )
             const handleAction = (action: "mute" | "unmute" | "switch_to_phone" | "hangup") => {
+              if (action === "hangup") {
+                if (remoteHangingUp || queuedRemoteHangupsRef.current.has(entry.key)) return
+                setPendingRemoteHangups(prev => new Set(prev).add(entry.key))
+                if (reconnecting) {
+                  queuedRemoteHangupsRef.current.set(entry.key, { callId: entry.call.call_id, run: runRemoteHangup })
+                  return
+                }
+                void runRemoteHangup().finally(() => {
+                  setPendingRemoteHangups(prev => {
+                    if (!prev.has(entry.key)) return prev
+                    const next = new Set(prev)
+                    next.delete(entry.key)
+                    return next
+                  })
+                })
+                return
+              }
               if (onRemoteAudioAction) {
                 onRemoteAudioAction(action)
                 return
@@ -1189,14 +1248,12 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
               else if (action === "unmute") void remoteAudioController.setMuted(false)
               else if (action === "switch_to_phone") {
                 void remoteAudioController.switchToPhone().finally(() => onClearClaimedRemoteCall?.())
-              } else if (action === "hangup") {
-                void remoteAudioController.hangup().finally(() => onClearClaimedRemoteCall?.())
               }
             }
             const actions: CenterCallBannerAction[] = [
               { id: muted ? "unmute" : "mute", label: muted ? "Unmute" : "Mute", tone: "secondary", disabled: reconnecting, onClick: () => handleAction(muted ? "unmute" : "mute") },
               { id: "switch_to_phone", label: "Switch to phone", tone: "secondary", disabled: reconnecting, onClick: () => handleAction("switch_to_phone") },
-              { id: "hangup", label: "Hang up", tone: "danger", disabled: reconnecting, onClick: () => handleAction("hangup") },
+              { id: "hangup", label: "Hang up", tone: "danger", disabled: remoteHangingUp, busy: remoteHangingUp, onClick: () => handleAction("hangup") },
             ]
             return (
               <div

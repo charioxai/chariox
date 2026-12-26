@@ -336,11 +336,21 @@ export function useCallBannerActions(
   )
 
   const hangup = useCallback(
-    (callId: string): Promise<PhoneActionOutcome> => {
+    async (callId: string): Promise<PhoneActionOutcome | null> => {
       if (!activeClient) return Promise.reject(new Error("The phone is not reachable right now."))
+      const wasDisconnected = Boolean(
+        kernelsStore && kernelsStore.get().byId[kernelId]?.connectivity.state !== "connected",
+      )
+      if (wasDisconnected && kernelsStore) {
+        await whenKernelReady(kernelsStore, kernelId)
+        const fresh = await activeClient.status()
+        if (store) store.put(phoneStatusResource, kernelId, undefined, fresh)
+        const stillOpen = fresh.open_calls.some(call => call.call_id === callId && call.state !== "ended")
+        if (!stillOpen) return null
+      }
       return activeClient.hangup(callId)
     },
-    [activeClient],
+    [activeClient, kernelsStore, kernelId, store],
   )
 
   const handToAgent = useCallback(

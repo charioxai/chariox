@@ -1521,3 +1521,191 @@ async fn row_1981_a_caller_waits_for_the_agent_only_while_no_answer_is_on_its_wa
         "nobody waits for the answer any more"
     );
 }
+
+#[tokio::test]
+async fn row_2259_hangup_preempts_take_over_and_leaves_no_audio_open() {
+    use super::modem::ModemBackend as _;
+
+    let phone = Phone::new("calls-2259-hangup-take-over").await;
+    let (call_id, modem_call_id, _conversation) = phone
+        .agent_answers("+15550199", "Take a message.", Some("Hello there."))
+        .await;
+    let (entered_rx, release_tx) = phone.bridge.pause_next_hand_over();
+
+    let take_over_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move { service.take_over(&id, person()).await })
+    };
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("take_over should reach bridge.hand_over")
+    })
+    .await
+    .unwrap();
+
+    // Hang up MUST succeed immediately while take_over is still blocked on the slow audio bridge.
+    let started = Instant::now();
+    let ended = tokio::time::timeout(
+        Duration::from_secs(2),
+        phone.service.hangup(&call_id, person()),
+    )
+    .await
+    .expect("hangup must not wait on slow take_over audio")
+    .expect("hangup must preempt take_over instead of returning call_busy");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "hangup took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            ended.state,
+            CallState::Ended {
+                reason: CallEndReason::HungUp,
+                ..
+            }
+        ),
+        "expected HungUp ended state, got {:?}",
+        ended.state
+    );
+    assert_eq!(ended.audit.ended_by, Some(person()));
+    assert!(
+        phone.service.open_call(&call_id).is_none(),
+        "call must no longer be open after hangup"
+    );
+    let modem_calls = phone.modem.list_calls("0").await.unwrap();
+    assert!(
+        modem_calls.iter().all(|c| {
+            c.id != modem_call_id || c.state == super::modem::ModemCallState::Terminated
+        }),
+        "modem call must be terminated immediately: {modem_calls:?}"
+    );
+
+    // Release slow take_over: nothing comes back and no sound path stays open.
+    let _ = release_tx.send(());
+    let take_over_res = take_over_task.await.unwrap();
+    assert!(
+        take_over_res.is_err(),
+        "preempted take_over must fail cleanly after hangup, got {take_over_res:?}"
+    );
+    phone.service.audio_settled().await;
+    assert!(
+        !phone.bridge.is_bridged(&modem_call_id),
+        "no sound path may stay open after preempted take_over settles"
+    );
+    assert!(
+        phone.service.open_call(&call_id).is_none(),
+        "ended call must never come back after preempted take_over settles"
+    );
+}
+
+#[tokio::test]
+async fn row_2259_hangup_preempts_hand_to_agent_during_audio_cut_and_closes_voice() {
+    use super::modem::ModemBackend as _;
+
+    let phone = Phone::new("calls-2259-hangup-hand-to-agent-cut").await;
+    let (ringing, modem_call_id) = phone.ring("+15550198").await;
+    let call_id = ringing.call_id;
+    let answered = phone.service.answer(&call_id, person()).await.unwrap();
+    phone.service.audio_settled().await;
+    assert_eq!(answered.state, CallState::Active);
+
+    let (entered_rx, release_tx) = phone.bridge.pause_next_hand_over();
+    let hand_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move {
+            service
+                .hand_to_agent(
+                    &id,
+                    binding("Handle the call.", Some("I am taking over now.")),
+                    person(),
+                )
+                .await
+        })
+    };
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("hand_to_agent should reach bridge.hand_over audio cut")
+    })
+    .await
+    .unwrap();
+
+    // Hang up MUST succeed immediately while hand_to_agent is blocked in bridge.hand_over.
+    let ended = tokio::time::timeout(
+        Duration::from_secs(2),
+        phone.service.hangup(&call_id, person()),
+    )
+    .await
+    .expect("hangup must not wait on slow hand_to_agent audio cut")
+    .expect("hangup must preempt hand_to_agent instead of returning call_busy");
+    assert!(matches!(
+        ended.state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp,
+            ..
+        }
+    ));
+    assert_eq!(ended.audit.ended_by, Some(person()));
+    let modem_calls = phone.modem.list_calls("0").await.unwrap();
+    assert!(
+        modem_calls.iter().all(|c| {
+            c.id != modem_call_id || c.state == super::modem::ModemCallState::Terminated
+        }),
+        "modem call must be terminated immediately: {modem_calls:?}"
+    );
+
+    // Release slow hand_to_agent: voice must never open, nothing spoken, no bridge left open.
+    let _ = release_tx.send(());
+    let hand_res = hand_task.await.unwrap();
+    assert!(
+        hand_res.is_err(),
+        "preempted hand_to_agent must fail cleanly after hangup"
+    );
+    phone.service.audio_settled().await;
+    assert!(
+        !phone.bridge.is_bridged(&modem_call_id),
+        "no sound path may stay open after preempted hand_to_agent"
+    );
+    assert!(
+        phone.voice.spoken().is_empty(),
+        "preempted hand_to_agent must not open voice or speak: {:?}",
+        phone.voice.spoken()
+    );
+    assert!(phone.service.open_call(&call_id).is_none());
+}
+
+#[tokio::test]
+async fn row_2259_double_hangup_only_ends_call_once() {
+    let phone = Phone::new("calls-2259-double-hangup").await;
+    let (ringing, modem_call_id) = phone.ring("+15550197").await;
+    let call_id = ringing.call_id;
+    let _ = phone.service.answer(&call_id, person()).await.unwrap();
+    phone.service.audio_settled().await;
+
+    let (first, second) = tokio::join!(
+        phone.service.hangup(&call_id, person()),
+        phone.service.hangup(&call_id, person()),
+    );
+    let (ok, err) = match (first, second) {
+        (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => (ok, err),
+        other => panic!("expected exactly one hangup success and one refusal, got {other:?}"),
+    };
+    assert!(matches!(
+        ok.state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp,
+            ..
+        }
+    ));
+    assert_eq!(ok.audit.ended_by, Some(person()));
+    assert!(
+        matches!(err, crate::DaemonError::RelayTransport { ref code, .. } if code == "call_busy" || code == "call_not_found"),
+        "expected call_busy or call_not_found on duplicate hangup, got {err:?}"
+    );
+    phone.service.audio_settled().await;
+    assert!(!phone.bridge.is_bridged(&modem_call_id));
+}
