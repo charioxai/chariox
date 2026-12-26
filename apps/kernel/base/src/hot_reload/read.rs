@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Reading the handover document the previous program left. Every terminal,
 //! agent turn and job in it is read on its own: one that cannot be read ends
 //! as after a restart, with its reason in the log, and the rest is handed on.
@@ -622,16 +625,69 @@ mod tests {
         let _ = (terminal.try_wait(), job.try_wait());
     }
 
-    fn fd_open(fd: i32) -> bool {
-        // SAFETY: F_GETFD only queries descriptor validity and flags.
-        unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+    /// A probe descriptor backed by its own temporary file whose `(st_dev, st_ino)`
+    /// stays pinned by `_pin` for the probe's lifetime. Checking `fstat(fd)` against
+    /// that `(st_dev, st_ino)` inspects this process's descriptor table directly, so
+    /// neither another thread reusing the closed integer fd nor a concurrent `fork()`
+    /// before `exec()` in a sibling test can cause a false positive or double-close.
+    struct FdProbe {
+        fd: i32,
+        dev: libc::dev_t,
+        ino: libc::ino_t,
+        _pin: std::fs::File,
+        _file: crate::test_temp_dir::TestTempFile,
     }
 
-    fn open_pipe_read_end() -> i32 {
-        let mut fds = [0; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        unsafe { libc::close(fds[1]) };
-        fds[0]
+    impl FdProbe {
+        fn new() -> Self {
+            use std::os::fd::{AsRawFd as _, IntoRawFd as _};
+            let temp = crate::test_temp_dir::TestTempFile::new("hr-fd-probe", "probe");
+            let pin = std::fs::File::create(&temp).expect("create fd probe file");
+            let probe = std::fs::File::open(&temp).expect("open fd probe file");
+            let (dev, ino) = stat_fd(pin.as_raw_fd()).expect("fstat fd probe pin");
+            assert_eq!(
+                stat_fd(probe.as_raw_fd()),
+                Some((dev, ino)),
+                "probe and pin must share the same inode"
+            );
+            Self {
+                fd: probe.into_raw_fd(),
+                dev,
+                ino,
+                _pin: pin,
+                _file: temp,
+            }
+        }
+
+        fn fd(&self) -> i32 {
+            self.fd
+        }
+
+        fn is_open(&self) -> bool {
+            stat_fd(self.fd) == Some((self.dev, self.ino))
+        }
+    }
+
+    impl Drop for FdProbe {
+        fn drop(&mut self) {
+            if self.is_open() {
+                // SAFETY: `self.fd` still refers to our uniquely pinned inode in this
+                // process, so no other thread owns or has reused this descriptor number.
+                unsafe { libc::close(self.fd) };
+            }
+        }
+    }
+
+    fn stat_fd(fd: i32) -> Option<(libc::dev_t, libc::ino_t)> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fstat` only reads descriptor metadata into `st`.
+        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0 {
+            // SAFETY: `fstat` returned 0, so `st` is initialized.
+            let st = unsafe { st.assume_init() };
+            Some((st.st_dev, st.st_ino))
+        } else {
+            None
+        }
     }
 
     fn wait_dead(pid: u32) -> bool {
@@ -656,15 +712,6 @@ mod tests {
         fn drop(&mut self) {
             if self.0 > 1 && !dead(self.0) {
                 unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
-            }
-        }
-    }
-
-    struct CleanupFd(i32);
-    impl Drop for CleanupFd {
-        fn drop(&mut self) {
-            if fd_open(self.0) {
-                unsafe { libc::close(self.0) };
             }
         }
     }
@@ -709,16 +756,10 @@ mod tests {
             .unwrap()
             .witness();
 
-        let state_fd = open_pipe_read_end();
-        let log_fd = open_pipe_read_end();
-        let stdout_fd = open_pipe_read_end();
-        let stderr_fd = open_pipe_read_end();
-        let _fds = [
-            CleanupFd(state_fd),
-            CleanupFd(log_fd),
-            CleanupFd(stdout_fd),
-            CleanupFd(stderr_fd),
-        ];
+        let state = FdProbe::new();
+        let log = FdProbe::new();
+        let stdout = FdProbe::new();
+        let stderr = FdProbe::new();
 
         let (_, body) = previous_release_documents().remove(0);
         let mut document = json(&body);
@@ -727,12 +768,12 @@ mod tests {
             "exec": {
                 "streams": {
                     "child": { "Running": { "witness": serde_json::to_value(&witness).unwrap(), "domain": "u" } },
-                    "stdout": stdout_fd,
-                    "stderr": stderr_fd,
+                    "stdout": stdout.fd(),
+                    "stderr": stderr.fd(),
                 }
             },
-            "state_fd": state_fd,
-            "log_fd": log_fd,
+            "state_fd": state.fd(),
+            "log_fd": log.fd(),
         }]);
 
         let read = read_handover(&serde_json::to_vec(&document).unwrap()).unwrap();
@@ -747,8 +788,17 @@ mod tests {
             wait_dead(child.id()),
             "root command of a rejected local job kept running"
         );
-        for fd in [state_fd, log_fd, stdout_fd, stderr_fd] {
-            assert!(!fd_open(fd), "descriptor {fd} stayed open after rejection");
+        for (name, probe) in [
+            ("state_fd", &state),
+            ("log_fd", &log),
+            ("stdout_fd", &stdout),
+            ("stderr_fd", &stderr),
+        ] {
+            assert!(
+                !probe.is_open(),
+                "descriptor {name} ({}) stayed open after rejection",
+                probe.fd()
+            );
         }
         let _ = child.try_wait();
     }
@@ -824,14 +874,9 @@ mod tests {
 
     #[test]
     fn a_document_refused_as_a_whole_closes_credentials_and_vault_fds_and_ends_released_jobs() {
-        let credentials_fd = open_pipe_read_end();
-        let vault_fd = open_pipe_read_end();
-        let listener_fd = open_pipe_read_end();
-        let _fds = [
-            CleanupFd(credentials_fd),
-            CleanupFd(vault_fd),
-            CleanupFd(listener_fd),
-        ];
+        let credentials = FdProbe::new();
+        let vault = FdProbe::new();
+        let listener = FdProbe::new();
         let mut released = command_that_waits();
         let _guard = CleanupPid(released.id());
         let identity = crate::runtime::kernel_access::process::inspect(released.id())
@@ -840,9 +885,9 @@ mod tests {
 
         let document = serde_json::json!({
             "format": 999_999,
-            "credentials_fd": credentials_fd,
-            "vault_fd": vault_fd,
-            "listeners": { "local": listener_fd },
+            "credentials_fd": credentials.fd(),
+            "vault_fd": vault.fd(),
+            "listeners": { "local": listener.fd() },
             "released_jobs": [{
                 "unit": "released-unit",
                 "tree": {
@@ -854,25 +899,89 @@ mod tests {
         let body = serde_json::to_vec(&document).unwrap();
         assert!(read_handover(&body).is_err());
 
-        end_unreadable(salvage_document(&body), &[listener_fd]);
+        end_unreadable(salvage_document(&body), &[listener.fd()]);
 
         assert!(
-            !fd_open(credentials_fd),
+            !credentials.is_open(),
             "credentials_fd stayed open after whole-document fallback"
         );
         assert!(
-            !fd_open(vault_fd),
+            !vault.is_open(),
             "vault_fd stayed open after whole-document fallback"
         );
-        assert!(
-            fd_open(listener_fd),
-            "inherited listener fd must remain open"
-        );
+        assert!(listener.is_open(), "inherited listener fd must remain open");
         assert!(
             wait_dead(released.id()),
             "released_jobs workload stayed running after whole-document fallback"
         );
         let _ = released.try_wait();
+    }
+
+    #[test]
+    fn a_document_refused_as_a_whole_closes_fds_under_concurrent_fd_churn() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        struct ChurnGuard {
+            stop: Arc<AtomicBool>,
+            threads: Vec<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for ChurnGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                for thread in self.threads.drain(..) {
+                    let _ = thread.join();
+                }
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let stop = Arc::clone(&stop);
+            threads.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(file) = std::fs::File::open("/dev/null") {
+                        std::thread::yield_now();
+                        drop(file);
+                    }
+                }
+            }));
+        }
+        {
+            let stop = Arc::clone(&stop);
+            threads.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::process::Command::new("true").status();
+                }
+            }));
+        }
+        let _churn = ChurnGuard { stop, threads };
+        for _ in 0..50 {
+            let credentials = FdProbe::new();
+            let vault = FdProbe::new();
+            let listener = FdProbe::new();
+            let document = serde_json::json!({
+                "format": 999_999,
+                "credentials_fd": credentials.fd(),
+                "vault_fd": vault.fd(),
+                "listeners": { "local": listener.fd() },
+            });
+            let body = serde_json::to_vec(&document).unwrap();
+            assert!(read_handover(&body).is_err());
+
+            end_unreadable(salvage_document(&body), &[listener.fd()]);
+
+            assert!(
+                !credentials.is_open(),
+                "credentials_fd stayed open after whole-document fallback"
+            );
+            assert!(
+                !vault.is_open(),
+                "vault_fd stayed open after whole-document fallback"
+            );
+            assert!(listener.is_open(), "inherited listener fd must remain open");
+        }
     }
 
     #[test]
