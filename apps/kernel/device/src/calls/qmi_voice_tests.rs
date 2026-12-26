@@ -1923,7 +1923,9 @@ async fn row_2542_qmi_listener_rearms_when_late_modem_becomes_available() {
         .await
         .expect("place call");
     let (_, modem_call_id) = service.modem_identity(&placed.call_id).expect("identity");
-    modem.set_call_state("0", &modem_call_id, ModemCallState::RingingOut);
+    modem
+        .set_call_state("0", &modem_call_id, ModemCallState::RingingOut)
+        .unwrap();
     let ringing = service.reconcile(12 * 60).await.unwrap();
     assert_eq!(ringing.len(), 1);
     assert_eq!(ringing[0].state, CallState::RingingOut);

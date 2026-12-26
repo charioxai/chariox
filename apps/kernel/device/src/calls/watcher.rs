@@ -641,7 +641,9 @@ mod tests {
         let (_, modem_call_id) = service
             .modem_identity(&placed.call_id)
             .expect("modem call identity");
-        modem.set_call_state("0", &modem_call_id, ModemCallState::RingingOut);
+        modem
+            .set_call_state("0", &modem_call_id, ModemCallState::RingingOut)
+            .unwrap();
         let ringing = service.reconcile(12 * 60).await.expect("reconcile ringing");
         assert_eq!(ringing.len(), 1);
         assert_eq!(ringing[0].state, CallState::RingingOut);
