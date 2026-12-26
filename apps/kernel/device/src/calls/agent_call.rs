@@ -14,8 +14,61 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::error::DaemonError;
-use crate::local::{CallTranscriptLine, CallTranscriptSpeaker as LineSpeaker, CallVoiceStage};
+use crate::local::{
+    CallEndReason, CallTranscriptLine, CallTranscriptSpeaker as LineSpeaker, CallVoiceStage,
+};
 use crate::voice::engine::TtsEngine;
+
+use super::qmi_voice::QmiVoiceCallEndReason;
+use super::watcher::ModemCallStateReason;
+
+/// Plain explanation shown when the mobile operator terminates an outgoing call before it is answered.
+pub const OPERATOR_ENDED_BEFORE_ANSWER_DETAIL: &str =
+    "The call did not go through. The operator ended it. Check the SIM's credit or try again.";
+
+/// Detailed cause preserved when a call ends, combining ModemManager `StateReason` and QMI call end reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallEndCause {
+    pub reason: CallEndReason,
+    pub answered: bool,
+    pub modem_state_reason: Option<ModemCallStateReason>,
+    pub qmi_end_reason: Option<QmiVoiceCallEndReason>,
+}
+
+impl CallEndCause {
+    /// True when the mobile operator/network terminated an outgoing call before anyone answered.
+    pub fn is_operator_ended_before_answer(&self) -> bool {
+        !self.answered && self.reason == CallEndReason::Dropped
+    }
+
+    pub fn cause_code(&self) -> &'static str {
+        if self.is_operator_ended_before_answer() {
+            "operator_ended"
+        } else if !self.answered
+            && matches!(
+                self.reason,
+                CallEndReason::RemoteEnded | CallEndReason::Missed
+            )
+        {
+            "no_answer"
+        } else {
+            match self.reason {
+                CallEndReason::HungUp => "hung_up",
+                CallEndReason::RemoteEnded => "remote_ended",
+                CallEndReason::Declined => "declined",
+                CallEndReason::Missed => "missed",
+                CallEndReason::DeclinedByPolicy => "declined_by_policy",
+                CallEndReason::Dropped => "dropped",
+                CallEndReason::VoiceStopped => "voice_stopped",
+            }
+        }
+    }
+
+    pub fn detail(&self) -> Option<&'static str> {
+        self.is_operator_ended_before_answer()
+            .then_some(OPERATOR_ENDED_BEFORE_ANSWER_DETAIL)
+    }
+}
 
 use super::agent_loop::{
     CallAgentConfig, CallAgentResponder, CallAgentSession, CallAgentTurn, CallAudioSink,
@@ -260,6 +313,8 @@ struct ConversationState {
     caller_speaking: bool,
     reply: ReplyWindow,
     ended: Option<ConversationEnd>,
+    /// Detailed end cause recorded when the modem/network ended the call (row 2542).
+    end_cause: Option<CallEndCause>,
     /// Automatic recovery retries already attempted for transient call-agent turn stalls.
     turn_retries: u8,
     /// True while a transient call-agent turn failure is actively being retried in the background.
@@ -486,6 +541,10 @@ impl AgentConversation {
 
     pub fn ended(&self) -> Option<ConversationEnd> {
         self.lock().ended
+    }
+
+    pub fn end_cause(&self) -> Option<CallEndCause> {
+        self.lock().end_cause.clone()
     }
 
     /// True only the first time: one kernel watchdog follows the agent's turns on this call (row 1273).
@@ -771,10 +830,21 @@ impl AgentConversation {
     }
 
     pub fn end(&self, how: ConversationEnd) {
+        self.end_inner(how, None);
+    }
+
+    pub fn end_with_cause(&self, how: ConversationEnd, cause: CallEndCause) {
+        self.end_inner(how, Some(cause));
+    }
+
+    fn end_inner(&self, how: ConversationEnd, cause: Option<CallEndCause>) {
         {
             let mut state = self.lock();
             if state.ended.is_none() {
                 state.ended = Some(how);
+            }
+            if state.end_cause.is_none() {
+                state.end_cause = cause;
             }
             state.ended_unsaid = !state.speech.is_empty();
             state.agent_speaking = false;

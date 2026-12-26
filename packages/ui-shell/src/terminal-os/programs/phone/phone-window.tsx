@@ -112,10 +112,12 @@ export function audioRouteFailureMessage(
   return actual ? (actual.muted ? "Microphone didn’t switch. Still muted." : "Microphone didn’t switch. Still live.") : "Microphone didn’t switch."
 }
 
+const OPERATOR_ENDED_NOTICE = "The call did not go through. The operator ended it. Check the SIM's credit or try again."
+
 function connectionFailure(call: CallSnapshot | undefined): string | null {
   if (call?.state !== "ended" || call.direction !== "outbound" || call.answered_at_ms !== undefined) return null
   switch (call.end_reason) {
-    case "dropped": return "The call couldn’t connect. Check your SIM and mobile service, then try again."
+    case "dropped": return OPERATOR_ENDED_NOTICE
     case "remote_ended": return "The call ended before it connected. Check the number and try again."
     default: return null
   }
@@ -176,6 +178,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   }, [initialTab])
   useEffect(() => {
     if (!tabRequest) return
+    if (tabRequest.tab === "recents" || tabRequest.callId) setAttempt(null)
     setRecent(tabRequest.callId ? { callId: tabRequest.callId, entry: null } : null)
     setViewingRecentContact(false)
     setTab(tabRequest.tab)
@@ -337,11 +340,13 @@ export const PhoneWindow = memo(function PhoneWindow({
   const hangingUp = activeCallId !== null && hangingUpCallIds.includes(activeCallId)
   const dialBusy = placeAction.busy
   const runCallAction = (callId: string, action: () => Promise<PhoneActionOutcome>) => callAction.run(callId, action)
-  // A modem can accept the request and fail later. Only explain the attempt made from this window.
+  // A modem can accept the request and fail later. Only explain the attempt where the person dialled,
+  // and let it go when they open Calls or the call itself where the list and detail already show it.
   const ended = attempt && client === attempt.client && !activeCall
     ? history.find(item => item.call_id === attempt.id)
     : undefined
-  const error = actionError?.message ?? connectionFailure(ended) ?? readError
+  const failure = tab === "recents" || recent !== null ? null : connectionFailure(ended)
+  const error = actionError?.message ?? failure ?? readError
 
   const unseenMissed = useMemo(() => {
     const computed = missedCallsCount(history, seenMissedAfterMs)
@@ -350,6 +355,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   }, [history, seenMissedAfterMs, status?.missed_count])
 
   const selectTab = (next: PhoneTab) => {
+    if (next !== tab) setAttempt(null)
     setRecent(null)
     setViewingRecentContact(false)
     setTab(next)
@@ -373,6 +379,15 @@ export const PhoneWindow = memo(function PhoneWindow({
       setContactSearchOpen(open => !open)
     }
   }
+
+  // Track any open outgoing call (including outgoing agent calls, row 2542) so a pre-answer operator termination shows its banner.
+  useEffect(() => {
+    if (!client || !activeCall || activeCall.direction !== "outbound") return
+    if (activeCall.state !== "dialing" && activeCall.state !== "ringing_out") return
+    setAttempt(current => current && current.client === client && current.id === activeCall.call_id
+      ? current
+      : { client, id: activeCall.call_id })
+  }, [client, activeCall?.call_id, activeCall?.direction, activeCall?.state])
 
   // Consume only the draft that connected. A short conversation may appear only in Recents.
   useEffect(() => {
@@ -645,7 +660,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             contacts={sharedContacts.contacts}
             filter={recentsFilter}
             busy={dialBusy}
-            onInfo={entry => { setRecent({ callId: entry.call_id, entry }); setViewingRecentContact(false) }}
+            onInfo={entry => { setAttempt(null); setRecent({ callId: entry.call_id, entry }); setViewingRecentContact(false) }}
             nowMs={now()}
             onFilterChange={setRecentsFilter}
             onCall={handleCall}

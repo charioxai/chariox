@@ -2405,8 +2405,30 @@ impl KernelRuntimeState {
                     );
                     return;
                 }
+                let state_change_calls = self.owned.calls.clone();
+                let qmi_calls = self.owned.calls.clone();
+                let modem_ready = self.owned.calls.modem_ready();
                 tokio::select! {
-                    () = follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)) => {},
+                    () = follow_modem_manager(
+                        "gdbus",
+                        |signal| self.reconcile_calls(signal),
+                        move |change| state_change_calls.record_modem_state_changed(change),
+                    ) => {},
+                    () = async move {
+                        crate::calls::qmi_voice::follow_qmi_voice_with_rearm(
+                            modem_ready,
+                            move || {
+                                let calls = qmi_calls.clone();
+                                crate::calls::qmi_voice::follow_qmi_voice_end_reasons(
+                                    move |record| {
+                                        calls.record_qmi_call_end_reason(record);
+                                    },
+                                )
+                            },
+                        )
+                        .await;
+                        std::future::pending::<()>().await;
+                    } => {},
                     () = self.repeat_failed_modem_searches() => {},
                     () = self.keep_call_agent_ready() => {},
                     () = self.publish_kernel_ended_calls() => {},

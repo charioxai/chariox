@@ -17,7 +17,12 @@ function stateLine(call: CallSnapshot, nowMs: number): string {
   if (call.state === "ringing_in") return "Incoming call…"
   if (call.state === "dialing") return "Calling…"
   if (call.state === "ringing_out") return "Ringing…"
-  if (call.state === "ended") return "Call ended"
+  if (call.state === "ended") {
+    if (call.direction === "outbound" && call.answered_at_ms === undefined && call.end_reason === "dropped") {
+      return "The call did not go through. The operator ended it."
+    }
+    return "Call ended"
+  }
   const elapsed = formatCallDuration(call.answered_at_ms ?? call.started_at_ms, nowMs)
   if (call.handler.kind === "agent") return `Agent on call · ${elapsed}`
   if (call.handler.kind === "message_taker") return `Taking a message · ${elapsed}`

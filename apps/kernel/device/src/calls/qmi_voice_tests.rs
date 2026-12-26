@@ -1764,3 +1764,206 @@ async fn row_1904_a_connected_call_is_hung_up_while_the_phone_service_is_slow() 
     assert!(hung_up.exists(), "the connected call is hung up");
     assert!(service.active_calls().is_empty(), "the audio is given back");
 }
+
+#[test]
+fn row_2542_parse_all_call_status_indication_preserves_call_end_reason_tlv() {
+    use super::qmi_voice::{
+        parse_all_call_status_indication, QmiVoiceCallEndReason, QmiVoiceCallState,
+        QmiVoiceDirection, QMI_VOICE_MSG_ALL_CALL_STATUS_IND,
+        QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_END_REASON, QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_INFO,
+        QMI_VOICE_TLV_ALL_CALL_STATUS_REMOTE_PARTY_NUMBER,
+    };
+
+    let build_ind = |tlvs: &[(u8, &[u8])]| -> Vec<u8> {
+        let mut body = Vec::new();
+        for (tag, val) in tlvs {
+            body.push(*tag);
+            body.extend_from_slice(&(val.len() as u16).to_le_bytes());
+            body.extend_from_slice(val);
+        }
+        let mut pkt = Vec::with_capacity(7 + body.len());
+        pkt.push(0x04); // QMI Indication
+        pkt.extend_from_slice(&0u16.to_le_bytes());
+        pkt.extend_from_slice(&QMI_VOICE_MSG_ALL_CALL_STATUS_IND.to_le_bytes());
+        pkt.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        pkt.extend_from_slice(&body);
+        pkt
+    };
+
+    // Call id 2, state=End (0x09), call_type=0x00, direction=MO (0x01), mode=0x02, mpty=0, als=0
+    let call_info = [1u8, 2, 0x09, 0x00, 0x01, 0x02, 0x00, 0x00];
+    let num = b"+358401234567";
+    let mut remote_num = vec![1u8, 2, 0x00, num.len() as u8];
+    remote_num.extend_from_slice(num);
+    // TLV 0x14: count=1, call_id=2, reason=NO_FUNDS (105 = 0x0069 LE)
+    let mut end_reason_tlv = vec![1u8, 2];
+    end_reason_tlv.extend_from_slice(&QmiVoiceCallEndReason::NO_FUNDS.code().to_le_bytes());
+
+    let pkt = build_ind(&[
+        (QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_INFO, &call_info),
+        (
+            QMI_VOICE_TLV_ALL_CALL_STATUS_REMOTE_PARTY_NUMBER,
+            &remote_num,
+        ),
+        (
+            QMI_VOICE_TLV_ALL_CALL_STATUS_CALL_END_REASON,
+            &end_reason_tlv,
+        ),
+    ]);
+    let parsed = parse_all_call_status_indication(&pkt).expect("valid ALL_CALL_STATUS_IND");
+    assert_eq!(parsed.calls.len(), 1);
+    assert_eq!(parsed.calls[0].id, 2);
+    assert_eq!(parsed.calls[0].state, QmiVoiceCallState::End);
+    assert_eq!(parsed.calls[0].direction, QmiVoiceDirection::Mo);
+    assert_eq!(parsed.calls[0].number.as_deref(), Some("+358401234567"));
+    assert_eq!(
+        parsed.calls[0].end_reason,
+        Some(QmiVoiceCallEndReason::NO_FUNDS)
+    );
+    assert_eq!(
+        parsed.end_reasons,
+        vec![(2, QmiVoiceCallEndReason::NO_FUNDS)]
+    );
+
+    assert!(QmiVoiceCallEndReason::NO_FUNDS.is_operator_or_network_failure());
+    assert!(QmiVoiceCallEndReason::OPERATOR_DETERMINED_BARRING.is_operator_or_network_failure());
+    assert!(QmiVoiceCallEndReason::CALL_BARRED.is_operator_or_network_failure());
+    assert!(QmiVoiceCallEndReason::USER_BUSY.is_operator_or_network_failure());
+    assert!(QmiVoiceCallEndReason::CALL_REJECTED.is_operator_or_network_failure());
+    assert!(QmiVoiceCallEndReason::NETWORK_END.is_operator_or_network_failure());
+
+    assert!(QmiVoiceCallEndReason::NO_USER_RESPONDING.is_no_answer());
+    assert!(QmiVoiceCallEndReason::USER_ALERTING_NO_ANSWER.is_no_answer());
+    assert!(!QmiVoiceCallEndReason::NO_USER_RESPONDING.is_operator_or_network_failure());
+    assert!(!QmiVoiceCallEndReason::NORMAL_CALL_CLEARING.is_operator_or_network_failure());
+}
+
+#[tokio::test]
+async fn row_2542_qmi_listener_rearms_when_late_modem_becomes_available() {
+    use super::modem::ModemCallState;
+    use super::qmi_voice::{
+        follow_qmi_voice_with_rearm, QmiCallEndRecord, QmiListenerOutcome, QmiVoiceCallEndReason,
+        QmiVoiceDirection,
+    };
+    use super::watcher::{ModemCallStateChanged, ModemCallStateReason};
+    use crate::local::CallModemState;
+
+    let dir = TestTempDir::new("qmi-late-modem-rearm");
+    let service = CallService::with_test_modem(dir.path().to_path_buf());
+    let (modem, _bridge) = service.test_parts();
+
+    // Startup before the modem / voice endpoint is registered.
+    modem.simulate_unanswered_lists(1);
+    assert_eq!(service.watch_modem().await, CallModemState::NoModem);
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let first_attempt_done = Arc::new(tokio::sync::Notify::new());
+    let second_attempt_delivered = Arc::new(tokio::sync::Notify::new());
+
+    let svc = service.clone();
+    let attempts_task = attempts.clone();
+    let first_done = first_attempt_done.clone();
+    let second_done = second_attempt_delivered.clone();
+    let listener = tokio::spawn(async move {
+        follow_qmi_voice_with_rearm(svc.modem_ready(), move || {
+            let attempt = attempts_task.fetch_add(1, Ordering::SeqCst) + 1;
+            let svc_run = svc.clone();
+            let first = first_done.clone();
+            let second = second_done.clone();
+            async move {
+                if attempt == 1 {
+                    // Voice endpoint not registered yet at kernel startup.
+                    first.notify_one();
+                    return QmiListenerOutcome::RetryOnModemAvailable;
+                }
+                // After modem recovery, QMI listener discovers the voice service and receives NO_FUNDS.
+                svc_run.record_qmi_call_end_reason(QmiCallEndRecord {
+                    qmi_call_id: 4,
+                    direction: QmiVoiceDirection::Mo,
+                    number: Some("+358405551234".into()),
+                    end_reason: QmiVoiceCallEndReason::NO_FUNDS,
+                    observed_at_ms: crate::session::unix_epoch_ms(),
+                });
+                second.notify_one();
+                std::future::pending::<QmiListenerOutcome>().await
+            }
+        })
+        .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), first_attempt_done.notified())
+        .await
+        .expect("initial QMI discovery attempted");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "must wait for modem availability instead of spinning"
+    );
+
+    // Late modem appears and ModemManager recovery discovers it.
+    assert!(matches!(
+        service.watch_modem().await,
+        CallModemState::Watching { .. }
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), second_attempt_delivered.notified())
+        .await
+        .expect("QMI listener must re-arm when modem becomes available");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // Verify a subsequent ringing outgoing call ended with generic MM `terminated` uses the QMI NO_FUNDS reason.
+    let placed = service
+        .place(
+            "+358405551234",
+            CallActor::Person {
+                client: "phone".into(),
+            },
+        )
+        .await
+        .expect("place call");
+    let (_, modem_call_id) = service.modem_identity(&placed.call_id).expect("identity");
+    modem
+        .set_call_state("0", &modem_call_id, ModemCallState::RingingOut)
+        .unwrap();
+    let ringing = service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(ringing.len(), 1);
+    assert_eq!(ringing[0].state, CallState::RingingOut);
+    service.record_modem_state_changed(ModemCallStateChanged {
+        call_id: modem_call_id.clone(),
+        old_state: Some(ModemCallState::RingingOut),
+        new_state: ModemCallState::Terminated,
+        reason: ModemCallStateReason::Terminated,
+    });
+    modem.remote_hangup("0", &modem_call_id).unwrap();
+    let ended = service.reconcile(12 * 60).await.unwrap();
+    listener.abort();
+
+    assert_eq!(ended.len(), 1);
+    assert_eq!(
+        ended[0].state,
+        CallState::Ended {
+            reason: CallEndReason::Dropped
+        }
+    );
+}
+
+#[tokio::test]
+async fn row_2542_qmi_listener_stops_without_spinning_when_qrtr_unsupported() {
+    use super::qmi_voice::{follow_qmi_voice_with_rearm, QmiListenerOutcome};
+
+    let (tx, rx) = tokio::sync::watch::channel(0u64);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_task = attempts.clone();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        follow_qmi_voice_with_rearm(rx, move || {
+            attempts_task.fetch_add(1, Ordering::SeqCst);
+            async { QmiListenerOutcome::Unsupported }
+        }),
+    )
+    .await
+    .expect("unsupported QRTR must exit immediately without waiting");
+    let _ = tx.send(1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}

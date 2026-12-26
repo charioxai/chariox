@@ -1508,3 +1508,116 @@ async fn row_1289_generic_decline_refuses_externally_answered_call_before_and_be
         ModemCallState::Active
     );
 }
+
+#[tokio::test]
+async fn row_2542_outgoing_call_ended_by_operator_before_answer_maps_to_dropped_and_preserves_cause(
+) {
+    use super::qmi_voice::{QmiCallEndRecord, QmiVoiceCallEndReason, QmiVoiceDirection};
+    use super::watcher::{ModemCallStateChanged, ModemCallStateReason};
+
+    // 1. Outgoing call terminated while Dialing (never reached RingingOut) with ModemManager
+    //    StateChanged reason `refused-or-busy` — even if ModemManager deletes the call object
+    //    before mmcli reads it, CallEndReason is Dropped (not RemoteEnded).
+    let phone = Phone::new("calls-2542-operator-dialing").await;
+    let placed_snapshot = phone
+        .service
+        .place("+358401234567", person("phone"))
+        .await
+        .unwrap();
+    let (_, modem_call_id) = phone
+        .service
+        .modem_identity(&placed_snapshot.call_id)
+        .expect("modem identity");
+    assert_eq!(placed_snapshot.state, CallState::Dialing);
+
+    phone
+        .service
+        .record_modem_state_changed(ModemCallStateChanged {
+            call_id: modem_call_id.clone(),
+            old_state: Some(ModemCallState::Dialing),
+            new_state: ModemCallState::Terminated,
+            reason: ModemCallStateReason::RefusedOrBusy,
+        });
+    phone.modem.remote_hangup("0", &modem_call_id).unwrap();
+    phone.modem.delete_call("0", &modem_call_id).await.unwrap();
+
+    let ended = phone.service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(
+        ended[0].state,
+        CallState::Ended {
+            reason: CallEndReason::Dropped
+        }
+    );
+    assert!(ended[0].answered_at_ms.is_none());
+
+    // 2. Outgoing call terminated during RingingOut with QMI NO_FUNDS (105) -> Dropped.
+    let snap2 = phone
+        .service
+        .place("+358409998877", person("phone"))
+        .await
+        .unwrap();
+    let (_, modem_call_id2) = phone
+        .service
+        .modem_identity(&snap2.call_id)
+        .expect("modem identity");
+    phone
+        .service
+        .record_modem_state_changed(ModemCallStateChanged {
+            call_id: modem_call_id2.clone(),
+            old_state: Some(ModemCallState::RingingOut),
+            new_state: ModemCallState::Terminated,
+            reason: ModemCallStateReason::Terminated,
+        });
+    phone.service.record_qmi_call_end_reason(QmiCallEndRecord {
+        qmi_call_id: 2,
+        direction: QmiVoiceDirection::Mo,
+        number: Some("+358409998877".into()),
+        end_reason: QmiVoiceCallEndReason::NO_FUNDS,
+        observed_at_ms: crate::session::unix_epoch_ms(),
+    });
+    phone.modem.remote_hangup("0", &modem_call_id2).unwrap();
+    let ended2 = phone.service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(ended2.len(), 1);
+    assert_eq!(
+        ended2[0].state,
+        CallState::Ended {
+            reason: CallEndReason::Dropped
+        }
+    );
+
+    // 3. Outgoing call that reached RingingOut and ended with QMI NO_USER_RESPONDING -> RemoteEnded (no answer).
+    let snap3 = phone
+        .service
+        .place("+358401112233", person("phone"))
+        .await
+        .unwrap();
+    let (_, modem_call_id3) = phone
+        .service
+        .modem_identity(&snap3.call_id)
+        .expect("modem identity");
+    phone
+        .service
+        .record_modem_state_changed(ModemCallStateChanged {
+            call_id: modem_call_id3.clone(),
+            old_state: Some(ModemCallState::RingingOut),
+            new_state: ModemCallState::Terminated,
+            reason: ModemCallStateReason::Terminated,
+        });
+    phone.service.record_qmi_call_end_reason(QmiCallEndRecord {
+        qmi_call_id: 3,
+        direction: QmiVoiceDirection::Mo,
+        number: Some("+358401112233".into()),
+        end_reason: QmiVoiceCallEndReason::NO_USER_RESPONDING,
+        observed_at_ms: crate::session::unix_epoch_ms(),
+    });
+    phone.modem.remote_hangup("0", &modem_call_id3).unwrap();
+    let ended3 = phone.service.reconcile(12 * 60).await.unwrap();
+    assert_eq!(ended3.len(), 1);
+    assert_eq!(
+        ended3[0].state,
+        CallState::Ended {
+            reason: CallEndReason::RemoteEnded
+        }
+    );
+}

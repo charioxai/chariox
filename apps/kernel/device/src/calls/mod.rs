@@ -201,6 +201,10 @@ struct CallServiceState {
     /// New modem calls that got no card because an answer ran and they might be its call listed again. Looked at once
     /// more when the answer is over.
     held_back: BTreeMap<(String, String), ModemCall>,
+    /// Latest `ModemManager1.Call.StateChanged` reason per ModemManager call id, kept across fast `CallDeleted` bursts (row 2542).
+    modem_state_changes: BTreeMap<String, watcher::ModemCallStateChanged>,
+    /// Recent QMI `QMI_VOICE_ALL_CALL_STATUS_IND` call end reasons from baseband QRTR (row 2542).
+    qmi_end_reasons: std::collections::VecDeque<qmi_voice::QmiCallEndRecord>,
 }
 
 /// A ringing call whose card is not up yet, until this is dropped.
@@ -262,6 +266,9 @@ pub struct CallService {
     decline_timeout: std::time::Duration,
     /// Each search for the voice modem, and whether it got no list of modems.
     modem_searches: tokio::sync::watch::Sender<bool>,
+    /// Incremented whenever `watch_modem` discovers or recovers a voice-capable modem, so late-starting
+    /// baseband listeners (e.g. QMI voice indications) re-arm without spinning.
+    modem_ready: tokio::sync::watch::Sender<u64>,
     /// The waits between the attempts to end a call that was perhaps accepted, and one attempt at a time.
     unaccepted_retry_delays: &'static [std::time::Duration],
     ending_unaccepted: tokio::sync::Mutex<()>,
@@ -619,6 +626,8 @@ impl CallService {
                 modem_ended: BTreeSet::new(),
                 kernel_ended: BTreeSet::new(),
                 held_back: BTreeMap::new(),
+                modem_state_changes: BTreeMap::new(),
+                qmi_end_reasons: std::collections::VecDeque::new(),
             }),
             changes: Default::default(),
             raising_cards: tokio::sync::watch::Sender::new(0),
@@ -647,6 +656,7 @@ impl CallService {
             decline_retry_delays: TEST_DECLINE_RETRY_DELAYS,
             decline_timeout: DEFAULT_DECLINE_TIMEOUT,
             modem_searches: tokio::sync::watch::Sender::new(false),
+            modem_ready: tokio::sync::watch::Sender::new(0),
             unaccepted_retry_delays: UNACCEPTED_RETRY_DELAYS,
             ending_unaccepted: tokio::sync::Mutex::new(()),
             reconciling: tokio::sync::Mutex::new(()),
