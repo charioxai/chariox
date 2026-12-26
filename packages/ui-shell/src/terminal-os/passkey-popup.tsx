@@ -84,7 +84,7 @@ export const PasskeyPopup = memo(function PasskeyPopup({ state, machineName }: {
     // An approved install that did not start is told once, with the reason, and then it is the owner's to dismiss.
     const dismiss = () => hub?.dismissInstallFailure(failure.requestId)
     return (
-      <Overlay key={failure.requestId} label={failure.heading} className="app-popup short-sheet" layer="app-popup-layer passkey-popup-layer" onClose={dismiss}>
+      <Overlay key={failure.requestId} label={failure.heading} className="app-popup short-sheet" layer="app-popup-layer passkey-popup-layer" dismissible={false} onClose={dismiss}>
         <div data-app-install-failure={failure.requestId}>
           <div className="app-popup-body">
             <p className="interaction-message" role="alert">{failure.reason}</p>
@@ -221,6 +221,7 @@ const PasskeyPopupActive = memo(function PasskeyPopupActive({
           entry.origin as KernelId,
           entry.prompt,
           providerId ? (link, installationId) => bindInstalledAppVoiceProvider(link, installationId, providerId) : undefined,
+          installDisplayName || undefined,
         )
       }
     } catch (failure) { setError({ key: entry.key, text: refusalText(failure) }) } finally { answering.current = false; setPending(false) }

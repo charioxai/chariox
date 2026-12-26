@@ -14,6 +14,7 @@ import {
 } from "@chariox/terminal-domain/app-store"
 import { appInstallFailureReason } from "@chariox/terminal-domain/passkeys/app-install-follow"
 import { reportBackgroundReadError } from "../ui-error.js"
+import { usePasskeyHub } from "../passkey-context.js"
 import { useOptionalDataStore } from "./data-context.js"
 import { useAction } from "./use-action.js"
 import { useOptionalResource } from "./use-resource.js"
@@ -131,6 +132,7 @@ export function useAppStore(
   selectedAppId: string | null,
 ) {
   const dataStore = useOptionalDataStore()
+  const passkeyHub = usePasskeyHub()
   const catalogView = useOptionalResource(storeCatalogResource, kernelId, undefined)
   const detailParams = useMemo(() => ({ appId: selectedAppId ?? "" }), [selectedAppId])
   const detailView = useOptionalResource(
@@ -171,6 +173,8 @@ export function useAppStore(
   const followed = useRef<Map<string, StoreInstallTracker>>(new Map())
   /** This page's own install requests that the kernel has not answered yet. */
   const asking = useRef<Set<string>>(new Set())
+  /** Active claims on PasskeyHub suppressing duplicate failure sheets while Store shows failures inline. */
+  const claimedFailures = useRef<Map<string, () => void>>(new Map())
   const lastDesktopSigByKernel = useRef<Map<KernelId, string>>(new Map())
 
   const currentScope = `${kernelId ?? ""}\u0000${selectedAppId ?? ""}`
@@ -285,10 +289,29 @@ export function useAppStore(
     }
   }, [kernelId, desktopAppsSig, selectedAppId, loadCatalog, loadDetail])
 
+  const claimInstallFailure = useCallback((targetKernelId: KernelId, requestId: string) => {
+    if (!passkeyHub?.claimInstallFailure || claimedFailures.current.has(requestId)) return
+    claimedFailures.current.set(requestId, passkeyHub.claimInstallFailure(targetKernelId, requestId))
+  }, [passkeyHub])
+
+  const releaseInstallFailureClaim = useCallback((requestId: string) => {
+    const release = claimedFailures.current.get(requestId)
+    if (!release) return
+    claimedFailures.current.delete(requestId)
+    release()
+  }, [])
+
+  const releaseAllInstallFailureClaims = useCallback(() => {
+    for (const release of claimedFailures.current.values()) release()
+    claimedFailures.current.clear()
+  }, [])
+
   const showInstallError = useCallback((tracker: StoreInstallTracker, message: string) => {
     if (activeKernelRef.current !== tracker.kernelId) return
+    passkeyHub?.acknowledgeInstallFailure?.(tracker.kernelId, tracker.requestId)
+    releaseInstallFailureClaim(tracker.requestId)
     setActionErrorByScope({ scope: `${tracker.kernelId}\u0000${activeAppRef.current ?? ""}`, appId: tracker.appId, message })
-  }, [])
+  }, [passkeyHub, releaseInstallFailureClaim])
 
   const endInstall = useCallback((requestId: string): StoreInstallTracker | null => {
     const tracker = followed.current.get(requestId) ?? null
@@ -337,6 +360,7 @@ export function useAppStore(
           appId: install.appId, kernelId: targetKernelId, requestId: install.requestId,
           label: stepLabels[install.step], fraction: storeInstallFraction(install),
         })
+        claimInstallFailure(targetKernelId, install.requestId)
       }
       // The kernel no longer knows it (it restarted): the Store's own state says what happened.
       const lost = [...followed.current.values()].filter(tracker =>
@@ -351,14 +375,18 @@ export function useAppStore(
       for (const install of ended) {
         const tracker = endInstall(install.requestId)
         if (tracker && install.step === "failed") showInstallError(tracker, installFailureMessage(install.failure))
+        else releaseInstallFailureClaim(install.requestId)
       }
-      for (const tracker of lost) endInstall(tracker.requestId)
+      for (const tracker of lost) {
+        endInstall(tracker.requestId)
+        releaseInstallFailureClaim(tracker.requestId)
+      }
       if (!isCurrent()) return
       const waiting = [...followed.current.values()].some(tracker => tracker.kernelId === targetKernelId)
       if (waiting) followTimer.current = setTimeout(() => void read(), moving || asking.current.size > 0 ? progressReadMs : waitingReadMs)
     }
     void read()
-  }, [navigator, loadCatalog, loadDetail, endInstall, showInstallError])
+  }, [navigator, loadCatalog, loadDetail, endInstall, showInstallError, claimInstallFailure, releaseInstallFailureClaim])
 
   // An install that already runs on this machine (this page was reloaded, or another one started it) shows its ring.
   useEffect(() => {
@@ -367,8 +395,9 @@ export function useAppStore(
     return () => {
       followRun.current += 1
       if (followTimer.current) clearTimeout(followTimer.current)
+      releaseAllInstallFailureClaims()
     }
-  }, [kernelId, followInstalls])
+  }, [kernelId, followInstalls, releaseAllInstallFailureClaims])
 
   const installing = installs.length > 0
 
@@ -379,6 +408,7 @@ export function useAppStore(
     const tracker: StoreInstallTracker = { appId: app.appId, kernelId: targetKernelId, requestId, label: "Installing…", fraction: null }
     followed.current.set(requestId, tracker)
     asking.current.add(requestId)
+    claimInstallFailure(targetKernelId, requestId)
     setInstalls([tracker])
     setActionErrorByScope(null)
     const asked = installStoreApp(req => navigator.requestKernel(targetKernelId, req), {

@@ -24,9 +24,13 @@ export interface PasskeyHub {
   /** App installs that failed after the owner approved them. */
   readonly installFailures: Store<readonly AppInstallFailure[]>
   /** Follows an App install this client approved to its end on the kernel that asked, then runs the optional post-install step the owner named on the card; a failure joins `installFailures`. */
-  followInstall(kernelId: KernelId, prompt: PasskeyPrompt, afterInstall?: AfterAppInstall): void
+  followInstall(kernelId: KernelId, prompt: PasskeyPrompt, afterInstall?: AfterAppInstall, displayName?: string): void
   /** Runs one short-lived kernel query over a freshly opened link and closes it when done. */
   withKernelLink<T>(kernelId: KernelId, run: (link: KernelLink) => Promise<T>): Promise<T>
+  /** Claims inline display of an App install's failure while a surface (such as Store) is showing it, suppressing a duplicate popup until released. */
+  claimInstallFailure?(kernelId: KernelId, requestId: string): () => void
+  /** Marks an App install failure as already shown inline so a late poll does not raise a duplicate popup. */
+  acknowledgeInstallFailure?(kernelId: KernelId, requestId: string): void
   dismissInstallFailure(requestId: string): void
   /** Ends every read of an install that is still being followed; the page is going away. */
   close(): void
@@ -121,6 +125,7 @@ export function createPasskeyHub(deps: PasskeyHubDeps): PasskeyHub {
     })
   }
   const followedInstalls = new Set<() => void>()
+  const claimedInstallFailures = new Map<string, number>()
   function watchInstalls(entries: readonly PasskeyPopupEntry[]) {
     if (closed) return
     const present = new Set<string>()
@@ -140,6 +145,7 @@ export function createPasskeyHub(deps: PasskeyHubDeps): PasskeyHub {
     prompt: PasskeyPrompt,
     afterInstall?: AfterAppInstall,
     answeredHere = true,
+    displayName?: string,
   ) => {
     const install = prompt.appInstall
     if (!install) return
@@ -161,13 +167,17 @@ export function createPasskeyHub(deps: PasskeyHubDeps): PasskeyHub {
         link,
         key,
         install,
+        displayName,
         afterInstall,
         answeredHere,
         schedule,
         isEnded: () => ended,
         setCancelNext: cancel => { cancelNext = cancel },
         onFinish: finish,
-        onFailure: failure => installFailures.update(known => [...known, failure]),
+        onFailure: failure => {
+          if (claimedInstallFailures.has(failure.requestId)) return
+          installFailures.update(known => [...known, failure])
+        },
         onFailedCode: (requestId, code) => reportUiError("app-install", `${requestId} failed: ${code ?? "no reason"}`),
         toldFailures,
       })
@@ -176,10 +186,28 @@ export function createPasskeyHub(deps: PasskeyHubDeps): PasskeyHub {
   return {
     state,
     installFailures,
-    followInstall: (kernelId, prompt, afterInstall) => followInstall(kernelId, prompt, afterInstall),
+    followInstall: (kernelId, prompt, afterInstall, displayName) => followInstall(kernelId, prompt, afterInstall, true, displayName),
     async withKernelLink<T>(kernelId: KernelId, run: (link: KernelLink) => Promise<T>): Promise<T> {
       const link = deps.openLink(kernelId)
       try { return await run(link) } finally { void link.close().catch(() => undefined) }
+    },
+    claimInstallFailure(kernelId, requestId) {
+      const key = installKey(kernelId, requestId)
+      claimedInstallFailures.set(key, (claimedInstallFailures.get(key) ?? 0) + 1)
+      installFailures.update(known => known.filter(failure => failure.requestId !== key))
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        const next = (claimedInstallFailures.get(key) ?? 0) - 1
+        if (next <= 0) claimedInstallFailures.delete(key)
+        else claimedInstallFailures.set(key, next)
+      }
+    },
+    acknowledgeInstallFailure(kernelId, requestId) {
+      const key = installKey(kernelId, requestId)
+      toldFailures.add(key)
+      installFailures.update(known => known.filter(failure => failure.requestId !== key))
     },
     dismissInstallFailure: requestId => installFailures.update(known => known.filter(failure => failure.requestId !== requestId)),
     close: () => { closed = true; for (const stop of [...followedInstalls]) stop() },

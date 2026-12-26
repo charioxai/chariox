@@ -5,6 +5,7 @@
 // and runs any optional post-install hook (such as voice-provider binding) without putting
 // install-follow code or failure-reason prose in the cold initial bundle.
 import { appInstallFailureReason } from "./app-install-failure.js"
+import { appInstallDisplayName } from "./app-install.js"
 import type { KernelLink } from "../platform/kernel-link.js"
 import type { AppAccountBinding, AppInstallAccount, AppInstallOperation, AppInstallPrompt } from "./app-install.js"
 
@@ -96,6 +97,7 @@ export interface FollowAppInstallParams {
   readonly link: KernelLink
   readonly key: string
   readonly install: AppInstallPrompt
+  readonly displayName?: string | undefined
   readonly afterInstall?: AfterAppInstallStep | undefined
   readonly answeredHere: boolean
   readonly schedule: (run: () => void, delayMs: number) => () => void
@@ -123,7 +125,8 @@ export function runAppInstallFollow(params: FollowAppInstallParams): void {
     toldFailures,
   } = params
   const pollLimit = answeredHere ? installPollLimit : watchedInstallPollLimit
-  const heading = `${verb[install.operation]} ${String(install.review["appId"])}`
+  const displayName = appInstallDisplayName(install.review, params.displayName)
+  const heading = displayName ? `${verb[install.operation]} ${displayName}` : verb[install.operation]
   const addFailure = (requestId: string, reason: string) => onFailure({ requestId, heading, reason })
 
   const readRaised = async (installationId: string): Promise<RaiseRead | null> => {

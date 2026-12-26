@@ -1488,3 +1488,275 @@ test("row 1469: Store defaults to an online Store-enabled machine instead of an 
   assert.equal(shell.doc.querySelector("[data-store-machine-picker]")?.textContent?.trim(), "Studio")
   assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.todo']"), "catalog from Studio rendered cleanly")
 })
+
+test("row 2584 (phone): Store install failure shows inline error once without opening a duplicate bottom sheet", async t => {
+  const shell = await mount(t, { compact: true })
+  const original = shell.kernel.send.bind(shell.kernel)
+  let installReqId: string | null = null
+  let approved = false
+
+  shell.kernel.send = async <T,>(request: Parameters<typeof original>[0]): Promise<T> => {
+    if ("Store" in request) {
+      const action = (request.Store as { action?: string }).action
+      if (action === "list") {
+        return {
+          Store: {
+            result: {
+              kind: "listed",
+              store_url: "https://registry.example.test",
+              generated_at_ms: 1_800_000_000_000,
+              expires_at_ms: 1_802_592_000_000,
+              publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+              apps: [{
+                app_id: "com.chariox.todo",
+                display_name: "Todo",
+                summary: "Tasks and checklists",
+                category: "Productivity",
+                version: "2.3.1",
+                publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+                runtime_engine: "node",
+                icon_data_url: svg("#2563eb"),
+                status: "not_installed",
+              }],
+            },
+          },
+        } as T
+      }
+      if (action === "get") {
+        return {
+          Store: {
+            result: {
+              kind: "app",
+              store_url: "https://registry.example.test",
+              app: {
+                app_id: "com.chariox.todo",
+                display_name: "Todo",
+                summary: "Tasks and checklists",
+                description: "Organize tasks.",
+                category: "Productivity",
+                version: "2.3.1",
+                publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+                min_kernel_protocol: 1040,
+                required_features: ["node-v8"],
+                runtime_engine: "node",
+                package_bytes: 24576,
+                icon_data_url: svg("#2563eb"),
+                access_summary: ["Isolated App data stored on the chosen machine"],
+                status: "not_installed",
+              },
+            },
+          },
+        } as T
+      }
+      if (action === "install") {
+        installReqId = (request.Store as { request_id: string }).request_id
+        return {
+          Store: {
+            result: {
+              kind: "install_started",
+              operation: {
+                request_id: installReqId,
+                phase: "awaiting_approval",
+                installation_id: null,
+                generation: null,
+                package_digest: "sha256:00",
+                interaction_id: "int-todo-inline",
+                failure: null,
+              },
+            },
+          },
+        } as T
+      }
+      if (action === "progress") {
+        if (!installReqId) return progressAnswer(null) as T
+        return progressAnswer(approved
+          ? {
+            app_id: "com.chariox.todo",
+            request_id: installReqId,
+            step: "failed",
+            received_bytes: 24576,
+            total_bytes: 24576,
+            failure: "app_lifecycle_registration",
+          }
+          : {
+            app_id: "com.chariox.todo",
+            request_id: installReqId,
+            step: "awaiting_approval",
+            received_bytes: 24576,
+            total_bytes: 24576,
+            failure: null,
+          }) as T
+      }
+    }
+    if ("GetAppInstallOperation" in request) {
+      return {
+        AppInstallOperationStatus: {
+          operation: {
+            request_id: installReqId ?? "unknown",
+            phase: approved ? "failed" : "awaiting_approval",
+            installation_id: null,
+            generation: null,
+            package_digest: "sha256:00",
+            interaction_id: "int-todo-inline",
+            failure: approved ? "app_lifecycle_registration" : null,
+          },
+        },
+      } as T
+    }
+    if ("AnswerUserDomainInteraction" in request) {
+      const answer = request.AnswerUserDomainInteraction as { interaction_id: string }
+      approved = true
+      queueMicrotask(() => {
+        shell.kernel.emit({ event: "passkey_prompts_changed", prompts: [] } as never)
+      })
+      return { UserDomainInteractionAnswered: { interaction_id: answer.interaction_id } } as T
+    }
+    return original<T>(request)
+  }
+
+  await act(async () => { shell.kernel.setStatus(connected) })
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-desktop-builtin='store']"); i++) await settle()
+  await shell.click("[data-desktop-builtin='store']")
+  for (let i = 0; i < 80 && !shell.doc.querySelector("[data-store-card='com.chariox.todo']"); i++) await settle()
+
+  await shell.click("[data-store-card='com.chariox.todo']")
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-store-action='install']"); i++) await settle()
+  await shell.click("[data-store-action='install']")
+  for (let i = 0; i < 40 && !installReqId; i++) await settle()
+  assert.ok(installReqId, "Store sent install request")
+
+  await act(async () => {
+    shell.kernel.emit({
+      event: "passkey_prompts_changed",
+      prompts: [{
+        kind: "app_install",
+        session_id: "",
+        interaction_id: "int-todo-inline",
+        title: "Install App",
+        message: "Install this App with the declared capabilities?",
+        approve_choice_id: "approve",
+        refuse_choice_id: "decline",
+        requested_at_ms: Date.now(),
+        expires_at_ms: Number.MAX_SAFE_INTEGER,
+        app_install: {
+          request_id: installReqId,
+          operation: "install",
+          review: { appId: "com.chariox.todo", publisherName: "Chariox", version: "2.3.1" },
+        },
+      }],
+    } as never)
+  })
+  for (let i = 0; i < 60 && !shell.doc.querySelector("[data-passkey-prompt='int-todo-inline'] [data-passkey-popup-approve]"); i++) await settle()
+  assert.ok(shell.doc.querySelector("[data-passkey-prompt='int-todo-inline']"), "approval prompt rendered")
+
+  const approveInline = shell.doc.querySelector<HTMLButtonElement>("[data-passkey-prompt='int-todo-inline'] [data-passkey-popup-approve]")
+  assert.ok(approveInline && !approveInline.disabled, "approval button is enabled")
+  const formInline = shell.doc.querySelector<HTMLFormElement>("[data-passkey-prompt='int-todo-inline'] form.passkey-popup-form")!
+  await act(async () => { formInline.dispatchEvent(new shell.doc.defaultView!.Event("submit", { bubbles: true, cancelable: true })) })
+  for (let i = 0; i < 80 && !shell.doc.querySelector("[data-store-action-error]"); i++) await settle()
+  // Let PasskeyHub's own install-follow poll settle as well so a duplicate sheet would have appeared if unsuppressed.
+  for (let i = 0; i < 6; i++) await settle()
+
+  assert.equal(shell.doc.querySelectorAll("[data-store-action-error]").length, 1, "Store shows the install error inline once")
+  assert.equal(
+    shell.doc.querySelector("[data-store-action-error]")?.textContent,
+    "The App couldn't start reliably. Check for an updated version or contact the publisher.",
+  )
+  assert.equal(
+    shell.doc.querySelectorAll("[data-app-install-failure]").length,
+    0,
+    "PasskeyPopup must not open a duplicate failure bottom sheet while Store displays the failure inline",
+  )
+})
+
+test("row 2584 (phone): standalone install failure sheet uses the App's human name and OK without a Back button", async t => {
+  const shell = await mount(t, { compact: true })
+  const original = shell.kernel.send.bind(shell.kernel)
+  let approved = false
+  const reqId = "req-standalone-todo-fail"
+
+  shell.kernel.send = async <T,>(request: Parameters<typeof original>[0]): Promise<T> => {
+    if ("Store" in request && (request.Store as { action?: string }).action === "progress") {
+      return progressAnswer(approved
+        ? {
+          app_id: "com.chariox.todo",
+          request_id: reqId,
+          step: "failed",
+          received_bytes: 24576,
+          total_bytes: 24576,
+          failure: "app_lifecycle_registration",
+        }
+        : null) as T
+    }
+    if ("GetAppInstallOperation" in request) {
+      return {
+        AppInstallOperationStatus: {
+          operation: {
+            request_id: reqId,
+            phase: approved ? "failed" : "awaiting_approval",
+            installation_id: null,
+            generation: null,
+            package_digest: "sha256:00",
+            interaction_id: "int-todo-standalone",
+            failure: approved ? "app_lifecycle_registration" : null,
+          },
+        },
+      } as T
+    }
+    if ("AnswerUserDomainInteraction" in request) {
+      const answer = request.AnswerUserDomainInteraction as { interaction_id: string }
+      approved = true
+      queueMicrotask(() => {
+        shell.kernel.emit({ event: "passkey_prompts_changed", prompts: [] } as never)
+      })
+      return { UserDomainInteractionAnswered: { interaction_id: answer.interaction_id } } as T
+    }
+    return original<T>(request)
+  }
+
+  await act(async () => { shell.kernel.setStatus(connected) })
+  for (let i = 0; i < 40 && !shell.doc.querySelector("[data-desktop-builtin='store']"); i++) await settle()
+
+  await act(async () => {
+    shell.kernel.emit({
+      event: "passkey_prompts_changed",
+      prompts: [{
+        kind: "app_install",
+        session_id: "",
+        interaction_id: "int-todo-standalone",
+        title: "Install App",
+        message: "Install this App with the declared capabilities?",
+        approve_choice_id: "approve",
+        refuse_choice_id: "decline",
+        requested_at_ms: Date.now(),
+        expires_at_ms: Number.MAX_SAFE_INTEGER,
+        app_install: {
+          request_id: reqId,
+          operation: "install",
+          review: { appId: "com.chariox.todo", publisherName: "Chariox", version: "2.3.1" },
+        },
+      }],
+    } as never)
+  })
+  for (let i = 0; i < 60 && !shell.doc.querySelector("[data-passkey-prompt='int-todo-standalone'] [data-passkey-popup-approve]"); i++) await settle()
+  const approveStandalone = shell.doc.querySelector<HTMLButtonElement>("[data-passkey-prompt='int-todo-standalone'] [data-passkey-popup-approve]")
+  assert.ok(approveStandalone && !approveStandalone.disabled, "standalone approval button is enabled")
+  const formStandalone = shell.doc.querySelector<HTMLFormElement>("[data-passkey-prompt='int-todo-standalone'] form.passkey-popup-form")!
+  await act(async () => { formStandalone.dispatchEvent(new shell.doc.defaultView!.Event("submit", { bubbles: true, cancelable: true })) })
+
+  for (let i = 0; i < 80 && !shell.doc.querySelector("[data-app-install-failure]"); i++) await settle()
+  const sheet = shell.doc.querySelector<HTMLElement>("[data-app-install-failure]")
+  assert.ok(sheet, "standalone failure sheet opens when Store is not open")
+  const dialog = sheet!.closest<HTMLElement>("[role='dialog']")
+  assert.ok(dialog, "failure sheet sits in a dialog overlay")
+  assert.equal(dialog!.getAttribute("aria-label"), "Install Todo")
+  assert.equal(sheet!.querySelector(".passkey-popup-meta")?.textContent, "Install Todo")
+  assert.equal(sheet!.querySelector(".interaction-message")?.textContent, "The App couldn't start reliably. Check for an updated version or contact the publisher.")
+  assert.doesNotMatch(dialog!.textContent ?? "", /com\.chariox\.todo/, "raw package id must never appear in the failure sheet")
+  assert.equal(dialog!.querySelector("[data-sheet-back]"), null, "failure alert sheet must not show a Back header button")
+  assert.ok(sheet!.querySelector("[data-app-install-failure-ok]"), "failure alert sheet keeps its OK button")
+
+  await shell.click("[data-app-install-failure-ok]")
+  await settle()
+  assert.equal(shell.doc.querySelector("[data-app-install-failure]"), null, "clicking OK dismisses the failure sheet")
+})
