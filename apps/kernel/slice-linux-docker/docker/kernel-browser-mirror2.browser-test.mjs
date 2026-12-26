@@ -7964,3 +7964,166 @@ test("Row 1835: after a load that comes to nothing the page that stays stands wh
   assert.ok((await to(700)).ms < 1500); assert.ok(await stands(700));
   assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "a" }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#f').value"), "a");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
+
+test("Row 2532: agent foreground open/navigate grants one-document audible playback in a fresh Chrome profile while next page, background tab, decorative muted media, and popup stay silent", async () => {
+  // Build a valid 0.8s 440 Hz 16-bit mono PCM WAV in memory so Chrome decodes real audible sound.
+  const sampleRate = 8000, samples = Math.floor(sampleRate * 0.8), dataBytes = samples * 2;
+  const wav = Buffer.alloc(44 + dataBytes);
+  wav.write("RIFF", 0); wav.writeUInt32LE(36 + dataBytes, 4); wav.write("WAVE", 8);
+  wav.write("fmt ", 12); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24); wav.writeUInt32LE(sampleRate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write("data", 36); wav.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < samples; i++) wav.writeInt16LE(Math.round(Math.sin(2 * Math.PI * 440 * i / sampleRate) * 16000), 44 + i * 2);
+
+  const server = createServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/tone.wav") {
+      res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": wav.length, "Cache-Control": "no-store" });
+      res.end(wav);
+      return;
+    }
+    if (u.pathname === "/autoplay") {
+      res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><audio id="a" src="/tone.wav" autoplay loop></audio>`);
+      return;
+    }
+    if (u.pathname === "/muted-fallback") {
+      res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><audio id="a" src="/tone.wav" loop></audio><script>
+        const a = document.getElementById('a');
+        a.play().catch(() => { a.muted = true; a.play().catch(() => {}); });
+      </script>`);
+      return;
+    }
+    if (u.pathname === "/decorative-muted") {
+      res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><audio id="a" src="/tone.wav" autoplay muted loop></audio>`);
+      return;
+    }
+    if (u.pathname === "/popup-opener") {
+      const target = u.searchParams.get("target") || "";
+      res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><body style="margin:0"><button id="open-pop" style="position:fixed;left:0;top:0;width:240px;height:120px">Open</button><script>document.getElementById('open-pop').addEventListener('click', () => { window.open(${JSON.stringify(target)}, '_blank'); });</script></body>`);
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise(resolve => server.listen(0, "0.0.0.0", resolve));
+  const port = server.address().port;
+  const dir = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2532-autoplay-"));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2532-apps-"));
+  const host = new KernelBrowserHost(dir, { appStorageRoot: apps, chromium: new HostChromium(dir, { appStorageRoot: apps, environment: process.env }) });
+  const evalTab = async (tabId, expression) => {
+    const tab = host.tabs.get(tabId);
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    const r = await connection.send("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+    return r?.result?.value;
+  };
+  const readAudio = (tabId) => evalTab(tabId, `(() => {
+    const a = document.getElementById('a');
+    return a ? { paused: a.paused, muted: a.muted, defaultMuted: a.defaultMuted, currentTime: a.currentTime, active: Boolean(navigator.userActivation?.hasBeenActive) } : null;
+  })()`);
+  const waitAudio = async (tabId, predicate, ms = 4000) => {
+    const deadline = Date.now() + ms;
+    let last = null;
+    while (Date.now() < deadline) {
+      last = await readAudio(tabId);
+      if (last && predicate(last)) return last;
+      await settle(100);
+    }
+    return last;
+  };
+  const sampleOpusStream = async (tabId, generation, durationMs = 1200) => {
+    if (!host.tabGroups) return null;
+    const sub = await host.request({ op: "audio_subscribe", tab_id: tabId, generation });
+    let frames = 0, nonSilentFrames = 0, totalBytes = 0;
+    const deadline = Date.now() + durationMs;
+    try {
+      while (Date.now() < deadline) {
+        const batch = await host.request({ op: "audio_next", subscription_id: sub.subscription_id, wait_ms: Math.min(350, Math.max(50, deadline - Date.now())) });
+        for (const frame of batch.frames ?? []) {
+          const bytes = Buffer.from(frame.data_base64, "base64").byteLength;
+          frames++;
+          totalBytes += bytes;
+          if (bytes > 10) nonSilentFrames++;
+        }
+      }
+    } finally {
+      await host.request({ op: "audio_unsubscribe", subscription_id: sub.subscription_id }).catch(() => {});
+    }
+    return { frames, nonSilentFrames, totalBytes };
+  };
+  try {
+    // 1. Agent foreground open (_bring_to_front: true) starts audible immediately in a fresh profile.
+    const fg = await host.request({ op: "open", url: `http://127.0.0.1:${port}/autoplay`, focused_agent: true, _bring_to_front: true });
+    const fgState = await waitAudio(fg.tab_id, s => !s.paused && !s.muted && s.currentTime > 0);
+    assert.equal(fgState?.paused, false, `foreground _bring_to_front open must play: ${JSON.stringify(fgState)}`);
+    assert.equal(fgState?.muted, false, `foreground _bring_to_front open must be unmuted: ${JSON.stringify(fgState)}`);
+    assert.ok((fgState?.currentTime ?? 0) > 0, `foreground audio must advance: ${JSON.stringify(fgState)}`);
+    assert.equal(fgState?.active, true, "userActivation.hasBeenActive set for this requested document");
+    const fgStream = await sampleOpusStream(fg.tab_id, fg.generation, 1500);
+    if (fgStream) assert.ok(fgStream.nonSilentFrames >= 5, `Browser Opus stream must carry audible frames on foreground open: ${JSON.stringify(fgStream)}`);
+
+    // 2. Agent foreground navigate (_bring_to_front: true) to muted-fallback page recovers unmuted playback.
+    await host.request({ op: "navigate", tab_id: fg.tab_id, generation: fg.generation, url: `http://localhost:${port}/muted-fallback`, focused_agent: true, _bring_to_front: true });
+    const fbState = await waitAudio(fg.tab_id, s => !s.paused && !s.muted && s.currentTime > 0);
+    assert.equal(fbState?.paused, false, `foreground muted-fallback must play: ${JSON.stringify(fbState)}`);
+    assert.equal(fbState?.muted, false, `foreground muted-fallback must be unmuted: ${JSON.stringify(fbState)}`);
+    assert.ok((fbState?.currentTime ?? 0) > 0);
+    const fbStream = await sampleOpusStream(fg.tab_id, fg.generation, 1500);
+    if (fbStream) assert.ok(fbStream.nonSilentFrames >= 5, `Browser Opus stream must carry audible frames after muted-fallback recovery: ${JSON.stringify(fbStream)}`);
+
+    // 3. Permission ends at the next page: ordinary navigation without _bring_to_front stays blocked.
+    await host.request({ op: "navigate", tab_id: fg.tab_id, generation: fg.generation, url: `http://127.0.0.2:${port}/autoplay` });
+    await settle(600);
+    const nextState = await readAudio(fg.tab_id);
+    assert.equal(nextState?.paused, true, `next page without _bring_to_front must stay blocked by Chrome autoplay policy: ${JSON.stringify(nextState)}`);
+    assert.equal(nextState?.active, false, "next page must not inherit user activation");
+    const nextStream = await sampleOpusStream(fg.tab_id, fg.generation, 900);
+    if (nextStream) assert.equal(nextStream.nonSilentFrames, 0, `next page Browser Opus stream must stay silent: ${JSON.stringify(nextStream)}`);
+
+    // 4. Decorative muted media (<audio autoplay muted>) stays muted even with _bring_to_front: true.
+    await host.request({ op: "navigate", tab_id: fg.tab_id, generation: fg.generation, url: `http://127.0.0.1:${port}/decorative-muted`, focused_agent: true, _bring_to_front: true });
+    const decoState = await waitAudio(fg.tab_id, s => !s.paused && s.currentTime > 0);
+    assert.equal(decoState?.muted, true, `decorative muted media must remain muted: ${JSON.stringify(decoState)}`);
+    assert.equal(decoState?.defaultMuted, true);
+    const decoStream = await sampleOpusStream(fg.tab_id, fg.generation, 900);
+    if (decoStream) assert.equal(decoStream.nonSilentFrames, 0, `decorative muted media stream must stay silent: ${JSON.stringify(decoStream)}`);
+
+    // 5. Regular Room agent background open (no _bring_to_front) stays silent.
+    const bg = await host.request({ op: "open", url: `http://127.0.0.3:${port}/autoplay`, focused_agent: true });
+    await settle(600);
+    const bgState = await readAudio(bg.tab_id);
+    assert.equal(bgState?.paused, true, `background agent tab must stay silent: ${JSON.stringify(bgState)}`);
+    assert.equal(bgState?.active, false);
+    const bgStream = await sampleOpusStream(bg.tab_id, bg.generation, 900);
+    if (bgStream) assert.equal(bgStream.nonSilentFrames, 0, `background agent tab stream must stay silent: ${JSON.stringify(bgStream)}`);
+
+    // 6. Pop-up opened by a page stays silent (gets no playback grant).
+    await host.request({ op: "navigate", tab_id: fg.tab_id, generation: fg.generation, url: `http://127.0.0.1:${port}/popup-opener?target=${encodeURIComponent(`http://127.0.0.4:${port}/autoplay`)}` });
+    for (let i = 0; i < 50; i++) {
+      if (await evalTab(fg.tab_id, "document.readyState === 'complete' && !!document.getElementById('open-pop')")) break;
+      await settle(50);
+    }
+    const beforeIds = new Set(host.tabs.keys());
+    await host.request({ op: "input", tab_id: fg.tab_id, generation: fg.generation, input: { kind: "click", x: 100, y: 40 } });
+    let popTabId = null;
+    for (let i = 0; i < 40 && !popTabId; i++) {
+      const st = await host.request({ op: "state" });
+      for (const t of st.tabs ?? []) if (!beforeIds.has(t.tab_id)) { popTabId = t.tab_id; break; }
+      if (!popTabId) await settle(100);
+    }
+    assert.ok(popTabId, "popup tab opened");
+    await settle(600);
+    const popState = await readAudio(popTabId);
+    assert.equal(popState?.paused, true, `popup tab must stay silent: ${JSON.stringify(popState)}`);
+    assert.equal(popState?.active, false);
+    const popStream = await sampleOpusStream(popTabId, host.generation, 900);
+    if (popStream) assert.equal(popStream.nonSilentFrames, 0, `popup stream must stay silent: ${JSON.stringify(popStream)}`);
+  } finally {
+    await host.stop().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});
