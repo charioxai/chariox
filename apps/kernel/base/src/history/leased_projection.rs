@@ -55,6 +55,15 @@ pub struct ProjectedHistoryKeys {
     pub snapshot_key: String,
 }
 
+/// Cursor and projected-history key updates for one provider run, committed atomically
+/// alongside a recovered delivery payload so a power cut cannot advance cursors without
+/// persisting the delivery.
+pub struct LeasedProjectionCursorBatch {
+    pub projection_id: String,
+    pub cursor: LeasedProjectionCursor,
+    pub history_keys: Vec<ProjectedHistoryKeys>,
+}
+
 const LEASED_PROJECTION_HISTORY_SQL: &str = "SELECT committed_sequence, event_json FROM history_events
              WHERE session_id = ?1 AND agent_id = ?2 AND provider_run_id = ?3 AND committed_sequence > ?4
              UNION ALL
@@ -547,6 +556,64 @@ impl OperationalHistoryStore {
         transaction
             .commit()
             .map_err(|e| operational_history_error("commit leased projection cursor", e))
+    }
+
+    /// Atomically commits recovered leased projection cursor/key updates AND the retained
+    /// delivery payload in one SQLite transaction so power loss between them can never drop
+    /// a finished turn's answer.
+    pub fn commit_leased_projection_recovery(
+        &self,
+        leased_agent_id: &str,
+        delivery_json: &str,
+        cursor_batches: &[LeasedProjectionCursorBatch],
+    ) -> Result<(), DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        let mut encoded_cursors = Vec::with_capacity(cursor_batches.len());
+        for batch in cursor_batches {
+            let json = serde_json::to_string(&batch.cursor)
+                .map_err(|e| operational_history_error("encode leased projection cursor", e))?;
+            encoded_cursors.push((&batch.projection_id, json, &batch.history_keys));
+        }
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|e| operational_history_error("lock leased projection recovery", e))?;
+        let transaction = connection
+            .transaction()
+            .map_err(|e| operational_history_error("begin leased projection recovery", e))?;
+        for (projection_id, cursor_json, history_keys) in encoded_cursors {
+            for keys in history_keys {
+                transaction
+                    .execute(
+                        "UPDATE history_events SET leased_projection_stream_key = ?2, leased_projection_snapshot_key = ?3 WHERE event_id = ?1",
+                        params![keys.event_id, keys.stream_key, keys.snapshot_key],
+                    )
+                    .map_err(|e| operational_history_error("compact projected history keys", e))?;
+                transaction
+                    .execute(
+                        "DELETE FROM leased_projection_pending_keys WHERE key IN (?1, ?2)",
+                        params![keys.stream_key, keys.snapshot_key],
+                    )
+                    .map_err(|e| operational_history_error("retire pending projection keys", e))?;
+            }
+            transaction
+                .execute(
+                    "INSERT INTO leased_projection_cursors VALUES (?1, ?2) ON CONFLICT(projection_id) DO UPDATE SET cursor_json = excluded.cursor_json",
+                    params![projection_id, cursor_json],
+                )
+                .map_err(|e| operational_history_error("save leased projection cursor", e))?;
+        }
+        transaction
+            .execute(
+                "INSERT INTO leased_projection_deliveries (leased_agent_id, delivery_json)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(leased_agent_id) DO UPDATE SET delivery_json = excluded.delivery_json",
+                params![leased_agent_id, delivery_json],
+            )
+            .map_err(|e| operational_history_error("save leased projection delivery", e))?;
+        transaction
+            .commit()
+            .map_err(|e| operational_history_error("commit leased projection recovery", e))
     }
 }
 
