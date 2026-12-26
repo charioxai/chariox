@@ -631,6 +631,7 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
 .terminal-os .workflow-extension-copy { display: grid; min-width: 0; gap: var(--size-2); }
 .terminal-os .workflow-extension-copy > span { overflow: hidden; color: var(--ink); text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .workflow-extensions-loading { display: flex; align-items: center; gap: var(--size-7); margin: var(--size-12) 0; color: var(--muted); }
+.terminal-os .workflow-extensions-settings .workflow-settings-notice { white-space: normal; overflow-wrap: anywhere; }
 .terminal-os .workflow-extensions-settings [hidden] { display: none !important; }
 .terminal-os .workflow-inspector-text { display: grid; gap: var(--size-5); margin: var(--size-8) 0; color: var(--muted); }
 .terminal-os .workflow-inspector-check { display: flex; min-height: var(--size-28); align-items: center; gap: var(--size-6); color: var(--ink); }
