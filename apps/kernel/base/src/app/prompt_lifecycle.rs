@@ -873,13 +873,6 @@ impl DaemonApp {
             )
     }
 
-    pub fn serialize_remote_prompt_attachments(
-        &self,
-        attachments: &[PromptAttachment],
-    ) -> Result<Vec<RelayPromptAttachment>, DaemonError> {
-        serialize_remote_prompt_attachments(attachments)
-    }
-
     pub fn finalize_active_prompt_cancellation(
         &mut self,
         session_id: &str,

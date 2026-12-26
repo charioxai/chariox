@@ -1528,10 +1528,11 @@ mod tests {
             | crate::session::PromptSubmissionOutcome::Queued { prompt } => prompt,
         };
         assert!(app_prompt.attachments().is_empty());
-        assert!(app
-            .serialize_remote_prompt_attachments(app_prompt.attachments())
-            .unwrap()
-            .is_empty());
+        assert!(
+            crate::app::serialize_remote_prompt_attachments(app_prompt.attachments())
+                .unwrap()
+                .is_empty()
+        );
         assert!(!app_prompt.prompt().contains("does-not-exist-app-artifact"));
         assert_eq!(app_run.publication_invocation().unwrap().artifacts.len(), 3);
     }
