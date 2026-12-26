@@ -344,3 +344,33 @@ test("retiring a shared link keeps terminal needs-update and access-expired stat
   openExpired.retire(kernelId("k2"))
   assert.deepEqual(leaseExpired.status(), { state: "access-expired", issuer: "local" })
 })
+
+test("row 2162 target-not-connected failure or transport_closed immediately marks a shared link reconnecting until the kernel answers again", async t => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1100 }
+  let now = 10_000
+  const liveness = { quietMs: 16_000, answerMs: 1_250, tickMs: 250, now: () => now, every: () => () => {} }
+  const observed: string[] = []
+  const open = shareKernelLinks(() => link, liveness, (_id, status) => { if (status) observed.push(status.state) })
+  const lease = open(kernelId("k1"))
+  t.after(() => lease.close())
+  await settle()
+  observed.length = 0
+
+  link.answer = () => Promise.reject(new Error("relay transport `session.view.attach` failed: target daemon is not connected to relay (code=target_not_connected retryable=true)"))
+  await assert.rejects(lease.send({ AttachSessionView: { session_id: "r1" } }), /target_not_connected/)
+  assert.equal(lease.status().state, "reconnecting", "must not stay ready for quietMs once the relay reports target_not_connected")
+  assert.deepEqual(observed, ["reconnecting"])
+
+  link.answer = () => ({ ok: true })
+  now = 11_000
+  await lease.send({ GetDaemonHealth: null })
+  assert.equal(lease.status().state, "ready")
+  assert.deepEqual(observed, ["reconnecting", "ready"])
+
+  now = 12_000
+  link.emit({ event: "transport_closed", message: "target daemon disconnected from relay" } as never)
+  assert.equal(lease.status().state, "reconnecting", "inventory transport_closed with target-disconnected marks the link reconnecting at once")
+  link.emit({ event: "heartbeat" } as never)
+  assert.equal(lease.status().state, "ready", "first kernel heartbeat restores ready")
+})
