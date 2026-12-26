@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
@@ -199,8 +200,8 @@ impl KernelRuntimeState {
         .await
     }
 
-    /// The kernels of one computer share the name; this one's projection is refreshed here and
-    /// the others read it on their next check-in.
+    /// The chosen name belongs to this kernel; its projection is refreshed here without affecting
+    /// other kernels on the same computer.
     pub async fn set_machine_name(
         &self,
         name: Option<String>,

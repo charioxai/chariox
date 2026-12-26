@@ -264,3 +264,76 @@ test("row 1625: renaming a machine updates top bar, machine list, agents list, S
   })
   assertAllSurfacesShow("peer", "Pocket Server 2")
 })
+
+test("row 2436: two kernels on the same computer keep independent names across rename and reset, and show short kernel ids in machine lists", async t => {
+  const entries: KernelEntry[] = [
+    { kernelId: "kernel-aaaa1111" as KernelId, displayName: "ns3042610", machineId: "m-b3", machineName: "ns3042610", issuer: "cloud", presence: "online" },
+    { kernelId: "kernel-bbbb2222" as KernelId, displayName: "ns3042610-2", machineId: "m-b3", machineName: "ns3042610-2", issuer: "cloud", presence: "online" },
+    { kernelId: "kernel-cccc3333" as KernelId, displayName: "Studio", machineId: "m-solo", machineName: "Studio", issuer: "cloud", presence: "online" },
+  ]
+  const directory: KernelDirectory = {
+    list: async () => entries,
+    onChanged: () => () => {},
+  }
+  const links = new Map<string, FakeLink>()
+  const data = createDataStore({ principal: "owner", persistence: null })
+  const navigator = startNavigator({
+    directory,
+    data,
+    openKernelLink(id) {
+      const link = new FakeLink(id)
+      links.set(id, link)
+      return link
+    },
+  })
+  const hostEl = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(hostEl)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    hostEl.remove()
+    await navigator.close()
+  })
+
+  await settle()
+  for (const link of links.values()) link.setStatus({ state: "ready", protocol: 1103 })
+  await settle()
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <LiveRenameHarness navigator={navigator} selectedId={"kernel-aaaa1111" as KernelId} compact={false} promptOrigin={"kernel-aaaa1111" as KernelId} />
+      </DataProvider>,
+    )
+  })
+  await settle()
+
+  // Settings > Machines distinguishes the two kernels on m-b3 with their short kernel ids, while solo computer m-solo omits any extra tag.
+  const rowA = hostEl.querySelector('[data-surface="settings"] [data-settings-kernel="kernel-aaaa1111"]')!.textContent ?? ""
+  const rowB = hostEl.querySelector('[data-surface="settings"] [data-settings-kernel="kernel-bbbb2222"]')!.textContent ?? ""
+  const rowSolo = hostEl.querySelector('[data-surface="settings"] [data-settings-kernel="kernel-cccc3333"]')!.textContent ?? ""
+  assert.ok(rowA.includes("ns3042610") && rowA.includes("aaaa1111"), `rowA expected name + short id, got "${rowA}"`)
+  assert.ok(rowB.includes("ns3042610-2") && rowB.includes("bbbb2222"), `rowB expected name + short id, got "${rowB}"`)
+  assert.ok(rowSolo.includes("Studio") && !rowSolo.includes("cccc3333"), `solo row must not show extra id tag, got "${rowSolo}"`)
+
+  // Rename kernel-aaaa1111 -> asst-test-r2-kernel: only kernel-aaaa1111 changes; kernel-bbbb2222 keeps ns3042610-2.
+  await act(async () => {
+    links.get("kernel-aaaa1111")!.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-aaaa1111", machine_id: "m-b3", machine_alias: "asst-test-r2-kernel", os_machine_name: "ns3042610", machine_name_chosen: true },
+    })
+  })
+  assert.equal(hostEl.querySelector('[data-surface="machine-list"] [data-kernel-label="kernel-aaaa1111"]')?.textContent, "asst-test-r2-kernel")
+  assert.equal(hostEl.querySelector('[data-surface="machine-list"] [data-kernel-label="kernel-bbbb2222"]')?.textContent, "ns3042610-2")
+  assert.ok((hostEl.querySelector('[data-surface="settings"] [data-settings-kernel="kernel-aaaa1111"]')!.textContent ?? "").includes("asst-test-r2-kernel"))
+  assert.ok((hostEl.querySelector('[data-surface="settings"] [data-settings-kernel="kernel-bbbb2222"]')!.textContent ?? "").includes("ns3042610-2"))
+
+  // Reset kernel-aaaa1111 -> ns3042610: updates live without reload while kernel-bbbb2222 stays ns3042610-2.
+  await act(async () => {
+    links.get("kernel-aaaa1111")!.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-aaaa1111", machine_id: "m-b3", machine_alias: "ns3042610", os_machine_name: "ns3042610", machine_name_chosen: false },
+    })
+  })
+  assert.equal(hostEl.querySelector('[data-surface="machine-list"] [data-kernel-label="kernel-aaaa1111"]')?.textContent, "ns3042610")
+  assert.equal(hostEl.querySelector('[data-surface="machine-list"] [data-kernel-label="kernel-bbbb2222"]')?.textContent, "ns3042610-2")
+})

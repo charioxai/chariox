@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
@@ -172,6 +173,7 @@ pub struct DaemonConfig {
     pub daemon_id: String,
     pub host_machine_id: String,
     pub os_name: String,
+    pub chosen_machine_name: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
     pub machine_name_for_tests: Option<String>,
     /// Owns the state `for_tests` places on disk; the last clone to drop removes it.
@@ -243,10 +245,11 @@ impl DaemonConfig {
             .is_some_and(|profile| normalize_relay_url_for_match(&profile.relay_url) == relay_url)
     }
 
-    /// What this computer is called: the name the owner chose, else the OS's name. Both are
-    /// read live, so renaming the computer in the OS or in Chariox renames it on the next check-in.
+    /// What this kernel is called: the name the owner chose for this kernel, else the OS's name.
     pub fn machine_name(&self) -> Option<String> {
-        machine_name::chosen().or_else(|| self.os_machine_name())
+        self.chosen_machine_name
+            .clone()
+            .or_else(|| self.os_machine_name())
     }
 
     /// The OS's own name for this computer, kept apart from the chosen one so a client can
@@ -260,7 +263,7 @@ impl DaemonConfig {
     }
 
     pub fn machine_name_chosen(&self) -> bool {
-        machine_name::chosen().is_some()
+        self.chosen_machine_name.is_some()
     }
 
     pub fn apply_remote_relay_override(&mut self, relay_url: String, relay_token: String) {
@@ -324,6 +327,7 @@ impl DaemonConfig {
             daemon_id: daemon_id.clone(),
             host_machine_id: host_machine_id.into(),
             os_name: default_os_name(),
+            chosen_machine_name: None,
             #[cfg(any(test, feature = "test-support"))]
             machine_name_for_tests: None,
             test_state_root: None,

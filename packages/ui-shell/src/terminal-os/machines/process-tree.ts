@@ -4,7 +4,7 @@ import { connectivityLabel, kernelRemovable, type KernelConnectivity, type Kerne
 import { kernelTooOldForUiSurface } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 import type { ExecSummary } from "@chariox/kernel-client/run-command"
 import type { DiskUsageEntry, RoomDiskUsage } from "./disk-usage.js"
-import { kernelLastSeenText } from "../../ui/kernel-removal-copy.js"
+import { kernelLastSeenText, shortKernelId } from "../../ui/kernel-removal-copy.js"
 import { processRowFreshMs, type HealthProcess } from "../health/process-feed.js"
 import { remoteProcessSections } from "./remote-process-tree.js"
 
@@ -153,10 +153,16 @@ export function machineTree(outline: readonly OutlineKernel[], kernels: KernelsS
     group.push(node)
   }
   return order.sort([...machines].map(([id, children]): MachineNode => {
-    const first = children[0], kernel = first ? outlineByNodeId.get(first.id) : undefined
+    const orderedChildren = order.sort(children)
+    const taggedChildren = orderedChildren.length > 1
+      ? orderedChildren.map(child => child.kind === "kernel" && child.kernelId
+        ? { ...child, detail: [shortKernelId(child.kernelId), child.detail].filter(Boolean).join(" · ") }
+        : child)
+      : orderedChildren
+    const first = taggedChildren[0], kernel = first ? outlineByNodeId.get(first.id) : undefined
     // A machine is as reachable as its most reachable kernel.
-    const connectivity = (["connected", "reconnecting", "connecting"] as const).map(state => children.find(row => row.connectivity?.state === state)?.connectivity).find(found => found !== undefined) ?? first?.connectivity
-    return {id, kind: "machine", label: kernel?.machineName ?? kernel?.name ?? "Machine", connectivity, state: connectivity ? connectivityLabel(connectivity) : "—", disk: children.length ? totalDisk(children) : null, rows: children.length ? totalRows(children) : null, children: order.sort(children)}
+    const connectivity = (["connected", "reconnecting", "connecting"] as const).map(state => taggedChildren.find(row => row.connectivity?.state === state)?.connectivity).find(found => found !== undefined) ?? first?.connectivity
+    return {id, kind: "machine", label: kernel?.machineName ?? kernel?.name ?? "Machine", connectivity, state: connectivity ? connectivityLabel(connectivity) : "—", disk: taggedChildren.length ? totalDisk(taggedChildren) : null, rows: taggedChildren.length ? totalRows(taggedChildren) : null, children: taggedChildren}
   }))
 }
 

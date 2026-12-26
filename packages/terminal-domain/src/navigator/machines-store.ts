@@ -131,8 +131,11 @@ export function applyMachines(from: KernelId, payload: MachinesPayload, previous
       || (typeof machine.display_name === "string" && machine.display_name.trim())
       || ""
     if (!label) continue
-    names[machine.machine_id] = label
-    for (const kernel of machine.kernels ?? []) kernelNames.set(kernel.kernel_id as KernelId, label)
+    const machineKernels = machine.kernels ?? []
+    if (machineKernels.length <= 1) {
+      names[machine.machine_id] = label
+      for (const kernel of machineKernels) kernelNames.set(kernel.kernel_id as KernelId, label)
+    }
   }
   const previousNames = previous.phase === "known" ? previous.names : {}
   const previousKernelNames = previous.phase === "known" ? previous.kernelNames : new Map<KernelId, string>()

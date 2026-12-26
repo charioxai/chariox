@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 mod enrollment;
 pub mod joined_accounts;
 use crate::app::DaemonApp;
@@ -76,7 +79,7 @@ impl DaemonApp {
     }
 
     pub fn set_machine_name(&mut self, name: Option<&str>) -> Result<(), DaemonError> {
-        crate::config::DaemonConfig::set_chosen_machine_name(name)?;
+        self.config.set_chosen_machine_name(name)?;
         self.config_projection.update(self.config.clone());
         Ok(())
     }

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -239,28 +242,6 @@ pub fn default_state_dir() -> PathBuf {
     }
 
     env::temp_dir().join("chariox")
-}
-
-/// Where what every kernel of this computer shares for this OS user is kept, whichever
-/// `CHARIOX_HOME` a kernel runs in.
-pub fn machine_wide_config_dir() -> PathBuf {
-    #[cfg(windows)]
-    if let Some(program_data) = env::var_os("ProgramData").filter(|value| !value.is_empty()) {
-        return PathBuf::from(program_data).join("Chariox");
-    }
-    if let Some(config_dir) = env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-    {
-        return config_dir.join("chariox");
-    }
-    if let Some(home_dir) = env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-    {
-        return home_dir.join(".chariox");
-    }
-    env::temp_dir().join("chariox").join("config")
 }
 
 pub fn default_config_dir() -> PathBuf {

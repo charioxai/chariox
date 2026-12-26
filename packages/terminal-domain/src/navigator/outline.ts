@@ -30,6 +30,7 @@ export interface OutlineKernel {
   readonly name: string
   readonly shared?: true
   readonly stale?: true
+  readonly machineId?: string | null
   readonly machineName: string | null
   /** Hardware model (e.g. "OnePlus 6", "MacBook Pro") when reported; undefined/null when unknown. */
   readonly hardwareModel?: string | null
@@ -90,6 +91,7 @@ export function navigatorOutline(kernels: KernelsState, rooms: RoomsState, agent
       name: kernel.name,
       ...(kernel.shared ? { shared: true } : {}),
       ...(kernel.stale ? { stale: true } : {}),
+      ...(kernel.machineId ? { machineId: kernel.machineId } : {}),
       machineName: kernel.machineName,
       lastSeenAt: kernel.lastSeenAt,
       heartbeatAt: kernel.heartbeatAt,
