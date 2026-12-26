@@ -1521,3 +1521,79 @@ async fn row_1981_a_caller_waits_for_the_agent_only_while_no_answer_is_on_its_wa
         "nobody waits for the answer any more"
     );
 }
+
+#[tokio::test]
+async fn row_2265_agent_hang_up_busy_keeps_conversation_open_and_retry_ends_call() {
+    let phone = Phone::new("calls-agent-2265-busy").await;
+    let (call_id, _modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.until_quiet(&conversation).await;
+
+    // Simulate Mute, Speaker, or another in-flight call action holding the call busy.
+    phone
+        .service
+        .begin_action(&call_id, |_| Ok(()))
+        .expect("concurrent call action holds busy");
+
+    let error = phone
+        .service
+        .agent_hang_up(&call_id, Some("Goodbye for now."), "Nobody took the call.")
+        .await
+        .err()
+        .expect("hang-up while another action runs must fail with call_busy");
+    assert!(
+        matches!(
+            &error,
+            DaemonError::RelayTransport {
+                code,
+                retryable: true,
+                ..
+            } if code == "call_busy"
+        ),
+        "expected retryable call_busy, got {error:?}"
+    );
+    assert_eq!(
+        conversation.ended(),
+        None,
+        "a busy hang-up refusal must not prematurely end the conversation"
+    );
+    assert!(
+        phone.service.open_call(&call_id).is_some(),
+        "call is still open while busy action runs"
+    );
+
+    // Concurrent action finishes; retrying hang-up without repeating farewell closes the call.
+    phone.service.finish_action(&call_id, None);
+    let outcome = phone
+        .service
+        .agent_hang_up(&call_id, None, "Nobody took the call.")
+        .await
+        .expect("retry after busy clears must hang up the call");
+    match outcome {
+        AgentHangUp::Ended(snapshot) => {
+            assert!(matches!(snapshot.state, CallState::Ended { .. }));
+            assert_eq!(
+                snapshot.audit.summary.as_deref(),
+                Some("Nobody took the call.")
+            );
+        }
+        AgentHangUp::AlreadyEnded => {
+            panic!("retry must hang up the still-open call, not claim AlreadyEnded")
+        }
+    }
+    assert!(
+        phone.service.open_call(&call_id).is_none(),
+        "call must no longer be open after busy retry"
+    );
+    assert_eq!(
+        phone
+            .voice
+            .spoken()
+            .iter()
+            .filter(|line| line.contains("Goodbye for now."))
+            .count(),
+        1,
+        "farewell must be spoken exactly once"
+    );
+}

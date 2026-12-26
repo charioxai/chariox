@@ -738,7 +738,7 @@ impl CallService {
     }
 
     /// Takes the call for a hang-up, which also goes through while a route change is under way.
-    fn begin_hangup(
+    pub(super) fn begin_hangup(
         &self,
         call_id: &str,
         ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,

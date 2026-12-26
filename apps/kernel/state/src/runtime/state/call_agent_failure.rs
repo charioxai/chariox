@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use super::call_tools::HandOver;
 use super::KernelRuntimeState;
-use crate::calls::agent_call::AgentConversation;
+use crate::calls::agent_call::{AgentConversation, ConversationEnd};
+use crate::error::DaemonError;
 use crate::provider::{RuntimeProviderRun, TurnOutcome, TurnOutcomeKind};
 use crate::runtime::person_inbox::PersonNotice;
 
@@ -17,6 +18,9 @@ const HOLD_EVERY: Duration = Duration::from_secs(8);
 /// The last words when nobody takes the call.
 pub const NOBODY_LINE: &str =
     "Sorry, nobody can take your call right now. Please call again later. Goodbye.";
+/// Row 2265: retry cadence and bound when a concurrent button press (`call_busy`) races hang-up.
+const FAILED_CALL_HANGUP_RETRY_DELAY: Duration = Duration::from_millis(50);
+const FAILED_CALL_HANGUP_MAX_RETRIES: usize = 200;
 
 /// Why the person is asked when the agent's turn ended before the call did (row 1981).
 const CALL_AGENT_LEFT: &str = "The call agent stopped before the call was over";
@@ -300,14 +304,7 @@ impl KernelRuntimeState {
         }
         let summary = format!("{cause}, and nobody took the call.");
         if let Err(error) = self
-            .end_agent_call(
-                &session,
-                agent_id,
-                call_id,
-                &conversation,
-                Some(NOBODY_LINE),
-                &summary,
-            )
+            .end_failed_agent_call(&session, agent_id, call_id, &conversation, &summary)
             .await
         {
             crate::logging::warn_with_fields(
@@ -316,6 +313,43 @@ impl KernelRuntimeState {
                 serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
             );
         }
+    }
+
+    /// Row 2265: if the person pressed Mute, Speaker, or another button in the same second,
+    /// `end_agent_call` can be refused once with retryable `call_busy`. Retry until the transient
+    /// action finishes without repeating goodbye, and stop immediately if the person took over.
+    async fn end_failed_agent_call(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        call_id: &str,
+        conversation: &AgentConversation,
+        summary: &str,
+    ) -> Result<(), DaemonError> {
+        let mut farewell = Some(NOBODY_LINE);
+        for attempt in 0..=FAILED_CALL_HANGUP_MAX_RETRIES {
+            match self
+                .end_agent_call(session, agent_id, call_id, conversation, farewell, summary)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if is_retryable_call_busy(&error)
+                        && attempt < FAILED_CALL_HANGUP_MAX_RETRIES =>
+                {
+                    farewell = None;
+                    if conversation.ended() == Some(ConversationEnd::PersonTookOver) {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(FAILED_CALL_HANGUP_RETRY_DELAY).await;
+                    if conversation.ended() == Some(ConversationEnd::PersonTookOver) {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("loop returns on the final attempt")
     }
 
     fn notify_call_agent_failed(
@@ -341,6 +375,19 @@ impl KernelRuntimeState {
             );
         }
     }
+}
+
+/// True when a call hang-up failed because a concurrent button action (e.g. Mute or Speaker)
+/// held the call briefly (`call_busy`, retryable).
+fn is_retryable_call_busy(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::RelayTransport {
+            code,
+            retryable: true,
+            ..
+        } if code == "call_busy"
+    )
 }
 
 /// True when a call-agent turn failure is transient (stall / stream drop / network / overload)
