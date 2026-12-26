@@ -215,13 +215,10 @@ pub use workspace::*;
 /// approvals and publisher enrollment) onto the main protocol line.
 /// Version 345 adds owner-scoped App worker control (status/start/stop/restart)
 /// and App automation list/configure/disable requests.
-/// Version 346 opens App views as managed Room Tabs (`OpenAppView`) and adds
-/// the room-controller `app_view` command.
+/// Version 346 added the room-controller `app_view` command.
 /// Version 347 adds owner-scoped `UninstallApp` at an expected generation.
 /// Version 348 adds `GetAppLogs` for the App's own `log.write` entries.
 /// Version 349 adds `BeginAppUpdate`, a local release replacement.
-/// Version 350 binds a foreground App to the focus agent: `AppViewOpened`
-/// gains `bound_agent_id`.
 /// Version 351 marks App view Tabs in the Room snapshot: `EnvironmentTab.app`
 /// with the installation and the reserved private conversation panel.
 /// Version 352 adds `CreateAgentWorkflow`: a visible one-node workflow for an
@@ -1019,4 +1016,5 @@ pub use workspace::*;
 /// Local 1110 (row 2507, relay peer unchanged): LockState.talk_to exposes the persisted target agent for this device's own unlocked screen so Home bar, Talk and double press keep the chosen assistant across kernel and page restarts.
 /// Local 1114 (row 2542, relay peer unchanged): `CallSnapshot` adds optional typed `end_cause` (`CallEndCause`: `busy`, `declined`, `busy_or_refused`, `no_answer`, `credit_or_barred`, `network`).
 /// Local 1115 (row 2409, relay peer 483): `RuntimeInteraction.file_request` and `RespondToInteractionRequest.files` let agents ask the person for files on a Question card.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1115;
+/// Local 1116 (row 2426, relay peer unchanged) removes the obsolete Room App Tab open request and reply.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1116;

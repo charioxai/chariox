@@ -28,9 +28,7 @@ impl KernelRuntimeState {
         request: &LocalDaemonRequest,
     ) -> Option<Result<LocalDaemonResponse, DaemonError>> {
         let owner = match request {
-            LocalDaemonRequest::OpenAppView(_)
-            | LocalDaemonRequest::SetAppViewPanel(_)
-            | LocalDaemonRequest::InspectAppView(_) => {
+            LocalDaemonRequest::SetAppViewPanel(_) | LocalDaemonRequest::InspectAppView(_) => {
                 match crate::runtime::app_control::owner(command) {
                     Ok(owner) => owner,
                     Err(code) => return Some(Ok(crate::runtime::app_control::failed(code))),
@@ -50,9 +48,6 @@ impl KernelRuntimeState {
                 }
                 self.inspect_app_view(owner, request).await
             }
-            LocalDaemonRequest::OpenAppView(_) => Err(open_error(
-                "Kernel-browser App Tabs have been removed; open the App natively.",
-            )),
             LocalDaemonRequest::SetAppViewPanel(_) => Ok(crate::runtime::app_control::failed(
                 AppRequestErrorCode::NotFound,
             )),

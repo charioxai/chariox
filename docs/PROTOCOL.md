@@ -3782,44 +3782,12 @@ Workflow trigger and deployment direction:
   workflow ownership. The kernel derives the owner; requests name only the
   installation and cannot supply an owner, generation or host path. Automation
   requests use the active release's verified catalog and need no running worker.
-- protocol 346 adds `OpenAppView {session_id, installation_id}`, which returns
-  `AppViewOpened {installation_id, target_id, origin}`. The view is a managed
-  Tab in the session's Room browser, so people and agents share one DOM and
-  profile. The kernel re-verifies the active release and serves only its signed
-  `ui/` files on a per-owner, per-installation `https://app.<label>.invalid`
-  origin through browser request interception. Each installation has a distinct
-  registrable domain beneath the reserved `.invalid` suffix: parent-domain
-  cookies and `document.domain` cannot cross installation boundaries. Upgrading
-  from the former shared parent origin closes legacy App Tabs; browser-local
-  storage from those origins is not migrated (kernel-owned App data is retained).
-  All other requests from the Tab
-  are blocked, a strict CSP applies, and popups are closed. The room-controller
-  relay command `app_view` (`open`, `calls`, `respond`) carries this between
-  the home and worker kernels. `window.chariox.call(tool, input)` runs the App's
-  own tool as the human owner through the same catalog validation and durable
-  path as agent tool calls; the kernel binds each call to the Tab's
-  installation, never to page-supplied identity. A view call runs as the view
-  owner whoever drives the Tab (a person or an agent in the shared Room): the
-  view is the owner's surface and there is no separate view privilege
-  (V-SDK-04); critical effects still require kernel human validation, which a
-  view click cannot supply. The App document's CSP includes
-  `sandbox allow-scripts allow-same-origin allow-forms` (no popups, top
-  navigation, downloads or modals), responses send `X-DNS-Prefetch-Control:
-  off`, and WebRTC constructors are removed before App code runs (an in-page
-  defense per document; a browser-level WebRTC policy is future work). Every new
-  controller CDP connection (whatever command caused it) drops the previous
-  connection's App Tabs and closes App-origin Tabs it does not own, before that
-  command lists any Tab (a slice restart's restored App windows are closed
-  before the Room start's reconcile, and one still closing drops out of it
-  instead of failing it). Each poll
-  reports the controller's open App targets; the kernel drops bindings for
-  closed Tabs registered before that poll and stops polling when none remain.
-  Each call also names the Tab's document (its top-level CDP loader) and each
-  poll reports every open Tab's current document: a call whose Tab closed,
-  reloaded or navigated is cancelled (the worker gets `cancel` and the call's
-  slot is freed), and the controller answers a call only in the document that
-  made it. These fields are optional; an older controller's calls end only with
-  their Tab. UI files are limited to 2 MiB per view.
+- Local protocol 1116 removes the Room browser App Tab open request and reply.
+  Use `OpenUserAppView {installation_id}` to open a view in the user domain.
+  `UserAppViewOpened {view, frontend}` identifies the instance by `view.view_id`.
+  Clients fetch the signed frontend through `ClientAppView`. Use
+  `ListUserAppViews` to find open instances and `CloseUserAppView {view_id}`
+  to close one. Opening a view needs no Room or agent.
 - protocol 347 adds `UninstallApp {installation_id, expected_generation}`,
   returning `AppInstallation` with no active release. A stale
   `expected_generation` returns `conflict` before any side effect. Otherwise the
@@ -3865,14 +3833,6 @@ Workflow trigger and deployment direction:
   worker is drained (the App may have acted), or one that finds no worker
   while the approved update is under way. A call whose worker was stopped at
   its memory limit fails with `APP_MEMORY_LIMIT`.
-- protocol 350: opening an App view foregrounds the App in its session and
-  binds it to the session's focus agent with the same `ExtensionGrant::App` an
-  explicit grant or an agent's self-grant creates (a direct user action, so no
-  separate approval, under YOLO or Ask). `AppViewOpened` gains
-  `bound_agent_id` (null with no focus agent or when the opener does not own
-  the App). A later focus change binds the new focus agent too; bindings are
-  additive grants. Uninstall revokes the App's grants from every agent, which
-  refreshes their runtime tool catalogs.
 - protocol 351: App view Tabs carry `app` in the Room snapshot
   (`{installation_id, panel?}`; absent on every other Tab). An App view opens
   in its own fullscreen browser window. Every App view has the private
@@ -3984,13 +3944,6 @@ Workflow trigger and deployment direction:
   tree), so each follows its parent and hoisted text keeps its place.
   Terminals present it so App views and other pages can be read with a screen
   reader or keyboard; it grants no input.
-- One App Tab (no shape change, with this release's kernel and controller):
-  a Room holds one Tab per installation. `OpenAppView` again (from another
-  terminal, or after a kernel restart) returns the same `target_id`, shows
-  that Tab and navigates it again with the current assets. A view's first
-  call after it loads re-projects the Room, so the Tab shows the App's title
-  and URL. Bridge call ids are unique per document, so an answer meant for
-  the previous document never resolves a call in the new one.
 - protocol 358: App inbox routes fed by event generator connections.
   `CreateAppInboxRoute` takes an optional `connection {generator_id,
   connection_id, connection_scope, filter?}`: the owner's connection at an

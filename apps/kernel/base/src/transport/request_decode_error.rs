@@ -61,6 +61,11 @@ mod tests {
     fn request_decode_refusal_distinguishes_unknown_requests_and_bad_fields() {
         for (payload, expected, suggests_upgrade) in [
             (
+                r#"{"OpenAppView":{"session_id":"s","installation_id":"todo"}}"#,
+                "unknown request type `OpenAppView`",
+                true,
+            ),
+            (
                 r#"{"FutureRequest":{}}"#,
                 "unknown request type `FutureRequest`",
                 true,
