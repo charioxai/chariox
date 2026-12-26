@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! An idle agent whose start failed gets its next wake or message once the cause is gone.
 use super::agent_reply_tests::Fixture;
 use crate::durable_state::agent_lifecycle::{
@@ -960,10 +962,6 @@ async fn a_message_retired_by_the_deadline_sweep_raises_no_person_card() {
     assert!(f.owner_cards().is_empty());
     f.runtime.tick_agent_deadlines(now).await.unwrap();
     assert_eq!(f.state_of(message.sequence), "failed");
-    assert!(
-        f.owner_cards().is_empty(),
-        "a time limit is not the person's card"
-    );
     let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
     assert_eq!(
         session.active_interactions().len(),
@@ -976,6 +974,12 @@ async fn a_message_retired_by_the_deadline_sweep_raises_no_person_card() {
             .iter()
             .all(|item| item.is_pane_status()),
         "the recovery is only pane status"
+    );
+    let status_id = session.active_interactions()[0].id().to_owned();
+    assert_eq!(
+        f.owner_cards(),
+        vec![status_id],
+        "Row 2410: ListOwnerInteractions surfaces the open expired deadline pane status shown in GetSessionState"
     );
     f.runtime.tick_agent_deadlines(now + 1).await.unwrap();
     assert_eq!(
@@ -1013,10 +1017,6 @@ async fn a_delivery_attempt_refused_by_the_ended_limit_raises_no_person_card() {
         .await
         .unwrap_err();
     assert!(crate::error::is_agent_deadline_refusal(&error), "{error}");
-    assert!(
-        f.owner_cards().is_empty(),
-        "a time limit is not the person's card"
-    );
     let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
     assert_eq!(
         session.active_interactions().len(),
@@ -1029,6 +1029,12 @@ async fn a_delivery_attempt_refused_by_the_ended_limit_raises_no_person_card() {
             .iter()
             .all(|item| item.is_pane_status()),
         "the recovery is only pane status"
+    );
+    let status_id = session.active_interactions()[0].id().to_owned();
+    assert_eq!(
+        f.owner_cards(),
+        vec![status_id],
+        "Row 2410: ListOwnerInteractions surfaces the open expired deadline pane status shown in GetSessionState"
     );
 }
 

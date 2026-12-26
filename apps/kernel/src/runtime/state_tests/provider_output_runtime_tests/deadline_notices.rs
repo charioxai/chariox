@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! TL1 / TL2 / TL4: a time limit is announced before and after it ends, and what it does not
 //! stop is said: a sub-agent keeps working and is told who hears it now.
 use super::child_finished::team_with;
@@ -261,18 +263,28 @@ async fn an_ended_limit_with_a_parent_tells_the_parent_agent_once_and_never_the_
         message.contains("or let it stay stopped"),
         "the notice says the parent may also do nothing: {message}"
     );
-    // The person's card list stays empty: a time limit is the parent agent's setting.
-    let owner = team
+    // Row 2410: the open expired-deadline pane status is discoverable via ListOwnerInteractions
+    // (still not a popup card in session.active_interactions()).
+    let session = team
         .runtime
         .owned
         .session_store
         .get_session(&team.room)
-        .unwrap()
-        .owner_user_id()
-        .to_string();
-    assert!(
-        team.runtime.list_owner_interactions(&owner).is_empty(),
-        "no card for the person"
+        .unwrap();
+    let owner = session.owner_user_id().to_string();
+    let status = session
+        .active_interactions()
+        .iter()
+        .find(|item| item.related_agent_id() == Some(team.child.as_str()) && item.is_pane_status())
+        .expect("child deadline pane status is open");
+    assert_eq!(
+        team.runtime
+            .list_owner_interactions(&owner)
+            .into_iter()
+            .map(|card| card.interaction_id)
+            .collect::<Vec<_>>(),
+        vec![status.id().to_owned()],
+        "ListOwnerInteractions surfaces the open expired deadline status"
     );
     // The sweep that retired the message re-read the same occurrence, never a second one.
     let again: Vec<_> = store
@@ -345,17 +357,26 @@ async fn an_ended_limit_without_a_parent_tells_no_agent_and_raises_no_card() {
             .all(|event| event.kind != "child_time_limit_ended"),
         "no parent to ask: no notice event"
     );
-    let owner = team
+    let session = team
         .runtime
         .owned
         .session_store
         .get_session(&team.room)
-        .unwrap()
-        .owner_user_id()
-        .to_string();
-    assert!(
-        team.runtime.list_owner_interactions(&owner).is_empty(),
-        "no card for the person"
+        .unwrap();
+    let owner = session.owner_user_id().to_string();
+    let status = session
+        .active_interactions()
+        .iter()
+        .find(|item| item.related_agent_id() == Some(team.parent.as_str()) && item.is_pane_status())
+        .expect("root deadline pane status is open");
+    assert_eq!(
+        team.runtime
+            .list_owner_interactions(&owner)
+            .into_iter()
+            .map(|card| card.interaction_id)
+            .collect::<Vec<_>>(),
+        vec![status.id().to_owned()],
+        "ListOwnerInteractions surfaces the open expired deadline status"
     );
     let room = notices(&team, &team.parent);
     assert!(
@@ -791,11 +812,22 @@ async fn row754_expired_child_deadline_is_never_listed_in_room_cards_or_outside_
     assert!(pane_status.card_type().is_empty());
     let status_id = pane_status.id().to_owned();
 
-    // No card surface lists the deadline pane status.
-    assert!(
-        team.runtime.list_owner_interactions(&owner).is_empty(),
-        "ListOwnerInteractions must stay empty"
+    // Row 2410: ListOwnerInteractions surfaces the open expired-deadline pane status so an
+    // assistant polling it sees what GetSessionState shows; popup card surfaces stay empty.
+    let owner_listed = team.runtime.list_owner_interactions(&owner);
+    assert_eq!(
+        owner_listed
+            .iter()
+            .map(|card| card.interaction_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![status_id.as_str()],
+        "ListOwnerInteractions must include open expired deadline pane status: {owner_listed:?}"
     );
+    assert_eq!(
+        owner_listed[0].session_id.as_deref(),
+        Some(team.room.as_str())
+    );
+    assert!(owner_listed[0].person_only.is_none());
     let room_cards = team
         .runtime
         .owner_room_cards(&team.parent, &team.room, None)
@@ -959,7 +991,17 @@ async fn row754_expired_root_deadline_keeps_pane_status_without_listing_a_card()
     assert!(status.choice("extend_limit").is_some());
     assert!(status.choice("dismiss").is_some());
 
-    assert!(team.runtime.list_owner_interactions(&owner).is_empty());
+    let status_id = status.id().to_owned();
+    let listed = team.runtime.list_owner_interactions(&owner);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|card| card.interaction_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![status_id.as_str()],
+        "Row 2410: ListOwnerInteractions lists the root agent's open expired deadline status"
+    );
+    assert!(listed[0].person_only.is_none());
     let room_cards = team
         .runtime
         .owner_room_cards(&team.parent, &team.room, None)
@@ -1003,6 +1045,10 @@ async fn row754_expired_root_deadline_keeps_pane_status_without_listing_a_card()
         crate::session::unix_epoch_ms() + 3_600_000,
     )
     .await;
+    assert!(
+        team.runtime.list_owner_interactions(&owner).is_empty(),
+        "extending the limit also clears it from ListOwnerInteractions"
+    );
     let session = team
         .runtime
         .owned
@@ -1074,7 +1120,26 @@ async fn row754_expired_child_with_stopped_parent_keeps_pane_status_without_list
         }),
         "child retains its pane status warning when no living ancestor exists"
     );
-    assert!(team.runtime.list_owner_interactions(&owner).is_empty());
+    let expected_ids = session
+        .active_interactions()
+        .iter()
+        .filter(|interaction| interaction.is_pane_status())
+        .map(|interaction| interaction.id().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        expected_ids.len(),
+        2,
+        "parent and child deadline statuses open"
+    );
+    assert_eq!(
+        team.runtime
+            .list_owner_interactions(&owner)
+            .into_iter()
+            .map(|card| card.interaction_id)
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected_ids,
+        "Row 2410: ListOwnerInteractions includes both open expired deadline statuses"
+    );
     let room_cards = team
         .runtime
         .owner_room_cards(&team.parent, &team.room, None)
@@ -1204,5 +1269,105 @@ async fn tick_agent_deadlines_paces_durable_deadline_clock_beats_and_exposes_las
             .deadline_clock_last_seen_ms(),
         Some(initial + 30_000),
         "after the beat interval the durable deadline clock heartbeat must advance"
+    );
+}
+
+#[tokio::test]
+async fn row_2410_list_owner_interactions_surfaces_expired_deadline_and_clears_after_extend() {
+    let team = team_with("row-2410-owner-deadline-card", None, true).await;
+    let parent_run = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&team.room, &team.parent)
+        .expect("running root agent has provider")
+        .id()
+        .to_string();
+    set_deadline(&team, &team.parent, crate::session::unix_epoch_ms() - 1).await;
+    for _ in 0..2 {
+        tick_deadline_through_local_cleanup(&team, &parent_run, crate::session::unix_epoch_ms())
+            .await;
+    }
+
+    let session = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    let owner = session.owner_user_id().to_string();
+    let state_card = session
+        .active_interactions()
+        .iter()
+        .find(|item| item.id().starts_with("agent-deadline-ended-") && item.is_pane_status())
+        .expect("GetSessionState shows open expired deadline pane status");
+    let status_id = state_card.id().to_owned();
+
+    // Non-kernel interaction reusing the deadline prefix must NOT be listed.
+    let spoofed = crate::session::RuntimeInteraction::new(
+        format!(
+            "agent-deadline-ended-spoof-{}",
+            crate::session::unix_epoch_ms()
+        ),
+        "Spoofed",
+        vec![crate::session::RuntimeInteractionChoice::new(
+            "dismiss", "Dismiss", "dismiss", None,
+        )],
+    )
+    .without_timeout();
+    let _spoof_rx = team
+        .runtime
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::PaneStatus,
+            &team.room,
+            spoofed,
+        )
+        .await
+        .unwrap();
+
+    // Owner sees only the real kernel-owned deadline status; another owner sees nothing.
+    let listed = team.runtime.list_owner_interactions(&owner);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].interaction_id, status_id);
+    assert_eq!(listed[0].session_id.as_deref(), Some(team.room.as_str()));
+    assert!(listed[0].person_only.is_none());
+    assert!(listed[0].choices.iter().any(|c| c.id == "extend_limit"));
+    assert!(listed[0].choices.iter().any(|c| c.id == "dismiss"));
+    assert!(
+        team.runtime
+            .list_owner_interactions("other-owner")
+            .is_empty(),
+        "wrong owner must not see another owner's deadline status"
+    );
+
+    // Answering via RespondToInteraction(extend_limit) clears it from both views.
+    let resolved = team
+        .runtime
+        .resolve_runtime_interaction_as_user(
+            &team.room,
+            &status_id,
+            &owner,
+            Some("extend_limit"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.status, "answered");
+    assert!(
+        team.runtime.list_owner_interactions(&owner).is_empty(),
+        "answering extend_limit clears the deadline status from ListOwnerInteractions"
+    );
+    let after = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    assert!(
+        !after
+            .active_interactions()
+            .iter()
+            .any(|item| item.id() == status_id),
+        "answering extend_limit clears the deadline status from GetSessionState"
     );
 }

@@ -654,7 +654,8 @@ async fn non_card_surfaces() {
         .to_owned();
     let state = &world.router.runtime_state;
 
-    // One real card, one PaneStatus (expired deadline), and one Hidden (usage-limit stop).
+    // One real card, one expired-deadline PaneStatus (Row 2410: listed in ListOwnerInteractions),
+    // one generic non-deadline PaneStatus, and one Hidden (usage-limit stop).
     let _real_card = state
         .create_runtime_interaction(
             crate::runtime::state::InteractionSurface::named("provider_native_permission"),
@@ -687,6 +688,27 @@ async fn non_card_surfaces() {
             &world.other_room,
             &owner,
             deadline_status,
+        )
+        .await
+        .unwrap();
+    let generic_pane_id = "xroom-generic-pane-status";
+    let generic_pane_status = RuntimeInteraction::for_kernel_operation(
+        generic_pane_id,
+        generic_pane_id,
+        "Other pane status",
+        "Informational pane status.",
+        vec![RuntimeInteractionChoice::new(
+            "dismiss", "Dismiss", "dismiss", None,
+        )],
+    )
+    .without_timeout()
+    .with_related_agent_id(world.ids["q"].clone());
+    let _generic_pane_rx = state
+        .create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::PaneStatus,
+            &world.other_room,
+            &owner,
+            generic_pane_status,
         )
         .await
         .unwrap();
@@ -746,13 +768,14 @@ async fn non_card_surfaces() {
         "room card must not expose pane status as a card: {inspect_pane:?}"
     );
 
+    let listed_owner_ids = state
+        .list_owner_interactions(&owner)
+        .into_iter()
+        .map(|card| card.interaction_id)
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
-        state
-            .list_owner_interactions(&owner)
-            .into_iter()
-            .map(|card| card.interaction_id)
-            .collect::<Vec<_>>(),
-        vec!["xroom-real-card".to_string()],
-        "ListOwnerInteractions must include only real cards, never PaneStatus or Hidden"
+        listed_owner_ids,
+        std::collections::BTreeSet::from(["xroom-real-card".to_string(), deadline_id]),
+        "ListOwnerInteractions must include real cards and expired deadline pane statuses, never generic PaneStatus or Hidden"
     );
 }
