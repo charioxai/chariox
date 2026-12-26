@@ -1,4 +1,5 @@
 import { parseAndValidateRequest } from "./publication-parser.js"
+import { answeredElsewhere, refusals } from "./agent-trigger-words.js"
 
 /** MP-08 / MP-09 / MP-10 / MP-11: the Workflows panel's HTTP trigger options, as the kernel keeps them. */
 export type AgentHttpOptions = {
@@ -12,7 +13,7 @@ export type AgentHttpOptions = {
 }
 /** `visitor` names whoever sent the request: the kernel answers a read about it only to them. */
 export type Invocation = { status: "accepted"; prompt_id: string; outcome: "started" | "queued" | "steered"; visitor: string }
-  | { status: "offline" | "disabled" | "busy" | "payload_too_large" | "visitors_refused" }
+  | { status: "offline" | "disabled" | "busy" | "payload_too_large" | "visitors_refused" | "limit_reached" }
   | { status: "invalid_input"; message: string }
 export type TriggerReply = { status: "pending" } | { status: "completed"; text: string } | { status: "answered_elsewhere"; text: string } | { status: "failed"; message: string }
 export type HttpBody = { body_base64: string; content_type: string }
@@ -67,11 +68,6 @@ export function visitorCookie(visitor: string, path: string, secure = false): st
   return `${VISITOR_COOKIE}=${visitor}; Path=${path}; Max-Age=31536000; HttpOnly;${secure ? " Secure;" : ""} SameSite=Lax`
 }
 
-/** The answer, or what is left of it, belongs to somebody else's conversation. */
-export function answeredElsewhere(text: string): string {
-  return [text.trimEnd(), "Answered in another conversation."].filter(Boolean).join("\n\n")
-}
-
 /** The path under the base that takes requests: the route, or its path prompt template. */
 export function invocationPath(options: AgentHttpOptions): string {
   return options.parser.kind === "path_template" ? options.parser.template : options.route
@@ -86,14 +82,11 @@ export function matchesInvocationPath(path: string, options: AgentHttpOptions): 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpTriggerResponse =>
   ({ status, headers: { "cache-control": "no-store", ...headers }, body })
 
-const refusals = { offline: [503, "agent offline"], disabled: [403, "trigger disabled"], busy: [429, "agent busy; retry shortly"], payload_too_large: [413, "payload too large"],
-  visitors_refused: [403, "this page takes no messages"] } as const
-
-/** A gateway's rate limit. It counts requests an agent gets: one that is offline or takes no visitors gives the request back,
+/** A gateway's rate limit. It counts requests an agent gets: one that is offline, takes no visitors or has had its day's requests gives the request back,
  * so nobody uses up the owner's program's share at a closed page. */
 export type RateLimit = { admit(): boolean; refund(): void }
 const unlimited: RateLimit = { admit: () => true, refund: () => {} }
-export const givesBack = (status: Invocation["status"]): boolean => status === "offline" || status === "visitors_refused"
+export const givesBack = (status: Invocation["status"]): boolean => status === "offline" || status === "visitors_refused" || status === "limit_reached"
 
 /** One HTTP firing: method, route and parser as configured, then an async or sync response. */
 export async function invokeHttpTrigger(request: HttpTriggerRequest, kernel: HttpTriggerKernel, base: string, limit: RateLimit = unlimited,

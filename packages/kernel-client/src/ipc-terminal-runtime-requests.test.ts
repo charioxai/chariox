@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { LOCAL_DAEMON_PROTOCOL_VERSION } from "./kernel-types.js"
-import { activePromptSteeringMinimumProtocolVersion, respondToInteractionRequest, steerActivePromptRequest } from "./ipc-terminal-runtime-requests.js"
+import { activePromptSteeringMinimumProtocolVersion, respondToInteractionRequest, steerActivePromptRequest, updateAgentTriggerRequest } from "./ipc-terminal-runtime-requests.js"
 
 test("MP-08 MP-10 protocol 491 atomically admits steering against a home prompt", () => {
   assert.equal(activePromptSteeringMinimumProtocolVersion, 1013)
@@ -69,4 +69,11 @@ test("owner task and timer cancellation address retained work with protocol 987"
   assert.deepEqual(r.cancelAgentWakeRequest("room", "terminal", "timer"), {
     CancelAgentWake: { session_id: "room", attachment_id: "terminal", wake_id: "timer" },
   })
+})
+
+test("row 2091: an address is opened to everybody only when the request says so", () => {
+  assert.deepEqual(updateAgentTriggerRequest("s", "t", { enabled: true }), { UpdateAgentTrigger: { session_id: "s", trigger_id: "t", enabled: true } })
+  for (const open of [true, false]) {
+    assert.deepEqual(updateAgentTriggerRequest("s", "t", { openToEverybody: open }), { UpdateAgentTrigger: { session_id: "s", trigger_id: "t", open_to_everybody: open } })
+  }
 })

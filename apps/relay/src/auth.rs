@@ -44,7 +44,15 @@ pub enum RelaySubjectKind {
     Kernel,
     Machine,
     Service,
+    /// Somebody without an account who opened an agent's public address. The ticket names that one
+    /// address and the browser's key; the kernel answers only that page's requests.
+    Visitor,
 }
+
+/// A kernel that knows [`RelaySubjectKind::Visitor`] says so in its registration. One that does not
+/// cannot read a visitor's request at all and would drop its relay link over it, so the relay never
+/// sends it one.
+pub const VISITOR_CAPABILITY: &str = "agent_trigger_visitor_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -648,6 +656,9 @@ fn validate_claims(
             return Err(RelayAuthError::InvalidToken);
         }
     }
+    if claims.subject_kind == RelaySubjectKind::Visitor && !visitor_ticket_is_bounded(claims) {
+        return Err(RelayAuthError::InvalidToken);
+    }
     if !claims.allows_action(action) {
         return Err(RelayAuthError::ActionNotAllowed);
     }
@@ -655,6 +666,29 @@ fn validate_claims(
         return Err(RelayAuthError::TargetNotAllowed);
     }
     Ok(())
+}
+
+/// A visitor's ticket is for one kernel and one browser key, only sends requests, and names no
+/// user: nobody may be taken for the owner through it.
+fn visitor_ticket_is_bounded(claims: &RelayTokenClaims) -> bool {
+    claims.user_id.is_none()
+        && claims.client_id.is_none()
+        && claims.device_id.is_none()
+        && claims.machine_id.is_none()
+        && claims
+            .public_key_thumbprint
+            .as_deref()
+            .is_some_and(|key| !key.is_empty())
+        && claims
+            .allowed_targets
+            .as_ref()
+            .is_some_and(|targets| targets.len() == 1)
+        && claims.allowed_actions.iter().all(|action| {
+            matches!(
+                action,
+                RelayAction::ClientConnect | RelayAction::PacketRoute
+            )
+        })
 }
 
 fn identity_from_claims(claims: RelayTokenClaims) -> VerifiedRelayIdentity {

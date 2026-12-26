@@ -1,5 +1,5 @@
 import type { TerminalOutputEntry, TerminalTurnState } from "@chariox/transcript-view"
-import type { Conversation } from "./agent-trigger-client.js"
+import type { Conversation } from "./agent-trigger-conversation.js"
 
 /** What the trigger page has shown so far: the newest requests and the earlier ones the visitor asked for. */
 export type LiveState = { entries: Map<string, TerminalOutputEntry>; turns: Map<string, TerminalTurnState> }

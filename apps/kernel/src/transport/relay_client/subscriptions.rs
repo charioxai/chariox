@@ -198,6 +198,17 @@ pub(super) async fn handle_relay_subscribe_with_locality(
     heartbeat_interval_ms: Option<u64>,
     same_computer: bool,
 ) -> Result<(), DaemonError> {
+    if let Err(error) = super::trigger_visitor::refuse_listening(caller_identity.as_ref()) {
+        send_outgoing_envelope(
+            outgoing_tx,
+            RelayEnvelope::DaemonResponse {
+                relay_request_id,
+                encrypted_response: None,
+                error: Some(error),
+            },
+        )?;
+        return Ok(());
+    }
     let grant = match router.admit_relay_stream(
         &client_public_key,
         caller_identity

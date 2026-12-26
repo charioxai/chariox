@@ -62,6 +62,19 @@ pub(super) fn require_bound_client_sender<'a>(
     Ok(identity)
 }
 
+/// A visitor's ticket is bound to the key its browser made; without that key it is a stolen one.
+pub(super) fn require_bound_visitor_sender(
+    identity: &RelayCallerIdentity,
+    encrypted_request: &EncryptedRelayPayload,
+) -> Result<(), RelayError> {
+    validate_identity_expiry(identity, "visitor")?;
+    let thumbprint = identity
+        .public_key_thumbprint
+        .as_deref()
+        .ok_or_else(|| unauthorized("a visitor's ticket names its browser's key"))?;
+    validate_sender_key(thumbprint, encrypted_request, "visitor")
+}
+
 pub(super) fn validate_bound_service_sender(
     caller_identity: Option<&RelayCallerIdentity>,
     encrypted_request: &EncryptedRelayPayload,
@@ -214,6 +227,7 @@ fn daemon_identity_label(subject_kind: RelaySubjectKind) -> &'static str {
         RelaySubjectKind::Machine => "machine",
         RelaySubjectKind::Service => "service",
         RelaySubjectKind::Client => "client",
+        RelaySubjectKind::Visitor => "visitor",
     }
 }
 

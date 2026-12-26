@@ -89,6 +89,7 @@ fn update(
         enabled: None,
         new_key,
         visitor_access: None,
+        open_to_everybody: None,
     }
 }
 

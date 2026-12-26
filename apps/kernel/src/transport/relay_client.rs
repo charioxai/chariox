@@ -74,6 +74,7 @@ mod room_terminal_stream;
 pub mod rtc_dial;
 mod sender_identity;
 mod subscriptions;
+mod trigger_visitor;
 mod turn_client;
 pub(crate) use browser_input_order::{send_now_key, serve_holding, BrowserInputOrder};
 use cloud_presence::CloudPresencePublisher;

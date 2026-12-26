@@ -103,6 +103,14 @@ pub(super) async fn admit(
         );
         return Ok(false);
     };
+    let visitor = identity.subject_kind == crate::auth::RelaySubjectKind::Visitor;
+    if visitor && !takes_visitors(&*registry.read().await, &daemon_key) {
+        send_close(
+            outgoing_tx,
+            crate::protocol::VISITORS_NOT_SUPPORTED_REASON.into(),
+        );
+        return Ok(false);
+    }
     let existing_client_key = {
         let guard = registry.read().await;
         guard
@@ -121,7 +129,9 @@ pub(super) async fn admit(
         );
         return Ok(false);
     }
+    // A stranger gets no direct path and no share of the owner's TURN relay.
     let ice_servers = turn
+        .filter(|_| !visitor)
         .map(|service| {
             service.admit_session(
                 &identity.realm_id,
