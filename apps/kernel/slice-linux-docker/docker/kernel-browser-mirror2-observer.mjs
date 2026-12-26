@@ -812,7 +812,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // A sheet of another site that was read with CORS still loads its imports without: their rules cannot be read here.
     const unreadableImport = rule => { try { void rule.styleSheet.cssRules; return false; } catch { return true; } };
-    const sheetText = (sheet, base, depth = 0, clean = null, keep = null, { rejectLossy = false, rejectUnread = false } = {}) => {
+    const sheetText = (sheet, base, depth = 0, clean = null, keep = null, { rejectLossy = false, rejectUnread = false, shown = null } = {}) => {
+      if (depth === 0 && shown) stateRules = new WeakMap();
       let out = '', chunk = '';
       const flush = () => { out += clean && chunk ? clean(chunk, base) : chunk; chunk = ''; };
       for (const rule of sheet.cssRules) {
@@ -828,9 +829,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           }
           continue;
         }
-        const serialized = keep ? pruned(rule, keep) : rule.cssText + '\n';
-        if (rejectLossy && LOSSY.test(serialized)) throw new Error('lossy CSSOM serialization');
-        chunk += serialized;
+        const serialized = serializedRule(rule, keep);
+        const lossy = (rejectLossy || shown) && LOSSY.test(serialized);
+        if (lossy && rejectLossy) throw new Error('lossy CSSOM serialization');
+        if (lossy) shownSheets.add(sheet);
+        chunk += lossy && applies(sheet, shown) ? withShownValues(rule, keep, shown) : serialized;
       }
       flush();
       return out;
@@ -977,6 +980,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // A layer block keeps its place in the layer order.
       return inner || rule instanceof CSSLayerBlockRule ? rule.cssText.slice(0, rule.cssText.indexOf('{') + 1) + inner + '}\n' : '';
     };
+    const serializedRule = (rule, keep) => keep ? pruned(rule, keep) : rule.cssText + '\n';
     // Sheets the viewer retains (digests it advertised for this snapshot): they arrive by reference, never pruned.
     const FIRST_PAINT_SHEET = 32 * 1024, fullSheets = new Map(); let retained = new Set();
     const viewerRetains = text => retained.size > 0 && retained.has(sha256(text).slice(0, 24));
@@ -987,7 +991,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Only the top document's own sheets: the kernel asks the top world for full sheets, and a shadow
       // root's :host rules cannot be checked by a query.
       if (text.length < FIRST_PAINT_SHEET || window !== window.top || document.readyState === 'loading' || root?.nodeType !== 9 || viewerRetains(text)) return text;
-      const used = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, node.ownerDocument), usedBy(root));
+      const used = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, node.ownerDocument), usedBy(root), { shown: sheet.href || inlineSource(sheet) ? null : root });
       return used.length < text.length ? used : text;
     };
     // Chrome serializes a var() shorthand that a later declaration partly overrides as empty longhands; such
@@ -999,15 +1003,117 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let own = 0; for (const rule of sheet.cssRules) if (rule.type !== 3 && rule.type !== 10) own++;
       const copy = new CSSStyleSheet(); copy.replaceSync(text); return copy.cssRules.length >= own;
     };
+    // A rule a script adds (styled-components, Emotion) has no source text anywhere: a declaration Chrome leaves empty in it
+    // takes the value the elements under that rule show now, the most common one when a stronger rule sets some of them.
+    const shownSheets = new WeakSet();
+    const EMPTY = /(?<=^|;\s*)(-?[a-z][a-z-]*):\s*;/g;
+    const PSEUDO_ELEMENT = /::?(?:before|after|marker|placeholder|first-line|first-letter|backdrop|file-selector-button)\s*$/;
+    const members = selector => split(selector, c => c === ',').map(member => {
+      const pseudo = PSEUDO_ELEMENT.exec(member)?.[0].trim() ?? null;
+      return { plain: (pseudo ? member.replace(PSEUDO_ELEMENT, '') : member).trim() || '*', pseudo: pseudo && `::${pseudo.replace(/^:+/, '')}` };
+    });
+    // The page's rules for a pointed at, pressed or focused element that apply somewhere now, collected once per read pass.
+    const STATE = /:(?:hover|active|focus)\b/;
+    let stateRules = new WeakMap();
+    const rulesForState = root => {
+      const known = stateRules.get(root); if (known) return known;
+      const rules = [], add = (selector, style) => {
+        for (const member of members(selector)) try { if (STATE.test(member.plain) && root.querySelector(member.plain)) rules.push({ ...member, names: [...style] }); } catch {}
+      };
+      const walk = (list, parent) => {
+        for (const rule of list) {
+          const selector = rule.selectorText && parent ? resolveNestedSelector(parent, rule.selectorText) : rule.selectorText ?? parent;
+          if (rule.style?.length && selector && STATE.test(selector)) add(selector, rule.style);
+          if (rule.cssRules?.length) walk(rule.cssRules, selector);
+        }
+      };
+      for (const sheet of [...root.styleSheets ?? [], ...root.adoptedStyleSheets ?? []]) try { walk(sheet.cssRules, null); } catch {} // not readable
+      stateRules.set(root, rules);
+      return rules;
+    };
+    // `byState`: such a rule can decide the value now: it sets the property on the element, or on it or a parent something other
+    // values follow: a variable, the text size, or the text colour, which the value then holds as it is or mixed (Chrome tells a
+    // mixed colour as `color(...)` and the like, but a variable may also state such a colour itself). `ownState`: the state rule
+    // sets the property on the element itself. `value`: what a running transition ends at; until then the element still shows its
+    // old value.
+    const MODERN = /\b(?:color|oklab|oklch|lab|lch)\([^()]*\)/g;
+    const statedColours = element => {
+      const colours = new Set(), probe = new Option().style;
+      for (const [name, values] of element.computedStyleMap()) {
+        if (name.startsWith('--')) for (const [colour] of String(values[0]).matchAll(MODERN)) { probe.color = ''; probe.color = colour; colours.add(probe.color); }
+      }
+      return colours;
+    };
+    const FOLLOWED = name => name === 'font-size' || name.startsWith('--');
+    const shownStyles = (selector, root) => {
+      const view = viewOf(root), styles = [];
+      for (const { plain, pseudo } of members(selector)) {
+        let elements = []; try { elements = root.querySelectorAll(plain); } catch {}
+        for (const element of elements) {
+          if (styles.length >= 8) return styles;
+          const style = view.getComputedStyle(element, pseudo), ends = new Map();
+          const states = rulesForState(root).filter(rule => element.closest(rule.plain));
+          const followed = states.some(({ names }) => names.some(FOLLOWED)), inked = states.some(({ names }) => names.includes('color'));
+          const own = new Set(states.filter(rule => rule.pseudo === pseudo && element.matches(rule.plain)).flatMap(({ names }) => names));
+          for (const { transitionProperty: name, effect } of element.getAnimations({ subtree: Boolean(pseudo) })) {
+            if (name && effect.target === element && (effect.pseudoElement ?? null) === pseudo) ends.set(name, effect.getKeyframes().at(-1)?.[name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())]);
+          }
+          const value = name => ends.get(name) || style.getPropertyValue(name), inks = [style.color, ends.get('color')].filter(Boolean);
+          let stated; const mixed = text => (text.match(MODERN) ?? []).some(colour => !(stated ??= statedColours(element)).has(colour));
+          const ownState = name => own.has(name);
+          styles.push({ element, ownState, byState: name => followed || ownState(name) || inked && (mixed(value(name)) || inks.some(ink => value(name).includes(ink))), value });
+        }
+      }
+      return styles;
+    };
+    // root -> selector and property -> the last value no such rule could decide, and the elements that showed it when last free of them
+    const settledValues = new WeakMap();
+    // While one element is in such a state, the others may all follow a stronger rule: only those that showed the rule's value
+    // tell a new one, once no element shows the old one other than by its own state rule. Without any, the last value stays until the state is over.
+    const shownValue = (styles, selector, name, root) => {
+      if (!settledValues.has(root)) settledValues.set(root, new Map());
+      const known = settledValues.get(root), at = `${selector}\n${name}`, free = styles.filter(({ byState }) => !byState(name)), held = free.length < styles.length;
+      if (held) shownHeld = true;
+      let settled = known.get(at), deciding = free.length ? free : styles;
+      if (held && !settled) return mostCommon(deciding.map(({ value }) => value(name)));
+      if (held) deciding = free.filter(({ element }) => settled.by.has(element));
+      const values = deciding.map(({ value }) => value(name));
+      const shown = held && (!values.length || styles.some(({ value, ownState }) => !ownState(name) && value(name) === settled.value)) ? settled.value : mostCommon(values);
+      if (!settled) known.set(at, settled = { by: new WeakSet() });
+      settled.value = shown;
+      for (const { element, value } of free) if (value(name) === shown) settled.by.add(element); else settled.by.delete(element);
+      return shown;
+    };
+    const mostCommon = values => { const count = new Map(); let best = ''; for (const value of values) { count.set(value, (count.get(value) ?? 0) + 1); if (count.get(value) > (count.get(best) ?? 0)) best = value; } return best; };
+    const viewOf = root => (root.ownerDocument ?? root).defaultView;
+    const applies = (sheet, root) => !sheet.disabled && Boolean(viewOf(root)?.matchMedia(sheet.media.mediaText).matches);
+    // While such a block does not apply, or only to some of the elements, what they show comes from other rules.
+    const showsOthers = (rule, view) => /^CSS(?:Container|Page|Scope|StartingStyle)Rule$/.test(rule.constructor.name)
+      || rule.media && !view.matchMedia(rule.media.mediaText).matches || rule.constructor.name === 'CSSSupportsRule' && !CSS.supports(rule.conditionText);
+    const shownDeclarations = (own, selector, root) => {
+      if (!selector || !LOSSY.test(`;${own}`)) return own;
+      const styles = shownStyles(selector, root);
+      return styles.length ? own.replace(EMPTY, (_, name) => `${name}: ${shownValue(styles, selector, name, root)};`) : own;
+    };
+    const withShownValues = (rule, keep, root, parent = null) => {
+      const text = serializedRule(rule, keep);
+      if (!LOSSY.test(`;${text}`) || showsOthers(rule, viewOf(root))) return text;
+      const selector = rule.selectorText && parent ? resolveNestedSelector(parent, rule.selectorText) : rule.selectorText ?? parent;
+      const own = rule.style ? shownDeclarations(rule.style.cssText, selector, root) : '';
+      if (rule.style && rule.selectorText === undefined) return selector ? `${own}\n` : text; // declarations after a nested rule; @font-face
+      let inner = ''; for (const child of rule.cssRules ?? []) inner += withShownValues(child, rule.style ? null : keep, root, selector);
+      return `${rule.selectorText === undefined ? rule.cssText.slice(0, rule.cssText.indexOf('{')) : rule.selectorText} {${own}\n${inner}}\n`;
+    };
     // The root (document or shadow root) a sheet belongs to: an imported sheet's is its importer's.
     const sheetScope = sheet => { while (sheet.parentStyleSheet) sheet = sheet.parentStyleSheet; return sheet.ownerNode?.getRootNode?.() ?? sheet.ownerNode?.ownerDocument ?? document; };
+    const inlineSource = sheet => sheet.ownerNode?.localName === 'style' && !sheet.ownerNode.sheet?.media?.length ? sheet.ownerNode.textContent : null;
     const css = (sheet, base) => {
       const scope = sheetScope(sheet), doc = scope.nodeType === 9 ? scope : scope.ownerDocument ?? document;
-      const text = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, doc, scope), null, { rejectLossy: Boolean(sheet.href), rejectUnread: true });
+      const text = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, doc, scope), null, { rejectLossy: Boolean(sheet.href), rejectUnread: true, shown: sheet.href || inlineSource(sheet) ? null : scope });
       if (!LOSSY.test(text) && (viewerRetains(text) || wholeCopy(sheet, text))) return text;
       if (sheet.href) throw new Error('incomplete CSSOM serialization');
       // An inline <style>: its own source text is not lossy.
-      const source = sheet.ownerNode?.localName === 'style' && !sheet.ownerNode.sheet?.media?.length ? sheet.ownerNode.textContent : null;
+      const source = inlineSource(sheet);
       return source ? sheetCss(source, base, doc, scope) : text;
     };
     // What the kernel reads for a sheet `css` refuses: a linked one by its address, an inline one (it imports a sheet whose
@@ -1078,7 +1184,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
+    const dispose = () => { clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; clearTimeout(shownTimer); shownTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -1089,6 +1195,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         listened.add(root);
         if (root.nodeType === 9) for (const type of ['loading', 'loadingdone', 'loadingerror']) root.fonts.addEventListener(type, wake, { signal: listening.signal });
         const listen = (type, fn) => root.addEventListener(type, fn, { capture: true, passive: true, signal: listening.signal });
+        for (const type of ['pointerout', 'pointerup', 'focusout']) listen(type, () => shownReleased());
+        for (const type of ['transitionend', 'transitioncancel']) listen(type, () => shownSettled());
         if (root.nodeType === 9) {
           listen('readystatechange', () => {
             if (root === document && viewportFirst && !deferral && continuation && !flushRequested && document.readyState !== 'loading') {
@@ -1849,6 +1957,28 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const sheetSignature = sheet => `${ruleCount(sheet)}:${sheet.disabled}:${sheet.media.mediaText}`;
     // @import rules lead, after any @layer statements (`@layer a; @import ...`).
     const imports = sheet => { try { const LayerRule = sheet?.ownerNode?.ownerDocument?.defaultView?.CSSLayerStatementRule ?? CSSLayerStatementRule; for (const rule of sheet?.cssRules ?? []) { if (rule.type === 3) return true; if (!(rule instanceof LayerRule)) return false; } } catch {} return false; };
+    // Values read from the page's elements (see withShownValues) follow a new element, a theme or a new width: read again after
+    // such a change, at most five times a second.
+    let shownStale = false, shownAt = 0, shownWidth = window.innerWidth, shownTimer = 0, shownHeld = false;
+    // A value that only a pointed at, pressed or focused element could tell is read again when that is over.
+    const shownReleased = () => { if (shownHeld) { shownHeld = false; shownSettled(); } };
+    // A value that follows another one in transition (a border in the text colour) is only right when that is over.
+    const shownSettled = () => {
+      shownStale = true;
+      if (!shownOutdated()) return;
+      const wait = shownAt + 200 - performance.now();
+      if (wait > 0) { shownTimer ||= setTimeout(() => { shownTimer = 0; wake(); }, Math.ceil(wait)); return; }
+      wake();
+    };
+    const shownOutdated = () => (shownStale || shownWidth !== window.innerWidth) && [...styleNodes.values()].some(entry => shownSheets.has(entry.node.sheet));
+    const shownValuesDue = () => {
+      if (adoptedDirty || [dirty.attrs, dirty.children, dirty.replace, dirty.sheets, dirty.cssom].some(set => set.size > 0)) shownStale = true;
+      if (!shownOutdated()) return false;
+      const wait = shownAt + 200 - performance.now();
+      if (wait > 0) { shownTimer ||= setTimeout(() => { shownTimer = 0; wake(); }, Math.ceil(wait)); return false; }
+      shownStale = false; shownAt = performance.now(); shownWidth = window.innerWidth;
+      return true;
+    };
     const styleRecord = (node, record) => {
       record.tag = 'style'; record.attrs = {};
       const sheet = node.sheet, media = sheet ? sheet.media.mediaText : node.getAttribute('media'); record.css = '';
@@ -2502,7 +2632,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
-      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
+      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(shownTimer); shownTimer = 0; shownStale = false; shownAt = 0; shownWidth = window.innerWidth; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // The producer fences the old epoch before calling snapshot. Reclaim the
@@ -2771,9 +2901,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const node of dirty.scroll) { const id = node && mirrored(node); if (!id || node === document.documentElement) continue; if (node.nodeType === 9 && node !== document && node.defaultView) ops.push({ op: 'scroll', id, scroll: [node.defaultView.scrollX, node.defaultView.scrollY] }); else if (kindOf.get(id) === 'element') { const scroll = node === node.ownerDocument?.documentElement && node.ownerDocument.defaultView ? [node.ownerDocument.defaultView.scrollX, node.ownerDocument.defaultView.scrollY] : [node.scrollLeft, node.scrollTop]; if (scroll[0] || scroll[1]) scrolledIds.add(id); else scrolledIds.delete(id); ops.push({ op: 'scroll', id, scroll }); } }
       // CSSOM edits (insertRule/replaceSync, rule.style writes) produce no mutation record: CDP reports
       // them (sheetChanged); the cheap signature (rule count, disabled) still runs every drain.
+      const shownDue = shownValuesDue();
       for (const [id, entry] of styleNodes) {
         const sheet = entry.node.sheet, signature = sheet ? sheetSignature(sheet) : '';
-        if (dirty.sheets.has(entry.node) || dirty.cssom.has(entry.node) || signature !== entry.signature) {
+        if (dirty.sheets.has(entry.node) || dirty.cssom.has(entry.node) || signature !== entry.signature || shownDue && shownSheets.has(sheet)) {
           const readElsewhere = entry.external !== null; // the viewer holds the text the kernel read, not `entry.text`
           let text = '', media = sheet ? sheet.media.mediaText : entry.node.getAttribute('media'); if (media && media.length > 4096) media = null;
           // An unreadable sheet is re-read through CDP when it (re)loaded or its URL changed, not when CDP first reports it
@@ -4046,7 +4177,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return continuation.hasInBand?.() ?? true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || shownOutdated() && performance.now() >= shownAt + 200 || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. A change flagged
