@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffectEvent, useLayoutEffect, type RefObject } from "react"
+import { useLayoutEffect, useRef, type RefObject } from "react"
 
 export interface EdgeSwipeDragTargets {
   readonly home: HTMLElement | null
@@ -24,6 +24,42 @@ function allowsMotion(frame: HTMLElement, height: number): boolean {
   return Boolean(view?.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches && height > 0)
 }
 
+function isInsideElement(target: EventTarget | null | undefined, element: HTMLElement): boolean {
+  if (!target) return true
+  return typeof (target as Node).nodeType === "number" && element.contains(target as Node)
+}
+
+function edgeTouchCount(event: TouchEvent, element: HTMLElement): number {
+  let count = 0
+  for (let i = 0; i < event.touches.length; i++) {
+    if (isInsideElement(event.touches[i]?.target, element)) count += 1
+  }
+  return count
+}
+
+function startedTouch(event: TouchEvent, element: HTMLElement): Touch | undefined {
+  if (event.changedTouches) {
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      const item = event.changedTouches[i]
+      if (item && isInsideElement(item.target, element)) return item
+    }
+  }
+  for (let i = 0; i < event.touches.length; i++) {
+    const item = event.touches[i]
+    if (item && isInsideElement(item.target, element)) return item
+  }
+  return event.changedTouches?.[0] ?? event.touches[0]
+}
+
+function findTouch(list: TouchList | undefined, id: number): Touch | undefined {
+  if (!list) return undefined
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i]
+    if (item && item.identifier === id) return item
+  }
+  return undefined
+}
+
 // Reserve the two noninteractive edge strips for a single finger. The sheet
 // only observes touches, leaving native controls and scrolling alone.
 export function useEdgeSwipe(
@@ -32,11 +68,20 @@ export function useEdgeSwipe(
   perform: () => void,
   getDragTargets?: () => EdgeSwipeDragTargets | null,
 ) {
-  const run = useEffectEvent(perform)
-  const resolveDrag = useEffectEvent(() => getDragTargets?.() ?? null)
+  // React 19.2.6 does not refresh useEffectEvent inside React.memo components (row 2387),
+  // freezing callbacks from the first render (e.g. locked=true in PhoneStatusBar). Keep them in refs.
+  const performRef = useRef(perform)
+  const dragTargetsRef = useRef(getDragTargets)
+  useLayoutEffect(() => {
+    performRef.current = perform
+    dragTargetsRef.current = getDragTargets
+  })
+  const run = () => performRef.current()
+  const resolveDrag = () => dragTargetsRef.current?.() ?? null
   useLayoutEffect(() => {
     const element = ref.current!
-    let start: { readonly id: number; readonly x: number; readonly y: number } | null = null
+    const dir = zone === "top" ? 1 : -1
+    let start: { readonly id: number; readonly x: number; readonly y: number; readonly onRange: boolean } | null = null
     let drag: {
       readonly home: HTMLElement | null
       readonly frame: HTMLElement
@@ -111,7 +156,7 @@ export function useEdgeSwipe(
     }
 
     function down(event: TouchEvent) {
-      const touch = event.touches[0]
+      const touch = startedTouch(event, element)
       // Chrome may adjust a nearby contact onto the strip. Only claim starts inside the bottom edge.
       if (zone === "bottom" && touch && touch.clientY < element.getBoundingClientRect().top) return cancel()
       // Quick Settings ("panel") allows vertical swipe-up starting on brightness/volume range sliders;
@@ -119,7 +164,7 @@ export function useEdgeSwipe(
       const excluded = zone === "panel"
         ? "input:not([type=range]),textarea,[contenteditable=true]"
         : "input,textarea,[contenteditable=true]"
-      const valid = event.touches.length === 1 && touch && !(event.target as Element).closest(excluded)
+      const valid = edgeTouchCount(event, element) === 1 && touch && !(event.target as Element).closest(excluded)
       if (!valid) return cancel()
       if (arrived) {
         // On its way to the Desk: a second touch brings it there at once and drags nothing, the window is already leaving.
@@ -131,7 +176,8 @@ export function useEdgeSwipe(
         clearSettle()
         clearInline(prev.home, prev.frame, prev.controls, prev.dock)
       }
-      start = { id: touch.identifier, x: touch.clientX, y: touch.clientY }
+      const onRange = zone === "panel" && Boolean((event.target as Element).closest("input[type=range]"))
+      start = { id: touch.identifier, x: touch.clientX, y: touch.clientY, onRange }
       if (zone === "bottom") {
         const targets = resolveDrag()
         // Measure frame height before toggling data-home-dragging so touchstart never triggers read-after-write layout (Row 1394).
@@ -163,18 +209,22 @@ export function useEdgeSwipe(
     }
 
     function move(event: TouchEvent) {
-      const touch = event.touches[0]
-      if (!start || !touch || event.touches.length !== 1) return cancel()
+      if (!start) return
+      if (edgeTouchCount(event, element) !== 1) return cancel()
+      const touch = findTouch(event.touches, start.id) ?? findTouch(event.changedTouches, start.id)
+      if (!touch) return cancel()
       const dx = Math.abs(touch.clientX - start.x)
       const dy = Math.abs(touch.clientY - start.y)
       if (drag) {
-        if (!drag.engaged && dx > 12 && dx > dy) return cancel()
         const upward = Math.max(0, start.y - touch.clientY)
         const dt = Math.max(1, event.timeStamp - drag.lastT)
         drag.vy = (drag.lastY - touch.clientY) / dt
         drag.lastY = touch.clientY
         drag.lastT = event.timeStamp
-        if (upward <= 0 && !drag.engaged) return
+        // A real thumb arc often drifts sideways before sweeping up (row 2387): wait for vertical
+        // travel to catch up rather than cancelling early, so slanted starts still go home while
+        // purely sideways wiggles never lift the window.
+        if (!drag.engaged && (upward <= 0 || upward < dx)) return
         if (!drag.engaged) {
           drag.engaged = true
           if (drag.home) drag.home.dataset.homeDragging = "true"
@@ -192,8 +242,8 @@ export function useEdgeSwipe(
         if (drag.controls) drag.controls.style.opacity = String(Math.max(0, 1 - progress * 1.6))
         return
       }
-      if (dx > 12 && dx > dy) return cancel()
-      const distance = (touch.clientY - start.y) * (zone === "top" ? 1 : -1)
+      if (start.onRange && dx > 12 && dx > dy) return cancel()
+      const distance = (touch.clientY - start.y) * dir
       if (distance >= COMMIT_PX && distance > dx * 1.5) {
         cancel()
         run()
@@ -201,17 +251,23 @@ export function useEdgeSwipe(
     }
 
     function end(event: TouchEvent) {
+      if (!start) return
+      const touch = findTouch(event.changedTouches, start.id)
+      if (!touch) {
+        // An unrelated resting finger elsewhere on the glass lifted; keep tracking our edge touch.
+        if (event.changedTouches && event.changedTouches.length > 0) return
+        return cancel()
+      }
       const origin = start
       const active = drag
       start = null
       drag = null
-      const touch = event.changedTouches[0]
-      if (!origin || !touch || touch.identifier !== origin.id || event.touches.length) {
+      if (edgeTouchCount(event, element) !== 0) {
         if (active) clearInline(active.home, active.frame, active.controls, active.dock)
         return
       }
       const dx = Math.abs(touch.clientX - origin.x)
-      const distance = (touch.clientY - origin.y) * (zone === "top" ? 1 : -1)
+      const distance = (touch.clientY - origin.y) * dir
       if (active?.engaged) {
         const rawDt = Math.max(0, event.timeStamp - active.lastT)
         const vy = touch.clientY !== active.lastY ? (active.lastY - touch.clientY) / Math.max(1, rawDt) : rawDt <= 80 ? active.vy : 0
@@ -259,12 +315,19 @@ export function useEdgeSwipe(
       run()
     }
 
+    function onCancel(event: TouchEvent) {
+      if (start && event.changedTouches && event.changedTouches.length > 0 && !findTouch(event.changedTouches, start.id)) {
+        return
+      }
+      cancel()
+    }
+
     // Chrome adjusts touches toward mouse targets. Keep the handle eligible without taking focus.
     function keepFocus(event: MouseEvent) { event.preventDefault() }
     if (zone === "bottom") element.addEventListener("mousedown", keepFocus)
     element.addEventListener("touchstart", down, { passive: zone === "panel" })
     element.addEventListener("touchmove", move, { passive: true })
-    element.addEventListener("touchcancel", cancel)
+    element.addEventListener("touchcancel", onCancel)
     element.addEventListener("touchend", end, { passive: true })
     return () => {
       cancel()
@@ -277,7 +340,7 @@ export function useEdgeSwipe(
       if (zone === "bottom") element.removeEventListener("mousedown", keepFocus)
       element.removeEventListener("touchstart", down)
       element.removeEventListener("touchmove", move)
-      element.removeEventListener("touchcancel", cancel)
+      element.removeEventListener("touchcancel", onCancel)
       element.removeEventListener("touchend", end)
     }
   }, [ref, zone])
