@@ -383,6 +383,7 @@ export async function runLifecycle({
   model = null,
   leaveClean = false,
   deadlineMs = 25 * 60_000,
+  cleanupUninstallTimeoutMs = 120_000,
   home = homedir(),
   uid = userInfo().uid,
   exists = pathEntryExists,
@@ -446,8 +447,10 @@ export async function runLifecycle({
 
   async function setup(label, ...rest) {
     const lastArg = rest.at(-1)
-    const allowAfterAbort = Boolean(lastArg && typeof lastArg === "object" && lastArg.allowAfterAbort)
-    const args = allowAfterAbort ? rest.slice(0, -1) : rest
+    const hasOptions = Boolean(lastArg && typeof lastArg === "object")
+    const allowAfterAbort = Boolean(hasOptions && lastArg.allowAfterAbort)
+    const timeoutMs = hasOptions && Number.isFinite(lastArg.timeoutMs) ? lastArg.timeoutMs : null
+    const args = hasOptions ? rest.slice(0, -1) : rest
     if (!allowAfterAbort && runAbort.signal.aborted) {
       throw runAbort.signal.reason
     }
@@ -468,6 +471,11 @@ export async function runLifecycle({
     for (const stream of [child.stdout, child.stderr]) {
       stream.on("data", chunk => { text += chunk })
     }
+    const stepAbort = new AbortController()
+    const stepTimer = timeoutMs === null ? null : setTimeout(() => {
+      stepAbort.abort(new Error(`${label}: not within ${Math.max(1, Math.round(timeoutMs / 1000))} s`))
+    }, timeoutMs)
+    const activeSignal = allowAfterAbort ? stepAbort.signal : runAbort.signal
     const onAbort = () => {
       try {
         child.kill("SIGTERM")
@@ -475,9 +483,7 @@ export async function runLifecycle({
         // Child already exited.
       }
     }
-    if (!allowAfterAbort) {
-      runAbort.signal.addEventListener("abort", onAbort, { once: true })
-    }
+    activeSignal.addEventListener("abort", onAbort, { once: true })
     let code = null
     try {
       code = await new Promise(done => {
@@ -492,26 +498,21 @@ export async function runLifecycle({
         const onGraceAbort = () => {
           graceTimer = setTimeout(() => finish(null), 5_000)
         }
-        if (!allowAfterAbort) {
-          runAbort.signal.addEventListener("abort", onGraceAbort, { once: true })
-        }
+        activeSignal.addEventListener("abort", onGraceAbort, { once: true })
         child.once("close", exitCode => {
-          if (!allowAfterAbort) {
-            runAbort.signal.removeEventListener("abort", onGraceAbort)
-          }
+          activeSignal.removeEventListener("abort", onGraceAbort)
           finish(exitCode)
         })
       })
     } finally {
-      if (!allowAfterAbort) {
-        runAbort.signal.removeEventListener("abort", onAbort)
-      }
+      if (stepTimer) clearTimeout(stepTimer)
+      activeSignal.removeEventListener("abort", onAbort)
     }
     const seconds = Number(((Date.now() - started) / 1000).toFixed(1))
     timings[label] = seconds
     writeFileSync(join(evidence, `${label}.txt`), `$ ${displayCmd}\n${text}\n[ended with ${code} after ${seconds} s]\n`)
-    if (!allowAfterAbort && runAbort.signal.aborted) {
-      throw runAbort.signal.reason
+    if (activeSignal.aborted) {
+      throw activeSignal.reason
     }
     const last = text.trim().split("\n").filter(Boolean).at(-1) ?? ""
     return { good: code === 0, text, seconds, detail: `${seconds} s, "${last}"` }
@@ -762,8 +763,6 @@ export async function runLifecycle({
     }
   } finally {
     clearTimeout(deadline)
-    process.off("SIGTERM", onSigTerm)
-    process.off("SIGINT", onSigInt)
     if (leaveClean) {
       if (pathEntryExists(paths.foreignDropInDir)) {
         rmSync(paths.foreignDropInDir, { recursive: true, force: true })
@@ -774,7 +773,10 @@ export async function runLifecycle({
         }
       }
       if (pathEntryExists(paths.root)) {
-        const cleaned = await setup("6-cleanup-uninstall", "--uninstall", { allowAfterAbort: true }).catch(error => {
+        const cleaned = await setup("6-cleanup-uninstall", "--uninstall", {
+          allowAfterAbort: true,
+          timeoutMs: cleanupUninstallTimeoutMs,
+        }).catch(error => {
           say(`cleanup uninstall warning: ${error.message}`)
           return { good: false }
         })
@@ -798,6 +800,8 @@ export async function runLifecycle({
         say(`cleanup daemon-reload skipped: ${error.message}`)
       }
     }
+    process.off("SIGTERM", onSigTerm)
+    process.off("SIGINT", onSigInt)
     controlPlane.stop()
     bundleServer?.stop()
     modelServer?.stop()

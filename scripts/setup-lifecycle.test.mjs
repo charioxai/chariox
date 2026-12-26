@@ -704,3 +704,46 @@ exec sleep 30
   assert.equal(pathEntryExists(paths.providersDir), false, "run-created providersDir must be removed on deadline teardown")
   assert.equal(pathEntryExists(paths.state), false, "state must be removed on deadline teardown")
 })
+
+test("runLifecycle bounds a hanging cleanup --uninstall with cleanupUninstallTimeoutMs and still falls back to bare teardown", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "setup-lifecycle-cleanup-timeout-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const home = join(dir, "home")
+  const bundleDir = join(dir, "bundle")
+  const evidence = join(dir, "evidence")
+  await mkdir(home, { recursive: true })
+  await mkdir(bundleDir, { recursive: true })
+  const paths = pathsForHost(home, 1000)
+
+  const fakeSetup = join(bundleDir, "chariox-setup")
+  await writeFile(fakeSetup, `#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${paths.root}/current/bin" "${paths.nodeDir}" "${paths.providersDir}" "${paths.state}"
+if [[ "\${1:-}" == "--uninstall" ]]; then
+  exec sleep 30
+fi
+exit 1
+`)
+  await chmod(fakeSetup, 0o755)
+
+  const result = await runLifecycle({
+    bundleDir,
+    evidence,
+    runSeconds: 1,
+    model: "openai/gpt-4o-mini",
+    leaveClean: true,
+    deadlineMs: 5_000,
+    cleanupUninstallTimeoutMs: 200,
+    home,
+    uid: 1000,
+    exists: p => p.startsWith(home) && pathEntryExists(p),
+    createControlPlane: () => ({ apiUrl: "http://127.0.0.1:1", approvals: [], stop() {} }),
+  })
+  assert.equal(result.verdict, "RED")
+  assert.equal(result.exitCode, 1)
+  const summary = JSON.parse(await readFile(join(evidence, "summary.json"), "utf8"))
+  assert.equal(summary.verdict, "RED")
+  assert.equal(pathEntryExists(paths.root), false, "fallback teardown must remove install root after cleanup uninstall timeout")
+  assert.equal(pathEntryExists(paths.nodeDir), false, "fallback teardown must remove nodeDir")
+  assert.equal(pathEntryExists(paths.providersDir), false, "fallback teardown must remove providersDir")
+})
