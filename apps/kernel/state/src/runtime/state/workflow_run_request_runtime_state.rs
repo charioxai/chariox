@@ -582,7 +582,6 @@ impl KernelRuntimeState {
         // among it, takes every run lane in the Room again.
         drop(provider_run_permits);
         if !pause {
-            owned.archive_and_publish_terminal_workflow_runs(session_id)?;
             self.cancel_workflow_agent_tasks(session_id, &workflow_run_id)
                 .await?;
         }

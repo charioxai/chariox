@@ -198,21 +198,13 @@ impl SessionService {
         &mut self,
         session_id: &str,
     ) -> Result<Vec<WorkflowRun>, DaemonError> {
-        self.archive_terminal_workflow_runs_if(session_id, |_| true)
-    }
-
-    pub fn archive_terminal_workflow_runs_if(
-        &mut self,
-        session_id: &str,
-        allow: impl FnMut(&WorkflowRun) -> bool,
-    ) -> Result<Vec<WorkflowRun>, DaemonError> {
         let session =
             self.store
                 .get_mut(session_id)
                 .ok_or_else(|| DaemonError::SessionNotFound {
                     session_id: session_id.to_string(),
                 })?;
-        Ok(session.archive_terminal_workflow_runs_if(allow))
+        Ok(session.archive_terminal_workflow_runs())
     }
 
     pub fn restore_active_workflow_runs(

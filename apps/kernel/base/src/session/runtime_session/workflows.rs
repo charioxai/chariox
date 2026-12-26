@@ -681,13 +681,6 @@ impl RuntimeSession {
     /// A terminal run leaves the hot snapshot once settled, except one that still needs
     /// someone: it stays until the person opens it or a newer run of its workflow starts.
     pub fn archive_terminal_workflow_runs(&mut self) -> Vec<WorkflowRun> {
-        self.archive_terminal_workflow_runs_if(|_| true)
-    }
-
-    pub fn archive_terminal_workflow_runs_if(
-        &mut self,
-        mut allow: impl FnMut(&WorkflowRun) -> bool,
-    ) -> Vec<WorkflowRun> {
         let pending_settlement = self.workflow_run_ids_pending_prompt_settlement();
         let mut active = Vec::with_capacity(self.workflow_runs.len());
         let mut archived = Vec::new();
@@ -695,7 +688,6 @@ impl RuntimeSession {
             if workflow_run.status().is_terminal()
                 && !pending_settlement.contains(workflow_run.id())
                 && !workflow_run.attention()
-                && allow(&workflow_run)
             {
                 archived.push(workflow_run);
             } else {
