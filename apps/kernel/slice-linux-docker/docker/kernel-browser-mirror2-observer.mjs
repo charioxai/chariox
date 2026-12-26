@@ -1027,7 +1027,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       /(?:^|[\s,])(?:transform|perspective|filter|backdrop-filter|rotate|scale|translate|contain)(?=$|[\s,])/.test(style.willChange || '') ||
       style.contentVisibility === 'auto' || style.contentVisibility === 'hidden';
     const hasFixedContainingBlock = node => {
-      for (let at = flatAncestor(node), depth = 0; at && depth < DEPTH && at !== at.ownerDocument.documentElement && at !== at.ownerDocument.body; depth++, at = flatAncestor(at)) {
+      for (let at = flatAncestor(node), depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) {
         const style = (at.ownerDocument?.defaultView ?? window).getComputedStyle(at);
         if (style.display !== 'contents' && fixedContainingBlock(style)) return true;
       }
@@ -1044,7 +1044,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         painted = true;
         let fixed = false;
         for (let at = el; at && at !== root; at = at.parentElement) {
-          if (view.getComputedStyle(at).position === 'fixed') { fixed = true; break; }
+          const st = view.getComputedStyle(at);
+          if (at !== el && st.display !== 'contents' && fixedContainingBlock(st)) fixed = false;
+          if (st.position === 'fixed') fixed = true;
         }
         if (!fixed) return false;
       }
@@ -1059,14 +1061,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (r.width > 0 && r.height > 0) return false;
       if (hasFixedContainingBlock(node)) return false;
       const style = (node.ownerDocument?.defaultView ?? window).getComputedStyle(node);
-      return style.position === 'fixed' || fixedClosedContent(node);
+      if (style.position === 'fixed') return true;
+      if (style.display !== 'contents' && fixedContainingBlock(style)) return false;
+      return fixedClosedContent(node);
     };
     const hostBox = node => viewportHost(node) ? [0, 0, 0, 0] : box(node);
     const sentViewportHosts = new Set();
-    const syncViewportHosts = ops => {
+    const syncViewportHosts = (ops, urgent = false) => {
       for (const id of opaque) {
         const node = nodes.get(id);
         if (!node?.isConnected || kindOf.get(id) !== 'tile' || !closedRoots.has(node)) { sentViewportHosts.delete(id); continue; }
+        if (urgent && !dirty.attrs.has(node)) { if (!tileTimer) tileTimer = setTimeout(() => { tileTimer = 0; wake(); }, 100); continue; }
         const anchored = viewportHost(node);
         if (anchored === sentViewportHosts.has(id)) continue;
         if (anchored) sentViewportHosts.add(id); else sentViewportHosts.delete(id);
@@ -2779,7 +2784,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         childList(node, out, ops);
       }
       syncWaapi(waapiState, ops);
-      syncViewportHosts(ops);
+      syncViewportHosts(ops, urgent);
       // Masks and opaque regions (few): their size, and a mask's display, follow layout and style without
       // records (a Vault-filled field toggling display, a canvas resized by CSS); a new display re-serializes.
       // Defer ordinary tile size reads during an urgent DOM echo so a root class/theme toggle does not
@@ -3043,7 +3048,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Row 489: a closed root's content can paint outside its host's box (Chromium's PDF body is 0 high, its viewer
       // iframe absolute in the root): the region covers that ink, as opaqueBoxes reports it.
       // The host's own box stays the origin (element offset, input); only the captured area grows to the root's ink.
-      let bounds=box(node),clip=clipAncestors(node,intersect(closedInk(node,bounds)??bounds,[0,0,node.ownerDocument.defaultView.innerWidth,node.ownerDocument.defaultView.innerHeight]));
+      let bounds=hostBox(node),clip=clipAncestors(node,intersect(closedInk(node,bounds)??bounds,[0,0,node.ownerDocument.defaultView.innerWidth,node.ownerDocument.defaultView.innerHeight]));
       for(let view=node.ownerDocument.defaultView;view !== window;view=view.parent){
         const owner=view.frameElement;if(!owner)throw new Error('mirror2 frame unavailable');
         // The owner's origin maps the child by translation only: a rotated/scaled owner (or ancestor of it) would misplace the crop.
@@ -3706,7 +3711,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const into = (value, low, high) => value >= low && value < high ? value : nearest ? Math.min(Math.max(value, low), high - 1) : null;
       for (let view = node.ownerDocument.defaultView; ; view = view.parent) {
         x = into(x, 0, view.innerWidth); y = into(y, 0, view.innerHeight);
-        let pos = node.nodeType === 1 ? view.getComputedStyle(node).position : 'static';
+        let pos = node.nodeType === 1 ? (viewportHost(node) ? 'fixed' : view.getComputedStyle(node).position) : 'static';
         let escapedTopLayer = node.nodeType === 1 && topLayer(node);
         for (let el = flatAncestor(node), depth = 0; !escapedTopLayer && x !== null && y !== null && el && depth < DEPTH && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; depth++, el = flatAncestor(el)) {
           const style = view.getComputedStyle(el);
