@@ -242,6 +242,9 @@ impl fmt::Debug for StartDuplexSessionRequest {
 pub struct StartedDuplexSession {
     pub summary: DuplexSessionSummary,
     pub actions: broadcast::Receiver<DuplexAction>,
+    /// True only when this started session actually runs with [`TurnEnd::Early`] (for example
+    /// OpenAI Realtime with early replies enabled; Gemini Live always forces [`TurnEnd::Certain`]).
+    pub early_replies: bool,
 }
 
 enum SessionCommand {
@@ -575,6 +578,7 @@ impl DuplexSessionManager {
         Ok(StartedDuplexSession {
             summary,
             actions: actions_rx,
+            early_replies: turn_end == TurnEnd::Early,
         })
     }
 
@@ -1024,6 +1028,9 @@ async fn run_duplex_session(
                     Some(SessionCommand::SendGuidance { guidance, reply }) => {
                         let result = uplink.send_guidance(&guidance).await;
                         if result.is_ok() {
+                            if guidance.speak_now {
+                                held.open_for_guidance();
+                            }
                             send(DuplexAction::GuidanceApplied {
                                 text: guidance.text,
                             });

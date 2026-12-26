@@ -3822,7 +3822,7 @@ async fn backchannel_mm_resumes_across_200_400_600ms_rtt_while_real_interrupt_ne
         .await;
 
         // Turn 1: paced caller turn so the call measures this session's actual round trip
-        // (`speech_stopped` arrives `200 ms server VAD + added_rtt_ms` after the last voiced frame).
+        // (`speech_stopped` arrives `300 ms server VAD + added_rtt_ms` after the last voiced frame).
         phone.voice.pcm_frames(vec![vec![0u8; VAD_FRAME_BYTES]; 30]);
         tokio::time::sleep(Duration::from_millis(60)).await;
         let turn1_start = Instant::now();
@@ -3884,7 +3884,7 @@ async fn backchannel_mm_resumes_across_200_400_600ms_rtt_while_real_interrupt_ne
         }
 
         // Check 1: mid-sentence "Mm." (360 ms paced caller speech, matching real call A9t).
-        // With server VAD (200 ms) + added_rtt_ms, `speech_stopped` arrives at 760 / 960 / 1160 ms
+        // With server VAD (300 ms) + added_rtt_ms, `speech_stopped` arrives at 860 / 1060 / 1260 ms
         // wall clock (> 750 ms), while the caller was only HEARD for 360 ms (<= 750 ms).
         let stops_before = phone.voice.sink.stop_count();
         let mm_start = Instant::now();
@@ -4086,4 +4086,307 @@ async fn backchannel_mm_resumes_across_200_400_600ms_rtt_while_real_interrupt_ne
             "rtt={added_rtt_ms}: real interruption must discard old reply and play only 400 ms replacement (wrote {replacement_written} bytes)"
         );
     }
+}
+
+#[tokio::test]
+async fn resumed_sentence_after_mm_still_fast_stops_and_wordless_backchannel_allows_guidance() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let phone = Phone::new(
+        "backchannel-resumed-faststop-and-guidance",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    until("opening greeting finished", || {
+        phone.voice.sink.total_bytes_written() >= 6_000 && !conversation.is_agent_speaking()
+    })
+    .await;
+
+    // 1. Mid-sentence wordless backchannel with NO early reply started by the service:
+    //    must resume the paused sentence AND keep fast local barge-in active on the resumed tail.
+    phone.voice.pcm_frames(vec![vec![0u8; VAD_FRAME_BYTES]; 30]);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let sent_before = phone.voice.sink.total_bytes_written();
+    voice
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": reply_audio(2_600),
+        }))
+        .unwrap();
+    voice.send.send(json!({"type": "response.done"})).unwrap();
+    until("long reply started", || {
+        phone.voice.sink.total_bytes_written() >= sent_before + 6_400
+            && conversation.is_agent_speaking()
+    })
+    .await;
+
+    // 320 ms wordless "Mm." (16 frames >= 15 frames that previously poisoned p90 after quiet reset).
+    let stops_before_mm = phone.voice.sink.stop_count();
+    let mm_start = Instant::now();
+    {
+        let kit = Arc::clone(&phone.voice);
+        tokio::spawn(async move {
+            kit.speech(6);
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                kit.speech(1);
+            }
+        });
+    }
+    until("local pause fired on Mm.", || {
+        phone.voice.sink.stop_count() > stops_before_mm
+    })
+    .await;
+    assert!(mm_start.elapsed() < Duration::from_millis(300));
+    let paused_bytes = phone.voice.sink.total_bytes_written();
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_started"}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    // Wordless completion with NO `response.created` emitted (reproduces HeldReply::discard empty-queue case).
+    voice
+        .send
+        .send(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "",
+        }))
+        .unwrap();
+
+    until("sentence resumed after wordless Mm.", || {
+        phone.voice.sink.total_bytes_written() >= paused_bytes + 6_400
+    })
+    .await;
+
+    // Now interrupt the RESUMED sentence: fast local barge-in MUST still stop within 300 ms
+    // (previously broken because the 320 ms "Mm." poisoned floor_ring during LocalPause/PendingBackchannel).
+    let stops_before_cut = phone.voice.sink.stop_count();
+    let cut_start = Instant::now();
+    phone.voice.speech(12);
+    while phone.voice.sink.stop_count() == stops_before_cut {
+        assert!(
+            cut_start.elapsed() < Duration::from_millis(300),
+            "interrupting a resumed sentence after 'Mm.' must still fast-stop within 300 ms"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_started"}))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    voice
+        .send
+        .send(json!({"type": "input_audio_buffer.speech_stopped"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "Wait, hold on.",
+        }))
+        .unwrap();
+    voice
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": reply_audio(200),
+        }))
+        .unwrap();
+    voice.send.send(json!({"type": "response.done"})).unwrap();
+    until("interruption reply finished", || {
+        !conversation.is_agent_speaking()
+    })
+    .await;
+
+    // 2. Subsequent explicit `speak_now` guidance after a wordless backchannel discard MUST NOT be
+    //    cancelled by a stale `State::Dropped` in `HeldReply`.
+    let sent_before_guidance = phone.voice.sink.total_bytes_written();
+    let guidance_calls_before = voice.received("response.create").len();
+    conversation.speak("All done, goodbye!", false).await;
+    voice
+        .until_received("response.create", |_| {
+            voice.received("response.create").len() > guidance_calls_before
+        })
+        .await;
+    voice
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": reply_audio(400),
+        }))
+        .unwrap();
+    voice.send.send(json!({"type": "response.done"})).unwrap();
+    until("guidance reply played after wordless backchannel", || {
+        phone.voice.sink.total_bytes_written() >= sent_before_guidance + 10_000
+    })
+    .await;
+    until("guidance reply finished cleanly", || {
+        !conversation.is_agent_speaking()
+    })
+    .await;
+    assert_eq!(
+        voice.received("response.cancel").len(),
+        0,
+        "speak_now guidance after wordless backchannel must never be cancelled"
+    );
+}
+
+#[tokio::test]
+async fn response_finished_mid_playback_preserves_echo_window_against_delayed_echo() {
+    let voice = LoopbackVoice::start(Service::TalksWithoutMarks).await;
+    let phone = Phone::new(
+        "response-finished-preserves-echo-window",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame["item"]["role"] == "system"
+        })
+        .await;
+    until("opening greeting finished", || {
+        phone.voice.sink.total_bytes_written() >= 6_000 && !conversation.is_agent_speaking()
+    })
+    .await;
+
+    // Stream a loud (-10 dBFS, 600 Hz in the telephony passband) 1.2 s reply whose
+    // `response.done` arrives mid-playback.
+    let loud_reply_24k = {
+        let target_rms = 32767.0 * 10f32.powf(-10.0 / 20.0);
+        let amp = (target_rms * std::f32::consts::SQRT_2).min(32767.0);
+        let samples: Vec<u8> = (0..24_000 * 12 / 10)
+            .flat_map(|i| {
+                let w = 2.0 * std::f32::consts::PI * 600.0 * (i as f32 / 24_000.0);
+                ((w.sin() * amp).round().clamp(-32767.0, 32767.0) as i16).to_le_bytes()
+            })
+            .collect();
+        base64::engine::general_purpose::STANDARD.encode(samples)
+    };
+    let echo_m22_16k = {
+        let target_rms = 32767.0 * 10f32.powf(-22.0 / 20.0);
+        let scale = target_rms / 0.455_521_7;
+        (0..VAD_FRAME_BYTES / 2)
+            .flat_map(|i| {
+                let t = i as f32 / 16_000.0;
+                let w = 2.0 * std::f32::consts::PI * 160.0 * t;
+                let v = 0.55 * w.sin() + 0.30 * (2.0 * w).sin() + 0.15 * (3.0 * w).sin();
+                ((v * scale).round().clamp(-32767.0, 32767.0) as i16).to_le_bytes()
+            })
+            .collect::<Vec<u8>>()
+    };
+
+    let sent_before = phone.voice.sink.total_bytes_written();
+    voice
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    voice
+        .send
+        .send(json!({
+            "type": "response.output_audio.delta",
+            "delta": loud_reply_24k,
+        }))
+        .unwrap();
+    until("loud reply actively playing", || {
+        phone.voice.sink.total_bytes_written() >= sent_before + 6_400
+    })
+    .await;
+    let stops_before = phone.voice.sink.stop_count();
+    // `response.done` arrives while ~1.0 s of outbound audio is still queued.
+    voice.send.send(json!({"type": "response.done"})).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Delayed -22 dBFS echo right after `response.done` MUST NOT false-pause playback.
+    phone.voice.pcm_frames(vec![echo_m22_16k; 6]);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        phone.voice.sink.stop_count(),
+        stops_before,
+        "ResponseFinished mid-playback must preserve the 240 ms echo window against -22 dBFS echo"
+    );
+    until("loud reply finishes cleanly", || {
+        !conversation.is_agent_speaking()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_turn_end_certain_session_never_guards_mid_sentence_backchannel() {
+    let voice = LoopbackVoice::start(Service::Gemini).await;
+    let (phone, _call_id, conversation, _ear) =
+        talking_with_an_ear("gemini-no-backchannel-guard", &voice).await;
+
+    let sent_before = phone.voice.sink.total_bytes_written();
+    voice.says("This is a long Gemini reply that gets interrupted.", 2_000);
+    until("Gemini long reply started", || {
+        phone.voice.sink.total_bytes_written() >= sent_before + 6_400
+            && conversation.is_agent_speaking()
+    })
+    .await;
+
+    // Gemini Live emits `interrupted: true` (`BargeIn` -> `CallerSpeechStarted` + `StopPlayback`)
+    // and never emits `CallerSpeechStopped`. Because Gemini runs `TurnEnd::Certain`, mid-sentence
+    // barge-in must discard `outbound` immediately without entering `PendingBackchannel` (which
+    // would keep `outbound` non-empty and `is_agent_speaking()` true for >= 1.4 s).
+    let stops_before = phone.voice.sink.stop_count();
+    let barge_in_at = Instant::now();
+    voice
+        .send
+        .send(json!({"serverContent": {"interrupted": true}}))
+        .unwrap();
+    until("Gemini barge-in clears speaking immediately", || {
+        !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        barge_in_at.elapsed() < Duration::from_millis(300),
+        "Gemini mid-sentence barge-in must clear outbound immediately instead of holding PendingBackchannel (took {:?})",
+        barge_in_at.elapsed()
+    );
+    assert!(
+        phone.voice.sink.stop_count() > stops_before,
+        "Gemini mid-sentence barge-in must stop playback immediately"
+    );
+    let bytes_at_stop = phone.voice.sink.total_bytes_written();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        phone.voice.sink.total_bytes_written(),
+        bytes_at_stop,
+        "Gemini mid-sentence barge-in must discard remaining buffered reply audio"
+    );
 }
