@@ -1349,7 +1349,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 .terminal-os .workflow-inspector-body > .workflow-settings > .workflow-settings-tabs::before {
   content: "";
   position: absolute;
-  z-index: -1;
+  z-index: calc(var(--z-raised) * -1);
   inset: calc(var(--density-gap) * 1.5) calc(var(--density-gap) * 1.5) 0;
   border-radius: var(--density-radius);
   background: color-mix(in srgb, var(--ink) 6%, var(--paper));

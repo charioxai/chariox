@@ -124,7 +124,7 @@ export const phoneWorkSheetStyles = `
     .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"][data-leaving] { animation: phone-dialog-stays var(--move-duration) forwards; }
     .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"][data-leaving]::before { animation: phone-shade-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
     .terminal-os .shell .phone-menu-scrim[data-leaving] { animation: phone-shade-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
-    .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"][data-sheet-dismissing]::before { animation: phone-shade-leaves 140ms linear forwards; }
+    .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"][data-sheet-dismissing]::before { animation: phone-shade-leaves var(--motion-140) linear forwards; }
     .terminal-os .shell :is(.shell-overlay[data-leaving] > *, [data-leaving])[data-phone-sheet] { animation: phone-sheet-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
     .terminal-os .shell .phone-menu-scrim { will-change: opacity; }
     .terminal-os .shell .phone-menu-scrim:not([data-sheet-dragging]) {
