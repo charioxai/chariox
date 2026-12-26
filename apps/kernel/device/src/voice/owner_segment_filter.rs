@@ -41,8 +41,20 @@ const MAX_SEGMENT_FRAMES: usize = 200;
 const MAX_MERGED_SEGMENT_FRAMES: usize = 300;
 /// Cap on voiced frames sent to a single speaker check (500 * 20 ms = 10.0 s).
 const MAX_CHECK_FRAMES: usize = 500;
-/// Short fragments within 1.5 s (75 frames) of a kept owner segment stay kept.
-const NEAR_KEEP_FRAMES: usize = 75;
+
+/// Policy controlling when positively identified `VoiceMatch::AnotherVoice` segments are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerFilterMode {
+    /// Open-phone microphone button: a guest holding the open phone who presses the mic button is
+    /// deliberate, so drop `AnotherVoice` segments only when at least one segment in the same
+    /// recording matches the owner (`VoiceMatch::Fits`). Otherwise keep the whole recording as on
+    /// `main`.
+    KeepUnlessOwnerFits,
+    /// Locked phone (double press, "Hey phone"): drop positively identified `AnotherVoice`
+    /// segments even when no owner segment is present; caller surfaces an explicit refusal sentence
+    /// on the lock panel and sends nothing to the assistant.
+    DropStrangerOnly,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilteredSpeech {
@@ -127,25 +139,22 @@ enum SegmentVerdict {
     Short,
 }
 
-fn segment_gap(a: (usize, usize), b: (usize, usize)) -> usize {
-    if a.0 <= b.1 && a.1 >= b.0 {
-        0
-    } else if a.1 < b.0 {
-        b.0 - a.1
-    } else {
-        a.0 - b.1
-    }
-}
-
 /// Filters 16 kHz mono s16le PCM for dictation and talk capture.
 ///
 /// - When `owner_check` is `Some`, splits voiced speech into pause-bounded segments (subdividing
-///   continuous spans at 4 s), drops only segments scoring `VoiceMatch::AnotherVoice`, and keeps
-///   `Fits`, `NotSure`, check errors, and isolated short utterances so the owner is never cut.
-/// - Always applies `trim_dictation_foreground_pcm` to any remaining non-empty speech.
+///   continuous spans at 4 s) and scores segments with >= 600 ms of voiced speech.
+/// - Under [`OwnerFilterMode::KeepUnlessOwnerFits`] (open-phone mic button), `AnotherVoice`
+///   segments are dropped only if at least one segment in the recording scores `VoiceMatch::Fits`;
+///   otherwise the recording is kept untouched so deliberate guest dictation works as on `main`.
+/// - Under [`OwnerFilterMode::DropStrangerOnly`] (locked phone), positively identified
+///   `AnotherVoice` segments are dropped even if no owner segment is present.
+/// - Unscored `Short` segments (< 600 ms), `Fits`, `NotSure`, and check errors are always
+///   preserved so an owner's short reply ("Yes", "Stop") is never cut.
+/// - Applies `trim_dictation_foreground_pcm` to any remaining non-empty speech.
 pub async fn filter_pcm_for_owner(
     pcm: Vec<u8>,
     owner_check: Option<&dyn CallerVoiceCheck>,
+    mode: OwnerFilterMode,
 ) -> FilteredSpeech {
     let Some(owner_check) = owner_check else {
         let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&pcm);
@@ -229,9 +238,9 @@ pub async fn filter_pcm_for_owner(
 
     // 3. Score each segment that has >= MIN_CHECK_VOICED_FRAMES voiced frames.
     let mut verdicts = Vec::with_capacity(segments.len());
-    let mut checked: Vec<(usize, usize, bool)> = Vec::new();
     let mut segments_checked = 0usize;
     let mut segments_dropped = 0usize;
+    let mut any_fits = false;
 
     for &(s, e) in &segments {
         let voiced_indices: Vec<usize> = (s..e).filter(|&idx| voiced[idx]).collect();
@@ -247,44 +256,39 @@ pub async fn filter_pcm_for_owner(
             check_pcm.extend_from_slice(&pcm[start_byte..start_byte + VAD_FRAME_BYTES]);
         }
         // Fail open on errors or NotSure so the owner's sentence is never cut.
-        let keep = match owner_check.compare(check_pcm).await {
-            Ok(VoiceMatch::AnotherVoice) => false,
-            Ok(VoiceMatch::Fits | VoiceMatch::NotSure) | Err(_) => true,
-        };
-        if keep {
-            verdicts.push(SegmentVerdict::Keep);
-        } else {
-            segments_dropped += 1;
-            verdicts.push(SegmentVerdict::Drop);
+        match owner_check.compare(check_pcm).await {
+            Ok(VoiceMatch::AnotherVoice) => {
+                segments_dropped += 1;
+                verdicts.push(SegmentVerdict::Drop);
+            }
+            Ok(VoiceMatch::Fits) => {
+                any_fits = true;
+                verdicts.push(SegmentVerdict::Keep);
+            }
+            Ok(VoiceMatch::NotSure) | Err(_) => {
+                verdicts.push(SegmentVerdict::Keep);
+            }
         }
-        checked.push((s, e, keep));
     }
 
-    // 4. Decide short fragments conservatively: keep isolated short words or fragments near owner
-    //    speech; drop short fragments when all checked speech was AnotherVoice or closest to Drop.
-    let any_keep = checked.iter().any(|&(_, _, keep)| keep);
+    // Open-phone rule: a guest holding the open phone who taps the mic button is deliberate.
+    // Drop other voices ONLY when the owner (`Fits`) is somewhere in the same recording;
+    // otherwise keep the whole recording as on `main`.
+    if mode == OwnerFilterMode::KeepUnlessOwnerFits && !any_fits {
+        return FilteredSpeech {
+            pcm,
+            segments_checked,
+            segments_dropped: 0,
+            foreground_trimmed: false,
+        };
+    }
+
+    // 4. Drop ONLY positively identified `AnotherVoice` segments. Never infer speaker identity
+    //    of an unscored `Short` segment from another segment so short owner replies ("Yes")
+    //    after rejected speech are always preserved.
     let mut keep_mask = vec![false; n_frames];
     for (&(s, e), &verdict) in segments.iter().zip(verdicts.iter()) {
-        let keep = match verdict {
-            SegmentVerdict::Keep => true,
-            SegmentVerdict::Drop => false,
-            SegmentVerdict::Short => {
-                if checked.is_empty() {
-                    true
-                } else if !any_keep {
-                    false
-                } else {
-                    let near_keep = checked.iter().any(|&(cs, ce, ck)| {
-                        ck && segment_gap((s, e), (cs, ce)) <= NEAR_KEEP_FRAMES
-                    });
-                    let nearest_is_keep = checked
-                        .iter()
-                        .min_by_key(|&&(cs, ce, ck)| (segment_gap((s, e), (cs, ce)), u8::from(!ck)))
-                        .is_some_and(|&(_, _, ck)| ck);
-                    near_keep || nearest_is_keep
-                }
-            }
-        };
+        let keep = matches!(verdict, SegmentVerdict::Keep | SegmentVerdict::Short);
         if keep {
             let pad_start = s.saturating_sub(FOREGROUND_LEAD_FRAMES);
             let pad_end = (e + FOREGROUND_TAIL_FRAMES).min(n_frames);
@@ -464,7 +468,7 @@ mod tests {
             pcm.extend_from_slice(&tone_frames(35, -60.0, 100.0)); // 0.7 s pause
         }
         pcm.truncate(1085 * VAD_FRAME_BYTES); // 21.70 s exact
-        let out = filter_pcm_for_owner(pcm, Some(&check)).await;
+        let out = filter_pcm_for_owner(pcm, Some(&check), OwnerFilterMode::DropStrangerOnly).await;
         assert!(
             out.pcm.is_empty(),
             "21.7 s stranger-only recording must be dropped to 0 bytes, got {}",
@@ -486,7 +490,12 @@ mod tests {
         owner_then_stranger.extend_from_slice(&tone_frames(200, -33.0, 900.0)); // 4.0 s stranger (-6 dB)
         owner_then_stranger.extend_from_slice(&tone_frames(25, -60.0, 100.0));
 
-        let out = filter_pcm_for_owner(owner_then_stranger, Some(&check)).await;
+        let out = filter_pcm_for_owner(
+            owner_then_stranger,
+            Some(&check),
+            OwnerFilterMode::KeepUnlessOwnerFits,
+        )
+        .await;
         assert_eq!(out.segments_checked, 2);
         assert_eq!(out.segments_dropped, 1);
         // Kept audio must match owner duration (~2.4 s + 0.7 s lead/tail = 3.1 s), excluding the 4 s stranger.
@@ -504,7 +513,12 @@ mod tests {
         stranger_then_owner.extend_from_slice(&tone_frames(120, -27.0, 220.0)); // 2.4 s owner
         stranger_then_owner.extend_from_slice(&tone_frames(25, -60.0, 100.0));
 
-        let out2 = filter_pcm_for_owner(stranger_then_owner, Some(&check)).await;
+        let out2 = filter_pcm_for_owner(
+            stranger_then_owner,
+            Some(&check),
+            OwnerFilterMode::KeepUnlessOwnerFits,
+        )
+        .await;
         assert_eq!(out2.segments_checked, 2);
         assert_eq!(out2.segments_dropped, 1);
         let out2_frames = out2.pcm.len() / VAD_FRAME_BYTES;
@@ -524,7 +538,8 @@ mod tests {
         let mut short_word = tone_frames(10, -60.0, 100.0);
         short_word.extend_from_slice(&tone_frames(20, -27.0, 220.0));
         short_word.extend_from_slice(&tone_frames(10, -60.0, 100.0));
-        let out_short = filter_pcm_for_owner(short_word, Some(&fits)).await;
+        let out_short =
+            filter_pcm_for_owner(short_word, Some(&fits), OwnerFilterMode::DropStrangerOnly).await;
         assert_eq!(out_short.segments_checked, 0);
         assert!(out_short.pcm.len() >= 20 * VAD_FRAME_BYTES);
 
@@ -532,7 +547,8 @@ mod tests {
         let mut quiet = tone_frames(25, -62.0, 100.0);
         quiet.extend_from_slice(&tone_frames(120, -50.0, 220.0));
         quiet.extend_from_slice(&tone_frames(25, -62.0, 100.0));
-        let out_quiet = filter_pcm_for_owner(quiet, Some(&fits)).await;
+        let out_quiet =
+            filter_pcm_for_owner(quiet, Some(&fits), OwnerFilterMode::DropStrangerOnly).await;
         assert_eq!(out_quiet.segments_dropped, 0);
         assert!(out_quiet.pcm.len() >= 120 * VAD_FRAME_BYTES);
 
@@ -542,17 +558,28 @@ mod tests {
         paused.extend_from_slice(&tone_frames(50, -60.0, 100.0));
         paused.extend_from_slice(&tone_frames(80, -27.0, 220.0));
         paused.extend_from_slice(&tone_frames(20, -60.0, 100.0));
-        let out_paused = filter_pcm_for_owner(paused.clone(), Some(&fits)).await;
+        let out_paused = filter_pcm_for_owner(
+            paused.clone(),
+            Some(&fits),
+            OwnerFilterMode::DropStrangerOnly,
+        )
+        .await;
         assert_eq!(out_paused.segments_dropped, 0);
         assert!(out_paused.pcm.len() >= 160 * VAD_FRAME_BYTES);
 
         // NotSure verdict -> kept (never cuts uncertain owner speech).
-        let out_not_sure = filter_pcm_for_owner(paused.clone(), Some(&not_sure)).await;
+        let out_not_sure = filter_pcm_for_owner(
+            paused.clone(),
+            Some(&not_sure),
+            OwnerFilterMode::DropStrangerOnly,
+        )
+        .await;
         assert_eq!(out_not_sure.segments_dropped, 0);
         assert!(out_not_sure.pcm.len() >= 160 * VAD_FRAME_BYTES);
 
         // Voice-check error -> fail open, never cuts owner speech.
-        let out_err = filter_pcm_for_owner(paused, Some(&failing)).await;
+        let out_err =
+            filter_pcm_for_owner(paused, Some(&failing), OwnerFilterMode::DropStrangerOnly).await;
         assert_eq!(out_err.segments_dropped, 0);
         assert!(out_err.pcm.len() >= 160 * VAD_FRAME_BYTES);
     }
@@ -567,7 +594,12 @@ mod tests {
         pcm.extend_from_slice(&tone_frames(120, -33.0, 900.0)); // 2.4 s stranger tail
         pcm.extend_from_slice(&tone_frames(20, -60.0, 100.0));
 
-        let out = filter_pcm_for_owner(pcm, Some(check.as_ref())).await;
+        let out = filter_pcm_for_owner(
+            pcm,
+            Some(check.as_ref()),
+            OwnerFilterMode::KeepUnlessOwnerFits,
+        )
+        .await;
         assert_eq!(out.segments_checked, 2);
         assert_eq!(out.segments_dropped, 1);
         let out_frames = out.pcm.len() / VAD_FRAME_BYTES;
@@ -582,12 +614,78 @@ mod tests {
         let check = FrequencyVoiceCheck::new(VoiceMatch::Fits);
         // 8 s of continuous stranger speech with zero silence frames (15th percentile == speech level).
         let pcm = tone_frames(400, -12.0, 900.0);
-        let out = filter_pcm_for_owner(pcm, Some(&check)).await;
+        let out = filter_pcm_for_owner(pcm, Some(&check), OwnerFilterMode::DropStrangerOnly).await;
         assert!(
             out.pcm.is_empty(),
             "continuous nonstop stranger speech must still be split, checked, and dropped"
         );
         assert_eq!(out.segments_checked, 2);
         assert_eq!(out.segments_dropped, 2);
+    }
+
+    #[tokio::test]
+    async fn open_phone_mode_keeps_guest_only_and_not_sure_when_no_segment_fits_owner() {
+        let check = FrequencyVoiceCheck::new(VoiceMatch::Fits);
+        // Guest alone on open phone (4 s stranger, no owner Fits segment) -> keep whole PCM untouched.
+        let guest = tone_frames(200, -27.0, 900.0);
+        let out = filter_pcm_for_owner(
+            guest.clone(),
+            Some(&check),
+            OwnerFilterMode::KeepUnlessOwnerFits,
+        )
+        .await;
+        assert_eq!(out.segments_dropped, 0);
+        assert_eq!(
+            out.pcm, guest,
+            "guest-only open-phone recording must be kept verbatim when no segment fits owner"
+        );
+
+        // NotSure + AnotherVoice (no Fits segment) -> also keep whole recording on open phone.
+        let not_sure_check = FrequencyVoiceCheck::new(VoiceMatch::NotSure);
+        let mut mixed = tone_frames(20, -60.0, 100.0);
+        mixed.extend_from_slice(&tone_frames(100, -27.0, 220.0)); // NotSure
+        mixed.extend_from_slice(&tone_frames(40, -60.0, 100.0));
+        mixed.extend_from_slice(&tone_frames(100, -33.0, 900.0)); // AnotherVoice
+        let out_ns = filter_pcm_for_owner(
+            mixed.clone(),
+            Some(&not_sure_check),
+            OwnerFilterMode::KeepUnlessOwnerFits,
+        )
+        .await;
+        assert_eq!(out_ns.segments_dropped, 0);
+        assert_eq!(out_ns.pcm, mixed);
+    }
+
+    #[tokio::test]
+    async fn review_p2_preserves_unscored_short_owner_reply_after_rejected_stranger_speech() {
+        let check = FrequencyVoiceCheck::new(VoiceMatch::Fits);
+        // Stranger speaks 2 s (100 frames), 1 s pause (50 frames), then owner says "Yes" for 400 ms (20 frames, unscored Short).
+        let mut pcm = tone_frames(20, -60.0, 100.0);
+        pcm.extend_from_slice(&tone_frames(100, -27.0, 900.0)); // 2.0 s stranger -> AnotherVoice
+        pcm.extend_from_slice(&tone_frames(50, -60.0, 100.0)); // 1.0 s pause
+        pcm.extend_from_slice(&tone_frames(20, -27.0, 220.0)); // 400 ms unscored "Yes"
+        pcm.extend_from_slice(&tone_frames(20, -60.0, 100.0));
+
+        // Locked mode: drops the positively identified 2 s stranger segment, PRESERVES the 400 ms unscored reply!
+        let locked_out =
+            filter_pcm_for_owner(pcm.clone(), Some(&check), OwnerFilterMode::DropStrangerOnly)
+                .await;
+        assert_eq!(locked_out.segments_checked, 1);
+        assert_eq!(locked_out.segments_dropped, 1);
+        let kept_frames = locked_out.pcm.len() / VAD_FRAME_BYTES;
+        assert!(
+            (20..=60).contains(&kept_frames),
+            "locked mode must drop the 2 s stranger and preserve the 400 ms unscored reply; got {kept_frames} frames"
+        );
+
+        // Open-phone mode: no Fits segment -> preserves the whole recording untouched (never drops "Yes").
+        let open_out = filter_pcm_for_owner(
+            pcm.clone(),
+            Some(&check),
+            OwnerFilterMode::KeepUnlessOwnerFits,
+        )
+        .await;
+        assert_eq!(open_out.segments_dropped, 0);
+        assert_eq!(open_out.pcm, pcm);
     }
 }
