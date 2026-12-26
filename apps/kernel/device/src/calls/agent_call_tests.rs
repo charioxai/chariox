@@ -1700,3 +1700,40 @@ async fn row_1981_a_caller_waits_for_the_agent_only_while_no_answer_is_on_its_wa
         "nobody waits for the answer any more"
     );
 }
+
+#[test]
+fn row2498_sentence_not_said_records_transcript_note_and_delivers_once_to_agent() {
+    let conversation = AgentConversation::new(
+        "call-2498-unsaid".into(),
+        "session-2498".into(),
+        "agent-1".into(),
+        "Answer the call.".into(),
+        Box::new(|| {}),
+    );
+    conversation.sentence_not_said("Timed out first.");
+    conversation.sentence_not_said("   ");
+    conversation.sentence_not_said("Empty second.");
+
+    let unsaid = conversation.take_unsaid_sentences();
+    assert_eq!(
+        unsaid,
+        vec!["Timed out first.".to_string(), "Empty second.".to_string()]
+    );
+    assert!(
+        conversation.take_unsaid_sentences().is_empty(),
+        "unsaid sentences are delivered once per speak result"
+    );
+    let notes: Vec<String> = conversation
+        .live_lines()
+        .into_iter()
+        .filter(|line| line.speaker == crate::local::CallTranscriptSpeaker::Note)
+        .map(|line| line.text)
+        .collect();
+    assert_eq!(
+        notes,
+        vec![
+            "Could not speak sentence: Timed out first.".to_string(),
+            "Could not speak sentence: Empty second.".to_string(),
+        ]
+    );
+}

@@ -1402,6 +1402,9 @@ pub trait DuplexConversation: Send {
     fn on_caller_sound(&mut self, _frame: &[u8], _voiced: bool) {}
     /// A step of a reply's response time, as the loop reaches it (row 1334).
     fn on_stage(&mut self, _stage: LoopStage) {}
+    /// One sentence of the agent's reply could not be synthesized (timed out, exceeded max audio
+    /// length, or produced empty audio) and was skipped while keeping the call open.
+    fn on_sentence_not_said(&mut self, _sentence: &str, _reason: &str) {}
     /// Optional wakeup signaled when new agent speech is queued so the cascade loop starts TTS
     /// immediately instead of waiting for the next 20 ms playback tick (row 1245).
     fn speech_notify(&self) -> Option<Arc<tokio::sync::Notify>> {

@@ -297,6 +297,7 @@ pub async fn run_call_voice_duplex_owned(
                                 tts_retry_attempt = 0;
                                 tts_retry_at = None;
                                 pacer.reset_burst();
+                                conversation.on_sentence_not_said(&sentence, &error.to_string());
                                 crate::logging::warn_with_fields(
                                     "calls.voice",
                                     "skipping sentence that call voice could not synthesize; keeping call open",

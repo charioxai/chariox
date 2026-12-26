@@ -4418,3 +4418,142 @@ async fn row2240_short_outage_under_2s_plays_no_hold_phrase() {
     );
     assert!(conversation.is_live());
 }
+
+#[tokio::test]
+async fn row2240_hold_phrase_finishes_before_reconnected_reply_starts() {
+    use super::agent_loop::CallAudioSink;
+    use super::voice_fixture::SENTENCE_BYTES;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FinishTrackingSink {
+        bytes: AtomicUsize,
+        finishes: Mutex<Vec<usize>>,
+    }
+    impl CallAudioSink for FinishTrackingSink {
+        fn write_16khz_pcm(&self, pcm: &[u8]) -> Result<(), DaemonError> {
+            self.bytes.fetch_add(pcm.len(), Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+            self.finishes
+                .lock()
+                .unwrap()
+                .push(self.bytes.load(Ordering::SeqCst));
+            Ok(())
+        }
+    }
+
+    // Connection #1 drops after transcript; connection #2 reconnects at 2.12 s so the 400 ms local
+    // hold phrase ("One moment, please.") is mid-playback when the live reply arrives.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsAfterTranscript, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(2_120)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2240-hold-finishes-before-reply",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let sink = Arc::new(FinishTrackingSink {
+        bytes: AtomicUsize::new(0),
+        finishes: Mutex::new(Vec::new()),
+    });
+    phone.voice.set_sink_override(sink.clone());
+
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    until("initial greeting playback finished", || {
+        !sink.finishes.lock().unwrap().is_empty()
+    })
+    .await;
+    let bytes_after_greeting = sink.finishes.lock().unwrap()[0];
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    voice.answers_next("Your flight is at seven.", 200);
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Your flight is at seven.").await;
+    until("hold phrase and reconnected reply both finished", || {
+        sink.finishes.lock().unwrap().len() >= 3
+    })
+    .await;
+
+    let finishes = sink.finishes.lock().unwrap().clone();
+    let hold_bytes = finishes[1] - bytes_after_greeting;
+    assert_eq!(
+        hold_bytes, SENTENCE_BYTES,
+        "hold phrase must finish whole ({SENTENCE_BYTES} bytes) with zero reply audio interleaved before its finish: finishes={finishes:?}"
+    );
+    assert!(
+        finishes[2] > finishes[1],
+        "reconnected live reply must play after the hold phrase completes: finishes={finishes:?}"
+    );
+    assert!(conversation.is_live());
+}
+
+#[tokio::test]
+async fn row2240_mute_during_hold_phrase_clears_remainder_and_does_not_replay_on_unmute() {
+    use super::voice_fixture::SENTENCE_BYTES;
+
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsAfterTranscript, Duration::ZERO),
+        (Service::Silent, Duration::from_millis(4_500)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2240-mute-clears-hold",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, _conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let bytes_before_hold = phone.voice.sink.total_bytes_written();
+
+    phone.voice.speech(3);
+    until("hold phrase started playing on the line", || {
+        phone.voice.sink.total_bytes_written() > bytes_before_hold
+    })
+    .await;
+    assert!(
+        phone.voice.sink.total_bytes_written() - bytes_before_hold < SENTENCE_BYTES,
+        "test must mute mid-hold-phrase before all {SENTENCE_BYTES} bytes drain"
+    );
+
+    // Mute mid-hold-phrase -> remaining hold audio must be discarded, not saved for unmute.
+    phone
+        .service
+        .set_audio_route(&call_id, true, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let bytes_when_muted = phone.voice.sink.total_bytes_written();
+
+    // Unmute -> zero stale tail of the hold phrase may play.
+    phone
+        .service
+        .set_audio_route(&call_id, false, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        phone.voice.sink.total_bytes_written(),
+        bytes_when_muted,
+        "muting mid-hold-phrase must discard the remainder so unmuting never replays a stale tail"
+    );
+}

@@ -1018,7 +1018,10 @@ pub async fn run_live_voice(
                                 response_active = true;
                             }
                         }
-                        if !hold_outbound.is_empty() && !conversation.is_muted() {
+                        if muted {
+                            hold_outbound.clear();
+                        }
+                        if !hold_outbound.is_empty() {
                             if !drain_hold_outbound(
                                 &mut hold_outbound,
                                 &mut pacer,
@@ -1098,8 +1101,10 @@ pub async fn run_live_voice(
                                 );
                             }
                             // Flush the first due frames immediately on burst start rather than waiting up
-                            // to 20 ms for the next pacer tick (row 1334).
+                            // to 20 ms for the next pacer tick (row 1334), unless a local hold phrase is
+                            // still finishing on the line.
                             if !reply.begun
+                                && hold_outbound.is_empty()
                                 && outbound.len() >= VAD_FRAME_BYTES
                                 && !write_due_playback(
                                     &mut outbound,
@@ -1210,7 +1215,7 @@ pub async fn run_live_voice(
                                     response_active = true;
                                     turn_tracker.on_response_started(held_early);
                                     reply.started(outbound.len());
-                                    if outbound.is_empty() {
+                                    if outbound.is_empty() && hold_outbound.is_empty() {
                                         pacer.reset_burst();
                                     }
                                 }
@@ -1675,9 +1680,11 @@ impl ReconnectPlayback<'_> {
         {
             return false;
         }
+        if conversation.is_muted() {
+            self.hold_outbound.clear();
+        }
         if self.outbound.is_empty()
             && !self.hold_outbound.is_empty()
-            && !conversation.is_muted()
             && !drain_hold_outbound(
                 self.hold_outbound,
                 self.pacer,
@@ -1710,7 +1717,11 @@ fn drain_hold_outbound(
 ) -> bool {
     let due = pacer.frames_due(Instant::now());
     for _ in 0..due {
-        if hold_outbound.is_empty() || conversation.is_muted() {
+        if conversation.is_muted() {
+            hold_outbound.clear();
+            break;
+        }
+        if hold_outbound.is_empty() {
             break;
         }
         let len = VAD_FRAME_BYTES.min(hold_outbound.len());
@@ -1722,7 +1733,7 @@ fn drain_hold_outbound(
         pacer.record_frame_written();
         *spoke = true;
     }
-    if hold_outbound.is_empty() {
+    if hold_outbound.is_empty() && !conversation.is_muted() {
         let _ = sink.finish_turn_playback();
     }
     true

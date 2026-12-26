@@ -2253,6 +2253,19 @@ impl TtsEngine for PerSentenceErrorTts {
 
 #[tokio::test]
 async fn per_sentence_timeout_and_empty_audio_skip_only_that_sentence_and_keep_call_open() {
+    struct RecordingSkippedConversation {
+        skipped: Arc<Mutex<Vec<String>>>,
+    }
+    impl DuplexConversation for RecordingSkippedConversation {
+        fn next_speech(&mut self, _caller_speaking: bool) -> Option<String> {
+            None
+        }
+        fn on_event(&mut self, _event: &CallLoopEvent, _agent_speaking: bool) {}
+        fn on_sentence_not_said(&mut self, sentence: &str, _reason: &str) {
+            self.skipped.lock().unwrap().push(sentence.to_string());
+        }
+    }
+
     let dir = TestTempDir::new("chariox-r2498-per-sentence-skip");
     let tts = Arc::new(PerSentenceErrorTts {
         calls: Mutex::new(Vec::new()),
@@ -2284,11 +2297,14 @@ async fn per_sentence_timeout_and_empty_audio_skip_only_that_sentence_and_keep_c
         stops: Arc::new(AtomicUsize::new(0)),
     });
     let cancel = Arc::new(AtomicBool::new(false));
+    let skipped = Arc::new(Mutex::new(Vec::new()));
     let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
         session,
         capture,
         cancel.clone(),
-        ResponderOnly,
+        RecordingSkippedConversation {
+            skipped: Arc::clone(&skipped),
+        },
         Some("Timed out first. Empty second. Spoken third.".to_string()),
     ));
 
@@ -2317,6 +2333,11 @@ async fn per_sentence_timeout_and_empty_audio_skip_only_that_sentence_and_keep_c
             "Spoken third.".to_string(),
         ],
         "each unpronounceable/timed-out sentence must be attempted once and skipped without blocking later sentences"
+    );
+    assert_eq!(
+        skipped.lock().unwrap().clone(),
+        vec!["Timed out first.".to_string(), "Empty second.".to_string()],
+        "skipped sentences must be reported to the conversation so the agent knows they were not said"
     );
     assert!(
         !sink.pcm_bytes().is_empty(),
