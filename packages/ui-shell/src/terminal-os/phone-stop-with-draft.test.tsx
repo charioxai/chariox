@@ -202,3 +202,33 @@ test("row 2232: phone Stop beside Send still asks confirmation for stop_ends and
   assert.equal(stopButtons(desktop.shell).length, 0, "desktop keeps single Send button while text stands in the field")
   assert.equal(sendButtons(desktop.shell).length, 1)
 })
+
+test("row 2232: phone keeps the draft on its own full-width line above Stop and Send even when the keyboard is closed", async t => {
+  const { shell } = await openWorkingRoom(t, { compact: true })
+  const bar = () => shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const draft = "Check the failing logs after the build ends and share a summary."
+
+  assert.equal(bar().getAttribute("data-phone-expanded"), "false", "empty unfocused phone bar starts collapsed")
+
+  await act(async () => {
+    const area = input(shell)
+    area.focus()
+    fireEvent.input(area, { target: { value: draft } })
+  })
+  assert.equal(bar().getAttribute("data-phone-expanded"), "true", "focused bar expands with draft above buttons")
+  assert.equal(stopButtons(shell).length, 1)
+  assert.equal(sendButtons(shell).length, 1)
+
+  // Close the keyboard (blur): the draft must remain on its own full-width row above Stop + Send.
+  await act(async () => {
+    input(shell).blur()
+  })
+  assert.equal(bar().getAttribute("data-phone-expanded"), "true", "unfocused bar stays expanded while Stop sits beside Send so the draft stays readable")
+  assert.equal(input(shell).getAttribute("data-composer-collapsed"), null, "textarea stays full-width and uncollapsed while Stop sits beside Send")
+
+  // Clearing the draft returns the idle collapsed single-row bar.
+  await act(async () => {
+    fireEvent.input(input(shell), { target: { value: "" } })
+  })
+  assert.equal(bar().getAttribute("data-phone-expanded"), "false", "clearing the draft collapses the unfocused bar again")
+})

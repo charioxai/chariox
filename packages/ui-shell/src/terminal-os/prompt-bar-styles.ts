@@ -103,5 +103,12 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .phone-model-trigger-name { grid-column: 2; grid-row: 1; line-height: 1.15; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .prompt-model-mode { grid-column: 2; grid-row: 2; justify-self: start; line-height: 1.1; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .phone-model-summary { display: none; }
+@container (max-width: 120px) {
+.terminal-os .prompt-bar .phone-model-summary { display: none; }
+}
+@container (max-width: 80px) {
+.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) { display: inline-flex; align-items: center; justify-content: center; width: var(--touch-target); gap: 0; padding: 0; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) > :not(.provider-icon) { display: none; }
+}
 }
 `
