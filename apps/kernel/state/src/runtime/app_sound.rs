@@ -453,37 +453,51 @@ impl AppSounds {
     }
 
     /// A screen elsewhere can play from now on, until `leaves`. When the same tab of the same
-    /// person connects again with a fresh connection id (as a Cloud page does on reload), what
-    /// played on that tab moves to the new connection instead of pausing after grace.
-    pub fn listens(&self, place: Place, tab: Option<String>) -> u64 {
+    /// person connects again after reload with a fresh connection id (as a Cloud page does), what
+    /// played on that tab moves to the new connection instead of pausing after grace. If another
+    /// still-open connection already holds that tab id (for example a duplicated tab whose
+    /// sessionStorage was copied while the original stayed open), the newcomer does not steal
+    /// playback or alias that tab id.
+    pub fn listens(&self, place: Place, mut tab: Option<String>) -> u64 {
         let id = next_run();
         {
             let mut inner = self.lock();
             if let (Some(tab_id), Some(_)) = (tab.as_deref(), place.screen.as_ref()) {
-                let previous: Vec<Place> = inner
-                    .listeners
-                    .iter()
-                    .filter(|existing| {
-                        existing.place.person == place.person
-                            && existing.tab.as_deref() == Some(tab_id)
-                            && existing.place != place
-                    })
-                    .map(|existing| existing.place.clone())
-                    .collect();
-                if !previous.is_empty() {
-                    for session in inner.sessions.values_mut() {
-                        if previous.contains(&session.place) {
-                            session.place = place.clone();
+                let already_open_elsewhere = inner.listeners.iter().any(|existing| {
+                    existing.open
+                        && existing.place.person == place.person
+                        && existing.tab.as_deref() == Some(tab_id)
+                        && existing.place != place
+                });
+                if already_open_elsewhere {
+                    tab = None;
+                } else {
+                    let previous: Vec<Place> = inner
+                        .listeners
+                        .iter()
+                        .filter(|existing| {
+                            !existing.open
+                                && existing.place.person == place.person
+                                && existing.tab.as_deref() == Some(tab_id)
+                                && existing.place != place
+                        })
+                        .map(|existing| existing.place.clone())
+                        .collect();
+                    if !previous.is_empty() {
+                        for session in inner.sessions.values_mut() {
+                            if previous.contains(&session.place) {
+                                session.place = place.clone();
+                            }
                         }
-                    }
-                    if inner
-                        .used
-                        .get(&place.person)
-                        .is_some_and(|used| previous.iter().any(|old| old.screen == *used))
-                    {
-                        inner
+                        if inner
                             .used
-                            .insert(place.person.clone(), place.screen.clone());
+                            .get(&place.person)
+                            .is_some_and(|used| previous.iter().any(|old| old.screen == *used))
+                        {
+                            inner
+                                .used
+                                .insert(place.person.clone(), place.screen.clone());
+                        }
                     }
                 }
             }

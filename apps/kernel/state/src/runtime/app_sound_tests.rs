@@ -654,13 +654,39 @@ fn row_2121_a_reloaded_tab_with_a_new_connection_id_keeps_its_sound_past_grace()
     assert_eq!(sounds.hears(other_tab), None);
     assert_eq!(sounds.place(ME), on("cloud-2"));
 
-    // Reload where new socket arrives before old socket drops.
-    let third = sounds.listens(on("cloud-3"), Some("tab-a".into()));
-    assert_eq!(sounds.hears(second), None, "old socket stops hearing");
-    assert_eq!(sounds.hears(third).as_deref(), Some(ME));
+    // Duplicated tab sending the same tab id while tab-a is still open must NOT steal playback,
+    // move last-used place, or pause tab-a when the duplicate closes.
+    let duplicate = sounds.listens(on("cloud-dup"), Some("tab-a".into()));
+    assert_eq!(
+        sounds.hears(duplicate),
+        None,
+        "duplicate tab must not steal open playback"
+    );
+    assert_eq!(
+        sounds.hears(second).as_deref(),
+        Some(ME),
+        "original open tab keeps playback"
+    );
+    assert_eq!(
+        sounds.place(ME),
+        on("cloud-2"),
+        "duplicate tab must not overwrite last-used place"
+    );
+    sounds.leaves(duplicate);
+    assert_eq!(
+        sounds.gone(duplicate),
+        [],
+        "closing duplicate tab must not pause original tab"
+    );
+    assert_eq!(sounds.status(ME, APP)["state"], "playing");
+    assert_eq!(sounds.hears(second).as_deref(), Some(ME));
+
+    // Reloading tab-a genuinely after the duplicate closed still transfers cleanly to tab-a's reload.
     sounds.leaves(second);
+    let third = sounds.listens(on("cloud-3"), Some("tab-a".into()));
     assert_eq!(sounds.gone(second), []);
     assert_eq!(sounds.hears(third).as_deref(), Some(ME));
+    assert_eq!(sounds.place(ME), on("cloud-3"));
 
     // Another person with the same tab id cannot move ME's sound.
     let stranger = sounds.listens(

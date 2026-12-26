@@ -127,3 +127,83 @@ test("a Cloud tab names itself in sessionStorage so a reload keeps the same tab 
   assert.notEqual(repairedTab, "bad tab value!")
   repaired.stop()
 })
+
+test("a duplicated tab with copied sessionStorage gets a distinct tab id while a genuine reload keeps its id", async t => {
+  const makeStorage = (initial?: Map<string, string>) => {
+    const map = new Map<string, string>(initial)
+    return {
+      map,
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => { map.set(key, value) },
+    }
+  }
+  const heldLocks = new Set<string>()
+  const locks = {
+    async request(name: string, options: { readonly ifAvailable: true }, callback: (lock: unknown | null) => Promise<void> | void) {
+      if (options.ifAvailable && heldLocks.has(name)) {
+        await callback(null)
+        return
+      }
+      heldLocks.add(name)
+      try {
+        await callback({ name })
+      } finally {
+        heldLocks.delete(name)
+      }
+    },
+  }
+  const beforeStorage = Object.getOwnPropertyDescriptor(globalThis.window, "sessionStorage")
+  const beforeLocks = Object.getOwnPropertyDescriptor(globalThis.navigator, "locks")
+  t.after(() => {
+    globalThis.window.dispatchEvent(new globalThis.window.Event("pagehide"))
+    if (beforeStorage) Object.defineProperty(globalThis.window, "sessionStorage", beforeStorage)
+    if (beforeLocks) Object.defineProperty(globalThis.navigator, "locks", beforeLocks)
+    else Reflect.deleteProperty(globalThis.navigator, "locks")
+  })
+  Object.defineProperty(globalThis.navigator, "locks", { configurable: true, value: locks })
+
+  const watchTab = async (storage: ReturnType<typeof makeStorage>) => {
+    Object.defineProperty(globalThis.window, "sessionStorage", { configurable: true, value: storage })
+    let watchedTab: string | undefined
+    const stop = playAppSound({
+      watchKernelFeed(_kernelId, _feed, given) {
+        watchedTab = (given as Record<string, string>).tab
+        return () => {}
+      },
+    }, "machine" as KernelId)
+    await settled()
+    await settled()
+    return { tab: watchedTab, stop }
+  }
+
+  // Tab A opens and holds an exclusive lock on its tab id.
+  const tabAStorage = makeStorage()
+  const tabA = await watchTab(tabAStorage)
+  assert.equal(typeof tabA.tab, "string")
+  assert.equal(tabAStorage.getItem("chariox.app_sound.tab"), tabA.tab)
+
+  // Watching a second kernel inside the same live Tab A reuses Tab A's claimed tab id.
+  const tabASecondKernel = await watchTab(tabAStorage)
+  assert.equal(tabASecondKernel.tab, tabA.tab)
+  tabASecondKernel.stop()
+
+  // Duplicating Tab A into Tab B copies Tab A's sessionStorage while Tab A is still open.
+  // Because Tab A holds the Web Lock, Tab B must mint its own distinct id and update its storage.
+  const tabBStorage = makeStorage(tabAStorage.map)
+  assert.equal(tabBStorage.getItem("chariox.app_sound.tab"), tabA.tab)
+  const tabB = await watchTab(tabBStorage)
+  assert.equal(typeof tabB.tab, "string")
+  assert.notEqual(tabB.tab, tabA.tab, "duplicated tab must not inherit open original tab id")
+  assert.equal(tabBStorage.getItem("chariox.app_sound.tab"), tabB.tab)
+
+  // Genuine reload of Tab A: Tab A unloads (pagehide releases its Web Lock), then Load 2 runs
+  // with Tab A's preserved sessionStorage and keeps Tab A's original tab id.
+  tabA.stop()
+  tabB.stop()
+  globalThis.window.dispatchEvent(new globalThis.window.Event("pagehide"))
+  await settled()
+  const tabAReloadedStorage = makeStorage(tabAStorage.map)
+  const tabAReloaded = await watchTab(tabAReloadedStorage)
+  assert.equal(tabAReloaded.tab, tabA.tab, "genuine reload preserves original tab id")
+  tabAReloaded.stop()
+})
