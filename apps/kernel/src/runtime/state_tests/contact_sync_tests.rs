@@ -421,3 +421,131 @@ async fn a_store_that_began_anew_is_read_from_its_beginning() {
     assert_eq!(other.read(&anew).await.unwrap(), 1);
     assert!(other.names().contains(&"Person N".to_owned()));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_while_peer_list_was_empty_still_reaches_a_returning_machine_immediately() {
+    let (one, other) = (Kernel::new(), Kernel::new());
+    one.state().set_test_contact_peers(vec![other.id.clone()]);
+    other.state().set_test_contact_peers(vec![one.id.clone()]);
+    one.create("katri", person("Katri Nieminen", "+99 100 20011"));
+
+    let (stop_one, stopped_one) = tokio::sync::watch::channel(false);
+    let run_one = tokio::spawn(one.state().run_contact_sync(stopped_one));
+    let (stop_other, stopped_other) = tokio::sync::watch::channel(false);
+    let run_other = tokio::spawn(other.state().run_contact_sync(stopped_other));
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while other.names() != ["Katri Nieminen"] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("initial contact syncs to other");
+
+    // Simulate `other` going offline and `one` caching an empty peer list.
+    stop_other.send_replace(true);
+    run_other.await.unwrap();
+    one.state().set_test_contact_peers(Vec::new());
+    one.create("olli", person("Olli Makinen", "+99 100 20022"));
+    // Let `one` run a round with an empty peer list.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    // `other` restarts and syncs while `one`'s peer list is still stale-empty;
+    // `one` deletes both contacts right as `other` comes back.
+    let (stop_other2, stopped_other2) = tokio::sync::watch::channel(false);
+    let run_other2 = tokio::spawn(other.state().run_contact_sync(stopped_other2));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while other.names() != ["Katri Nieminen", "Olli Makinen"] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("other catches up on restart");
+
+    one.change(ContactChange::Delete { id: "katri".into() });
+    one.change(ContactChange::Delete { id: "olli".into() });
+
+    let converged = tokio::time::timeout(Duration::from_secs(5), async {
+        while !other.names().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok();
+
+    stop_one.send_replace(true);
+    stop_other2.send_replace(true);
+    run_one.await.unwrap();
+    run_other2.await.unwrap();
+    assert!(
+        converged,
+        "deletes made right after restart must reach returning peer immediately, not wait 30 min (other still has {:?})",
+        other.names()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_notification_is_not_counted_as_told_and_reaches_the_peer_when_it_answers() {
+    let (one, other) = (Kernel::new(), Kernel::new());
+    one.state().set_test_contact_peers(vec![other.id.clone()]);
+    other.state().set_test_contact_peers(vec![one.id.clone()]);
+    one.create("katri", person("Katri Nieminen", "+99 100 20011"));
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run_one = tokio::spawn(one.state().run_contact_sync(stopped.clone()));
+    let run_other = tokio::spawn(other.state().run_contact_sync(stopped));
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while other.names() != ["Katri Nieminen"] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("initial contact syncs to other");
+
+    // Break `other` so `one`'s ContactsChanged fails, then restore `other` and have it announce itself.
+    let _ = other.asked();
+    other.answers.store(0, Ordering::SeqCst);
+    one.change(ContactChange::Delete { id: "katri".into() });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !other.asked.lock().unwrap().contains(&"changed") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("one attempted to tell other while broken");
+
+    other.answers.store(usize::MAX, Ordering::SeqCst);
+    // `other` is reachable again and sends a ContactsChanged notice with its already-known state
+    // (no new local changes on `other`, no ReadContactChanges poll): `one` must still know it never
+    // successfully told `other` about the delete and push it now instead of waiting for RETRY/ASK_AGAIN.
+    let other_now = other
+        .state()
+        .durable_state_store()
+        .person_contacts_here()
+        .unwrap();
+    one.state()
+        .serve_contacts_peer(
+            &other.id,
+            RelayPeerRequest::ContactsChanged { now: other_now },
+        )
+        .await
+        .unwrap();
+
+    let converged = tokio::time::timeout(Duration::from_secs(5), async {
+        while !other.names().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok();
+
+    stop.send_replace(true);
+    run_one.await.unwrap();
+    run_other.await.unwrap();
+    assert!(
+        converged,
+        "a change whose ContactsChanged failed must not be marked told; other still has {:?}",
+        other.names()
+    );
+}
