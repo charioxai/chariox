@@ -106,3 +106,27 @@ test("Calls settings omit the removed Confirm outbound calls switch and keep inb
   assert.equal("outbound_requires_confirmation" in setPolicy.policy, false, "must not send removed outbound_requires_confirmation")
   assert.equal("outbound_allowed_numbers" in setPolicy.policy, false, "must not send removed outbound_allowed_numbers")
 })
+
+test("row 2588: Settings > Voice shows disclosure chevron on Quiet hours and aligns Interrupt while speaking flush-left", async t => {
+  const { host } = await mountCallsSettings(t)
+
+  const quietHoursBtn = host.querySelector<HTMLButtonElement>("[data-calls-quiet-hours-toggle]")
+  assert.ok(quietHoursBtn, "Quiet hours row renders")
+  assert.ok(
+    quietHoursBtn.querySelector("[data-menu-anchor] .choice-row-chevron"),
+    "Quiet hours row must render the disclosure chevron matching Inbound calls and Max call duration",
+  )
+
+  const { settingsWindowStyles } = await import("./settings-window-styles.js")
+  const { terminalOsStyles } = await import("./styles.js")
+  assert.match(
+    settingsWindowStyles,
+    /\[data-dictation-settings\][^{]*\.device-switch-row\s*\{[^}]*padding-inline:\s*0/,
+    "settingsWindowStyles must zero horizontal padding on .device-switch-row inside [data-dictation-settings]",
+  )
+  assert.match(
+    terminalOsStyles,
+    /\[data-dictation-settings\][^{]*\.device-switch-row\s*\{[^}]*padding-inline:\s*0/,
+    "terminalOsStyles must zero horizontal padding on .device-switch-row inside [data-dictation-settings]",
+  )
+})
