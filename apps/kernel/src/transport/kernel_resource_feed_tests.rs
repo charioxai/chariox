@@ -3554,6 +3554,11 @@ fn feed_resource_read_request(resource: &FeedResource) -> Option<LocalDaemonRequ
         FeedResource::Messages => Some(LocalDaemonRequest::Messages(MessagesRequest {
             command: MessagesCommand::Status,
         })),
+        FeedResource::AgentTexts => Some(LocalDaemonRequest::ListAppAgentRules(
+            crate::local::AppWorkerRequest {
+                installation_id: crate::runtime::state::agent_texts::AGENT_TEXTS_ID.into(),
+            },
+        )),
         FeedResource::FolderSyncs => Some(LocalDaemonRequest::ListFolderSyncs(
             ListFolderSyncsRequest {},
         )),
@@ -3627,6 +3632,7 @@ fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
         },
         FeedResource::DeviceAreas,
         FeedResource::Messages,
+        FeedResource::AgentTexts,
         FeedResource::FolderSyncs,
     ];
     for area in DeviceArea::ALL {
@@ -4007,6 +4013,8 @@ async fn row_1764_the_locked_screen_of_this_device_shows_and_pauses_what_plays_h
 }
 
 #[tokio::test]
+
+#[tokio::test]
 async fn row_2121_a_cloud_page_that_reloads_with_a_new_key_keeps_its_music_and_another_tab_does_not(
 ) {
     let (kernel, _files, play) = kernel_with_a_song();
@@ -4130,4 +4138,102 @@ async fn row_2121_a_cloud_page_that_reloads_with_a_new_key_keeps_its_music_and_a
             "another tab stays silent: {event:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn row2068_agent_texts_feed_pushes_on_change_from_other_client_or_agent() {
+    let kernel = Kernel::new();
+    let mut changes = kernel.router.kernel_resource_changes().subscribe();
+    changes.borrow_and_update();
+
+    let (inbox, mut events) = kernel.feed();
+    let refused_init = submit_watch_set(&inbox, vec![watch("agent_texts", None)], owner())
+        .await
+        .unwrap();
+    assert_eq!(refused_init, Vec::new());
+    let switch_in = |body: Value| {
+        body["snapshot"]["data"]["groups"][0]["value"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let (rev1, body1) = next_change(&mut events).await;
+    assert_eq!(switch_in(body1).as_deref(), Some("allow"));
+    assert!(
+        !changes.has_changed().unwrap(),
+        "watching agent_texts must never self-notify kernel_resource_changes"
+    );
+
+    // Re-watching with the known revision answers unchanged.
+    let (inbox2, mut events2) = kernel.feed();
+    let refused = submit_watch_set(&inbox2, vec![watch("agent_texts", Some(&rev1))], owner())
+        .await
+        .unwrap();
+    assert_eq!(refused, Vec::new());
+    let (rev2, body2) = next_change(&mut events2).await;
+    assert_eq!(rev2, rev1);
+    assert!(
+        body2.get("unchanged").is_some(),
+        "expected unchanged: {body2}"
+    );
+
+    // Changing Send texts from another device pushes immediately to open watchers.
+    let set_switch = |value: crate::durable_state::app_agent_rules::AgentSwitch,
+                      caller: KernelCaller,
+                      id: &'static str| {
+        let router = Arc::clone(&kernel.router);
+        async move {
+            let request =
+                LocalDaemonRequest::SetAppAgentRule(crate::local::SetAppAgentRuleRequest {
+                    installation_id: crate::runtime::state::agent_texts::AGENT_TEXTS_ID.into(),
+                    change: crate::local::AppAgentRuleChange::Switch {
+                        group: "send".into(),
+                        value,
+                    },
+                });
+            let command = KernelCommand::from_local_request_with_caller(
+                id.to_owned(),
+                KernelCommandSource::RelayClient,
+                caller,
+                None,
+                None,
+                &request,
+            );
+            router.dispatch(command, request).await
+        }
+    };
+    set_switch(
+        crate::durable_state::app_agent_rules::AgentSwitch::Ask,
+        owner(),
+        "row2068-other-device",
+    )
+    .await
+    .unwrap();
+    let (_, body_ask) = next_change(&mut events).await;
+    assert_eq!(switch_in(body_ask).as_deref(), Some("ask"));
+
+    // An agent tightening Send texts to Off also pushes immediately without polling.
+    let mut agent_caller = owner();
+    agent_caller.caller_kind = crate::runtime::command::KernelCallerKind::Metaagent;
+    set_switch(
+        crate::durable_state::app_agent_rules::AgentSwitch::Off,
+        agent_caller,
+        "row2068-agent-tighten",
+    )
+    .await
+    .unwrap();
+    let (_, body_off) = next_change(&mut events).await;
+    assert_eq!(switch_in(body_off).as_deref(), Some("off"));
+
+    // A non-owner collaborator cannot watch agent_texts.
+    let (other_inbox, _) = kernel.feed();
+    let refused_other = submit_watch_set(
+        &other_inbox,
+        vec![watch("agent_texts", None)],
+        collaborator(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused_other.len(), 1);
+    drop(inbox);
+    drop(inbox2);
 }
