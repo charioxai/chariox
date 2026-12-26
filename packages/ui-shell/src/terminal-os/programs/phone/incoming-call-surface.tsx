@@ -22,7 +22,7 @@ import { CompactPersonCallBanner, personCallBannerStyles } from "./person-call-b
 import { CallBanners, CallDock, CallScreen } from "./call-layer.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { useCallScreenDrawn, type CallScreenDrawn } from "./use-call-screen-drawn.js"
-import { memo, useEffect, useRef, useState, type FormEvent } from "react"
+import { memo, useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import {
   insertDictatedWords,
   type CallSnapshot,
@@ -590,6 +590,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   lockPlacingEmergency = false,
   localKernelId = null,
   pendingKeys,
+  requestedAgentKeys,
   incomingActionErrors,
   pendingAgentCallKeys = new Set(),
   navigator,
@@ -619,6 +620,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   readonly lockPlacingEmergency?: boolean | undefined
   readonly localKernelId?: KernelId | null | undefined
   readonly pendingKeys: ReadonlySet<string>
+  /** Incoming calls where the person already asked the agent to answer, surviving a brief optimistic dismiss before a refusal card returns. */
+  readonly requestedAgentKeys?: ReadonlySet<string> | undefined
   readonly incomingActionErrors?: ReadonlyMap<string, string> | undefined
   readonly pendingAgentCallKeys?: ReadonlySet<string> | undefined
   readonly navigator?: Partial<Pick<Navigator, "dictation" | "openViewLink" | "requestKernel" | "watchKernelFeed" | "kernels">> | undefined
@@ -704,26 +707,43 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   // A ringing call whose reason led to a settings page rings on as a banner above it.
   const [minimizedIncomingKey, setMinimizedIncomingKey] = useState<string | null>(null)
   const [revealedWhyKeys, setRevealedWhyKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const previousUnavailableRef = useRef<ReadonlySet<string>>(new Set())
   const incomingKeys = entries.map(entry => entry.key).join("\n")
   const unavailableIncomingKeys = entries
     .filter(entry => entry.card.kind === "needs_you" && Boolean(entry.card.interaction.call?.agentUnavailable))
     .map(entry => entry.key)
     .join("\n")
+  const revealWhy = useCallback((key: string) => {
+    setRevealedWhyKeys(current => current.has(key) ? current : new Set(current).add(key))
+  }, [])
+  const isWhyRevealed = (key: string) => revealedWhyKeys.has(key) || Boolean(requestedAgentKeys?.has(key))
   useEffect(() => {
     if (minimizedIncomingKey && !incomingKeys.split("\n").includes(minimizedIncomingKey)) setMinimizedIncomingKey(null)
   }, [minimizedIncomingKey, incomingKeys])
   useEffect(() => {
+    const activeKeys = new Set(incomingKeys.split("\n").filter(Boolean))
     const stillUnavailable = new Set(unavailableIncomingKeys.split("\n").filter(Boolean))
+    const previouslyUnavailable = previousUnavailableRef.current
+    previousUnavailableRef.current = stillUnavailable
     setRevealedWhyKeys(current => {
       if (current.size === 0) return current
       let changed = false
-      for (const key of current) if (!stillUnavailable.has(key)) { changed = true; break }
+      for (const key of current) {
+        if (!activeKeys.has(key) || (previouslyUnavailable.has(key) && !stillUnavailable.has(key))) {
+          changed = true
+          break
+        }
+      }
       if (!changed) return current
       const next = new Set<string>()
-      for (const key of current) if (stillUnavailable.has(key)) next.add(key)
+      for (const key of current) {
+        if (activeKeys.has(key) && !(previouslyUnavailable.has(key) && !stillUnavailable.has(key))) {
+          next.add(key)
+        }
+      }
       return next
     })
-  }, [unavailableIncomingKeys])
+  }, [incomingKeys, unavailableIncomingKeys])
   const allAnsweredCallIdsKey = answered.map(entry => entry.callId).join("\n")
   useEffect(() => {
     if (!minimizedPersonCallId) return
@@ -931,9 +951,9 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       data-choice-id={choice.id}
                       disabled={pending}
                       onClick={() => {
-                        if (choice.id === "agent_answers" && why) {
-                          setRevealedWhyKeys(current => current.has(activeFullIncoming.key) ? current : new Set(current).add(activeFullIncoming.key))
-                          return
+                        if (choice.id === "agent_answers") {
+                          revealWhy(activeFullIncoming.key)
+                          if (why) return
                         }
                         onAnswer(activeFullIncoming, choice.id, true)
                       }}
@@ -953,13 +973,14 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   navigator={dictationNavigator}
                   dictationRecorder={dictationRecorder}
                   onOpenDictationSettings={onOpenDictationSettings}
-                  onSubmit={text =>
-                    onGuideIncoming
+                  onSubmit={text => {
+                    revealWhy(activeFullIncoming.key)
+                    return onGuideIncoming
                       ? onGuideIncoming(activeFullIncoming, text, true)
                       : onAnswer(activeFullIncoming, "agent_answers", true)
-                  }
+                  }}
                 />
-              ) : why && revealedWhyKeys.has(activeFullIncoming.key) ? (
+              ) : why && isWhyRevealed(activeFullIncoming.key) ? (
                 <CallAgentWhy
                   unavailable={locked ? { reason: why.reason } : why}
                   kind="ringing"
@@ -1052,9 +1073,9 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                     pending,
                     onRead: () => {},
                     onSend: choice => {
-                      if (choice.id === "agent_answers" && why) {
-                        setRevealedWhyKeys(current => current.has(entry.key) ? current : new Set(current).add(entry.key))
-                        return
+                      if (choice.id === "agent_answers") {
+                        revealWhy(entry.key)
+                        if (why) return
                       }
                       onAnswer(entry, choice.id, onThisDevice(entry.kernel))
                     },
@@ -1072,7 +1093,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                         <small className="call-banner-status">{status}</small>
                       </span>
                     ),
-                    footer: (actionError || (why && revealedWhyKeys.has(entry.key)) || offersCallAgent(interaction)) ? (
+                    footer: (actionError || (why && isWhyRevealed(entry.key)) || offersCallAgent(interaction)) ? (
                       <>
                         {actionError ? (
                           <p className="call-guidance-note" role="alert" data-call-action-error>
@@ -1089,13 +1110,14 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                             navigator={dictationNavigator}
                             dictationRecorder={dictationRecorder}
                             onOpenDictationSettings={onOpenDictationSettings}
-                            onSubmit={text =>
-                              onGuideIncoming
+                            onSubmit={text => {
+                              revealWhy(entry.key)
+                              return onGuideIncoming
                                 ? onGuideIncoming(entry, text, false)
                                 : onAnswer(entry, "agent_answers", false)
-                            }
+                            }}
                           />
-                        ) : why && revealedWhyKeys.has(entry.key) ? <CallAgentWhy unavailable={why} kind="ringing" kernelId={entry.kernel.id} /> : null}
+                        ) : why && isWhyRevealed(entry.key) ? <CallAgentWhy unavailable={why} kind="ringing" kernelId={entry.kernel.id} /> : null}
                       </>
                     ) : null,
                   },

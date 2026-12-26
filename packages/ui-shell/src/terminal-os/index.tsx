@@ -154,7 +154,7 @@ import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-message
 import { MachineServicesContext, useMachineServices } from "./data/use-machine-services.js"
 import { useAppSound } from "./data/use-app-sound.js"
 import { agentCallErrorDismissMs, useActiveAgentCalls } from "./data/use-active-agent-calls.js"
-import { useInboxAnswer } from "./data/use-inbox-answer.js"
+import { useInboxAnswer, useRequestedIncomingAgentCalls } from "./data/use-inbox-answer.js"
 import { useStartingCalls } from "./data/use-starting-calls.js"
 import { useTurnOnBatterySaving } from "./data/use-turn-on-battery-saving.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
@@ -331,6 +331,13 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   )
   const startingCalls = useStartingCalls(ringingCalls, local ?? null, outline, inboxCalls)
   const incomingCalls = startingCalls.entries.length > 0 ? startingCalls.entries : inboxCalls
+  const requestedIncomingAgent = useRequestedIncomingAgentCalls({
+    incomingCalls,
+    answeringCalls,
+    activeAgentCalls: activeAgentCalls.entries,
+    answeredCalls: activeAgentCalls.answered,
+    orphanDismissMs: agentCallErrorDismissMs,
+  })
   useEffect(() => {
     if (incomingCallErrors.size === 0) return
     const activeKeys = new Set(incomingCalls.map(entry => entry.key))
@@ -1186,6 +1193,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           lockPlacingEmergency={screenLocked && lockEmergencyCall.placing}
           localKernelId={localKernelId}
           pendingKeys={answeringCalls}
+          requestedAgentKeys={requestedIncomingAgent.keys}
           incomingActionErrors={incomingCallErrors}
           pendingAgentCallKeys={activeAgentCalls.pending}
           navigator={navigator}
@@ -1194,6 +1202,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           onCallScreenDrawn={callScreenDrawn}
           onAnswer={(entry, choiceId, onThisDevice) => {
             clearIncomingCallError(entry.key)
+            if (choiceId === "agent_answers") requestedIncomingAgent.mark(entry)
             setAnsweringCalls(current => new Set(current).add(entry.key))
             const remoteCallId = !onThisDevice && choiceId === "answer" && entry.card.kind === "needs_you"
               ? /^call-ring-(.+)$/.exec(entry.card.interaction.id.trim())?.[1]?.trim() ?? null
@@ -1208,6 +1217,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           }}
           onGuideIncoming={async (entry, text) => {
             clearIncomingCallError(entry.key)
+            requestedIncomingAgent.mark(entry)
             setAnsweringCalls(current => new Set(current).add(entry.key))
             try {
               const answered = await answerCall(entry, "agent_answers", text)
