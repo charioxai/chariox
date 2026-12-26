@@ -2712,26 +2712,35 @@ fn current(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonError> {
     }
     Ok(())
 }
-/// The task a turn began, when the owner has since resumed it: the task is on its Resume continuation.
+/// The task a turn belonged to when a resume or goal-edit continuation has since moved it on.
 fn continued_past(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
     prompt: &str,
 ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+    let task_id = goals::task_id_from_follow_up_prompt(prompt).unwrap_or(prompt);
     let row: Option<(String, String)> = tx
         .query_row(
             "SELECT prompt_id,payload FROM agent_tasks WHERE task_id=?1 AND room_id=?2 AND agent_id=?3",
-            params![prompt, room, agent],
+            params![task_id, room, agent],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(sql)?;
-    row.filter(|(current, _)| {
-        goals::is_owner_resume_prompt_id(current) || goals::is_goal_continuation_prompt_id(current)
-    })
-    .map(|(current, payload)| decode_task(prompt, room, agent, &current, &payload))
-    .transpose()
+    let Some((current, payload)) = row else {
+        return Ok(None);
+    };
+    let task = decode_task(task_id, room, agent, &current, &payload)?;
+    let is_continuation = |id: &str| {
+        goals::is_owner_resume_prompt_id(id) || goals::is_goal_continuation_prompt_id(id)
+    };
+    let moved_on = (task.prompt_id != prompt && is_continuation(&task.prompt_id))
+        || task
+            .pending_prompt_id
+            .as_deref()
+            .is_some_and(|next| next != prompt && is_continuation(next));
+    Ok(moved_on.then_some(task))
 }
 fn new_admitted_task(
     tx: &Transaction<'_>,
