@@ -295,3 +295,65 @@ for (const latency of [0, 60, 120]) {
     assert.equal(Number(node_id.slice(1)) * ROW - scroll + offsetY, y, 'the reported place is where the pointer rests')
   })
 }
+
+test('Row 2564: a pointer resting over a new page sends no hover move on synthetic pointerover, while real pointermove or wheel works', async () => {
+  const { internal, doc, sent, makeEl, emit, setScrollY, setHitAtPoint } = makeHoverEnv()
+  const card = makeEl('n10', 'element', { left: 10, top: 20, width: 300, height: 200 })
+
+  // Fresh document mounted under a resting pointer: Chrome fires pointerover with no pointermove or scroll.
+  emit('pointerover', {
+    target: card,
+    composedPath: () => [card],
+    clientX: 120,
+    clientY: 140,
+    buttons: 0,
+    pointerType: 'mouse',
+    pointerId: 1,
+  })
+  await pause(40)
+  assert.equal(sent.length, 0, `synthetic pointerover on a fresh document must not emit move: ${JSON.stringify(sent)}`)
+
+  // Once the user wheels over the new page (still without pointermove), hover reports after scroll settles.
+  setHitAtPoint(card)
+  emit('wheel', {
+    target: card,
+    composedPath: () => [card],
+    clientX: 120,
+    clientY: 140,
+    deltaX: 0,
+    deltaY: 100,
+    deltaMode: 0,
+    buttons: 0,
+    ctrlKey: false,
+    shiftKey: false,
+    preventDefault: () => {},
+  })
+  setScrollY(100)
+  internal.scrollTargets.add(doc as unknown as Node)
+  internal.flushScrollTargets()
+  await pause(120)
+  assert.deepEqual(sent.map(a => a.kind), ['scroll_to', 'move'], `wheel on the new page must still refresh hover: ${JSON.stringify(sent)}`)
+  assert.deepEqual(sent[1], { kind: 'move', node_id: 'n10', x: 110, y: 120 })
+})
+
+test('Row 2564: a pending old-document hover move is dropped once the document changes, while a same-document document stays live', async () => {
+  const { internal, doc, sent, makeEl, emit, setHitAtPoint } = makeHoverEnv()
+  const card = makeEl('n1', 'element', { left: 0, top: 0, width: 300, height: 200 })
+  setHitAtPoint(card)
+
+  // Queue a hover move on doc1, then swap internal.doc to a new document (simulating held old iframe during navigation).
+  emit('pointermove', {
+    target: card,
+    composedPath: () => [card],
+    clientX: 80,
+    clientY: 60,
+    buttons: 0,
+    pointerType: 'mouse',
+    pointerId: 1,
+  })
+  const newDoc = { nodeType: 9, defaultView: { frameElement: null } }
+  internal.doc = newDoc
+  internal.documentId = 'd2'
+  await pause(40)
+  assert.equal(sent.length, 0, `pending move from a replaced document must never fire on the new document: ${JSON.stringify(sent)}`)
+})

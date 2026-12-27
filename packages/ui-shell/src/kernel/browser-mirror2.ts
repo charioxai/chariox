@@ -2528,10 +2528,13 @@ export class BrowserMirror2Renderer {
       if (activePointerId !== null && pid === activePointerId && origin && (e.buttons & 1) && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) dragged = true
       hover(e, hit)
     })
-    // Row 2564: when the page changes under a resting pointer outside active local wheel scrolling, Chrome reports pointerover without pointermove.
+    // Row 2564: when the page changes under a resting pointer outside active local wheel scrolling, Chrome reports
+    // pointerover without pointermove. Ignore the synthetic pointerover Chrome fires when a new document first
+    // appears under a resting cursor before any pointer or scroll input on this document.
     on('pointerover', event => {
       const e = event as PointerEvent, hit = element(event)
       frameCursor(e, hit)
+      if (!this.pointerReported && this.pendingMove === null && !this.scrollTargets.size && this.localScrollAt === -Infinity) return
       if ((this.pointerReported || this.pendingMove !== null) && performance.now() - this.localScrollAt < 150) return
       hover(e, hit)
     })
@@ -3013,10 +3016,21 @@ export class BrowserMirror2Renderer {
   }
   // Row 2564: a move names a place inside an element, so it is true only for the scroll position it was measured at. While the
   // viewer scrolls it waits; once the scroll is at rest and sent, the pointer's place is looked up anew and reported once.
+  private isCurrentDocument(doc: Document): boolean {
+    let cur: Document | null = doc
+    for (let depth = 0; cur && depth < 32; depth++) {
+      if (cur === this.doc) return true
+      let frameEl: Element | null = null
+      try { frameEl = cur.defaultView?.frameElement ?? null } catch { return false }
+      if (!frameEl || !frameEl.isConnected) return false
+      cur = frameEl.ownerDocument
+    }
+    return false
+  }
   private sendHoverMove = (): void => {
     this.moveTimer = undefined
     const pending = this.pendingMove
-    if (!pending || this.disposed || this.pointerDown) { this.pendingMove = null; return }
+    if (!pending || this.disposed || this.pointerDown || !this.isCurrentDocument(pending.doc)) { this.pendingMove = null; return }
     const rest = this.localScrollAt + HOVER_SCROLL_REST_MS - performance.now()
     // The scroll that brought this element under the pointer goes first: the kernel drops a move to one out of view.
     if (rest <= 0 && this.scrollTargets.size) this.flushScrollTargets()
@@ -3033,7 +3047,7 @@ export class BrowserMirror2Renderer {
     this.enqueue(move)
   }
   private moveAtPoint(doc: Document, x: number, y: number): Extract<Mirror2Action, { kind: 'move' }> | null {
-    if (doc !== this.doc && !doc.defaultView?.frameElement?.isConnected) return null
+    if (!this.isCurrentDocument(doc)) return null
     let hitEl: Element | null = doc.elementFromPoint?.(x, y) ?? null
     for (let depth = 0; hitEl?.shadowRoot?.elementFromPoint && depth < 32; depth++) {
       const inner = hitEl.shadowRoot.elementFromPoint(x, y)
@@ -4019,6 +4033,10 @@ export class BrowserMirror2Renderer {
     if (packet.reset && (this.documentId && packet.document_id !== this.documentId || mode !== this.navigation.mode)) {
       this.wheel.cancel(); this.scrollTargets.clear()
       if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+      if (packet.document_id !== this.documentId) {
+        this.cancelPendingMove()
+        if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
+      }
       this.navigationAt = performance.now()
       await this.navigation.prepare(mode, historySave)
       if (this.disposed) throw Error('mirror closed during navigation')
@@ -4048,7 +4066,12 @@ export class BrowserMirror2Renderer {
     const rootScroll = packet.reset && packet.document_id === this.documentId && this.rootScrolling()
       ? this.wheel.rootTarget(this.doc) ?? [this.frame.contentWindow!.scrollX, this.frame.contentWindow!.scrollY] : null
     if (packet.reset && packet.document_id !== this.documentId) {
-      // Viewer scroll intent belongs to the document it came from, including its reply settle window.
+      // Viewer scroll and hover intent belong to the document they came from, including their reply settle window.
+      this.wheel.cancel(); this.scrollTargets.clear()
+      if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+      this.cancelPendingMove()
+      if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
+      this.pointerReported = false
       this.wheelRest = new WheelScrollAccumulator(); this.wheelRestTarget = null
       this.clearScrollOwnership()
       this.lastKernelRootScroll = null
