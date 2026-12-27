@@ -345,6 +345,7 @@ el('calendars').onclick = () => {
   renderChoices();
   el('feedback').textContent = '';
   el('sync').hidden = false;
+  el('addAccount').hidden = false;
   panel.showModal();
 };
 el('inbox').onclick = async () => {
@@ -354,6 +355,7 @@ el('inbox').onclick = async () => {
     el('choices').replaceChildren(...events.map(eventRow));
     el('feedback').textContent = events.length ? '' : 'No invitations';
     el('sync').hidden = true;
+    el('addAccount').hidden = true;
     panel.showModal();
   } catch (error) {
     showError(error);
@@ -371,11 +373,195 @@ el('sync').onclick = async () => {
     await invoke('sync');
     await render();
     if (showingCalendars() && calendars.length === 1)
-      el('feedback').textContent = 'Choose “Also connect Calendar” when signing in to Mail.';
+      el('feedback').textContent =
+        'Use Add account to connect Google, Microsoft, or CalDAV, or share an account from Mail.';
   } catch (error) {
     showError(error);
   } finally {
     el('sync').disabled = false;
+  }
+};
+const connectDialog = el('connectDialog');
+const connectProvider = el('connectProvider');
+const connectEmail = el('connectEmail');
+const connectLabel = el('connectLabel');
+const connectSubmit = el('connectSubmit');
+const connectAbort = el('connectAbort');
+const connectHelp = el('connectHelp');
+const connectStatus = el('connectStatus');
+const connectError = el('connectError');
+const oauthLabels = { google: 'Google', microsoft: 'Microsoft' };
+let connectFlowId = null;
+let connectPollTimer = null;
+let connectPollInFlight = false;
+let connectPollFailures = 0;
+let connectAttempt = 0;
+function normalizeAccountLabel(raw, fallback = 'calendar') {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return cleaned || fallback;
+}
+function stopConnectPoll() {
+  connectAttempt += 1;
+  if (connectPollTimer) {
+    clearInterval(connectPollTimer);
+    connectPollTimer = null;
+  }
+  connectPollInFlight = false;
+  connectPollFailures = 0;
+  connectFlowId = null;
+  connectSubmit.disabled = false;
+  connectAbort.hidden = true;
+}
+function updateConnectForm() {
+  const p = connectProvider.value;
+  const isDav = p === 'caldav';
+  el('connectEmailRow').hidden = isDav;
+  el('connectLabelRow').hidden = isDav;
+  connectSubmit.textContent = isDav ? 'Sync CalDAV' : 'Sign in with ' + oauthLabels[p];
+  connectHelp.textContent = isDav
+    ? 'Grant a CalDAV Vault secret to Calendar (credential “calendar-account” on port 443), or connect CalDAV in Mail, then press Sync CalDAV.'
+    : 'Sign in with ' + oauthLabels[p] + ' in Browser. Credentials stay in Chariox Vault.';
+  connectError.textContent = '';
+  connectStatus.textContent = '';
+}
+connectProvider.onchange = () => {
+  stopConnectPoll();
+  updateConnectForm();
+};
+el('addAccount').onclick = () => {
+  panel.close();
+  stopConnectPoll();
+  connectProvider.value = 'google';
+  connectEmail.value = '';
+  connectLabel.value = '';
+  updateConnectForm();
+  connectDialog.showModal();
+  connectEmail.focus();
+};
+el('connectCancel').onclick = () => {
+  const flowId = connectFlowId;
+  stopConnectPoll();
+  if (flowId) window.chariox.call('chariox.oauth.cancel', { flow_id: flowId }).catch(() => undefined);
+  connectDialog.close();
+};
+connectAbort.onclick = async () => {
+  const flowId = connectFlowId;
+  stopConnectPoll();
+  connectStatus.textContent = 'Sign-in cancelled.';
+  if (flowId) await window.chariox.call('chariox.oauth.cancel', { flow_id: flowId }).catch(() => undefined);
+};
+connectDialog.addEventListener('close', () => {
+  const flowId = connectFlowId;
+  stopConnectPoll();
+  if (flowId) window.chariox.call('chariox.oauth.cancel', { flow_id: flowId }).catch(() => undefined);
+});
+connectSubmit.onclick = async () => {
+  connectError.textContent = '';
+  connectStatus.textContent = '';
+  const provider = connectProvider.value;
+  if (provider === 'caldav') {
+    connectSubmit.disabled = true;
+    connectStatus.textContent = 'Syncing CalDAV accounts…';
+    try {
+      await invoke('sync');
+      await render();
+      if (calendars.some((c) => c.account)) {
+        connectDialog.close();
+      } else {
+        connectStatus.textContent = 'No CalDAV calendar account found yet.';
+      }
+    } catch (error) {
+      connectError.textContent = error.message || 'Unable to sync CalDAV calendars.';
+    } finally {
+      connectSubmit.disabled = false;
+    }
+    return;
+  }
+  const email = connectEmail.value.trim();
+  if (!email || !email.includes('@')) {
+    connectError.textContent = 'Enter your ' + oauthLabels[provider] + ' email address first.';
+    connectEmail.focus();
+    return;
+  }
+  const account = normalizeAccountLabel(connectLabel.value || email.split('@')[0], provider);
+  stopConnectPoll();
+  const thisAttempt = connectAttempt;
+  connectSubmit.disabled = true;
+  connectStatus.textContent = 'Opening ' + oauthLabels[provider] + ' sign-in in Browser…';
+  try {
+    const started = await window.chariox.call('chariox.oauth.start', { sign_in: provider, account, email });
+    if (thisAttempt !== connectAttempt) {
+      if (started?.flow_id)
+        await window.chariox.call('chariox.oauth.cancel', { flow_id: started.flow_id }).catch(() => undefined);
+      return;
+    }
+    if (started?.status === 'failed' || !started?.flow_id) {
+      stopConnectPoll();
+      connectError.textContent = started?.error_code || 'Unable to start sign-in.';
+      return;
+    }
+    connectFlowId = started.flow_id;
+    connectAbort.hidden = false;
+    connectStatus.textContent = 'Finish signing in to ' + oauthLabels[provider] + ' in Browser.';
+    connectPollTimer = setInterval(async () => {
+      if (!connectFlowId || connectPollInFlight) return;
+      connectPollInFlight = true;
+      let flow;
+      try {
+        flow = await window.chariox.call('chariox.oauth.status', { flow_id: connectFlowId });
+      } catch (err) {
+        connectPollInFlight = false;
+        if (thisAttempt !== connectAttempt) return;
+        if (err?.code === 'NOT_FOUND' || ++connectPollFailures >= 5) {
+          stopConnectPoll();
+          connectStatus.textContent = '';
+          connectError.textContent = 'Lost track of the ' + oauthLabels[provider] + ' sign-in. Try again.';
+        }
+        return;
+      }
+      connectPollFailures = 0;
+      try {
+        if (thisAttempt !== connectAttempt || !connectFlowId) return;
+        if (flow.status === 'exchanging') {
+          connectStatus.textContent = 'Finishing ' + oauthLabels[provider] + ' sign-in…';
+        } else if (flow.status === 'failed') {
+          stopConnectPoll();
+          if (flow.error_code === 'cancelled') connectStatus.textContent = 'Sign-in cancelled.';
+          else connectError.textContent = flow.error_code || 'Sign-in failed.';
+        } else if (flow.status === 'completed') {
+          if (flow.binding_status === 'awaiting_approval') {
+            connectStatus.textContent = 'Approve connecting your account to finish.';
+          } else if (flow.binding_status === 'bound') {
+            stopConnectPoll();
+            connectStatus.textContent = 'Syncing calendars…';
+            try {
+              await invoke('sync');
+              await render();
+              connectDialog.close();
+            } catch (syncErr) {
+              connectError.textContent = syncErr?.message || 'Account connected, but calendar sync failed.';
+            }
+          } else if (flow.binding_status === 'denied') {
+            stopConnectPoll();
+            connectError.textContent = 'Account connection was cancelled; nothing was saved.';
+          } else if (flow.binding_status === 'failed') {
+            stopConnectPoll();
+            connectError.textContent = 'Sign-in succeeded, but connecting the account failed. Try again.';
+          }
+        }
+      } finally {
+        connectPollInFlight = false;
+      }
+    }, 800);
+  } catch (error) {
+    if (thisAttempt !== connectAttempt) return;
+    stopConnectPoll();
+    connectError.textContent = error?.message || 'Unable to start sign-in.';
   }
 };
 el('add').onclick = () => add();

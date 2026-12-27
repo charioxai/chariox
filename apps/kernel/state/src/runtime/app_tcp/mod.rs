@@ -702,7 +702,14 @@ impl AppTcpBroker {
         }
 
         if !binding.matches_tcp_endpoint(&stream.peer_host, stream.peer_port)
-            || (params.calendar && !calendar::shared(&binding, &stream.peer_host, stream.peer_port))
+            || (params.calendar
+                && !calendar::allowed_for_source(
+                    &binding,
+                    &source,
+                    &self.inner.installation,
+                    &stream.peer_host,
+                    stream.peer_port,
+                ))
         {
             return Err(remote(
                 "ENDPOINT_NOT_BOUND",

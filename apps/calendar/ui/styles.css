@@ -154,6 +154,7 @@ nav [aria-pressed='true'] {
 }
 #save,
 #edit,
+#connectSubmit,
 .date[aria-pressed='true'] b,
 .mini .current {
   background: var(--chariox-action-fill);

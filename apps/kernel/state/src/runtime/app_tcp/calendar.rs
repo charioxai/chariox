@@ -1,11 +1,17 @@
-//! Calendar borrows an explicit Mail grant. Keep lookup, stream fencing and
-//! revocation on the original installation so no credential or grant is copied.
+//! Calendar uses its own direct grants (`calendar-account`) or borrows an explicit
+//! Mail grant (`mail-calendar`). Lookup, stream fencing and revocation stay on the
+//! owning installation so no credential or grant is copied.
 use super::{remote, AccountAuthKind, AccountBinding, AppTcpBroker, RemoteError};
 use chariox_app_package::RouteSafety;
 use serde_json::{json, Value};
 
-pub fn shared(binding: &AccountBinding, host: &str, port: u16) -> bool {
-    binding.credential == "mail-calendar"
+fn allowed_calendar_binding(
+    binding: &AccountBinding,
+    expected_credential: &str,
+    host: &str,
+    port: u16,
+) -> bool {
+    binding.credential == expected_credential
         && binding.allow == RouteSafety::Write
         && port == 443
         && binding.matches_tcp_endpoint(host, port)
@@ -14,6 +20,28 @@ pub fn shared(binding: &AccountBinding, host: &str, port: u16) -> bool {
             AccountAuthKind::Oauth2 => matches!(host, "www.googleapis.com" | "graph.microsoft.com"),
             AccountAuthKind::HttpBearer => false,
         }
+}
+
+pub fn shared(binding: &AccountBinding, host: &str, port: u16) -> bool {
+    allowed_calendar_binding(binding, "mail-calendar", host, port)
+}
+
+pub fn direct(binding: &AccountBinding, host: &str, port: u16) -> bool {
+    allowed_calendar_binding(binding, "calendar-account", host, port)
+}
+
+pub fn allowed_for_source(
+    binding: &AccountBinding,
+    source_installation: &str,
+    caller_installation: &str,
+    host: &str,
+    port: u16,
+) -> bool {
+    if source_installation == caller_installation {
+        direct(binding, host, port)
+    } else {
+        shared(binding, host, port)
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -56,8 +84,25 @@ impl AppTcpBroker {
         self.require_builtin("com.chariox.calendar")?;
         let store = &self.inner.store;
         let owner = &self.inner.owner;
-        let mut cursor = None;
+        let own_installation = &self.inner.installation;
         let mut accounts = Vec::new();
+        for binding in store
+            .app_accounts(owner, own_installation)
+            .map_err(|_| unavailable())?
+        {
+            for endpoint in &binding.tcp_endpoints {
+                if direct(&binding, &endpoint.host, endpoint.port) {
+                    accounts.push(CalendarAccount {
+                        account: binding.account.clone(),
+                        host: endpoint.host.clone(),
+                        binding_id: binding.vault_binding_id.clone(),
+                        auth_kind: binding.auth_kind.as_str(),
+                        installation: own_installation.clone(),
+                    });
+                }
+            }
+        }
+        let mut cursor = None;
         loop {
             let page = store
                 .list_app_installations(owner, cursor.as_deref(), 100)
@@ -121,7 +166,12 @@ impl AppTcpBroker {
                     && a.host == host
             })
             .map(|a| a.installation)
-            .ok_or_else(|| remote("ACCOUNT_UNKNOWN", "Reconnect the calendar account in Mail"))
+            .ok_or_else(|| {
+                remote(
+                    "ACCOUNT_UNKNOWN",
+                    "Reconnect the calendar account in Calendar or Mail",
+                )
+            })
     }
 
     pub async fn disconnect_calendar(&self, params: Value) -> Result<Value, RemoteError> {
@@ -192,5 +242,26 @@ mod tests {
         assert!(shared(&grant, "www.googleapis.com", 443));
         assert!(!shared(&grant, "graph.microsoft.com", 443));
         assert!(!shared(&grant, "smtp.gmail.com", 465));
+        assert!(!direct(&grant, "www.googleapis.com", 443));
+        grant.credential = "calendar-account".into();
+        assert!(direct(&grant, "www.googleapis.com", 443));
+        assert!(!direct(&grant, "graph.microsoft.com", 443));
+        assert!(!direct(&grant, "smtp.gmail.com", 465));
+        let mut dav = AccountBinding::http(
+            "dav".into(),
+            "calendar-account".into(),
+            "vault-dav".into(),
+            RouteSafety::Write,
+            2,
+        );
+        dav.auth_kind = AccountAuthKind::Secret;
+        dav.tcp_endpoints.push(AccountEndpoint {
+            host: "caldav.example.org".into(),
+            port: 443,
+            starttls: false,
+        });
+        assert!(direct(&dav, "caldav.example.org", 443));
+        assert!(!direct(&dav, "caldav.example.org", 8443));
+        assert!(!shared(&dav, "caldav.example.org", 443));
     }
 }
