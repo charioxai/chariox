@@ -4945,7 +4945,7 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn row_2576_store_install_tool_waits_for_awaiting_approval_on_valid_package() {
+    async fn row_2576_store_install_tool_waits_for_verified_package_without_second_approval() {
         let tmp = crate::test_support::TestTempDir::new("chariox-r2576-store-ok");
         let signing = SigningKey::from_bytes(&[71; 32]);
         let (valid_pkg, _) = crate::durable_state::app_state::fixture_event_package();
@@ -5003,16 +5003,14 @@ pub mod tests {
             }),
         )
         .await
-        .expect("valid package reaches awaiting_approval");
+        .expect("valid signed Store package passes preparation");
         assert!(res.ok);
         let op = &res.payload["Store"]["result"]["operation"];
-        assert_eq!(op["phase"], "awaiting_approval");
-        assert!(
-            op["interaction_id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty()),
-            "approval interaction must already exist when chariox.store.install returns: {op}"
-        );
+        // A signed Store install already has consent. Preparation must finish
+        // before the tool returns, without creating another approval request.
+        assert_eq!(op["phase"], "queued");
+        assert!(op["package_digest"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(op["interaction_id"].is_null());
         let _ = handle.join();
     }
 }
