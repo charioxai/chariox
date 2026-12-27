@@ -22,13 +22,25 @@ function makeWatched(initial: boolean): Watched & { set(next: boolean): void } {
   }
 }
 
-function makeFakeDom(): { container: HTMLElement; canvas: HTMLCanvasElement } {
+function makeFakeDom(
+  href = "https://app.chariox.test/terminal",
+  size = { width: 1280, height: 800 },
+  storage = new Map<string, string>(),
+): { container: HTMLElement; canvas: HTMLCanvasElement; storage: Map<string, string> } {
   const doc = {
     activeElement: null,
     visibilityState: "visible",
     addEventListener() {},
     removeEventListener() {},
-    defaultView: { addEventListener() {}, removeEventListener() {} },
+    defaultView: {
+      location: { href },
+      sessionStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => { storage.set(key, String(value)) },
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
   }
   const container = {
     style: {},
@@ -37,13 +49,13 @@ function makeFakeDom(): { container: HTMLElement; canvas: HTMLCanvasElement } {
     addEventListener() {},
     removeEventListener() {},
     dispatchEvent() { return true },
-    getBoundingClientRect() { return { width: 1280, height: 800, x: 0, y: 0, left: 0, top: 0, right: 1280, bottom: 800 } },
+    getBoundingClientRect() { return { width: size.width, height: size.height, x: 0, y: 0, left: 0, top: 0, right: size.width, bottom: size.height } },
   } as unknown as HTMLElement
   const canvas = {
     hidden: true,
     ownerDocument: doc,
   } as unknown as HTMLCanvasElement
-  return { container, canvas }
+  return { container, canvas, storage }
 }
 
 const completePacket = {
@@ -402,7 +414,7 @@ test("row 1448 a press in the page copy lets the first video picture through, on
 test("row 2285 / 1826: viewer sends left:true on Home/lit-lock, omits left on dark/lock+dark, and keeps dark-screen stream across syncHideGrace", async t => {
   t.after(() => setPageScreenBlanked(false))
   const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)) }
-  const watched = makeWatched(true), { container, canvas } = makeFakeDom()
+  const watched = makeWatched(true), { container, canvas } = makeFakeDom("http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1")
   const rests: Array<boolean> = []
   let closed = 0, graceMs = 60_000
   const page = startBrowserPage({
@@ -442,7 +454,7 @@ test("row 2285 / 1826: viewer sends left:true on Home/lit-lock, omits left on da
   await settle()
   assert.equal(closed, 1, "leaving dark screen into lit lock closes immediately when suspended (graceMs=0)")
 
-  // 4. Desktop dark -> lit-lock/hidden (graceMs > 0): emits left:true immediately when screen wakes while still hidden.
+  // 4. Phone dark -> lit-lock/Home while graceMs > 0: emits left:true immediately when screen wakes while still hidden.
   graceMs = 60_000
   watched.set(true)
   await settle()
@@ -451,4 +463,139 @@ test("row 2285 / 1826: viewer sends left:true on Home/lit-lock, omits left on da
   assert.deepEqual(rests, [true, false, false], "re-entering dark screen omits left")
   setPageScreenBlanked(false)
   assert.deepEqual(rests, [true, false, false, true], "screen waking while still hidden/locked sends left:true")
+})
+
+test("row 2285 / 1826: computer viewer sends plain flush without left across all four steps (including narrow window viewing phone)", async t => {
+  t.after(() => setPageScreenBlanked(false))
+  const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)) }
+  const watched = makeWatched(true), { container, canvas } = makeFakeDom("https://app.chariox.test/terminal")
+  const rests: Array<boolean | undefined> = []
+  let closed = 0, graceMs = 60_000
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: LOCAL_DAEMON_PROTOCOL_VERSION, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-desktop", generation: 1, device_scale_factor: 1 },
+    container, canvas, watched, hideGraceMs: () => graceMs, onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror2: async () => ({
+      renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" },
+      close: async () => { closed++ },
+      input: async () => {},
+      synchronize: async () => {},
+      wake() {},
+      rest(options?: { left?: boolean }) { rests.push(options?.left) },
+    }) as never,
+    display: async () => { throw Error("unused") },
+    preloadDisplay: () => {},
+  })
+  t.after(() => page.close())
+  await settle()
+
+  // 1. Computer window covered / tab switched: plain flush without left.
+  watched.set(false)
+  assert.deepEqual(rests, [undefined], "computer hide omits left")
+  watched.set(true)
+
+  // 2. Cover/dark while hidden with graceMs=0: plain flush without left, stream kept alive.
+  setPageScreenBlanked(true)
+  graceMs = 0
+  watched.set(false)
+  page.syncHideGrace()
+  assert.deepEqual(rests, [undefined, undefined], "dark screen omits left")
+  assert.equal(closed, 0, "syncHideGrace keeps covered resting stream alive")
+
+  // 3. Cover clears while graceMs=0: closes immediately as before.
+  setPageScreenBlanked(false)
+  await settle()
+  assert.equal(closed, 1, "clearing cover closes immediately when graceMs=0")
+
+  // 4. Cover clears while still hidden with graceMs > 0: plain flush without left on computer.
+  graceMs = 60_000
+  watched.set(true)
+  await settle()
+  setPageScreenBlanked(true)
+  watched.set(false)
+  assert.deepEqual(rests, [undefined, undefined, undefined], "re-entering cover omits left")
+  setPageScreenBlanked(false)
+  assert.deepEqual(rests, [undefined, undefined, undefined, undefined], "clearing cover while hidden on computer omits left")
+
+  // 5. Narrow computer window viewing a phone remotely (no kiosk=1): counts as computer, omits left.
+  const narrowWatched = makeWatched(true)
+  const narrowDom = makeFakeDom("https://app.chariox.test/terminal?machine=phone-1", { width: 390, height: 844 })
+  const narrowRests: Array<boolean | undefined> = []
+  const narrowPage = startBrowserPage({
+    client: { localDaemonProtocolVersion: LOCAL_DAEMON_PROTOCOL_VERSION, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-remote-phone", generation: 1, device_scale_factor: 2 },
+    container: narrowDom.container, canvas: narrowDom.canvas, watched: narrowWatched, hideGraceMs: 60_000, onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror2: async () => ({
+      renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" },
+      close: async () => {},
+      input: async () => {},
+      synchronize: async () => {},
+      wake() {},
+      rest(options?: { left?: boolean }) { narrowRests.push(options?.left) },
+    }) as never,
+    display: async () => { throw Error("unused") },
+    preloadDisplay: () => {},
+  })
+  t.after(() => narrowPage.close())
+  await settle()
+  narrowWatched.set(false)
+  assert.deepEqual(narrowRests, [undefined], "narrow computer viewing phone remotely omits left")
+})
+
+test("row 2285 / 1826: phone kiosk remembers kiosk=1 in sessionStorage across reloads without lock state", async t => {
+  t.after(() => setPageScreenBlanked(false))
+  const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)) }
+  const storage = new Map<string, string>()
+  const firstWatched = makeWatched(true)
+  const firstDom = makeFakeDom("http://127.0.0.1:44123/terminal?kiosk=1", { width: 390, height: 844 }, storage)
+  const firstRests: Array<boolean | undefined> = []
+  const firstPage = startBrowserPage({
+    client: { localDaemonProtocolVersion: LOCAL_DAEMON_PROTOCOL_VERSION, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-kiosk-1", generation: 1, device_scale_factor: 2 },
+    container: firstDom.container, canvas: firstDom.canvas, watched: firstWatched, hideGraceMs: 60_000, onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror2: async () => ({
+      renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" },
+      close: async () => {},
+      input: async () => {},
+      synchronize: async () => {},
+      wake() {},
+      rest(options?: { left?: boolean }) { firstRests.push(options?.left) },
+    }) as never,
+    display: async () => { throw Error("unused") },
+    preloadDisplay: () => {},
+  })
+  t.after(() => firstPage.close())
+  await settle()
+  firstWatched.set(false)
+  assert.deepEqual(firstRests, [true], "fresh kiosk start without lock sends left:true on Home")
+
+  // Same window after reload/navigation without kiosk=1 in URL still remembers kiosk via sessionStorage.
+  const secondWatched = makeWatched(true)
+  const secondDom = makeFakeDom("http://127.0.0.1:44123/terminal", { width: 390, height: 844 }, storage)
+  const secondRests: Array<boolean | undefined> = []
+  const secondPage = startBrowserPage({
+    client: { localDaemonProtocolVersion: LOCAL_DAEMON_PROTOCOL_VERSION, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-kiosk-2", generation: 1, device_scale_factor: 2 },
+    container: secondDom.container, canvas: secondDom.canvas, watched: secondWatched, hideGraceMs: 60_000, onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror2: async () => ({
+      renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" },
+      close: async () => {},
+      input: async () => {},
+      synchronize: async () => {},
+      wake() {},
+      rest(options?: { left?: boolean }) { secondRests.push(options?.left) },
+    }) as never,
+    display: async () => { throw Error("unused") },
+    preloadDisplay: () => {},
+  })
+  t.after(() => secondPage.close())
+  await settle()
+  setPageScreenBlanked(true)
+  secondWatched.set(false)
+  setPageScreenBlanked(false)
+  assert.deepEqual(secondRests, [undefined, true], "reloaded kiosk window omits left while dark and sends left:true when screen lights up on Home")
 })
