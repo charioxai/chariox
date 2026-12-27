@@ -540,20 +540,30 @@ async fn check_pump_exit() {
     store
         .outside_mutate(Mutation::Unsubscribe {
             id: origin.grant_id.clone(),
-            targets: vec![target],
+            targets: vec![target.clone()],
             all: false,
             reason: "cancelled".into(),
         })
         .unwrap();
+    assert!(
+        !gateway.finish_event_part(&origin, "remote", &key),
+        "the pump must stay until the remote cleanup is acknowledged"
+    );
+    assert!(running());
+    store
+        .outside_mutate(Mutation::CleanupAck {
+            id: origin.grant_id.clone(),
+            targets: vec![target],
+        })
+        .unwrap();
     assert!(gateway.finish_event_part(&origin, "remote", &key));
-    assert!(!running(), "with nothing followed the pump is gone");
-    // The next target starts a pump again.
-    assert!(gateway
-        .event_parts
-        .running
-        .lock()
-        .unwrap()
-        .insert(key.clone()));
+    assert!(!running(), "the pump leaves after the last cleanup");
+
+    store
+        .outside_mutate(subscribe(vec![remote_session("next")]))
+        .unwrap();
+    gateway.start_event_parts(&origin);
+    assert!(running(), "the next target starts a pump again");
 }
 
 fn run_with_gateway<F, Fut>(check: F)

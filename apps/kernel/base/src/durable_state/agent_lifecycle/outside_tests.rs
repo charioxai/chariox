@@ -1204,3 +1204,48 @@ fn ended_parts_are_pruned_after_a_day_and_live_or_cleaning_parts_stay() {
         "a recently ended part keeps its rows"
     );
 }
+
+#[test]
+fn gone_kernel_retires_only_its_targets_and_cleanup_once_across_restart() {
+    let f = Fixture::new();
+    let mut other = target("keep", None);
+    other.kernel = "kernel-b".into();
+    let targets = vec![
+        target("room", None),
+        target("room", Some("worker")),
+        other.clone(),
+    ];
+    subscribe(&f, "live", true, targets.clone());
+    subscribe(&f, "ended", true, targets);
+    f.store
+        .outside_mutate(Mutation::Unsubscribe {
+            id: "ended".into(),
+            targets: vec![],
+            all: true,
+            reason: "grant_ended".into(),
+        })
+        .unwrap();
+    let reopened = DurableKernelStateStore::open(f.root.join("state.sqlite")).unwrap();
+    for _ in 0..2 {
+        for id in ["live", "ended"] {
+            reopened
+                .outside_mutate(Mutation::KernelGone {
+                    id: id.into(),
+                    kernel: "kernel-a".into(),
+                })
+                .unwrap();
+        }
+    }
+    let live = reopened.outside_part("live").unwrap().unwrap();
+    assert_eq!(live.targets, vec![other.clone()]);
+    assert!(live.cleanup_targets.is_empty());
+    let events = list(&f, "live").events;
+    assert_eq!(events.len(), 1);
+    assert!(
+        matches!(&events[0].value, OutsideEventValue::KernelHealth { online:false, reason } if reason=="kernel_unpaired")
+    );
+    let ended = reopened.outside_part("ended").unwrap().unwrap();
+    assert_eq!(ended.ended.as_deref(), Some("grant_ended"));
+    assert_eq!(ended.cleanup_targets, vec![other]);
+    assert_eq!(list(&f, "ended").events.len(), 1);
+}

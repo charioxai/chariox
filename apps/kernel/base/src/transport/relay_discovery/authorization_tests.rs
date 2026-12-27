@@ -479,6 +479,11 @@ async fn counted_directory(
                     "429 Too Many Requests",
                     r#"{"error":{"code":"rate_limited","message":"Rate limit exceeded, retry in 37 seconds"}}"#,
                 )
+            } else if refuse == "other-account" && method == "GET" {
+                (
+                    "200 OK",
+                    r#"{"accountId":"other","targets":[{"daemonId":"here","machineId":"m","status":"ONLINE"}]}"#,
+                )
             } else if refuse == method {
                 ("429 Too Many Requests\r\nRetry-After: 37", "{}")
             } else {
@@ -622,4 +627,32 @@ async fn row2596_does_not_reuse_a_grant_expiring_during_admission() {
         metadata_discovery_config(&config).await.unwrap();
     }
     assert_eq!(grants.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_revocation_sweep_needs_a_current_answer_and_honors_the_shared_limit() {
+    let (config, reads, _) = counted_directory("").await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    authorization::routing_directory(profile).await.unwrap();
+    authorization::revoked_kernels(profile).await.unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    authorization::routing_directory(profile).await.unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+    let (config, reads, _) = counted_directory("GET").await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            authorization::revoked_kernels(profile).await,
+            Err(crate::error::DaemonError::CloudDiscoveryLimited { .. })
+        ));
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_directory_for_another_account_cannot_decide_membership() {
+    let (config, _, _) = counted_directory("other-account").await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    assert!(authorization::visible_directory(profile).await.is_err());
 }

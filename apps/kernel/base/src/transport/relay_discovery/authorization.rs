@@ -127,7 +127,19 @@ pub async fn routing_directory(
     read_directory(profile, DirectoryUse::Routing).await
 }
 
+/// The peer sweep already gates these reads once per minute. A routing snapshot
+/// from before this sweep must not hide an unlink for another whole sweep.
+pub async fn revoked_kernels(
+    profile: &crate::config::PersistedCloudRelayProfile,
+) -> Result<std::collections::BTreeSet<String>, DaemonError> {
+    Ok(read_directory(profile, DirectoryUse::Revocations)
+        .await?
+        .map(|d| d.revoked)
+        .unwrap_or_default())
+}
+
 enum DirectoryUse {
+    Revocations,
     Inventory,
     Routing,
 }
@@ -142,7 +154,7 @@ async fn read_directory(
     let shared = cache::shared(profile);
     let mut cache = shared.lock().await;
     if let Some((until, directory)) = &cache.directory {
-        if *until > tokio::time::Instant::now() {
+        if !matches!(usage, DirectoryUse::Revocations) && *until > tokio::time::Instant::now() {
             let mut answer = directory.clone();
             if matches!(usage, DirectoryUse::Inventory) {
                 answer.fresh_membership = cache.pending_membership.take();
@@ -156,7 +168,9 @@ async fn read_directory(
             Ok(directory) => directory,
             Err(error) => {
                 let error = cache.failure(error);
-                if matches!(error, DaemonError::CloudDiscoveryLimited { .. }) {
+                if matches!(usage, DirectoryUse::Revocations)
+                    || matches!(error, DaemonError::CloudDiscoveryLimited { .. })
+                {
                     return Err(error);
                 }
                 // A transient outage may use the last answer for routing, never as removal evidence.
@@ -167,6 +181,18 @@ async fn read_directory(
                     .ok_or(error);
             }
         };
+    if directory
+        .get("accountId")
+        .is_some_and(|id| id.as_str() != Some(profile.account_id.as_str()))
+        || directory
+            .get("realmId")
+            .is_some_and(|id| id.as_str() != Some(profile.realm_id.as_str()))
+    {
+        return Err(DaemonError::LocalTransport {
+            operation: "read My kernels",
+            message: "Cloud returned a kernel directory for another account or realm".into(),
+        });
+    }
     let linked = cloud_directory_linked_targets(&directory);
     let mut visible = VisibleDirectory {
         online: cloud_directory_discovery_targets(&directory)?,
@@ -264,8 +290,17 @@ fn cloud_directory_linked_machines(
         })
         .map(|target| {
             target
+                .get("daemonId")?
+                .as_str()
+                .filter(|id| !id.trim().is_empty())?;
+            target
+                .get("status")?
+                .as_str()
+                .filter(|status| !status.is_empty())?;
+            target
                 .get("machineId")
                 .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.trim().is_empty())
                 .map(str::to_string)
         })
         .collect()
@@ -298,6 +333,18 @@ fn cloud_directory_discovery_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_targets_cannot_confirm_unlink() {
+        for incomplete in [
+            serde_json::json!({"status":"ONLINE","machineId":"m-a"}),
+            serde_json::json!({"daemonId":"", "status":"ONLINE","machineId":"m-a"}),
+            serde_json::json!({"daemonId":"ab", "machineId":"m-a"}),
+        ] {
+            let directory = serde_json::json!({"targets":[{"daemonId":"local","machineId":"m-local","status":"ONLINE"},incomplete]});
+            assert!(cloud_directory_linked_machines(&directory).is_none());
+        }
+    }
+
     #[test]
     fn the_directory_links_the_machines_of_every_kernel_not_revoked() {
         let linked = cloud_directory_linked_machines(&serde_json::json!({
