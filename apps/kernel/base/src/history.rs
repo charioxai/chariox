@@ -769,6 +769,8 @@ pub struct OperationalHistoryStore {
     delayed_reads: Arc<AtomicU64>,
     #[cfg(any(test, feature = "test-support"))]
     agent_history_loads: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-support"))]
+    history_rows_read: Arc<AtomicU64>,
     max_size_bytes: u64,
     capture_enabled: Arc<AtomicBool>,
     writer: Arc<OperationalHistoryWriter>,
@@ -929,6 +931,8 @@ impl OperationalHistoryStore {
             delayed_reads: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             agent_history_loads: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            history_rows_read: Arc::default(),
             max_size_bytes: max_size_bytes.clamp(1, OPERATIONAL_HISTORY_HARD_MAX_BYTES),
             capture_enabled: Arc::new(AtomicBool::new(true)),
             pending_model_usage: Arc::default(),
@@ -1004,6 +1008,22 @@ impl OperationalHistoryStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn count_agent_history_load(&self) {
         self.agent_history_loads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn history_rows_read(&self) -> u64 {
+        self.history_rows_read.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reset_history_rows_read(&self) {
+        self.history_rows_read.store(0, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn count_history_rows_read(&self, rows: usize) {
+        self.history_rows_read
+            .fetch_add(rows as u64, Ordering::SeqCst);
     }
 
     pub fn capture_enabled(&self) -> bool {

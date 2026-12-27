@@ -840,7 +840,10 @@ impl OperationalHistoryStore {
             operation: "load operational history events",
             message: error.to_string(),
         })?;
-        read_history_events_from_rows(session_id, &mut rows)
+        let events = read_history_events_from_rows(session_id, &mut rows)?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.count_history_rows_read(events.len());
+        Ok(events)
     }
 
     /// The agent's newest events, oldest first, up to about `max_bytes` of
@@ -1127,6 +1130,232 @@ impl OperationalHistoryStore {
             .filter_map(|event| event.to_session_history_entry())
             .filter(|entry| !entry.is_external_provider_observed_state_signal())
             .collect())
+    }
+
+    /// Loads one agent's user prompt entry by exact `merge_key` without reading or decoding
+    /// unrelated turns. Walks the existing `idx_history_events_agent_sequence` index newest-first.
+    pub fn load_user_prompt_by_merge_key(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        merge_key: &str,
+    ) -> Result<Option<SessionHistoryEntry>, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let found = connection
+            .query_row(
+                "SELECT event_json
+                 FROM history_events INDEXED BY idx_history_events_agent_sequence
+                 WHERE agent_id = ?1
+                   AND session_id = ?2
+                   AND kind = 'user_prompt'
+                   AND merge_key = ?3
+                 ORDER BY sequence DESC
+                 LIMIT 1",
+                params![agent_id, session_id, merge_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "load user prompt history entry by merge key",
+                message: error.to_string(),
+            })?;
+        let Some(event_json) = found else {
+            return Ok(None);
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        self.count_history_rows_read(1);
+        let event = serde_json::from_str::<HistoryEvent>(&event_json).map_err(|error| {
+            DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "decode user prompt history entry by merge key",
+                message: error.to_string(),
+            }
+        })?;
+        Ok(event
+            .to_session_history_entry()
+            .filter(|entry| !entry.is_external_provider_observed_state_signal()))
+    }
+
+    /// Loads only the history entries belonging to `prompt_id`'s turn (including any steering
+    /// rows inside it and any resumed segments after a restart), walking the existing
+    /// `idx_history_events_agent_sequence` index newest-first and stopping at the prompt's own
+    /// boundary. Unrelated newer turns are skipped without JSON decoding, and older turns before
+    /// `prompt_id` are never read.
+    pub fn load_prompt_turn_history_entries(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Vec<SessionHistoryEntry>, DaemonError> {
+        self.delay_read_if_configured();
+        let own = format!("prompt:{prompt_id}");
+        let steered = super::steering_prompt_merge_key(prompt_id);
+        let resumed = super::resumed_prompt_merge_key(prompt_id);
+        let failed = |operation: &'static str| {
+            move |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation,
+                message: error.to_string(),
+            }
+        };
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let mut statement = connection
+            .prepare(
+                "SELECT kind, merge_key, event_json
+                 FROM history_events INDEXED BY idx_history_events_agent_sequence
+                 WHERE agent_id = ?1 AND session_id = ?2
+                 ORDER BY sequence DESC",
+            )
+            .map_err(failed("prepare prompt turn history load"))?;
+        let mut rows = statement
+            .query(params![agent_id, session_id])
+            .map_err(failed("load prompt turn history events"))?;
+
+        let mut current_segment: Vec<String> = Vec::new();
+        let mut kept_segments: Vec<Vec<String>> = Vec::new();
+        let mut found_start = false;
+        while let Some(row) = rows
+            .next()
+            .map_err(failed("read prompt turn history row"))?
+        {
+            #[cfg(any(test, feature = "test-support"))]
+            self.count_history_rows_read(1);
+            let kind = row
+                .get::<_, String>(0)
+                .map_err(failed("read prompt turn history kind"))?;
+            let merge_key = row
+                .get::<_, Option<String>>(1)
+                .map_err(failed("read prompt turn history merge_key"))?;
+            let event_json = row
+                .get::<_, String>(2)
+                .map_err(failed("read prompt turn history event_json"))?;
+            if kind == "user_prompt" {
+                if event_json.contains("external_provider_observed")
+                    && serde_json::from_str::<HistoryEvent>(&event_json)
+                        .ok()
+                        .and_then(|event| event.to_session_history_entry())
+                        .is_some_and(|entry| entry.is_external_recovery_envelope())
+                {
+                    continue;
+                }
+                match merge_key.as_deref() {
+                    Some(key) if key == own || key == steered => {
+                        current_segment.push(event_json);
+                        kept_segments.push(std::mem::take(&mut current_segment));
+                        found_start = true;
+                        break;
+                    }
+                    Some(key) if key == resumed => {
+                        current_segment.push(event_json);
+                        kept_segments.push(std::mem::take(&mut current_segment));
+                    }
+                    Some(key) if key.starts_with(STEERING_PROMPT_MERGE_KEY_PREFIX) => {
+                        current_segment.push(event_json);
+                    }
+                    _ => {
+                        current_segment.clear();
+                    }
+                }
+            } else {
+                current_segment.push(event_json);
+            }
+        }
+        drop(rows);
+        drop(statement);
+
+        if !found_start {
+            return Ok(Vec::new());
+        }
+
+        let mut entries = Vec::new();
+        for segment in kept_segments.into_iter().rev() {
+            for event_json in segment.into_iter().rev() {
+                let event = serde_json::from_str::<HistoryEvent>(&event_json).map_err(|error| {
+                    DaemonError::SessionHistoryFailed {
+                        session_id: Some(session_id.to_string()),
+                        operation: "decode prompt turn history event",
+                        message: error.to_string(),
+                    }
+                })?;
+                if let Some(entry) = event
+                    .to_session_history_entry()
+                    .filter(|entry| !entry.is_external_provider_observed_state_signal())
+                {
+                    entries.push(entry);
+                }
+            }
+        }
+
+        // Preserve A12 replay deduplication when an official-provider history import replays an
+        // earlier turn's managed ProviderOutput inside this turn: prepend only the referenced
+        // managed counterpart(s) before the prompt boundary so `prompt_turn_entries` skips them
+        // while `task_public_output_entries` sees them in `managed_items`.
+        let turn_managed: std::collections::HashSet<&str> = entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == SessionHistoryEntryKind::ProviderOutput
+                    && !entry.is_external_provider_observed()
+            })
+            .filter_map(|entry| entry.merge_key.as_deref())
+            .collect();
+        let replay_ids: std::collections::BTreeSet<String> = entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == SessionHistoryEntryKind::ProviderOutput
+                    && entry.is_external_provider_observed()
+            })
+            .filter_map(|entry| {
+                entry
+                    .merge_key
+                    .as_deref()
+                    .and_then(super::parse_external_provider_observed_id)
+            })
+            .map(|id| id.provider_turn_id)
+            .filter(|id| !turn_managed.contains(id.as_str()))
+            .collect();
+        if !replay_ids.is_empty() {
+            let mut managed_stmt = connection
+                .prepare(
+                    "SELECT event_json
+                     FROM history_events INDEXED BY idx_history_events_agent_sequence
+                     WHERE agent_id = ?1
+                       AND session_id = ?2
+                       AND kind = 'provider_output'
+                       AND merge_key = ?3
+                     ORDER BY sequence DESC
+                     LIMIT 1",
+                )
+                .map_err(failed("prepare managed replay lookup"))?;
+            let mut prefix = Vec::new();
+            for replay_id in replay_ids {
+                if let Some(event_json) = managed_stmt
+                    .query_row(params![agent_id, session_id, replay_id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()
+                    .map_err(failed("load managed replay counterpart"))?
+                {
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.count_history_rows_read(1);
+                    if let Ok(event) = serde_json::from_str::<HistoryEvent>(&event_json) {
+                        if let Some(entry) = event.to_session_history_entry().filter(|entry| {
+                            !entry.is_external_provider_observed()
+                                && !entry.is_external_provider_observed_state_signal()
+                        }) {
+                            prefix.push(entry);
+                        }
+                    }
+                }
+            }
+            if !prefix.is_empty() {
+                prefix.extend(entries);
+                return Ok(prefix);
+            }
+        }
+
+        Ok(entries)
     }
 
     pub fn load_external_import_history_index(

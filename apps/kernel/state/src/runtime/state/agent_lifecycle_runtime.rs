@@ -214,13 +214,7 @@ impl KernelRuntimeOwnedState {
             let key = format!("prompt:{}", task.task_id);
             let original = self
                 .operational_history_store
-                .load_session_history_entries(room, Some(agent))?
-                .into_iter()
-                .find(|entry| {
-                    entry.kind == crate::history::SessionHistoryEntryKind::UserPrompt
-                        && entry.merge_key.as_deref() == Some(key.as_str())
-                        && entry.agent_id.as_deref() == Some(agent)
-                });
+                .load_user_prompt_by_merge_key(room, agent, &key)?;
             let original_notes = original
                 .as_ref()
                 .and_then(|entry| crate::prompt_notes::hidden_notes_context(&entry.attachments));
@@ -286,7 +280,7 @@ impl KernelRuntimeOwnedState {
         armed_provider_output_chars: usize,
     ) -> bool {
         self.operational_history_store
-            .load_session_history_entries(room, Some(agent))
+            .load_prompt_turn_history_entries(room, agent, prompt_id)
             .ok()
             .is_some_and(|entries| {
                 Self::entries_have_substantive_answer_for_prompt(
@@ -417,7 +411,7 @@ impl KernelRuntimeOwnedState {
         if target.is_none() && !completed_yield {
             let entries = self
                 .operational_history_store
-                .load_session_history_entries(&task.room_id, Some(&task.agent_id))?;
+                .load_prompt_turn_history_entries(&task.room_id, &task.agent_id, &task.prompt_id)?;
             if !Self::entries_answer_prompt(&entries, &task.prompt_id, answer_run) {
                 return Ok(None);
             }
@@ -647,7 +641,7 @@ impl KernelRuntimeOwnedState {
         }
         let entries = self
             .operational_history_store
-            .load_session_history_entries(room, Some(agent))?;
+            .load_prompt_turn_history_entries(room, agent, prompt.id())?;
         // The answer of a native TUI turn is on the provider screen, not in the task projection.
         let referenced_answer = self
             .durable_state_store
@@ -685,16 +679,20 @@ impl KernelRuntimeOwnedState {
                 }
                 // What the owner already saw of the work turn; the receipt must not repeat it.
                 let work_output = ledger::completion::evaluation(&task)
-                    .map(|check| {
-                        super::agent_task_projection::task_public_outputs(
-                            &entries,
+                    .map(|check| -> Result<String, DaemonError> {
+                        let work_entries = self
+                            .operational_history_store
+                            .load_prompt_turn_history_entries(room, agent, &check.work_prompt_id)?;
+                        Ok(super::agent_task_projection::task_public_outputs(
+                            &work_entries,
                             &check.work_prompt_id,
                             super::agent_task_projection::task_answer_history_run(
                                 check.work_provider_run_id.as_deref(),
                             ),
                         )
-                        .concat()
+                        .concat())
                     })
+                    .transpose()?
                     .unwrap_or_default();
                 return match self
                     .durable_state_store
