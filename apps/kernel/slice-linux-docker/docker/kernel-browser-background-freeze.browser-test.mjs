@@ -574,8 +574,10 @@ for (const kind of ['order', 'failed_credit']) test(`a late page change is neith
       mirror.evaluate = async (world, expression, ...rest) => {
         if (!expression.includes('.drain(')) return evaluatePage(world, expression, ...rest);
         mirror.evaluate = evaluatePage;
-        await write('late one'); await waitFor(() => pushed, 2000, 10); await write('late two');
-        return evaluatePage(world, expression, ...rest);
+        await write('late one'); await waitFor(() => pushed, 2000, 10);
+        // The second change and the read happen in one page task (`true`: without waiting for the frame), so nothing pushes it.
+        const read = expression.replace(/\.drain\((true|false)?.*\)$/, (_all, hold) => `.drain(${hold ?? 'false'},true)`);
+        return evaluatePage(world, `(document.querySelector('h1').setAttribute('title', 'late two'), Promise.resolve().then(() => ${read}))`, true);
       };
       packet = await next(packet.sequence);
       assert.ok(pushed, 'the page pushed the first change');
