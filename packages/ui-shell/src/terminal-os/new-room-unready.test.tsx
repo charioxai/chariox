@@ -124,7 +124,7 @@ test("row 2221: New Room explains why Create Room is disabled when the only acco
   const status = document.querySelector<HTMLElement>('.new-room-popup [data-new-room-status="unready"]')
   assert.ok(status, "unready status explains why Create Room is disabled")
   assert.equal(status.getAttribute("role"), "status")
-  assert.match(status.textContent ?? "", /claude-1 needs sign-in\. Sign in through Provider Accounts\./)
+  assert.match(status.textContent ?? "", /claude-1 needs sign-in\. Sign in through Accounts\./)
   assert.ok(status.id, "unready status has an id for aria-describedby")
   assert.equal(createBtn.getAttribute("aria-describedby"), status.id)
 
