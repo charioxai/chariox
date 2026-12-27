@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's agent settings and their choosers, shared by the pane and Prompt bar; their menu rows load with the menus (agent-setting-rows.tsx).
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react"
-import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, launchCatalogScopeKey, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, selectConfiguredModel, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration, type PendingSettingField } from "@chariox/terminal-domain"
+import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, catalogModelDisplayName, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, launchCatalogScopeKey, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, selectConfiguredModel, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration, type PendingSettingField } from "@chariox/terminal-domain"
 import { ModelChooser, OptionChooser, SettingRefusalNotice, VariantChooser } from "./lazy-surfaces.js"
 import type { SettingRefusalEntry } from "./setting-refusal.js"
 import { pointerAim } from "./submenu-aim.js"
