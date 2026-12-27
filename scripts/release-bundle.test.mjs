@@ -275,11 +275,13 @@ test('the bundle and install.sh put the slice build context where a release kern
   // A release kernel never uses its build checkout: it looks beside its real bin/, then system-wide
   // (installed_slice_script, covered by the kernel's own tests).
   const kernel = await readFile(join(repository, 'apps/kernel/base/src/slice/local_docker.rs'), 'utf8');
-  const constant = name => kernel.match(new RegExp(`const ${name}: &str =\\s*"([^"]+)";`))?.[1];
-  assert.equal(constant('RELEASE_SLICE_BUILD_CONTEXT'), SLICE_CONTEXT);
-  assert.equal(constant('SLICE_DOCKER_PROVISIONER'), SLICE_PROVISIONER);
+  const layout = await readFile(join(repository, 'apps/kernel/base/src/release_layout.rs'), 'utf8');
+  const constant = (text, name) => text.match(new RegExp(`const ${name}: &str =\\s*"([^"]+)";`))?.[1];
+  assert.equal(constant(layout, 'RELEASE_BUNDLE_SLICE_BUILD_CONTEXT'), SLICE_CONTEXT);
+  assert.equal(constant(kernel, 'SLICE_DOCKER_PROVISIONER'), SLICE_PROVISIONER);
+  assert.match(kernel, /const SYSTEM_SLICE_BUILD_CONTEXT: &str = crate::release_layout::SYSTEM_SLICE_BUILD_CONTEXT;/);
   const installer = await readFile(join(repository, 'deploy/release-bundle/install.sh'), 'utf8');
-  assert.equal(installer.match(/^context=(\S+)$/m)?.[1], constant('SYSTEM_SLICE_BUILD_CONTEXT'));
+  assert.equal(installer.match(/^context=(\S+)$/m)?.[1], constant(layout, 'SYSTEM_SLICE_BUILD_CONTEXT'));
 });
 
 // install.sh checks the bundle with python3 and OpenSSL 3 (Ed25519 raw verification), as on a Linux host.
