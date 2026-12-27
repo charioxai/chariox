@@ -7,7 +7,7 @@ import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useLayoutEffect, useRef } from "react"
 import { Icon } from "./icon.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
-import type { DictationLevelFeed, DictationPhase } from "./use-dictation.js"
+import type { DictationLevelFeed, DictationLivePhase } from "./use-dictation.js"
 
 // Keep the waveform inside one small composited layer (instead of 36 per-bar layers) and avoid
 // continuous CSS transitions on transform/background-color so listening does not drive 60 fps
@@ -29,7 +29,7 @@ export const dictationWaveformStyles = `
 `
 warmHeadStyle("dictation-waveform", dictationWaveformStyles)
 
-function quantizedBar(phase: Exclude<DictationPhase, "idle">, raw: number): { readonly active: boolean; readonly scale: number } {
+function quantizedBar(phase: DictationLivePhase, raw: number): { readonly active: boolean; readonly scale: number } {
   const level = phase === "transcribing" ? 0 : Math.max(0, Math.min(1, raw))
   const active = level > 0.01
   const scale = active ? Math.round((0.1 + level * 0.9) * 100) / 100 : 0.1
@@ -41,7 +41,7 @@ export const DictationWaveform = memo(function DictationWaveform({
   levels,
   levelFeed,
 }: {
-  readonly phase: Exclude<DictationPhase, "idle">
+  readonly phase: DictationLivePhase
   readonly levels: readonly number[]
   readonly levelFeed?: DictationLevelFeed | undefined
 }) {
@@ -179,7 +179,7 @@ export const DictationInlineControls = memo(function DictationInlineControls({
   stopAction,
   onStop,
 }: {
-  readonly phase: Exclude<DictationPhase, "idle">
+  readonly phase: DictationLivePhase
   readonly levels: readonly number[]
   readonly levelFeed?: DictationLevelFeed | undefined
   readonly cancelAction?: string | undefined

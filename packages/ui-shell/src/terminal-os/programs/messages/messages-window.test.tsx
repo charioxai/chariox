@@ -6,7 +6,7 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
-import { createDataStore, deviceLockResource, type DeviceLockState, type KernelId, type OutlineKernel, type SmsMessageRecord, type SmsThreadSummary } from "@chariox/terminal-domain"
+import { createDataStore, deviceLockResource, type DeviceLockState, type DictationRecorder, type KernelId, type OutlineKernel, type SmsMessageRecord, type SmsThreadSummary } from "@chariox/terminal-domain"
 import { contactsMinimumProtocolVersion, type KernelContactsClient } from "@chariox/terminal-domain/contacts"
 import type { KernelMessagesClient } from "@chariox/terminal-domain/messages"
 import { DataProvider } from "../../data/data-context.js"
@@ -544,6 +544,159 @@ test("an uncertain outbound SMS shows one plain sentence without Retry and updat
     await act(async () => push({ sms_capable: true, unread_count: 0, threads_revision: 2, rules }))
     assert.equal(rootEl.querySelector("[data-uncertain-message]"), null)
     assert.equal(rootEl.querySelector("[data-message-id='sms-uncertain-1']")?.getAttribute("data-state"), "sent")
+  } finally {
+    cleanup()
+  }
+})
+
+test("Messages dictation keeps its Mic-press anchor through waiting until first sound and cancels waiting mic on Send", async () => {
+  const { root, rootEl, cleanup } = setupDom()
+  const speech = new Uint8Array(16_000 * 2).fill(7)
+  let emitPcm = null as ((pcm: Uint8Array) => void) | null
+  let aborted = 0
+  const recorder: DictationRecorder = {
+    async begin(onPcm) {
+      emitPcm = onPcm ?? null
+      return { stop: async () => speech, abort() { aborted += 1 } }
+    },
+    async beginLive(onPcm) {
+      emitPcm = onPcm
+      return { stop: async () => {}, abort() { aborted += 1 } }
+    },
+  }
+  const fakeLink = {
+    status: () => ({ state: "ready" as const }),
+    async send(req: { Dictation?: { command?: { op?: string } } }) {
+      const op = req?.Dictation?.command?.op
+      if (op === "append_audio") return { Dictation: { result: { event: "audio_appended" } } }
+      if (op === "transcribe_partial") return { Dictation: { result: { event: "partial_transcript", text: "urgent", stable_prefix: "", language: "en", processed_bytes: speech.byteLength } } }
+      if (op === "transcribe") return { Dictation: { result: { event: "transcript", text: "urgent" } } }
+      return { Dictation: { result: { event: "audio_aborted" } } }
+    },
+    async close() {},
+  }
+  const baseThread: SmsThreadSummary = {
+    thread_id: "t-wait",
+    peer: "+15550009999",
+    contact_name: "Sam",
+    can_reply: true,
+    last_message_preview: "Hi",
+    last_message_at_ms: 1_798_000_000_000,
+    unread_count: 0,
+    last_message_direction: "inbound",
+  }
+  const rules = { default_rule: { mode: "off" as const, instruction: "" }, contact_rules: [], default_agent: null }
+  const sendCalls: string[] = []
+  const client = {
+    kernelId: phoneKernel.id,
+    status: async () => ({ sms_capable: true, unread_count: 0, threads_revision: 1, rules }),
+    listThreads: async () => ({ threads: [baseThread], unread_count: 0 }),
+    getThread: async () => ({ thread: baseThread, messages: [] }),
+    send: async (_to: string, body: string) => {
+      sendCalls.push(body)
+      const msg: SmsMessageRecord = {
+        seq: sendCalls.length,
+        message_id: `sms-wait-${sendCalls.length}`,
+        thread_id: "t-wait",
+        peer: "+15550009999",
+        direction: "outbound",
+        state: "sent",
+        body,
+        timestamp_ms: 1_798_000_001_000,
+        read_at_ms: 1_798_000_001_000,
+        sent_by: "person",
+      }
+      return { message: msg, thread: { ...baseThread, last_message_preview: body } }
+    },
+  } as unknown as KernelMessagesClient
+  const navigator = {
+    openViewLink: () => fakeLink,
+    watchKernelResource: () => () => {},
+    dictation: {
+      status: async () => ({
+        configured: true,
+        keyState: "notRequired" as const,
+        service: "local" as const,
+        vaultKey: null,
+        modelId: "whisper-base",
+        languages: ["en"],
+        autoDetect: false,
+        languagesChosen: false,
+        modelSizeBytes: 5,
+        better: null,
+        model: { state: "ready" as const },
+      }),
+      transcribe: async () => "urgent",
+      setService: async () => {},
+      downloadModel: async () => {},
+      setKey: async () => {},
+    },
+  } as never
+  const settle = (ms = 35) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
+
+  try {
+    await act(async () => {
+      root.render(
+        <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+          <MessagesWindow navigator={navigator} client={client} dictationRecorder={recorder} initial={phoneKernel.id} initialThreadId="t-wait" kernels={[phoneKernel]} />
+        </DataProvider>,
+      )
+    })
+    await settle()
+
+    const input = rootEl.querySelector<HTMLInputElement>("[data-messages-reply-input]")!
+    const view = rootEl.ownerDocument.defaultView!
+    const setVal = Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, "value")!.set!
+
+    // 1. Anchor survives waiting until first sound even if cursor moves while waiting.
+    await act(async () => {
+      input.focus()
+      setVal.call(input, "Check status")
+      input.dispatchEvent(new view.Event("input", { bubbles: true }))
+      input.setSelectionRange(5, 5)
+    })
+    await act(async () => {
+      rootEl.querySelector<HTMLButtonElement>("[data-action='messages-reply-mic']")!.click()
+    })
+    await settle()
+    assert.ok(emitPcm, "Messages dictation recorder started and waits for first sound")
+    assert.equal(rootEl.querySelector("[data-dictation-inline]"), null, "no listening banner before first sound")
+
+    input.setSelectionRange(input.value.length, input.value.length)
+    await act(async () => { emitPcm?.(speech) })
+    await settle(50)
+    assert.equal(input.value, "Check urgent status", "Messages keeps the Mic-press insertion point through waiting")
+
+    await act(async () => {
+      rootEl.querySelector<HTMLButtonElement>("[data-action='messages-dictation-cancel']")!.click()
+    })
+    await settle()
+
+    // 2. Send while waiting sends existing text as it stands and cancels the waiting mic.
+    aborted = 0
+    await act(async () => {
+      setVal.call(input, "Already written")
+      input.dispatchEvent(new view.Event("input", { bubbles: true }))
+    })
+    await act(async () => {
+      rootEl.querySelector<HTMLButtonElement>("[data-action='messages-reply-mic']")!.click()
+    })
+    await settle()
+    const staleEmit = emitPcm
+    assert.ok(staleEmit, "second recording is waiting for first sound")
+
+    await act(async () => {
+      rootEl.querySelector<HTMLButtonElement>("[data-action='messages-reply-send']")!.click()
+    })
+    await settle()
+    assert.deepEqual(sendCalls, ["Already written"], "Send while waiting sends text as it stands")
+    assert.equal(input.value, "", "reply field cleared after Send")
+    assert.equal(aborted, 1, "waiting mic aborted on Send")
+
+    await act(async () => { staleEmit(speech) })
+    await settle(50)
+    assert.equal(rootEl.querySelector("[data-dictation-inline]"), null, "late sound after Send must not start listening")
+    assert.equal(input.value, "", "late sound after Send must not write into cleared reply input")
   } finally {
     cleanup()
   }

@@ -26,7 +26,7 @@ import { DictationInlineControls } from "./dictation-waveform.js"
 import { Icon } from "./icon.js"
 import { outOfReach } from "./out-of-reach.js"
 import { reportUiError } from "./ui-error.js"
-import { useDictation } from "./use-dictation.js"
+import { isDictationLive, type DictationPhase, useDictation } from "./use-dictation.js"
 
 export interface PhoneFieldDictationProps {
   readonly navigator?: Pick<Navigator, "dictation" | "openViewLink"> | undefined
@@ -215,7 +215,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
   const writingProgrammaticallyRef = useRef(false)
   const cancelDictationRef = useRef<() => void>(() => {})
   const toggleDictationRef = useRef<() => void>(() => {})
-  const phaseRef = useRef<"idle" | "listening" | "transcribing">("idle")
+  const phaseRef = useRef<DictationPhase>("idle")
   const problemRef = useRef<string | null>(null)
   problemRef.current = problem
 
@@ -368,8 +368,8 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
         wrotePartialRef.current = false
         setFocusedField(null)
       }
+      setPhoneFieldDictating(true)
     }
-    setPhoneFieldDictating(true)
     toggleDictationRef.current()
     return true
   }), [])
@@ -410,6 +410,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
         setProblem(null)
         setLostWords(null)
         setCopiedLostWords(false)
+        setPhoneFieldDictating(false)
         cancelDictationRef.current()
       }
     }
@@ -423,8 +424,9 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     }
   }, [])
 
+  const livePhase = isDictationLive(dictation.phase) ? dictation.phase : null
   const showIdlePill = Boolean(focusedField) && !keyboardVisible && dictation.phase === "idle" && !problem
-  const visible = showIdlePill || dictation.phase !== "idle" || Boolean(problem)
+  const visible = showIdlePill || livePhase !== null || Boolean(problem)
 
   // Anchor from the visual viewport bottom via `top` (matching PhoneSheetControls's coordinate system)
   // so the pill sits directly above Wayland squeekboard / mobile OSKs even when innerHeight === visualViewport.height.
@@ -523,9 +525,9 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       data-phone-field-dictation
       style={viewportBottom !== null ? { top: `calc(${viewportBottom}px - var(--phone-status-height, 0px))`, bottom: "auto", transform: "translateY(-100%)" } : undefined}
     >
-      {dictation.phase !== "idle" ? (
+      {livePhase ? (
         <DictationInlineControls
-          phase={dictation.phase}
+          phase={livePhase}
           levels={dictation.levels}
           levelFeed={dictation.levelFeed}
           cancelAction="field-dictation-cancel"

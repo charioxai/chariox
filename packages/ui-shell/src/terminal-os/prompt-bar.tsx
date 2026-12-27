@@ -94,7 +94,7 @@ import { PromptSettings } from "./prompt-settings.js"
 import { useCompact } from "./use-compact.js"
 import { startTalkEvent, unfoldPromptEvent, usePhonePrompt } from "./use-phone-prompt.js"
 import { DESKTOP_AUTO_MAX_ROWS, measureComposerDragBounds, PHONE_AUTO_MAX_ROWS, useComposerSize } from "./use-composer-size.js"
-import { useDictation, type VoicePlaybackBridge } from "./use-dictation.js"
+import { isDictationLive, useDictation, type VoicePlaybackBridge } from "./use-dictation.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useAgentUsage } from "./use-usage-reference.js"
 
@@ -1243,10 +1243,12 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (inserted.text.trim().length > 0) setDictatedDraftId(key)
     historyIndex.current = -1
   }, dictationNotice, dictationTarget, needsDictationSetup)
-  dictationActiveRef.current = dictation.active
+  const dictationLivePhase = isDictationLive(dictation.phase) ? dictation.phase : null
+  const dictationLive = dictationLivePhase !== null
+  dictationActiveRef.current = dictation.phase !== "idle"
   startTalkRef.current = () => {
     touchRecipient()
-    if (!dictation.active) {
+    if (dictation.phase === "idle") {
       dictationBaseDraft.current = { id, text: current.text }
       const range = { id, ...selectionRange(id, current.text.length) }
       dictationAnchor.current = range
@@ -1255,12 +1257,12 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     }
   }
   const dictationBaseDraft = useRef<{ readonly id: string; readonly text: string } | null>(null)
-  cancelPartialRef.current = dictation.active ? dictation.cancel : null
+  cancelPartialRef.current = dictation.phase !== "idle" ? dictation.cancel : null
   if (dictation.partialText && partialAnchor.current?.id !== id) {
     partialAnchor.current = dictationAnchor.current?.id === id
       ? dictationAnchor.current
       : { id, ...selectionRange(id, current.text.length) }
-  } else if (!dictation.active) {
+  } else if (dictation.phase === "idle") {
     partialAnchor.current = null
     dictationAnchor.current = null
     dictationBaseDraft.current = null
@@ -1539,7 +1541,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (outcome === "blocked") { setPendingNewRoomSend(null); sendFirstPrompt.current = true; setPanel("newRoom") }
   }, [pendingNewRoomSend, target.kind, panel, creating, id, current.text, current.attachments.length, footerNewRoom, footerConnectivity, directory.state])
   const cancelPartial = () => {
-    if (dictation.partialText || dictation.phase === "transcribing") {
+    if (dictation.partialText || dictation.phase === "starting" || dictation.phase === "transcribing") {
       dictation.cancel()
       partialAnchor.current = null
       dictationAnchor.current = null
@@ -1584,7 +1586,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       return latest.current.panel !== "newRoom" && !latest.current.pending && now.kind === "assistant" && now.key === assistantKey(assistant)
     }
     let draft = current
-    if (dictation.phase !== "idle") {
+    if (dictation.phase === "starting") {
+      dictationBaseDraft.current = null
+      partialAnchor.current = null
+      dictationAnchor.current = null
+      setDictationProblem(null)
+      dictation.cancel()
+    } else if (isDictationLive(dictation.phase)) {
       // Row 998: stop and flush active dictation before submitting so buffered speech not yet on screen is never dropped.
       const sendDraftId = id
       const visiblePartial = dictation.partialText
@@ -1873,7 +1881,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       await replace(edited.file, edited)
     })
   }
-  const hasDraftOrDictation = Boolean(sendText.trim() || current.attachments.length || dictation.phase !== "idle")
+  const hasDraftOrDictation = Boolean(sendText.trim() || current.attachments.length || dictationLive)
   // A working agent, or one the kernel says a Stop ends waits of: the Stop button and Escape both offer it.
   const stoppable = !targetRestarted && (working || stopTurn.ends.length > 0)
   // On the phone there is no Escape key: keep a one-press Stop button beside Send while a draft or active dictation stands in the field.
@@ -1986,7 +1994,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }
   const beginDictation = () => {
     voiceConversationEndRef.current?.()
-    if (!dictation.active) {
+    if (dictation.phase === "idle") {
       dictationBaseDraft.current = { id, text: current.text }
       const range = { id, ...selectionRange(id, current.text.length) }
       dictationAnchor.current = range
@@ -2015,8 +2023,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const hasAttachments = current.attachments.length > 0 || visiblePendingCaptures.length > 0
   const dictatedOpen = dictatedDraftId === id && current.text.trim().length > 0
   const recipientRemovedNote = target.kind === "none" && (heldAssistant?.kind === "removed" || removedRoom)
-  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || dictatedOpen || hasAttachments || skills.chips.length > 0 || storageUnavailable || phoneStopBesideSend || recipientRemovedNote || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
-  const phoneExpanded = !compact || expanded || dictation.phase !== "idle"
+  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || dictatedOpen || hasAttachments || skills.chips.length > 0 || storageUnavailable || phoneStopBesideSend || recipientRemovedNote || (panel !== null && panel !== "plus") || phoneSheetOpen || dictationLive)
+  const phoneExpanded = !compact || expanded || dictationLive
   // Row 2219: tapping a collapsed phone prompt expands it upward so the bottom controls row (including
   // "Select model") slides directly under the finger. Guard against both single-tap tap-through and a rapid
   // same-spot follow-up tap landing on the control that just slid under the collapsed composer's coordinates.
@@ -2142,10 +2150,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     event.stopPropagation()
     setPromptManualHeight(key, next === null ? null : Math.round(next))
   }
-  const showResizeHandle = (!phone.active || phoneExpanded) && dictation.phase === "idle" && !unlockedTalkRunning
+  const showResizeHandle = (!phone.active || phoneExpanded) && !dictationLive && !unlockedTalkRunning
   const hasPromptSettings = target.kind === "newRoom" || Boolean(agent)
   const promptBannerProblem = dictationProblem ?? voiceConversationProblem ?? unlockedTalkProblem
-  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictation.phase !== "idle" ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onTouchStartCapture={event => {
       if (!compact) return
       const targetEl = event.target as Element | null
@@ -2286,7 +2294,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         const note = !draftEmpty ? readInterruptedNote(id) : null
         return note ? <p className="prompt-bar-note" role="status" data-interrupted-draft-note>{note}</p> : null
       })()}
-      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictation.phase !== "idle" || recipientRemovedNote ? "" : placeholder} onFocus={event => { touchRecipient(); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
+      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictationLive || recipientRemovedNote ? "" : placeholder} onFocus={event => { touchRecipient(); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); void addFiles(files) } }}
         onKeyDown={event => {
           if ((!phone.active || event.key === "Escape") && skills.key(event)) return
@@ -2307,7 +2315,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           if (event.key === "ArrowDown" && historyIndex.current >= 0) { event.preventDefault(); historyIndex.current--; const nextText = historyIndex.current < 0 ? historyDraft.current : history[historyIndex.current]!; partialAnchor.current = null; cancelPartial(); dictationAnchor.current = dictation.phase === "listening" && !dictation.partialText ? { id, start: nextText.length, end: nextText.length } : null; put(id, { ...current, text: nextText }) }
         }} />
       <div className="prompt-controls">
-        {dictation.phase !== "idle"
+        {dictationLive
           ? <button type="button" className="prompt-icon-button prompt-plus" data-action="cancel-dictation" data-tooltip="Cancel dictation" aria-label="Cancel dictation" onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={cancelDictationSession}><Icon name="close" /></button>
           : <button type="button" ref={plus} className="prompt-icon-button prompt-plus" data-action="prompt-plus" data-tooltip="Add to the prompt" aria-label="Add to the prompt" aria-haspopup="menu" aria-expanded={panel === "plus"} onClick={() => { setPlusOrigin("button"); setPanel(panel === "plus" ? null : "plus") }}><Icon name="plus" /></button>}
         <div className="prompt-controls-settings">
@@ -2322,7 +2330,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             </span>
             {unlockedTalk.talk.state === "listening" ? <DictationWaveform phase="listening" levels={unlockedTalkWaveLevels} /> : null}
           </div>
-        ) : dictation.phase !== "idle" ? <DictationWaveform phase={dictation.phase} levels={dictation.levels} levelFeed={dictation.levelFeed} /> : null}
+        ) : dictationLivePhase ? <DictationWaveform phase={dictationLivePhase} levels={dictation.levels} levelFeed={dictation.levelFeed} /> : null}
         <span className="prompt-toolbar">
           <PromptFileInput inputRef={fileInput} onFiles={onFileInput} />
           <PromptSound navigator={navigator} storage={storage} principal={principal} focusedAgent={agent} kernelId={dictationKernel} openVoiceSettings={openDictationSettings} notify={notify} player={voicePlayer} dictationRecorder={dictationRecorder} speakerBridgeRef={voiceSpeaker} isDictating={dictation.phase !== "idle"} suspended={voiceConversationActive || unlockedTalkRunning || deferReadAloudAfterDoublePress} liveTalkSpeaker={voiceConversationSpeaker} liveTalkSpeakerControlRef={voiceConversationSpeakerControlRef} voiceQuestionNonce={voiceQuestionNonce} onVoiceQuestionHandled={acknowledgeVoiceQuestion} onUserToggle={clearDoublePressReadAloudDefer} onSilenceUnlockedTalk={unlockedTalkRunning ? stopUnlockedTalk : undefined} onBargeIn={handoff => { if (phone.active) input.current?.blur(); else input.current?.focus(); dictation.startFromBargeIn(handoff) }} />
@@ -2337,7 +2345,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
               </svg>
             </button>
           ) : (
-            <button ref={microphone} type="button" className={`prompt-icon-button${dictation.phase === "idle" ? "" : " active"}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} aria-label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></button>
+            <button ref={microphone} type="button" className={`prompt-icon-button${dictationLive ? " active" : ""}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} aria-label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></button>
           )}
           {unlockedTalkRunning ? (
             <button type="button" className="send-button" data-action="unlocked-talk-stop" data-tooltip={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} aria-label={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} disabled={stoppingUnlockedTalk} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={stopUnlockedTalk}><Icon name="stop" /></button>

@@ -49,7 +49,7 @@ import { Icon } from "../../icon.js"
 import type { InteractionActions } from "../../interaction-stripes.js"
 import { CenterCallBanner, renderCenterInteractionCard, type CenterCallBannerAction } from "../../notification-center/center-interaction-card.js"
 import { notificationCenterStyles } from "../../notification-center/notification-center-styles.js"
-import { useDictation } from "../../use-dictation.js"
+import { isDictationLive, useDictation } from "../../use-dictation.js"
 
 export interface IncomingCallDeviceContext {
   readonly interactionKernelId: KernelId
@@ -283,7 +283,8 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
   )
 
   const displayedText = dictation.partialText ? insertDictatedWords(text, { start: text.length, end: text.length }, dictation.partialText).text : text
-  const dictating = dictation.phase !== "idle"
+  const livePhase = isDictationLive(dictation.phase) ? dictation.phase : null
+  const dictating = livePhase !== null
   const canSend = !disabled && !sending && (displayedText.trim().length > 0 || dictating)
   const micLabel = dictation.phase === "listening" ? "Stop dictation" : dictation.phase === "transcribing" ? "Transcribing…" : "Dictate to call agent"
 
@@ -313,7 +314,9 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
     setNote(null)
     try {
       let payload = displayedText.trim()
-      if (dictation.phase !== "idle") {
+      if (dictation.phase === "starting") {
+        dictation.cancel()
+      } else if (isDictationLive(dictation.phase)) {
         const visiblePartial = dictation.partialText
         const finished = await dictation.finish()
         if (finished.cancelled) return
@@ -392,7 +395,7 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
             disabled={disabled || sending}
             onChange={event => handleEdit(event.currentTarget.value)}
           />
-          {dictating ? (
+          {livePhase ? (
             <div className="call-prompt-controls">
               <button
                 type="button"
@@ -405,7 +408,7 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
               >
                 <Icon name="close" />
               </button>
-              <DictationWaveform phase={dictation.phase} levels={dictation.levels} levelFeed={dictation.levelFeed} />
+              <DictationWaveform phase={livePhase} levels={dictation.levels} levelFeed={dictation.levelFeed} />
               <span className="prompt-toolbar">
                 {micButton}
                 {sendButton}
@@ -437,7 +440,7 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
           disabled={disabled || sending}
           onChange={event => handleEdit(event.currentTarget.value)}
         />
-        {dictating ? (
+        {livePhase ? (
           <div className="call-banner-guidance-controls">
             <button
               type="button"
@@ -448,7 +451,7 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
             >
               <Icon name="close" />
             </button>
-            <DictationWaveform phase={dictation.phase} levels={dictation.levels} levelFeed={dictation.levelFeed} />
+            <DictationWaveform phase={livePhase} levels={dictation.levels} levelFeed={dictation.levelFeed} />
             {micButton}
             {sendButton}
           </div>

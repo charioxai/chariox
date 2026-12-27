@@ -6,7 +6,7 @@ import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
 import { DictationBanner } from "./dictation-banner.js"
 import { DictationInlineControls } from "./dictation-waveform.js"
-import type { DictationPhase } from "./use-dictation.js"
+import { isDictationLive, type DictationPhase } from "./use-dictation.js"
 
 const keys = [
   { name: "Esc", label: "Esc", sequence: "\x1b" },
@@ -67,7 +67,8 @@ export const PhoneTerminalKeys = memo(function PhoneTerminalKeys({
       if (lastCovered) screen.style.removeProperty("--terminal-keyboard")
     }
   }, [])
-  const dictating = dictation !== undefined && dictation.phase !== "idle"
+  const livePhase = dictation !== undefined && isDictationLive(dictation.phase) ? dictation.phase : null
+  const dictating = livePhase !== null
   const keyboardOwnsDictate = useSyncExternalStore(
     subscribePhoneKeyboardDictateActive,
     isPhoneKeyboardDictateActive,
@@ -84,9 +85,9 @@ export const PhoneTerminalKeys = memo(function PhoneTerminalKeys({
         onDismiss={dictation.onDismissProblem}
       />
     ) : null}
-    {dictating ? (
+    {livePhase && dictation ? (
       <DictationInlineControls
-        phase={dictation.phase as Exclude<DictationPhase, "idle">}
+        phase={livePhase}
         levels={dictation.levels}
         cancelAction="terminal-dictation-cancel"
         onCancel={dictation.onCancel}

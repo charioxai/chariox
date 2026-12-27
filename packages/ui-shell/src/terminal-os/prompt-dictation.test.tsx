@@ -1298,3 +1298,46 @@ test("row 1397: dictation inserts at the Mic click even if the cursor moves befo
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
   assert.equal(field.value, "Check urgent status")
 })
+
+test("waiting microphone in prompt bar cancels on Send and ignores late audio while sending existing text as it stands", async t => {
+  let push: ((pcm: Uint8Array) => void) | null = null
+  let aborted = 0
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm) {
+      push = onPcm
+      return { stop: async () => {}, abort() { aborted += 1 } }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  shell.kernel.startedPromptId = "prompt-wait-send"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  shell.kernel.dictation.partialTexts = ["urgent"]
+  shell.kernel.dictation.text = "urgent"
+
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = "Check status"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    field.setSelectionRange(5, 5)
+  })
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 35)) })
+  assert.ok(push, "recorder started and is waiting for first audio piece")
+  assert.equal(pressed(shell), "false", "not listening before first sound")
+
+  // Send sends the text as it stands and cancels the waiting microphone.
+  await shell.click("[data-action='send-prompt']")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(field.value, "", "draft cleared on send")
+  assert.equal(aborted, 1, "waiting microphone was aborted on Send")
+
+  // Late sound must not enter listening or write into the cleared prompt.
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  assert.equal(pressed(shell), "false", "late audio after Send must not start listening")
+  assert.equal(field.value, "", "late audio after Send must not write into the prompt")
+})

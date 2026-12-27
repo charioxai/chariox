@@ -7,9 +7,11 @@ import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
 import type { DictationRecorder, KernelId, Navigator } from "@chariox/terminal-domain"
 import {
+  isPhoneFieldDictating,
   notifyBrowserKeyboardFocus,
   registerBrowserKeyboardTarget,
   requestPhoneFieldDictation,
+  setPhoneFieldDictating,
   type BrowserKeyboardTarget,
 } from "../kernel-browser/phone-keyboard-sink.js"
 import { bindBrowserCanvasInput } from "../kernel-browser/canvas-text-input.js"
@@ -159,12 +161,27 @@ function makeDictationDeps(words: string) {
   const speech = new Uint8Array(16_000 * 2).fill(5)
   const recorder: DictationRecorder = {
     async begin(onPcm) {
-      onPcm?.(new Uint8Array(640).fill(9))
+      onPcm?.(speech)
       return { stop: async () => speech, abort() {} }
     },
+    async beginLive(onPcm) {
+      onPcm(speech)
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const fakeLink = {
+    status: () => ({ state: "ready" as const }),
+    async send(req: { Dictation?: { command?: { op?: string } } }) {
+      const op = req?.Dictation?.command?.op
+      if (op === "append_audio") return { Dictation: { result: { event: "audio_appended" } } }
+      if (op === "transcribe_partial") return { Dictation: { result: { event: "partial_transcript", text: words, stable_prefix: "", language: "en", processed_bytes: speech.byteLength } } }
+      if (op === "transcribe") return { Dictation: { result: { event: "transcript", text: words } } }
+      return { Dictation: { result: { event: "audio_aborted" } } }
+    },
+    async close() {},
   }
   const navigator = {
-    openViewLink: () => () => {},
+    openViewLink: () => fakeLink,
     dictation: {
       status: async () => ({
         configured: true,
@@ -736,4 +753,156 @@ test("Row 2430 review (B): connected Chariox fields keep dictated words on focus
   await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-stop']")!.click() })
   await settle()
   assert.deepEqual(sentTexts, [" and dogs"], "smartTextDisabled Browser field still separates dictated words from existing text via dictationText")
+})
+
+function makeWaitingStreamingDeps(words: string) {
+  const speech = new Uint8Array(16_000 * 2).fill(7)
+  let emitPcm = null as ((pcm: Uint8Array) => void) | null
+  let aborted = 0
+  const recorder: DictationRecorder = {
+    async begin(onPcm) {
+      emitPcm = onPcm ?? null
+      return { stop: async () => speech, abort() { aborted += 1; emitPcm = null } }
+    },
+    async beginLive(onPcm) {
+      emitPcm = onPcm
+      return { stop: async () => {}, abort() { aborted += 1; emitPcm = null } }
+    },
+  }
+  const fakeLink = {
+    status: () => ({ state: "ready" as const }),
+    async send(req: { Dictation?: { command?: { op?: string } } }) {
+      const op = req?.Dictation?.command?.op
+      if (op === "append_audio") return { Dictation: { result: { event: "audio_appended" } } }
+      if (op === "transcribe_partial") return { Dictation: { result: { event: "partial_transcript", text: words, stable_prefix: "", language: "en", processed_bytes: speech.byteLength } } }
+      if (op === "transcribe") return { Dictation: { result: { event: "transcript", text: words } } }
+      return { Dictation: { result: { event: "audio_aborted" } } }
+    },
+    async close() {},
+  }
+  const navigator = {
+    openViewLink: () => fakeLink,
+    dictation: {
+      status: async () => ({
+        configured: true,
+        keyState: "notRequired" as const,
+        service: "local" as const,
+        vaultKey: null,
+        modelId: "whisper-base",
+        languages: ["en"],
+        autoDetect: false,
+        languagesChosen: false,
+        modelSizeBytes: 5,
+        better: null,
+        model: { state: "ready" as const },
+      }),
+      transcribe: async () => words,
+      setService: async () => {},
+      downloadModel: async () => {},
+      setKey: async () => {},
+    },
+  } as unknown as Pick<Navigator, "dictation" | "openViewLink">
+  return {
+    speech,
+    recorder,
+    navigator,
+    kernelId: "k-1" as KernelId,
+    emitPcm: () => emitPcm,
+    aborted: () => aborted,
+  }
+}
+
+test("waiting microphone in phone field clears phoneFieldDictating on second Mic press before first sound", async t => {
+  const dom = new JSDOM(`<!doctype html><body><div class="terminal-os"><div class="shell"><input id="q" type="search" /></div></div></body>`, { url: "https://chariox.test/" })
+  const win = dom.window, doc = win.document
+  const previous = { window: globalThis.window, document: globalThis.document, HTMLElement: globalThis.HTMLElement, IS_REACT_ACT_ENVIRONMENT: (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT }
+  Object.assign(globalThis, { window: win, document: doc, HTMLElement: win.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true })
+  const host = doc.body.appendChild(doc.createElement("div"))
+  const root = createRoot(host)
+  t.after(() => {
+    setPhoneFieldDictating(false)
+    act(() => { root.unmount() })
+    Object.assign(globalThis, previous)
+    dom.window.close()
+  })
+
+  const deps = makeWaitingStreamingDeps("urgent")
+  const input = doc.querySelector<HTMLInputElement>("#q")!
+  input.value = "hello world"
+
+  await act(async () => {
+    root.render(<PhoneFieldDictation navigator={deps.navigator} kernelId={deps.kernelId} dictationRecorder={deps.recorder} />)
+  })
+  await settle()
+
+  await act(async () => {
+    input.focus()
+    input.setSelectionRange(5, 5)
+    input.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }))
+  })
+  await settle()
+
+  await act(async () => { assert.equal(requestPhoneFieldDictation({ kind: "field", field: input }), true) })
+  await settle()
+  assert.equal(isPhoneFieldDictating(), true, "phoneFieldDictating turns on when waiting starts")
+  assert.equal(doc.querySelector("[data-dictation-inline]"), null, "no listening controls before first sound")
+
+  const staleEmit = deps.emitPcm()
+  await act(async () => { assert.equal(requestPhoneFieldDictation({ kind: "field", field: input }), true) })
+  await settle()
+  assert.equal(isPhoneFieldDictating(), false, "second Mic press before first sound must clear phoneFieldDictating")
+
+  await act(async () => { staleEmit?.(deps.speech) })
+  await settle()
+  assert.equal(doc.querySelector("[data-dictation-inline]"), null, "late sound after cancel must not start listening")
+  assert.equal(input.value, "hello world")
+})
+
+test("waiting microphone in phone field cancels on typing before first sound and keeps the person's text", async t => {
+  const dom = new JSDOM(`<!doctype html><body><div class="terminal-os"><div class="shell"><input id="q" type="search" /></div></div></body>`, { url: "https://chariox.test/" })
+  const win = dom.window, doc = win.document
+  const previous = { window: globalThis.window, document: globalThis.document, HTMLElement: globalThis.HTMLElement, IS_REACT_ACT_ENVIRONMENT: (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT }
+  Object.assign(globalThis, { window: win, document: doc, HTMLElement: win.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true })
+  const host = doc.body.appendChild(doc.createElement("div"))
+  const root = createRoot(host)
+  t.after(() => {
+    setPhoneFieldDictating(false)
+    act(() => { root.unmount() })
+    Object.assign(globalThis, previous)
+    dom.window.close()
+  })
+
+  const deps = makeWaitingStreamingDeps("urgent")
+  const input = doc.querySelector<HTMLInputElement>("#q")!
+  input.value = "hello world"
+
+  await act(async () => {
+    root.render(<PhoneFieldDictation navigator={deps.navigator} kernelId={deps.kernelId} dictationRecorder={deps.recorder} />)
+  })
+  await settle()
+
+  await act(async () => {
+    input.focus()
+    input.setSelectionRange(5, 5)
+    input.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }))
+  })
+  await settle()
+
+  await act(async () => { assert.equal(requestPhoneFieldDictation({ kind: "field", field: input }), true) })
+  await settle()
+  const staleEmit = deps.emitPcm()
+  assert.ok(staleEmit, "recorder is waiting for first audio piece")
+
+  await act(async () => {
+    input.value = "hello edited world"
+    input.dispatchEvent(new win.Event("input", { bubbles: true }))
+  })
+  await settle()
+  assert.equal(isPhoneFieldDictating(), false, "typing while waiting clears phoneFieldDictating")
+
+  await act(async () => { staleEmit(deps.speech) })
+  await settle()
+  await settle()
+  assert.equal(doc.querySelector("[data-dictation-inline]"), null, "late sound after typing must not start listening")
+  assert.equal(input.value, "hello edited world", "person's typed text must stay intact")
 })

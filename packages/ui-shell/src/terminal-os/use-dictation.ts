@@ -25,8 +25,12 @@ type Capture = {
   settle: (result: DictationFinishResult) => void
 }
 
-/** `transcribing` is the time between Stop and the words: the microphone is off, and a new recording waits for them. */
-export type DictationPhase = "idle" | "listening" | "transcribing"
+/** `starting` waits for the first sound; `transcribing` is the time between Stop and the words. */
+export type DictationPhase = "idle" | "starting" | "listening" | "transcribing"
+/** Visible capture phases once the microphone has delivered sound. */
+export type DictationLivePhase = "listening" | "transcribing"
+export const isDictationLive = (phase: DictationPhase): phase is DictationLivePhase =>
+  phase === "listening" || phase === "transcribing"
 
 export interface VoicePlaybackBridge {
   isSpeaking(): boolean
@@ -78,7 +82,6 @@ export function useDictation(
   onModelNeeded: () => void,
 ): {
   readonly phase: DictationPhase
-  readonly active: boolean
   readonly partialText: string
   readonly levels: readonly number[]
   readonly levelFeed: DictationLevelFeed
@@ -91,7 +94,7 @@ export function useDictation(
   readonly unmuteAndRetry: () => Promise<void>
   readonly cancel: () => void
 } {
-  const [phase, setPhase] = useState<DictationPhase | "starting">("idle")
+  const [phase, setPhase] = useState<DictationPhase>("idle")
   const [partialText, setPartialText] = useState("")
   const levelsRef = useRef<readonly number[]>(silentLevels)
   const levelListenersRef = useRef<Set<(levels: readonly number[]) => void>>(new Set())
@@ -155,7 +158,7 @@ export function useDictation(
     session.stopping = true
     resetLevels()
     setPhase("transcribing")
-    try { session.source.stop() } catch { discard(); reportNotice("stopFailed") }
+    try { session.source.stop() } catch { discard(); setPhase("idle"); reportNotice("stopFailed") }
   }
   const finish = (): Promise<DictationFinishResult> => {
     const session = recognition.current
@@ -287,9 +290,7 @@ export function useDictation(
   }
 
   return {
-    // A pending mic already owns its insertion point, but has no sound to show yet.
-    phase: phase === "starting" ? "idle" : phase,
-    active: phase !== "idle",
+    phase,
     partialText,
     levels: levelsRef.current,
     levelFeed,

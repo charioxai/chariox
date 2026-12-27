@@ -28,7 +28,7 @@ import { DictationModelMenu } from "../../lazy-surfaces.js"
 import { reportUiError } from "../../ui-error.js"
 import { useCompact } from "../../use-compact.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
-import { useDictation } from "../../use-dictation.js"
+import { isDictationLive, useDictation } from "../../use-dictation.js"
 import { PlaceholderView } from "../program-window.js"
 import { MessagesRulesPanel, type AgentChoice } from "./messages-rules-panel.js"
 import { MessageBubble } from "./message-bubble.js"
@@ -303,12 +303,14 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
     dictation.cancel()
   }
 
+  const dictationLivePhase = isDictationLive(dictation.phase) ? dictation.phase : null
+  const dictationLive = dictationLivePhase !== null
   const micLabel = dictation.phase === "listening" ? "Stop microphone" : dictation.phase === "transcribing" ? "Transcribing" : "Use microphone"
-  const dictationBanner = (dictation.phase !== "idle" || dictationProblem) ? (
+  const dictationBanner = (dictationLivePhase !== null || dictationProblem) ? (
     <div className="messages-dictation-slot">
-      {dictation.phase !== "idle" ? (
+      {dictationLivePhase !== null ? (
         <DictationInlineControls
-          phase={dictation.phase}
+          phase={dictationLivePhase}
           levels={dictation.levels}
           levelFeed={dictation.levelFeed}
           cancelAction="messages-dictation-cancel"
@@ -363,7 +365,11 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
     const targetAtStart = dictationTarget
     const visiblePartial = dictation.partialText
     const anchor = partialAnchor.current?.target === targetAtStart ? partialAnchor.current : null
-    if (dictation.phase !== "idle") {
+    if (dictation.phase === "starting") {
+      cancelFieldDictation()
+      return isCompose ? composeBody : replyText
+    }
+    if (isDictationLive(dictation.phase)) {
       const finished = await dictation.finish()
       if (finished.cancelled || latestDictation.current.dictationTarget !== targetAtStart) return null
       const latestText = isCompose ? latestDictation.current.composeBody : latestDictation.current.replyText
@@ -380,7 +386,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
   }
 
   const handleSendReply = async () => {
-    if (!client || !activeThread || activeThread.thread_id !== selectedThreadId || (!displayedReplyText.trim() && dictation.phase === "idle") || sending) return
+    if (!client || !activeThread || activeThread.thread_id !== selectedThreadId || (!displayedReplyText.trim() && !dictationLive) || sending) return
     setSending(true)
     try {
       const textToSend = await flushDictationBeforeSend(false)
@@ -393,7 +399,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
   }
 
   const handleSendCompose = async () => {
-    if (!composeTo.trim() || (!displayedComposeBody.trim() && dictation.phase === "idle") || sending) return
+    if (!composeTo.trim() || (!displayedComposeBody.trim() && !dictationLive) || sending) return
     setSending(true)
     try {
       const textToSend = await flushDictationBeforeSend(true)
@@ -616,7 +622,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                 <div className="messages-compose-actions">
                   <ToolbarButton
                     ref={composeMicRef}
-                    className={`messages-btn messages-mic-btn${dictation.phase === "idle" ? "" : " active"}`}
+                    className={`messages-btn messages-mic-btn${dictationLive ? " active" : ""}`}
                     data-action="messages-compose-mic"
                     data-dictation-phase={dictation.phase}
                     label={micLabel}
@@ -631,7 +637,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                     type="button"
                     className="messages-btn messages-btn-primary"
                     data-action="messages-compose-send"
-                    disabled={!client || sending || !composeTo.trim() || (!displayedComposeBody.trim() && dictation.phase === "idle")}
+                    disabled={!client || sending || !composeTo.trim() || (!displayedComposeBody.trim() && !dictationLive)}
                     onClick={() => { void handleSendCompose() }}
                   >
                     {sending ? "Sending…" : "Send"}
@@ -745,7 +751,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                     />
                     <ToolbarButton
                       ref={replyMicRef}
-                      className={`messages-btn messages-mic-btn${dictation.phase === "idle" ? "" : " active"}`}
+                      className={`messages-btn messages-mic-btn${dictationLive ? " active" : ""}`}
                       data-action="messages-reply-mic"
                       data-dictation-phase={dictation.phase}
                       label={micLabel}
@@ -760,7 +766,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                       type="submit"
                       className="messages-btn messages-btn-primary"
                       data-action="messages-reply-send"
-                      disabled={!client || sending || (!displayedReplyText.trim() && dictation.phase === "idle")}
+                      disabled={!client || sending || (!displayedReplyText.trim() && !dictationLive)}
                     >
                       Send
                     </button>

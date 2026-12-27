@@ -68,7 +68,7 @@ import { InstalledAppIcon } from "../dock.js"
 import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
 import { useAppAgentPick } from "./use-app-agent-pick.js"
-import { useDictation } from "../use-dictation.js"
+import { isDictationLive, useDictation } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
 import { notifyEmbeddedUserActivity } from "../../embedded-user-activity.js"
 import { KioskLinkContext } from "../shell-link.js"
@@ -248,16 +248,17 @@ export const AppViewWindow = memo(function AppViewWindow({
     navigator, kernelId, installationId, appName: title, phone,
     onClosed: () => { if (foreground.current && surface.current) focusAppContent(surface.current) },
   })
-  const prevDictationRef = useRef({ phase: dictation.phase, partialText: dictation.partialText })
+  const reportedDictationPhase = isDictationLive(dictation.phase) ? dictation.phase : "idle"
+  const prevDictationRef = useRef({ phase: reportedDictationPhase, partialText: dictation.partialText })
   useEffect(() => {
     const prev = prevDictationRef.current
-    if (prev.phase === dictation.phase && prev.partialText === dictation.partialText) return
-    prevDictationRef.current = { phase: dictation.phase, partialText: dictation.partialText }
+    if (prev.phase === reportedDictationPhase && prev.partialText === dictation.partialText) return
+    prevDictationRef.current = { phase: reportedDictationPhase, partialText: dictation.partialText }
     dispatchTrustedDictation({
-      phase: dictation.phase,
+      phase: reportedDictationPhase,
       ...(dictation.partialText ? { partialText: dictation.partialText } : {}),
     })
-  }, [dictation.phase, dictation.partialText])
+  }, [reportedDictationPhase, dictation.partialText])
 
   useEffect(() => {
     mountedRef.current = true
