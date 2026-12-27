@@ -328,6 +328,7 @@ fn resolve_agent_trigger_gateway_entry() -> Result<PathBuf, DaemonError> {
 }
 
 async fn node_is_supported(node: &Path) -> bool {
+    use crate::runtime::bounded_process::AsyncBoundedCommandExt as _;
     let Ok(Ok(output)) = tokio::time::timeout(
         NODE_VERSION_PROBE_TIMEOUT,
         Command::new(node)
@@ -335,8 +336,7 @@ async fn node_is_supported(node: &Path) -> bool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+            .bounded_output(),
     )
     .await
     else {
