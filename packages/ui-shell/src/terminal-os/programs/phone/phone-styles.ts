@@ -191,7 +191,8 @@ ${callAgentWhyStyles}
   .terminal-os .phone-body[data-phone-view="recent-detail"] { padding: calc(var(--px) * 12) calc(var(--density-gap) * 2) calc(var(--density-gap) * 3); scroll-padding-bottom: calc(var(--density-gap) * 3); }
   .terminal-os .phone-body-contacts + .phone-bottom-dock,
   .terminal-os .phone-body[data-phone-view="recent-detail"] + .phone-bottom-dock { margin-bottom: calc(var(--px) * 12 + max(var(--phone-prompt-reserve, var(--prompt-h)), var(--prompt-h))); }
-  .terminal-os .phone-row { min-height: calc(var(--px) * 56); content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 56); }
+  /* contain-intrinsic-size sets the content box, while .phone-row has vertical padding (2 * --density-gap) and a 1px bottom border. */
+  .terminal-os .phone-row { min-height: calc(var(--px) * 56); content-visibility: auto; contain-intrinsic-size: auto max(calc(var(--px) * 44), calc(var(--px) * 55 - var(--density-gap) * 2)); }
   /* The visual viewport can shrink independently of the page when the keyboard
      opens or the user zooms. Measure the space left below any audio notice. */
   .terminal-os .call-layer .phone-body[data-phone-view="incall"] { container: conversation / size; padding-block: 0 calc(24 * var(--px) + env(safe-area-inset-bottom, 0px)); }
