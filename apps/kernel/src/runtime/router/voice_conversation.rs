@@ -786,7 +786,7 @@ impl PromptTheAgent {
 
 #[cfg(all(test, feature = "test-group-runtime"))]
 mod tests {
-    use std::task::{Context, Poll, Wake, Waker};
+    use std::task::{Context, Poll, Waker};
 
     use super::*;
     use crate::local::test_support::LocalRouterTestHarness;
@@ -796,14 +796,8 @@ mod tests {
     };
     use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 
-    struct NoopWake;
-    impl Wake for NoopWake {
-        fn wake(self: std::sync::Arc<Self>) {}
-    }
-
     fn poll_once<F: std::future::Future>(fut: &mut std::pin::Pin<&mut F>) -> Poll<F::Output> {
-        let waker = Waker::from(std::sync::Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         fut.as_mut().poll(&mut cx)
     }
 

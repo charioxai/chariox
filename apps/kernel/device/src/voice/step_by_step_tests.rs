@@ -882,11 +882,7 @@ async fn row2505_step_by_step_ninth_followup_while_answering_is_explicitly_refus
             })) => voice_captions.push((line, text)),
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
-            Err(_) => {
-                if asked.lock().unwrap().len() >= 9 && audio_count >= 9 {
-                    break;
-                }
-            }
+            Err(_) if asked.lock().unwrap().len() >= 9 && audio_count >= 9 => break,
             _ => {}
         }
     }
