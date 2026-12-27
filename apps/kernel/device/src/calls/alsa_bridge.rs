@@ -210,6 +210,135 @@ impl AlsaCallBridge {
     pub fn open_sink(&self, handle: &BridgeHandle) -> Result<AlsaCallAudioSink, DaemonError> {
         Ok(AlsaCallAudioSink::new(self.streams(handle)?))
     }
+
+    pub(super) fn arecord_binary(&self) -> &str {
+        &self.arecord_binary
+    }
+
+    /// Opens a level-only reader on the cellular uplink tap (`MultiMedia5` / `VOICE_RECORD_TX`).
+    pub(super) fn open_uplink_level_tap(
+        &self,
+        device: &str,
+        sample_rate_hz: u32,
+        channels: u16,
+        audible_peak: u16,
+    ) -> Result<UplinkLevelTap, DaemonError> {
+        let config = AlsaCallConfig {
+            capture_device: device.to_string(),
+            playback_device: device.to_string(),
+            sample_rate_hz,
+            channels,
+            capture_period_us: self.capture_period_us,
+            capture_buffer_us: self.capture_buffer_us,
+            playback_period_us: self.playback_period_us,
+            playback_buffer_us: self.playback_buffer_us,
+            playback_start_delay_us: self.playback_start_delay_us,
+            arecord_binary: self.arecord_binary.clone(),
+            aplay_binary: self.aplay_binary.clone(),
+            sound_service_player: None,
+        };
+        config.validate()?;
+        UplinkLevelTap::spawn(&config, audible_peak)
+    }
+}
+
+/// Level-only background reader on `VOICE_RECORD_TX` (`MultiMedia5`); stores no PCM samples.
+pub(super) struct UplinkLevelTap {
+    epoch: Instant,
+    frames: Arc<AtomicU64>,
+    recent_peak: Arc<std::sync::atomic::AtomicU16>,
+    last_loud_ms: Arc<AtomicU64>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    player: RunningPlayer,
+    reader: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl UplinkLevelTap {
+    fn spawn(config: &AlsaCallConfig, audible_peak: u16) -> Result<Self, DaemonError> {
+        let mut capture = AlsaCallCapture::spawn(config)?;
+        let pid = capture.child.as_ref().map(Child::id);
+        let player: RunningPlayer = Arc::new(Mutex::new(pid));
+        let epoch = Instant::now();
+        let frames = Arc::new(AtomicU64::new(0));
+        let recent_peak = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        // 0 means no loud sample seen yet; loud timestamps are stored as `elapsed_ms + 1`.
+        let last_loud_ms = Arc::new(AtomicU64::new(0));
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t_frames = Arc::clone(&frames);
+        let t_peak = Arc::clone(&recent_peak);
+        let t_loud = Arc::clone(&last_loud_ms);
+        let t_stopped = Arc::clone(&stopped);
+        let t_player = Arc::clone(&player);
+        let frame_bytes =
+            (config.sample_rate_hz as usize * config.channels as usize * 2 / 50).max(320);
+        let reader = std::thread::Builder::new()
+            .name("call-uplink-proof".to_string())
+            .spawn(move || {
+                let mut buf = vec![0u8; frame_bytes];
+                while !t_stopped.load(Ordering::Acquire) {
+                    match capture.read_16khz_frame(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let peak = super::uplink_proof::pcm16_peak(&buf[..n]);
+                            t_frames.fetch_add(1, Ordering::Relaxed);
+                            t_peak.store(peak, Ordering::Relaxed);
+                            if peak >= audible_peak {
+                                let ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX - 1))
+                                    as u64
+                                    + 1;
+                                t_loud.store(ms, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+                lock_player(&t_player).take();
+                capture.terminate();
+            })
+            .map_err(|error| {
+                super::refuse(
+                    "calls_audio_capture_failed",
+                    format!("Cannot start uplink level monitor thread: {error}."),
+                    true,
+                )
+            })?;
+        Ok(Self {
+            epoch,
+            frames,
+            recent_peak,
+            last_loud_ms,
+            stopped,
+            player,
+            reader: Mutex::new(Some(reader)),
+        })
+    }
+
+    pub(super) fn read_level(&self, freshness_ms: u64) -> (u64, u16, bool) {
+        let frames = self.frames.load(Ordering::Relaxed);
+        let peak = self.recent_peak.load(Ordering::Relaxed);
+        let loud_mark = self.last_loud_ms.load(Ordering::Acquire);
+        let loud_within = if loud_mark == 0 {
+            false
+        } else {
+            let now_ms = self.epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            now_ms.saturating_sub(loud_mark - 1) <= freshness_ms
+        };
+        (frames, peak, loud_within)
+    }
+}
+
+impl Drop for UplinkLevelTap {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        end_player(&self.player);
+        if let Some(reader) = self
+            .reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = reader.join();
+        }
+    }
 }
 
 /// Active `arecord` child streaming raw 16 kHz mono s16le downlink PCM from the modem DSP.

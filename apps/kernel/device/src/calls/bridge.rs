@@ -63,6 +63,18 @@ pub trait CallAudioBridge: Send + Sync {
     }
     /// The person takes the call from the kernel's voice: the phone's microphone goes back to the call.
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError>;
+    /// Called once a bridged call reaches `Active` (e.g. an outgoing call is answered) so the
+    /// bridge can re-arm in-call DSP switches on the live voice session and verify readback.
+    fn on_call_active(&self, call_id: &str) -> Result<(), DaemonError> {
+        let _ = call_id;
+        Ok(())
+    }
+    /// Returns `(arecord_binary, uplink_capture_pcm)` when the bridge exposes a `VOICE_RECORD_TX`
+    /// uplink tap (`MultiMedia5`) for live level proof.
+    fn uplink_proof_device(&self, call_id: &str) -> Option<(String, String)> {
+        let _ = call_id;
+        None
+    }
     /// Moves an active call to kernel/remote audio: cuts the phone's handset microphone while keeping DSP routes open.
     fn hand_to_kernel_voice(&self, call_id: &str) -> Result<(), DaemonError> {
         let _ = call_id;

@@ -2524,3 +2524,234 @@ async fn row_2238_refused_loudspeaker_gives_the_person_their_microphone_back() {
     served.join().unwrap();
     service.hangup(&id, person()).await.unwrap();
 }
+
+#[test]
+fn reopen_before_active_then_active_rearms_in_call_playback_and_record_and_verifies_readback() {
+    use super::dsp_bridge::IN_CALL_SWITCHES;
+
+    let mut phone = Phone::new("rearm-incall-active", PATCHED_CARD, "b true\n");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let profile = phone.dir.path().join("card.profile");
+    let served = VoiceOwner::serve(listener, profile, vec![Some(b"1")]);
+    let mut bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
+    bridge.voice_socket = phone.socket.clone();
+
+    // 1. Outgoing agent call starts while dialling (speaker OFF).
+    let _handle = bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
+    let log_after_start = phone.log("cset.log").len();
+
+    // 2. Speaker pressed ON before active: reopens voice stream and re-arms all in-call switches.
+    bridge.set_audio_route("1", false, true).unwrap();
+    let reopen_writes = phone.log("cset.log")[log_after_start..].to_vec();
+    for switch in IN_CALL_SWITCHES {
+        let off_pos = reopen_writes
+            .iter()
+            .position(|line| line == &format!("{switch}=off"))
+            .unwrap_or_else(|| panic!("expected {switch}=off after reopen: {reopen_writes:?}"));
+        let on_pos = reopen_writes
+            .iter()
+            .rposition(|line| line == &format!("{switch}=on"))
+            .unwrap_or_else(|| panic!("expected {switch}=on after reopen: {reopen_writes:?}"));
+        assert!(off_pos < on_pos, "{switch} must cycle off->on after reopen");
+    }
+
+    // 3. Call becomes active: on_call_active cycles all in-call switches off->on again and verifies readback.
+    let log_before_active = phone.log("cset.log").len();
+    bridge.on_call_active("1").unwrap();
+    let active_writes = phone.log("cset.log")[log_before_active..].to_vec();
+    for switch in IN_CALL_SWITCHES {
+        let off_pos = active_writes
+            .iter()
+            .position(|line| line == &format!("{switch}=off"))
+            .unwrap_or_else(|| panic!("expected {switch}=off on active: {active_writes:?}"));
+        let on_pos = active_writes
+            .iter()
+            .rposition(|line| line == &format!("{switch}=on"))
+            .unwrap_or_else(|| panic!("expected {switch}=on on active: {active_writes:?}"));
+        assert!(off_pos < on_pos, "{switch} must cycle off->on on active");
+        assert_eq!(phone.mixer()[switch], "on", "{switch} must read back on");
+    }
+    assert_eq!(phone.mixer()[PLAYBACK_MIXER], "on");
+
+    bridge.stop_bridge("1").unwrap();
+    assert_eq!(served.join().unwrap().len(), 1);
+}
+
+#[test]
+fn silent_uplink_for_300ms_logs_warning_with_position_and_does_not_auto_rearm_or_cut_reply() {
+    use std::sync::Arc;
+
+    use super::agent_loop::{BufferCallAudioSink, CallAudioSink};
+    use super::uplink_proof::{UplinkLevelSnapshot, UplinkLevelSource, UplinkProofSink};
+
+    struct SilentTap;
+    impl UplinkLevelSource for SilentTap {
+        fn snapshot(&self, _freshness_ms: u64) -> UplinkLevelSnapshot {
+            UplinkLevelSnapshot {
+                frames: 20,
+                recent_peak: 0,
+                loud_within_ms: false,
+            }
+        }
+    }
+
+    let phone = Phone::new("uplink-proof-log-only", PATCHED_CARD, "b true\n");
+    let bridge = Arc::new(DspCallBridge::with_binaries(
+        phone.bin("amixer"),
+        phone.bin("busctl"),
+        phone.bin("pactl"),
+    ));
+    let _handle = bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
+    let log_before = phone.log("cset.log").len();
+
+    let inner = Arc::new(BufferCallAudioSink::new());
+    let route_bridge = Arc::clone(&bridge);
+    let sink = UplinkProofSink::new(
+        "call-test-1".to_string(),
+        "1".to_string(),
+        16_000,
+        1,
+        Arc::clone(&inner) as Arc<dyn CallAudioSink>,
+        Box::new(SilentTap),
+        Arc::new(move || route_bridge.audio_route("1").unwrap_or_default()),
+    );
+
+    // Build one 20 ms audible frame (16 kHz mono s16le = 320 samples = 640 bytes, peak 4000).
+    let mut frame = Vec::with_capacity(640);
+    for _ in 0..320 {
+        frame.extend_from_slice(&4000_i16.to_le_bytes());
+    }
+
+    let logs = crate::logging::capture::start();
+    // 15 frames = 300 ms of audible reply while VOICE_RECORD_TX stays silent -> logs warning once.
+    for _ in 0..40 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    let records = logs.records();
+
+    let warns: Vec<&String> = records
+        .iter()
+        .filter(|line| line.contains("the agent's voice does not reach the line"))
+        .collect();
+    assert_eq!(
+        warns.len(),
+        1,
+        "expected exactly one silent-uplink warning per route epoch, got: {records:?}"
+    );
+    let warn = warns[0];
+    assert!(
+        warn.contains("\"frames_written\":15"),
+        "missing player position: {warn}"
+    );
+    assert!(
+        warn.contains("\"call_state\":\"active\""),
+        "missing call_state: {warn}"
+    );
+    assert!(
+        warn.contains("\"speaker\":false"),
+        "missing route speaker: {warn}"
+    );
+
+    // Log-only: no mixer writes (neither playback nor downlink record disturbed).
+    assert_eq!(
+        phone.log("cset.log").len(),
+        log_before,
+        "log-only silent-uplink check must not mutate mixer switches"
+    );
+    // Every reply frame was forwarded untouched.
+    assert_eq!(inner.chunks().len(), 40);
+    bridge.stop_bridge("1").unwrap();
+}
+
+#[test]
+fn on_call_active_rearms_before_first_reply_frame_without_cutting_first_word() {
+    use super::agent_loop::{BufferCallAudioSink, CallAudioSink};
+    use super::dsp_bridge::IN_CALL_SWITCHES;
+    use super::uplink_proof::{UplinkLevelSnapshot, UplinkLevelSource, UplinkProofSink};
+    use crate::local::CallAudioRoute;
+    use std::sync::Arc;
+
+    struct LoudTap;
+    impl UplinkLevelSource for LoudTap {
+        fn snapshot(&self, _freshness_ms: u64) -> UplinkLevelSnapshot {
+            UplinkLevelSnapshot {
+                frames: 10,
+                recent_peak: 2000,
+                loud_within_ms: true,
+            }
+        }
+    }
+
+    let mut phone = Phone::new("first-word-intact", PATCHED_CARD, "b true\n");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let profile = phone.dir.path().join("card.profile");
+    let served = VoiceOwner::serve(listener, profile, vec![Some(b"1")]);
+    let mut bridge =
+        DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
+    bridge.voice_socket = phone.socket.clone();
+
+    let _handle = bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
+    // Speaker switched ON while dialling, then call reaches Active -> on_call_active finishes
+    // BEFORE the first reply frame is written to the sink.
+    bridge.set_audio_route("1", false, true).unwrap();
+    let mixer_writes_before_active = phone.log("cset.log").len();
+    bridge.on_call_active("1").unwrap();
+    let active_writes = phone.log("cset.log")[mixer_writes_before_active..].to_vec();
+    for switch in IN_CALL_SWITCHES {
+        let off_pos = active_writes
+            .iter()
+            .position(|line| line == &format!("{switch}=off"))
+            .unwrap_or_else(|| {
+                panic!("expected {switch}=off before first reply frame: {active_writes:?}")
+            });
+        let on_pos = active_writes
+            .iter()
+            .rposition(|line| line == &format!("{switch}=on"))
+            .unwrap_or_else(|| {
+                panic!("expected {switch}=on before first reply frame: {active_writes:?}")
+            });
+        assert!(
+            off_pos < on_pos,
+            "{switch} must cycle off->on on active before first reply frame"
+        );
+    }
+    let mixer_writes_at_active = phone.log("cset.log").len();
+
+    let inner = Arc::new(BufferCallAudioSink::new());
+    let sink = UplinkProofSink::new(
+        "call-test-2".to_string(),
+        "1".to_string(),
+        16_000,
+        1,
+        Arc::clone(&inner) as Arc<dyn CallAudioSink>,
+        Box::new(LoudTap),
+        Arc::new(|| CallAudioRoute {
+            muted: false,
+            speaker: true,
+        }),
+    );
+    let mut first_word = Vec::with_capacity(640);
+    for _ in 0..320 {
+        first_word.extend_from_slice(&3500_i16.to_le_bytes());
+    }
+    let logs = crate::logging::capture::start();
+    sink.write_16khz_pcm(&first_word).unwrap();
+    let records = logs.records();
+    // Zero mixer toggles happened while the first word played, and the exact first PCM frame reached the sink.
+    assert_eq!(phone.log("cset.log").len(), mixer_writes_at_active);
+    assert_eq!(inner.chunks(), vec![first_word]);
+    assert!(
+        records
+            .iter()
+            .any(|line| line.contains("agent uplink audio reached the line")
+                && line.contains("\"frames_written\":1")
+                && line.contains("\"speaker\":true")),
+        "expected uplink confirmation log with player position on first word: {records:?}"
+    );
+
+    bridge.stop_bridge("1").unwrap();
+    assert_eq!(served.join().unwrap().len(), 1);
+}

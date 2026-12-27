@@ -668,6 +668,33 @@ impl CallService {
                     false,
                 )
             })?;
+        // Re-arm in-call DSP switches on the live active voice session BEFORE opening capture/sink
+        // or playing the agent's first word, so a speaker toggle while dialling/ringing cannot
+        // leave in-call playback/record on a stale voice session and the first word is never cut.
+        {
+            let _audio = self.audio_ops.lock().await;
+            let bridge = Arc::clone(&self.bridge);
+            let modem_call_id = tracked.modem_call_id.clone();
+            let rearmed =
+                tokio::task::spawn_blocking(move || bridge.on_call_active(&modem_call_id))
+                    .await
+                    .map_err(|error| {
+                        refuse("calls_audio_incall_unverified", error.to_string(), true)
+                    })
+                    .and_then(|res| res);
+            if let Err(error) = rearmed {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "in-call audio re-arm before first reply failed",
+                    serde_json::json!({
+                        "call_id": tracked.snapshot.call_id,
+                        "modem_call_id": tracked.modem_call_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+        let (uplink_sample_rate_hz, uplink_channels) = (handle.sample_rate_hz, handle.channels);
         let (open_done_tx, open_done_rx) = tokio::sync::watch::channel(false);
         let call_id = tracked.snapshot.call_id.clone();
         self.pending_voice_opens
@@ -706,13 +733,27 @@ impl CallService {
             // bridge streams) before `_clear` notifies a waiting remote take-over.
             let _ = parts_tx.send(result);
         });
-        let parts = parts_rx.await.map_err(|_| {
+        let mut parts = parts_rx.await.map_err(|_| {
             refuse(
                 "calls_voice_unavailable",
                 "The call audio worker stopped.",
                 true,
             )
         })??;
+        if let Some((arecord_binary, uplink_pcm)) =
+            self.bridge.uplink_proof_device(&tracked.modem_call_id)
+        {
+            parts.sink = super::uplink_proof::wrap_with_alsa_tap(
+                tracked.snapshot.call_id.clone(),
+                tracked.modem_call_id.clone(),
+                parts.sink,
+                &arecord_binary,
+                &uplink_pcm,
+                uplink_sample_rate_hz,
+                uplink_channels,
+                Arc::clone(&self.bridge),
+            );
+        }
         let direction = match tracked.snapshot.direction {
             CallDirection::Incoming => ModemCallDirection::Incoming,
             CallDirection::Outgoing => ModemCallDirection::Outgoing,

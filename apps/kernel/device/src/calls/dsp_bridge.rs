@@ -36,14 +36,19 @@ use crate::local::CallAudioRoute;
 pub const CALL_SOUND_CARD: &str = "0";
 /// MultiMedia6 capture: what the caller says.
 pub const CALLER_CAPTURE_PCM: &str = "hw:0,5";
+/// MultiMedia5 capture: cellular uplink (`VOICE_RECORD_TX`) used for level-only line proof.
+pub const CALL_UPLINK_CAPTURE_PCM: &str = "hw:0,4";
 /// MultiMedia4 playback: mixed into what the caller hears.
 pub const CALL_PLAYBACK_PCM: &str = "hw:0,3";
+
+/// The DSP switch that attaches `VOICE_PLAYBACK_TX` (`MultiMedia4`) to the active voice session.
+pub const INCALL_PLAYBACK_SWITCH: &str = "VoiceMMode1 Incall Playback Switch";
 
 /// The DSP records and plays in a call only while these are on (call-audio patch 0004 of the OnePlus 6 BSP).
 pub const IN_CALL_SWITCHES: [&str; 3] = [
     "VoiceMMode1 Incall Record Downlink Switch",
     "VoiceMMode1 Incall Record Uplink Switch",
-    "VoiceMMode1 Incall Playback Switch",
+    INCALL_PLAYBACK_SWITCH,
 ];
 
 /// A route of a pseudo port and the front end it takes.
@@ -369,6 +374,45 @@ impl DspCallBridge {
             return Err(super::refuse(
                 "calls_audio_mic_unverified",
                 "The phone could not confirm the microphone setting.",
+                true,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Re-arms every in-call DSP switch (`off` then `on`) so q6voice cannot short-circuit on an
+    /// unchanged cached boolean (`p->playback == enable`) after a pre-active reopen or session
+    /// transition, and confirms every switch reads back `on`.
+    fn rearm_in_call_switches(&self, call_id: &str) -> Result<(), DaemonError> {
+        for switch in &self.profile.in_call_switches {
+            self.mixer.set(switch, OFF)?;
+        }
+        for switch in &self.profile.in_call_switches {
+            self.mixer.set(switch, ON)?;
+        }
+        let now = self.mixer.read()?;
+        let not_running: Vec<&str> = self
+            .profile
+            .in_call_switches
+            .iter()
+            .map(String::as_str)
+            .filter(|switch| now.get(*switch).map(String::as_str) != Some(ON))
+            .collect();
+        if !not_running.is_empty() {
+            crate::logging::warn_with_fields(
+                "calls.audio",
+                "in-call DSP playback/record switches did not confirm running",
+                serde_json::json!({
+                    "modem_call_id": call_id,
+                    "not_running": not_running,
+                }),
+            );
+            return Err(super::refuse(
+                "calls_audio_incall_unverified",
+                format!(
+                    "The phone could not confirm in-call audio switches: {}.",
+                    not_running.join(", ")
+                ),
                 true,
             ));
         }
@@ -785,6 +829,44 @@ impl CallAudioBridge for DspCallBridge {
             .map(|current| current.route)
     }
 
+    fn on_call_active(&self, call_id: &str) -> Result<(), DaemonError> {
+        validate_call_id(call_id)?;
+        let active = self.lock();
+        let Some(current) = active.as_ref().filter(|current| current.call_id == call_id) else {
+            return Ok(());
+        };
+        self.rearm_in_call_switches(call_id)?;
+        if current.audio_use == CallAudioUse::KernelVoice {
+            let wanted = if current.route.muted { OFF } else { ON };
+            self.mixer.set(PLAYBACK_MIXER, wanted)?;
+            if self.mixer.read()?.get(PLAYBACK_MIXER).map(String::as_str) != Some(wanted) {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "in-call playback mixer did not confirm after call became active",
+                    serde_json::json!({ "modem_call_id": call_id, "wanted": wanted }),
+                );
+                return Err(super::refuse(
+                    "calls_audio_incall_unverified",
+                    "The phone could not confirm the in-call playback mixer.",
+                    true,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn uplink_proof_device(&self, call_id: &str) -> Option<(String, String)> {
+        let active = self.lock();
+        let current = active
+            .as_ref()
+            .filter(|current| current.call_id == call_id)?;
+        if current.audio_use != CallAudioUse::KernelVoice {
+            return None;
+        }
+        let uplink_pcm = format!("hw:{},4", self.profile.card);
+        Some((self.players.arecord_binary().to_string(), uplink_pcm))
+    }
+
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {
         validate_call_id(call_id)?;
         let mut active = self.lock();
@@ -942,6 +1024,7 @@ impl CallAudioBridge for DspCallBridge {
                     self.move_profile(speaker, &mut moved)?;
                 }
                 self.reopen_voice()?;
+                self.rearm_in_call_switches(call_id)?;
             }
             if kernel_voice {
                 // Agent / remote-audio calls keep the handset microphone cut at the codec so
