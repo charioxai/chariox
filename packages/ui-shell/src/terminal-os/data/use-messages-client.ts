@@ -19,10 +19,12 @@ import {
   type SmsMessageRecord,
   type SmsThreadSummary,
 } from "@chariox/terminal-domain"
-import { createKernelMessagesClient } from "@chariox/terminal-domain/messages"
+import { createKernelMessagesClient, messagesThreadDetailResource, messagesThreadsResource } from "@chariox/terminal-domain/messages"
 import { reportBackgroundReadError } from "../ui-error.js"
+import { useOptionalDataStore } from "./data-context.js"
 import { useContactsData } from "./use-contacts-client.js"
 import { refusedByLock, useReadsAfterUnlock } from "./use-reads-after-unlock.js"
+import { useOptionalResource } from "./use-resource.js"
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -118,20 +120,73 @@ export function useMessagesData(
   injectedContacts?: KernelContactsClient,
 ): MessagesDataState {
   const client = useMessagesClient(navigator, initial, kernels, injected)
-  const { contacts } = useContactsData(navigator, client?.kernelId ?? initial, kernels, injectedContacts)
-  const [status, setStatus] = useState<MessagesStatus | null>(null)
-  const [statusLoaded, setStatusLoaded] = useState(false)
-  const [threads, setThreads] = useState<readonly SmsThreadSummary[]>([])
-  const [threadsLoaded, setThreadsLoaded] = useState(false)
+  const store = useOptionalDataStore()
+  const kernelId = client?.kernelId ?? initial ?? null
+  const { contacts } = useContactsData(navigator, kernelId, kernels, injectedContacts)
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(initialThreadId ?? null)
-  const [activeThread, setActiveThread] = useState<SmsThreadSummary | null>(null)
-  const [messages, setMessages] = useState<readonly SmsMessageRecord[]>([])
+  const rememberedStatus = useOptionalResource(messagesStatusResource, kernelId, undefined)
+  const rememberedThreads = useOptionalResource(messagesThreadsResource, kernelId, undefined)
+  const detailParams = useMemo(() => ({ threadId: selectedThreadId ?? "" }), [selectedThreadId])
+  const rememberedDetail = useOptionalResource(
+    messagesThreadDetailResource,
+    kernelId && selectedThreadId ? kernelId : null,
+    detailParams,
+  )
+  const [localStatus, setLocalStatus] = useState<MessagesStatus | null>(null)
+  const [statusLoaded, setStatusLoaded] = useState(false)
+  const [localThreads, setLocalThreads] = useState<readonly SmsThreadSummary[]>([])
+  const [threadsLoaded, setThreadsLoaded] = useState(false)
+  const [localActiveThread, setLocalActiveThread] = useState<SmsThreadSummary | null>(null)
+  const [localMessages, setLocalMessages] = useState<readonly SmsMessageRecord[]>([])
   const [loadingThreads, setLoadingThreads] = useState(false)
   const [loadingMessages, setLoadingMessages] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const selectedRef = useRef<string | null>(selectedThreadId)
   selectedRef.current = selectedThreadId
   const startRead = useReadsAfterUnlock(client)
+
+  const status = rememberedStatus.state === "data" ? rememberedStatus.data : localStatus
+  const threads = rememberedThreads.state === "data" ? rememberedThreads.data : localThreads
+  const cachedDetail = rememberedDetail.state === "data" && rememberedDetail.data.thread.thread_id === selectedThreadId
+    ? rememberedDetail.data
+    : null
+  const activeThread = cachedDetail?.thread
+    ?? (localActiveThread?.thread_id === selectedThreadId ? localActiveThread : null)
+  const messages = cachedDetail?.messages
+    ?? (localActiveThread?.thread_id === selectedThreadId ? localMessages : [])
+  const statusRef = useRef<MessagesStatus | null>(status)
+  statusRef.current = status
+  const threadsRef = useRef<readonly SmsThreadSummary[]>(threads)
+  threadsRef.current = threads
+  const localMessagesRef = useRef<{ readonly threadId: string | null; readonly messages: readonly SmsMessageRecord[] }>({
+    threadId: localActiveThread?.thread_id ?? null,
+    messages: localMessages,
+  })
+  localMessagesRef.current = { threadId: localActiveThread?.thread_id ?? null, messages: localMessages }
+
+  const publishStatus = useCallback((next: MessagesStatus) => {
+    setLocalStatus(next)
+    if (store && kernelId) store.put(messagesStatusResource, kernelId, undefined, next)
+  }, [store, kernelId])
+
+  const updateStatus = useCallback((change: (prev: MessagesStatus) => MessagesStatus) => {
+    const prev = statusRef.current
+    if (!prev) return
+    publishStatus(change(prev))
+  }, [publishStatus])
+
+  const publishThreads = useCallback((next: readonly SmsThreadSummary[]) => {
+    setLocalThreads(next)
+    if (store && kernelId) store.put(messagesThreadsResource, kernelId, undefined, next)
+  }, [store, kernelId])
+
+  const publishThreadDetail = useCallback((thread: SmsThreadSummary, nextMessages: readonly SmsMessageRecord[]) => {
+    setLocalActiveThread(thread)
+    setLocalMessages(nextMessages)
+    if (store && kernelId) {
+      store.put(messagesThreadDetailResource, kernelId, { threadId: thread.thread_id }, { thread, messages: nextMessages })
+    }
+  }, [store, kernelId])
 
   useEffect(() => {
     if (initialThreadId) setSelectedThreadId(initialThreadId)
@@ -146,8 +201,8 @@ export function useMessagesData(
     try {
       const page = await c.listThreads(100)
       if (request !== listRequest.current) return
-      setThreads(page.threads)
-      setStatus(prev => prev ? { ...prev, unread_count: page.unread_count } : prev)
+      publishThreads(page.threads)
+      updateStatus(prev => ({ ...prev, unread_count: page.unread_count }))
     } catch (err) {
       if (request !== listRequest.current) return
       loaded = !keptForUnlock(err)
@@ -158,7 +213,7 @@ export function useMessagesData(
         if (loaded) setThreadsLoaded(true)
       }
     }
-  }, [startRead])
+  }, [startRead, publishThreads, updateStatus])
 
   const detailRequest = useRef(0)
   const loadThread = useCallback(async (c: KernelMessagesClient, threadId: string) => {
@@ -168,8 +223,11 @@ export function useMessagesData(
     try {
       const detail = await c.getThread(threadId, 200)
       if (request !== detailRequest.current || selectedRef.current !== threadId) return
-      setActiveThread(detail.thread)
-      setMessages(shown => keepShownWords(shown, detail.messages))
+      const previousView = store && kernelId ? store.view(messagesThreadDetailResource, kernelId, { threadId }) : null
+      const previous = previousView?.state === "data"
+        ? previousView.data.messages
+        : (localMessagesRef.current.threadId === threadId ? localMessagesRef.current.messages : [])
+      publishThreadDetail(detail.thread, keepShownWords(previous, detail.messages))
     } catch (err) {
       if (request !== detailRequest.current || keptForUnlock(err)) return
       if (threadGone(err)) setSelectedThreadId(current => current === threadId ? null : current)
@@ -177,7 +235,7 @@ export function useMessagesData(
     } finally {
       if (request === detailRequest.current) setLoadingMessages(false)
     }
-  }, [startRead])
+  }, [startRead, store, kernelId, publishThreadDetail])
 
   // A newer text may arrive between rendering this page and the kernel receiving
   // its receipt. Never send an unbounded receipt, even for an empty page.
@@ -204,7 +262,7 @@ export function useMessagesData(
       const keptForUnlock = startRead("status", loadStatus)
       void client.status().then(next => {
         if (cancelled) return
-        setStatus(next)
+        publishStatus(next)
         setStatusLoaded(true)
         if (next.sms_capable) void loadThreads(client)
         else setThreadsLoaded(true)
@@ -217,14 +275,14 @@ export function useMessagesData(
     }
     loadStatus()
     return () => { cancelled = true }
-  }, [client, loadThreads, startRead])
+  }, [client, loadThreads, startRead, publishStatus])
 
   // Subscribe to the `messages` kernel resource feed (zero polling) so incoming SMS & rule edits push live.
   useEffect(() => {
     if (!navigator?.watchKernelResource || !client) return
     let lastRevision: number | null = null
     return navigator.watchKernelResource(client.kernelId, messagesStatusResource, undefined, {}, next => {
-      setStatus(next)
+      publishStatus(next)
       setStatusLoaded(true)
       if (next.sms_capable && lastRevision !== null && next.threads_revision !== lastRevision) {
         void loadThreads(client)
@@ -233,13 +291,13 @@ export function useMessagesData(
       }
       lastRevision = next.threads_revision
     })
-  }, [navigator, client, loadThreads, loadThread])
+  }, [navigator, client, loadThreads, loadThread, publishStatus])
 
   // Load messages when the selected thread changes.
   useEffect(() => {
     if (!selectedThreadId) {
-      setActiveThread(null)
-      setMessages([])
+      setLocalActiveThread(null)
+      setLocalMessages([])
       return
     }
     if (client) void loadThread(client, selectedThreadId)
@@ -256,12 +314,15 @@ export function useMessagesData(
         return sent.thread
       }
       setSelectedThreadId(sent.thread.thread_id)
-      setActiveThread(sent.thread)
-      setMessages(prev => {
-        if (selectedRef.current !== sent.thread.thread_id) return [sent.message]
-        return prev.some(m => m.message_id === sent.message.message_id) ? prev : [...prev, sent.message]
-      })
-      setThreads(prev => [sent.thread, ...prev.filter(t => t.thread_id !== sent.thread.thread_id)])
+      const previousView = store && kernelId ? store.view(messagesThreadDetailResource, kernelId, { threadId: sent.thread.thread_id }) : null
+      const prevMessages = previousView?.state === "data"
+        ? previousView.data.messages
+        : (localMessagesRef.current.threadId === sent.thread.thread_id ? localMessagesRef.current.messages : [])
+      const nextMessages = prevMessages.some(m => m.message_id === sent.message.message_id)
+        ? prevMessages
+        : [...prevMessages, sent.message]
+      publishThreadDetail(sent.thread, nextMessages)
+      publishThreads([sent.thread, ...threadsRef.current.filter(t => t.thread_id !== sent.thread.thread_id)])
       return sent.thread
     } catch (err) {
       setError(actionError(err, "The message was not sent because the screen was locked. Send it again."))
@@ -270,52 +331,58 @@ export function useMessagesData(
       if (selectedRef.current) void loadThread(client, selectedRef.current)
       return null
     }
-  }, [client, loadThreads, loadThread])
+  }, [client, store, kernelId, loadThreads, loadThread, publishThreadDetail, publishThreads])
 
   const deleteMessage = useCallback(async (messageId: string) => {
     if (!client) return
     setError(null)
     try {
       const deleted = await client.deleteMessage(messageId)
-      setStatus(prev => prev ? { ...prev, unread_count: deleted.unread_count } : prev)
-      setMessages(prev => prev.filter(m => m.message_id !== messageId))
+      updateStatus(prev => ({ ...prev, unread_count: deleted.unread_count }))
+      const currentId = selectedRef.current
+      if (currentId) {
+        const previousView = store && kernelId ? store.view(messagesThreadDetailResource, kernelId, { threadId: currentId }) : null
+        const prevThread = previousView?.state === "data" ? previousView.data.thread : activeThread
+        const prevMessages = previousView?.state === "data" ? previousView.data.messages : messages
+        if (prevThread) publishThreadDetail(prevThread, prevMessages.filter(m => m.message_id !== messageId))
+      }
       void loadThreads(client)
       // The last text takes the conversation with it: the machine says so.
       if (selectedRef.current) void loadThread(client, selectedRef.current)
     } catch (err) {
       setError(actionError(err, "The message was not deleted because the screen was locked. Try again."))
     }
-  }, [client, loadThreads, loadThread])
+  }, [client, store, kernelId, activeThread, messages, loadThreads, loadThread, updateStatus, publishThreadDetail])
 
   const deleteThread = useCallback(async (threadId: string) => {
     if (!client) return
     setError(null)
     try {
       const deleted = await client.deleteThread(threadId)
-      setStatus(prev => prev ? { ...prev, unread_count: deleted.unread_count } : prev)
-      setThreads(prev => prev.filter(t => t.thread_id !== threadId))
+      updateStatus(prev => ({ ...prev, unread_count: deleted.unread_count }))
+      publishThreads(threadsRef.current.filter(t => t.thread_id !== threadId))
       if (selectedRef.current === threadId) {
         setSelectedThreadId(null)
-        setActiveThread(null)
-        setMessages([])
+        setLocalActiveThread(null)
+        setLocalMessages([])
       }
     } catch (err) {
       setError(actionError(err, "The conversation was not deleted because the screen was locked. Try again."))
     }
-  }, [client])
+  }, [client, updateStatus, publishThreads])
 
   const saveRules = useCallback(async (rules: MessagesRules): Promise<MessagesRules | null> => {
     if (!client) return null
     setError(null)
     try {
       const saved = await client.setRules(rules)
-      setStatus(prev => prev ? { ...prev, rules: saved } : prev)
+      updateStatus(prev => ({ ...prev, rules: saved }))
       return saved
     } catch (err) {
       setError(actionError(err, "The rules were not saved because the screen was locked. Save them again."))
       return null
     }
-  }, [client])
+  }, [client, updateStatus])
 
   const refresh = useCallback(async () => {
     if (!client) return
@@ -323,7 +390,7 @@ export function useMessagesData(
     setError(null)
     try {
       const next = await client.status()
-      setStatus(next)
+      publishStatus(next)
       setStatusLoaded(true)
       if (next.sms_capable) {
         await loadThreads(client)
@@ -332,16 +399,16 @@ export function useMessagesData(
     } catch (err) {
       if (!keptForUnlock(err)) setError(errorMessage(err))
     }
-  }, [client, loadThreads, loadThread, startRead])
+  }, [client, loadThreads, loadThread, startRead, publishStatus])
 
   return {
     client,
     status,
-    statusLoaded,
+    statusLoaded: statusLoaded || rememberedStatus.state === "data",
     threads,
-    threadsLoaded,
-    activeThread: activeThread?.thread_id === selectedThreadId ? activeThread : null,
-    messages: activeThread?.thread_id === selectedThreadId ? messages : [],
+    threadsLoaded: threadsLoaded || rememberedThreads.state === "data",
+    activeThread,
+    messages,
     contacts,
     loadingThreads,
     loadingMessages,

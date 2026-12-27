@@ -6,6 +6,7 @@ import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domai
 // From its own module, not the package index: it loads with Settings, not with the first paint.
 import { archivedRoomsResource, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
 
+import { useOptionalDataStore } from "./data-context.js"
 import { useKeyedAction } from "./use-action.js"
 
 export interface ArchivedRoomRow {
@@ -19,12 +20,37 @@ const rowKey = (row: ArchivedRoomRow) => JSON.stringify([row.kernelId, row.room.
 
 /** Settings reads the feed as it opens, so the section has its rows when chosen. The rows in kernel order, each kernel's in the order its feed keeps; a Room being restored leaves at once and comes back if the kernel refuses. */
 export function useArchivedRooms(navigator: Navigator, kernels: readonly OutlineKernel[]) {
-  const [byKernel, setByKernel] = useState<ReadonlyMap<KernelId, readonly ArchivedRoom[]>>(new Map())
+  const dataStore = useOptionalDataStore()
+  const [byKernel, setByKernel] = useState<ReadonlyMap<KernelId, readonly ArchivedRoom[]>>(() => {
+    const initial = new Map<KernelId, readonly ArchivedRoom[]>()
+    if (!dataStore) return initial
+    for (const kernel of kernels) {
+      const cached = dataStore.view(archivedRoomsResource, kernel.id, undefined)
+      if (cached.state === "data") initial.set(kernel.id, cached.data)
+    }
+    return initial
+  })
   const kernelIds = kernels.map(kernel => kernel.id).join("\n")
   useEffect(() => {
-    const stops = kernelIds.split("\n").filter(Boolean).map(kernelId => navigator.watchKernelResource(kernelId as KernelId, archivedRoomsResource, undefined, {}, rooms => setByKernel(previous => new Map(previous).set(kernelId as KernelId, rooms))))
+    const ids = kernelIds.split("\n").filter(Boolean) as KernelId[]
+    if (dataStore) {
+      setByKernel(previous => {
+        let changed = false
+        const next = new Map(previous)
+        for (const id of ids) {
+          if (next.has(id)) continue
+          const cached = dataStore.view(archivedRoomsResource, id, undefined)
+          if (cached.state === "data") { next.set(id, cached.data); changed = true }
+        }
+        return changed ? next : previous
+      })
+    }
+    const stops = ids.map(kernelId => navigator.watchKernelResource(kernelId, archivedRoomsResource, undefined, {}, rooms => {
+      dataStore?.put(archivedRoomsResource, kernelId, undefined, rooms)
+      setByKernel(previous => new Map(previous).set(kernelId, rooms))
+    }))
     return () => { for (const stop of stops) stop() }
-  }, [navigator, kernelIds])
+  }, [navigator, kernelIds, dataStore])
   const [restoring, setRestoring] = useState<ReadonlySet<string>>(new Set())
   const all = kernels.flatMap(kernel => (byKernel.get(kernel.id) ?? []).map((room): ArchivedRoomRow => ({
     kernelId: kernel.id, kernelName: kernel.name, room,

@@ -17,10 +17,11 @@ import { providerAccountCopiesResource, providerAccountsResource, vaultEntriesRe
 import { decodeWindowResources } from "./window-resources.js"
 import { archivedRoomsResource } from "../room/archived-rooms.js"
 import { kernelAddressesResource } from "../room/kernel-addresses.js"
+import { messagesThreadDetailResource, messagesThreadsResource } from "../messages/messages-client.js"
 
 await decodeWindowResources()
 
-const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, agentTextsSwitchResource, appAgentExceptionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource, kernelAddressesResource]
+const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, agentTextsSwitchResource, appAgentExceptionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource, kernelAddressesResource, messagesThreadsResource, messagesThreadDetailResource]
 
 const secret = "SECRET-VALUE-that-must-never-be-stored"
 const snapshot = { schema_version: 14, inventory_version: "i", structural_version: "s", activity_revision: "r", sessions: [{ id: "room-1", title: "Room", api_token: secret, agents: [{ id: "a", private_key: secret }] }], projects: [{ id: "p", name: "Main", relay_token: secret }], access_token: secret }
@@ -123,6 +124,12 @@ const fixtures: Readonly<Record<string, unknown>> = {
   "phone.status": { voice_capable: true, modem_name: "OnePlus 6", open_calls: [{ call_id: "c1", direction: "inbound", number: "+491705550101", state: "ringing_in", handler: { kind: "none" }, muted: false, speaker: false, started_at_ms: 1_000, token: secret }], missed_count: 1, api_key: secret },
   "phone.history": [{ call_id: "c2", direction: "outbound", number: "+491705550101", state: "ended", handler: { kind: "person" }, muted: false, speaker: false, started_at_ms: 1_000, ended_at_ms: 2_000, password: secret }],
   "messages.status": { sms_capable: true, modem_name: "OnePlus 6", unread_count: 2, threads_revision: 4, rules: { default_rule: { mode: "off", instruction: "" }, contact_rules: [] }, api_key: secret },
+  "messages.threads": [{ thread_id: "t1", peer: "+491705550101", contact_name: "Ana", can_reply: true, last_message_preview: "Hi", last_message_at_ms: 1_000, unread_count: 1, last_message_direction: "inbound", token: secret }],
+  "messages.thread": {
+    thread: { thread_id: "t1", peer: "+491705550101", contact_name: "Ana", can_reply: true, last_message_preview: "Hi", last_message_at_ms: 1_000, unread_count: 1, last_message_direction: "inbound", token: secret },
+    messages: [{ seq: 1, message_id: "m1", thread_id: "t1", peer: "+491705550101", direction: "inbound", state: "received", body: "Hi", timestamp_ms: 1_000, sent_by: "peer", password: secret }],
+    api_key: secret,
+  },
   "contacts.list": [{ id: "c-1", name: "Ana", phones: [{ number: "+1 555 0102", label: "mobile", token: secret }], emails: [{ address: "ana@example.org", label: "home", password: secret }], aliases: ["Anita"], handles: [{ namespace: "example.chat", value: "ana1", token: secret }], favorite: true, is_me: false, api_key: secret }],
   "person_contacts": { sequence: 4, photos: 1, book: { state: "taken_over", since_ms: 1_000, token: secret }, secret },
 }
@@ -153,7 +160,7 @@ test("dp-S2 sanitize drops secret-shaped fields wherever they are, for every res
 
 test("dp-S2 sanitize refuses a value of the wrong shape instead of storing it", () => {
   // A list resource keeps an empty list: the kernel said there is nothing.
-  const lists = new Set(["kernels", "app.agent_exceptions", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "room.collaborators", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.addresses", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived"])
+  const lists = new Set(["kernels", "app.agent_exceptions", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "room.collaborators", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.addresses", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived", "messages.threads"])
   for (const resource of resources) for (const wrong of [null, "text", 7, []]) assert.ok(resource.sanitize(wrong) === undefined || (Array.isArray(wrong) && lists.has(resource.name)), `${resource.name} kept ${JSON.stringify(wrong)}`)
   assert.deepEqual(resources.find(resource => resource.name === "kernels")!.sanitize([]), [], "an empty directory is a value")
   assert.ok(resources.find(resource => resource.name === "room_list")!.sanitize({ ...snapshot, sessions_next_cursor: "more" }) === undefined, "a page of the Room list is not the Room list")

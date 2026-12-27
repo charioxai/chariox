@@ -475,3 +475,50 @@ test("row 1600: Messages shows Loading conversations… while initial threads lo
     cleanup()
   }
 })
+
+test("row 1600: reopening Messages or returning to a visited thread renders cached threads and messages immediately from DataStore", async () => {
+  const { rootEl, root, cleanup } = setupDom()
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  const status = { sms_capable: true, unread_count: 0, threads_revision: 1, rules: { default_rule: { mode: "off" as const, instruction: "" }, contact_rules: [] } }
+  const t1: SmsThreadSummary = { thread_id: "t1", peer: "+491705550101", contact_name: "Ana", can_reply: true, last_message_preview: "Come at six", last_message_at_ms: 1000, unread_count: 0, last_message_direction: "inbound" }
+  const t2: SmsThreadSummary = { thread_id: "t2", peer: "+491705550102", contact_name: "Ben", can_reply: true, last_message_preview: "See you tomorrow", last_message_at_ms: 900, unread_count: 0, last_message_direction: "inbound" }
+  const m1: SmsMessageRecord = { seq: 1, message_id: "m1", thread_id: "t1", peer: "+491705550101", direction: "inbound", state: "received", body: "Come at six", timestamp_ms: 1000, sent_by: "peer" }
+  const m2: SmsMessageRecord = { seq: 1, message_id: "m2", thread_id: "t2", peer: "+491705550102", direction: "inbound", state: "received", body: "See you tomorrow", timestamp_ms: 900, sent_by: "peer" }
+
+  let hangReads = false
+  const client = {
+    kernelId: "phone-1",
+    status: () => (hangReads ? new Promise(() => {}) : Promise.resolve(status)),
+    listThreads: () => (hangReads ? new Promise(() => {}) : Promise.resolve({ threads: [t1, t2], unread_count: 0 })),
+    getThread: (threadId: string) => (hangReads ? new Promise(() => {}) : Promise.resolve(threadId === "t1" ? { thread: t1, messages: [m1] } : { thread: t2, messages: [m2] })),
+    listContacts: async () => [],
+    markRead: async () => ({ thread_id: "t1", unread_count: 0 }),
+  } as never
+  const navigator = { watchKernelResource: () => () => {} } as never
+
+  try {
+    // 1. Cold open: load threads + t1 into shared DataStore.
+    await act(async () => root.render(
+      <DataProvider store={store}>
+        <MessagesWindow key="first" navigator={navigator} client={client} initial={"phone-1" as KernelId} initialThreadId="t1" kernels={[phoneKernel]} />
+      </DataProvider>,
+    ))
+    await act(async () => {})
+    assert.ok(rootEl.textContent?.includes("Come at six"), "cold open loads thread t1")
+
+    // 2. Close Messages, stall all kernel reads, and reopen: cached status, threads, and t1 messages must render immediately.
+    await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
+    hangReads = true
+    await act(async () => root.render(
+      <DataProvider store={store}>
+        <MessagesWindow key="second" navigator={navigator} client={client} initial={"phone-1" as KernelId} initialThreadId="t1" kernels={[phoneKernel]} />
+      </DataProvider>,
+    ))
+    assert.ok(rootEl.querySelector('[data-thread-id="t1"]'), "warm reopen renders cached thread list immediately")
+    assert.ok(rootEl.querySelector('[data-thread-id="t2"]'), "warm reopen renders all cached threads immediately")
+    assert.ok(rootEl.textContent?.includes("Come at six"), "warm reopen renders cached thread messages immediately without waiting on kernel")
+    assert.equal(rootEl.textContent?.includes("Loading messages…"), false, "warm reopen must not flash Loading messages… when cached")
+  } finally {
+    cleanup()
+  }
+})
