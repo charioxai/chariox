@@ -43,6 +43,10 @@ enum CachedActiveReleaseEntry {
     IncompatibleContract,
 }
 
+// The startup update scan and the first feed subscription can ask for the
+// same archive concurrently. Only readers of that exact release should wait.
+type ReleaseSlot = Arc<Mutex<Option<CachedActiveReleaseEntry>>>;
+
 /// Bounded in-memory cache of verified active-release metadata and compiled
 /// event catalogs keyed by `(owner_id, installation_id, generation,
 /// package_digest, trust_revision)`.
@@ -53,7 +57,7 @@ enum CachedActiveReleaseEntry {
 /// and signature verifications on hot read paths like `ListAppInstallations`.
 #[derive(Default)]
 pub struct ActiveReleaseMetadataCache {
-    entries: Mutex<HashMap<ActiveReleaseCacheKey, CachedActiveReleaseEntry>>,
+    entries: Mutex<HashMap<ActiveReleaseCacheKey, ReleaseSlot>>,
     #[cfg(any(test, feature = "test-support"))]
     verify_count: std::sync::atomic::AtomicUsize,
 }
@@ -72,22 +76,21 @@ impl std::fmt::Debug for ActiveReleaseMetadataCache {
 }
 
 impl ActiveReleaseMetadataCache {
-    fn get(&self, key: &ActiveReleaseCacheKey) -> Option<CachedActiveReleaseEntry> {
-        let guard = self.entries.lock().ok()?;
-        guard.get(key).cloned()
-    }
-
-    fn insert(&self, key: ActiveReleaseCacheKey, value: CachedActiveReleaseEntry) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.retain(|existing, _| {
-                !(existing.owner_id == key.owner_id
-                    && existing.installation_id == key.installation_id)
-            });
-            if guard.len() >= MAX_ACTIVE_RELEASE_CACHE_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(key, value);
+    fn slot(&self, key: ActiveReleaseCacheKey) -> ReleaseSlot {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = entries.get(&key) {
+            return Arc::clone(slot);
         }
+        entries.retain(|existing, _| {
+            existing.owner_id != key.owner_id || existing.installation_id != key.installation_id
+        });
+        if entries.len() >= MAX_ACTIVE_RELEASE_CACHE_ENTRIES {
+            entries.clear();
+        }
+        Arc::clone(entries.entry(key).or_default())
     }
 
     fn evict_installation(&self, owner_id: &str, installation_id: &str) {
@@ -306,7 +309,11 @@ impl DurableKernelStateStore {
             package_digest: binding.package_digest().to_owned(),
             trust_revision: trust.revision(),
         };
-        if let Some(cached) = self.active_release_cache.get(&key) {
+        let slot = self.active_release_cache.slot(key);
+        let mut entry = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = entry.clone() {
             return match cached {
                 CachedActiveReleaseEntry::Verified(metadata) => Ok((generation, metadata)),
                 CachedActiveReleaseEntry::IncompatibleContract => {
@@ -322,8 +329,7 @@ impl DurableKernelStateStore {
         let verified = match release.verify() {
             Ok(verified) => verified,
             Err(ActiveReleaseError::IncompatibleContract) => {
-                self.active_release_cache
-                    .insert(key, CachedActiveReleaseEntry::IncompatibleContract);
+                *entry = Some(CachedActiveReleaseEntry::IncompatibleContract);
                 return Err(ActiveReleaseError::IncompatibleContract);
             }
             Err(err) => return Err(err),
@@ -360,10 +366,7 @@ impl DurableKernelStateStore {
             incoming_catalog,
             outgoing_events,
         });
-        self.active_release_cache.insert(
-            key,
-            CachedActiveReleaseEntry::Verified(Arc::clone(&metadata)),
-        );
+        *entry = Some(CachedActiveReleaseEntry::Verified(Arc::clone(&metadata)));
         Ok((generation, metadata))
     }
 
