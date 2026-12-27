@@ -592,6 +592,84 @@ fn flash_on_fires_the_torch_during_the_capture_and_puts_it_out_after() {
     }
 }
 
+/// Row 1820: a failed LED write must never be swallowed silently; the person is told in one plain sentence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flash_led_write_error_tells_the_person_the_flash_did_not_fire() {
+    use super::camera::CameraController;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::panel::Panels;
+    use crate::error::DaemonError;
+    use std::sync::Arc;
+
+    let temp = TestTempDir::new("camera-flash-write-error");
+    let led = temp.path().join("white-flash-brightness");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _) = fake_camera_tools(temp.path(), &led);
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_quirks(reference_pack_quirks())
+    .with_flash_leds(vec![led.clone()]);
+    let controller = Arc::new(CameraController::with_backend(
+        Arc::new(backend),
+        temp.path().join("camera.json"),
+        temp.path().join("Pictures/Camera"),
+    ));
+    let panels = Panels::new();
+
+    // Prime camera discovery while the LED is writable so Flash On can be saved, then make writing fail
+    // reliably even as root (replacing the brightness file with a directory yields EISDIR).
+    let set_on: CameraCommand =
+        serde_json::from_value(serde_json::json!({"action": "set_settings", "flash": "on"}))
+            .unwrap();
+    controller.run(set_on, "ui", &panels).await.unwrap();
+
+    std::fs::remove_file(&led).unwrap();
+    std::fs::create_dir(&led).unwrap();
+
+    let capture: CameraCommand =
+        serde_json::from_value(serde_json::json!({"action": "capture_photo"})).unwrap();
+    let err = controller
+        .run(capture, "ui", &panels)
+        .await
+        .expect_err("capture_photo must fail clearly when the flash LED write is refused");
+    match err {
+        DaemonError::MachineRequest { code, message } => {
+            assert_eq!(code, "camera_flash_failed");
+            assert_eq!(
+                message, "The camera flash did not fire.",
+                "person must be told in one plain sentence that the flash did not fire"
+            );
+        }
+        other => panic!("expected camera_flash_failed MachineRequest, got {other:?}"),
+    }
+
+    let set_torch: CameraCommand =
+        serde_json::from_value(serde_json::json!({"action": "set_settings", "flash": "torch"}))
+            .unwrap();
+    let torch_err = controller
+        .run(set_torch, "ui", &panels)
+        .await
+        .expect_err("torch mode must fail clearly when the flash LED write is refused");
+    match torch_err {
+        DaemonError::MachineRequest { code, message } => {
+            assert_eq!(code, "camera_flash_failed");
+            assert_eq!(message, "The camera flash did not fire.");
+        }
+        other => panic!("expected camera_flash_failed MachineRequest, got {other:?}"),
+    }
+
+    // Failed torch enable must roll back the persisted flash setting rather than leaving it on Torch.
+    let status: CameraCommand =
+        serde_json::from_value(serde_json::json!({"action": "status"})).unwrap();
+    match controller.run(status, "ui", &panels).await.unwrap() {
+        CameraResult::State { state } => assert_eq!(state.settings.flash, CameraFlashMode::On),
+        other => panic!("expected CameraResult::State, got {other:?}"),
+    }
+}
+
 /// The whole way of the Camera App: its button saves the flash mode, its shutter names none, and the viewfinder is open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flash_mode_saved_by_the_app_lights_the_led_for_a_photo_taken_from_the_open_viewfinder() {
