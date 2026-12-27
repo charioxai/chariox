@@ -205,6 +205,13 @@ export const phoneFilesStyles = `
   .terminal-os .files-toolbar { padding-inline: var(--density-pad-inline) 0; scroll-padding-inline-end: calc(var(--density-gap) * 2); }
   .terminal-os .files-toolbar::after { content: ""; flex: 0 0 calc(var(--density-gap) * 2); }
   .terminal-os .files-toolbar :is(button, .button-secondary, .workflow-settings-button, .button-inverted, .files-sync-pill), .terminal-os .files-path button { min-width: var(--touch-target); min-height: var(--touch-target); height: auto; }
+  .terminal-os .files-trashed { align-items: center; flex-wrap: wrap; }
+  .terminal-os .files-trashed [data-files-undo].button-ghost.button-compact.button-compact { height: auto; min-width: var(--touch-target); min-height: var(--touch-target); box-sizing: border-box; }
+  .terminal-os .files-sync-panel .files-sync-conflict-name,
+  .terminal-os .files-sync-panel .files-sync-list-item,
+  .terminal-os .files-sync-panel .files-sync-field :is(input, select) { height: auto; min-height: var(--touch-target); box-sizing: border-box; }
+  .terminal-os .files-sync-panel :is(.files-sync-conflict-actions, .files-sync-actions) :is(button.button-secondary.button-compact.button-compact, button.button-inverted.button-compact.button-compact, button.button-ghost.button-compact.button-compact),
+  .terminal-os .files-transfers :is(button.button-secondary.button-compact.button-compact, .workflow-settings-button) { height: auto; min-height: var(--touch-target); box-sizing: border-box; }
   .terminal-os .shell .files-panel[data-files-sheet="content"], .terminal-os .shell .files-panel[data-files-sheet="content"][data-phone-sheet] { position: fixed; inset: auto calc(var(--px) * -1) 0 !important; width: calc(100% + var(--px) * 2) !important; max-width: none; height: auto; max-height: 75dvh !important; margin: 0; padding-top: 0; padding-bottom: max(var(--density-gap), env(safe-area-inset-bottom)); border: var(--rule); border-bottom-color: transparent !important; border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0; }
 }
 `
