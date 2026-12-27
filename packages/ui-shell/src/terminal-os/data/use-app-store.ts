@@ -430,9 +430,11 @@ export function useAppStore(
     : null
   const detail: StoreAppDetail | null = rawDetail && rawDetail.appId === selectedAppId ? rawDetail : null
 
-  const loading = kernelId !== null && loadingCatalogFor === kernelId
-  const detailLoading = kernelId !== null && selectedAppId !== null && loadingDetailKey === detailKey(kernelId, selectedAppId)
   const error = readErrorByScope && readErrorByScope.scope === currentScope ? readErrorByScope.message : null
+  // On a cold open with no remembered catalog/detail yet, report loading on frame 1 before useEffect starts the fetch,
+  // so Store never flashes "No matching Apps found." or "App not found." ahead of "Loading Store…" (row 1600).
+  const loading = kernelId !== null && (loadingCatalogFor === kernelId || (activeCatalog === null && error === null))
+  const detailLoading = kernelId !== null && selectedAppId !== null && (loadingDetailKey === detailKey(kernelId, selectedAppId) || (detail === null && error === null))
   const actionError: StoreActionError | null = actionErrorByScope && actionErrorByScope.scope === currentScope
     ? { appId: actionErrorByScope.appId, message: actionErrorByScope.message }
     : null

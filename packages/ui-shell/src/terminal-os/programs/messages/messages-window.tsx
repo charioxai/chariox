@@ -117,6 +117,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
     activeThread,
     messages,
     contacts,
+    loadingThreads,
     loadingMessages,
     error,
     selectedThreadId,
@@ -495,9 +496,15 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
         {showSidebar ? (
           <aside className="messages-sidebar" aria-label="Message threads" data-messages-thread-list>
             {threads.length === 0 ? (
-              <div className="messages-empty" data-messages-empty>
-                No conversations yet. Tap New to send a text message.
-              </div>
+              loadingThreads || (client && !threadsLoaded) ? (
+                <div key="loading" className="messages-empty">
+                  Loading conversations…
+                </div>
+              ) : (
+                <div key="empty" className="messages-empty" data-messages-empty>
+                  No conversations yet. Tap New to send a text message.
+                </div>
+              )
             ) : (
               threads.map(thread => (
                 <OpenArea

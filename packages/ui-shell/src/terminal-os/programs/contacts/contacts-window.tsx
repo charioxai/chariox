@@ -34,7 +34,7 @@ export const ContactsWindow = memo(function ContactsWindow({
   const openPhone = useContext(OpenPhoneContext)
   const openMessages = useContext(OpenMessagesContext)
 
-  if (!data.client && !data.unavailable && data.contacts.length === 0) {
+  if (!data.client && !data.loading && !data.unavailable && data.contacts.length === 0) {
     return (
       <div className="contacts-window" data-contacts-window>
         <PlaceholderView

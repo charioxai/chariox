@@ -32,18 +32,19 @@ function listUnavailableText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function pickConnectedContactsKernel(initial: KernelId | null, kernels: readonly OutlineKernel[]): KernelId | null {
+  const preferred = initial ? kernels.find(k => k.id === initial) : undefined
+  const target = preferred ?? kernels.find(k => k.connectivity.state === "connected") ?? kernels[0] ?? null
+  return target && target.connectivity.state === "connected" ? target.id : null
+}
+
 export function useContactsClient(
   navigator: Pick<Navigator, "openViewLink"> | undefined,
   initial: KernelId | null,
   kernels: readonly OutlineKernel[],
   injected?: KernelContactsClient,
 ): KernelContactsClient | null {
-  const target = useMemo(() => {
-    const preferred = initial ? kernels.find(k => k.id === initial) : undefined
-    return preferred ?? kernels.find(k => k.connectivity.state === "connected") ?? kernels[0] ?? null
-  }, [initial, kernels])
-
-  const connectedId = target && target.connectivity.state === "connected" ? target.id : null
+  const connectedId = useMemo(() => pickConnectedContactsKernel(initial, kernels), [initial, kernels])
   const [managed, setManaged] = useState<KernelContactsClient | null>(null)
 
   useEffect(() => {
@@ -95,7 +96,8 @@ export function useContactsData(
 ): ContactsDataState {
   const connected = useContactsClient(navigator, initial, kernels, injected)
   const store = useOptionalDataStore()
-  const kernelId = connected?.kernelId ?? initial
+  const connectedTargetId = useMemo(() => pickConnectedContactsKernel(initial, kernels), [initial, kernels])
+  const kernelId = connected?.kernelId ?? connectedTargetId ?? initial
   const outdated = kernels.some(kernel => kernel.id === kernelId && contactsNeedUpdate(kernel))
   const client = outdated ? null : connected
   const remembered = useOptionalResource(contactsListResource, kernelId, undefined)
@@ -238,12 +240,19 @@ export function useContactsData(
     }
   }, [client, publish, refresh])
 
+  // On a cold open with a connected kernel and no remembered list yet, report loading on frame 1 before
+  // useContactsClient + refresh effects run so Contacts never flashes "No contacts yet." (row 1600).
+  const expectingInitialRead = Boolean((injected || (navigator?.openViewLink && connectedTargetId)) && !outdated)
+    && remembered.state !== "data"
+    && reads === 0
+    && failure === null
+
   return {
     client,
     kernelId: kernelId ?? null,
     contacts,
     reads,
-    loading,
+    loading: loading || expectingInitialRead,
     unavailable: outdated ? "Update Chariox on this machine to see your contacts here." : failure,
     book,
     photos,

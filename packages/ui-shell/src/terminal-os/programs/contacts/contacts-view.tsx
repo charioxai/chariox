@@ -660,15 +660,15 @@ const ContactsScreens = memo(function ContactsScreens({
           ) : null}
 
           {data.unavailable && data.contacts.length === 0 ? (
-            <div className="contacts-empty-box" data-phone-contacts-unavailable>
+            <div key="unavailable" className="contacts-empty-box" data-phone-contacts-unavailable>
               <p>{data.unavailable}</p>
             </div>
           ) : data.loading && data.contacts.length === 0 ? (
-            <div className="contacts-empty-box">
+            <div key="loading" className="contacts-empty-box">
               <p>Loading contacts…</p>
             </div>
           ) : grouped.sections.length === 0 ? (
-            <div className="contacts-empty-box" data-phone-contacts-empty>
+            <div key="empty" className="contacts-empty-box" data-phone-contacts-empty>
               <p>{isSearching ? "No matching contacts." : "No contacts yet."}</p>
               {!isSearching && data.client ? (
                 <button
@@ -682,7 +682,7 @@ const ContactsScreens = memo(function ContactsScreens({
               ) : null}
             </div>
           ) : (
-            <div role="list" aria-label="Contacts">
+            <div key="list" role="list" aria-label="Contacts">
               {grouped.sections.map(section => (
                 <section
                   key={section.letter}

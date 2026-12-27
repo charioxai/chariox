@@ -767,7 +767,8 @@ ${contactAvatarStyles}
   .terminal-os .contacts-row {
     min-height: calc(var(--px) * 60);
     content-visibility: auto;
-    contain-intrinsic-size: auto calc(var(--px) * 60);
+    /* contain-intrinsic-size measures content-box; subtract 9px top + 9px bottom padding so rows stay 60px border-box without a -18px jump on reveal (row 1600). */
+    contain-intrinsic-size: auto calc(var(--px) * 42);
     contain: layout style;
   }
   .terminal-os .contacts-window {

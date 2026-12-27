@@ -446,3 +446,32 @@ test("row 1968: a text locked with the Vault says so, and a text on the screen s
     cleanup()
   }
 })
+
+test("row 1600: Messages shows Loading conversations… while initial threads load instead of flashing No conversations yet.", async () => {
+  const { rootEl, root, cleanup } = setupDom()
+  let resolveThreads!: (value: { threads: readonly never[]; unread_count: number }) => void
+  const pendingThreads = new Promise<{ threads: readonly never[]; unread_count: number }>(resolve => { resolveThreads = resolve })
+  const client = {
+    kernelId: "phone-1",
+    status: async () => ({ sms_capable: true, unread_count: 0, threads_revision: 1, rules: { default_rule: { mode: "off", instruction: "" }, contact_rules: [] } }),
+    listThreads: () => pendingThreads,
+    getThread: async () => ({ thread: null, messages: [] }),
+    listContacts: async () => [],
+  } as never
+  const navigator = { watchKernelResource: () => () => {} } as never
+  try {
+    await act(async () => root.render(
+      <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+        <MessagesWindow navigator={navigator} client={client} initial={"phone-1" as KernelId} kernels={[phoneKernel]} />
+      </DataProvider>,
+    ))
+    assert.ok(rootEl.textContent?.includes("Loading conversations…"), "pending thread list shows Loading conversations…")
+    assert.equal(rootEl.querySelector("[data-messages-empty]"), null, "must not flash No conversations yet while threads are loading")
+
+    await act(async () => { resolveThreads({ threads: [], unread_count: 0 }); await pendingThreads })
+    await act(async () => {})
+    assert.ok(rootEl.querySelector("[data-messages-empty]"), "settled empty list shows No conversations yet")
+  } finally {
+    cleanup()
+  }
+})

@@ -182,3 +182,16 @@ test("a refused slice removal keeps the row and explains why", async t => {
   assert.doesNotMatch(view.notices[0]!, /It’s back to/)
   assert.ok(view.dom.window.document.querySelector("[data-slice-row='slice-1']"))
 })
+
+test("row 1600: SlicesWindow injects its stylesheet into document.head instead of rendering an inline <style> tag", async t => {
+  const view = await openWindow(t, { slice: slice({ status: "running" }), start: async () => ({}) })
+  assert.ok(
+    view.dom.window.document.head.querySelector('style[data-chariox-sheet="slices-window"]'),
+    "slices-window stylesheet must be managed in document.head via useHeadStyle",
+  )
+  assert.equal(
+    view.dom.window.document.querySelectorAll("[data-slices-window] style").length,
+    0,
+    "SlicesWindow must not render an inline <style> element inside its window DOM",
+  )
+})

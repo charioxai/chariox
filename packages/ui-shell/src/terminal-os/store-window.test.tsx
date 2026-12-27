@@ -1488,3 +1488,56 @@ test("row 1469: Store defaults to an online Store-enabled machine instead of an 
   assert.equal(shell.doc.querySelector("[data-store-machine-picker]")?.textContent?.trim(), "Studio")
   assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.todo']"), "catalog from Studio rendered cleanly")
 })
+
+test("row 1600: Store shows Loading Store… on frame 1 without flashing No matching Apps found. and swaps loading/grid cleanly", async t => {
+  const shell = await mount(t, {})
+  const orig = shell.kernel.send.bind(shell.kernel)
+  let holdCatalog = false
+  let resolveList!: (value: unknown) => void
+  const listPending = new Promise(resolve => { resolveList = resolve })
+  shell.kernel.send = async <T,>(request: Parameters<typeof orig>[0]): Promise<T> => {
+    if ("Store" in request && (request.Store as { action?: string }).action === "list") {
+      if (holdCatalog) return listPending as Promise<T>
+      return { Store: { result: { kind: "listed", store_url: "https://registry.example.test", apps: [] } } } as T
+    }
+    return orig<T>(request)
+  }
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await settle()
+  holdCatalog = true
+
+  // Observe every DOM commit while Store opens cold so a pre-effect Frame-1 flash of "No matching Apps found." is caught.
+  const seenTexts: string[] = []
+  const observer = new shell.doc.defaultView!.MutationObserver(() => {
+    const empty = shell.doc.querySelector("[data-store-window] .store-empty")
+    if (empty?.textContent) seenTexts.push(empty.textContent.trim())
+  })
+  observer.observe(shell.doc.body, { childList: true, subtree: true, characterData: true })
+  t.after(() => observer.disconnect())
+
+  await shell.click("[data-desktop-builtin='store']")
+  const loadingBox = shell.doc.querySelector("[data-store-window] .store-empty")
+  assert.ok(loadingBox?.textContent?.includes("Loading Store…"), "pending cold open shows Loading Store…")
+  assert.equal(seenTexts.some(text => text.includes("No matching Apps found.")), false, `Store flashed false empty text: ${JSON.stringify(seenTexts)}`)
+
+  resolveList({
+    Store: {
+      result: {
+        kind: "listed",
+        store_url: "https://registry.example.test",
+        generated_at_ms: 1,
+        expires_at_ms: 2,
+        publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+        apps: [{
+          app_id: "com.chariox.mail", display_name: "Mail", summary: "Email", category: "Communication",
+          version: "1.0.0", publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+          runtime_engine: "node", icon_data_url: null, status: "not_installed",
+        }],
+      },
+    },
+  })
+  await settle()
+  const grid = shell.doc.querySelector("[data-store-grid]")
+  assert.ok(grid, "store grid rendered once catalog arrived")
+  assert.notEqual(grid, loadingBox, "store grid must be a distinct DOM element from the loading placeholder")
+})

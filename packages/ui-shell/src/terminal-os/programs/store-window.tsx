@@ -303,22 +303,22 @@ export const StoreWindow = memo(function StoreWindow({
             </div>
 
             {error && apps.length === 0 && !notConfigured ? (
-              <div className="store-empty">
+              <div key="error" className="store-empty">
                 <p role="alert" data-store-error>{error}</p>
                 <ActionButton kind="secondary" onClick={retry}>Retry</ActionButton>
               </div>
             ) : notConfigured ? (
-              <div className="store-empty" data-store-not-configured>
+              <div key="not-configured" className="store-empty" data-store-not-configured>
                 <p>{notConfigured}</p>
               </div>
             ) : loading && apps.length === 0 ? (
-              <div className="store-empty"><p>Loading Store…</p></div>
+              <div key="loading" className="store-empty"><p>Loading Store…</p></div>
             ) : visibleApps.length === 0 ? (
-              <div className="store-empty" data-store-empty>
+              <div key="empty" className="store-empty" data-store-empty>
                 <p>{filter === "installed" ? `No Store Apps installed on ${targetKernel.name} yet.` : "No matching Apps found."}</p>
               </div>
             ) : (
-              <div className="store-grid" data-store-grid>
+              <div key="grid" className="store-grid" data-store-grid>
                 {visibleApps.map(app => {
                   const busy = activeBusyFor(app.appId)
                   return (

@@ -358,3 +358,50 @@ test("Row 2250: the whole menu of Contacts stays inside the window, whichever si
   }
   assert.deepEqual(outside, [])
 })
+
+test("row 1600: Contacts shows Loading contacts… on frame 1 without flashing No contacts yet. and swaps empty/list cleanly", async t => {
+  const { renderToStaticMarkup } = await import("react-dom/server")
+  const kernels = [machine(1052)]
+  const pendingNavigator = {
+    openViewLink: () => ({ send: () => new Promise(() => {}), close: async () => {} }),
+    watchKernelResource: () => () => {},
+  } as unknown as Pick<Navigator, "openViewLink" | "watchKernelResource">
+
+  // Frame 1 (before useContactsClient + refresh effects run) must show Loading contacts…, never "No contacts yet."
+  const frame1Html = renderToStaticMarkup(
+    <DataProvider store={createDataStore({ principal: "person", persistence: null })}>
+      <ContactsWindow navigator={pendingNavigator} initial={kernels[0]!.id} kernels={kernels} />
+    </DataProvider>,
+  )
+  assert.match(frame1Html, /Loading contacts…/)
+  assert.doesNotMatch(frame1Html, /No contacts yet\./)
+  assert.doesNotMatch(frame1Html, /data-phone-contacts-empty/)
+
+  // Live transition from loading -> populated list must use a distinct DOM node rather than mutating .contacts-empty-box.
+  let releaseList!: () => void
+  const gate = new Promise<void>(resolve => { releaseList = resolve })
+  const fake = new FakeContacts([madeUpContact("c1", "Ana Silva", { is_me: true, favorite: true })])
+  const origList = fake.list.bind(fake)
+  fake.list = async offset => { await gate; return origList(offset) }
+  const gatedClient: KernelContactsClient = fake
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => { act(() => root.unmount()); host.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={createDataStore({ principal: "person", persistence: null })}>
+        <ContactsWindow navigator={pendingNavigator} client={gatedClient} initial={kernels[0]!.id} kernels={kernels} />
+      </DataProvider>,
+    )
+  })
+  const loadingBox = host.querySelector(".contacts-empty-box")
+  assert.ok(loadingBox?.textContent?.includes("Loading contacts…"), "pending cold open shows Loading contacts…")
+  assert.equal(host.querySelector("[data-phone-contacts-empty]"), null, "no false empty state while loading")
+
+  releaseList()
+  await settle()
+  const listEl = host.querySelector('[role="list"][aria-label="Contacts"]')
+  assert.ok(listEl, "contacts list rendered once read completed")
+  assert.notEqual(listEl, loadingBox, "contacts list must be a distinct DOM element from the loading placeholder")
+})
