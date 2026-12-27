@@ -193,6 +193,40 @@ test("on a phone a row opens as its own page, and the Images tab closes it", asy
   assert.deepEqual(pages(), [])
 })
 
+test("on a phone a machine row shows status, kind, update note and disclosure chevron", async t => {
+  const media = window.matchMedia
+  Object.assign(window, { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
+  t.after(() => { Object.assign(window, { matchMedia: media }) })
+  const studioNode: MachineNode = {
+    id: "node:m-studio-status",
+    kind: "machine",
+    label: "studio-box",
+    state: "Connected",
+    connectivity: { state: "connected", protocol: null },
+    rows: [],
+    children: [{ id: "k-studio-status", kind: "kernel", label: "studio-box", state: "Connected", connectivity: { state: "connected", protocol: null }, kernelId: "k-studio-status" as never, screenNeedsUpdate: true, rows: [], children: [] }],
+  }
+  const studioRow = { id: "m-studio-status", name: "studio-box", node: studioNode, actions: [] } as unknown as MachineRow
+  const view = await show(t, <MachineTree rows={[studioRow]} machines={[studioNode]} offline={[]} kernels={{ order: [], byId: {} } as unknown as KernelsState}
+    navigator={{} as Navigator} busy={new Set()} onAction={() => {}} onRemove={() => {}} onRemoveKernel={() => {}} notify={() => {}}/>)
+  const row = view.host.querySelector<HTMLTableRowElement>('tr[data-machine-id="m-studio-status"]')!
+  const button = row.querySelector<HTMLButtonElement>("[data-phone-machine-open]")!
+  assert.ok(button, "phone machine button renders")
+  assert.equal(button.querySelector(".phone-machine-row-name")?.textContent, "studio-box")
+  assert.equal(button.querySelector(".phone-machine-row-detail")?.textContent, "Own")
+  assert.match(button.querySelector(".phone-machine-row-state")?.textContent ?? "", /Connected/)
+  assert.ok(button.querySelector('[data-kernel-status="connected"]'), "status dot renders inside phone machine row")
+  assert.ok(button.querySelector('[data-screen-needs-update="k-studio-status"]'), "screen update note renders inside phone machine row")
+  assert.ok(button.querySelector(":scope > .icon"), "trailing chevron renders on phone machine row")
+  // State is moved into the visible phone button rather than duplicated in the hidden second table cell.
+  assert.equal(row.querySelectorAll('[data-kernel-status="connected"]').length, 1)
+  // Opening the detail overlay renders child drill-down buttons with chevron cues too.
+  await act(async () => button.click())
+  const childBtn = document.querySelector<HTMLButtonElement>(".phone-machine-detail .phone-service-row")
+  assert.ok(childBtn, "detail overlay child uses phone-service-row")
+  assert.ok(childBtn.querySelector(":scope > .icon"), "detail overlay child renders chevron")
+})
+
 test("a tab that waits for a question says so, and no window at all is not applicable", async t => {
   const machines = await show(t, <Window asks/>)
   assert.equal(code(await machines.view({ tab: "machines" })), "tab_not_shown")
