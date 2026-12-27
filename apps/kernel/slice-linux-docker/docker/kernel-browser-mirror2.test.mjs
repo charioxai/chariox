@@ -9034,3 +9034,206 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('Row 1106: tiles() captures closed_shadow and elementPixels at viewer density (DPR2 on DPR1 host)', async () => {
+  const { encodePng, decodePng } = await import('./kernel-browser-pixels.mjs');
+  const size = { width: 768, height: 842 };
+  const boxes = [
+    { id: 'n10', box: [61, 354, 312, 234] },
+    { id: 'n11', box: [0, 0, 0, 0], ink: [69, 619, 630, 201] },
+  ];
+  const evalCalls = [], shots = [];
+  const host = {
+    pageSize: () => size,
+    scales: new Map([['tab', 1]]),
+    protection: { targets: [], values: [], unknown: false },
+    browser: { fillTargets: new Map() },
+    async screenshot(_tab, clip) {
+      shots.push(clip);
+      const pw = Math.round(clip.width * clip.scale), ph = Math.round(clip.height * clip.scale);
+      const pixels = Buffer.alloc(pw * ph * 4);
+      for (let i = 0; i < pixels.length; i += 4) { pixels[i] = 18; pixels[i + 1] = 52; pixels[i + 2] = 86; pixels[i + 3] = 255; }
+      return { data_base64: encodePng(pw, ph, pixels) };
+    },
+  };
+  const mirror = new Mirror2({ host });
+  mirror.opaqueBoxes = async () => boxes;
+  mirror.evaluate = async (_world, expr) => {
+    evalCalls.push(expr);
+    if (expr.includes('elementPixels("n10"')) return { x: 0, y: 0, width: 312, height: 234, data_base64: 'AAAA', opaque: true };
+    if (expr.includes('coveredBy')) return {};
+    return null;
+  };
+  const stream = { frames: new Map(), density: 2 };
+  const tiles = await mirror.tiles({ ref: 'm' }, { tab_id: 'tab' }, stream, true, true);
+  assert.ok(evalCalls.some(e => e.includes('elementPixels("n10",2,')), `elementPixels must request viewer density 2, got ${JSON.stringify(evalCalls)}`);
+  assert.deepEqual(shots, [{ x: 69, y: 619, width: 630, height: 201, scale: 2 }], 'screenshot clip must stay in viewport coords with viewer clip.scale=2');
+  const closedTile = tiles.find(t => t.node_id === 'n11');
+  assert.ok(closedTile, 'closed_shadow tile must be emitted');
+  assert.deepEqual([closedTile.x, closedTile.y, closedTile.width, closedTile.height], [69, 619, 630, 201], 'CSS placement must stay in host-relative CSS coordinates');
+  const decoded = decodePng(closedTile.data_base64, 2);
+  assert.deepEqual([decoded.width, decoded.height], [1260, 402], 'closed_shadow still must carry full 2x physical pixels');
+});
+
+test('Row 1106: tiles() stays on page density when Vault-protected and aborts on mid-capture Vault fill race', async () => {
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const size = { width: 768, height: 842 };
+  const boxes = [{ id: 'n11', box: [0, 0, 0, 0], ink: [40, 100, 200, 100] }];
+
+  // 1) Vault-protected page keeps page-density scale=1 so captureProtectedPage masks stay on the page-density path.
+  {
+    const shots = [];
+    const host = {
+      pageSize: () => size, scales: new Map([['tab', 1]]),
+      protection: { targets: [{ kind: 'browser', target_id: 'T' }], values: ['secret'], unknown: false },
+      browser: { fillTargets: new Map() },
+      async screenshot(_tab, clip) {
+        shots.push(clip);
+        return { data_base64: encodePng(clip.width, clip.height, Buffer.alloc(clip.width * clip.height * 4, 255)) };
+      },
+    };
+    const mirror = new Mirror2({ host });
+    mirror.opaqueBoxes = async () => boxes;
+    mirror.evaluate = async () => null;
+    const stream = { frames: new Map(), density: 2 };
+    const tiles = await mirror.tiles({ ref: 'm' }, { tab_id: 'tab' }, stream, false, true);
+    assert.deepEqual(shots, [{ x: 40, y: 100, width: 200, height: 100, scale: 1 }], 'Vault-protected page must keep page-density clip');
+    assert.equal(tiles.length, 1);
+  }
+
+  // 2) Mid-capture Vault fill race refuses to emit scaled pixels and schedules retry.
+  {
+    const fillTargets = new Map();
+    const host = {
+      pageSize: () => size, scales: new Map([['tab', 1]]),
+      protection: { targets: [], values: [], unknown: false },
+      browser: { fillTargets },
+      async screenshot(_tab, clip) {
+        fillTargets.set('f1', { target_id: 'T' });
+        const pw = Math.round(clip.width * clip.scale), ph = Math.round(clip.height * clip.scale);
+        return { data_base64: encodePng(pw, ph, Buffer.alloc(pw * ph * 4, 255)) };
+      },
+    };
+    const mirror = new Mirror2({ host });
+    mirror.opaqueBoxes = async () => boxes;
+    mirror.evaluate = async () => null;
+    const stream = { frames: new Map(), density: 2 };
+    const tiles = await mirror.tiles({ ref: 'm' }, { tab_id: 'tab' }, stream, false, true);
+    assert.equal(tiles.length, 0, 'mid-capture Vault fill must abort scaled tile emission');
+    assert.equal(stream.tilesPending, true);
+    assert.equal(stream.tilesAt, 0);
+  }
+});
+
+test('Row 1106: tiles() splits multiple 2x screenshot tiles across <=512 KB packets instead of halving them', async () => {
+  const { encodePng, decodePng } = await import('./kernel-browser-pixels.mjs');
+  const size = { width: 768, height: 842 };
+  // Three non-overlapping opaque regions whose individual 2x noisy PNGs each fit <= 512 KB (~220-320 KB)
+  // while their combined 2x size (~750 KB) exceeds STILL_PACKET_BYTES (512 KB).
+  const boxes = [
+    { id: 'n1', box: [0, 0, 0, 0], ink: [20, 20, 200, 130] },
+    { id: 'n2', box: [20, 200, 200, 130] },
+    { id: 'n3', box: [300, 200, 200, 130] },
+  ];
+  // Deterministic high-entropy pixels so 480x280 PNG is ~300-400 KB base64 (> 256 KB, <= 512 KB).
+  const makeNoisy = (pw, ph, seed) => {
+    const px = Buffer.alloc(pw * ph * 4);
+    let s = seed >>> 0;
+    for (let i = 0; i < px.length; i += 4) {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      px[i] = s & 255; px[i + 1] = (s >>> 8) & 255; px[i + 2] = (s >>> 16) & 255; px[i + 3] = 255;
+    }
+    return px;
+  };
+  let shotPixels = null;
+  const host = {
+    pageSize: () => size,
+    scales: new Map([['tab', 1]]),
+    protection: { targets: [], values: [], unknown: false },
+    browser: { fillTargets: new Map() },
+    async screenshot(_tab, clip) {
+      const pw = Math.round(clip.width * clip.scale), ph = Math.round(clip.height * clip.scale);
+      if (!shotPixels || shotPixels.pw !== pw || shotPixels.ph !== ph) {
+        shotPixels = { pw, ph, b64: encodePng(pw, ph, makeNoisy(pw, ph, 0x12345678)) };
+      }
+      return { data_base64: shotPixels.b64 };
+    },
+  };
+  const mirror = new Mirror2({ host });
+  mirror.opaqueBoxes = async () => boxes;
+  mirror.evaluate = async () => null;
+  const stream = { frames: new Map(), density: 2 };
+
+  const seen = new Map();
+  let packets = 0;
+  while (seen.size < 3 && packets < 6) {
+    const out = await mirror.tiles({ ref: 'm' }, { tab_id: 'tab' }, stream, packets === 0, true);
+    packets++;
+    const packetBytes = out.reduce((n, t) => n + t.data_base64.length, 0);
+    assert.ok(packetBytes <= 512 * 1024, `packet ${packets} must stay within STILL_PACKET_BYTES (got ${packetBytes})`);
+    for (const tile of out) seen.set(tile.node_id, tile);
+    if (seen.size < 3) {
+      assert.equal(stream.tilesPending, true, `deferred tiles must schedule immediate next credit after packet ${packets}`);
+      assert.equal(stream.tilesAt, 0, `deferred tiles must clear tilesAt cooldown after packet ${packets}`);
+    }
+  }
+  assert.equal(seen.size, 3, 'all three tiles must arrive across consecutive packets');
+  assert.ok(packets >= 2, `combined tiles must split across multiple <=512 KB packets (took ${packets})`);
+  assert.equal(stream.tilesPending, false, 'tilesPending must clear once all deferred tiles are sent');
+  for (const id of ['n1', 'n2', 'n3']) {
+    const dec = decodePng(seen.get(id).data_base64, 2);
+    assert.deepEqual([dec.width, dec.height], [400, 260], `${id} must keep full 2x physical resolution without halvePixels downscaling`);
+  }
+  // Subsequent quiet refresh with identical pixels must emit 0 tiles and never downgrade cached 2x tiles.
+  const quiet = await mirror.tiles({ ref: 'm' }, { tab_id: 'tab' }, stream, false, true, false, true);
+  assert.equal(quiet.length, 0, 'unchanged cached 2x tiles must not resend or downgrade');
+});
+
+test('Row 1106: tiles() falls back to halving when an animating elementPixels tile starves shots across two packets', async () => {
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const size = { width: 768, height: 842 };
+  const boxes = [
+    { id: 'c1', box: [0, 0, 200, 100] },
+    { id: 's1', box: [0, 0, 0, 0], ink: [20, 140, 200, 130] },
+  ];
+  let frameIdx = 0;
+  const makeNoisy = (pw, ph, seed) => {
+    const px = Buffer.alloc(pw * ph * 4);
+    let s = seed >>> 0;
+    for (let i = 0; i < px.length; i += 4) {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      px[i] = s & 255; px[i + 1] = (s >>> 8) & 255; px[i + 2] = (s >>> 16) & 255; px[i + 3] = 255;
+    }
+    return px;
+  };
+  let shotB64 = null;
+  const host = {
+    pageSize: () => size,
+    scales: new Map([['tab', 1]]),
+    protection: { targets: [], values: [], unknown: false },
+    browser: { fillTargets: new Map() },
+    async screenshot(_tab, clip) {
+      const pw = Math.round(clip.width * clip.scale), ph = Math.round(clip.height * clip.scale);
+      shotB64 ??= encodePng(pw, ph, makeNoisy(pw, ph, 0x87654321));
+      return { data_base64: shotB64 };
+    },
+  };
+  const mirror = new Mirror2({ host });
+  mirror.opaqueBoxes = async () => boxes;
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.includes('elementPixels("c1"')) {
+      frameIdx++;
+      // Consumes 380 KB every packet so remaining budget (~144 KB) cannot fit s1's ~350 KB 2x PNG.
+      return { x: 0, y: 0, width: 200, height: 100, data_base64: String(frameIdx).repeat(380 * 1024), opaque: true };
+    }
+    if (expr.includes('coveredBy')) return {};
+    return null;
+  };
+  const stream = { frames: new Map(), density: 2 };
+  const p1 = await mirror.tiles({ ref: 'm' }, { tab_id: 'tab' }, stream, true, true);
+  assert.deepEqual(p1.map(t => t.node_id), ['c1'], 'packet 1 defers s1 once instead of halving immediately');
+  assert.equal(stream.tilesPending, true);
+  const p2 = await mirror.tiles({ ref: 'm' }, { tab_id: 'tab' }, stream, false, true);
+  assert.ok(p2.some(t => t.node_id === 's1'), 'packet 2 halves s1 against remaining budget instead of starving forever');
+  assert.ok(p2.reduce((n, t) => n + t.data_base64.length, 0) <= 512 * 1024, 'packet 2 stays within STILL_PACKET_BYTES');
+});
