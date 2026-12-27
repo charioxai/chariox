@@ -161,6 +161,10 @@ pub async fn peer_follow_membership(
         .and_then(|directory| directory.fresh_membership))
 }
 
+/// One presence heartbeat.
+const KEPT: std::time::Duration =
+    std::time::Duration::from_millis(crate::config::DEFAULT_RELAY_HEARTBEAT_MS);
+
 enum DirectoryUse<'a> {
     PeerFollow,
     Inventory,
@@ -178,10 +182,13 @@ async fn read_directory(
     }
     let shared = cache::shared(profile);
     let mut cache = shared.lock().await;
+    let now = tokio::time::Instant::now();
+    let routes = matches!(usage, DirectoryUse::Routing | DirectoryUse::Find(_))
+        && cache.routes_until.is_some_and(|until| until > now);
     let kept = cache
         .directory
         .as_ref()
-        .filter(|(until, _)| *until > tokio::time::Instant::now())
+        .filter(|(until, _)| *until > now || routes)
         .map(|(_, directory)| directory.clone());
     if let Some(mut answer) = kept {
         let current = match usage {
@@ -208,6 +215,7 @@ async fn read_directory(
                 {
                     return Err(error);
                 }
+                cache.routes_until = Some(tokio::time::Instant::now() + KEPT);
                 // A transient outage may use the last answer for routing, never as removal evidence.
                 return cache
                     .directory
@@ -237,8 +245,7 @@ async fn read_directory(
         fresh_membership: None,
     };
     // Cloud gives the directory no expiry. Resample after one presence heartbeat.
-    let until = tokio::time::Instant::now()
-        + std::time::Duration::from_millis(crate::config::DEFAULT_RELAY_HEARTBEAT_MS);
+    let until = tokio::time::Instant::now() + KEPT;
     cache.answered(until, visible.clone());
     cache.pending_membership = Some(DirectoryMembership {
         linked,

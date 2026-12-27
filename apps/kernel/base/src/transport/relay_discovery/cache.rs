@@ -65,6 +65,9 @@ pub(super) struct Discovery {
     pub directory: Option<(Instant, VisibleDirectory)>,
     pub pending_membership: Option<DirectoryMembership>,
     asked_at: Option<Instant>,
+    /// After a failed question the last list still routes until then, so that it is not asked
+    /// again with every look.
+    pub routes_until: Option<Instant>,
     /// Extra questions asked for a kernel or machine Cloud does not list online, and since when.
     missing: BTreeMap<String, (Instant, u8)>,
     grants: BTreeMap<Grant, (i64, String)>,
@@ -111,6 +114,7 @@ impl Discovery {
     pub fn answered(&mut self, until: Instant, directory: VisibleDirectory) {
         self.missing.retain(|wanted, _| !directory.holds(wanted));
         self.directory = Some((until, directory));
+        self.routes_until = None;
     }
 
     pub fn admit(&self) -> Result<(), DaemonError> {

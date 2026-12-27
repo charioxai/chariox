@@ -127,6 +127,7 @@ impl RemoteWorkerRoute {
                 Err(_) => {}
             }
         }
+        let mut grants = crate::runtime::cloud_api_client::SearchGrants::new();
         let mut renewed = None;
         let mut last_error = None;
         for attempt in 0..REMOTE_KERNEL_REF_DISCOVERY_ATTEMPTS {
@@ -156,7 +157,7 @@ impl RemoteWorkerRoute {
                         .await;
                         if expected_slice_worker.is_none() {
                             renewed = self
-                                .renewed_discovery(kernel_ref, relay_config)
+                                .renewed_discovery(&mut grants, kernel_ref, relay_config)
                                 .await
                                 .or(renewed);
                         }
@@ -182,6 +183,7 @@ impl RemoteWorkerRoute {
     /// the search is only found with a newer grant.
     async fn renewed_discovery(
         &self,
+        grants: &mut crate::runtime::cloud_api_client::SearchGrants,
         kernel_ref: &str,
         relay_config: &DaemonConfig,
     ) -> Option<DaemonConfig> {
@@ -192,13 +194,7 @@ impl RemoteWorkerRoute {
         {
             return None;
         }
-        crate::runtime::cloud_api_client::relay_metadata_discovery_config_to_find(
-            &self.config,
-            kernel_ref,
-            Duration::ZERO,
-        )
-        .await
-        .ok()
+        grants.renew(&self.config, kernel_ref).await
     }
 
     pub fn kernel_ref_not_available(

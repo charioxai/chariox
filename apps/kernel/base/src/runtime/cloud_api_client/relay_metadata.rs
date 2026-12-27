@@ -45,6 +45,36 @@ pub async fn relay_metadata_discovery_config_to_find(
     relay_metadata_discovery_config(config).await
 }
 
+/// Newer grants for a search that is already running. A Cloud that does not answer may hold the
+/// whole search up for `left` at most; after that it goes on with the grant it has.
+pub struct SearchGrants {
+    left: Duration,
+}
+
+impl SearchGrants {
+    pub fn new() -> Self {
+        Self::within(Duration::from_secs(10))
+    }
+
+    pub fn within(left: Duration) -> Self {
+        Self { left }
+    }
+
+    pub async fn renew(&mut self, config: &DaemonConfig, wanted: &str) -> Option<DaemonConfig> {
+        if self.left.is_zero() {
+            return None;
+        }
+        let asked = tokio::time::Instant::now();
+        let newer = tokio::time::timeout(
+            self.left,
+            relay_metadata_discovery_config_to_find(config, wanted, Duration::ZERO),
+        )
+        .await;
+        self.left = self.left.saturating_sub(asked.elapsed());
+        newer.ok()?.ok()
+    }
+}
+
 // A read of one named target. A hosted slice worker never reports presence to
 // Cloud, so the owner-visible grant above (Cloud-online targets only) cannot see
 // it; its home kernel reads it with the exact-target slice discovery grant, as

@@ -483,6 +483,11 @@ async fn counted_directory(
                     "200 OK",
                     r#"{"accountId":"other","targets":[{"daemonId":"here","machineId":"m","status":"ONLINE"}]}"#,
                 )
+            } else if refuse == "fails-later"
+                && method == "GET"
+                && counters.0.load(Ordering::SeqCst) > 1
+            {
+                ("503 Service Unavailable", "{}")
             } else if refuse == "late" && method == "GET" && counters.0.load(Ordering::SeqCst) > 1 {
                 (
                     "200 OK",
@@ -640,6 +645,52 @@ async fn searches_for_a_machine_that_is_off_ask_cloud_a_bounded_number_of_times(
     tokio::time::advance(Duration::from_millis(1_100)).await;
     assert!(!authorization::lists_online(profile, "two").await.unwrap());
     assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+}
+
+// One search looks again 19 times, about 1.25 s apart. Its first list has run out and Cloud
+// fails now: the last list goes on routing and Cloud is not asked with every look.
+#[tokio::test]
+async fn a_search_does_not_ask_a_failing_cloud_with_every_look() {
+    let (config, reads, _) = counted_directory("fails-later").await;
+    metadata_discovery_config(&config).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let mut grants = crate::runtime::cloud_api_client::SearchGrants::new();
+    for _ in 0..19 {
+        assert!(grants.renew(&config, "two").await.is_some());
+        tokio::time::advance(Duration::from_millis(1_250)).await;
+    }
+    let asked = reads.load(Ordering::SeqCst) - 1;
+    assert!((2..=10).contains(&asked), "{asked} questions in one search");
+}
+
+// Cloud takes the connection and says nothing: all looks of a search together wait once.
+#[tokio::test]
+async fn a_silent_cloud_holds_a_search_up_for_a_bounded_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = hosted_config(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "ws://127.0.0.1:1".into(),
+    );
+    config.cloud_relay.as_mut().unwrap().kernel_credential = Some("silent-enrollment".into());
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let started = std::time::Instant::now();
+    let mut grants =
+        crate::runtime::cloud_api_client::SearchGrants::within(Duration::from_millis(300));
+    for _ in 0..19 {
+        assert!(grants.renew(&config, "two").await.is_none());
+    }
+    let waited = started.elapsed();
+    silent.abort();
+    assert!(
+        waited < Duration::from_secs(2),
+        "the search waited {waited:?}"
+    );
 }
 
 #[tokio::test]
