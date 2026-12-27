@@ -1055,9 +1055,11 @@ impl KernelRuntimeState {
                     .workflow_maybe_start_next_queued_prompt(session.id()),
             );
         }
-        // Workspace claims are process-local, while blocked workflow nodes are durable.  After
-        // a restart the old claim cannot still be held, so retry those nodes explicitly instead
-        // of leaving event-delivery runs parked in `BlockedOnWorkspaceClaim` forever.
+        // Active workflow nodes re-acquired their process-local workspace claims during
+        // `restore_durable_state()` before recovery began. Retrying blocked nodes here unblocks
+        // runs whose former holder finished or ended during recovery, while runs waiting behind
+        // a still-running holder stay in `BlockedOnWorkspaceClaim` and mark that holder contended
+        // so they wake as soon as it ends.
         self.spawn_workflow_prompt_dispatches(self.owned.workflow_retry_blocked_claims());
         summary
     }
@@ -1444,6 +1446,20 @@ impl KernelRuntimeState {
             Ok(())
         })
         .await?;
+
+        let released_claim = match (prompt.workflow_run_id(), prompt.workflow_node_run_id()) {
+            (Some(workflow_run_id), Some(workflow_node_run_id)) => {
+                self.owned.release_workflow_node_workspace_claim(
+                    session_id,
+                    workflow_run_id,
+                    workflow_node_run_id,
+                )
+            }
+            _ => false,
+        };
+        if released_claim {
+            self.spawn_workflow_prompt_dispatches(self.owned.workflow_retry_blocked_claims());
+        }
 
         // The workflow run already exists; only its provider prompt was orphaned.
         // Recover the next provider prompt directly instead of asking the workflow

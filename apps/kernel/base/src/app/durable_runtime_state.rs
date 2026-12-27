@@ -872,6 +872,7 @@ impl DaemonApp {
         if reconciled_runtime_state || repaired_session_focus_count > 0 {
             self.save_durable_state_snapshot()?;
         }
+        self.restore_workflow_workspace_claims_after_restart();
         self.reconcile_restored_slices_after_restart()
     }
 

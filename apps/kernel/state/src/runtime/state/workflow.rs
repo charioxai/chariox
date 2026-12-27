@@ -436,7 +436,11 @@ impl KernelRuntimeOwnedState {
         workflow_run_id: &str,
         workflow_node_run_id: &str,
     ) -> String {
-        format!("workflow-node:{session_id}:{workflow_run_id}:{workflow_node_run_id}")
+        crate::app::workflow_workspace_claims::workflow_node_workspace_claim_id(
+            session_id,
+            workflow_run_id,
+            workflow_node_run_id,
+        )
     }
 
     /// Promote a workflow prompt that was already admitted to the provider queue.

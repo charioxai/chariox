@@ -5040,4 +5040,343 @@ mod tests {
             crate::session::WorkflowRunStatus::Stopped
         );
     }
+
+    // Row 2182 (#1120): a running workflow node's workspace write claim must be restored during
+    // startup BEFORE any blocked/waiting workflow run can retry in the same folder, and once the
+    // running node ends the waiting run starts on its own.
+    #[tokio::test]
+    async fn row_2182_restart_restores_active_workflow_claim_before_retrying_blocked_run() {
+        let fixture = running_workflow_fixture("row2182-blocked-restart").await;
+        let _task = running_step_task(&fixture).await;
+        let _active = admitted_step(&fixture);
+        let second_agent_id = {
+            let mut app = fixture.runtime.app.lock().await;
+            let second_agent = app
+                .spawn_agent(crate::agent::CreateAgentRequest::new(
+                    &fixture.session_id,
+                    "dev-stub",
+                ))
+                .expect("second agent in same worktree should spawn");
+            let second_agent_id = second_agent.id().to_string();
+            let second_workflow = app
+                .sessions_mut()
+                .create_workflow(&fixture.session_id, Some("wf-second".to_string()))
+                .expect("second workflow should create");
+            let second_node = app
+                .sessions_mut()
+                .add_workflow_node(&fixture.session_id, second_workflow.id(), &second_agent_id)
+                .expect("second node should add");
+            let second_endpoint = app
+                .sessions_mut()
+                .create_workflow_endpoint(
+                    &fixture.session_id,
+                    second_workflow.id(),
+                    second_node.id(),
+                    Some("entry".to_string()),
+                )
+                .expect("second endpoint should create");
+            let second_run = app
+                .sessions_mut()
+                .invoke_workflow_endpoint(
+                    &fixture.session_id,
+                    second_workflow.id(),
+                    second_endpoint.id(),
+                    Some("waiting run".to_string()),
+                )
+                .expect("second run should create");
+            let second_node_run_id = second_run.node_runs()[0].id().to_string();
+            app.sessions_mut()
+                .prepare_workflow_turn(
+                    &fixture.session_id,
+                    second_run.id(),
+                    &second_node_run_id,
+                    format!("workflow-ack:{second_node_run_id}"),
+                    "waiting run".to_string(),
+                    None,
+                    None,
+                )
+                .expect("second turn should prepare");
+            let conflict = app
+                .acquire_workflow_node_workspace_claim(
+                    &fixture.session_id,
+                    &crate::app::workflow_workspace_claims::workflow_node_workspace_claim_id(
+                        &fixture.session_id,
+                        second_run.id(),
+                        &second_node_run_id,
+                    ),
+                    &second_agent_id,
+                    second_run.id(),
+                    &second_node_run_id,
+                )
+                .expect_err("second run must conflict with running first run");
+            app.sessions_mut()
+                .block_workflow_node_on_workspace_claim(
+                    &fixture.session_id,
+                    second_run.id(),
+                    &second_node_run_id,
+                    conflict.workspace_claim_holding_run_id(),
+                )
+                .expect("second node should record BlockedOnWorkspaceClaim");
+            (
+                second_agent_id,
+                second_run.id().to_string(),
+                second_node_run_id,
+            )
+        };
+        let (second_agent_id, second_run_id, second_node_run_id) = second_agent_id;
+        fixture
+            .runtime
+            .owned
+            .persist_workflow_runtime_session(&fixture.session_id, "row2182_before_restart")
+            .expect("workflow state should persist");
+        fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .save_durable_state_snapshot()
+            .expect("snapshot should save before restart");
+
+        // Restart the kernel over the exact durable state (fresh empty WorkspaceCoordinator).
+        let fixture = restarted(fixture).await;
+        let owned = &fixture.runtime.owned;
+
+        // 1. Immediately after bootstrap/restore_durable_state, the first run's claim is already held.
+        assert!(
+            owned.prompt_workspace_claims.contains(&fixture.claim_id),
+            "first run's workspace write claim must be restored during startup before recovery"
+        );
+
+        // 2. Retrying blocked claims while the first run is still active must NOT start the second run.
+        let blocked_retry = owned.workflow_retry_blocked_claims();
+        assert!(
+            blocked_retry.local.is_empty() && blocked_retry.starting_provider_runs.is_empty(),
+            "waiting run must not start beside the running run after restart"
+        );
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let second_node_status = session
+            .workflow_run(&second_run_id)
+            .and_then(|run| {
+                run.node_runs()
+                    .iter()
+                    .find(|n| n.id() == second_node_run_id)
+            })
+            .map(|node| node.status());
+        assert_eq!(
+            second_node_status,
+            Some(crate::session::WorkflowNodeRunStatus::BlockedOnWorkspaceClaim),
+            "second run must remain BlockedOnWorkspaceClaim while first run holds the folder"
+        );
+        assert!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &second_agent_id)
+                .is_none(),
+            "second agent must have no active prompt while first run still holds the folder"
+        );
+
+        // 3. Once the first run releases its restored claim, the waiting run unblocks and starts.
+        assert!(
+            owned.release_workflow_node_workspace_claim(
+                &fixture.session_id,
+                &fixture.workflow_run_id,
+                &fixture.workflow_node_run_id,
+            ),
+            "releasing the restored claim by (session, run, node) must succeed"
+        );
+        let unblocked = owned.workflow_retry_blocked_claims();
+        assert!(
+            !unblocked.starting_provider_runs.is_empty() || !unblocked.local.is_empty(),
+            "waiting run must start automatically once the first run releases the folder"
+        );
+        let session_after = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let second_node_status_after = session_after
+            .workflow_run(&second_run_id)
+            .and_then(|run| {
+                run.node_runs()
+                    .iter()
+                    .find(|n| n.id() == second_node_run_id)
+            })
+            .map(|node| node.status());
+        assert_ne!(
+            second_node_status_after,
+            Some(crate::session::WorkflowNodeRunStatus::BlockedOnWorkspaceClaim),
+            "waiting run must leave BlockedOnWorkspaceClaim once the first run releases the folder"
+        );
+        let (second_active, second_queued) = owned
+            .prompt_state_owner
+            .state_parts(&session_after, &second_agent_id);
+        assert!(
+            second_active.is_some() || !second_queued.is_empty(),
+            "waiting run prompt must be admitted to the second agent once the folder is released"
+        );
+    }
+
+    // Row 2182 (#1120): if the holding workflow run was Cancelling before restart, startup still
+    // restores its claim first, and once restart recovery finalizes that cancellation the waiting
+    // run is unblocked instead of staying parked forever.
+    #[tokio::test]
+    async fn row_2182_restart_cancelling_holder_releases_restored_claim_and_unblocks_waiting_run() {
+        let fixture = running_workflow_fixture("row2182-cancelling-restart").await;
+        let _task = running_step_task(&fixture).await;
+        let active_prompt = admitted_step(&fixture);
+        let first_agent_id = fixture.prompt.target_agent_id().to_string();
+        let (second_agent_id, second_run_id, second_node_run_id) = {
+            let mut app = fixture.runtime.app.lock().await;
+            let second_agent = app
+                .spawn_agent(crate::agent::CreateAgentRequest::new(
+                    &fixture.session_id,
+                    "dev-stub",
+                ))
+                .expect("second agent should spawn");
+            let second_agent_id = second_agent.id().to_string();
+            let second_workflow = app
+                .sessions_mut()
+                .create_workflow(&fixture.session_id, Some("wf-second-cancel".to_string()))
+                .expect("second workflow should create");
+            let second_node = app
+                .sessions_mut()
+                .add_workflow_node(&fixture.session_id, second_workflow.id(), &second_agent_id)
+                .expect("second node should add");
+            let second_endpoint = app
+                .sessions_mut()
+                .create_workflow_endpoint(
+                    &fixture.session_id,
+                    second_workflow.id(),
+                    second_node.id(),
+                    Some("entry".to_string()),
+                )
+                .expect("second endpoint should create");
+            let second_run = app
+                .sessions_mut()
+                .invoke_workflow_endpoint(
+                    &fixture.session_id,
+                    second_workflow.id(),
+                    second_endpoint.id(),
+                    Some("waiting after cancel".to_string()),
+                )
+                .expect("second run should create");
+            let second_node_run_id = second_run.node_runs()[0].id().to_string();
+            app.sessions_mut()
+                .prepare_workflow_turn(
+                    &fixture.session_id,
+                    second_run.id(),
+                    &second_node_run_id,
+                    format!("workflow-ack:{second_node_run_id}"),
+                    "waiting after cancel".to_string(),
+                    None,
+                    None,
+                )
+                .expect("second turn should prepare");
+            app.sessions_mut()
+                .block_workflow_node_on_workspace_claim(
+                    &fixture.session_id,
+                    second_run.id(),
+                    &second_node_run_id,
+                    Some(fixture.workflow_run_id.as_str()),
+                )
+                .expect("second node should block on first run");
+            (
+                second_agent_id,
+                second_run.id().to_string(),
+                second_node_run_id,
+            )
+        };
+        let session = fixture
+            .runtime
+            .owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert!(
+            fixture
+                .runtime
+                .owned
+                .prompt_state_owner
+                .begin_cancelling_prompt_if_matches(
+                    &session,
+                    &first_agent_id,
+                    Some(active_prompt.id()),
+                )
+                .is_some(),
+            "first run prompt should enter Cancelling before restart"
+        );
+        fixture
+            .runtime
+            .owned
+            .mirror_prompt_owner_agent_state(&fixture.session_id, &first_agent_id)
+            .expect("cancelling prompt should mirror");
+        fixture
+            .runtime
+            .owned
+            .persist_workflow_runtime_session(
+                &fixture.session_id,
+                "row2182_cancelling_before_restart",
+            )
+            .expect("workflow state should persist");
+        fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .save_durable_state_snapshot()
+            .expect("snapshot should save before restart");
+
+        let fixture = restarted(fixture).await;
+        assert!(
+            fixture
+                .runtime
+                .owned
+                .prompt_workspace_claims
+                .contains(&fixture.claim_id),
+            "cancelling holder keeps its restored claim until recovery settles it"
+        );
+        fixture
+            .runtime
+            .recover_durable_runtime_after_restart()
+            .await;
+
+        assert!(
+            !fixture
+                .runtime
+                .owned
+                .prompt_workspace_claims
+                .contains(&fixture.claim_id),
+            "cancelled holder releases its restored claim during restart recovery"
+        );
+        let session_after = fixture
+            .runtime
+            .owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let second_node_status_after = session_after
+            .workflow_run(&second_run_id)
+            .and_then(|run| {
+                run.node_runs()
+                    .iter()
+                    .find(|n| n.id() == second_node_run_id)
+            })
+            .map(|node| node.status());
+        assert_ne!(
+            second_node_status_after,
+            Some(crate::session::WorkflowNodeRunStatus::BlockedOnWorkspaceClaim),
+            "waiting run {second_run_id} must leave BlockedOnWorkspaceClaim once the cancelling holder finishes recovery"
+        );
+        let (second_active, second_queued) = fixture
+            .runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session_after, &second_agent_id);
+        assert!(
+            second_active.is_some() || !second_queued.is_empty(),
+            "waiting run {second_run_id} prompt must be admitted once the cancelling holder finishes recovery"
+        );
+    }
 }
