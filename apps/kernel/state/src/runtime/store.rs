@@ -31,11 +31,13 @@ use crate::durable_state::app_publishers::{AppPublisherError, AppPublisherMutati
 use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
 use crate::local::{
-    AppInstallOperationRequest, AppPackageUploadPhase, BeginAppInstallRequest,
+    AppInstallOperationRequest, AppInstallOperationSummary, AppPackageUploadPhase,
+    AppPackageUploadSummary, AppRequestErrorCode, BeginAppInstallRequest,
     BeginAppPackageUploadRequest, BeginAppUpdateRequest, LocalDaemonRequest, LocalDaemonResponse,
     PutAppPackageUploadChunkRequest, StoreAppDetail, StoreAppInstallStatus, StoreAppSummary,
     StorePublisherSummary, StoreRequest, StoreResponse,
 };
+use crate::runtime::app_control::AppControlService;
 use crate::runtime::app_operation_budget::AppOperationBudget;
 use crate::runtime::builtin_apps::chariox_publisher_keys;
 use crate::runtime::command::KernelCommand;
@@ -49,6 +51,11 @@ const STORE_CATALOG_SCHEMA: &str = "chariox.store.catalog.v1";
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
 const STORE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded wait when App upload or install storage is transiently busy (for example
+/// while startup maintenance or built-in App bootstrap runs right after kernel start).
+const STORE_BUSY_WAIT_LIMIT: Duration = Duration::from_secs(15);
+const STORE_BUSY_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+const STORE_BUSY_MAX_BACKOFF: Duration = Duration::from_millis(200);
 /// Package downloads: connect and first byte within the Store's 15 s, then the body runs as long as it
 /// keeps moving. A gap of `stall` with no bytes ends it, and one overall deadline (the first-byte limit
 /// plus the signed package length at `min_bytes_per_sec`) bounds the whole request, so a 13 MB App
@@ -1567,39 +1574,28 @@ async fn execute_with_consent(
                     );
                     replay_cmd.caller.user_id = Some(owner);
                     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-                    let replay_response = runtime
-                        .app_control()
-                        .installs()
-                        .execute(runtime, &replay_cmd, &replay_req)
-                        .await
-                        .ok_or_else(|| {
-                            store_error("storage_unavailable", "App install service unavailable")
-                        })?;
+                    let operation = execute_install_step_with_busy_wait(
+                        runtime,
+                        &replay_cmd,
+                        &replay_req,
+                        None,
+                        STORE_BUSY_WAIT_LIMIT,
+                        "App install replay rejected",
+                    )
+                    .await?;
                     #[cfg(not(any(
                         target_os = "macos",
                         all(target_os = "linux", target_env = "gnu")
                     )))]
-                    let replay_response = return Err(store_error(
+                    let operation: AppInstallOperationSummary = return Err(store_error(
                         "unsupported_platform",
                         "App installs are not supported on this platform",
                     ));
-                    return match replay_response {
-                        LocalDaemonResponse::AppInstallOperationStatus { operation } => {
-                            Ok(LocalDaemonResponse::Store {
-                                result: StoreResponse::InstallStarted {
-                                    operation: Box::new(operation),
-                                },
-                            })
-                        }
-                        LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
-                            "store_install_failed",
-                            format!("App install replay rejected ({code:?})"),
-                        )),
-                        _ => Err(store_error(
-                            "store_install_failed",
-                            "unexpected response from App install controller",
-                        )),
-                    };
+                    return Ok(LocalDaemonResponse::Store {
+                        result: StoreResponse::InstallStarted {
+                            operation: Box::new(operation),
+                        },
+                    });
                 }
                 Err(InstallOperationError::NotFound) => {}
                 Err(err) => {
@@ -1759,17 +1755,14 @@ impl StoreInstall {
         let mut upload_cmd =
             KernelCommand::from_local_request("store-upload", None, None, &begin_upload);
         upload_cmd.caller.user_id = Some(owner.clone());
-        let LocalDaemonResponse::AppPackageUploadStatus { upload } = runtime
-            .app_control()
-            .execute(&upload_cmd, &begin_upload)
-            .await
-            .ok_or_else(|| store_error("storage_unavailable", "App upload service unavailable"))?
-        else {
-            return Err(store_error(
-                "store_upload_failed",
-                "failed to initialize App package upload",
-            ));
-        };
+        let upload = execute_upload_step_with_busy_wait(
+            runtime.app_control(),
+            &upload_cmd,
+            &begin_upload,
+            STORE_BUSY_WAIT_LIMIT,
+            "failed to initialize App package upload",
+        )
+        .await?;
 
         if upload.phase == AppPackageUploadPhase::Receiving {
             const CHUNK_SIZE: usize = 512 * 1024;
@@ -1793,15 +1786,14 @@ impl StoreInstall {
                         &put_req,
                     );
                     put_cmd.caller.user_id = Some(owner.clone());
-                    match runtime.app_control().execute(&put_cmd, &put_req).await {
-                        Some(LocalDaemonResponse::AppPackageUploadStatus { .. }) => {}
-                        _ => {
-                            return Err(store_error(
-                                "store_upload_failed",
-                                "failed while uploading App package chunk",
-                            ));
-                        }
-                    }
+                    execute_upload_step_with_busy_wait(
+                        runtime.app_control(),
+                        &put_cmd,
+                        &put_req,
+                        STORE_BUSY_WAIT_LIMIT,
+                        "failed while uploading App package chunk",
+                    )
+                    .await?;
                     offset += chunk.len() as u64;
                 }
             }
@@ -1831,35 +1823,132 @@ impl StoreInstall {
         install_cmd.caller.user_id = Some(owner);
 
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        let response = runtime
-            .app_control()
-            .installs()
-            .execute_with_consent(runtime, &install_cmd, &install_req, owner_turn_consent)
-            .await
-            .ok_or_else(|| store_error("storage_unavailable", "App install service unavailable"))?;
+        let operation = execute_install_step_with_busy_wait(
+            runtime,
+            &install_cmd,
+            &install_req,
+            owner_turn_consent,
+            STORE_BUSY_WAIT_LIMIT,
+            "App install rejected",
+        )
+        .await?;
 
         #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-        let response = return Err(store_error(
+        let operation: AppInstallOperationSummary = return Err(store_error(
             "unsupported_platform",
             "App installs are not supported on this platform",
         ));
 
-        match response {
-            LocalDaemonResponse::AppInstallOperationStatus { operation } => {
-                Ok(LocalDaemonResponse::Store {
-                    result: StoreResponse::InstallStarted {
-                        operation: Box::new(operation),
-                    },
-                })
+        Ok(LocalDaemonResponse::Store {
+            result: StoreResponse::InstallStarted {
+                operation: Box::new(operation),
+            },
+        })
+    }
+}
+
+/// Waits for transient `Busy` responses from `AppPackageUploadControl` (for example while
+/// startup maintenance, built-in App bootstrap, or a restarting kernel holds the upload store
+/// lock or admission permits) so a Store install/update right after kernel start succeeds
+/// without requiring a second press.
+async fn execute_upload_step_with_busy_wait(
+    control: &AppControlService,
+    command: &KernelCommand,
+    request: &LocalDaemonRequest,
+    wait_limit: Duration,
+    failure_message: &str,
+) -> Result<AppPackageUploadSummary, DaemonError> {
+    let deadline = Instant::now() + wait_limit;
+    let mut backoff = STORE_BUSY_INITIAL_BACKOFF;
+    loop {
+        match control.execute(command, request).await {
+            None => {
+                return Err(store_error(
+                    "storage_unavailable",
+                    "App upload service unavailable",
+                ));
             }
-            LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
-                "store_install_failed",
-                format!("App install rejected ({code:?})"),
-            )),
-            _ => Err(store_error(
-                "store_install_failed",
-                "unexpected response from App install controller",
-            )),
+            Some(LocalDaemonResponse::AppPackageUploadStatus { upload }) => return Ok(upload),
+            Some(LocalDaemonResponse::AppRequestFailed {
+                code: AppRequestErrorCode::Busy,
+            }) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(store_error(
+                        "store_upload_failed",
+                        format!("{failure_message} (App storage busy)"),
+                    ));
+                }
+                tokio::time::sleep(backoff.min(remaining)).await;
+                backoff = backoff.saturating_mul(2).min(STORE_BUSY_MAX_BACKOFF);
+            }
+            Some(LocalDaemonResponse::AppRequestFailed { code }) => {
+                return Err(store_error(
+                    "store_upload_failed",
+                    format!("{failure_message} ({code:?})"),
+                ));
+            }
+            Some(_) => {
+                return Err(store_error("store_upload_failed", failure_message));
+            }
+        }
+    }
+}
+
+/// Waits for transient `Busy` responses from `AppInstallControl` (for example while startup
+/// built-in App installs momentarily saturate App admission permits).
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+async fn execute_install_step_with_busy_wait(
+    runtime: &KernelRuntimeState,
+    command: &KernelCommand,
+    request: &LocalDaemonRequest,
+    owner_turn_consent: Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
+    wait_limit: Duration,
+    rejected_prefix: &str,
+) -> Result<AppInstallOperationSummary, DaemonError> {
+    let deadline = Instant::now() + wait_limit;
+    let mut backoff = STORE_BUSY_INITIAL_BACKOFF;
+    loop {
+        match runtime
+            .app_control()
+            .installs()
+            .execute_with_consent(runtime, command, request, owner_turn_consent.clone())
+            .await
+        {
+            None => {
+                return Err(store_error(
+                    "storage_unavailable",
+                    "App install service unavailable",
+                ));
+            }
+            Some(LocalDaemonResponse::AppInstallOperationStatus { operation }) => {
+                return Ok(operation);
+            }
+            Some(LocalDaemonResponse::AppRequestFailed {
+                code: AppRequestErrorCode::Busy,
+            }) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(store_error(
+                        "store_install_failed",
+                        format!("{rejected_prefix} (Busy)"),
+                    ));
+                }
+                tokio::time::sleep(backoff.min(remaining)).await;
+                backoff = backoff.saturating_mul(2).min(STORE_BUSY_MAX_BACKOFF);
+            }
+            Some(LocalDaemonResponse::AppRequestFailed { code }) => {
+                return Err(store_error(
+                    "store_install_failed",
+                    format!("{rejected_prefix} ({code:?})"),
+                ));
+            }
+            Some(_) => {
+                return Err(store_error(
+                    "store_install_failed",
+                    "unexpected response from App install controller",
+                ));
+            }
         }
     }
 }
@@ -3996,5 +4085,303 @@ pub mod tests {
             None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
         }
         let _ = server.join();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    fn spawn_installable_signed_store(
+        app_id: &str,
+        package_bytes: Vec<u8>,
+        on_package_request: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> UserStoreConfig {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let signing = SigningKey::from_bytes(&[53u8; 32]);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let pkg_sha256 = format!("sha256:{:x}", Sha256::digest(&package_bytes));
+        let now_ms = crate::session::unix_epoch_ms();
+        let publisher = serde_json::json!({
+            "id": "com.example.row2420",
+            "name": "Row 2420 Store",
+            "key_id": "row2420-key",
+        });
+        let catalog = serde_json::to_vec(&serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 300_000,
+            "publisher": publisher,
+            "apps": [{
+                "app_id": app_id,
+                "display_name": "Row 2420 Demo",
+                "summary": "Startup busy-wait regression test package",
+                "description": "Tests Store install waiting for busy App upload storage.",
+                "category": "Productivity",
+                "version": "1.0.0",
+                "publisher": publisher,
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "node",
+                "package_url": format!("/v1/packages/{app_id}/1.0.0/demo.chariox-app"),
+                "package_sha256": pkg_sha256,
+                "package_bytes": package_bytes.len(),
+            }],
+        }))
+        .unwrap();
+        let signature =
+            base64::engine::general_purpose::STANDARD.encode(signing.sign(&catalog).to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let pkg = Arc::new(package_bytes);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (catalog, signature, pkg, hook) = (
+                    catalog.clone(),
+                    signature.clone(),
+                    Arc::clone(&pkg),
+                    on_package_request.clone(),
+                );
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut target = String::new();
+                    let _ = reader.read_line(&mut target);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    let (content_type, body): (&str, &[u8]) = if target.contains("/v1/catalog.json")
+                    {
+                        ("application/json", &catalog)
+                    } else if target.contains("/v1/catalog.sig") {
+                        ("text/plain", signature.as_bytes())
+                    } else {
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                        ("application/octet-stream", &pkg)
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                });
+            }
+        });
+        UserStoreConfig {
+            url: Some(url),
+            publisher_id: Some("com.example.row2420".into()),
+            key_id: Some("row2420-key".into()),
+            public_key_base64: Some(pub_b64),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn row_2420_store_install_waits_for_busy_upload_storage_lock_on_first_try() {
+        let _guard = crate::env_lock::lock();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        // Release the upload-store OS directory lock 150 ms after the Store serves the archive.
+        let (served_tx, served_rx) = std::sync::mpsc::channel::<()>();
+        let served_tx = Arc::new(Mutex::new(Some(served_tx)));
+        let hook = Arc::new(move || {
+            if let Some(tx) = served_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(());
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        // >512 KiB exercises both BeginAppPackageUpload and multi-chunk PutAppPackageUploadChunk.
+        config.user_config.store = spawn_installable_signed_store(
+            "com.example.row2420.lock",
+            vec![0x5a; 600 * 1024],
+            Some(hook),
+        );
+        let runtime = build_store_test_runtime(&config);
+
+        // Hold the exact OS directory lock that startup upload maintenance / restarting kernel takes.
+        let holder = chariox_app_runtime::package_upload::PackageUploadStore::open_or_create(
+            runtime.durable_state_store().path(),
+            chariox_app_runtime::package_upload::UploadLimits::default(),
+            crate::session::unix_epoch_ms(),
+        )
+        .expect("acquire upload store directory lock");
+        let releaser = std::thread::spawn(move || {
+            let _ = served_rx.recv_timeout(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+
+        let req = LocalDaemonRequest::Store(StoreRequest::Install {
+            app_id: "com.example.row2420.lock".into(),
+            version: Some("1.0.0".into()),
+            request_id: "row2420-upload-lock-first-try".into(),
+            session_id: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-row2420-lock", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+        let LocalDaemonRequest::Store(inner) = &req else {
+            unreachable!()
+        };
+
+        let response = execute(&config, &runtime, &cmd, inner).await.expect(
+            "Store install must wait for busy upload storage instead of failing on first try",
+        );
+        match response {
+            LocalDaemonResponse::Store {
+                result: StoreResponse::InstallStarted { operation },
+            } => assert_eq!(operation.request_id, "row2420-upload-lock-first-try"),
+            other => panic!("expected InstallStarted, got {other:?}"),
+        }
+        releaser.join().unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn row_2420_store_install_waits_for_busy_admission_permits_on_first_try() {
+        let _guard = crate::env_lock::lock();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = spawn_installable_signed_store(
+            "com.example.row2420.permits",
+            vec![0x3c; 64 * 1024],
+            None,
+        );
+        let runtime = build_store_test_runtime(&config);
+
+        // Saturate all 8 App admission permits (simulating startup built-in App bootstrap).
+        let mut held = Vec::new();
+        while let Ok(permit) = runtime.app_control().try_admit() {
+            held.push(permit);
+        }
+        assert!(!held.is_empty(), "expected admission permits to saturate");
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(held);
+        });
+
+        let req = LocalDaemonRequest::Store(StoreRequest::Install {
+            app_id: "com.example.row2420.permits".into(),
+            version: Some("1.0.0".into()),
+            request_id: "row2420-permits-first-try".into(),
+            session_id: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-row2420-permits", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+        let LocalDaemonRequest::Store(inner) = &req else {
+            unreachable!()
+        };
+
+        let response = execute(&config, &runtime, &cmd, inner)
+            .await
+            .expect("Store install must wait for saturated startup admission permits");
+        match response {
+            LocalDaemonResponse::Store {
+                result: StoreResponse::InstallStarted { operation },
+            } => assert_eq!(operation.request_id, "row2420-permits-first-try"),
+            other => panic!("expected InstallStarted, got {other:?}"),
+        }
+        releaser.await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test]
+    async fn row_2420_busy_wait_bounds_timeout_and_does_not_sleep_on_non_busy_error() {
+        let _guard = crate::env_lock::lock();
+        let config = DaemonConfig::for_tests();
+        let runtime = build_store_test_runtime(&config);
+
+        // 1. Persistent Busy fails cleanly once wait_limit elapses (never hangs).
+        let mut held = Vec::new();
+        while let Ok(permit) = runtime.app_control().try_admit() {
+            held.push(permit);
+        }
+        let payload = b"row2420-bound";
+        let begin_req = LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
+            request_id: "row2420-bound".into(),
+            expected_size: payload.len() as u64,
+            sha256: format!("sha256:{:x}", Sha256::digest(payload)),
+        });
+        let mut begin_cmd =
+            KernelCommand::from_local_request("row2420-bound", None, None, &begin_req);
+        begin_cmd.caller.user_id = Some("alice".into());
+
+        let started = Instant::now();
+        let upload_err = execute_upload_step_with_busy_wait(
+            runtime.app_control(),
+            &begin_cmd,
+            &begin_req,
+            Duration::from_millis(80),
+            "failed to initialize App package upload",
+        )
+        .await
+        .expect_err("persistent Busy must time out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            upload_err.to_string().contains("App storage busy"),
+            "unexpected upload timeout error: {upload_err}"
+        );
+
+        let replay_req = LocalDaemonRequest::GetAppInstallOperation(AppInstallOperationRequest {
+            request_id: "row2420-bound-install".into(),
+        });
+        let mut replay_cmd =
+            KernelCommand::from_local_request("row2420-bound-install", None, None, &replay_req);
+        replay_cmd.caller.user_id = Some("alice".into());
+        let install_err = execute_install_step_with_busy_wait(
+            &runtime,
+            &replay_cmd,
+            &replay_req,
+            None,
+            Duration::from_millis(80),
+            "App install rejected",
+        )
+        .await
+        .expect_err("persistent Busy on install controller must time out");
+        assert!(
+            install_err.to_string().contains("(Busy)"),
+            "unexpected install timeout error: {install_err}"
+        );
+        drop(held);
+
+        // 2. Non-Busy failure (InvalidRequest: expected_size = 0) returns immediately without sleeping.
+        let bad_req = LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
+            request_id: "row2420-invalid".into(),
+            expected_size: 0,
+            sha256: format!("sha256:{:x}", Sha256::digest(payload)),
+        });
+        let mut bad_cmd = KernelCommand::from_local_request("row2420-bad", None, None, &bad_req);
+        bad_cmd.caller.user_id = Some("alice".into());
+        let started = Instant::now();
+        let invalid_err = execute_upload_step_with_busy_wait(
+            runtime.app_control(),
+            &bad_cmd,
+            &bad_req,
+            Duration::from_secs(5),
+            "failed to initialize App package upload",
+        )
+        .await
+        .expect_err("InvalidRequest must fail immediately");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "non-Busy error must not wait for busy timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            invalid_err.to_string().contains("InvalidRequest"),
+            "unexpected invalid error: {invalid_err}"
+        );
     }
 }
