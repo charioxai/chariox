@@ -163,6 +163,15 @@ export const KernelStatusOf = memo(function KernelStatusOf({ kernels, id, name }
   return <KernelStatus connectivity={connectivity} name={name} kernelId={id} />
 })
 
+/** Renders the central status dot for an outline kernel without the caller reading its connection state directly. */
+export const KernelStatusFor = memo(function KernelStatusFor({ kernel, name, busy }: {
+  readonly kernel: Pick<OutlineKernel, "id" | "name" | "connectivity">
+  readonly name?: string
+  readonly busy?: boolean
+}) {
+  return <KernelStatus connectivity={kernel.connectivity} name={name ?? kernel.name} kernelId={kernel.id} busy={busy} />
+})
+
 /** Primitive signature for KernelConnectivity so stores ignore healthy heartbeat churn that leaves connectivity unchanged. */
 export function kernelConnectivitySignature(connectivity: KernelConnectivity | null): string {
   if (!connectivity) return ""
