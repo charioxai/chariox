@@ -170,8 +170,10 @@ enum BranchMove {
 
 /// The move to make before committing, or none when the current branch stays:
 /// a named branch other than the current one (switched to when it exists), or
-/// a fresh feature branch when the worktree is on the default branch or
-/// detached.
+/// a fresh feature branch when the worktree is on `origin`'s default branch or
+/// detached. When the repository has no `origin` remote there is no remote
+/// default branch to protect, so committing on the current local branch or a
+/// valid requested branch succeeds without querying `origin`.
 fn target_branch(
     worktree_path: &str,
     message: &str,
