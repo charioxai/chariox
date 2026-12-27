@@ -52,3 +52,16 @@ test("choosing a pane in a Room sets its colour only where it shows, never on th
   // What reads the colour: a box of its own, or a fade drawn by ::before and ::after.
   assert.ok(inRoom.length > 0 && inRoom.every(selector => /(::before|::after|:is\(\.ap-clock, \.pane-transcript-prompt\))$/.test(selector)), inRoom.join("\n"))
 })
+
+test("row 2696: phone AgentPane transcript controls meet 44px touch targets without overlap", () => {
+  const blocks = [...paneStyles.matchAll(/@media \(max-width: 700px\) \{([\s\S]*?)\n\}/g)].map(m => m[1]!)
+  const phoneTouch = blocks.find(block => block.includes(".ap-btn"))
+  assert.ok(phoneTouch, "paneStyles defines a @media (max-width: 700px) touch-target block for AgentPane controls")
+  assert.match(phoneTouch, /\.ap-btn/, "phone touch block covers .ap-btn")
+  assert.match(phoneTouch, /\.ap-jump/, "phone touch block covers .ap-jump")
+  assert.match(phoneTouch, /\.ap-code-head\s+\.work-icon-action/, "phone touch block covers .ap-code-head copy button")
+  assert.match(phoneTouch, /\.ap-code-more/, "phone touch block covers .ap-code-more")
+  assert.match(phoneTouch, /button\.ap-step-row/, "phone touch block covers button.ap-step-row")
+  assert.match(phoneTouch, /\.ap-wait-pinned\s+\.ap-wait-stop/, "phone touch block covers .ap-wait-pinned .ap-wait-stop")
+  assert.doesNotMatch(phoneTouch, /:has\(/, "phone touch block uses no :has() selectors")
+})
