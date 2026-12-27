@@ -197,7 +197,19 @@ fn fast_timings() -> WakeTimings {
     }
 }
 
-fn make_heard_frame_with_meta(
+fn voice_tone_pcm(bytes: usize, freq_hz: f32, amp: f32) -> Vec<u8> {
+    let samples = bytes / 2;
+    let mut out = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        let phase = 2.0 * std::f32::consts::PI * freq_hz * (i as f32) / (SAMPLE_RATE as f32);
+        let sample = (phase.sin() * amp).round().clamp(-32767.0, 32767.0) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+fn make_heard_frame_with_meta_at(
+    end_offset: u64,
     variant_id: u16,
     token_count: u16,
     word_ms: u32,
@@ -205,12 +217,22 @@ fn make_heard_frame_with_meta(
 ) -> Vec<u8> {
     let mut frame = Vec::with_capacity(HEARD_HEADER_BYTES + pcm.len());
     frame.extend_from_slice(&HEARD_FRAME);
+    frame.extend_from_slice(&end_offset.to_le_bytes());
     frame.extend_from_slice(&variant_id.to_le_bytes());
     frame.extend_from_slice(&token_count.to_le_bytes());
     frame.extend_from_slice(&word_ms.to_le_bytes());
     frame.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
     frame.extend_from_slice(pcm);
     frame
+}
+
+fn make_heard_frame_with_meta(
+    variant_id: u16,
+    token_count: u16,
+    word_ms: u32,
+    pcm: &[u8],
+) -> Vec<u8> {
+    make_heard_frame_with_meta_at(pcm.len() as u64, variant_id, token_count, word_ms, pcm)
 }
 
 fn make_heard_frame(pcm: &[u8]) -> Vec<u8> {
@@ -225,12 +247,13 @@ async fn row_1409_kws_framing_accepts_ready_and_heard_and_rejects_oversized() {
 
     let payload = vec![0x11, 0x22, 0x33, 0x44];
     writer
-        .write_all(&make_heard_frame_with_meta(4, 5, 380, &payload))
+        .write_all(&make_heard_frame_with_meta_at(56_960, 4, 5, 380, &payload))
         .await
         .unwrap();
     assert_eq!(
         read_heard_frame(&mut reader).await.unwrap(),
         Some(HeardTrigger {
+            end_offset: 56_960,
             variant_id: 4,
             token_count: 5,
             word_ms: 380,
@@ -241,6 +264,7 @@ async fn row_1409_kws_framing_accepts_ready_and_heard_and_rejects_oversized() {
     // Reject oversized frame (> MAX_TRIGGER_PCM_BYTES).
     let mut bad = Vec::new();
     bad.extend_from_slice(&HEARD_FRAME);
+    bad.extend_from_slice(&0u64.to_le_bytes());
     bad.extend_from_slice(&1u16.to_le_bytes());
     bad.extend_from_slice(&5u16.to_le_bytes());
     bad.extend_from_slice(&400u32.to_le_bytes());
@@ -380,21 +404,24 @@ async fn row_1409_impostor_rejected_and_not_sure_verifies_follow_up_in_memory_pr
     let voice_ref: Arc<dyn CallerVoiceCheck> = impostor.clone();
     let outcome = verify_wake_owner_voice(
         vec![1u8; 640],
+        Zeroizing::new(Vec::new()),
         &mut rx1,
         &voice_ref,
+        None,
         1_280,
         Duration::from_millis(200),
+        Duration::from_secs(2),
     )
     .await;
     assert!(matches!(outcome, VoiceGateOutcome::Rejected { .. }));
     assert_eq!(impostor.seen_lengths(), vec![640]);
 
-    // 2. Short wake word (`NotSure`) gathers follow-up speech strictly in memory, passes on
-    // combined `[trigger, follow_up]`, and hands `follow_up` back as pre-roll ahead of live audio!
+    // 2. Short wake word (`NotSure`) gathers active voice-band follow-up speech strictly in memory,
+    // passes on combined `[trigger, follow_up]`, and hands `follow_up` back as pre-roll ahead of live audio!
     let owner = ScriptedVoice::new([VoiceMatch::NotSure, VoiceMatch::Fits]);
     let (mut tx2, mut rx2) = tokio::io::duplex(4096);
-    let follow_up_bytes = vec![0x42u8; 1_280];
-    let live_tail_bytes = vec![0x99u8; 320];
+    let follow_up_bytes = voice_tone_pcm(1_280, 700.0, 6_000.0);
+    let live_tail_bytes = voice_tone_pcm(320, 440.0, 5_000.0);
     tx2.write_all(&follow_up_bytes).await.unwrap();
     tx2.write_all(&live_tail_bytes).await.unwrap();
     drop(tx2);
@@ -402,10 +429,13 @@ async fn row_1409_impostor_rejected_and_not_sure_verifies_follow_up_in_memory_pr
     let owner_ref: Arc<dyn CallerVoiceCheck> = owner.clone();
     let outcome = verify_wake_owner_voice(
         vec![0x10u8; 640],
+        Zeroizing::new(Vec::new()),
         &mut rx2,
         &owner_ref,
+        None,
         1_280,
         Duration::from_millis(500),
+        Duration::from_secs(2),
     )
     .await;
     let VoiceGateOutcome::Accepted {
@@ -1131,12 +1161,15 @@ async fn row_2593_follow_up_and_unlocked_state_logged_accurately() {
     });
 
     w_out_tx.write_all(&READY_FRAME).await.unwrap();
-    let pcm = vec![0x20u8; 640];
+    let pcm = voice_tone_pcm(640, 600.0, 5_000.0);
     w_out_tx
         .write_all(&make_heard_frame_with_meta(2, 5, 410, &pcm))
         .await
         .unwrap();
-    rec_tx.write_all(&[0x30u8; 1_280]).await.unwrap();
+    rec_tx
+        .write_all(&voice_tone_pcm(1_280, 700.0, 6_000.0))
+        .await
+        .unwrap();
 
     let outcome = tokio::time::timeout(Duration::from_secs(2), wake_task)
         .await
@@ -1257,6 +1290,7 @@ async fn row_2536_listed_source_stall_recovers_instead_of_going_deaf() {
         worker_healthy_reset: Duration::from_secs(10),
         extra_voice_bytes: 0,
         extra_voice_timeout: Duration::from_millis(50),
+        ..WakeTimings::default()
     };
 
     let res = tokio::time::timeout(
@@ -1342,6 +1376,7 @@ async fn row_2536_worker_write_stall_recovers_instead_of_deadlocking() {
         worker_healthy_reset: Duration::from_secs(10),
         extra_voice_bytes: 0,
         extra_voice_timeout: Duration::from_millis(50),
+        ..WakeTimings::default()
     };
 
     let res = tokio::time::timeout(
@@ -1448,6 +1483,7 @@ async fn row_2536_repeated_worker_write_stalls_back_off_instead_of_tight_reloadi
         worker_healthy_reset: Duration::from_secs(10),
         extra_voice_bytes: 0,
         extra_voice_timeout: Duration::from_millis(50),
+        ..WakeTimings::default()
     };
 
     let started = Instant::now();
@@ -1476,5 +1512,156 @@ async fn row_2536_repeated_worker_write_stalls_back_off_instead_of_tight_reloadi
     assert!(
         elapsed >= Duration::from_millis(220),
         "repeated worker write stalls must back off exponentially instead of tight reloading (elapsed={elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn row_2513_kws_lag_tail_after_end_offset_is_recovered_into_pre_roll() {
+    let monitor = Arc::new(ScriptedSourceMonitor::new("virtual-mic", &["virtual-mic"]));
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(16_384);
+    monitor.push_recorder(rec_rx);
+    let (w_in_tx, mut w_in_rx) = tokio::io::duplex(16_384);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(16_384);
+    let w_closed = Arc::new(AtomicBool::new(false));
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    let wake_bytes = voice_tone_pcm(1_280, 500.0, 4_000.0);
+    let lag_post_wake = voice_tone_pcm(1_920, 750.0, 5_500.0);
+    let mut all_sent = Vec::with_capacity(wake_bytes.len() + lag_post_wake.len());
+    all_sent.extend_from_slice(&wake_bytes);
+    all_sent.extend_from_slice(&lag_post_wake);
+    rec_tx.write_all(&all_sent).await.unwrap();
+
+    let monitor_for_task = Arc::clone(&monitor);
+    let factory_for_task = Arc::clone(&factory);
+    let voice_for_task: Arc<dyn CallerVoiceCheck> = voice.clone();
+    let wake_task = tokio::spawn(async move {
+        let mut pinned = None;
+        wait_for_wake(
+            &mut pinned,
+            monitor_for_task.as_ref(),
+            factory_for_task.as_ref(),
+            voice_for_task,
+            fast_timings(),
+            || true,
+            |_| {},
+        )
+        .await
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+    let mut drained = vec![0u8; all_sent.len()];
+    w_in_rx.read_exact(&mut drained).await.unwrap();
+    assert_eq!(drained, all_sent);
+
+    // KWS reports end_offset strictly at the end of wake_bytes (1_280), even though lag_post_wake
+    // was already read from the mic and fed into worker.stdin.
+    w_out_tx
+        .write_all(&make_heard_frame_with_meta_at(
+            wake_bytes.len() as u64,
+            1,
+            5,
+            400,
+            &wake_bytes,
+        ))
+        .await
+        .unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), wake_task)
+        .await
+        .expect("wake_task completes")
+        .unwrap();
+    drop(rec_tx);
+    let WakeOutcome::Woke {
+        trigger_pcm,
+        pre_roll,
+        ..
+    } = outcome
+    else {
+        panic!("expected WakeOutcome::Woke");
+    };
+    assert_eq!(trigger_pcm, wake_bytes);
+    assert_eq!(
+        pre_roll, lag_post_wake,
+        "bytes already fed to KWS past exact end_offset must be recovered into pre_roll"
+    );
+}
+
+#[tokio::test]
+async fn row_2513_not_sure_waits_across_pause_and_rejects_pure_silence() {
+    // Pure silence after NotSure must be rejected (zero active voice-band frames).
+    let voice_silent = ScriptedVoice::new([VoiceMatch::NotSure, VoiceMatch::Fits]);
+    let (mut tx_s, mut rx_s) = tokio::io::duplex(8_192);
+    tx_s.write_all(&vec![0u8; VAD_FRAME_BYTES * 8])
+        .await
+        .unwrap();
+    drop(tx_s);
+    let v_ref: Arc<dyn CallerVoiceCheck> = voice_silent.clone();
+    let outcome = verify_wake_owner_voice(
+        vec![0x10u8; 640],
+        Zeroizing::new(Vec::new()),
+        &mut rx_s,
+        &v_ref,
+        Some(-65.0),
+        1_280,
+        Duration::from_millis(200),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        VoiceGateOutcome::Rejected {
+            used_follow_up: true,
+            ..
+        }
+    ));
+    assert_eq!(voice_silent.seen_lengths(), vec![640]);
+
+    // Pause silence followed by active voice-band speech passes Pass 2 and trims long dead silence.
+    let voice_paused = ScriptedVoice::new([VoiceMatch::NotSure, VoiceMatch::Fits]);
+    let (mut tx_p, mut rx_p) = tokio::io::duplex(65_536);
+    let pause_silence = vec![0u8; BYTES_PER_SECOND]; // 1.0 s pause
+    let active_speech = voice_tone_pcm(VAD_FRAME_BYTES * 10, 700.0, 5_000.0);
+    tx_p.write_all(&pause_silence).await.unwrap();
+    tx_p.write_all(&active_speech).await.unwrap();
+    drop(tx_p);
+    let vp_ref: Arc<dyn CallerVoiceCheck> = voice_paused.clone();
+    let outcome = verify_wake_owner_voice(
+        vec![0x10u8; 640],
+        Zeroizing::new(Vec::new()),
+        &mut rx_p,
+        &vp_ref,
+        Some(-65.0),
+        VAD_FRAME_BYTES * 8,
+        Duration::from_millis(500),
+        Duration::from_secs(2),
+    )
+    .await;
+    let VoiceGateOutcome::Accepted {
+        pre_roll,
+        used_follow_up,
+        ..
+    } = outcome
+    else {
+        panic!("expected Accepted after pause + active speech");
+    };
+    assert!(used_follow_up);
+    assert!(
+        pre_roll.len() <= FOLLOW_UP_PRE_ROLL_LEAD_BYTES + active_speech.len(),
+        "long dead pause before speech onset must be trimmed to lead margin"
+    );
+    let mut full_stream = PreRollAudio::new(pre_roll, rx_p);
+    let mut delivered = Vec::new();
+    full_stream.read_to_end(&mut delivered).await.unwrap();
+    assert!(
+        delivered.ends_with(&active_speech),
+        "trimmed pre_roll plus live stream must preserve all active speech bytes"
     );
 }

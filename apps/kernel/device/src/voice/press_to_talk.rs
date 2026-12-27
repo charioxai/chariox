@@ -355,10 +355,28 @@ pub async fn listen_with_owner_filter<S: AsyncRead + Unpin>(
     owner_filter: Option<Arc<dyn CallerVoiceCheck>>,
     show: impl Fn(LockTalk),
 ) -> LockTalk {
+    listen_with_owner_filter_and_noise_floor(recorder, transcriber, owner, owner_filter, None, show)
+        .await
+}
+
+/// Same as `listen_with_owner_filter`, optionally seeding the adaptive detector from the live
+/// pre-wake room noise floor measured by `"Hey phone"` so post-wake speech starting at byte 0 is
+/// detected immediately without startup warmup loss.
+pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
+    recorder: S,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    owner_filter: Option<Arc<dyn CallerVoiceCheck>>,
+    initial_noise_floor_dbfs: Option<f32>,
+    show: impl Fn(LockTalk),
+) -> LockTalk {
     use LockTalkState::*;
     let started = Instant::now();
     let mut recorder = Some(recorder);
     let mut detector = BargeInDetector::for_phone_mic().ending_after(PAUSE);
+    if let Some(floor) = initial_noise_floor_dbfs {
+        detector = detector.with_initial_noise_floor(floor);
+    }
     let mut heard: Vec<u8> = Vec::new();
     let mut chunk = [0u8; VAD_FRAME_BYTES];
     let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);

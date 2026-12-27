@@ -982,3 +982,45 @@ test("row 2557: on a phone, listening hint names microphone-done and power-cance
   assert.deepEqual(asked, [{ op: "lock", action: "talk", on: false }])
   assert.equal(shell.doc.querySelector(".device-lock-talk-status")?.textContent, "Understanding…")
 })
+
+test("row 2562: unlocked Talk listening shows Done speaking and moves status to Understanding… on tap", async t => {
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=28" })
+  const unlocked = { ...locked, locked: false, chariox_locked: false, talk_while_locked: false }
+  const asked: unknown[] = []
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: { op?: string; action?: string } } }).Device?.command
+    if (command?.op !== "lock" || command.action !== "talk") return send<T>(request)
+    asked.push(command)
+    return { Device: { result: { op: "lock", lock: { ...unlocked, talk: { state: "understanding", words: "", agent: "Sol" } } } } } as T
+  }
+  const emitLock = async (lock: Record<string, unknown>) => {
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed",
+        resource: "device_area",
+        params: { area: "lock" },
+        revision: JSON.stringify(lock),
+        body: { snapshot: { data: { result: { op: "lock", lock } } } },
+      } as never)
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  }
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1065 }))
+  await shell.openRoom()
+  await shell.kernel.pushResources()
+  await emitLock({ ...unlocked, talk: { state: "listening", agent: "Sol", words: "", levels: [20, 40] } })
+
+  assert.equal(
+    shell.doc.querySelector("[data-action='unlocked-talk-stop']")?.getAttribute("aria-label"),
+    "Done speaking",
+    "unlocked listening button says Done speaking (matching lock screen)",
+  )
+  await shell.click("[data-action='unlocked-talk-stop']")
+  assert.deepEqual(asked, [{ op: "lock", action: "talk", on: false }])
+  assert.equal(
+    shell.doc.querySelector("[data-unlocked-talk-status]")?.textContent,
+    "Understanding…",
+    "tapping Done speaking while listening moves status to Understanding…",
+  )
+})
