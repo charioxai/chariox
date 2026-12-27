@@ -612,18 +612,6 @@ impl KernelRuntimeOwnedState {
             if bounded_bytes.is_empty() {
                 continue;
             }
-            if let (crate::terminal::TerminalOutputKind::ProviderOutput, Some(agent)) =
-                (&output.kind, agent_id.as_deref())
-            {
-                // Row 1248: read aloud as it is written (structured providers' replies come this way).
-                self.voice.replies().publish(
-                    session_id,
-                    agent,
-                    output.merge_key.as_deref(),
-                    &delta_bytes,
-                    false,
-                );
-            }
             let prompt_metadata = match output.prompt {
                 Some(prompt) => prompt,
                 None => prompt_metadata_cache
@@ -636,6 +624,22 @@ impl KernelRuntimeOwnedState {
                     })
                     .clone(),
             };
+            if let (crate::terminal::TerminalOutputKind::ProviderOutput, Some(agent)) =
+                (&output.kind, agent_id.as_deref())
+            {
+                // Never echo live voice conversation captions back onto the agent reply stream.
+                if !output.provider_run_id.starts_with("voice:") {
+                    // Row 1248: read aloud as it is written (structured providers' replies come this way).
+                    self.voice.replies().publish_for_prompt(
+                        session_id,
+                        agent,
+                        prompt_metadata.prompt_id.as_deref(),
+                        output.merge_key.as_deref(),
+                        &delta_bytes,
+                        false,
+                    );
+                }
+            }
             let provider_terminal =
                 output.kind == crate::terminal::TerminalOutputKind::ProviderTerminal;
             let scoped_recipient_attachment_ids = if provider_terminal {

@@ -20,8 +20,8 @@ mod tests;
 
 pub use bindings::AppVoiceBindings;
 pub use duplex::{
-    AgentToolOutcome, DuplexAction, DuplexGuidance, DuplexMark, ReplyUsage, TurnEnd,
-    MAX_GUIDANCE_CHARS,
+    AgentToolInvoker, AgentToolOutcome, BoxFuture, DuplexAction, DuplexGuidance, DuplexMark,
+    ReplyUsage, ToolInvocationOutcome, TurnEnd, MAX_GUIDANCE_CHARS,
 };
 pub use gemini_live::{
     GeminiLiveCodec, GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,

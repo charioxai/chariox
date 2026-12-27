@@ -25,6 +25,7 @@ use crate::local::{
 };
 use crate::voice_capabilities::duplex::{
     AgentToolInvoker, AgentToolOutcome, BoxFuture, DuplexAction, DuplexGuidance,
+    ToolInvocationOutcome,
 };
 use crate::voice_capabilities::reconnect::{
     self, DropDecision, ReconnectParams, ReconnectPolicy, ReconnectPump, ReconnectResult,
@@ -73,9 +74,9 @@ pub fn conversation_instructions(agent_name: &str) -> String {
          the person asks about their own files, code, data, or account context, asks for work or status in the \
          Room, or asks to run commands, use tools, or take an action (including placing a phone call). Pass \
          their request in their own words, right away without asking to confirm first, and tell them in a few \
-         words that you asked {agent_name} without guessing or claiming any result before the reply arrives. \
-         Then tell them the answer briefly and naturally in the same language. Never read code, diffs, logs or \
-         long lists aloud: summarize them."
+         words in the person's language that you asked {agent_name} without claiming any result before the reply \
+         arrives. Then tell them the answer briefly and naturally in the same language. Never read code, diffs, \
+         logs or long lists aloud: summarize them."
     )
 }
 
@@ -227,6 +228,10 @@ impl AgentReadbackState {
         } else {
             ActiveResponse::Mirror
         });
+    }
+
+    fn on_out_of_band_response_started(&mut self) {
+        self.active_response = Some(ActiveResponse::Readback);
     }
 
     fn on_response_finished(&mut self) {
@@ -643,6 +648,7 @@ impl VoiceConversations {
                 invoker: Arc::clone(&invoker),
                 turn_end: TurnEnd::Certain,
                 interrupt_response: false,
+                stream_handover_speech: true,
             })
             .await?;
         if started.summary.endpoint_overridden {
@@ -938,6 +944,9 @@ impl VoiceConversations {
         conversation.shared.speaker.store(speaker, Ordering::SeqCst);
         if !speaker {
             conversation.shared.speaker_changed.notify_one();
+            if let Some(session_id) = conversation.shared.active_session_id() {
+                self.sessions.cancel_speech(owner_id, &session_id);
+            }
             let _ = conversation
                 .shared
                 .feed
@@ -1104,7 +1113,61 @@ fn end_when_device_locks(
     Some(handle.abort_handle())
 }
 
-/// Shows "thinking" while the agent works on a request the live model passed to it, and keeps
+/// Delay before the first soft waiting chime while the agent is still thinking with no sentence yet.
+const WAITING_CHIME_FIRST_DELAY: Duration = Duration::from_millis(4500);
+/// Interval between subsequent soft waiting chimes until the first sentence arrives.
+const WAITING_CHIME_INTERVAL: Duration = Duration::from_secs(5);
+const WAITING_CHIME_RATE_HZ: u32 = 24_000;
+
+/// Synthesizes a quiet, short warm tone (120 ms, 24 kHz PCM16LE) so the person hears a gentle
+/// sound of life during a long handover wait without colliding with spoken replies.
+fn waiting_chime_pcm_base64() -> String {
+    let samples = (WAITING_CHIME_RATE_HZ as usize * 120) / 1000;
+    let mut pcm = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        let t = i as f32 / WAITING_CHIME_RATE_HZ as f32;
+        let progress = i as f32 / samples as f32;
+        let envelope = (std::f32::consts::PI * progress).sin();
+        let wave = (2.0 * std::f32::consts::PI * 523.25 * t).sin() * 0.65
+            + (2.0 * std::f32::consts::PI * 659.25 * t).sin() * 0.35;
+        let sample = (wave * envelope * 1600.0).clamp(-32767.0, 32767.0) as i16;
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(pcm)
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_waiting_chime(shared: Arc<Shared>) -> Option<AbortOnDrop> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    let handle = runtime.spawn(async move {
+        let chime = waiting_chime_pcm_base64();
+        tokio::time::sleep(WAITING_CHIME_FIRST_DELAY).await;
+        loop {
+            if shared.speaker.load(Ordering::SeqCst)
+                && shared.view().state == VoiceConversationState::Thinking
+            {
+                let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
+                let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
+                    seq,
+                    sample_rate_hz: WAITING_CHIME_RATE_HZ,
+                    pcm_base64: chime.clone(),
+                });
+            }
+            tokio::time::sleep(WAITING_CHIME_INTERVAL).await;
+        }
+    });
+    Some(AbortOnDrop(handle.abort_handle()))
+}
+
+/// Shows "thinking" while the agent works on a request the live model passed to it, plays a gentle
+/// sound-of-life chime during long waits before the first answer sentence streams, and keeps
 /// in-flight pane-agent work alive across a mid-conversation live-voice WebSocket drop so the
 /// finished answer is still spoken on the reconnected session.
 struct ThinkingInvoker {
@@ -1140,6 +1203,7 @@ impl AgentToolInvoker for ThinkingInvoker {
         Box::pin(async move {
             shared.in_flight_agent_work.fetch_add(1, Ordering::SeqCst);
             shared.set_state(VoiceConversationState::Thinking);
+            let _chime = spawn_waiting_chime(Arc::clone(&shared));
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             let shared_task = Arc::clone(&shared);
             let handle = tokio::spawn(async move {
@@ -1171,6 +1235,122 @@ impl AgentToolInvoker for ThinkingInvoker {
                                 "The agent finished working on the person's request and replied:\n{}\n\
                                  Tell the person this answer briefly and naturally.",
                                 answer.text.trim()
+                            ),
+                            Ok(_) => "The agent finished working on the person's request. \
+                                      Let the person know briefly."
+                                .to_owned(),
+                            Err(error) => format!(
+                                "The agent could not finish the request: {}. Tell the person briefly.",
+                                reconnect::daemon_error_reason(&error)
+                            ),
+                        };
+                        shared_task
+                            .pending_agent_answers
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .push_back(AgentToolOutcome {
+                                text: spoken,
+                                stored_in_pane,
+                            });
+                        shared_task.agent_answer_ready.notify_one();
+                        if remaining == 0
+                            && !shared_task.has_pending_agent_answers()
+                            && shared_task.view().state == VoiceConversationState::Thinking
+                        {
+                            shared_task.set_state(VoiceConversationState::Listening);
+                        }
+                    }
+                }
+            });
+            {
+                let mut tasks = shared
+                    .agent_tasks
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                tasks.retain(|existing| !existing.is_finished());
+                tasks.push(handle.abort_handle());
+            }
+            match reply_rx.await {
+                Ok(result) => result,
+                Err(_) => Err(conversation_error(
+                    "voice_conversation_ended",
+                    "The voice conversation ended before the agent finished.",
+                )),
+            }
+        })
+    }
+
+    fn invoke_agent_streaming<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+        on_sentence: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<'a, Result<ToolInvocationOutcome, DaemonError>> {
+        let inner = Arc::clone(&self.inner);
+        let shared = Arc::clone(&self.shared);
+        let session_id = session_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let prompt = prompt.to_owned();
+        Box::pin(async move {
+            shared.in_flight_agent_work.fetch_add(1, Ordering::SeqCst);
+            shared.set_state(VoiceConversationState::Thinking);
+            let chime = Arc::new(Mutex::new(spawn_waiting_chime(Arc::clone(&shared))));
+            let (inner_tx, mut inner_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let chime_for_forwarder = Arc::clone(&chime);
+            let shared_for_forwarder = Arc::clone(&shared);
+            let forwarder = tokio::spawn(async move {
+                while let Some(sentence) = inner_rx.recv().await {
+                    // Stop the waiting chime as soon as the first real answer sentence arrives.
+                    let _ = chime_for_forwarder
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if shared_for_forwarder.view().state == VoiceConversationState::Thinking {
+                        shared_for_forwarder.set_state(VoiceConversationState::Speaking);
+                    }
+                    if on_sentence.send(sentence).is_err() {
+                        break;
+                    }
+                }
+            });
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let shared_task = Arc::clone(&shared);
+            let chime_for_task = Arc::clone(&chime);
+            let handle = tokio::spawn(async move {
+                let result = inner
+                    .invoke_agent_streaming(&session_id, &agent_id, &prompt, inner_tx)
+                    .await;
+                let _ = forwarder.await;
+                let _ = chime_for_task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let remaining = shared_task
+                    .in_flight_agent_work
+                    .fetch_sub(1, Ordering::SeqCst)
+                    .saturating_sub(1);
+                if shared_task.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                match reply_tx.send(result) {
+                    Ok(()) => {
+                        if remaining == 0
+                            && !shared_task.has_pending_agent_answers()
+                            && shared_task.view().state == VoiceConversationState::Thinking
+                        {
+                            shared_task.set_state(VoiceConversationState::Listening);
+                        }
+                    }
+                    Err(detached_result) => {
+                        let stored_in_pane = detached_result.as_ref().is_ok_and(|answer| {
+                            answer.stored_in_pane && !answer.reply.trim().is_empty()
+                        });
+                        let spoken = match detached_result {
+                            Ok(answer) if !answer.reply.trim().is_empty() => format!(
+                                "The agent finished working on the person's request and replied:\n{}\n\
+                                 Tell the person this answer briefly and naturally.",
+                                answer.reply.trim()
                             ),
                             Ok(_) => "The agent finished working on the person's request. \
                                       Let the person know briefly."
@@ -1465,6 +1645,14 @@ impl TalkReplies {
                     self.response_active = true;
                     self.deferred_user_reply = None;
                     self.pending_turns.on_response_started();
+                }
+                DuplexMark::OutOfBandResponseStarted => {
+                    // Out-of-band speech (handover ack or streamed answer sentence) reads back
+                    // pane-owned handover progress without consuming pending readback or serving
+                    // pending caller follow-ups.
+                    self.readback.on_out_of_band_response_started();
+                    self.response_active = true;
+                    self.deferred_user_reply = None;
                 }
                 DuplexMark::ResponseFinished => {
                     self.readback.on_response_finished();
@@ -1916,6 +2104,7 @@ async fn run_live_conversation(
                     invoker: Arc::clone(&plan.invoker),
                     turn_end,
                     interrupt_response: false,
+                    stream_handover_speech: true,
                 }
             },
             &mut pump,

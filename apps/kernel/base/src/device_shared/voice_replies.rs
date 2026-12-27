@@ -26,6 +26,7 @@ pub enum ReplySignal {
 /// One piece of an agent's reply. `replaces` carries the whole text of its `merge_key` so far instead of an addition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyText {
+    pub prompt_id: Option<String>,
     pub merge_key: Option<String>,
     pub text: String,
     pub replaces: bool,
@@ -35,6 +36,7 @@ pub struct ReplyText {
 impl ReplyText {
     pub fn chunk(merge_key: Option<String>, text: String, replaces: bool) -> Self {
         Self {
+            prompt_id: None,
             merge_key,
             text,
             replaces,
@@ -44,6 +46,7 @@ impl ReplyText {
 
     pub fn turn_complete() -> Self {
         Self {
+            prompt_id: None,
             merge_key: None,
             text: String::new(),
             replaces: false,
@@ -53,11 +56,17 @@ impl ReplyText {
 
     pub fn turn_cancelled() -> Self {
         Self {
+            prompt_id: None,
             merge_key: None,
             text: String::new(),
             replaces: false,
             signal: ReplySignal::TurnCancelled,
         }
+    }
+
+    pub fn with_prompt_id(mut self, prompt_id: Option<String>) -> Self {
+        self.prompt_id = prompt_id;
+        self
     }
 }
 
@@ -112,6 +121,18 @@ impl ReplyListeners {
         bytes: &[u8],
         replaces: bool,
     ) {
+        self.publish_for_prompt(session_id, agent_id, None, merge_key, bytes, replaces);
+    }
+
+    pub fn publish_for_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: Option<&str>,
+        merge_key: Option<&str>,
+        bytes: &[u8],
+        replaces: bool,
+    ) {
         if self.listened.load(Ordering::SeqCst) == 0 {
             return;
         }
@@ -122,18 +143,45 @@ impl ReplyListeners {
                 merge_key.map(str::to_owned),
                 String::from_utf8_lossy(bytes).into_owned(),
                 replaces,
-            ),
+            )
+            .with_prompt_id(prompt_id.map(str::to_owned)),
         );
     }
 
     /// Announces normal turn completion so read-aloud flushes the last sentence immediately.
     pub fn publish_turn_complete(&self, session_id: &str, agent_id: &str) {
-        self.send_event(session_id, agent_id, ReplyText::turn_complete());
+        self.publish_turn_complete_for_prompt(session_id, agent_id, None);
+    }
+
+    pub fn publish_turn_complete_for_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: Option<&str>,
+    ) {
+        self.send_event(
+            session_id,
+            agent_id,
+            ReplyText::turn_complete().with_prompt_id(prompt_id.map(str::to_owned)),
+        );
     }
 
     /// Announces turn cancellation/interruption so read-aloud drops unsaid text immediately.
     pub fn publish_turn_cancelled(&self, session_id: &str, agent_id: &str) {
-        self.send_event(session_id, agent_id, ReplyText::turn_cancelled());
+        self.publish_turn_cancelled_for_prompt(session_id, agent_id, None);
+    }
+
+    pub fn publish_turn_cancelled_for_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: Option<&str>,
+    ) {
+        self.send_event(
+            session_id,
+            agent_id,
+            ReplyText::turn_cancelled().with_prompt_id(prompt_id.map(str::to_owned)),
+        );
     }
 }
 

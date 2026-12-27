@@ -870,13 +870,17 @@ impl KernelRuntimeOwnedState {
                 failure,
             );
         if settlement_status == crate::git_observer::CompletedTurnSettlementStatus::Completed {
-            self.voice
-                .replies()
-                .publish_turn_complete(session_id, agent_id);
+            self.voice.replies().publish_turn_complete_for_prompt(
+                session_id,
+                agent_id,
+                Some(completed_prompt.id()),
+            );
         } else {
-            self.voice
-                .replies()
-                .publish_turn_cancelled(session_id, agent_id);
+            self.voice.replies().publish_turn_cancelled_for_prompt(
+                session_id,
+                agent_id,
+                Some(completed_prompt.id()),
+            );
         }
     }
 }

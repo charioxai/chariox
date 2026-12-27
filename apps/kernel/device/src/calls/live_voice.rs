@@ -415,6 +415,7 @@ impl LiveVoiceKit {
                     TurnEnd::Certain
                 },
                 interrupt_response: true,
+                stream_handover_speech: false,
             })
             .await?;
         Ok(LiveCall {
@@ -1536,7 +1537,8 @@ pub async fn run_live_voice(
                                     }
                                     caller_turn.wordless();
                                 }
-                                DuplexMark::ResponseStarted => {
+                                DuplexMark::ResponseStarted
+                                | DuplexMark::OutOfBandResponseStarted => {
                                     if let Some(pb) = pending_backchannel.take() {
                                         confirm_pending_backchannel_interrupt(
                                             &conversation,
@@ -1749,6 +1751,7 @@ pub async fn run_live_voice(
                     instructions: Some(instructions),
                     tool_description: None,
                     interrupt_response: true,
+                    stream_handover_speech: false,
                     vault: plan.vault.clone(),
                     invoker: Arc::new(AskTheCallAgent(Arc::clone(&conversation))),
                     turn_end,

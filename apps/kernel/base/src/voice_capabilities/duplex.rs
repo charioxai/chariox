@@ -159,6 +159,10 @@ impl std::ops::AddAssign for ReplyUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DuplexEvent {
     ResponseStarted,
+    /// `response.created` carrying a non-empty `response.conversation_id` (in-band answer).
+    InBandResponseStarted,
+    /// `response.created` carrying `response.conversation_id: null` (`conversation: "none"`).
+    OutOfBandResponseStarted,
     ResponseFinished(ReplyUsage),
     AudioDelta {
         pcm: Vec<u8>,
@@ -208,11 +212,34 @@ pub trait DuplexFrontUplink: Send + Sync {
         &'a self,
         guidance: &'a DuplexGuidance,
     ) -> BoxFuture<'a, Result<(), DaemonError>>;
+    /// Whether this front supports out-of-band spoken responses (`conversation: "none"`)
+    /// while a tool call is still in flight.
+    fn supports_out_of_band(&self) -> bool {
+        false
+    }
+    /// Speaks one short out-of-band utterance without modifying the active conversation history
+    /// (for handover acknowledgements and streamed sentences while `ask_chariox_agent` runs).
+    /// Returns `Ok(true)` if the front accepted the utterance, `Ok(false)` if unsupported.
+    fn speak_out_of_band<'a>(
+        &'a self,
+        _instructions: &'a str,
+    ) -> BoxFuture<'a, Result<bool, DaemonError>> {
+        Box::pin(async { Ok(false) })
+    }
     fn send_tool_result<'a>(
         &'a self,
         call_id: &'a str,
         output: &'a str,
     ) -> BoxFuture<'a, Result<(), DaemonError>>;
+    /// Delivers the tool output to the conversation context without asking the front to speak a
+    /// new reply (used when every sentence of the answer was already spoken out-of-band or muted).
+    fn send_tool_result_only<'a>(
+        &'a self,
+        call_id: &'a str,
+        output: &'a str,
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        self.send_tool_result(call_id, output)
+    }
     fn cancel_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>>;
     /// Asks the front to generate a reply for an already-committed user turn (OpenAI Realtime
     /// `response.create` when `interrupt_response: false` skipped automatic creation during an
@@ -256,8 +283,24 @@ impl DuplexUplink {
         self.inner.send_guidance(guidance).await
     }
 
+    pub fn supports_out_of_band(&self) -> bool {
+        self.inner.supports_out_of_band()
+    }
+
+    pub async fn speak_out_of_band(&self, instructions: &str) -> Result<bool, DaemonError> {
+        self.inner.speak_out_of_band(instructions).await
+    }
+
     pub async fn send_tool_result(&self, call_id: &str, output: &str) -> Result<(), DaemonError> {
         self.inner.send_tool_result(call_id, output).await
+    }
+
+    pub async fn send_tool_result_only(
+        &self,
+        call_id: &str,
+        output: &str,
+    ) -> Result<(), DaemonError> {
+        self.inner.send_tool_result_only(call_id, output).await
     }
 
     pub async fn cancel_response(&self) -> Result<(), DaemonError> {
@@ -312,6 +355,19 @@ impl AgentToolOutcome {
     }
 }
 
+/// Result of invoking a Chariox agent through a duplex voice tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolInvocationOutcome {
+    /// Complete spoken-safe answer stored as the tool output for follow-up context.
+    pub reply: String,
+    /// `true` when every spoken part of this outcome (including any error tail) was already
+    /// pushed through the streaming sentence channel so the voice front must not repeat it.
+    pub streamed_all: bool,
+    /// `true` when the answer already stands in the agent's pane history, so live Talk must not
+    /// mirror its spoken readback a second time.
+    pub stored_in_pane: bool,
+}
+
 /// Invokes a Chariox agent through the normal kernel prompt/turn path.
 pub trait AgentToolInvoker: Send + Sync {
     fn invoke_agent<'a>(
@@ -334,6 +390,27 @@ pub trait AgentToolInvoker: Send + Sync {
                 .map(AgentToolOutcome::in_pane)
         })
     }
+
+    /// Invokes the agent while delivering completed spoken sentences on `on_sentence` as they
+    /// stream, so the voice front can speak sentence 1 without waiting for the entire turn.
+    fn invoke_agent_streaming<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+        _on_sentence: mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<'a, Result<ToolInvocationOutcome, DaemonError>> {
+        Box::pin(async move {
+            let outcome = self
+                .invoke_agent_outcome(session_id, agent_id, prompt)
+                .await?;
+            Ok(ToolInvocationOutcome {
+                reply: outcome.text,
+                streamed_all: false,
+                stored_in_pane: outcome.stored_in_pane,
+            })
+        })
+    }
 }
 
 /// Per-turn timing points of a duplex conversation.
@@ -347,6 +424,9 @@ pub enum DuplexMark {
     /// answer to it starts.
     CallerWords,
     ResponseStarted,
+    /// An out-of-band spoken update (`conversation: "none"`, e.g. handover ack or streamed answer
+    /// sentence) started; it does not serve pending caller follow-ups.
+    OutOfBandResponseStarted,
     ResponseFinished,
 }
 
@@ -540,19 +620,37 @@ impl OpenAiRealtimeCodec {
         .to_string()
     }
 
+    pub fn tool_result_item_frame(call_id: &str, output: &str) -> String {
+        json!({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output,
+            }
+        })
+        .to_string()
+    }
+
     pub fn tool_result_frames(call_id: &str, output: &str) -> [String; 2] {
         [
-            json!({
-                "type": "conversation.item.create",
-                "item": {
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": output,
-                }
-            })
-            .to_string(),
+            Self::tool_result_item_frame(call_id, output),
             json!({ "type": "response.create" }).to_string(),
         ]
+    }
+
+    /// Out-of-band spoken response (`conversation: "none"`) that speaks while a function call is
+    /// still open without mutating the default conversation history.
+    pub fn out_of_band_speech_frame(instructions: &str) -> String {
+        json!({
+            "type": "response.create",
+            "response": {
+                "conversation": "none",
+                "output_modalities": ["audio"],
+                "instructions": instructions,
+            }
+        })
+        .to_string()
     }
 
     pub fn cancel_response_frame() -> String {
@@ -627,7 +725,16 @@ impl OpenAiRealtimeCodec {
         let value: Value = serde_json::from_str(text).ok()?;
         let kind = value.get("type")?.as_str()?;
         match kind {
-            "response.created" => Some(DuplexEvent::ResponseStarted),
+            "response.created" => match value
+                .get("response")
+                .and_then(|response| response.get("conversation_id"))
+            {
+                Some(Value::Null) => Some(DuplexEvent::OutOfBandResponseStarted),
+                Some(Value::String(id)) if !id.is_empty() => {
+                    Some(DuplexEvent::InBandResponseStarted)
+                }
+                _ => Some(DuplexEvent::ResponseStarted),
+            },
             "response.done" => Some(DuplexEvent::ResponseFinished(reply_usage(&value))),
             "response.output_audio.delta" => {
                 let encoded = value.get("delta")?.as_str()?;
@@ -883,6 +990,25 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         })
     }
 
+    fn supports_out_of_band(&self) -> bool {
+        true
+    }
+
+    fn speak_out_of_band<'a>(
+        &'a self,
+        instructions: &'a str,
+    ) -> BoxFuture<'a, Result<bool, DaemonError>> {
+        let frame = OpenAiRealtimeCodec::out_of_band_speech_frame(instructions);
+        Box::pin(async move {
+            self.enqueue(
+                WriterCommand::Text(frame),
+                "Could not speak handover update on live voice.",
+            )
+            .await?;
+            Ok(true)
+        })
+    }
+
     fn send_tool_result<'a>(
         &'a self,
         call_id: &'a str,
@@ -893,6 +1019,21 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
             self.enqueue(
                 WriterCommand::TextBatch(frames),
                 "Could not send the reply to live voice.",
+            )
+            .await
+        })
+    }
+
+    fn send_tool_result_only<'a>(
+        &'a self,
+        call_id: &'a str,
+        output: &'a str,
+    ) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frame = OpenAiRealtimeCodec::tool_result_item_frame(call_id, output);
+        Box::pin(async move {
+            self.enqueue(
+                WriterCommand::Text(frame),
+                "Could not record the reply on live voice.",
             )
             .await
         })

@@ -953,6 +953,7 @@ mod tests {
             instructions: Some("Continue.".to_owned()),
             tool_description: None,
             interrupt_response: false,
+            stream_handover_speech: false,
             vault: None,
             invoker: Arc::new(NoopInvoker),
             turn_end: TurnEnd::Certain,

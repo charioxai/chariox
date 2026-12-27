@@ -84,10 +84,8 @@ impl HeldReply {
                 let over = reply.iter().filter_map(finished).collect();
                 let running = reply
                     .iter()
-                    .rfind(|event| {
-                        finished(event).is_some() || **event == DuplexEvent::ResponseStarted
-                    })
-                    .is_some_and(|last| *last == DuplexEvent::ResponseStarted);
+                    .rfind(|event| finished(event).is_some() || is_started(event))
+                    .is_some_and(is_started);
                 Some(DroppedReply {
                     running,
                     items,
@@ -142,7 +140,7 @@ impl HeldReply {
                 started,
                 after_dropped,
             } => {
-                if event == DuplexEvent::ResponseStarted {
+                if is_started(&event) {
                     *started = true;
                 }
                 if !*started {
@@ -169,9 +167,20 @@ impl HeldReply {
     }
 }
 
+fn is_started(event: &DuplexEvent) -> bool {
+    matches!(
+        event,
+        DuplexEvent::ResponseStarted
+            | DuplexEvent::InBandResponseStarted
+            | DuplexEvent::OutOfBandResponseStarted
+    )
+}
+
 fn drop_late(event: DuplexEvent) -> Admit {
     match event {
-        DuplexEvent::ResponseStarted => Admit::Cancel,
+        DuplexEvent::ResponseStarted
+        | DuplexEvent::InBandResponseStarted
+        | DuplexEvent::OutOfBandResponseStarted => Admit::Cancel,
         DuplexEvent::ReplyItem { item_id } => Admit::Remove(item_id),
         DuplexEvent::ResponseFinished(usage) => Admit::Over(usage),
         _ => Admit::Nothing,
@@ -188,6 +197,8 @@ fn finished(event: &DuplexEvent) -> Option<ReplyUsage> {
 fn is_reply(event: &DuplexEvent) -> bool {
     match event {
         DuplexEvent::ResponseStarted
+        | DuplexEvent::InBandResponseStarted
+        | DuplexEvent::OutOfBandResponseStarted
         | DuplexEvent::ResponseFinished(_)
         | DuplexEvent::AudioDelta { .. }
         | DuplexEvent::ReplyItem { .. }

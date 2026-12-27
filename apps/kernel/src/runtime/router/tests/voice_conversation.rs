@@ -1184,7 +1184,31 @@ impl ScriptedTalkHarness {
             "type": "conversation.item.input_audio_transcription.completed",
             "transcript": user_text,
         }));
-        self.send_openai(serde_json::json!({ "type": "response.created" }));
+        self.send_voice_reply(voice_chunks, voice_final);
+    }
+
+    fn send_voice_reply(&self, voice_chunks: &[&str], voice_final: &str) {
+        self.send_reply_with_conversation(
+            serde_json::Value::String("conv_1".to_owned()),
+            voice_chunks,
+            voice_final,
+        );
+    }
+
+    fn send_out_of_band_reply(&self, voice_chunks: &[&str], voice_final: &str) {
+        self.send_reply_with_conversation(serde_json::Value::Null, voice_chunks, voice_final);
+    }
+
+    fn send_reply_with_conversation(
+        &self,
+        conversation_id: serde_json::Value,
+        voice_chunks: &[&str],
+        voice_final: &str,
+    ) {
+        self.send_openai(serde_json::json!({
+            "type": "response.created",
+            "response": { "conversation_id": conversation_id },
+        }));
         self.send_openai(serde_json::json!({
             "type": "response.output_audio.delta",
             "delta": SILENT_PCM_B64,
@@ -1202,23 +1226,18 @@ impl ScriptedTalkHarness {
         self.send_openai(serde_json::json!({ "type": "response.done" }));
     }
 
-    fn send_voice_reply(&self, voice_chunks: &[&str], voice_final: &str) {
-        self.send_openai(serde_json::json!({ "type": "response.created" }));
-        self.send_openai(serde_json::json!({
-            "type": "response.output_audio.delta",
-            "delta": SILENT_PCM_B64,
-        }));
-        for chunk in voice_chunks {
-            self.send_openai(serde_json::json!({
-                "type": "response.output_audio_transcript.delta",
-                "delta": chunk,
-            }));
-        }
-        self.send_openai(serde_json::json!({
-            "type": "response.output_audio_transcript.done",
-            "transcript": voice_final,
-        }));
-        self.send_openai(serde_json::json!({ "type": "response.done" }));
+    /// Consumes the out-of-band handover acknowledgement Talk queues when the live voice calls
+    /// `ask_chariox_agent` silently without speaking a handover line first.
+    fn consume_silent_handover_ack(&self, since: usize) -> usize {
+        self.wait_client_frame_since(since, "out-of-band handover ack response.create", |f| {
+            f["type"] == "response.create" && f["response"]["conversation"] == "none"
+        });
+        let after = self.client_frame_count();
+        self.send_out_of_band_reply(
+            &["Got it, checking that now."],
+            "Got it, checking that now.",
+        );
+        after
     }
 
     fn outline_turns(&self) -> Vec<crate::local::SessionHistoryOutlineTurn> {
@@ -1345,7 +1364,10 @@ fn talk_quick_agent_handover_keeps_agent_text_once_without_readback_or_paraphras
         "type": "conversation.item.input_audio_transcription.completed",
         "transcript": "Check the deploy schedule.",
     }));
-    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.created",
+        "response": { "conversation_id": "conv_1" },
+    }));
     talk.send_openai(serde_json::json!({
         "type": "response.output_audio.delta",
         "delta": SILENT_PCM_B64,
@@ -1376,7 +1398,7 @@ fn talk_quick_agent_handover_keeps_agent_text_once_without_readback_or_paraphras
     talk.wait_client_frame_since(since, "response.create after tool output", |f| {
         f["type"] == "response.create"
     });
-    talk.send_voice_reply(
+    talk.send_out_of_band_reply(
         &["The deploy is confirmed ", "for Thursday at ten."],
         verbatim,
     );
@@ -1387,7 +1409,10 @@ fn talk_quick_agent_handover_keeps_agent_text_once_without_readback_or_paraphras
         "type": "conversation.item.input_audio_transcription.completed",
         "transcript": "Check the test suite.",
     }));
-    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.created",
+        "response": { "conversation_id": "conv_1" },
+    }));
     talk.send_openai(serde_json::json!({
         "type": "response.function_call_arguments.done",
         "call_id": "call_tests_2",
@@ -1396,18 +1421,19 @@ fn talk_quick_agent_handover_keeps_agent_text_once_without_readback_or_paraphras
     }));
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
+    let after_ack2 = talk.consume_silent_handover_ack(since2);
     let run_id2 = talk.wait_active_prompt("Check the test suite.");
     let agent_text2 = "All forty-two unit and integration checks passed on the branch.";
     let paraphrase2 = "Every check passed cleanly.";
     talk.agent_writes(&run_id2, agent_text2);
     talk.agent_completes();
-    talk.wait_client_frame_since(since2, "second tool output sent to voice", |f| {
+    talk.wait_client_frame_since(after_ack2, "second tool output sent to voice", |f| {
         f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
     });
-    talk.wait_client_frame_since(since2, "second response.create", |f| {
+    talk.wait_client_frame_since(after_ack2, "second response.create", |f| {
         f["type"] == "response.create"
     });
-    talk.send_voice_reply(&[paraphrase2], paraphrase2);
+    talk.send_out_of_band_reply(&[paraphrase2], paraphrase2);
 
     // Trailing direct turn synchronizes the mirror task without sleeps.
     talk.send_direct_exchange("Thanks.", &["Happy to help."], "Happy to help.");
@@ -1462,7 +1488,10 @@ fn talk_slow_agent_with_direct_question_in_between_keeps_each_answer_once() {
         "type": "conversation.item.input_audio_transcription.completed",
         "transcript": "Run the slow check.",
     }));
-    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.created",
+        "response": { "conversation_id": "conv_1" },
+    }));
     talk.send_openai(serde_json::json!({
         "type": "response.function_call_arguments.done",
         "call_id": "call_slow_1",
@@ -1470,6 +1499,7 @@ fn talk_slow_agent_with_direct_question_in_between_keeps_each_answer_once() {
         "arguments": serde_json::json!({ "prompt": "Run the slow check." }).to_string(),
     }));
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
+    let after_ack = talk.consume_silent_handover_ack(since);
     let run_id = talk.wait_active_prompt("Run the slow check.");
 
     // While the slow agent is still working, person asks a simple question the voice answers directly.
@@ -1481,13 +1511,13 @@ fn talk_slow_agent_with_direct_question_in_between_keeps_each_answer_once() {
     let slow_answer = "The slow check finished with zero warnings.";
     talk.agent_writes(&run_id, slow_answer);
     talk.agent_completes();
-    talk.wait_client_frame_since(since, "slow tool output sent to voice", |f| {
+    talk.wait_client_frame_since(after_ack, "slow tool output sent to voice", |f| {
         f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
     });
-    talk.wait_client_frame_since(since, "response.create after slow tool", |f| {
+    talk.wait_client_frame_since(after_ack, "response.create after slow tool", |f| {
         f["type"] == "response.create"
     });
-    talk.send_voice_reply(&[slow_answer], slow_answer);
+    talk.send_out_of_band_reply(&[slow_answer], slow_answer);
 
     // Sync mirror task.
     talk.send_direct_exchange("All good?", &["All good here."], "All good here.");
@@ -1518,7 +1548,10 @@ fn talk_noise_does_not_cancel_readback_and_provider_cancellation_keeps_next_dire
         "type": "conversation.item.input_audio_transcription.completed",
         "transcript": "When does my package arrive?",
     }));
-    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.created",
+        "response": { "conversation_id": "conv_1" },
+    }));
     talk.send_openai(serde_json::json!({
         "type": "response.function_call_arguments.done",
         "call_id": "call_pkg_1",
@@ -1527,20 +1560,24 @@ fn talk_noise_does_not_cancel_readback_and_provider_cancellation_keeps_next_dire
     }));
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
+    let after_ack = talk.consume_silent_handover_ack(since);
     let run_id = talk.wait_active_prompt("When does my package arrive?");
     let agent_answer = "Your package arrives on Friday afternoon.";
     talk.agent_writes(&run_id, agent_answer);
     talk.agent_completes();
-    talk.wait_client_frame_since(since, "tool output sent", |f| {
+    talk.wait_client_frame_since(after_ack, "tool output sent", |f| {
         f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
     });
     let before_readback = talk.client_frame_count();
-    talk.wait_client_frame_since(since, "response.create sent", |f| {
+    talk.wait_client_frame_since(after_ack, "response.create sent", |f| {
         f["type"] == "response.create"
     });
 
     // A noise during readback must not cancel the reply.
-    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.created",
+        "response": { "conversation_id": serde_json::Value::Null },
+    }));
     talk.send_openai(serde_json::json!({
         "type": "response.output_audio.delta",
         "delta": SILENT_PCM_B64,
@@ -1602,7 +1639,10 @@ fn talk_agent_failure_keeps_spoken_reason_in_history() {
         "type": "conversation.item.input_audio_transcription.completed",
         "transcript": "Deploy to staging.",
     }));
-    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.created",
+        "response": { "conversation_id": "conv_1" },
+    }));
     talk.send_openai(serde_json::json!({
         "type": "response.function_call_arguments.done",
         "call_id": "call_fail_1",
@@ -1611,13 +1651,14 @@ fn talk_agent_failure_keeps_spoken_reason_in_history() {
     }));
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
+    let after_ack = talk.consume_silent_handover_ack(since);
     let _run_id = talk.wait_active_prompt("Deploy to staging.");
     // Agent stops without writing any answer in the pane.
     talk.agent_cancels_without_answer();
-    talk.wait_client_frame_since(since, "failure tool output sent to voice", |f| {
+    talk.wait_client_frame_since(after_ack, "failure tool output sent to voice", |f| {
         f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
     });
-    talk.wait_client_frame_since(since, "response.create after agent failure", |f| {
+    talk.wait_client_frame_since(after_ack, "response.create after agent failure", |f| {
         f["type"] == "response.create"
     });
 
@@ -1656,7 +1697,10 @@ fn talk_history_after_restart_keeps_each_answer_once() {
             "type": "conversation.item.input_audio_transcription.completed",
             "transcript": "Check the build.",
         }));
-        talk.send_openai(serde_json::json!({ "type": "response.created" }));
+        talk.send_openai(serde_json::json!({
+            "type": "response.created",
+            "response": { "conversation_id": "conv_1" },
+        }));
         talk.send_openai(serde_json::json!({
             "type": "response.function_call_arguments.done",
             "call_id": "call_restart_1",
@@ -1665,16 +1709,17 @@ fn talk_history_after_restart_keeps_each_answer_once() {
         }));
         talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
+        let after_ack = talk.consume_silent_handover_ack(since);
         let run_id = talk.wait_active_prompt("Check the build.");
         talk.agent_writes(&run_id, agent_answer);
         talk.agent_completes();
-        talk.wait_client_frame_since(since, "tool output sent", |f| {
+        talk.wait_client_frame_since(after_ack, "tool output sent", |f| {
             f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
         });
-        talk.wait_client_frame_since(since, "response.create sent", |f| {
+        talk.wait_client_frame_since(after_ack, "response.create sent", |f| {
             f["type"] == "response.create"
         });
-        talk.send_voice_reply(&[agent_answer], agent_answer);
+        talk.send_out_of_band_reply(&[agent_answer], agent_answer);
 
         talk.send_direct_exchange("Are we ready?", &[direct_answer], direct_answer);
         talk.wait_for_text_in_outline(direct_answer);
@@ -1707,7 +1752,10 @@ fn talk_agent_completion_mid_direct_response_keeps_direct_answer_and_suppresses_
         "type": "conversation.item.input_audio_transcription.completed",
         "transcript": "Run the nightly audit.",
     }));
-    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.created",
+        "response": { "conversation_id": "conv_1" },
+    }));
     talk.send_openai(serde_json::json!({
         "type": "response.function_call_arguments.done",
         "call_id": "call_overlap_1",
@@ -1715,6 +1763,7 @@ fn talk_agent_completion_mid_direct_response_keeps_direct_answer_and_suppresses_
         "arguments": serde_json::json!({ "prompt": "Run the nightly audit." }).to_string(),
     }));
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
+    let after_ack = talk.consume_silent_handover_ack(since);
     let run_id = talk.wait_active_prompt("Run the nightly audit.");
 
     // Person asks a direct question and the voice starts answering it BEFORE the slow agent finishes.
@@ -1725,7 +1774,10 @@ fn talk_agent_completion_mid_direct_response_keeps_direct_answer_and_suppresses_
         "type": "conversation.item.input_audio_transcription.completed",
         "transcript": "What time is noon?",
     }));
-    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.created",
+        "response": { "conversation_id": "conv_1" },
+    }));
     talk.send_openai(serde_json::json!({
         "type": "response.output_audio.delta",
         "delta": SILENT_PCM_B64,
@@ -1739,11 +1791,8 @@ fn talk_agent_completion_mid_direct_response_keeps_direct_answer_and_suppresses_
     let agent_answer = "Nightly audit passed cleanly.";
     talk.agent_writes(&run_id, agent_answer);
     talk.agent_completes();
-    talk.wait_client_frame_since(since, "overlap tool output sent to voice", |f| {
+    talk.wait_client_frame_since(after_ack, "overlap tool output sent to voice", |f| {
         f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
-    });
-    talk.wait_client_frame_since(since, "response.create after overlap tool", |f| {
-        f["type"] == "response.create"
     });
 
     // The in-flight direct response completes its transcript and finishes.
@@ -1753,8 +1802,11 @@ fn talk_agent_completion_mid_direct_response_keeps_direct_answer_and_suppresses_
     }));
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
-    // Then the live voice starts its readback response for the completed agent tool result.
-    talk.send_voice_reply(&[agent_answer], agent_answer);
+    // Once the direct response ends, live voice queues the streamed out-of-band readback.
+    talk.wait_client_frame_since(after_ack, "response.create after overlap tool", |f| {
+        f["type"] == "response.create"
+    });
+    talk.send_out_of_band_reply(&[agent_answer], agent_answer);
 
     // Trailing direct turn synchronizes the mirror task without sleeps.
     talk.send_direct_exchange("Thanks.", &["You are welcome."], "You are welcome.");
@@ -1784,7 +1836,10 @@ fn talk_noise_before_readback_response_started_does_not_duplicate_readback() {
         "type": "conversation.item.input_audio_transcription.completed",
         "transcript": "Check inventory.",
     }));
-    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.created",
+        "response": { "conversation_id": "conv_1" },
+    }));
     talk.send_openai(serde_json::json!({
         "type": "response.function_call_arguments.done",
         "call_id": "call_inv_1",
@@ -1793,14 +1848,15 @@ fn talk_noise_before_readback_response_started_does_not_duplicate_readback() {
     }));
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
+    let after_ack = talk.consume_silent_handover_ack(since);
     let run_id = talk.wait_active_prompt("Check inventory.");
     let agent_answer = "Inventory is fully stocked.";
     talk.agent_writes(&run_id, agent_answer);
     talk.agent_completes();
-    talk.wait_client_frame_since(since, "inventory tool output sent to voice", |f| {
+    talk.wait_client_frame_since(after_ack, "inventory tool output sent to voice", |f| {
         f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
     });
-    talk.wait_client_frame_since(since, "response.create after inventory tool", |f| {
+    talk.wait_client_frame_since(after_ack, "response.create after inventory tool", |f| {
         f["type"] == "response.create"
     });
 
@@ -1809,7 +1865,7 @@ fn talk_noise_before_readback_response_started_does_not_duplicate_readback() {
     talk.send_openai(serde_json::json!({ "type": "input_audio_buffer.speech_stopped" }));
 
     // The readback response still follows and must not be duplicated into pane history.
-    talk.send_voice_reply(&[agent_answer], agent_answer);
+    talk.send_out_of_band_reply(&[agent_answer], agent_answer);
 
     // Trailing direct turn synchronizes the mirror task without sleeps.
     talk.send_direct_exchange("Got it.", &["Sure thing."], "Sure thing.");
@@ -1967,5 +2023,32 @@ fn prompt_the_agent_returns_plain_spoken_only_sentences_for_stopped_and_still_wo
     assert_eq!(
         plain_step_by_step,
         "The agent is still working on it; the answer will be in its pane."
+    );
+}
+
+#[test]
+fn voice_conversation_captions_do_not_echo_onto_agent_reply_stream() {
+    let harness = LocalRouterTestHarness::new();
+    let (session_id, agent_id) = owners_room(&harness);
+    let state = harness.runtime_state();
+    let mut replies = state
+        .voice_service()
+        .replies()
+        .listen(&session_id, &agent_id);
+
+    state.record_voice_conversation_caption(
+        &session_id,
+        &agent_id,
+        "vc-no-echo-1",
+        "voice:vc-no-echo-1:t1",
+        1,
+        crate::local::VoiceCaptionSpeaker::Voice,
+        "One moment, I am asking your agent.",
+        "One moment, I am asking your agent.",
+    );
+
+    assert!(
+        replies.try_recv().is_err(),
+        "voice captions must never be echoed back onto voice.replies() (would cause a speech feedback loop)"
     );
 }
