@@ -68,6 +68,8 @@ pub(super) struct Discovery {
     /// After a failed question the last list still routes until then, so that it is not asked
     /// again with every look.
     pub routes_until: Option<Instant>,
+    /// The last question, if it failed: when, and with which message.
+    failed: Option<(Instant, String)>,
     /// Extra questions asked for a kernel or machine Cloud does not list online, and since when.
     missing: BTreeMap<String, (Instant, u8)>,
     grants: BTreeMap<Grant, (i64, String)>,
@@ -109,6 +111,29 @@ impl Discovery {
 
     pub fn asking(&mut self) {
         self.asked_at = Some(Instant::now());
+    }
+
+    /// The failure of a question that was still running at `waiting_since`. Whoever waited for it
+    /// takes its result, as it would take its answer: a Cloud that does not answer then costs all
+    /// of them one time limit together, not one after another.
+    pub fn failed_while_waiting(&self, waiting_since: Instant) -> Option<DaemonError> {
+        self.failed
+            .as_ref()
+            .filter(|(at, _)| *at >= waiting_since)
+            .map(|(_, message)| DaemonError::LocalTransport {
+                operation: "cloud relay request",
+                message: message.clone(),
+            })
+    }
+
+    pub fn asked(&mut self, error: Option<&DaemonError>) {
+        self.failed = match error {
+            Some(DaemonError::LocalTransport {
+                operation: "cloud relay request",
+                message,
+            }) => Some((Instant::now(), message.clone())),
+            _ => None,
+        };
     }
 
     pub fn answered(&mut self, until: Instant, directory: VisibleDirectory) {

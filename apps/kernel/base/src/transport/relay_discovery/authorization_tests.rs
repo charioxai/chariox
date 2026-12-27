@@ -488,6 +488,9 @@ async fn counted_directory(
                 && counters.0.load(Ordering::SeqCst) > 1
             {
                 ("503 Service Unavailable", "{}")
+            } else if refuse == "slow-failure" && method == "GET" {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                ("503 Service Unavailable", "{}")
             } else if refuse == "late" && method == "GET" && counters.0.load(Ordering::SeqCst) > 1 {
                 (
                     "200 OK",
@@ -533,6 +536,58 @@ async fn row2596_concurrent_and_sequential_queries_share_only_matching_grants() 
     metadata_discovery_config(&config).await.unwrap();
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     assert_eq!(grants.load(Ordering::SeqCst), 3);
+}
+
+// The home was started while Cloud did not answer: nothing is kept yet, and every asker waited
+// out its own time limit after all the others.
+#[tokio::test]
+async fn a_failed_question_answers_everyone_who_waited_for_it() {
+    let (config, reads, _) = counted_directory("slow-failure").await;
+    let results =
+        futures_util::future::join_all((0..4).map(|_| metadata_discovery_config(&config))).await;
+    for result in results {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("503"), "{error}");
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "one question for all four");
+    metadata_discovery_config(&config).await.unwrap_err();
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "whoever comes later asks Cloud again"
+    );
+}
+
+#[tokio::test]
+async fn an_asker_that_gives_up_leaves_no_failure_and_nobody_hanging() {
+    let (config, reads, _) = counted_directory("slow-failure").await;
+    let (gave_up, waited) = tokio::join!(
+        timeout(
+            Duration::from_millis(100),
+            metadata_discovery_config(&config)
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            timeout(Duration::from_secs(5), metadata_discovery_config(&config)).await
+        }
+    );
+    assert!(gave_up.is_err(), "the first asker gave up");
+    let error = waited.expect("the second one gets its answer").unwrap_err();
+    assert!(error.to_string().contains("503"), "{error}");
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "it asked Cloud itself");
+}
+
+#[tokio::test]
+async fn cloud_is_asked_once_when_it_tells_everyone_to_wait() {
+    let (config, reads, _) = counted_directory("GET").await;
+    for result in
+        futures_util::future::join_all((0..4).map(|_| metadata_discovery_config(&config))).await
+    {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("retry in 37 seconds"), "{error}");
+    }
+    metadata_discovery_config(&config).await.unwrap_err();
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

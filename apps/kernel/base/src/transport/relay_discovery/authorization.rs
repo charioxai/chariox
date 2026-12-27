@@ -181,6 +181,7 @@ async fn read_directory(
         return Ok(None);
     }
     let shared = cache::shared(profile);
+    let waiting_since = tokio::time::Instant::now();
     let mut cache = shared.lock().await;
     let now = tokio::time::Instant::now();
     let routes = matches!(usage, DirectoryUse::Routing | DirectoryUse::Find(_))
@@ -204,26 +205,33 @@ async fn read_directory(
         }
     }
     cache.admit()?;
-    cache.asking();
-    let directory =
-        match crate::runtime::cloud_api_client::get_cloud_kernel_directory(profile).await {
-            Ok(directory) => directory,
-            Err(error) => {
-                let error = cache.failure(error);
-                if matches!(usage, DirectoryUse::PeerFollow)
-                    || matches!(error, DaemonError::CloudDiscoveryLimited { .. })
-                {
-                    return Err(error);
-                }
-                cache.routes_until = Some(tokio::time::Instant::now() + KEPT);
-                // A transient outage may use the last answer for routing, never as removal evidence.
-                return cache
-                    .directory
-                    .as_ref()
-                    .map(|(_, last)| Some(last.clone()))
-                    .ok_or(error);
+    let asked = match cache.failed_while_waiting(waiting_since) {
+        Some(error) => Err(error),
+        None => {
+            cache.asking();
+            let asked = crate::runtime::cloud_api_client::get_cloud_kernel_directory(profile).await;
+            cache.asked(asked.as_ref().err());
+            asked
+        }
+    };
+    let directory = match asked {
+        Ok(directory) => directory,
+        Err(error) => {
+            let error = cache.failure(error);
+            if matches!(usage, DirectoryUse::PeerFollow)
+                || matches!(error, DaemonError::CloudDiscoveryLimited { .. })
+            {
+                return Err(error);
             }
-        };
+            cache.routes_until = Some(tokio::time::Instant::now() + KEPT);
+            // A transient outage may use the last answer for routing, never as removal evidence.
+            return cache
+                .directory
+                .as_ref()
+                .map(|(_, last)| Some(last.clone()))
+                .ok_or(error);
+        }
+    };
     if directory
         .get("accountId")
         .is_some_and(|id| id.as_str() != Some(profile.account_id.as_str()))
