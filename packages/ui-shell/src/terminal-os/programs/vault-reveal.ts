@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react"
 import type { VaultEntriesModel } from "@chariox/terminal-domain"
 import { reportBackgroundReadError } from "../ui-error.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "../page-screen-blank.js"
 
 /**
  * Only this owner's live field holds the response; shared inventory and React state never do.
@@ -34,13 +35,17 @@ export function useVaultReveal(model: VaultEntriesModel, id: string, enabled: bo
     else setRetry(action)
     return null
   }
+  const isUnseen = () => field.current?.ownerDocument.visibilityState === "hidden" || pageScreenIsBlanked()
   const toggle = async () => {
     if (active.current) { hide(); return }
-    if (!enabled) return
+    if (!enabled || isUnseen()) return
     active.current = true
     const request = ++sequence.current
     const value = await read(request, "reveal")
-    if (value === null) { if (request === sequence.current) active.current = false; return }
+    if (value === null || isUnseen()) {
+      if (request === sequence.current) active.current = false
+      return
+    }
     if (field.current) { field.current.value = value; setVisible(true) }
   }
   const copy = async () => {
@@ -64,14 +69,16 @@ export function useVaultReveal(model: VaultEntriesModel, id: string, enabled: bo
     mounted.current = true
     const input = field.current
     const document = input?.ownerDocument
-    const visibility = () => { if (document?.visibilityState !== "visible") hide() }
+    const visibility = () => { if (document?.visibilityState !== "visible" || pageScreenIsBlanked()) hide() }
     document?.addEventListener("visibilitychange", visibility)
+    const stopBlanked = onPageScreenBlanked(() => { if (pageScreenIsBlanked()) hide() })
     return () => {
       mounted.current = false
       clearTimeout(confirmation.current)
       hide()
       if (input) { input.value = ""; input.type = "password" }
       document?.removeEventListener("visibilitychange", visibility)
+      stopBlanked()
     }
   }, [model, id, enabled])
   return { field, toggle: () => void toggle(), copy: () => void copy(), release: hide, notice, retry: retry === null ? null : { again: retry === "copy" ? () => void copy() : () => void toggle() }, visible, copied }
