@@ -1284,11 +1284,15 @@ export class KernelBrowserHost {
     }));
   }
   clearFormDraftTimers() {
-    for (const timer of this.formDraftTimers.values()) clearTimeout(timer);
-    this.formDraftTimers.clear();
-    for (const timer of this.formDraftRestoreTimers) clearTimeout(timer);
-    this.formDraftRestoreTimers.clear();
-    this.formDraftRestoreTasks.clear();
+    if (this.formDraftTimers) {
+      for (const timer of this.formDraftTimers.values()) clearTimeout(timer);
+      this.formDraftTimers.clear();
+    }
+    if (this.formDraftRestoreTimers) {
+      for (const timer of this.formDraftRestoreTimers) clearTimeout(timer);
+      this.formDraftRestoreTimers.clear();
+    }
+    this.formDraftRestoreTasks?.clear();
   }
   async snapshotTabFormDraft(tab, browser = this.browser) {
     if (!tab || !browser || !this.isBrowserLive(browser) || this.restoring || this.protection.unknown) return false;
@@ -1702,17 +1706,21 @@ export class KernelBrowserHost {
     }
     this.tabHistory?.prune(this.tabs.keys());
     this.formDrafts?.prune(this.tabs.keys());
-    for (const id of [...this.secretFilledDocs.keys()]) {
-      const liveTab = this.tabs.get(id);
-      if (!liveTab || liveTab.document_id !== this.secretFilledDocs.get(id)) this.secretFilledDocs.delete(id);
+    if (this.secretFilledDocs) {
+      for (const id of [...this.secretFilledDocs.keys()]) {
+        const liveTab = this.tabs.get(id);
+        if (!liveTab || liveTab.document_id !== this.secretFilledDocs.get(id)) this.secretFilledDocs.delete(id);
+      }
     }
-    for (const [id, timer] of [...this.formDraftTimers.entries()]) {
-      if (!this.tabs.has(id)) { clearTimeout(timer); this.formDraftTimers.delete(id); }
+    if (this.formDraftTimers) {
+      for (const [id, timer] of [...this.formDraftTimers.entries()]) {
+        if (!this.tabs.has(id)) { clearTimeout(timer); this.formDraftTimers.delete(id); }
+      }
     }
     let formDraftsChanged = false;
     for (const tab of this.tabs.values()) {
       if (this.formDrafts?.noteLiveTab(tab.tab_id, tab.url, tab.document_id)) formDraftsChanged = true;
-      if (!this.restoring && !this.quarantinedRestoreUrls.has(tab.tab_id) && !this.webBotAuthRestoreUrls.has(tab.tab_id)) {
+      if (!this.restoring && !this.quarantinedRestoreUrls?.has(tab.tab_id) && !this.webBotAuthRestoreUrls?.has(tab.tab_id)) {
         const pending = this.formDrafts?.pendingFor(tab.tab_id);
         if (pending && normalizeDraftUrl(tab.url) === pending.url) {
           this.scheduleFormDraftRestore(tab.tab_id, this.generation);
