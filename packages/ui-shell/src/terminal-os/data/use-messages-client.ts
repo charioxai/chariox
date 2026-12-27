@@ -230,7 +230,11 @@ export function useMessagesData(
       publishThreadDetail(detail.thread, keepShownWords(previous, detail.messages))
     } catch (err) {
       if (request !== detailRequest.current || keptForUnlock(err)) return
-      if (threadGone(err)) setSelectedThreadId(current => current === threadId ? null : current)
+      if (threadGone(err)) {
+        if (store && kernelId) store.forget(messagesThreadDetailResource, kernelId, { threadId })
+        if (localMessagesRef.current.threadId === threadId) localMessagesRef.current = { threadId: null, messages: [] }
+        setSelectedThreadId(current => current === threadId ? null : current)
+      }
       else setError(errorMessage(err))
     } finally {
       if (request === detailRequest.current) setLoadingMessages(false)
@@ -361,6 +365,10 @@ export function useMessagesData(
       const deleted = await client.deleteThread(threadId)
       updateStatus(prev => ({ ...prev, unread_count: deleted.unread_count }))
       publishThreads(threadsRef.current.filter(t => t.thread_id !== threadId))
+      if (store && kernelId) store.forget(messagesThreadDetailResource, kernelId, { threadId })
+      if (localMessagesRef.current.threadId === threadId) {
+        localMessagesRef.current = { threadId: null, messages: [] }
+      }
       if (selectedRef.current === threadId) {
         setSelectedThreadId(null)
         setLocalActiveThread(null)
@@ -369,7 +377,7 @@ export function useMessagesData(
     } catch (err) {
       setError(actionError(err, "The conversation was not deleted because the screen was locked. Try again."))
     }
-  }, [client, updateStatus, publishThreads])
+  }, [client, store, kernelId, updateStatus, publishThreads])
 
   const saveRules = useCallback(async (rules: MessagesRules): Promise<MessagesRules | null> => {
     if (!client) return null
