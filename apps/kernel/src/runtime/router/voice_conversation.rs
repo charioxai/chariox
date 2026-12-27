@@ -410,22 +410,13 @@ fn emit_spoken_sentences(
     }
 }
 
-fn reply_belongs_to_prompt(
-    piece: &crate::voice::replies::ReplyText,
-    prompt_id: &str,
-    began: bool,
-) -> bool {
-    if piece
-        .merge_key
-        .as_deref()
-        .is_some_and(|key| key.starts_with("voice:"))
-    {
-        return false;
-    }
-    match piece.prompt_id.as_deref() {
-        Some(id) => id == prompt_id,
-        None => began,
-    }
+// A queued prompt may already be active by the time we read the previous turn's chunks.
+fn reply_belongs_to_prompt(piece: &crate::voice::replies::ReplyText, prompt_id: &str) -> bool {
+    piece.prompt_id.as_deref() == Some(prompt_id)
+        && !piece
+            .merge_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("voice:"))
 }
 
 fn normalize_spoken_whitespace(text: &str) -> String {
@@ -514,15 +505,13 @@ impl PromptTheAgent {
                 }),
             )
             .await?;
-        let (prompt_id, mut began) = match submitted {
+        let prompt_id = match submitted {
             LocalDaemonResponse::PromptSubmitted {
-                outcome: PromptSubmissionOutcome::Started { prompt },
+                outcome:
+                    PromptSubmissionOutcome::Started { prompt }
+                    | PromptSubmissionOutcome::Queued { prompt },
                 ..
-            } => (prompt.id().to_owned(), true),
-            LocalDaemonResponse::PromptSubmitted {
-                outcome: PromptSubmissionOutcome::Queued { prompt },
-                ..
-            } => (prompt.id().to_owned(), false),
+            } => prompt.id().to_owned(),
             _ => {
                 return Err(conversation_error(
                     "voice_conversation_prompt_refused",
@@ -539,9 +528,7 @@ impl PromptTheAgent {
                     loop {
                         match replies.try_recv() {
                             Ok(piece) => {
-                                began = began
-                                    || state.is_prompt_active(session_id, agent_id, &prompt_id);
-                                if reply_belongs_to_prompt(&piece, &prompt_id, began) {
+                                if reply_belongs_to_prompt(&piece, &prompt_id) {
                                     match piece.signal {
                                         ReplySignal::Chunk => emit_spoken_sentences(
                                             splitter.push(&piece),
@@ -591,7 +578,7 @@ impl PromptTheAgent {
                     loop {
                         match replies.try_recv() {
                             Ok(piece) => {
-                                if reply_belongs_to_prompt(&piece, &prompt_id, began) {
+                                if reply_belongs_to_prompt(&piece, &prompt_id) {
                                     match piece.signal {
                                         ReplySignal::Chunk => emit_spoken_sentences(
                                             splitter.push(&piece),
@@ -654,8 +641,7 @@ impl PromptTheAgent {
                 biased;
                 piece = replies.recv(), if on_sentence.is_some() => match piece {
                     Ok(piece) => {
-                        began = began || state.is_prompt_active(session_id, agent_id, &prompt_id);
-                        if reply_belongs_to_prompt(&piece, &prompt_id, began) {
+                        if reply_belongs_to_prompt(&piece, &prompt_id) {
                             match piece.signal {
                                 ReplySignal::Chunk => emit_spoken_sentences(
                                     splitter.push(&piece),
@@ -985,9 +971,10 @@ mod tests {
             ),
             "prompt must settle EndedWithoutAnswer before publishing caption"
         );
-        state.voice_service().replies().publish(
+        state.voice_service().replies().publish_for_prompt(
             &session_id,
             &agent_id,
+            Some(&prompt_id),
             Some("voice:vc-1:t1"),
             b"Handover caption echoed during cancel. ",
             false,

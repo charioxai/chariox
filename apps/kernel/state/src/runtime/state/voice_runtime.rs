@@ -322,20 +322,6 @@ impl KernelRuntimeState {
             })?
     }
 
-    /// Whether `prompt_id` is currently the active turn for `agent_id` in `session_id`.
-    pub fn is_prompt_active(&self, session_id: &str, agent_id: &str, prompt_id: &str) -> bool {
-        self.owned
-            .session_store
-            .get_session(session_id)
-            .ok()
-            .and_then(|session| {
-                self.owned
-                    .prompt_state_owner
-                    .active_prompt_for_agent_snapshot(&session, agent_id)
-            })
-            .is_some_and(|prompt| prompt.id() == prompt_id)
-    }
-
     /// Where a prompt the person submitted stands: still queued or running, answered, or ended with no answer.
     pub fn completed_prompt_answer(
         &self,

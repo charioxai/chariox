@@ -323,11 +323,14 @@ impl ProviderOutputFanout {
                 continues_replacement: false,
             };
         }
+        let mut prompt_metadata =
+            self.active_prompt_transcript_metadata_for_agent(session_id, agent_id);
         if let (TerminalOutputKind::ProviderOutput, Some(agent_id)) = (&kind, agent_id) {
             // Row 1248: read aloud as it is written.
-            self.voice_replies.publish(
+            self.voice_replies.publish_for_prompt(
                 session_id,
                 agent_id,
+                prompt_metadata.prompt_id.as_deref(),
                 merge_key.as_deref(),
                 &delta_bytes,
                 replaces,
@@ -343,8 +346,6 @@ impl ProviderOutputFanout {
             );
             self.with_metaagent_trace_recipient_ids(session_id, agent_id, recipient_attachment_ids)
         };
-        let mut prompt_metadata =
-            self.active_prompt_transcript_metadata_for_agent(session_id, agent_id);
         // History first, so the live record carries its history sequence.
         let mut sequence = None;
         if kind != TerminalOutputKind::PromptEcho && kind != TerminalOutputKind::ProviderTerminal {
