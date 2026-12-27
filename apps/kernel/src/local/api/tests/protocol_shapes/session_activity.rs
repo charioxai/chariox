@@ -26,7 +26,7 @@ fn semantic_session_activity_protocol_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "2a95953fc3af0758aeddf61850d06fd0dc6a828aff95b64f54cb266853e9b004"
+        "a4c077f1c62549d283bdcdebd61c56e94dee8e4a1e60784f8de069bb81bb93c5"
     );
 }
 

@@ -330,6 +330,7 @@ mod tests {
                 resend: None,
                 flush: None,
                 materialize: None,
+                left: None,
             })
             .browser_input_key()
             .unwrap()
@@ -371,6 +372,7 @@ mod tests {
             resend: None,
             flush: None,
             materialize: None,
+            left: None,
         })
         .browser_input_key()
         .unwrap();
