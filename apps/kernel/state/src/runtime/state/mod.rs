@@ -1903,7 +1903,10 @@ impl KernelRuntimeState {
                     .take()
                     .expect("one App startup task per kernel");
                 let startup_config = startup_runtime.owned.config_projection.snapshot();
-                let startup_owner = startup_runtime.owned.config_projection.local_owner_user_id();
+                let startup_owner = startup_runtime
+                    .owned
+                    .config_projection
+                    .local_owner_user_id();
                 if crate::runtime::builtin_apps::builtin_apps_dir().is_some() {
                     crate::runtime::builtin_apps::ensure_builtin_apps_installed(
                         startup_runtime.owned.durable_state_store.clone(),
