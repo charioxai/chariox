@@ -423,10 +423,9 @@ impl CallService {
     /// stays ringing and remembers the reason for this ringing card until a voice becomes ready.
     pub fn mark_call_no_voice(&self, call_id: &str, reason: &str) -> Option<CallSnapshot> {
         let mut state = self.lock();
-        let tracked = state
-            .calls
-            .get_mut(call_id)
-            .filter(|tracked| tracked.snapshot.state == CallState::RingingIn && !tracked.acting)?;
+        let tracked = state.calls.get_mut(call_id).filter(|tracked| {
+            tracked.snapshot.state == CallState::RingingIn && !tracked.action.is_active()
+        })?;
         tracked.snapshot.agent_unavailable = Some(reason.to_string());
         tracked.no_voice_reason = Some(reason.to_string());
         Some(tracked.snapshot.clone())

@@ -290,6 +290,7 @@ pub(crate) struct PreparedDuplexConnect {
     voice: String,
     invoker: Arc<dyn AgentToolInvoker>,
     api_key: Arc<Zeroizing<String>>,
+    interrupt_response: bool,
 }
 
 impl PreparedDuplexConnect {
@@ -307,6 +308,7 @@ impl PreparedDuplexConnect {
         let front = self.front;
         let api_key = Arc::clone(&self.api_key);
         let voice = self.voice.clone();
+        let interrupt_response = self.interrupt_response;
         let turn_end = front.turn_end(turn_end);
         async move {
             let instructions = {
@@ -318,7 +320,14 @@ impl PreparedDuplexConnect {
                 }
             };
             sessions
-                .connect_transport(front, api_key.as_str(), &voice, instructions, turn_end)
+                .connect_transport(
+                    front,
+                    api_key.as_str(),
+                    &voice,
+                    instructions,
+                    turn_end,
+                    interrupt_response,
+                )
                 .await
         }
     }
@@ -366,6 +375,7 @@ impl PreparedDuplexConnect {
                 cancel_rx,
                 weak_state,
                 HeldReply::new(turn_end == TurnEnd::Early),
+                self.interrupt_response,
             ));
             ManagedSession {
                 summary: summary_for_entry,
@@ -380,6 +390,7 @@ impl PreparedDuplexConnect {
         StartedDuplexSession {
             summary,
             actions: actions_rx,
+            early_replies: turn_end == TurnEnd::Early,
         }
     }
 }
@@ -817,6 +828,7 @@ impl DuplexSessionManager {
             voice,
             invoker: request.invoker,
             api_key: Arc::new(api_key),
+            interrupt_response: request.interrupt_response,
         })
     }
 

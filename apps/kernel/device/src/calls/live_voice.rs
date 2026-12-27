@@ -1697,6 +1697,7 @@ pub async fn run_live_voice(
                     agent_id: conversation.agent_id.clone(),
                     voice: plan.voice.clone(),
                     instructions: Some(instructions),
+                    interrupt_response: true,
                     vault: plan.vault.clone(),
                     invoker: Arc::new(AskTheCallAgent(Arc::clone(&conversation))),
                     turn_end,
