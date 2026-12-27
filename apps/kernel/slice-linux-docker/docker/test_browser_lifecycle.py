@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 import importlib.util
 import fcntl
 import json
@@ -56,6 +58,30 @@ class BrowserLifetimeTests(unittest.TestCase):
             time.sleep(0.02)
         return path.read_text()
 
+    def wait_cmdline(self, process, expected_arg, timeout=5):
+        # On Linux, subprocess.Popen() can return as soon as begin_new_exec() closes
+        # O_CLOEXEC, before load_elf_binary() populates /proc/<pid>/cmdline.
+        cmdline_path = Path(f"/proc/{process.pid}/cmdline")
+        needle = expected_arg.encode("utf-8")
+        deadline = time.monotonic() + timeout
+        while True:
+            self.assertIsNone(
+                process.poll(),
+                f"child {process.pid} exited before /proc/{process.pid}/cmdline populated",
+            )
+            try:
+                parts = cmdline_path.read_bytes().split(b"\0")
+            except OSError:
+                parts = []
+            if needle in parts:
+                return
+            self.assertLess(
+                time.monotonic(),
+                deadline,
+                f"timed out waiting for {expected_arg} in /proc/{process.pid}/cmdline",
+            )
+            time.sleep(0.01)
+
     def start_browser(self):
         port_file = self.root / "port"
         escaped_file = self.root / "escaped"
@@ -85,6 +111,7 @@ time.sleep(60)
         unowned = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
                                     f"--user-data-dir={self.profile}"], start_new_session=True)
         self.processes.append(unowned)
+        self.wait_cmdline(unowned, f"--user-data-dir={self.profile}")
         self.assertIn(unowned.pid, self.lifecycle.profile_processes(self.profile))
         forged = {**self.lifecycle.identity(unowned.pid), "start": "0"}
         self.assertIn(unowned.pid, self.lifecycle.profile_processes(self.profile, forged))
@@ -126,6 +153,7 @@ time.sleep(60)
         self.assertGreater(cleanup.pid, 1)
         pidfd = os.pidfd_open(cleanup.pid)
         try:
+            self.wait_cmdline(cleanup, f"--user-data-dir={self.profile}")
             owner = self.lifecycle.identity(os.getpid())
             self.assertIn(cleanup.pid, self.lifecycle.profile_processes(self.profile))
             self.assertNotIn(cleanup.pid, self.lifecycle.profile_processes(self.profile, owner))
@@ -281,6 +309,27 @@ with open({str(root / "launch.lock")!r}, "w") as f:
         os.chmod(record_file, 0o600)
         with self.assertRaisesRegex(RuntimeError, "invalid browser lifecycle record"):
             self.lifecycle.read_json(record_file, maximum_bytes=16)
+
+    def test_wait_cmdline_tolerates_transient_empty_proc_cmdline_after_popen(self):
+        arg = f"--user-data-dir={self.profile}"
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", arg], start_new_session=True)
+        self.processes.append(child)
+        target = f"/proc/{child.pid}/cmdline"
+        orig_read_bytes = Path.read_bytes
+        reads = 0
+
+        def delayed_read_bytes(path_obj):
+            nonlocal reads
+            if str(path_obj) == target:
+                reads += 1
+                if reads <= 2:
+                    return b""
+            return orig_read_bytes(path_obj)
+
+        with patch.object(Path, "read_bytes", delayed_read_bytes):
+            self.wait_cmdline(child, arg)
+        self.assertGreaterEqual(reads, 3)
+        self.assertIn(child.pid, self.lifecycle.profile_processes(self.profile))
 
 
 if __name__ == "__main__":
