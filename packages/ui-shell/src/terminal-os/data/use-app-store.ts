@@ -169,7 +169,10 @@ export function useAppStore(
   fallbackDetailsRef.current = fallbackDetails
   const [loadingCatalogFor, setLoadingCatalogFor] = useState<KernelId | null>(null)
   const [loadingDetailKey, setLoadingDetailKey] = useState<string | null>(null)
-  const [readErrorByScope, setReadErrorByScope] = useState<{ readonly scope: string; readonly message: string; readonly locked?: boolean } | null>(null)
+  const [settledCatalogFor, setSettledCatalogFor] = useState<KernelId | null>(null)
+  const [settledDetailKey, setSettledDetailKey] = useState<string | null>(null)
+  const [catalogErrorByKernel, setCatalogErrorByKernel] = useState<{ readonly kernelId: KernelId; readonly message: string; readonly locked?: boolean } | null>(null)
+  const [detailErrorByKey, setDetailErrorByKey] = useState<{ readonly key: string; readonly message: string; readonly locked?: boolean } | null>(null)
   const [actionErrorByScope, setActionErrorByScope] = useState<{ readonly scope: string; readonly appId: string; readonly message: string; readonly locked?: boolean } | null>(null)
   const [installs, setInstalls] = useState<readonly StoreInstallTracker[]>([])
   const [uninstallingScope, setUninstallingScope] = useState<{ readonly kernelId: KernelId; readonly appId: string } | null>(null)
@@ -212,7 +215,7 @@ export function useAppStore(
     catalogSeqByKernel.current.set(targetKernelId, seq)
     if (activeKernelRef.current === targetKernelId) {
       setLoadingCatalogFor(targetKernelId)
-      setReadErrorByScope(prev => (prev?.scope.startsWith(`${targetKernelId}\u0000`) ? null : prev))
+      setCatalogErrorByKernel(prev => (prev?.kernelId === targetKernelId ? null : prev))
     }
     try {
       const listing = await listStoreApps(req => navigator.requestKernel(targetKernelId, req))
@@ -225,7 +228,7 @@ export function useAppStore(
         setFallbackCatalogs(prev => new Map(prev).set(targetKernelId, listing))
       }
       if (activeKernelRef.current === targetKernelId) {
-        setReadErrorByScope(prev => (prev?.scope.startsWith(`${targetKernelId}\u0000`) ? null : prev))
+        setCatalogErrorByKernel(prev => (prev?.kernelId === targetKernelId ? null : prev))
       }
     } catch (err) {
       if (catalogSeqByKernel.current.get(targetKernelId) === seq) {
@@ -243,8 +246,8 @@ export function useAppStore(
         if (hasRemembered) {
           if (!isLockRefusal) reportBackgroundReadError("store.catalog", err)
         } else if (activeKernelRef.current === targetKernelId) {
-          setReadErrorByScope({
-            scope: `${targetKernelId}\u0000${activeAppRef.current ?? ""}`,
+          setCatalogErrorByKernel({
+            kernelId: targetKernelId,
             message: plainStoreErrorMessage(err, "read"),
             locked: isLockRefusal,
           })
@@ -252,6 +255,7 @@ export function useAppStore(
       }
     } finally {
       if (catalogSeqByKernel.current.get(targetKernelId) === seq) {
+        setSettledCatalogFor(targetKernelId)
         setLoadingCatalogFor(prev => (prev === targetKernelId ? null : prev))
       }
     }
@@ -264,7 +268,7 @@ export function useAppStore(
     detailSeqByKey.current.set(key, seq)
     if (activeKernelRef.current === targetKernelId && activeAppRef.current === appId) {
       setLoadingDetailKey(key)
-      setReadErrorByScope(prev => (prev?.scope === key ? null : prev))
+      setDetailErrorByKey(prev => (prev?.key === key ? null : prev))
     }
     try {
       const res = await getStoreApp(req => navigator.requestKernel(targetKernelId, req), appId)
@@ -279,7 +283,7 @@ export function useAppStore(
         setFallbackDetails(prev => new Map(prev).set(key, res.app))
       }
       if (activeKernelRef.current === targetKernelId && activeAppRef.current === appId) {
-        setReadErrorByScope(prev => (prev?.scope === key ? null : prev))
+        setDetailErrorByKey(prev => (prev?.key === key ? null : prev))
       }
     } catch (err) {
       if (detailSeqByKey.current.get(key) === seq) {
@@ -297,8 +301,8 @@ export function useAppStore(
         if (hasRemembered) {
           if (!isLockRefusal) reportBackgroundReadError("store.detail", err)
         } else if (activeKernelRef.current === targetKernelId && activeAppRef.current === appId) {
-          setReadErrorByScope({
-            scope: key,
+          setDetailErrorByKey({
+            key,
             message: plainStoreErrorMessage(err, "read"),
             locked: isLockRefusal,
           })
@@ -306,6 +310,7 @@ export function useAppStore(
       }
     } finally {
       if (detailSeqByKey.current.get(key) === seq) {
+        setSettledDetailKey(key)
         setLoadingDetailKey(prev => (prev === key ? null : prev))
       }
     }
@@ -451,7 +456,8 @@ export function useAppStore(
     lockStateRef.current = { kernelId, locked: kernelLocked }
     if (!unlocked || !kernelId) return
     unlockEpochRef.current += 1
-    setReadErrorByScope(current => (current?.locked && current.scope.startsWith(`${kernelId}\u0000`) ? null : current))
+    setCatalogErrorByKernel(current => (current?.locked && current.kernelId === kernelId ? null : current))
+    setDetailErrorByKey(current => (current?.locked && current.key.startsWith(`${kernelId}\u0000`) ? null : current))
     setActionErrorByScope(current => (current?.locked && current.scope.startsWith(`${kernelId}\u0000`) ? null : current))
     const pending = refusedByLockRef.current
     if (pending.kernelId !== kernelId) return
@@ -589,10 +595,17 @@ export function useAppStore(
     : null
   const detail: StoreAppDetail | null = rawDetail && rawDetail.appId === selectedAppId ? rawDetail : null
 
-  const loading = kernelId !== null && loadingCatalogFor === kernelId
-  const detailLoading = kernelId !== null && selectedAppId !== null && loadingDetailKey === detailKey(kernelId, selectedAppId)
-  const error = readErrorByScope && readErrorByScope.scope === currentScope ? readErrorByScope.message : null
-  const locked = kernelLocked || Boolean(readErrorByScope && readErrorByScope.scope === currentScope && readErrorByScope.locked)
+  const catalogError = kernelId && catalogErrorByKernel?.kernelId === kernelId ? catalogErrorByKernel.message : null
+  const currentDetailKey = kernelId && selectedAppId ? detailKey(kernelId, selectedAppId) : null
+  const detailError = currentDetailKey && detailErrorByKey?.key === currentDetailKey ? detailErrorByKey.message : null
+  const error = selectedAppId ? (detailError ?? catalogError) : catalogError
+  const loading = kernelId !== null
+    && (loadingCatalogFor === kernelId || (activeCatalog === null && catalogError === null && settledCatalogFor !== kernelId))
+  const detailLoading = kernelId !== null && currentDetailKey !== null
+    && (loadingDetailKey === currentDetailKey || (detail === null && detailError === null && settledDetailKey !== currentDetailKey))
+  const locked = kernelLocked || Boolean(
+    (catalogError && catalogErrorByKernel?.locked) || (detailError && detailErrorByKey?.locked)
+  )
   const actionError: StoreActionError | null = actionErrorByScope && actionErrorByScope.scope === currentScope
     ? { appId: actionErrorByScope.appId, message: actionErrorByScope.message }
     : null
