@@ -674,8 +674,10 @@ impl CallService {
         // Re-arm in-call DSP switches on the live active voice session BEFORE opening capture/sink
         // or playing the agent's first word, so a speaker toggle while dialling/ringing cannot
         // leave in-call playback/record on a stale voice session and the first word is never cut.
+        // Do not hold `audio_ops` across `on_call_active()` / `reopen_voice()`: `take_over` and
+        // `hangup` acquire `audio_ops` and must preempt an unresponsive chip immediately; the DSP
+        // bridge serializes post-reopen mixer writes under its `active` lock.
         {
-            let _audio = self.audio_ops.lock().await;
             let bridge = Arc::clone(&self.bridge);
             let modem_call_id = tracked.modem_call_id.clone();
             let rearmed =
@@ -768,7 +770,10 @@ impl CallService {
                         let mut reopened = false;
                         if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
                             if let Some(service) = me.upgrade() {
-                                let _audio = service.audio_ops.lock().await;
+                                // Do not hold `audio_ops` across `recover_silent_uplink()` /
+                                // `reopen_voice()` so `take_over` and `hangup` never wait on an
+                                // unresponsive chip; the DSP bridge serializes post-reopen mixer
+                                // writes under its `active` lock.
                                 let still_active = !cancelled
                                     .load(std::sync::atomic::Ordering::Acquire)
                                     && service.open_call(&call_id).is_some_and(|call| {
