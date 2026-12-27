@@ -1068,8 +1068,8 @@ fn audit_deleting_followed_room_still_delivers_end_notice_to_other_kernel_withou
             let now = crate::session::unix_epoch_ms() as i64;
             conn.execute(
                 "INSERT INTO peer_agent_outbox
-                 (delivery_id, subscription_id, subscriber_kernel_id, owner, target_room, target_agent, occurrence_id, event, attempts, next_attempt_at_ms, public_answer)
-                 VALUES ('deliv-words-1', 'sub-words-1', ?1, ?2, ?3, ?4, 'occ-words-1', 'turn_ended', 0, ?5, ?6)",
+                 (delivery_id, subscription_id, subscriber_kernel_id, owner, target_room, target_agent, occurrence_id, event, attempts, next_attempt_at_ms, public_answer, expires_at_ms)
+                 VALUES ('deliv-words-1', 'sub-words-1', ?1, ?2, ?3, ?4, 'occ-words-1', 'turn_ended', 0, ?5, ?6, ?7)",
                 rusqlite::params![
                     a.id,
                     OWNER,
@@ -1077,6 +1077,7 @@ fn audit_deleting_followed_room_still_delivers_end_notice_to_other_kernel_withou
                     b.agent.id(),
                     now + 3_600_000,
                     format!("{{\"text\":\"Answer {word}\"}}"),
+                    i64::MAX,
                 ],
             )
             .unwrap();

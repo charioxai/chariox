@@ -48,16 +48,22 @@ pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS peer_agent_followers(subscription_id TEXT PRIMARY KEY,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,generation INTEGER NOT NULL,live INTEGER NOT NULL,creator INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS peer_agent_followers_target ON peer_agent_followers(target_room,target_agent);
-        CREATE TABLE IF NOT EXISTS peer_agent_outbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,delivery_id TEXT NOT NULL UNIQUE,subscription_id TEXT NOT NULL,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,occurrence_id TEXT NOT NULL,event TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt_at_ms INTEGER NOT NULL,public_answer TEXT);",
+        CREATE TABLE IF NOT EXISTS peer_agent_outbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,delivery_id TEXT NOT NULL UNIQUE,subscription_id TEXT NOT NULL,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,occurrence_id TEXT NOT NULL,event TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt_at_ms INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,public_answer TEXT);",
     )
     .map_err(sql)?;
-    // Keep pending deliveries while removing the mandatory expiry column.
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_agent_outbox') WHERE name='expires_at_ms')",
-        [], |row| row.get::<_, bool>(0),
-    ).map_err(sql)? {
-        db.execute_batch("ALTER TABLE peer_agent_outbox DROP COLUMN expires_at_ms").map_err(sql)?;
-    }
+    // A rollback still filters and prunes by this column. Retire the deadlines
+    // of pending deliveries too, including those queued before the upgrade.
+    add_column(
+        db,
+        "peer_agent_outbox",
+        "expires_at_ms",
+        "INTEGER NOT NULL DEFAULT 9223372036854775807",
+    )?;
+    db.execute(
+        "UPDATE peer_agent_outbox SET expires_at_ms=?1 WHERE expires_at_ms<>?1",
+        [i64::MAX],
+    )
+    .map_err(sql)?;
     // Tables made before outcomes carried the followed agent's answer to its creator.
     add_column(db, "peer_agent_outbox", "public_answer", "TEXT")?;
     add_column(
@@ -310,7 +316,7 @@ fn owe(
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or_else(|| error("peer event kind"))?;
     tx.execute(
-        "INSERT INTO peer_agent_outbox(delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,next_attempt_at_ms,public_answer) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10) ON CONFLICT(delivery_id) DO NOTHING",
+        "INSERT INTO peer_agent_outbox(delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,next_attempt_at_ms,expires_at_ms,public_answer) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,?11) ON CONFLICT(delivery_id) DO NOTHING",
         params![
             format!("{}:{occurrence}", follower.subscription),
             follower.subscription,
@@ -321,6 +327,7 @@ fn owe(
             occurrence,
             event,
             sql_integer(now)?,
+            i64::MAX,
             public_answer.map(encode).transpose()?,
         ],
     )
@@ -511,20 +518,102 @@ mod tests {
         f
     }
 
-    #[test]
-    fn row2615_removing_the_outbox_expiry_preserves_owed_answers() {
-        let f = followed_answers(1);
-        let db = Connection::open(f.root.join("state.sqlite")).unwrap();
-        db.execute_batch(
-            "ALTER TABLE peer_agent_outbox ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 1",
-        )
-        .unwrap();
-        initialize(&db).unwrap();
-        initialize(&db).unwrap();
+    // Exercise the previous release's SQL against the upgraded file, including its
+    // mandatory expiry on insert and both uses of that column during delivery.
+    fn insert_v012(db: &Connection, id: &str, expires: i64) {
+        db.execute(
+            "INSERT INTO peer_agent_outbox(delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,next_attempt_at_ms,expires_at_ms,public_answer) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,?11) ON CONFLICT(delivery_id) DO NOTHING",
+            params![id, "sub", "remote", "owner", "room", "agent", id, "turn_ended", 1, expires, r#"{"answer":1}"#],
+        ).unwrap();
+    }
+
+    fn check_rollback(f: &Fixture) {
+        let path = f.root.join("state.sqlite");
+        {
+            let mut db = Connection::open(&path).unwrap();
+            initialize(&db).unwrap();
+            let tx = db.transaction().unwrap();
+            turn_ended(
+                &tx,
+                "room",
+                "agent",
+                "task-terminal-2",
+                true,
+                Some(&serde_json::json!({"answer":2})),
+                2,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            let before = db.total_changes();
+            initialize(&db).unwrap();
+            assert_eq!(db.total_changes(), before);
+        }
+        let answers = f.store.peer_agent_outbox_due(3).unwrap();
+        assert_eq!(answers.len(), 2);
         assert_eq!(
-            f.store.peer_agent_outbox_due(2).unwrap()[0].public_answer,
+            answers[0].public_answer,
             Some(serde_json::json!({"answer":1}))
         );
+        let db = Connection::open(path).unwrap();
+        let now = i64::MAX - 1;
+        assert_eq!(
+            db.execute(
+                "DELETE FROM peer_agent_outbox WHERE expires_at_ms<=?1",
+                [now]
+            )
+            .unwrap(),
+            0
+        );
+        insert_v012(&db, "after", i64::MAX);
+        let mut read = db.prepare("SELECT delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,public_answer FROM peer_agent_outbox WHERE next_attempt_at_ms<=?1 AND expires_at_ms>?2 ORDER BY sequence LIMIT 256").unwrap();
+        let rows = read
+            .query_map([now, now], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(9)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("before".to_string(), r#"{"answer":1}"#.to_string()),
+                (
+                    "sub:task-terminal-2".to_string(),
+                    r#"{"answer":2}"#.to_string()
+                ),
+                ("after".to_string(), r#"{"answer":1}"#.to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn v012_outbox_stays_deliverable_after_upgrade_and_rollback() {
+        let f = followed_answers(0);
+        {
+            let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+            db.execute_batch("DROP TABLE peer_agent_outbox;
+                CREATE TABLE IF NOT EXISTS peer_agent_outbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,delivery_id TEXT NOT NULL UNIQUE,subscription_id TEXT NOT NULL,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,occurrence_id TEXT NOT NULL,event TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt_at_ms INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,public_answer TEXT);").unwrap();
+            insert_v012(&db, "before", 1);
+        }
+        check_rollback(&f);
+    }
+
+    #[test]
+    fn trial_outbox_without_expiry_is_repaired_for_rollback() {
+        let f = followed_answers(1);
+        {
+            let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+            if db
+                .prepare("SELECT expires_at_ms FROM peer_agent_outbox")
+                .is_ok()
+            {
+                db.execute_batch("ALTER TABLE peer_agent_outbox DROP COLUMN expires_at_ms")
+                    .unwrap();
+            }
+            db.execute("UPDATE peer_agent_outbox SET delivery_id='before'", [])
+                .unwrap();
+        }
+        check_rollback(&f);
     }
 
     #[test]
