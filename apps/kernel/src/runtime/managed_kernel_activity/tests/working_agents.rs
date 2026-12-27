@@ -91,9 +91,14 @@ async fn managed_working_agents_report_reaches_cloud_signed() {
     let address = listener.local_addr().expect("activity fixture address");
     let (bodies_tx, bodies_rx) = std::sync::mpsc::channel();
     let fixture = std::thread::spawn(move || {
+        let mut previous = None;
         for _ in 0..3 {
             let (mut stream, _) = listener.accept().expect("accept activity report");
             let body = http_request_body(&read_http_request(&mut stream));
+            let now = std::time::Instant::now();
+            if let Some(last) = previous.replace(now) {
+                assert!(now.duration_since(last) >= MIN_RETRY_DELAY);
+            }
             let response = serde_json::json!({
                 "acceptedSequence": body["sequence"],
                 "workingAgentCount": body["workingAgentCount"],

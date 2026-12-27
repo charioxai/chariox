@@ -570,6 +570,7 @@ pub struct KernelRuntimeOwnedState {
     pub room_execs: crate::room_exec::RoomExecService,
     pub disk_usage: crate::runtime::disk_usage::DiskUsageStore,
     pub active_file_operations: Arc<std::sync::atomic::AtomicUsize>,
+    pub pending_uploads: Arc<std::sync::Mutex<BTreeMap<uuid::Uuid, tokio::time::Instant>>>,
     pub managed_context_transfers: crate::managed_context::transfer::ManagedContextTransferStore,
     pub environment_execution_gates: environment_execution_gate::EnvironmentExecutionGates,
     pub computer_input_executions:
@@ -1708,6 +1709,7 @@ impl KernelRuntimeState {
                 room_execs: Default::default(),
                 disk_usage: Default::default(),
                 active_file_operations: Default::default(),
+                pending_uploads: Default::default(),
                 managed_context_transfers,
                 computer_input_executions:
                     crate::runtime::computer_input_execution::ComputerInputExecutionStore::default(),
