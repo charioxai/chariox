@@ -2280,6 +2280,10 @@ export class KernelBrowserHost {
       this.requestedPlaybackTargets.delete(targetId);
       return;
     }
+    // The answer to an open or navigate can come before the asked page has committed: the Tab still shows the empty or the
+    // older page. The permission is not spent on that one; the commit, or at the latest the load, of the asked page takes it.
+    const shown = this.browser.currentPageFrame?.(targetId)?.frame;
+    if (!shown || shown.loaderId !== documentId || shown.url === "about:blank") return;
     if (grant.appliedCount === 0 && documentId) {
       grant.documentId = documentId;
       grant.appliedCount += 1;
