@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { connectionErrors, connectionReads, violations } from "./lint-terminal-boundaries.mjs"
+import { connectionErrors, connectionReads, viewActionViolations, violations } from "./lint-terminal-boundaries.mjs"
 
 test("shared terminal packages reach the page and services through platform ports", () => {
   const cases = [
@@ -43,4 +43,12 @@ test("the list of known connection reads only shrinks", () => {
   assert.match(connectionErrors([[file, read + read]], known(1))[0], /window\.tsx:1:1, .*window\.tsx:2:1 connection-branch: 2 reads of \.connectivity, 1 known/)
   assert.match(connectionErrors([[file, read]], known(2))[0], /1 reads left; lower the number/)
   assert.match(connectionErrors([[file, ""]], known(1))[0], /0 reads left; delete the line/)
+})
+
+test("row 1600: views cannot send direct kernel mutations outside terminal-os/data/ (view-action)", () => {
+  const view = "packages/ui-shell/src/terminal-os/example-view.tsx"
+  assert.equal(viewActionViolations(view, 'navigator.requestKernel(id, { SetMachineName: { name: "x" } })').length, 1)
+  assert.equal(viewActionViolations(view, 'deleteAgent(kernel, id)').length, 1)
+  assert.deepEqual(viewActionViolations(view, 'navigator.requestKernel(id, { GetMachineInfo: {} })'), [])
+  assert.deepEqual(viewActionViolations("packages/ui-shell/src/terminal-os/data/use-machine.ts", 'navigator.requestKernel(id, { SetMachineName: { name: "x" } })'), [])
 })

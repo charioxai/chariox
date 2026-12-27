@@ -17,6 +17,20 @@ const apps = join(repo, "apps") + sep
 const windows = join(repo, "packages/ui-shell/src/terminal-os") + sep
 const baselinePath = join(dirname(script), "terminal-connection-branch.baseline")
 const connectionReaders = new Set(["kernel-status.tsx", "sidebar-kernel-chooser.tsx", "kernel-choices.tsx", "files-kernel-picker.tsx"])
+const viewDataCalls = new Set(["send", "request", "requestKernel", "openViewLink", "pollWhileVisible", "watchSession"])
+const viewActionCalls = new Set([
+  "deleteAgent",
+  "deleteRoom",
+  "setInboxCardStateRequest",
+  "setInboxMuteRequest",
+  "pauseNotificationSubscriptionRequest",
+  "setNotificationSubscriptionModeRequest",
+  "changeNotificationSubscriberRequest",
+  "removeNotificationSubscriptionRequest",
+  "respondToInteractionRequest",
+])
+// UI-OPTIMISTIC-01: direct kernel mutation RPC payload keys forbidden in views outside terminal-os/data/.
+const directKernelMutationKey = /^(?:Set|Update|Delete|Remove|Destroy|Hide|Pause|Cancel|Change|RespondTo|Edit|Rename|Archive|Revoke|Dismiss)[A-Z]/
 const pageGlobals = new Set(["location", "localStorage", "sessionStorage"])
 const globalObjects = new Set(["window", "document", "globalThis", "self", "top", "parent"])
 const serviceRoute = /^\/(?:dashboard|browser\/relay[^/]*)(?:\/|$)/
@@ -48,10 +62,46 @@ export function violations(fileName, sourceText) {
   return errors
 }
 
-function isWindow(fileName) {
+function isWindow(fileName, { allowConnectionReaders = false } = {}) {
   const path = resolve(repo, fileName)
-  return path.startsWith(windows) && !path.startsWith(join(windows, "data") + sep) && !connectionReaders.has(basename(path))
+  return path.startsWith(windows) && !path.startsWith(join(windows, "data") + sep) && (allowConnectionReaders || !connectionReaders.has(basename(path)))
     && !/\.test\.tsx?$/.test(path) && !/^(?:[a-z-]*test-support|test-dom)\.tsx?$/.test(basename(path))
+}
+
+function calledName(node) {
+  if (ts.isIdentifier(node.expression)) return node.expression.text
+  if (ts.isPropertyAccessExpression(node.expression)) return node.expression.name.text
+  return null
+}
+
+/** Where a view directly calls a blocking kernel mutation outside terminal-os/data/ (UI-OPTIMISTIC-01). */
+export function viewActionViolations(fileName, sourceText) {
+  if (!isWindow(fileName, { allowConnectionReaders: true })) return []
+  const source = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const errors = []
+  const report = (node, name) => {
+    const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source))
+    errors.push(`${fileName}:${line + 1}:${character + 1} view-action: ${name} changes kernel state from a view; route mutations through terminal-os/data/ actions (UI-OPTIMISTIC-01)`)
+  }
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const name = calledName(node)
+      if (name !== null && viewDataCalls.has(name)) {
+        for (const arg of node.arguments) {
+          if (!ts.isObjectLiteralExpression(arg)) continue
+          for (const prop of arg.properties) {
+            if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) continue
+            const key = ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name) ? prop.name.text : null
+            if (key !== null && directKernelMutationKey.test(key)) report(prop.name, key)
+          }
+        }
+      }
+      if (name !== null && viewActionCalls.has(name)) report(node.expression, name)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  return errors
 }
 
 /** Where a window reads the connection state of a machine, as `{ line, column, name }`. */
@@ -141,7 +191,11 @@ if (process.argv[1] && resolve(process.argv[1]) === script) {
   const files = sourceFiles(root).map(file => [file, readFileSync(file, "utf8")])
   const known = readFileSync(baselinePath, "utf8").split("\n").filter(line => line && !line.startsWith("#") && resolve(repo, line.split(" ")[0]).startsWith(root + sep))
     .map(line => [line.slice(0, line.lastIndexOf(" ")), Number(line.slice(line.lastIndexOf(" ") + 1))])
-  const errors = [...files.flatMap(([file, text]) => violations(file, text)), ...connectionErrors(files, new Map(known))]
+  const errors = [
+    ...files.flatMap(([file, text]) => violations(file, text)),
+    ...files.flatMap(([file, text]) => viewActionViolations(file, text)),
+    ...connectionErrors(files, new Map(known)),
+  ]
   if (errors.length) {
     console.error(errors.join("\n"))
     process.exitCode = 1
