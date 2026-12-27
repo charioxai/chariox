@@ -1264,3 +1264,37 @@ test("row 2441: permission prompt pauses 1 s timeout, room silence stays listeni
   assert.equal(heldUploads.size, 0, "pagehide discards the in-flight upload")
   assert.ok(logged.text().length >= 0)
 })
+
+test("row 1397: dictation inserts at the Mic click even if the cursor moves before the first audio", async t => {
+  let push!: (pcm: Uint8Array) => void
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm) {
+      push = onPcm
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  shell.kernel.dictation.partialTexts = ["urgent"]
+  shell.kernel.dictation.text = "urgent"
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = "Check status"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    field.setSelectionRange(5, 5)
+  })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(pressed(shell), "false")
+  field.setSelectionRange(field.value.length, field.value.length)
+  await act(async () => { push(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Check urgent status")
+  assert.equal(field.getAttribute("data-dictation-partial"), "true")
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(field.value, "Check urgent status")
+})

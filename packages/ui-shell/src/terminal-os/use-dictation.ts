@@ -78,6 +78,7 @@ export function useDictation(
   onModelNeeded: () => void,
 ): {
   readonly phase: DictationPhase
+  readonly active: boolean
   readonly partialText: string
   readonly levels: readonly number[]
   readonly levelFeed: DictationLevelFeed
@@ -90,7 +91,7 @@ export function useDictation(
   readonly unmuteAndRetry: () => Promise<void>
   readonly cancel: () => void
 } {
-  const [phase, setPhase] = useState<DictationPhase>("idle")
+  const [phase, setPhase] = useState<DictationPhase | "starting">("idle")
   const [partialText, setPartialText] = useState("")
   const levelsRef = useRef<readonly number[]>(silentLevels)
   const levelListenersRef = useRef<Set<(levels: readonly number[]) => void>>(new Set())
@@ -217,7 +218,7 @@ export function useDictation(
     const done = new Promise<DictationFinishResult>(resolve => { resolveDone = resolve })
     const settle = (result: DictationFinishResult) => { if (!settled) { settled = true; resolveDone(result) } }
     const session: Capture = { listening: false, stopping: false, words: "", done, settle, source: { start() {}, stop() {}, abort() {} } }
-    recognition.current = session; setPartialText(""); resetLevels()
+    recognition.current = session; setPhase("starting"); setPartialText(""); resetLevels()
     const onError = (error: DictationFailure | "unsupported", message?: string) => {
       if (recognition.current !== session) return
       session.settle({ words: session.words, cancelled: error === "aborted" })
@@ -286,7 +287,9 @@ export function useDictation(
   }
 
   return {
-    phase,
+    // A pending mic already owns its insertion point, but has no sound to show yet.
+    phase: phase === "starting" ? "idle" : phase,
+    active: phase !== "idle",
     partialText,
     levels: levelsRef.current,
     levelFeed,

@@ -1243,10 +1243,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (inserted.text.trim().length > 0) setDictatedDraftId(key)
     historyIndex.current = -1
   }, dictationNotice, dictationTarget, needsDictationSetup)
-  dictationActiveRef.current = dictation.phase !== "idle"
+  dictationActiveRef.current = dictation.active
   startTalkRef.current = () => {
     touchRecipient()
-    if (dictation.phase === "idle") {
+    if (!dictation.active) {
       dictationBaseDraft.current = { id, text: current.text }
       const range = { id, ...selectionRange(id, current.text.length) }
       dictationAnchor.current = range
@@ -1255,12 +1255,12 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     }
   }
   const dictationBaseDraft = useRef<{ readonly id: string; readonly text: string } | null>(null)
-  cancelPartialRef.current = dictation.phase !== "idle" ? dictation.cancel : null
+  cancelPartialRef.current = dictation.active ? dictation.cancel : null
   if (dictation.partialText && partialAnchor.current?.id !== id) {
     partialAnchor.current = dictationAnchor.current?.id === id
       ? dictationAnchor.current
       : { id, ...selectionRange(id, current.text.length) }
-  } else if (dictation.phase === "idle") {
+  } else if (!dictation.active) {
     partialAnchor.current = null
     dictationAnchor.current = null
     dictationBaseDraft.current = null
@@ -1986,7 +1986,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }
   const beginDictation = () => {
     voiceConversationEndRef.current?.()
-    if (dictation.phase === "idle") {
+    if (!dictation.active) {
       dictationBaseDraft.current = { id, text: current.text }
       const range = { id, ...selectionRange(id, current.text.length) }
       dictationAnchor.current = range
