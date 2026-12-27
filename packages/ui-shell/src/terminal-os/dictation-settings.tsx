@@ -33,7 +33,7 @@ import { useSelectedMachine } from "./selected-machine.js"
 import { ChoiceRow } from "./choice-row.js"
 import { TalkVoiceRow } from "./live-voice-row.js"
 import { Icon } from "./icon.js"
-import { SecretKeyInput } from "./secret-key-input.js"
+import { remoteApiKeyHint, SecretKeyInput } from "./secret-key-input.js"
 import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
 import { reportUiError } from "./ui-error.js"
 import { useSpeechStatus } from "./data/use-speech-status.js"
@@ -303,7 +303,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
       : activeStatus.keyState === "saved" && !replace ? <ActionControl action="dictation.configure"><button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-dictation-key" onClick={() => setReplace(true)}>
         <Icon name="vault" /><span>API key · Key in Vault</span><small>Replace</small>
       </button></ActionControl> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
-        <div className="work-editor-field"><label htmlFor={dictationKeyId}>API key</label><SecretKeyInput id={dictationKeyId} name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks dataAttributes={{ "data-dictation-key": "" }} /></div>
+        <div className="work-editor-field"><label htmlFor={dictationKeyId}>API key</label><SecretKeyInput id={dictationKeyId} name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks remoteHint={remoteApiKeyHint(kernel.name, "Settings → Voice")} dataAttributes={{ "data-dictation-key": "" }} /></div>
         <div className="dialog-actions"><ActionControl action="dictation.configure"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></ActionControl></div>
       </form> : null}
     {unlockPopup}
@@ -386,7 +386,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
       : activeStatus.keyState === "saved" && !replace ? <button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-voice-key" onClick={() => setReplace(true)}>
         <Icon name="vault" /><span>API key · Key in Vault</span><small>Replace</small>
       </button> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
-        <div className="work-editor-field"><label htmlFor={voiceKeyId}>API key</label><SecretKeyInput id={voiceKeyId} name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks dataAttributes={{ "data-voice-key": "" }} /></div>
+        <div className="work-editor-field"><label htmlFor={voiceKeyId}>API key</label><SecretKeyInput id={voiceKeyId} name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks remoteHint={remoteApiKeyHint(kernel.name, "Settings → Voice")} dataAttributes={{ "data-voice-key": "" }} /></div>
         <div className="dialog-actions"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></div>
       </form> : null}
     {status?.ownerVoice ? <OwnerVoiceSettings voice={voice} microphone={microphone} kernel={kernel} recordedAtMs={status.ownerVoice.recordedAtMs} pause={pause} refresh={refresh} changed={setStatus} /> : null}

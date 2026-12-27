@@ -81,3 +81,51 @@ test("Row 2567: Interrupt while speaking switch defaults OFF even with stale v1 
   assert.equal(toggle()!.checked, false, "toggling again turns Interrupt while speaking OFF")
   assert.equal(readVoiceBargeInEnabled(shell.storage, "person-1"), false)
 })
+
+test("Row 1814: Settings -> Voice shows one-line computer-entry hint beside API key fields on phone", async t => {
+  const phoneShell = await mount(t, { compact: true })
+  phoneShell.kernel.dictation.configured = true
+  phoneShell.kernel.dictation.service = "openai"
+  phoneShell.kernel.dictation.keyState = "missing"
+  phoneShell.kernel.voice.configured = true
+  phoneShell.kernel.voice.service = "openai"
+  phoneShell.kernel.voice.keyState = "missing"
+  await act(async () => { phoneShell.kernel.setStatus({ state: "ready", protocol: 1082 }) })
+  await settle()
+  await phoneShell.click("[data-dock-item='settings']")
+  await phoneShell.click("[data-settings-section='dictation']")
+  await settle()
+
+  const phoneHints = Array.from(phoneShell.doc.querySelectorAll<HTMLElement>("[data-secret-key-remote-hint]"))
+  assert.equal(phoneHints.length, 2, "shows one computer-entry hint line for Dictation API key and one for Speech output API key on phone")
+  for (const hint of phoneHints) {
+    const text = hint.textContent?.trim() ?? ""
+    assert.match(text, /computer/i)
+    assert.match(text, /Settings → Voice/)
+    assert.doesNotMatch(text, /\bkernel\b/i, "plain words only — never expose 'kernel'")
+    assert.equal(hint.querySelector("button"), null, "hint is a single calm line, not an extra button or card")
+  }
+  const dictationInput = phoneShell.doc.querySelector<HTMLInputElement>("[data-dictation-key]")
+  const voiceInput = phoneShell.doc.querySelector<HTMLInputElement>("[data-voice-key]")
+  assert.ok(dictationInput?.getAttribute("aria-describedby"), "Dictation API key input links to the hint")
+  assert.ok(voiceInput?.getAttribute("aria-describedby"), "Speech output API key input links to the hint")
+})
+
+test("Row 1814: Settings -> Voice hides the computer-entry hint beside API key fields on desktop", async t => {
+  const desktopShell = await mount(t, { compact: false })
+  desktopShell.kernel.dictation.configured = true
+  desktopShell.kernel.dictation.service = "openai"
+  desktopShell.kernel.dictation.keyState = "missing"
+  desktopShell.kernel.voice.configured = true
+  desktopShell.kernel.voice.service = "openai"
+  desktopShell.kernel.voice.keyState = "missing"
+  await act(async () => { desktopShell.kernel.setStatus({ state: "ready", protocol: 1082 }) })
+  await settle()
+  await desktopShell.click("[data-dock-item='settings']")
+  await desktopShell.click("[data-settings-section='dictation']")
+  await settle()
+
+  assert.ok(desktopShell.doc.querySelector("[data-dictation-key]"), "Dictation API key input renders on desktop")
+  assert.ok(desktopShell.doc.querySelector("[data-voice-key]"), "Speech output API key input renders on desktop")
+  assert.equal(desktopShell.doc.querySelectorAll("[data-secret-key-remote-hint]").length, 0, "computer-entry hint is hidden on desktop")
+})
