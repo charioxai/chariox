@@ -388,4 +388,47 @@ test("VoiceCallsSettings Quiet hours switch flips immediately against a slow ker
   await flush()
   assert.equal(toggle.getAttribute("aria-checked"), "false", "Quiet hours switch must roll back on refusal")
   assert.ok(host.querySelector("[data-calls-save-error]"), "error message must show on rollback")
+
+  // Concurrent saves: turn Quiet hours on (save A), then change Max call duration (save B);
+  // B rejects before A resolves -> A must stay visible and reconcile cleanly once A resolves.
+  const startCount = setPolicyDeferred.length
+  await act(async () => toggle.click())
+  assert.equal(toggle.getAttribute("aria-checked"), "true", "save A flips Quiet hours on immediately")
+
+  // Trigger save B (Max call duration -> 30 min = 1800s) via the ChoiceRow menu.
+  const durationBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find(btn => btn.textContent?.includes("10 min"))!
+  assert.ok(durationBtn, "Max call duration button should be present")
+  await act(async () => durationBtn.click())
+  const thirtyMin = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"], [role="option"], button')].find(btn => btn.textContent?.trim() === "30 min")!
+  assert.ok(thirtyMin, "30 min option should appear in menu")
+  await act(async () => thirtyMin.click())
+  assert.equal(setPolicyDeferred.length, startCount + 2, "both save A and save B should be in flight")
+  assert.equal(toggle.getAttribute("aria-checked"), "true", "Quiet hours stays on while save B is pending")
+  assert.ok(host.textContent?.includes("30 min"), "Max call duration updates optimistically to 30 min")
+
+  // Save B fails first -> only B rolls back to 10 min; A stays pending (Quiet hours still on).
+  await act(async () => { setPolicyDeferred[startCount + 1]!.reject(new Error("Policy refused")) })
+  await flush()
+  assert.equal(toggle.getAttribute("aria-checked"), "true", "failing save B must not wipe still-pending save A")
+  assert.ok(host.textContent?.includes("10 min"), "failed save B rolls Max call duration back to 10 min")
+
+  // Save A later resolves with Quiet hours enabled -> visible state must retain A's accepted policy.
+  await act(async () => {
+    setPolicyDeferred[startCount]!.resolve({
+      Call: {
+        result: {
+          event: "status",
+          status: {
+            modem: { state: "watching", modem_id: "0", model: "EG25-G" },
+            policy: { ...initialPolicy, quiet_hours: { start_minute: 22 * 60, end_minute: 7 * 60 } },
+            open_calls: [],
+          },
+        },
+      },
+    })
+  })
+  await flush()
+  assert.equal(toggle.getAttribute("aria-checked"), "true", "resolving save A after save B failed must keep Quiet hours on")
+  assert.ok(host.textContent?.includes("22:00–07:00"), "accepted Quiet hours schedule must stay displayed")
+  assert.ok(host.textContent?.includes("10 min"), "Max call duration remains confirmed 10 min")
 })

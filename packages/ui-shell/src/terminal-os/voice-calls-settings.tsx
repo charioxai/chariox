@@ -77,6 +77,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
   const confirmedStatusRef = useRef<CallStatus | null>(null)
   const policySeqRef = useRef(0)
   const confirmedSeqRef = useRef(0)
+  const pendingPoliciesRef = useRef<Array<{ readonly seq: number; readonly key: keyof CallPolicy; readonly patch: Partial<CallPolicy> }>>([])
 
   useEffect(() => {
     alive.current = true
@@ -91,11 +92,26 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
     setQuietError(null)
   }
 
+  const composePolicy = (base: CallPolicy): CallPolicy => {
+    let composed = base
+    for (const entry of pendingPoliciesRef.current) composed = { ...composed, ...entry.patch }
+    return composed
+  }
+
+  const recomposeVisibleStatus = () => {
+    const confirmed = confirmedStatusRef.current
+    if (!confirmed || !alive.current) return
+    const nextStatus: CallStatus = { ...confirmed, policy: composePolicy(confirmed.policy) }
+    setStatus(nextStatus)
+    syncDrafts(nextStatus)
+  }
+
   useEffect(() => {
     let cancelled = false
     confirmedStatusRef.current = null
     policySeqRef.current = 0
     confirmedSeqRef.current = 0
+    pendingPoliciesRef.current = []
     setStatus(null)
     setUnreadable(false)
     setSaveError(null)
@@ -117,34 +133,33 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
   }, [calls, kernelId])
 
   const [saveError, setSaveError] = useState<string | null>(null)
-  const savePolicy = async (nextPolicy: CallPolicy): Promise<boolean> => {
+  const savePolicyPatch = async <K extends keyof CallPolicy>(key: K, value: CallPolicy[K]): Promise<boolean> => {
+    const confirmed = confirmedStatusRef.current
+    if (!confirmed) return false
     const seq = ++policySeqRef.current
+    const patch = { [key]: value } as Partial<CallPolicy>
+    // A newer edit to the same field supersedes any still-pending edit to that field; edits to other fields compose.
+    pendingPoliciesRef.current = [...pendingPoliciesRef.current.filter(entry => entry.key !== key), { seq, key, patch }]
+    const nextPolicy = composePolicy(confirmed.policy)
     setSaveError(null)
-    if (nextPolicy.quiet_hours) {
-      setQuietStart(formatTime(nextPolicy.quiet_hours.start_hour, nextPolicy.quiet_hours.start_minute))
-      setQuietEnd(formatTime(nextPolicy.quiet_hours.end_hour, nextPolicy.quiet_hours.end_minute))
-    }
-    setQuietError(null)
-    setStatus(prev => prev ? { ...prev, policy: nextPolicy } : prev)
+    recomposeVisibleStatus()
     try {
       const updated = await calls.setPolicy(kernelId, nextPolicy)
       if (!alive.current) return true
+      pendingPoliciesRef.current = pendingPoliciesRef.current.filter(entry => entry.seq !== seq)
       if (seq >= confirmedSeqRef.current) {
         confirmedSeqRef.current = seq
         confirmedStatusRef.current = updated
       }
-      if (policySeqRef.current === seq) {
-        setStatus(updated)
-        syncDrafts(updated)
-      }
+      recomposeVisibleStatus()
       return true
     } catch (error) {
       reportUiError("calls.policy", error)
-      if (alive.current && policySeqRef.current === seq) {
-        if (confirmedStatusRef.current) {
-          setStatus(confirmedStatusRef.current)
-          syncDrafts(confirmedStatusRef.current)
-        }
+      if (!alive.current) return false
+      const wasActive = pendingPoliciesRef.current.some(entry => entry.seq === seq)
+      if (wasActive) {
+        pendingPoliciesRef.current = pendingPoliciesRef.current.filter(entry => entry.seq !== seq)
+        recomposeVisibleStatus()
         setSaveError(plainCallSaveError(error))
       }
       return false
@@ -176,7 +191,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
       return
     }
     setQuietError(null)
-    void savePolicy({ ...policy, quiet_hours: valid.value })
+    void savePolicyPatch("quiet_hours", valid.value)
   }
 
   return (
@@ -243,7 +258,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
           value={policy.inbound_rule}
           disabled={busy}
           options={INBOUND_RULE_OPTIONS}
-          change={value => { void savePolicy({ ...policy, inbound_rule: value as InboundRule }) }}
+          change={value => { void savePolicyPatch("inbound_rule", value as InboundRule) }}
         />
       </div>
 
@@ -255,7 +270,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         disabled={busy}
         onClick={() => {
           const next = policy.quiet_hours ? null : DEFAULT_QUIET_HOURS
-          void savePolicy({ ...policy, quiet_hours: next })
+          void savePolicyPatch("quiet_hours", next)
         }}
       >
         <span className="settings-kernel-name">Quiet hours</span>
@@ -300,7 +315,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
       <ChoiceRow label="Max call duration" value={String(policy.max_call_duration_secs)}
         options={MAX_CALL_DURATION_OPTIONS}
         placeholder={policy.max_call_duration_secs % 60 === 0 ? `${policy.max_call_duration_secs / 60} min` : `${policy.max_call_duration_secs} s`}
-        disabled={busy} change={value => void savePolicy({ ...policy, max_call_duration_secs: Number(value) })} />
+        disabled={busy} change={value => void savePolicyPatch("max_call_duration_secs", Number(value))} />
 
       <NumberListEditor
         kind="allowlist"
@@ -310,10 +325,10 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         busy={busy}
         onAdd={async number => {
           if (policy.allowlist.includes(number)) return true
-          return savePolicy({ ...policy, allowlist: [...policy.allowlist, number] })
+          return savePolicyPatch("allowlist", [...policy.allowlist, number])
         }}
         onRemove={number => {
-          void savePolicy({ ...policy, allowlist: policy.allowlist.filter(entry => entry !== number) })
+          void savePolicyPatch("allowlist", policy.allowlist.filter(entry => entry !== number))
         }}
       />
 
@@ -325,10 +340,10 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         busy={busy}
         onAdd={async number => {
           if (policy.blocklist.includes(number)) return true
-          return savePolicy({ ...policy, blocklist: [...policy.blocklist, number] })
+          return savePolicyPatch("blocklist", [...policy.blocklist, number])
         }}
         onRemove={number => {
-          void savePolicy({ ...policy, blocklist: policy.blocklist.filter(entry => entry !== number) })
+          void savePolicyPatch("blocklist", policy.blocklist.filter(entry => entry !== number))
         }}
       />
     </div>
