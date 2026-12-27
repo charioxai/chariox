@@ -703,7 +703,8 @@ test("row 2429 / tracker #1465: unlocked double-press shows one-line status and 
   await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='hide-prompt']")!.click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
   assert.equal(promptBar.getAttribute("data-phone-folded"), "true", "prompt bar starts folded")
-  assert.equal(shellEl.dataset.phonePromptFolded, "true", "shell gives full height to Browser while prompt bar is folded")
+  // Row 2535 (#4634): .shell never drops Browser bottom reserve on fold so the floating Show prompt pill never overlaps page buttons.
+  assert.equal(shellEl.dataset.phonePromptFolded, undefined, "shell keeps Browser prompt reserve above the folded Show prompt pill")
 
   await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [35, 60, 45] } })
   assert.equal(shell.doc.querySelector("[data-device-lock-screen]"), null, "phone stays unlocked")
@@ -736,7 +737,7 @@ test("row 2429 / tracker #1465: unlocked double-press shows one-line status and 
   await emitLock({ ...lock, talk: undefined })
   assert.equal(promptBar.getAttribute("data-unlocked-talk"), null, "prompt bar returns to idle once silenced")
   assert.equal(promptBar.getAttribute("data-phone-folded"), "true", "folded prompt bar returns to folded after talk ends")
-  assert.equal(shellEl.dataset.phonePromptFolded, "true", "shell returns full height to Browser once unlocked talk ends")
+  assert.equal(shellEl.dataset.phonePromptFolded, undefined, "shell keeps Browser prompt reserve above the refolded Show prompt pill")
   assert.ok(!shell.doc.title.includes(glassMarks.listens), "kiosk listens glass mark drops when talk ends")
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "true", "speaker stays OFF after silencing (single state, no second switch)")
 
