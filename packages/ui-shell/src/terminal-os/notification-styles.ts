@@ -30,4 +30,17 @@ export const notificationStyles = `
 .terminal-os .notification-exit-switch .workflow-settings-button { padding: var(--density-pad-block); min-width: var(--density-row-compact); min-height: var(--density-row-compact); }
 .terminal-os .notification-exit-switch .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os .workflow-settings-section > header, .terminal-os .workflow-inspector-head-label { text-transform: none; }
+@media (max-width: 700px) {
+  .terminal-os .notification-source-search { min-height: var(--touch-target); }
+  .terminal-os .notification-source-row { min-height: var(--touch-target); height: auto; }
+  .terminal-os .notification-list-row .nav-row-trailing-action,
+  .terminal-os .notification-exit-switch :is(.workflow-settings-button, button.button-ghost.button-compact.button-compact) {
+    width: var(--touch-target);
+    height: var(--touch-target);
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+  .terminal-os .notification-exit-switch,
+  .terminal-os .notification-exit-switch label { min-height: var(--touch-target); }
+}
 `

@@ -200,5 +200,23 @@ export const notificationCenterStyles = `
     min-height:0;
     max-height:none;
   }
+  .terminal-os .center-view .center-row-open {
+    display:flex;
+    align-items:center;
+    min-height:var(--touch-target);
+  }
+  .terminal-os .center-view [data-inventory-table] .window-action,
+  .terminal-os .center-inspector .workflow-inspector-head .window-action {
+    width:var(--touch-target);
+    height:var(--touch-target);
+    min-width:var(--touch-target);
+    min-height:var(--touch-target);
+  }
+  .terminal-os .center-view :is(.center-group-header, .center-section-actions, .workflow-settings-actions) :is(button.button-secondary.button-secondary, button.button-inverted.button-inverted),
+  .terminal-os .center-view .center-card-actions :is(a.button-secondary.button-compact.button-compact, button.button-secondary.button-compact.button-compact, button.button-inverted.button-compact.button-compact),
+  .terminal-os .center-inspector :is(.workflow-settings-actions button.button-secondary.button-secondary, .workflow-settings-actions button.button-inverted.button-inverted, .center-trace button.button-secondary.button-secondary) {
+    height:auto;
+    min-height:var(--touch-target);
+  }
 }
 `
