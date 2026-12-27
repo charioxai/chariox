@@ -18,9 +18,7 @@ use super::download::{
 use super::engine::{SynthesizedAudio, TtsEngine};
 use super::pipewire::PipeWirePlayback;
 use super::remote::{CloudVoiceServices, CLOUD_TTS_SAMPLE_RATE_HZ};
-use super::spoken::{
-    prepare_spoken_prose, prepare_spoken_text, SpokenSummary, DEFAULT_MAX_SPOKEN_CHARS,
-};
+use super::spoken::{prepare_spoken_text, SpokenSummary, DEFAULT_MAX_SPOKEN_CHARS};
 use super::*;
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
 use crate::test_temp_dir::TestTempDir;
@@ -396,13 +394,13 @@ Traceback (most recent call last):
 }
 
 #[test]
-fn spoken_text_cues_code_only_replies_and_keeps_identifiers() {
+fn spoken_text_skips_code_only_replies_without_inventing_words_and_keeps_identifiers() {
     {
-        // Spoken code only returns concise cue with truncated true.
+        // Code-only replies never invent words the agent did not write.
         let raw = "```rust\nfn main() { println!(\"hi\"); }\n```\n";
         let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
-        assert_eq!(summary.text, "Done. I updated the code.");
-        assert!(summary.truncated);
+        assert_eq!(summary.text, "");
+        assert!(!summary.truncated);
     }
     {
         // Spoken preserves underscores inside identifiers.
@@ -419,13 +417,13 @@ fn spoken_prose_omits_code_tables_and_rules_without_fabricating_fallback() {
         "---",
         "| col | val |\n|---|---|\n| a | 1 |",
     ] {
-        let summary = prepare_spoken_prose(raw, DEFAULT_MAX_SPOKEN_CHARS);
+        let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
         assert_eq!(summary.text, "", "chunk {raw:?} should produce empty prose");
         assert!(!summary.truncated);
     }
     let mixed = "Before the snippet.\n```python\ndef x():\n    return 1\n```\nAfter the snippet.";
     assert_eq!(
-        prepare_spoken_prose(mixed, DEFAULT_MAX_SPOKEN_CHARS).text,
+        prepare_spoken_text(mixed, DEFAULT_MAX_SPOKEN_CHARS).text,
         "Before the snippet. After the snippet."
     );
 }
@@ -2050,4 +2048,162 @@ fn cloud_tts_reuses_http_connection_across_consecutive_sentences() {
         1,
         "consecutive OpenAI TTS sentences must reuse one HTTP keep-alive connection"
     );
+}
+
+/// Helper: starts a watched local read-aloud conversation on `VoiceService` and returns the service,
+/// engine, conversations registry, and watch handle (kept alive so the quiet flush fires).
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+async fn watched_read_aloud(
+    tmp: &TestTempDir,
+) -> (
+    Arc<VoiceService>,
+    Arc<ScriptedEngine>,
+    Arc<crate::voice::conversation::VoiceConversations>,
+    crate::voice::conversation::ConversationWatch,
+) {
+    use crate::local::VoiceConversationTarget;
+    use crate::voice::conversation::{NewReadAloud, VoiceConversations};
+    let nobody = "http://127.0.0.1:1/speech".to_owned();
+    let (service, engine, _) = phone_with_a_cloud_voice(tmp, nobody, true).await;
+    service
+        .set_service(OWNER, VoiceProvider::Local, None)
+        .unwrap();
+    let device = Arc::new(crate::device::DeviceServices::new(
+        crate::device::DeviceEnvironment::without_buses(tmp.path()),
+    ));
+    let conversations = VoiceConversations::new(
+        crate::voice_capabilities::DuplexSessionManager::new(),
+        device,
+    );
+    let started = conversations
+        .start_read_aloud(NewReadAloud {
+            owner_id: OWNER.to_owned(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room".to_owned(),
+                agent_id: "agent".to_owned(),
+            },
+            agent_name: "Sol".to_owned(),
+            voice: service.clone(),
+            vault: None,
+            vault_open: None,
+        })
+        .await
+        .unwrap();
+    let listening = conversations
+        .watch(OWNER, &started.conversation_id)
+        .unwrap();
+    (service, engine, conversations, listening)
+}
+
+/// Row 2158: with the speaker on, a reply read aloud keeps times after a colon and skips lone code.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2158_a_reply_read_aloud_keeps_the_time_after_a_colon() {
+    let tmp = TestTempDir::new("voice-read-aloud-2158");
+    let (service, engine, conversations, _listening) = watched_read_aloud(&tmp).await;
+    let reply = "Two trains go there today: at 7:45 and at 8:15. The command is: \
+                 `chariox trains --from here --to there --today`. Shall I wake you?";
+    service
+        .replies()
+        .publish("room", "agent", None, reply.as_bytes(), false);
+    let said = || -> Vec<String> {
+        let seen = engine.seen.lock().unwrap();
+        seen.iter().map(|(_, text)| text.clone()).collect()
+    };
+    let started = Instant::now();
+    while said().last().is_none_or(|last| last != "Shall I wake you?") {
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", said());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        said(),
+        [
+            "Two trains go there today:",
+            "at 7:45 and at 8:15.",
+            "The command is:",
+            "Shall I wake you?",
+        ]
+    );
+    assert_eq!(
+        conversations.list(OWNER).len(),
+        1,
+        "code alone does not end the reading"
+    );
+}
+
+/// Row 2165: with the speaker on, a fenced code block with an empty line and colon (including a
+/// quiet pause mid-block or after a partial opening fence) is skipped and the sentence after it is
+/// read aloud.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2165_a_reply_read_aloud_skips_code_block_with_blank_line_and_colon() {
+    let tmp = TestTempDir::new("voice-read-aloud-2165");
+    let (service, engine, _conversations, _listening) = watched_read_aloud(&tmp).await;
+    service.replies().publish(
+        "room",
+        "agent",
+        Some("a"),
+        b"Run this:\n```sh\ncd app\n",
+        false,
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    service.replies().publish(
+        "room",
+        "agent",
+        Some("a"),
+        b"\ncargo build: release\n```\nThen tell me what you see.",
+        false,
+    );
+    let said = || -> Vec<String> {
+        let seen = engine.seen.lock().unwrap();
+        seen.iter().map(|(_, text)| text.clone()).collect()
+    };
+    let started = Instant::now();
+    while said()
+        .last()
+        .is_none_or(|last| last != "Then tell me what you see.")
+    {
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", said());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(said(), ["Run this:", "Then tell me what you see."]);
+}
+
+/// Row 2176: a reply that begins with code and pauses past READ_ALOUD_QUIET inside the block does
+/// not announce "Done. I updated the code." before the words after the block arrive.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2176_a_reply_read_aloud_pausing_inside_leading_code_does_not_announce_only_code() {
+    let tmp = TestTempDir::new("voice-read-aloud-2176");
+    let (service, engine, _conversations, _listening) = watched_read_aloud(&tmp).await;
+    let said = || -> Vec<String> {
+        let seen = engine.seen.lock().unwrap();
+        seen.iter().map(|(_, text)| text.clone()).collect()
+    };
+    service
+        .replies()
+        .publish("room", "agent", Some("a"), b"```sh\ncd app\n", false);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        said(),
+        Vec::<String>::new(),
+        "pause inside an open leading code block must not announce only code"
+    );
+    service.replies().publish(
+        "room",
+        "agent",
+        Some("a"),
+        b"cargo build\n```\nNow run the tests.",
+        false,
+    );
+    let started = Instant::now();
+    while said()
+        .last()
+        .is_none_or(|last| last != "Now run the tests.")
+    {
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", said());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(said(), ["Now run the tests."]);
 }

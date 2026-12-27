@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use super::conversation::{Captions, Shared};
+use super::spoken::{prepare_spoken_text, DEFAULT_MAX_SPOKEN_CHARS};
 use crate::calls::CallTranscriber;
 use crate::config::UserCredentialVaultConfig;
 use crate::dictation::streaming::{BargeInDetector, BargeInEvent};
@@ -119,16 +120,19 @@ async fn answer(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .close_line();
-    if let Err(error) = super::conversation::say(
-        &parts.voice,
-        &parts.owner_id,
-        &reply,
-        parts.vault.clone(),
-        shared,
-    )
-    .await
-    {
-        caption(VoiceCaptionSpeaker::Voice, &error.to_string());
+    let words = prepare_spoken_text(&reply, DEFAULT_MAX_SPOKEN_CHARS).text;
+    if !words.is_empty() {
+        if let Err(error) = super::conversation::say(
+            &parts.voice,
+            &parts.owner_id,
+            &words,
+            parts.vault.clone(),
+            shared,
+        )
+        .await
+        {
+            caption(VoiceCaptionSpeaker::Voice, &error.to_string());
+        }
     }
     shared.set_state(VoiceConversationState::Listening);
 }
