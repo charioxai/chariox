@@ -113,6 +113,11 @@ impl ModemCall {
 
 pub trait ModemBackend: Send + Sync {
     fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>>;
+    /// Reads SIM-listed emergency numbers for `modem_id` (best-effort; empty when absent or unreadable).
+    /// Called when a modem is watched, never on the ordinary or emergency dial path.
+    fn list_sim_emergency_numbers(&self, _modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>>;
     /// The ids of every call object the modem keeps, ended ones included, without reading any of them.
     fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>>;
@@ -284,6 +289,7 @@ pub struct MmcliModemBackend {
     timeout: Duration,
     qmi_voice: Option<Arc<dyn QmiVoiceTransport>>,
     qmi_bindings: Arc<Mutex<BTreeMap<String, ModemQmiBinding>>>,
+    sim_ids: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl std::fmt::Debug for MmcliModemBackend {
@@ -316,6 +322,7 @@ impl MmcliModemBackend {
             timeout: DEFAULT_MMCLI_TIMEOUT,
             qmi_voice,
             qmi_bindings: Arc::new(Mutex::new(BTreeMap::new())),
+            sim_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -325,6 +332,7 @@ impl MmcliModemBackend {
             timeout,
             qmi_voice: None,
             qmi_bindings: Arc::new(Mutex::new(BTreeMap::new())),
+            sim_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -338,6 +346,7 @@ impl MmcliModemBackend {
             timeout,
             qmi_voice: Some(qmi_voice),
             qmi_bindings: Arc::new(Mutex::new(BTreeMap::new())),
+            sim_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -507,12 +516,11 @@ impl ModemBackend for MmcliModemBackend {
                     self.clear_qmi_binding(&modem_id);
                 }
                 let mut info = parse_modem_detail_json(&detail_stdout)?;
-                if let Some(sim_id) = parse_modem_sim_id_json(&detail_stdout) {
-                    if let Ok(sim_stdout) = self
-                        .run_mmcli(vec!["-J".to_string(), "-i".to_string(), sim_id])
-                        .await
-                    {
-                        info.emergency_numbers = parse_sim_emergency_numbers_json(&sim_stdout);
+                if let Ok(mut sims) = self.sim_ids.lock() {
+                    if let Some(sim_id) = parse_modem_sim_id_json(&detail_stdout) {
+                        sims.insert(modem_id.clone(), sim_id);
+                    } else {
+                        sims.remove(&modem_id);
                     }
                 }
                 if !info.voice_capable {
@@ -541,6 +549,26 @@ impl ModemBackend for MmcliModemBackend {
                 modems.push(info);
             }
             Ok(modems)
+        })
+    }
+
+    fn list_sim_emergency_numbers(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
+        let sim_id = self
+            .sim_ids
+            .lock()
+            .ok()
+            .and_then(|sims| sims.get(modem_id).cloned());
+        Box::pin(async move {
+            let Some(sim_id) = sim_id else {
+                return Ok(Vec::new());
+            };
+            let Ok(sim_stdout) = self
+                .run_mmcli(vec!["-J".to_string(), "-i".to_string(), sim_id])
+                .await
+            else {
+                return Ok(Vec::new());
+            };
+            Ok(parse_sim_emergency_numbers_json(&sim_stdout))
         })
     }
 

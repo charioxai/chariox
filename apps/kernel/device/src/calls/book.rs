@@ -139,7 +139,7 @@ impl CallService {
     pub async fn watch_modem(&self) -> CallModemState {
         let listed = self.backend.list_modems().await;
         let failed = listed.is_err();
-        let modem = match listed {
+        let mut modem = match listed {
             Ok(modems) => modems.into_iter().find(|modem| modem.voice_capable),
             Err(error) => {
                 crate::logging::warn_with_fields(
@@ -150,6 +150,11 @@ impl CallService {
                 None
             }
         };
+        if let Some(ref mut watched) = modem {
+            if let Ok(numbers) = self.backend.list_sim_emergency_numbers(&watched.id).await {
+                watched.emergency_numbers = numbers;
+            }
+        }
         let state = match &modem {
             Some(modem) => CallModemState::Watching {
                 modem_id: modem.id.clone(),

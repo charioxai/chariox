@@ -620,7 +620,13 @@ esac
     );
 
     // 2. Person's dial of ordinary numbers on an unregistered (`searching`) modem is still refused
-    //    (proving subscriber numbers ending in 112 are NOT misclassified as emergency numbers).
+    //    (proving subscriber numbers ending in 112 are NOT misclassified as emergency numbers)
+    //    AND ordinary dialing NEVER re-reads the SIM (`sim_read` stays at 1 from `watch_modem`).
+    let sim_reads_after_watch = log_before_person
+        .lines()
+        .filter(|line| *line == "sim_read")
+        .count();
+    assert_eq!(sim_reads_after_watch, 1, "watch_modem reads SIM once");
     for ordinary in ["+491701234567", "+491701234112", "1121", "5550100"] {
         let err = service.place(ordinary, person("phone")).await.unwrap_err();
         assert!(
@@ -632,11 +638,6 @@ esac
 
     // 3. Person's dial of SIM-listed emergency number (plain, formatted, +country, 00country)
     //    goes out immediately WITHOUT the service check and WITHOUT re-reading the SIM.
-    let log_before_emergency = std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
-    let sim_reads_before = log_before_emergency
-        .lines()
-        .filter(|line| *line == "sim_read")
-        .count();
     let mut last_call_id = String::new();
     for raw in ["5550198", " 555-0198 ", "+358 555-0198", "00358 555-0198"] {
         let placed = service.place(raw, person("phone")).await.unwrap();
@@ -648,8 +649,8 @@ esac
         .filter(|line| *line == "sim_read")
         .count();
     assert_eq!(
-        sim_reads_before, sim_reads_after,
-        "dial() must use cached SIM emergency numbers and never re-read the SIM at dial time"
+        sim_reads_after_watch, sim_reads_after,
+        "neither ordinary nor emergency dial() may re-read the SIM at dial time"
     );
 
     // 4. Hand-over to agent is refused on an active call to a SIM-listed emergency number.
