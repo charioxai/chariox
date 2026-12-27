@@ -245,7 +245,7 @@ export class BrowserCdpClient {
     } catch { return false; }
   }
 
-  async reconcile(rawViewport, { browserBarVisible, visibleTargetId, deferredTargetIds } = {}) {
+  async reconcile(rawViewport, { browserBarVisible, visibleTargetId, deferredTargetIds, frozenTargetIds } = {}) {
     const viewport = canonicalViewport(rawViewport);
     this.canonical = viewport;
     // A changed or failed viewport is never an observational preflight.
@@ -301,12 +301,12 @@ export class BrowserCdpClient {
       }
       const inspected = (await Promise.all(pages.map(async (target) => {
         try {
-          const page = await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds});
+          const page = await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds, frozenTargetIds});
           this.wedgedTargets.delete(target.targetId);
           return page;
         } catch (error) {
           if (this.rendererRecovery.crashed.has(target.targetId)) {
-            return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds});
+            return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds, frozenTargetIds});
           }
           // Row 548: one Tab whose page answers a CDP command with an error (a popup mid-redirect, a page Chrome gave up on)
           // costs that Tab its fresh metadata, never the state of every other Tab: 376 reads in a row failed on one popup.
@@ -321,10 +321,10 @@ export class BrowserCdpClient {
             return null;
           }
           try {
-            return await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds});
+            return await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds, frozenTargetIds});
           } catch (again) {
             if (this.rendererRecovery.crashed.has(target.targetId)) {
-              return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds});
+              return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds, frozenTargetIds});
             }
             // Gone twice: it is closing. The next reconcile sees it if not.
             if (!targetGone(again)) throw again;
@@ -1020,7 +1020,7 @@ export class BrowserCdpClient {
       title: typeof target.title === "string" ? target.title : "", focused: false };
   }
 
-  async inspectPage(connection, target, metrics, {visibleTargetId, deferredTargetIds} = {}) {
+  async inspectPage(connection, target, metrics, {visibleTargetId, deferredTargetIds, frozenTargetIds} = {}) {
     if (this.rendererRecovery.crashed.has(target.targetId)) {
       // Browser-owned target metadata survives renderer death. Keep its last
       // document binding so inventory and close never wait on the dead page.
@@ -1029,6 +1029,15 @@ export class BrowserCdpClient {
         document_id: this.documentIdsByTarget.get(target.targetId),
         url: typeof target.url === "string" ? target.url : "",
         title: typeof target.title === "string" ? target.title : "", focused: false };
+    }
+    if (frozenTargetIds?.has(target.targetId) && this.documentIdsByTarget.has(target.targetId)) {
+      // Keep frozen renderers asleep during passive read-only state refreshes: never evaluate or reapply metrics in them.
+      return { target_id: target.targetId,
+        ...(typeof target.openerId === "string" ? { opener_target_id: target.openerId } : {}),
+        document_id: this.documentIdsByTarget.get(target.targetId),
+        url: typeof target.url === "string" ? target.url : "",
+        title: typeof target.title === "string" ? target.title : "",
+        focused: target.targetId === visibleTargetId };
     }
     if (deferredTargetIds?.has(target.targetId)
       && target.targetId !== visibleTargetId

@@ -11422,3 +11422,34 @@ test("computer pause during active upload clears tab.audible immediately and fre
   await host.freezeIdleShown();
   assert.equal(host.frozenTargets.has(targetId), true, "tab freezes cleanly once upload ends and idle grace elapses");
 }, { shownIdleMs: 120, unwatchedMediaPauseMs: 40, backgroundFreezeMs: 80, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));
+
+test("passive state_wait read after freezing does not wake frozen tab or evaluate inside frozen renderer; explicit state still wakes", () => using(async ({ host, sent }) => {
+  const shown = await host.request({ op: "open", url: "https://example.com/frozen-state-wait" });
+  const targetId = host.tabs.get(shown.tab_id).target_id;
+  host.activeTarget = targetId;
+  const states = () => sent.filter(call => call.method === "Page.setWebLifecycleState").map(call => call.params.state);
+  const reconcileOpts = [];
+  const origReconcile = host.browser.reconcile.bind(host.browser);
+  host.browser.reconcile = async (viewport, options) => {
+    reconcileOpts.push(options);
+    return origReconcile(viewport, options);
+  };
+
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await host.freezeIdleShown();
+  assert.deepEqual(states(), ["frozen"], "shown tab freezes when unwatched");
+  const usedBefore = host.usedAt;
+
+  // Passive background state_wait refresh (sent by the kernel after stateSignal.notify()) must NOT wake the frozen tab.
+  const passive = await host.handle({ id: 701, method: "host.browser", params: { op: "state", state_wait: true } });
+  assert.equal(passive.ok, true);
+  assert.deepEqual(states(), ["frozen"], "passive state_wait must not send Page.setWebLifecycleState(active)");
+  assert.equal(host.frozenTargets.has(targetId), true, "frozenTargets retains frozen tab across passive state_wait");
+  assert.equal(host.usedAt, usedBefore, "passive state_wait must not extend usedAt");
+  assert.equal(reconcileOpts.at(-1)?.frozenTargetIds?.has(targetId), true, "reconcile receives frozenTargetIds so frozen renderers are not evaluated");
+
+  // Explicit op: "state" (without state_wait: true) still wakes the shown tab.
+  const explicit = await host.handle({ id: 702, method: "host.browser", params: { op: "state" } });
+  assert.equal(explicit.ok, true);
+  assert.deepEqual(states(), ["frozen", "active"], "explicit op:state still wakes the frozen tab");
+}, { shownIdleMs: 50 }));

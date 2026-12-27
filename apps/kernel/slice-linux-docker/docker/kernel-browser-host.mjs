@@ -1770,8 +1770,9 @@ export class KernelBrowserHost {
     for (const [id, tab] of this.tabs) {
       if (this.isDeferredUnloaded(id) && tab?.target_id) deferredTargetIds.add(tab.target_id);
     }
-    const reconcileOptions = deferredTargetIds.size > 0
-      ? { ...(stateOptions ?? {}), deferredTargetIds }
+    const frozenTargetIds = readOnly && this.frozenTargets.size > 0 ? new Set(this.frozenTargets.keys()) : null;
+    const reconcileOptions = deferredTargetIds.size > 0 || frozenTargetIds
+      ? { ...(stateOptions ?? {}), ...(deferredTargetIds.size > 0 ? { deferredTargetIds } : {}), ...(frozenTargetIds ? { frozenTargetIds } : {}) }
       : stateOptions;
     let state;
     // MP-08/MP-10/MP-11 (BROWSER-UX-14): the kernel's Tabs keep their window's native tab
@@ -4431,6 +4432,7 @@ export class KernelBrowserHost {
       || op === 'audio_next'
       || (op === 'screenshot' && typeof request.params?.display_subscription_id === 'string');
     const use = request.method !== 'health' && request.method !== 'host.downloads.wait' && request.method !== 'host.sound' && !passiveStreamRead && !(op === 'state_signal'
+      || (op === 'state' && request.params?.state_wait === true)
       || (op === 'display_park' && request.params?.parked === true)
       || op === 'display_suspend'
       || op === 'unsubscribe'
