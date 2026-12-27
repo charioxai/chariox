@@ -5,6 +5,7 @@ import { PhoneTerminalKeys, type PhoneTerminalDictation } from "./phone-terminal
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
 import { reportUiError } from "./ui-error.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "./page-screen-blank.js"
 import { useDictation } from "./use-dictation.js"
 
 warmHeadStyle("phone-terminal", phoneTerminalStyles)
@@ -391,9 +392,9 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, kernelId, roomId
         onSummary: summary => { if (summary.status.state === "ended") void made.screen.write(hideCursor) },
         tabs,
       })
-      const isHidden = () => !latest.current.shown || element.ownerDocument.hidden || element.closest("[hidden]") !== null
+      const isHidden = () => !latest.current.shown || element.ownerDocument.hidden || pageScreenIsBlanked() || element.closest("[hidden]") !== null
       const syncVisibility = () => {
-        const visible = latest.current.shown && element.ownerDocument.visibilityState !== "hidden"
+        const visible = latest.current.shown && element.ownerDocument.visibilityState !== "hidden" && !pageScreenIsBlanked()
         session.current?.setVisible(visible)
         if (visible && themeDirty.current && element.closest("[hidden]") === null) {
           themeDirty.current = false
@@ -402,6 +403,7 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, kernelId, roomId
       }
       syncVisibility()
       element.ownerDocument.addEventListener("visibilitychange", syncVisibility)
+      const stopBlanked = onPageScreenBlanked(syncVisibility)
       session.current.start()
       const view = element.ownerDocument.defaultView!
       const sized = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(() => {
@@ -424,14 +426,14 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, kernelId, roomId
       })
       const shell = element.closest(".terminal-os") ?? document.documentElement
       for (const target of new Set([shell, document.documentElement])) themed.observe(target, { attributes: true, attributeFilter: ["data-theme", "data-look", "class", "style"] })
-      stopObserving = () => { unregisterKeyboard(); sized?.disconnect(); themed.disconnect(); element.ownerDocument.removeEventListener("visibilitychange", syncVisibility) }
+      stopObserving = () => { unregisterKeyboard(); sized?.disconnect(); themed.disconnect(); element.ownerDocument.removeEventListener("visibilitychange", syncVisibility); stopBlanked() }
       fit(latest.current.shown)
       if (latest.current.shown) stopClaiming.current = claimFocus(() => made.focus(), element)
     }, () => {})
     return () => { disposed = true; stopClaiming.current(); stopObserving(); session.current?.stop(); emulator.current?.dispose(); session.current = null; emulator.current = null }
   }, [terminal.terminal_id, roomId])
   useEffect(() => {
-    session.current?.setVisible(shown && surface.current?.ownerDocument.visibilityState !== "hidden")
+    session.current?.setVisible(shown && surface.current?.ownerDocument.visibilityState !== "hidden" && !pageScreenIsBlanked())
     if (!shown || !emulator.current) return
     themeDirty.current = false
     emulator.current.applyTheme()
