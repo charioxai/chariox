@@ -66,8 +66,8 @@ function defaultStart(d) {
   start.setHours(same(d, new Date()) ? Math.min(new Date().getHours() + 1, 23) : 9);
   return start;
 }
-function add(start) {
-  sheet.editor(start ?? defaultStart(selected), visible().some((c) => !c.readOnly) ? visible() : calendars);
+function add(start, options) {
+  sheet.editor(start ?? defaultStart(selected), visible().some((c) => !c.readOnly) ? visible() : calendars, undefined, options);
 }
 function eventRow(entry) {
   const row = element('button', entry.title, 'event');
@@ -198,6 +198,7 @@ function schedule(days, events, scroll) {
     drag: {
       movable,
       label: ({ startMs, endMs }) => clock(startMs) + ' – ' + clock(endMs),
+      timeLabel: clock,
       commit: reschedule,
     },
   });

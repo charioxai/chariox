@@ -136,22 +136,26 @@ export function eventSheet(invoke, refresh) {
       saving = false;
     }
   }
-  function editor(start, calendars, event) {
+  function editor(start, calendars, event, defaults) {
     editing = event;
     activeCalendars = calendars;
     const locked = Boolean(event);
+    const allDay = Boolean(event?.allDay || (!event && defaults?.allDay));
     const zone = event?.timeZone || systemZone;
     el('zone').value = zone;
-    el('allDay').checked = Boolean(event?.allDay);
+    el('allDay').checked = allDay;
     dateInputs();
+    const defaultStartMs =
+      allDay && !event ? Date.UTC(start.getFullYear(), start.getMonth(), start.getDate()) : +start;
+    const defaultEndMs = defaultStartMs + (allDay ? 86400000 : 3600000);
     for (const [id, ms] of [
-      ['start', event?.startMs ?? +start],
-      ['end', event?.endMs ?? +start + 3600000],
+      ['start', event?.startMs ?? defaultStartMs],
+      ['end', event?.endMs ?? defaultEndMs],
     ]) {
       original[id] = ms;
-      el(id).value = event?.allDay ? new Date(ms).toISOString().slice(0, 10) : wall(ms, zone);
+      el(id).value = allDay ? new Date(ms).toISOString().slice(0, 10) : wall(ms, zone);
     }
-    durationMs = Math.max(event?.allDay ? 86400000 : 60000, original.end - original.start);
+    durationMs = Math.max(allDay ? 86400000 : 60000, original.end - original.start);
     for (const field of ['title', 'location', 'notes', 'url', 'repeat'])
       el(field).value = event?.[field] ?? '';
     el('until').value = event?.until || '';

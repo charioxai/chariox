@@ -144,19 +144,26 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add, now = 
   }
   hours.append(axis);
   const spans = allDaySpans(columns);
-  if (spans.length) {
-    const laneCount = spans.reduce((max, s) => Math.max(max, s.lane + 1), 0);
-    const label = element('small', 'All day');
-    label.style.gridColumn = '1';
-    label.style.gridRow = '1 / span ' + laneCount;
-    allDay.append(label);
-    for (const { event, startCol, endCol, lane } of spans) {
-      const row = eventRow(event);
-      row.style.gridColumn = startCol + 2 + ' / span ' + (endCol - startCol + 1);
-      row.style.gridRow = String(lane + 1);
-      row.dataset.span = String(endCol - startCol + 1);
-      allDay.append(row);
-    }
+  const laneCount = Math.max(1, spans.reduce((max, s) => Math.max(max, s.lane + 1), 0));
+  const label = element('small', 'All day');
+  label.style.gridColumn = '1';
+  label.style.gridRow = '1 / span ' + laneCount;
+  allDay.append(label);
+  for (const [col, { date }] of columns.entries()) {
+    const slot = element('button', '', 'all-day-slot');
+    slot.type = 'button';
+    slot.style.gridColumn = String(col + 2);
+    slot.style.gridRow = '1 / span ' + laneCount;
+    slot.setAttribute('aria-label', 'New all-day event · ' + dateLabel(date));
+    slot.onclick = () => add(date, { allDay: true });
+    allDay.append(slot);
+  }
+  for (const { event, startCol, endCol, lane } of spans) {
+    const row = eventRow(event);
+    row.style.gridColumn = startCol + 2 + ' / span ' + (endCol - startCol + 1);
+    row.style.gridRow = String(lane + 1);
+    row.dataset.span = String(endCol - startCol + 1);
+    allDay.append(row);
   }
   const attach =
     drag && dragEvents(hours, { ...drag, clocks: columns.map((column) => clockOf(keys, column.hours)) });
@@ -169,7 +176,17 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add, now = 
       if (hour) {
         const suffix = plan.has(key | 1) ? ' ' + zone(hour.date) : '';
         slot.setAttribute('aria-label', 'New event · ' + dayLabel + ' · ' + hour.label + suffix);
-        slot.onclick = () => add(hour.date);
+        slot.onclick = (e) => {
+          const rect = slot.getBoundingClientRect();
+          const lowerHalf =
+            e &&
+            typeof e.clientY === 'number' &&
+            e.clientY > 0 &&
+            rect.height > 0 &&
+            e.clientY - rect.top > rect.height / 2 &&
+            hour.end - hour.start >= 60;
+          add(lowerHalf ? new Date(+hour.date + 30 * minute) : hour.date);
+        };
       }
       slots.append(slot);
     }
@@ -202,7 +219,6 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add, now = 
     }
     hours.append(slots);
   }
-  if (allDay.querySelector('.event')) grid.append(allDay);
-  grid.append(hours);
+  grid.append(allDay, hours);
   return hours;
 }

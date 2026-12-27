@@ -464,6 +464,12 @@ form label > * {
 .all-day > small {
   align-self: center;
 }
+.all-day-slot {
+  min-height: 28px;
+  padding: 0;
+  border-left: 1px solid var(--chariox-line);
+  border-radius: 0;
+}
 .slots {
   position: relative;
   border-left: 1px solid var(--chariox-line);
@@ -483,6 +489,15 @@ form label > * {
   border-radius: 0;
   border-bottom: 1px solid var(--chariox-line);
   padding: 3px 0;
+}
+.slot {
+  background-image: linear-gradient(
+    to bottom,
+    transparent calc(50% - 0.5px),
+    color-mix(in srgb, var(--chariox-line) 45%, transparent) calc(50% - 0.5px),
+    color-mix(in srgb, var(--chariox-line) 45%, transparent) calc(50% + 0.5px),
+    transparent calc(50% + 0.5px)
+  );
 }
 .slots .event,
 .all-day .event {
@@ -550,6 +565,35 @@ main:has(#grid.list) aside {
   cursor: grabbing;
   opacity: 0.85;
   outline: 2px solid var(--cal-color, var(--cal-0));
+}
+.slots .event.outside-drop {
+  opacity: 0.4;
+  outline-style: dashed;
+}
+.drag-time {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--chariox-accent, var(--cal-0));
+  pointer-events: none;
+  z-index: 4;
+}
+.drag-time span {
+  position: absolute;
+  left: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: calc(var(--axis) - 4px);
+  padding: 1px 2px;
+  border-radius: var(--chariox-button-curve);
+  background: var(--chariox-action-fill);
+  color: var(--chariox-action-label);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  line-height: 1.25;
 }
 .resize {
   position: absolute;
