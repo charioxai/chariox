@@ -509,3 +509,37 @@ test('Row 1484: parked tab_display (visible_page region) releases inputCapture f
     assert.equal(cleared, true, 'closing both streams leaves zero inputCapture leases');
   },
 ));
+
+test('a late change during navigation reaches the next mirror packet without another snapshot', () => withHost(
+  { shownIdleMs: 60_000 },
+  async ({ host, call, evaluate, waitFor, origin }) => {
+    const { tab_id, generation } = await call({ op: 'open', url: origin + '/before' });
+    assert.ok(await waitFor(() => evaluate(tab_id, "location.pathname === '/before' && document.readyState === 'complete'").catch(() => false)));
+    const { subscription_id } = await call({ op: 'mirror_subscribe', tab_id, generation, device_scale_factor: 1, wire: 2 });
+    const next = after_sequence => call({ op: 'mirror_next', subscription_id, generation, after_sequence, drift_nodes: [], wait_ms: 0 });
+    const first = await next(0);
+    await call({ op: 'navigate', tab_id, generation, url: origin + '/after' });
+    assert.ok(await waitFor(() => evaluate(tab_id, "location.pathname === '/after' && document.readyState === 'complete'").catch(() => false)));
+    const mirror = host.mirror.v2;
+    const sheets = mirror.sheetOps.bind(mirror);
+    const binding = mirror.onPushBinding.bind(mirror);
+    let pushed = false;
+    mirror.onPushBinding = (connection, message) => {
+      binding(connection, message);
+      if (message.params?.name === '__charioxMirror2Push' && message.params.payload.includes('late consent')) pushed = true;
+    };
+    // Delay the stylesheet reply until Chrome has pushed the mutation out of its observer queue.
+    mirror.sheetOps = async (...args) => {
+      mirror.sheetOps = sheets;
+      await evaluate(tab_id, "document.querySelector('h1').tabIndex=0; document.querySelector('h1').focus(); document.querySelector('h1').textContent='late consent'");
+      await waitFor(() => pushed, 2000, 10);
+      return sheets(...args);
+    };
+    const reset = await next(first.sequence);
+    assert.ok(pushed, 'real observer sent the change before the new document was issued');
+    assert.ok(reset.reset);
+    const delta = await next(reset.sequence);
+    assert.ok(!delta.reset);
+    assert.match(JSON.stringify(delta.ops), /late consent/);
+  },
+));

@@ -680,12 +680,16 @@ export class Mirror2 {
     if (Number.isInteger(stream.world.contextId) && Number.isInteger(message.params.executionContextId) && message.params.executionContextId !== stream.world.contextId) return;
     const tab = this.host.tabs?.get(stream.tab_id);
     const liveDoc = tab && this.host.browser?.documentIdsByTarget?.get(tab.target_id);
-    if (liveDoc && stream.document_id && liveDoc !== stream.document_id) return;
+    // During a navigation the observer already belongs to the new document, but
+    // document_id still identifies the last packet sent to the viewer.
+    const observed = stream.world.frame?.loaderId ?? stream.document_id;
+    if (liveDoc && observed && liveDoc !== observed) return;
     const copy = Number.isInteger(parsed.copy) ? parsed.copy : null;
     if (copy !== null && Number.isInteger(stream.snapshotCopy) && copy < stream.snapshotCopy) return;
     const markResync = () => {
       stream.pushedDeltas = [];
-      if (tab && this.isLeaving(tab, stream.world)) stream.leavingNeedsResync = true;
+      // A reset already in progress will consume resetAt when it is issued.
+      if (stream.resetAt > stream.issued || (tab && this.isLeaving(tab, stream.world))) stream.leavingNeedsResync = true;
       else stream.resetAt = Math.max(stream.resetAt ?? 0, (stream.issued ?? 0) + 1);
       const wake = stream.pushWake; stream.pushWake = null; wake?.();
     };
@@ -1586,6 +1590,8 @@ export class Mirror2 {
     if (stream.document_id !== tab.document_id) {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
       this.cancelPostScrollRehover(stream);
+      // Observer copy numbers start at a random value in each document.
+      stream.snapshotCopy = undefined;
       stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;

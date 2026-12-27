@@ -10085,3 +10085,29 @@ test('Row 2285 / 1826: noteHidden distinguishes dark-screen plain flush from Hom
   ], 'background tab flush retires region leases');
   assert.deepEqual(hiddenNotified, ['tab-fg', 'tab-fg', 'tab-bg'], 'host notified on each hide');
 });
+
+test('a new document can push while the previous document is still the last one issued', () => {
+  const connection = {};
+  const tab = { target_id: 'T' };
+  const host = { tabs: new Map([['t', tab]]), browser: { documentIdsByTarget: new Map([['T', 'new']]) } };
+  const stream = {
+    id: 's', wire: 2, tab_id: 't', issued: 4, document_id: 'old', resetAt: 5,
+    world: { connection, sessionId: 'session', contextId: 7, frame: { loaderId: 'new' } },
+    snapshotCopy: 2,
+  };
+  const mirror = new Mirror2({ host, streams: new Map([['s', stream]]) });
+  const push = (text, copy, context = 7) => mirror.onPushBinding(connection, {
+    method: 'Runtime.bindingCalled', sessionId: 'session', params: {
+      name: '__charioxMirror2Push', executionContextId: context,
+      payload: JSON.stringify({ id: 's', copy, delta: { ops: [{ op: 'text', id: 'n2', text }], changed: [], resources: [], sheets: [] } }),
+    },
+  });
+  push('retired context', 2, 6);
+  push('older snapshot', 1);
+  push('first', 2);
+  push('second', 2);
+  host.browser.documentIdsByTarget.set('T', 'next');
+  push('retired document', 2);
+  assert.deepEqual(mirror.takePushedDeltas(stream)?.ops.map(op => op.text), ['first', 'second']);
+  assert.equal(mirror.takePushedDeltas(stream), null);
+});
