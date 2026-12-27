@@ -3,6 +3,7 @@
 //! (the person's language) turns it into words, the agent answers that as the person's prompt in its pane, and the
 //! person's speech output service says the answer. Noise or voices never interrupt an active
 //! spoken answer; utterances heard while answering queue and are answered afterwards.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -20,6 +21,9 @@ pub const FRAME_BACKLOG: usize = 256;
 const PRE_ROLL_BYTES: usize = 16_000 * 2 / 5;
 /// Utterances queued while the agent finishes speaking the previous answer.
 const UTTERANCE_BACKLOG: usize = 8;
+/// Explicit refusal surfaced when a completed utterance arrives while the bounded backlog is full.
+const UTTERANCE_BACKLOG_FULL_MESSAGE: &str =
+    "Too many spoken requests are already waiting, so your latest one was not queued. Wait for the current reply to finish and say it again.";
 
 pub struct StepByStep {
     pub transcriber: Arc<dyn CallTranscriber>,
@@ -29,6 +33,24 @@ pub struct StepByStep {
     pub owner_id: String,
     pub session_id: String,
     pub agent_id: String,
+}
+
+fn emit_caption_line(
+    captions: &std::sync::Mutex<Captions>,
+    shared: &Shared,
+    speaker: VoiceCaptionSpeaker,
+    text: &str,
+) {
+    let event = {
+        let mut guard = captions.lock().unwrap_or_else(|error| error.into_inner());
+        guard.close_line();
+        let event = guard.add(speaker, text);
+        guard.close_line();
+        event
+    };
+    if let Some(event) = event {
+        let _ = shared.feed.send(event);
+    }
 }
 
 /// Follows the person's microphone until the frames stop; returns why the conversation ended.
@@ -42,13 +64,26 @@ pub async fn run(
     let mut heard: Vec<u8> = Vec::new();
     let mut speaking = false;
     let captions = Arc::new(std::sync::Mutex::new(Captions::default()));
+    let overflow_refused = Arc::new(AtomicBool::new(false));
     let (utterance_tx, mut utterance_rx) = mpsc::channel::<Vec<u8>>(UTTERANCE_BACKLOG);
     let worker_parts = Arc::clone(&parts);
     let worker_shared = Arc::clone(&shared);
     let worker_captions = Arc::clone(&captions);
+    let worker_overflow_refused = Arc::clone(&overflow_refused);
     let _worker = Answering(tokio::spawn(async move {
         while let Some(utterance) = utterance_rx.recv().await {
             answer(&worker_parts, &worker_shared, &worker_captions, utterance).await;
+            if utterance_rx.is_empty() && worker_overflow_refused.swap(false, Ordering::SeqCst) {
+                let _ = super::conversation::say(
+                    &worker_parts.voice,
+                    &worker_parts.owner_id,
+                    UTTERANCE_BACKLOG_FULL_MESSAGE,
+                    worker_parts.vault.clone(),
+                    &worker_shared,
+                )
+                .await;
+                worker_shared.set_state(VoiceConversationState::Listening);
+            }
         }
     }));
     while let Some(frame) = frames.recv().await {
@@ -60,7 +95,27 @@ pub async fn run(
                 BargeInEvent::SpeechEnded => {
                     speaking = false;
                     let utterance = std::mem::take(&mut heard);
-                    let _ = utterance_tx.try_send(utterance);
+                    match utterance_tx.try_send(utterance) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            overflow_refused.store(true, Ordering::SeqCst);
+                            emit_caption_line(
+                                &captions,
+                                &shared,
+                                VoiceCaptionSpeaker::Voice,
+                                UTTERANCE_BACKLOG_FULL_MESSAGE,
+                            );
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            emit_caption_line(
+                                &captions,
+                                &shared,
+                                VoiceCaptionSpeaker::Voice,
+                                "Voice replies stopped unexpectedly. Start Talk again.",
+                            );
+                            return "The voice worker stopped.".to_owned();
+                        }
+                    }
                 }
                 BargeInEvent::Silent | BargeInEvent::Speaking => {}
             }
@@ -90,15 +145,6 @@ async fn answer(
     captions: &std::sync::Mutex<Captions>,
     utterance: Vec<u8>,
 ) {
-    let caption = |speaker, text: &str| {
-        let event = captions
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .add(speaker, text);
-        if let Some(event) = event {
-            let _ = shared.feed.send(event);
-        }
-    };
     shared.set_state(VoiceConversationState::Thinking);
     let words = match parts.transcriber.transcribe_16khz_pcm(&utterance).await {
         Ok(words) if !words.trim().is_empty() => words.trim().to_owned(),
@@ -107,17 +153,13 @@ async fn answer(
             return;
         }
     };
-    caption(VoiceCaptionSpeaker::Person, &words);
+    emit_caption_line(captions, shared, VoiceCaptionSpeaker::Person, &words);
     let reply = parts
         .invoker
         .invoke_agent(&parts.session_id, &parts.agent_id, &words)
         .await
         .unwrap_or_else(|error| error.to_string());
-    caption(VoiceCaptionSpeaker::Voice, &reply);
-    captions
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .close_line();
+    emit_caption_line(captions, shared, VoiceCaptionSpeaker::Voice, &reply);
     if let Err(error) = super::conversation::say(
         &parts.voice,
         &parts.owner_id,
@@ -127,7 +169,12 @@ async fn answer(
     )
     .await
     {
-        caption(VoiceCaptionSpeaker::Voice, &error.to_string());
+        emit_caption_line(
+            captions,
+            shared,
+            VoiceCaptionSpeaker::Voice,
+            &error.to_string(),
+        );
     }
     shared.set_state(VoiceConversationState::Listening);
 }
