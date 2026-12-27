@@ -868,6 +868,7 @@ impl KernelRuntimeState {
     ) -> Result<serde_json::Value, DaemonError> {
         let goal = call_goal_or_default(&goal);
         let number = self.number_to_dial(&number).await?;
+        let source = self.dial_source_for_number(&number).await;
         let context = self.resolve_call_context(Some(&number)).await;
         let system_prompt_additions = self
             .owned
@@ -891,7 +892,7 @@ impl KernelRuntimeState {
         match self
             .owned
             .calls
-            .place_for_agent(&number, binding, actor)
+            .place_for_agent_with_source(&number, source, binding, actor)
             .await
         {
             Ok(PlaceOutcome::Placed(call)) => {
