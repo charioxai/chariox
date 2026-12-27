@@ -2628,3 +2628,73 @@ async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_pre
         "after deleting the chosen assistant, double press must fall back to the default assistant"
     );
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn locked_press_finds_default_assistant_before_sign_in_has_been_checked() {
+    crate::test_support::isolated_env_test!();
+    use crate::account_profile::ProviderAccountAuthState;
+    use crate::local::{DeviceCommand, LockCommand, LockTalkState};
+    use std::os::unix::fs::PermissionsExt;
+    let _env = crate::env_lock::lock();
+    let home = crate::test_support::TestWorktree::new("locked-assistant-unknown");
+    let linked = home.path().join("linked-codex");
+    std::fs::create_dir(&linked).unwrap();
+    std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("CHARIOX_HOME", home.path().join("state"));
+    std::env::set_var("HOME", home.path().join("home"));
+    let router = router_on(&home);
+    let state = router.runtime_state();
+    let owner = state.kernel_owner_user_id();
+    let profile = router
+        .provider_account_profiles
+        .link_existing(&owner, "codex", "mobile", &linked)
+        .unwrap();
+    assert_eq!(profile.auth_state, ProviderAccountAuthState::Unknown);
+    let AssistantsResult::Ensured { assistant, created: true } = assistants(
+        &router,
+        serde_json::json!({"action":"ensure_default", "provider":"codex", "account_profile":profile.profile_id}),
+    ).await else { panic!("expected a new default assistant") };
+    assert!(assistant.is_default);
+    assert_eq!(
+        assistant.account_profile.as_deref(),
+        Some(profile.profile_id.as_str())
+    );
+    let device = state.device_services_arc();
+    for command in [
+        LockCommand::SetTalkWhileLocked { on: true },
+        LockCommand::Lock,
+    ] {
+        device.handle(DeviceCommand::Lock(command)).await.unwrap();
+    }
+    assert!(device.is_locked());
+    assert_eq!(
+        state.press_to_talk_target_for_test(&owner),
+        Some((
+            assistant.thread.session_id,
+            assistant.thread.agent_id,
+            assistant.name.clone()
+        ))
+    );
+    let run = state.clone();
+    let task = tokio::spawn(async move { run.run_press_to_talk().await });
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Talk { on: true }))
+        .await
+        .unwrap();
+    let shown = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some(talk) = device.talk() {
+                break talk;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("locked press must show a result");
+    assert_ne!(shown.state, LockTalkState::NoAgent);
+    assert_eq!(shown.agent, assistant.name, "{shown:?}");
+    task.abort();
+    let _ = task.await;
+    state.shutdown_cleanup().await.unwrap();
+}
