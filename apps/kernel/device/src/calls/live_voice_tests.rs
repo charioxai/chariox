@@ -3507,3 +3507,167 @@ async fn row_1845_a_mute_between_two_live_replies_holds_only_the_second() {
         "They open at nine."
     );
 }
+
+#[tokio::test]
+async fn reply_leading_silence_is_trimmed_keeping_60ms_lead_and_first_word_intact() {
+    fn encode_pcm(samples: &[i16]) -> String {
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for &sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn silence_24k(ms: usize) -> Vec<i16> {
+        vec![0; OPENAI_REALTIME_SAMPLE_RATE_HZ as usize * ms / 1_000]
+    }
+
+    fn soft_word_24k(scale: f32, vowel_ms: usize) -> Vec<i16> {
+        let ramp_n = OPENAI_REALTIME_SAMPLE_RATE_HZ as usize * 15 / 1_000;
+        let vowel_n = OPENAI_REALTIME_SAMPLE_RATE_HZ as usize * vowel_ms / 1_000;
+        let mut samples = Vec::with_capacity(ramp_n + vowel_n);
+        for idx in 0..ramp_n {
+            let amp = (40.0 + (idx as f32 / ramp_n as f32) * 1_960.0) * scale;
+            let sign = if idx % 12 < 6 { 1.0 } else { -1.0 };
+            samples.push((amp * sign).round() as i16);
+        }
+        for idx in 0..vowel_n {
+            let amp = 3_000.0 * scale;
+            let sign = if idx % 24 < 12 { 1.0 } else { -1.0 };
+            samples.push((amp * sign).round() as i16);
+        }
+        samples
+    }
+
+    fn first_sound_sample_16k(pcm: &[u8]) -> Option<usize> {
+        pcm.chunks_exact(2).enumerate().find_map(|(idx, pair)| {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+            (sample.unsigned_abs() >= 16).then_some(idx)
+        })
+    }
+
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "reply-leading-silence-trim",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < 6_400 || conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "opening reply never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let send_reply = |chunks: Vec<Vec<i16>>, text: &str| {
+        voice
+            .send
+            .send(json!({"type": "response.created"}))
+            .unwrap();
+        for chunk in chunks {
+            voice
+                .send
+                .send(json!({
+                    "type": "response.output_audio.delta",
+                    "delta": encode_pcm(&chunk),
+                }))
+                .unwrap();
+        }
+        voice
+            .send
+            .send(json!({
+                "type": "response.output_audio_transcript.done",
+                "transcript": text,
+            }))
+            .unwrap();
+        voice.send.send(json!({"type": "response.done"})).unwrap();
+    };
+
+    // 1) 220 ms digital silence split across two chunks + 135 ms soft-onset first word (normal).
+    let after_opening = phone.voice.sink.pcm_bytes().len();
+    let chunk_a = silence_24k(100);
+    let mut chunk_b = silence_24k(120);
+    chunk_b.extend(soft_word_24k(1.0, 120));
+    send_reply(vec![chunk_a, chunk_b], "Sure, right away.");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < after_opening + 4_800
+        || conversation.is_agent_speaking()
+    {
+        assert!(Instant::now() < deadline, "reply 1 never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let all_after_r1 = phone.voice.sink.pcm_bytes();
+    let reply1 = &all_after_r1[after_opening..];
+    let first1 = first_sound_sample_16k(reply1).expect("reply 1 first word must reach sink");
+    assert!(
+        (880..=1_120).contains(&first1),
+        "reply 1 expected ~60 ms (960 samples) kept before first word, got {first1} samples (total {} bytes)",
+        reply1.len()
+    );
+    assert!(
+        (180 * 32..=215 * 32).contains(&reply1.len()),
+        "reply 1 expected ~195 ms (6240 bytes) after trimming 160 ms, got {} bytes",
+        reply1.len()
+    );
+
+    // 2) 200 ms digital silence + -12 dB soft-onset first word (115 ms): soft onset must never be cut.
+    let after_r1 = all_after_r1.len();
+    let mut quiet_reply = silence_24k(200);
+    quiet_reply.extend(soft_word_24k(0.2512, 100));
+    send_reply(vec![quiet_reply], "Hi there.");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < after_r1 + 4_500 || conversation.is_agent_speaking()
+    {
+        assert!(Instant::now() < deadline, "reply 2 never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let all_after_r2 = phone.voice.sink.pcm_bytes();
+    let reply2 = &all_after_r2[after_r1..];
+    let first2 = first_sound_sample_16k(reply2).expect("reply 2 -12 dB first word must reach sink");
+    assert!(
+        (880..=1_160).contains(&first2),
+        "reply 2 (-12 dB) expected ~60 ms lead before soft onset, got {first2} samples (total {} bytes)",
+        reply2.len()
+    );
+    assert!(
+        (160 * 32..=195 * 32).contains(&reply2.len()),
+        "reply 2 (-12 dB) expected ~175 ms (5600 bytes) with full word intact, got {} bytes",
+        reply2.len()
+    );
+
+    // 3) 400 ms leading silence (capped at 250 ms) + word + 250 ms mid-reply pause + second word.
+    let after_r2 = all_after_r2.len();
+    let mut capped_reply = silence_24k(400);
+    capped_reply.extend(soft_word_24k(0.2512, 100));
+    capped_reply.extend(silence_24k(250));
+    capped_reply.extend(soft_word_24k(1.0, 100));
+    send_reply(vec![capped_reply], "One moment... all set.");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < after_r2 + 16_000 || conversation.is_agent_speaking()
+    {
+        assert!(Instant::now() < deadline, "reply 3 never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let all_after_r3 = phone.voice.sink.pcm_bytes();
+    let reply3 = &all_after_r3[after_r2..];
+    let first3 = first_sound_sample_16k(reply3).expect("reply 3 word must reach sink");
+    assert!(
+        (2_240..=2_640).contains(&first3),
+        "reply 3 expected 250 ms cap leaving ~150 ms (2400 samples) before first word, got {first3} samples"
+    );
+    assert!(
+        (590 * 32..=645 * 32).contains(&reply3.len()),
+        "reply 3 expected ~615 ms (19680 bytes) with 250 ms mid-reply pause preserved, got {} bytes",
+        reply3.len()
+    );
+
+    let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
+}
