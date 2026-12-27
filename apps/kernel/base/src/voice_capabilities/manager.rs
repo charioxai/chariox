@@ -217,6 +217,9 @@ pub struct StartDuplexSessionRequest {
     pub agent_id: String,
     pub voice: Option<String>,
     pub instructions: Option<String>,
+    /// Optional override for the `ask_chariox_agent` tool description. `None` keeps each front's
+    /// default Calls description byte-for-byte unchanged.
+    pub tool_description: Option<String>,
     pub vault: Option<UserCredentialVaultConfig>,
     pub invoker: Arc<dyn AgentToolInvoker>,
     /// [`TurnEnd::Early`] only when the caller of this session tells it when to release each reply. A service that
@@ -232,6 +235,7 @@ impl fmt::Debug for StartDuplexSessionRequest {
             .field("room_session_id", &self.room_session_id)
             .field("agent_id", &self.agent_id)
             .field("voice", &self.voice)
+            .field("has_tool_description", &self.tool_description.is_some())
             .field("has_vault", &self.vault.is_some())
             .field("turn_end", &self.turn_end)
             .finish_non_exhaustive()
@@ -518,9 +522,22 @@ impl DuplexSessionManager {
             .filter(|value| !value.is_empty())
             .unwrap_or(DEFAULT_DUPLEX_INSTRUCTIONS);
 
+        let tool_description = request
+            .tool_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
         let turn_end = front.turn_end(request.turn_end);
         let (transport, endpoint_overridden) = self
-            .connect_transport(front, &api_key, voice, instructions, turn_end)
+            .connect_transport(
+                front,
+                &api_key,
+                voice,
+                instructions,
+                turn_end,
+                tool_description,
+            )
             .await?;
         let uplink = transport.uplink();
         let input_sample_rate_hz = uplink.input_sample_rate_hz();
@@ -856,6 +873,7 @@ impl DuplexSessionManager {
         voice: &str,
         instructions: &str,
         turn_end: TurnEnd,
+        tool_description: Option<&str>,
     ) -> Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError> {
         let override_url = self.endpoint_overrides.get(&front);
         if let Some(url) = override_url {
@@ -874,6 +892,7 @@ impl DuplexSessionManager {
                     voice,
                     instructions,
                     turn_end,
+                    tool_description,
                 )
                 .await?,
             ),
@@ -884,6 +903,7 @@ impl DuplexSessionManager {
                     api_key,
                     voice,
                     instructions,
+                    tool_description,
                 )
                 .await?,
             ),

@@ -344,6 +344,7 @@ impl LiveVoiceKit {
                 agent_id: conversation.agent_id.clone(),
                 voice,
                 instructions: Some(instructions),
+                tool_description: None,
                 vault: self.vault.clone(),
                 invoker: Arc::new(AskTheCallAgent(Arc::clone(conversation))),
                 turn_end: if self.early_replies {

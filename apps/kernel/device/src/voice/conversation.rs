@@ -37,14 +37,29 @@ pub fn unwatched_grace() -> Duration {
     Duration::from_secs(15)
 }
 
+/// Matches `JITTER_LEAD_SECS = 0.04` in `browser-live-audio.ts` when an empty playout queue starts.
+const PLAYOUT_JITTER_LEAD: Duration = Duration::from_millis(40);
+
+/// Talk-specific `ask_chariox_agent` tool description (separate from Calls so Calls stay untouched).
+pub const TALK_AGENT_TOOL_DESCRIPTION: &str =
+    "Ask the person's Chariox agent to do work. Call ONLY when the request needs the person's own \
+     files, data, or account context, work or status in the Room, running commands or tools, or \
+     taking an action (including placing a phone call). Do NOT call for general questions, \
+     explanations, math, or conversation you can answer yourself.";
+
 /// What the live model is told before the person says anything.
 pub fn conversation_instructions(agent_name: &str) -> String {
     format!(
         "You are the voice of {agent_name}, the person's Chariox agent, in a live spoken conversation with the \
-         person you work for. Keep replies short and natural and stop when the person talks. You do not do the work \
-         yourself: whenever the person asks for anything, or asks about files, code, commands, tools, plans or \
-         facts, say in a few words that you are on it and call ask_chariox_agent with their request in their own \
-         words. Then tell them the answer briefly. Never read code, diffs, logs or long lists aloud: summarize them."
+         person you work for. Keep replies short and natural, in the language the person is speaking. \
+         Answer simple questions directly yourself without calling any tool: general knowledge, explanations, \
+         math, ideas, follow-ups, and normal conversation do not need a tool. Call ask_chariox_agent ONLY when \
+         the person asks about their own files, code, data, or account context, asks for work or status in the \
+         Room, or asks to run commands, use tools, or take an action (including placing a phone call). Pass \
+         their request in their own words, right away without asking to confirm first, and tell them in a few \
+         words that you asked {agent_name} without guessing or claiming any result before the reply arrives. \
+         Then tell them the answer briefly and naturally in the same language. Never read code, diffs, logs or \
+         long lists aloud: summarize them."
     )
 }
 
@@ -112,6 +127,7 @@ pub struct Shared {
     view: Mutex<VoiceConversationView>,
     pub feed: broadcast::Sender<VoiceConversationFeedEvent>,
     speaker: AtomicBool,
+    speaker_changed: tokio::sync::Notify,
     audio_seq: AtomicU64,
     last_pushed_seq: Mutex<Option<u64>>,
     watchers: AtomicUsize,
@@ -136,6 +152,7 @@ impl Shared {
             }),
             feed: broadcast::channel(FEED_BUFFER).0,
             speaker: AtomicBool::new(true),
+            speaker_changed: tokio::sync::Notify::new(),
             audio_seq: AtomicU64::new(0),
             last_pushed_seq: Mutex::new(None),
             watchers: AtomicUsize::new(0),
@@ -298,6 +315,7 @@ impl VoiceConversations {
                 agent_id: new.target.agent_id.clone(),
                 voice: new.voice,
                 instructions: Some(conversation_instructions(&new.agent_name)),
+                tool_description: Some(TALK_AGENT_TOOL_DESCRIPTION.to_owned()),
                 vault: new.vault,
                 invoker: Arc::new(ThinkingInvoker {
                     inner: new.invoker,
@@ -580,6 +598,7 @@ impl VoiceConversations {
     ) -> Result<VoiceConversationView, DaemonError> {
         let conversation = self.owned(owner_id, conversation_id)?;
         conversation.shared.speaker.store(speaker, Ordering::SeqCst);
+        conversation.shared.speaker_changed.notify_one();
         if !speaker {
             let _ = conversation
                 .shared
@@ -747,6 +766,35 @@ impl AgentToolInvoker for ThinkingInvoker {
     }
 }
 
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn advance_playout_clock(
+    playout_ends_at: &mut Option<tokio::time::Instant>,
+    pcm_bytes: usize,
+    sample_rate_hz: u32,
+) {
+    let samples = pcm_bytes / 2;
+    if samples == 0 || sample_rate_hz == 0 {
+        return;
+    }
+    let duration = Duration::from_secs_f64(samples as f64 / f64::from(sample_rate_hz));
+    let now = tokio::time::Instant::now();
+    let start = playout_ends_at
+        .filter(|&end| end > now)
+        .unwrap_or(now + PLAYOUT_JITTER_LEAD);
+    *playout_ends_at = Some(start + duration);
+}
+
+fn voice_still_sounding(shared: &Shared, playout_ends_at: Option<tokio::time::Instant>) -> bool {
+    shared.speaker.load(Ordering::SeqCst)
+        && playout_ends_at.is_some_and(|end| end > tokio::time::Instant::now())
+}
+
 async fn pump_actions(
     conversations: Weak<VoiceConversations>,
     conversation_id: String,
@@ -754,59 +802,100 @@ async fn pump_actions(
     shared: Arc<Shared>,
 ) {
     let mut captions = Captions::default();
+    let mut response_active = false;
+    let mut playout_ends_at: Option<tokio::time::Instant> = None;
+    let mut playout_finish_deadline: Option<tokio::time::Instant> = None;
     let reason = loop {
-        let action = match actions.recv().await {
-            Ok(action) => action,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => {
-                break "The voice service closed the conversation.".to_owned()
-            }
-        };
-        match action {
-            DuplexAction::PlayAudio {
-                pcm,
-                sample_rate_hz,
-            } => {
-                if shared.view().state != VoiceConversationState::Thinking {
-                    shared.set_state(VoiceConversationState::Speaking);
-                }
-                if shared.speaker.load(Ordering::SeqCst) {
-                    let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
-                    let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
-                        seq,
-                        sample_rate_hz,
-                        pcm_base64: base64::engine::general_purpose::STANDARD.encode(pcm),
-                    });
-                }
-            }
-            DuplexAction::Transcript { role, text } => {
-                let speaker = if role == "user" {
-                    VoiceCaptionSpeaker::Person
-                } else {
-                    VoiceCaptionSpeaker::Voice
-                };
-                if let Some(caption) = captions.add(speaker, &text) {
-                    let _ = shared.feed.send(caption);
-                }
-            }
-            DuplexAction::StopPlayback => {
-                captions.close_line();
-                let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
-                shared.set_state(VoiceConversationState::Listening);
-            }
-            DuplexAction::Mark(DuplexMark::ResponseFinished) => {
-                captions.close_line();
-                if shared.view().state == VoiceConversationState::Speaking {
+        tokio::select! {
+            () = shared.speaker_changed.notified() => {
+                playout_ends_at = None;
+                playout_finish_deadline = None;
+                if !response_active && shared.view().state == VoiceConversationState::Speaking {
                     shared.set_state(VoiceConversationState::Listening);
                 }
             }
-            DuplexAction::Closed { reason } => {
-                break reason
-                    .unwrap_or_else(|| "The voice service closed the conversation.".to_owned());
+            () = sleep_until_optional(playout_finish_deadline), if playout_finish_deadline.is_some() => {
+                playout_ends_at = None;
+                playout_finish_deadline = None;
+                if !response_active && shared.view().state == VoiceConversationState::Speaking {
+                    shared.set_state(VoiceConversationState::Listening);
+                }
             }
-            _ => {}
+            action = actions.recv() => {
+                let action = match action {
+                    Ok(action) => action,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        break "The voice service closed the conversation.".to_owned()
+                    }
+                };
+                match action {
+                    DuplexAction::PlayAudio {
+                        pcm,
+                        sample_rate_hz,
+                    } => {
+                        response_active = true;
+                        if shared.view().state != VoiceConversationState::Thinking {
+                            shared.set_state(VoiceConversationState::Speaking);
+                        }
+                        if shared.speaker.load(Ordering::SeqCst) {
+                            advance_playout_clock(&mut playout_ends_at, pcm.len(), sample_rate_hz);
+                            let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
+                            let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
+                                seq,
+                                sample_rate_hz,
+                                pcm_base64: base64::engine::general_purpose::STANDARD.encode(pcm),
+                            });
+                        }
+                    }
+                    DuplexAction::Transcript { role, text } => {
+                        let speaker = if role == "user" {
+                            VoiceCaptionSpeaker::Person
+                        } else {
+                            VoiceCaptionSpeaker::Voice
+                        };
+                        if let Some(caption) = captions.add(speaker, &text) {
+                            let _ = shared.feed.send(caption);
+                        }
+                    }
+                    DuplexAction::StopPlayback => {
+                        response_active = false;
+                        playout_ends_at = None;
+                        playout_finish_deadline = None;
+                        captions.close_line();
+                        let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
+                        shared.set_state(VoiceConversationState::Listening);
+                    }
+                    DuplexAction::Mark(DuplexMark::ResponseStarted) => {
+                        response_active = true;
+                        playout_finish_deadline = None;
+                    }
+                    DuplexAction::Mark(DuplexMark::ResponseFinished) => {
+                        response_active = false;
+                        captions.close_line();
+                        if voice_still_sounding(&shared, playout_ends_at) {
+                            playout_finish_deadline = playout_ends_at;
+                        } else {
+                            playout_ends_at = None;
+                            playout_finish_deadline = None;
+                            if shared.view().state == VoiceConversationState::Speaking {
+                                shared.set_state(VoiceConversationState::Listening);
+                            }
+                        }
+                    }
+                    DuplexAction::Closed { reason } => {
+                        break reason
+                            .unwrap_or_else(|| "The voice service closed the conversation.".to_owned());
+                    }
+                    _ => {}
+                }
+            }
         }
     };
+    captions.close_line();
+    if shared.view().state == VoiceConversationState::Speaking {
+        shared.set_state(VoiceConversationState::Listening);
+    }
     let Some(conversations) = conversations.upgrade() else {
         return;
     };
@@ -944,6 +1033,10 @@ async fn read_aloud(
             shared.set_state(VoiceConversationState::Listening);
         }
     };
+    captions.close_line();
+    if shared.view().state == VoiceConversationState::Speaking {
+        shared.set_state(VoiceConversationState::Listening);
+    }
     let Some(conversations) = conversations.upgrade() else {
         return;
     };

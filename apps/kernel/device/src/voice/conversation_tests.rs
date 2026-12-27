@@ -462,3 +462,425 @@ async fn read_aloud_tool_pause_mid_answer_continues_reading() {
         vec!["Checking the workspace.", "All tests passed."]
     );
 }
+
+mod phone_v013_tests {
+    use base64::Engine as _;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+    use crate::config::UserCredentialVaultConfig;
+    use crate::device::{DeviceEnvironment, DeviceServices};
+    use crate::voice::conversation::{
+        conversation_instructions, NewConversation, VoiceConversations,
+    };
+    use crate::voice_capabilities::duplex::{
+        AgentToolInvoker, BoxFuture, OpenAiRealtimeCodec, TurnEnd,
+    };
+    use crate::voice_capabilities::gemini_live::{
+        GeminiLiveCodec, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
+    };
+    use crate::voice_capabilities::{DuplexSessionManager, VaultKeyResolver};
+
+    struct TestKeys;
+    impl VaultKeyResolver for TestKeys {
+        fn resolve_key(
+            &self,
+            _owner_id: &str,
+            _provider_id: &str,
+            _vault: Option<&UserCredentialVaultConfig>,
+        ) -> Result<zeroize::Zeroizing<String>, DaemonError> {
+            Ok(zeroize::Zeroizing::new("sk-test-v013".to_owned()))
+        }
+    }
+
+    struct NoopAgent;
+    impl AgentToolInvoker for NoopAgent {
+        fn invoke_agent<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent_id: &'a str,
+            _prompt: &'a str,
+        ) -> BoxFuture<'a, Result<String, DaemonError>> {
+            Box::pin(async { Ok("Done.".to_owned()) })
+        }
+    }
+
+    struct StandInRealtime {
+        url: String,
+        received: Arc<Mutex<Vec<Value>>>,
+        send: tokio::sync::mpsc::UnboundedSender<Value>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for StandInRealtime {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl StandInRealtime {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+            let received_clone = Arc::clone(&received);
+            let (send, mut recv) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            let task = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let (mut sink, mut source) = ws.split();
+                loop {
+                    tokio::select! {
+                        Some(msg) = source.next() => match msg {
+                            Ok(Message::Text(text)) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                    received_clone.lock().unwrap().push(v);
+                                }
+                            }
+                            Ok(Message::Close(_)) | Err(_) => break,
+                            _ => {}
+                        },
+                        Some(out) = recv.recv() => {
+                            if sink.send(Message::Text(out.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        else => break,
+                    }
+                }
+            });
+            Self {
+                url: format!("ws://{addr}"),
+                received,
+                send,
+                task,
+            }
+        }
+
+        fn received_all(&self) -> Vec<Value> {
+            self.received.lock().unwrap().clone()
+        }
+
+        fn received_type(&self, kind: &str) -> Vec<Value> {
+            self.received
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v.get("type").and_then(Value::as_str) == Some(kind))
+                .cloned()
+                .collect()
+        }
+    }
+
+    async fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("timed out waiting for: {label}");
+    }
+
+    #[tokio::test]
+    async fn phone_v013_talk_waits_for_page_audio_playout_before_listening() {
+        let dir = TestTempDir::new("conv-v013-main-playout-listening");
+        let standin = StandInRealtime::start().await;
+        let sessions = DuplexSessionManager::with_test_config(
+            Arc::new(TestKeys),
+            Some(standin.url.clone()),
+            2,
+            4,
+        );
+        let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+            dir.path(),
+        )));
+        let conversations = VoiceConversations::new(sessions, device);
+        let view = conversations
+            .start(NewConversation {
+                owner_id: "owner-1".into(),
+                from_device_screen: false,
+                target: VoiceConversationTarget {
+                    session_id: "room-1".into(),
+                    agent_id: "agent-1".into(),
+                },
+                agent_name: "Claude".into(),
+                provider_id: "openai".into(),
+                voice: Some("marin".into()),
+                vault: None,
+                invoker: Arc::new(NoopAgent),
+            })
+            .await
+            .unwrap();
+        let _watch = conversations
+            .watch("owner-1", &view.conversation_id)
+            .unwrap();
+        wait_until("session.update received", || {
+            !standin.received_type("session.update").is_empty()
+        })
+        .await;
+
+        let pcm_600ms = base64::engine::general_purpose::STANDARD.encode(vec![0x12u8; 28_800]);
+        let started = tokio::time::Instant::now();
+        let _ = standin.send.send(json!({ "type": "response.created" }));
+        let _ = standin
+            .send
+            .send(json!({ "type": "response.output_audio.delta", "delta": pcm_600ms }));
+        let _ = standin.send.send(json!({ "type": "response.done" }));
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            conversations.list("owner-1")[0].state,
+            VoiceConversationState::Speaking,
+            "Talk must stay Speaking while 600ms page audio is still playing out"
+        );
+
+        wait_until("Talk returns to Listening once playout completes", || {
+            conversations
+                .list("owner-1")
+                .into_iter()
+                .find(|v| v.conversation_id == view.conversation_id)
+                .is_some_and(|v| v.state == VoiceConversationState::Listening)
+        })
+        .await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(550),
+            "Talk returned to Listening too early ({:?}) before 600ms audio finished",
+            started.elapsed()
+        );
+
+        conversations
+            .end("owner-1", &view.conversation_id, "done")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn phone_v013_muting_speaker_releases_playout_hold_immediately() {
+        let dir = TestTempDir::new("conv-v013-main-playout-mute");
+        let standin = StandInRealtime::start().await;
+        let sessions = DuplexSessionManager::with_test_config(
+            Arc::new(TestKeys),
+            Some(standin.url.clone()),
+            2,
+            4,
+        );
+        let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+            dir.path(),
+        )));
+        let conversations = VoiceConversations::new(sessions, device);
+        let view = conversations
+            .start(NewConversation {
+                owner_id: "owner-1".into(),
+                from_device_screen: false,
+                target: VoiceConversationTarget {
+                    session_id: "room-1".into(),
+                    agent_id: "agent-1".into(),
+                },
+                agent_name: "Claude".into(),
+                provider_id: "openai".into(),
+                voice: Some("marin".into()),
+                vault: None,
+                invoker: Arc::new(NoopAgent),
+            })
+            .await
+            .unwrap();
+        let _watch = conversations
+            .watch("owner-1", &view.conversation_id)
+            .unwrap();
+        wait_until("session.update received", || {
+            !standin.received_type("session.update").is_empty()
+        })
+        .await;
+
+        let pcm_900ms = base64::engine::general_purpose::STANDARD.encode(vec![0x14u8; 43_200]);
+        let _ = standin.send.send(json!({ "type": "response.created" }));
+        let _ = standin
+            .send
+            .send(json!({ "type": "response.output_audio.delta", "delta": pcm_900ms }));
+        let _ = standin.send.send(json!({ "type": "response.done" }));
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            conversations.list("owner-1")[0].state,
+            VoiceConversationState::Speaking,
+            "Talk must stay Speaking while 900ms audio is still sounding"
+        );
+
+        let muted_at = tokio::time::Instant::now();
+        conversations
+            .set_speaker("owner-1", &view.conversation_id, false)
+            .unwrap();
+        wait_until("muting speaker leaves Speaking at once", || {
+            conversations
+                .list("owner-1")
+                .into_iter()
+                .find(|v| v.conversation_id == view.conversation_id)
+                .is_some_and(|v| v.state == VoiceConversationState::Listening)
+        })
+        .await;
+        assert!(
+            muted_at.elapsed() < Duration::from_millis(300),
+            "muting speaker waited {:?} instead of releasing playout hold immediately",
+            muted_at.elapsed()
+        );
+
+        conversations
+            .end("owner-1", &view.conversation_id, "done")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn phone_v013_talk_answers_directly_and_separates_tool_description_from_calls() {
+        let prompt = conversation_instructions("Claude");
+        let lower = prompt.to_ascii_lowercase();
+        assert!(
+            lower.contains("answer simple questions") && lower.contains("without calling any tool"),
+            "Talk instructions must tell the voice to answer simple questions directly: {prompt}"
+        );
+        assert!(
+            prompt.contains("placing a phone call")
+                && prompt.contains("without asking to confirm first"),
+            "Talk instructions must preserve phone-call confirmation wording: {prompt}"
+        );
+        assert!(
+            !lower.contains("stop when the person talks") && !lower.contains("asks for anything"),
+            "Talk instructions must keep no-barge-in and avoid blanket 'asks for anything': {prompt}"
+        );
+
+        let dir_oai = TestTempDir::new("conv-v013-main-tool-desc-oai");
+        let standin_oai = StandInRealtime::start().await;
+        let sessions_oai = DuplexSessionManager::with_test_config(
+            Arc::new(TestKeys),
+            Some(standin_oai.url.clone()),
+            2,
+            4,
+        );
+        let device_oai = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+            dir_oai.path(),
+        )));
+        let conversations_oai = VoiceConversations::new(sessions_oai, device_oai);
+        let view_oai = conversations_oai
+            .start(NewConversation {
+                owner_id: "owner-1".into(),
+                from_device_screen: false,
+                target: VoiceConversationTarget {
+                    session_id: "room-1".into(),
+                    agent_id: "agent-1".into(),
+                },
+                agent_name: "Claude".into(),
+                provider_id: "openai".into(),
+                voice: Some("marin".into()),
+                vault: None,
+                invoker: Arc::new(NoopAgent),
+            })
+            .await
+            .unwrap();
+        wait_until("openai session.update received", || {
+            !standin_oai.received_type("session.update").is_empty()
+        })
+        .await;
+        let oai_update = standin_oai.received_type("session.update")[0].clone();
+        let oai_talk_tool_desc = oai_update["session"]["tools"][0]["description"]
+            .as_str()
+            .unwrap_or_default();
+        let oai_calls_frame: Value = serde_json::from_str(
+            &OpenAiRealtimeCodec::session_update_frame("marin", "Call prompt.", TurnEnd::Certain),
+        )
+        .unwrap();
+        let oai_calls_tool_desc = oai_calls_frame["session"]["tools"][0]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            oai_talk_tool_desc.contains("Do NOT call for general questions"),
+            "OpenAI Talk tool description must exclude general questions: {oai_talk_tool_desc}"
+        );
+        assert_eq!(
+            oai_calls_tool_desc,
+            "Ask the focused Chariox agent to inspect files, run commands, or answer a technical question.",
+            "OpenAI Calls tool description must stay byte-for-byte unchanged"
+        );
+        assert_ne!(oai_talk_tool_desc, oai_calls_tool_desc);
+        conversations_oai
+            .end("owner-1", &view_oai.conversation_id, "done")
+            .await
+            .unwrap();
+
+        let dir_gem = TestTempDir::new("conv-v013-main-tool-desc-gemini");
+        let standin_gem = StandInRealtime::start().await;
+        let sessions_gem = DuplexSessionManager::with_test_config(
+            Arc::new(TestKeys),
+            Some(standin_gem.url.clone()),
+            2,
+            4,
+        );
+        let device_gem = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+            dir_gem.path(),
+        )));
+        let conversations_gem = VoiceConversations::new(sessions_gem, device_gem);
+        let view_gem = conversations_gem
+            .start(NewConversation {
+                owner_id: "owner-1".into(),
+                from_device_screen: false,
+                target: VoiceConversationTarget {
+                    session_id: "room-1".into(),
+                    agent_id: "agent-1".into(),
+                },
+                agent_name: "Claude".into(),
+                provider_id: "gemini".into(),
+                voice: Some(GEMINI_LIVE_DEFAULT_VOICE.into()),
+                vault: None,
+                invoker: Arc::new(NoopAgent),
+            })
+            .await
+            .unwrap();
+        wait_until("gemini setup received", || {
+            standin_gem
+                .received_all()
+                .iter()
+                .any(|v| v.get("setup").is_some())
+        })
+        .await;
+        let gem_setup = standin_gem
+            .received_all()
+            .into_iter()
+            .find(|v| v.get("setup").is_some())
+            .unwrap();
+        let gem_talk_tool_desc = gem_setup["setup"]["tools"][0]["functionDeclarations"][0]
+            ["description"]
+            .as_str()
+            .unwrap_or_default();
+        let gem_calls_frame: Value = serde_json::from_str(&GeminiLiveCodec::setup_frame(
+            GEMINI_LIVE_DEFAULT_MODEL,
+            GEMINI_LIVE_DEFAULT_VOICE,
+            "Call prompt.",
+        ))
+        .unwrap();
+        let gem_calls_tool_desc = gem_calls_frame["setup"]["tools"][0]["functionDeclarations"][0]
+            ["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            gem_talk_tool_desc.contains("Do NOT call for general questions"),
+            "Gemini Talk tool description must exclude general questions: {gem_talk_tool_desc}"
+        );
+        assert_eq!(
+            gem_calls_tool_desc,
+            "Ask the supervising Chariox agent to inspect files, run commands, check context, or make a decision.",
+            "Gemini Calls tool description must stay byte-for-byte unchanged"
+        );
+        assert_ne!(gem_talk_tool_desc, gem_calls_tool_desc);
+        conversations_gem
+            .end("owner-1", &view_gem.conversation_id, "done")
+            .await
+            .unwrap();
+    }
+}
