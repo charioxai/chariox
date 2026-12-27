@@ -86,6 +86,8 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
 for (const [name, two] of [["shown", false], ["behind another Tab", true]]) test(`Row 2059: the state stays readable while a page is being left for a slow one (${name})`, () => mirrored('<title>first</title><a id="go" href="/slow">go</a>', async ({ next, host, evaluate, requested, tab_id }) => {
   await next(); const shown = host.tabs.get(tab_id), origin = new URL(shown.url).origin, pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const other = two && await host.request({ op: "open", url: `${origin}/other` });
+  // The open answers while the page still loads: its title follows with the state signal.
+  for (let i = 0; two && i < 200 && (await host.request({ op: "state" })).tabs.find(tab => tab.tab_id === other.tab_id)?.title !== "other"; i++) await pause(10);
   await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 300 && !requested.includes("/slow"); i++) await pause(10);
   for (let read = 0; read < 2; read++) {
     const at = performance.now(), state = await host.request({ op: "state" }), ms = performance.now() - at;
@@ -5177,7 +5179,8 @@ test('Row 1449: unknown HTML input type omits attrs.type instead of fabricating 
 
     // Dynamic attribute mutation: text -> unknown type must clear type attribute rather than leaving type="text".
     await evaluate(`document.getElementById('t').setAttribute('type', 'query'); document.getElementById('q').setAttribute('type', 'text'); true`);
-    const delta = await next();
+    // The page's own change is sent after its next frame: ask with a wait, as a viewer does.
+    const delta = await next(1000);
     const attrOps = (delta.ops ?? []).filter(op => op.op === 'attr' && op.name === 'type');
     const tOp = attrOps.find(op => op.id === byId.get('t').id);
     const qOp = attrOps.find(op => op.id === byId.get('q').id);
@@ -8094,7 +8097,8 @@ test("Row 2532: agent foreground open/navigate grants one-document audible playb
     const deadline = Date.now() + durationMs;
     try {
       while (Date.now() < deadline) {
-        const batch = await host.request({ op: "audio_next", subscription_id: sub.subscription_id, wait_ms: Math.min(350, Math.max(50, deadline - Date.now())) });
+        // As the kernel's own entry answers audio_next: a wait for sound does not queue behind the Tab's requests.
+        const batch = await host.audio.next({ subscription_id: sub.subscription_id, wait_ms: Math.min(350, Math.max(50, deadline - Date.now())) });
         for (const frame of batch.frames ?? []) {
           const bytes = Buffer.from(frame.data_base64, "base64").byteLength;
           frames++;
