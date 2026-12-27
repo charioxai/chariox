@@ -94,4 +94,12 @@ export const agentsPanelStyles = `
 .terminal-os .agents-list-wrap { position: relative; display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .terminal-os .agents-scroll-thumb { position: absolute; top: 0; right: calc(var(--density-pad-block) / 2); width: var(--density-pad-block); border-radius: var(--density-radius); background: color-mix(in srgb, var(--muted) 52%, transparent); pointer-events: none; opacity: 0; transition: opacity var(--desk-slide-duration) ease; }
 .terminal-os .agents-scroll-thumb[data-scrolling="true"] { opacity: 1; will-change: transform, opacity; transition: opacity calc(var(--desk-slide-duration) / 3) ease; }
+@media (max-width: 700px) {
+  .terminal-os .agents-panel[data-phone-start-panel] :is(.agents-tool, .agents-section-action) { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-search { min-height: calc(var(--touch-target) + var(--line-2)); height: calc(var(--touch-target) + var(--line-2)); }
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-filters { height: calc(var(--touch-target) + var(--density-gap)); }
+  .terminal-os .agents-panel[data-phone-start-panel] :is(.agents-filter, .assistants-machine-chip, .agents-new-room) { min-height: var(--touch-target); height: var(--touch-target); }
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-section-header { min-height: var(--touch-target); height: auto; }
+  .terminal-os .agents-panel[data-phone-start-panel] :is(.agents-section-toggle, .agents-section-open) { min-height: var(--touch-target); }
+}
 `
