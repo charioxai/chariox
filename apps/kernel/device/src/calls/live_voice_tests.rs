@@ -1684,6 +1684,29 @@ async fn row_2269_a_stopped_hang_up_keeps_what_the_agent_said_before() {
     assert!(!conversation.farewell_queued(), "the call goes on");
 }
 
+/// Row 2630: a stopped hang-up with its own goodbye still keeps what the agent queued before it,
+/// even when the live voice had already held both while finishing its current reply.
+#[tokio::test]
+async fn row_2269_stopped_hang_up_with_words_keeps_earlier_agent_sentence() {
+    let (voice, phone, call_id, conversation) =
+        after_the_opening("row2269-stopped-words-keeps-before").await;
+    voice.says("The person is back tomorrow.", 1_000);
+    until("the voice answers", || conversation.is_agent_speaking()).await;
+    conversation.speak("Tell them the address.", false).await;
+    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame.to_string().contains("Tell them the address.")
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(goodbyes(&voice), 0, "the stopped goodbye was said");
+    assert!(!conversation.farewell_queued(), "the call goes on");
+}
+
 /// A cough before the goodbye: nobody said anything, so the goodbye is said, once, and the call ends.
 #[tokio::test]
 async fn row_2269_after_a_noise_the_goodbye_is_still_said() {
