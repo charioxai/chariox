@@ -243,8 +243,7 @@ async fn enrolled_metadata_queries_bind_owner_targets_and_kernel_key() {
                     json!({"targets": [
                         {"daemonId":"owner", "status":"ONLINE"},
                         {"daemonId":"worker", "status":"ONLINE"},
-                        {"daemonId":"dormant", "status":"OFFLINE"},
-                        {"daemonId":"unlinked", "status":"REVOKED"}
+                        {"daemonId":"dormant", "status":"OFFLINE"}
                     ]})
                     .to_string()
                 } else {
@@ -630,11 +629,14 @@ async fn row2596_does_not_reuse_a_grant_expiring_during_admission() {
 }
 
 #[tokio::test]
-async fn a_revocation_sweep_needs_a_current_answer_and_honors_the_shared_limit() {
+async fn a_peer_follow_sweep_needs_a_current_answer_and_honors_the_shared_limit() {
     let (config, reads, _) = counted_directory("").await;
     let profile = config.cloud_relay.as_ref().unwrap();
     authorization::routing_directory(profile).await.unwrap();
-    authorization::revoked_kernels(profile).await.unwrap();
+    assert!(authorization::peer_follow_membership(profile)
+        .await
+        .unwrap()
+        .is_some());
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     authorization::routing_directory(profile).await.unwrap();
     assert_eq!(reads.load(Ordering::SeqCst), 2);
@@ -643,7 +645,7 @@ async fn a_revocation_sweep_needs_a_current_answer_and_honors_the_shared_limit()
     let profile = config.cloud_relay.as_ref().unwrap();
     for _ in 0..2 {
         assert!(matches!(
-            authorization::revoked_kernels(profile).await,
+            authorization::peer_follow_membership(profile).await,
             Err(crate::error::DaemonError::CloudDiscoveryLimited { .. })
         ));
     }

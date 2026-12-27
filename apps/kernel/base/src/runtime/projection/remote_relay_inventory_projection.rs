@@ -8,6 +8,23 @@ use chariox_relay::protocol::RelayKernelPresence;
 use crate::local::{RemoteMachineInventory, RemoteMachineRecord};
 use crate::session::unix_epoch_ms;
 
+/// A peer is gone only if both reads describe this directory completely,
+/// include our kernel, and omit the peer. Offline kernels stay in the list.
+pub fn confirms_kernel_unlink<'a>(
+    directory: &str,
+    local: &str,
+    peer: &str,
+    reads: impl Iterator<Item = (&'a str, &'a std::collections::BTreeSet<String>, bool)>,
+) -> bool {
+    reads
+        .take(2)
+        .filter(|(dir, linked, complete)| {
+            *complete && *dir == directory && linked.contains(local) && !linked.contains(peer)
+        })
+        .count()
+        == 2
+}
+
 #[derive(Clone, Default)]
 pub struct RemoteRelayInventoryProjectionStore {
     state: Arc<StdMutex<RemoteRelayInventoryProjectionState>>,
@@ -234,16 +251,16 @@ impl RemoteRelayInventoryProjectionStore {
                 .as_ref()
                 .is_some_and(|ids| ids.contains(local) && !ids.contains(peer))
             && !state.remote_kernels.iter().any(|k| k.kernel_id == peer)
-            && state.machine_directory_reads.len() == 2
-            && state
-                .machine_directory_reads
-                .iter()
-                .all(|(dir, machines)| dir == directory && machines.is_some())
-            && state.directory_reads.len() == 2
-            && state
-                .directory_reads
-                .iter()
-                .all(|ids| ids.contains(local) && !ids.contains(peer))
+            && confirms_kernel_unlink(
+                directory,
+                local,
+                peer,
+                state
+                    .machine_directory_reads
+                    .iter()
+                    .zip(&state.directory_reads)
+                    .map(|((dir, machines), ids)| (dir.as_str(), ids, machines.is_some())),
+            )
     }
 
     /// Whether two reads of the directory exist, so a kernel can be told gone.

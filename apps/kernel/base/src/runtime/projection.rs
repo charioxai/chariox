@@ -51,7 +51,8 @@ pub use queued_prompt_controls::AgentQueuedPromptControlProjection;
 #[cfg(any(test, feature = "test-support"))]
 pub use queued_prompt_controls::QUEUED_PROMPT_STEER_EXTERNAL_REASON;
 pub use remote_relay_inventory_projection::{
-    LivePassVerdict, RemoteInventoryWatch, RemoteRelayInventoryProjectionStore,
+    confirms_kernel_unlink, LivePassVerdict, RemoteInventoryWatch,
+    RemoteRelayInventoryProjectionStore,
 };
 pub use session_active_run_projection::projected_active_provider_run_id;
 pub use session_snapshot_projection::{
