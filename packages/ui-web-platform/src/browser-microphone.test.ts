@@ -313,6 +313,21 @@ test("row 2530: createChromeFakeBeepDetector distinguishes Chrome AUDIO_FAKE 500
     assert.equal(det.push(makeBeep([40, 540], 325, 800)), "fakeBeep")
   }
 
+  // Short 20 ms Chrome AUDIO_FAKE beep straddling 20 ms window boundaries (every phase offset 0..19 ms at 48 kHz, 325 Hz & 400 Hz) -> fakeBeep.
+  for (const freq of [325, 400]) {
+    for (const phaseMs of [0, 7, 13, 17]) {
+      const sr48 = 48_000
+      const buf = new Float32Array(Math.round((sr48 * 1300) / 1000))
+      for (const baseMs of [480, 980]) {
+        const s0 = Math.round((sr48 * (baseMs + phaseMs)) / 1000)
+        const s1 = Math.round((sr48 * (baseMs + phaseMs + 25)) / 1000)
+        for (let i = s0; i < s1; i++) buf[i] = 0.55 * Math.sin((2 * Math.PI * freq * (i - s0)) / sr48)
+      }
+      const det = createChromeFakeBeepDetector(sr48)
+      assert.equal(det.push(buf), "fakeBeep", `short beep at ${freq}Hz phase=${phaseMs}ms must be detected as fakeBeep`)
+    }
+  }
+
   // Real 880 Hz continuous mic tone -> real within the first 20 ms.
   {
     const det = createChromeFakeBeepDetector(sr)

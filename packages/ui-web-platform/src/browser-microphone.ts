@@ -52,50 +52,52 @@ export interface RealMicrophoneSession {
  */
 export function createChromeFakeBeepDetector(sampleRate: number): ChromeFakeBeepDetector {
   let state: ChromeFakeBeepVerdict = Number.isFinite(sampleRate) && sampleRate > 0 ? "pending" : "real"
-  const windowMs = 20
+  const windowMs = 10
   const windowSamples = Math.max(1, Math.round((sampleRate * windowMs) / 1000))
   const windowBuf = new Float32Array(windowSamples)
   let windowFill = 0
 
+  let totalSamples = 0
   let elapsedMs = 0
   let nonSilentRunMs = 0
   let interBurstSilenceMs = 0
   let firstBurst: { readonly startMs: number; readonly freqHz: number } | null = null
 
   let inBurst = false
-  let burstStartMs = 0
-  let burstDurationMs = 0
   let burstPeakRms = 0
-  let burstWindowFreqs: number[] = []
+  let burstFirstActiveSample = -1
+  let burstLastActiveSample = -1
+  let burstPosCrossings = 0
+  let burstPrevSample = 0
+  let burstHasPrev = false
 
   const silenceRmsMax = 0.0025
   const activeRmsMin = 0.015
+  const activeSampleMin = 0.01
   const beepPeakRmsMin = 0.03
   const maxNonSilentRunMs = 240
   const firstBurstDeadlineMs = 850
 
   const resetBurst = () => {
     inBurst = false
-    burstStartMs = 0
-    burstDurationMs = 0
     burstPeakRms = 0
-    burstWindowFreqs = []
+    burstFirstActiveSample = -1
+    burstLastActiveSample = -1
+    burstPosCrossings = 0
+    burstPrevSample = 0
+    burstHasPrev = false
   }
 
   const analyzeWindow = () => {
     if (state !== "pending") return
     let sumSq = 0
-    let posCrossings = 0
-    let prev = windowBuf[0]!
     for (let i = 0; i < windowSamples; i++) {
       const sample = windowBuf[i]!
       sumSq += sample * sample
-      if (i > 0 && prev <= 0 && sample > 0) posCrossings += 1
-      prev = sample
     }
     const rms = Math.sqrt(sumSq / windowSamples)
-    const freqHz = (posCrossings * sampleRate) / windowSamples
-    const windowStartMs = elapsedMs
+    const windowBaseSample = totalSamples
+    totalSamples += windowSamples
     elapsedMs += windowMs
 
     if (rms >= silenceRmsMax) {
@@ -105,52 +107,66 @@ export function createChromeFakeBeepDetector(sampleRate: number): ChromeFakeBeep
         return
       }
       if (rms >= activeRmsMin) {
-        if (freqHz < 180 || freqHz > 580) {
-          state = "real"
-          return
-        }
         if (!inBurst) {
           inBurst = true
-          burstStartMs = windowStartMs
-          burstDurationMs = 0
           burstPeakRms = 0
-          burstWindowFreqs = []
+          burstFirstActiveSample = -1
+          burstLastActiveSample = -1
+          burstPosCrossings = 0
+          burstHasPrev = false
         }
-        burstDurationMs += windowMs
         if (rms > burstPeakRms) burstPeakRms = rms
-        burstWindowFreqs.push(freqHz)
-      } else if (inBurst) {
-        burstDurationMs += windowMs
+      }
+      if (inBurst) {
+        // Measure frequency strictly over the burst's active sample span so short ~20 ms beeps
+        // straddling window boundaries never get diluted by leading/trailing silence.
+        for (let i = 0; i < windowSamples; i++) {
+          const sample = windowBuf[i]!
+          const abs = Math.abs(sample)
+          const idx = windowBaseSample + i
+          if (abs >= activeSampleMin) {
+            if (burstFirstActiveSample < 0) burstFirstActiveSample = idx
+            burstLastActiveSample = idx
+          }
+          if (burstHasPrev && burstFirstActiveSample >= 0 && burstPrevSample <= 0 && sample > 0) {
+            if (abs >= 0.005 || Math.abs(burstPrevSample) >= 0.005) {
+              burstPosCrossings += 1
+            }
+          }
+          burstPrevSample = sample
+          burstHasPrev = true
+        }
+        const spanSamples = burstLastActiveSample - burstFirstActiveSample
+        if (burstFirstActiveSample >= 0 && spanSamples >= Math.round(sampleRate * 0.015)) {
+          const liveFreqHz = (burstPosCrossings * sampleRate) / spanSamples
+          if (liveFreqHz > 620) {
+            state = "real"
+            return
+          }
+        }
       }
       return
     }
 
     nonSilentRunMs = 0
     if (inBurst) {
-      const freqs = burstWindowFreqs
-      const duration = burstDurationMs
+      const spanSamples = burstFirstActiveSample >= 0 ? burstLastActiveSample - burstFirstActiveSample : 0
+      const activeDurationMs = (spanSamples * 1000) / sampleRate
+      const burstStartMs = (burstFirstActiveSample * 1000) / sampleRate
       const peak = burstPeakRms
-      const start = burstStartMs
+      const freqHz = spanSamples > 0 ? (burstPosCrossings * sampleRate) / spanSamples : 0
       resetBurst()
 
-      if (freqs.length === 0 || duration < 20 || duration > maxNonSilentRunMs || peak < beepPeakRmsMin) {
-        state = "real"
-        return
-      }
-      const meanFreq = freqs.reduce((acc, f) => acc + f, 0) / freqs.length
-      const tonal = meanFreq >= 200
-        && meanFreq <= 540
-        && freqs.every(f => Math.abs(f - meanFreq) <= Math.max(70, meanFreq * 0.4))
-      if (!tonal) {
+      if (activeDurationMs < 10 || activeDurationMs > maxNonSilentRunMs || peak < beepPeakRmsMin || freqHz < 200 || freqHz > 550) {
         state = "real"
         return
       }
       if (firstBurst === null) {
-        firstBurst = { startMs: start, freqHz: meanFreq }
+        firstBurst = { startMs: burstStartMs, freqHz }
         interBurstSilenceMs = windowMs
       } else {
-        const periodMs = start - firstBurst.startMs
-        const freqConsistent = Math.abs(meanFreq - firstBurst.freqHz) <= Math.max(80, firstBurst.freqHz * 0.25)
+        const periodMs = burstStartMs - firstBurst.startMs
+        const freqConsistent = Math.abs(freqHz - firstBurst.freqHz) <= Math.max(90, firstBurst.freqHz * 0.3)
         if (periodMs >= 400 && periodMs <= 600 && interBurstSilenceMs >= 160 && freqConsistent) {
           state = "fakeBeep"
         } else {
