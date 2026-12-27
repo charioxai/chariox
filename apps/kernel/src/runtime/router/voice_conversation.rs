@@ -515,14 +515,8 @@ impl AgentToolInvoker for PromptTheAgent {
         on_sentence: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> BoxFuture<'a, Result<ToolInvocationOutcome, DaemonError>> {
         Box::pin(async move {
-            self.ask_streaming_with_timeout(
-                session_id,
-                agent_id,
-                prompt,
-                Some(on_sentence),
-                AGENT_ANSWER_TIMEOUT,
-            )
-            .await
+            self.ask_streaming(session_id, agent_id, prompt, Some(on_sentence))
+                .await
         })
     }
 }
