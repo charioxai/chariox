@@ -2354,3 +2354,19 @@ test("Row 2285 v6: hasActiveUpload tracks in-flight POST/PUT/PATCH bodies, ignor
   assert.equal(browser.hasActiveUpload("target-u"), false);
   await browser.close();
 });
+
+test("downloads before the first navigation commits belong to the seeded page frame", async () => {
+  const connection = new FakeConnection();
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    const session = await browser.ensureTargetSession(connection, "target-a", {
+      seedFrame: true, navigateUrl: "https://example.test/attachment",
+    });
+    assert.equal(browser.targetsByFrame.get("frame-a"), "target-a");
+    browser.seedPageFrame("target-a", connection, session, { id: "stale", loaderId: "old" });
+    assert.equal(browser.targetsByFrame.get("stale"), undefined);
+  } finally {
+    await browser.close();
+  }
+});

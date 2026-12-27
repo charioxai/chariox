@@ -1818,6 +1818,8 @@ export class BrowserCdpClient {
     const liveDoc = this.documentIdsByTarget.get(targetId);
     if (liveDoc && liveDoc !== frame.loaderId) return;
     if (!this.pageFramesByTarget.has(targetId)) {
+      // An attachment can replace the first navigation before Page.frameNavigated identifies its tab.
+      this.targetsByFrame.add(targetId, frame.id, frame.parentId);
       this.documentIdsByTarget.set(targetId, frame.loaderId);
       this.pageFramesByTarget.set(targetId, { connection, sessionId, frame });
     }
