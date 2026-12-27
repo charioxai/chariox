@@ -50,6 +50,17 @@ fn person(client: &str) -> CallActor {
     }
 }
 
+// These tests exercise dialing and bridge failure after the voice readiness check.
+fn service_with_call_voice(
+    dir: std::path::PathBuf,
+    modem: Arc<dyn ModemBackend>,
+    bridge: Arc<dyn CallAudioBridge>,
+) -> Arc<CallService> {
+    let mut service = CallService::build(dir, modem, bridge);
+    service.voice_kit = Arc::new(voice_fixture::ScriptedVoiceKit::default());
+    service.into_arc()
+}
+
 fn code(error: &DaemonError) -> &str {
     match error {
         DaemonError::RelayTransport { code, .. } => code,
@@ -630,7 +641,7 @@ async fn row_1370_place_for_agent_reserves_call_before_audio_bridge_so_reconcile
         entered_tx: std::sync::Mutex::new(Some(entered_tx)),
         release_rx: std::sync::Mutex::new(Some(release_rx)),
     });
-    let service = CallService::with_parts(dir.path().to_path_buf(), modem.clone(), bridge);
+    let service = service_with_call_voice(dir.path().to_path_buf(), modem.clone(), bridge);
     service.watch_modem().await;
 
     let agent = AgentBinding {
@@ -750,7 +761,7 @@ async fn row_1370_place_and_place_for_agent_adopt_existing_modem_call_when_recon
         release_rx: std::sync::Mutex::new(None),
     });
     let bridge = Arc::new(LoopbackCallBridge::new());
-    let service = CallService::with_parts(dir.path().to_path_buf(), modem.clone(), bridge);
+    let service = service_with_call_voice(dir.path().to_path_buf(), modem.clone(), bridge);
     service.watch_modem().await;
 
     // 1. Person place() racing reconcile() while dial() is still awaiting return.
@@ -833,7 +844,7 @@ async fn row_1370_place_for_agent_cleans_up_reserved_call_when_audio_bridge_fail
 
     let dir = TestTempDir::new("calls-book-r1370-bridge-fail");
     let modem = Arc::new(MockModemBackend::new());
-    let service = CallService::with_parts(
+    let service = service_with_call_voice(
         dir.path().to_path_buf(),
         modem.clone(),
         Arc::new(FailingAudio),
@@ -968,7 +979,7 @@ async fn row_1370_adopted_call_on_bridge_failure_stays_reserved_through_hangup_a
         hangup_entered_tx: std::sync::Mutex::new(Some(hangup_entered_tx)),
         hangup_release_rx: std::sync::Mutex::new(Some(hangup_release_rx)),
     });
-    let service = CallService::with_parts(dir.path().to_path_buf(), modem, Arc::new(FailingAudio));
+    let service = service_with_call_voice(dir.path().to_path_buf(), modem, Arc::new(FailingAudio));
     service.watch_modem().await;
 
     let agent = AgentBinding {

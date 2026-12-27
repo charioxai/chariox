@@ -826,11 +826,20 @@ async fn one_agent_call_at_a_time_and_no_voice_means_no_answer() {
         .await
         .err()
         .expect("no call voice");
-    assert!(error.to_string().contains("no call voice"), "{error}");
+    assert!(
+        matches!(&error, DaemonError::RelayTransport { code, .. } if code == "call_no_voice_ready"),
+        "{error}"
+    );
+    assert_eq!(
+        modem.get_call("0", &incoming.id).unwrap().state,
+        ModemCallState::RingingIn,
+        "voice refusal leaves the call ringing for the person"
+    );
+    service.decline(&ringing.call_id, person()).await.unwrap();
     assert_eq!(
         modem.get_call("0", &incoming.id).unwrap().state,
         ModemCallState::Terminated,
-        "the caller does not wait in silence"
+        "the person can still hang up after the agent fails to answer"
     );
 }
 
