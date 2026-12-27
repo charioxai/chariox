@@ -119,4 +119,49 @@ mod tests {
             AssistantActivity::Waiting
         );
     }
+
+    #[test]
+    fn non_card_interaction_does_not_mark_assistant_as_waiting() {
+        use crate::session::{RuntimeInteraction, RuntimeInteractionKind, RuntimeInteractionLevel};
+        let mut room = assistant_room_with_agent();
+        let pane_status = RuntimeInteraction::new(
+            "pane-status-1",
+            "agent-asst",
+            RuntimeInteractionKind::Confirmation,
+            RuntimeInteractionLevel::Info,
+            Some("Status".into()),
+            "Background status only",
+            Vec::new(),
+            None,
+            None,
+            None,
+        )
+        .with_pane_status();
+        room.add_interaction_fixture(pane_status);
+        assert_eq!(
+            assistant_view_of(&room, "mac").unwrap().activity,
+            AssistantActivity::Idle,
+            "pane-status interactions are not user-blocking cards"
+        );
+
+        let card = RuntimeInteraction::new(
+            "card-1",
+            "agent-asst",
+            RuntimeInteractionKind::Confirmation,
+            RuntimeInteractionLevel::Warning,
+            Some("Approve?".into()),
+            "Need your answer",
+            Vec::new(),
+            None,
+            None,
+            None,
+        )
+        .with_card_type("question");
+        room.add_interaction_fixture(card);
+        assert_eq!(
+            assistant_view_of(&room, "mac").unwrap().activity,
+            AssistantActivity::Waiting,
+            "card interactions mark the Assistant as Waiting"
+        );
+    }
 }

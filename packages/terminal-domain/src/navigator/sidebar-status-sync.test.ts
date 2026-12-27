@@ -7,9 +7,11 @@ import { kernelsResource, roomListResource } from "../data/resources.js"
 import { createDataStore } from "../data/store.js"
 import { recordedKernelReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import type { KernelEventRecord, KernelId } from "../platform/kernel-link.js"
+import { personAgentTotals } from "../agents/person-agents.js"
 import { agentsOfRoom } from "./agents-store.js"
 import { inventoryReadGapMs } from "./kernel-inventory-store.js"
 import { startNavigator } from "./navigator.js"
+import { navigatorOutline } from "./outline.js"
 import { entry, FakeDirectory, FakeLink, kernelId, manualTimers, reply, settle, snapshot, virtualClock } from "./test-support.js"
 
 function setup(entries = [entry("k1")]) {
@@ -711,6 +713,85 @@ test("row 2448: room_list_rows_changed arriving during an in-flight snapshot rea
     )
   } finally {
     if (releaseSecondRead) (releaseSecondRead as (value: unknown) => void)(reply({ ...snapshot([]), assistants: [idleAssistant] }))
+    await settle()
+    await navigator.close()
+  }
+})
+
+test("row 2448: cold-starting an Assistant prompt marks navigator.assistants working and counts 1 working immediately before SubmitPrompt settles", async () => {
+  const directory = new FakeDirectory()
+  directory.entries = [entry("k1")]
+  const links = new Map<string, FakeLink[]>()
+  const clock = virtualClock()
+  const navigator = startNavigator({
+    directory,
+    openKernelLink: (id: KernelId) => {
+      const link = new FakeLink(id)
+      links.set(id, [...(links.get(id) ?? []), link])
+      return link
+    },
+    schedule: clock.schedule,
+    now: clock.now,
+    retryDelaysMs: [2_000],
+    jitter: delay => delay,
+  })
+  const idleAssistant = {
+    assistant_id: "asst-1",
+    name: "Assistant",
+    provider: "claude",
+    model: null,
+    account_profile: "default",
+    effort: null,
+    is_default: true,
+    default_since_ms: 1,
+    thread: { session_id: "hidden-room-1", agent_id: "asst-agent-1" },
+    machine_alias: "k1",
+    activity: "idle" as const,
+    created_at_ms: 1,
+  }
+  let releaseSubmit: ((value: unknown) => void) | null = null
+  try {
+    await settle()
+    const link = links.get("k1")!.at(-1)!
+    link.answer = request => {
+      if ("GetRoomListSnapshot" in request) return reply({ ...snapshot([]), assistants: [idleAssistant] })
+      if ("AttachToSession" in request) return { SessionAttached: { attachment: { id: "att-1" } } }
+      if ("SubmitPrompt" in request) return new Promise(resolve => { releaseSubmit = resolve })
+      return {}
+    }
+    link.setStatus({ state: "ready", protocol: 1040 })
+    await settle()
+
+    const totals = () => personAgentTotals({
+      outline: navigatorOutline(navigator.kernels.get(), navigator.rooms.get(), navigator.agents.get()),
+      kernels: navigator.kernels.get(),
+      inboxes: new Map(),
+      assistants: navigator.assistants.get(),
+    })
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
+    assert.equal(totals().working, 0)
+
+    // Send a prompt to the Assistant whose provider is still starting (SubmitPrompt held by kernel).
+    const submitPromise = navigator.prompts.submit(
+      { kind: "agent", source: "explicit", agent: { kernelId: kernelId("k1"), sessionId: "hidden-room-1", agentId: "asst-agent-1" } },
+      "Check my calendar",
+      [],
+    )
+    await settle()
+    assert.equal(
+      navigator.assistants.get()[kernelId("k1")]?.[0]?.activity,
+      "working",
+      "Assistant starting a prompt must show activity=working immediately before the kernel answers",
+    )
+    assert.equal(totals().working, 1, "Start totals must count a starting Assistant as 1 working within one second")
+
+    releaseSubmit!({ PromptSubmitted: { outcome: { prompt: { id: "p-1" } } } })
+    await submitPromise
+    await settle()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
+    assert.equal(totals().working, 0)
+  } finally {
+    if (releaseSubmit) (releaseSubmit as (value: unknown) => void)({ PromptSubmitted: { outcome: { prompt: { id: "p-1" } } } })
     await settle()
     await navigator.close()
   }
