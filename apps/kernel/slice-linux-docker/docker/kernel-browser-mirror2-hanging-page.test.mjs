@@ -140,3 +140,22 @@ test('a single unmarked poll wakes a hidden tab, including from an older viewer'
   await ask({});
   assert.deepEqual(shown, ['tab']);
 });
+
+for (const [name, again] of [['resend', { resend: true }], ['reset', { after_sequence: 0 }]]) {
+  test(`a ${name} of a page that is seen again ends the hide, one marked as hidden does not`, async () => {
+    const shown = [];
+    const mirror = new Mirror2({ host: { onMirrorStreamShown: id => shown.push(id) } });
+    const stream = { tab_id: 'tab', chain: Promise.resolve(), issued: 5 };
+    mirror.packet = async () => ({ sequence: stream.issued });
+    const ask = options => mirror.next(stream, { after_sequence: 5, wait_ms: 0, ...options }, 'scope');
+    await ask({ flush: true, left: true });
+    await ask({ ...again, left: true });
+    assert.equal(stream.left, true, 'still hidden');
+    await ask({ ...again, _early: true });
+    assert.equal(stream.left, true, 'the kernel\'s own first question says nothing about the viewer');
+    await ask(again);
+    assert.equal(stream.left, false);
+    assert.equal(stream.hiddenAt, undefined);
+    assert.deepEqual(shown, ['tab']);
+  });
+}

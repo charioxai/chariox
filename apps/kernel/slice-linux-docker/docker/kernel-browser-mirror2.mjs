@@ -1294,6 +1294,9 @@ export class Mirror2 {
       this.hurry(stream);
     }
     const resend = command.resend === true && command.after_sequence > 0;
+    // A page that is seen again may ask for a reset or a resend first, again and again while its Tab is slow to answer: that
+    // ends the hide like an ordinary question. A page that is still hidden marks its question with `left`.
+    if ((resend || command.after_sequence === 0) && !command._early && !command.flush && command.left !== true && stream.hiddenAt !== undefined) this.noteAsked(stream);
     const lost = this.lost(stream, command, scope, resend);
     if (lost) return lost;
     // MP-11: a packet built before a protection change never reaches the viewer.

@@ -4754,7 +4754,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     const includes = resend ? 0 : renderer.rootScrollIncluded
     // A visible idle page also has just one poll. Mark the hidden poll explicitly
     // so the host can wake a visible page without waiting for overlapping requests.
-    const warm = !flush && !reset && !resend && supportsLeft && liveCredits?.() === 1
+    const warm = !flush && supportsLeft && liveCredits?.() === 1
     request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}), ...(flush ? { flush: true } : {}), ...(warm ? { left: true } : {}), ...(materialize ? { materialize: true } : {}) })
       .then(async (packet: Mirror2WirePacket) => {
         if (closed) return

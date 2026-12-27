@@ -153,3 +153,30 @@ for (const protocol of [1103, LOCAL_DAEMON_PROTOCOL_VERSION]) {
     } finally { await copy.mirror.close() }
   })
 }
+
+test('a hidden copy marks its resend as hidden, a copy seen again does not', async () => {
+  let shown = false, fail = false
+  const asked: Command[] = []
+  const transport = { protocolVersion: LOCAL_DAEMON_PROTOCOL_VERSION, request: async (request: unknown) => {
+    const command = (request as { KernelBrowser: { command: Command } }).KernelBrowser.command
+    if (command.op !== 'mirror_next') return { KernelBrowser: { result: command.op === 'mirror_subscribe' ? { subscription_id: 's' } : {} } }
+    asked.push(command)
+    if (asked.length === 1) return { KernelBrowser: { result: packet(1, true) } }
+    if (fail) { fail = false; throw Error('socket lost') }
+    return new Promise(() => {})
+  } }
+  const renderer = () => ({ frame: { dataset: {} } as unknown as HTMLIFrameElement, ready: async () => {}, close: () => {}, apply: async () => {} })
+  const attach = async () => { asked.length = 0; fail = true
+    const mirror = await attachBrowserMirror2(transport as never, {} as HTMLElement, { tab_id: 't', generation: 1, device_scale_factor: 1 } as never, { failure: () => {}, diagnostic: () => {} } as never,
+      { waitMs: 200, renderer: renderer as never, liveCredits: () => shown ? Number.POSITIVE_INFINITY : 1 })
+    for (let i = 0; i < 100 && !asked.some(command => command.resend); i++) await pause(10)
+    await mirror.close()
+    return asked.find(command => command.resend)
+  }
+  const hidden = await attach()
+  assert.equal(hidden?.left, true)
+  shown = true
+  const seen = await attach()
+  assert.equal(seen?.resend, true)
+  assert.equal(seen?.left, undefined)
+})
