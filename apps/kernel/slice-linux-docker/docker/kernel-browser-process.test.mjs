@@ -343,12 +343,13 @@ setInterval(()=>{},1000);
  }
 });
 
-test('row 665: headless and headed launches disable background timer and renderer throttling',async()=>{
- const {launchArguments}=await import('./kernel-browser-process.mjs');
+test('ordinary hidden tabs rely on Chrome native throttling instead of global disable-backgrounding flags',async()=>{
+ const {launchArguments,launchFlagVisibility}=await import('./kernel-browser-process.mjs');
  for(const [headless,display] of [[true,false],[false,false],[false,true]]){
   const args=launchArguments('/private',headless,display);
   for(const flag of ['--disable-renderer-backgrounding','--disable-background-timer-throttling','--disable-backgrounding-occluded-windows']){
-   assert.ok(args.includes(flag),`expected ${flag} for headless=${headless} display=${display}`);
+   assert.ok(!args.includes(flag),`unexpected global ${flag} for headless=${headless} display=${display}`);
+   assert.equal(Object.hasOwn(launchFlagVisibility,flag),false,`retired ${flag} must leave launchFlagVisibility`);
   }
  }
 });
