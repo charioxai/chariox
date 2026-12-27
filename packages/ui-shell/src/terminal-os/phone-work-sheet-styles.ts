@@ -55,7 +55,7 @@ export const phoneWorkSheetStyles = `
     content: ""; position: fixed; inset: 0; pointer-events: none;
     background: var(--sheet-shade); will-change: opacity;
   }
-  .terminal-os .short-sheet[data-phone-sheet] .ui-input.ui-input.ui-input { height: auto; min-height: var(--touch-target); }
+  .terminal-os [data-phone-sheet] :is(input.ui-input.ui-input.ui-input,select.ui-select.ui-select.ui-select) { height: auto; min-height: var(--touch-target); }
   .terminal-os .short-sheet[data-phone-sheet] .dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .terminal-os .phone-sheet-controls { position: sticky; top: 0; display: flex; align-items: center; min-height: var(--touch-target); padding-top: var(--density-pad-inline); z-index: calc(var(--z-raised) + 1); background: var(--panel); touch-action: none; }
   .terminal-os .phone-sheet-controls[data-has-back="true"]::before { content: ""; position: absolute; top: var(--density-radius); left: calc(50% - 1.125rem); width: 2.25rem; height: var(--density-pad-block); background: color-mix(in srgb, var(--muted) 42%, transparent); border-radius: var(--density-pad-block); }
@@ -72,7 +72,11 @@ export const phoneWorkSheetStyles = `
   .terminal-os .pane-work-status { min-height: var(--touch-target); padding-block: 0; }
   .terminal-os .pane-work-status > .work-copy, .terminal-os .pane-work-status > [data-ui-action] > .work-copy { min-height: var(--touch-target); justify-content: space-between; gap: var(--density-gap); padding: 0; }
   .terminal-os .pane-work-status .work-copy > .icon { flex: 0 0 auto; width: var(--ap-icon); height: var(--ap-icon); color: var(--muted); }
-  .terminal-os [data-phone-sheet] .dialog-actions > button { min-height: var(--touch-target); }
+  .terminal-os [data-phone-sheet] .dialog-actions > button { height: auto; min-height: var(--touch-target); }
+  .terminal-os [data-phone-sheet] .create-room-button { height: auto; min-height: var(--touch-target); }
+  .terminal-os .new-room-popup[data-phone-sheet] .new-room-retry { display: inline-flex; align-items: center; min-height: var(--touch-target); padding-inline: var(--density-gap); margin-inline-end: calc(var(--density-gap) * -1); }
+  .terminal-os [data-phone-sheet] .command-search { height: auto; min-height: var(--touch-target); }
+  .terminal-os [data-phone-sheet] .command-search input { min-height: var(--touch-target); }
   .terminal-os .phone-sheet-controls button { display: flex; align-items: center; gap: var(--density-pad-inline); min-height: var(--touch-target); padding: 0 var(--density-pad-inline) 0 var(--density-pad-block); border: 0; color: var(--muted); background: transparent; font-weight: 500; }
   .terminal-os .phone-sheet-controls .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os [data-phone-sheet] :is(.agent-option-choices,.app-popup-body) { max-height: none; overflow: visible; }
