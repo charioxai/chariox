@@ -435,6 +435,7 @@ impl FakeWorker {
                 if provider_run_id == LOST_RUN
         ));
         self.refuse(drain, "leased_agent_not_found").await;
+        answer_lost_turn_inventory(&self.listener).await;
         let successor = self.next().await;
         assert_eq!(
             submitted_home_prompt(&successor.request).map(|(_, prompt)| prompt),

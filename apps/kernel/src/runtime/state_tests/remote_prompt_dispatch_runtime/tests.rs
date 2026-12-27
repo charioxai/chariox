@@ -15,7 +15,7 @@ use super::super::remote_prompt_worker_submission_runtime::{
 use super::*;
 use crate::transport::relay_discovery;
 use crate::transport::relay_peer::RelayPeerEvent;
-use chariox_relay::protocol::RelayEnvelope;
+use chariox_relay::protocol::{RelayEnvelope, RelayMetadataQuery};
 use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
@@ -648,6 +648,38 @@ async fn send_fake_relay_envelope(
         .expect("fake relay envelope should send");
 }
 
+// A lost turn on a cold home asks for a display name before promoting its
+// successor. There is no named machine in this fixture.
+async fn answer_lost_turn_inventory(listener: &TcpListener) {
+    let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+        .await
+        .expect("home should ask for the lost worker's machine name")
+        .expect("fake relay should accept the inventory connection");
+    let mut socket = accept_async(stream)
+        .await
+        .expect("upgrade inventory connection");
+    let RelayEnvelope::ClientMetadataRequest {
+        request_id,
+        query: RelayMetadataQuery::ListLiveMachines,
+        ..
+    } = receive_fake_relay_envelope(&mut socket).await
+    else {
+        panic!("expected machine inventory before successor dispatch");
+    };
+    send_fake_relay_envelope(
+        &mut socket,
+        RelayEnvelope::ClientMetadataResponse {
+            request_id,
+            machines: Some(Vec::new()),
+            kernels: None,
+            kernel: None,
+            error: None,
+        },
+    )
+    .await;
+    close_claim_test_discovery(&mut socket, None).await;
+}
+
 async fn receive_fake_worker_peer_request(
     listener: &TcpListener,
     worker_id: &str,
@@ -666,8 +698,11 @@ async fn receive_fake_worker_peer_request(
     let mut discovery = accept_async(stream)
         .await
         .expect("fake relay should upgrade metadata connection");
-    let RelayEnvelope::ClientMetadataRequest { request_id, .. } =
-        receive_fake_relay_envelope(&mut discovery).await
+    let RelayEnvelope::ClientMetadataRequest {
+        request_id,
+        query: RelayMetadataQuery::GetLiveKernel { .. },
+        ..
+    } = receive_fake_relay_envelope(&mut discovery).await
     else {
         panic!("expected public kernel metadata request");
     };
@@ -8643,6 +8678,7 @@ mod lost_worker_run {
                 &format!("leased agent `{leased_agent_id}` was not found"),
             )
             .await;
+            answer_lost_turn_inventory(&listener).await;
             let next = receive_fake_worker_peer_request(
                 &listener,
                 &worker_id,
