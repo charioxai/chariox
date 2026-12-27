@@ -9,6 +9,9 @@ import { build } from "esbuild"
 import { chromium } from "playwright-core"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 import { filesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
+import { overviewStyles } from "@chariox/ui-shell/terminal-os/overview-styles"
+import { phoneTypeStyles } from "@chariox/ui-shell/terminal-os/phone-type-styles"
+import { phoneWorkSheetStyles } from "@chariox/ui-shell/terminal-os/phone-work-sheet-styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 
@@ -55,4 +58,57 @@ test("Files keeps the path's row while the folder is still being asked for", { t
   const [before, after] = await opened.heights(waiting + known, ".files-path")
   assert.ok(before > 20)
   assert.equal(before, after)
+})
+
+test("Keyboard shortcuts key-binding pills stay single-line without clipping and meet 44px on phone", { timeout: 60_000 }, async t => {
+  const opened = await openPage(t)
+  if (!opened) return
+  await opened.page.setViewportSize({ width: 390, height: 844 })
+  await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}${overviewStyles}${phoneTypeStyles}${phoneWorkSheetStyles}</style>
+    <div class="terminal-os"><div class="shell">
+      <div class="shell-overlay" data-has-phone-sheet="true">
+        <div class="shortcut-sheet" data-phone-sheet="true" role="dialog" aria-label="Keyboard shortcuts">
+          <div class="shortcut-list">
+            <div class="shortcut-row">
+              <span>Open or collapse the carried agent</span>
+              <button type="button" class="key-binding">Alt + Shift + C</button>
+            </div>
+            <div class="shortcut-row">
+              <span>Show or hide window, pane and view headers</span>
+              <button type="button" class="key-binding">Alt + Shift + E</button>
+            </div>
+            <div class="shortcut-row">
+              <span>Previous Desk</span>
+              <button type="button" class="key-binding">Alt + Shift + Page Up</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div></div>`)
+  const rows = await opened.page.evaluate(() => {
+    return {
+      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      items: [...document.querySelectorAll(".shortcut-row")].map(row => {
+        const btn = row.querySelector(".key-binding")
+        const range = document.createRange()
+        range.selectNodeContents(btn.firstChild)
+        const lineCount = range.getClientRects().length
+        const rect = btn.getBoundingClientRect()
+        return {
+          text: btn.textContent,
+          h: Math.round(rect.height),
+          lineCount,
+          clippedY: btn.scrollHeight > btn.clientHeight + 1,
+          borderRadius: getComputedStyle(row).borderRadius,
+        }
+      }),
+    }
+  })
+  assert.equal(rows.overflowX, 0, `no horizontal overflow: ${JSON.stringify(rows)}`)
+  for (const item of rows.items) {
+    assert.equal(item.lineCount, 1, `key-binding "${item.text}" must stay single-line, got ${item.lineCount} lines`)
+    assert.equal(item.clippedY, false, `key-binding "${item.text}" must not clip vertically`)
+    assert.ok(item.h >= 44, `key-binding "${item.text}" must be >=44px on phone, got ${item.h}px`)
+    assert.equal(item.borderRadius, "0px", `phone shortcut-row divider stays flat, got ${item.borderRadius}`)
+  }
 })
