@@ -34,6 +34,9 @@ const refusedForNow=(error:unknown):boolean=>error instanceof BrowserKernelReque
     ||error.code==="local_transport_error"&&(/\bMP-11: stale mirror input epoch\b/.test(error.message)
       ||/\bkernel_browser_failed: MD-2: (?:host browser operation failed; refresh state|browser operation failed:)/.test(error.message)))
 const OTHER_PAGE="Another page opened, so what you typed was dropped. Type it again."
+/** Row 2686: passing kernel-observer slips that a fresh snapshot can clear at once, unlike structural fallbacks (30 s). */
+const PASSING_KERNEL_FALLBACKS:ReadonlySet<unknown>=new Set(["observer_exception","observer_unavailable","stale_node","frame_unavailable","changed_live_target","css_incomplete"])
+const FALLBACK_STABILITY_MS=10_000
 export type BrowserPaintMode = "mirror" | "video" | "recovering" | "unavailable"
 // A navigation preview is native video by design until the mirror takes over; only a page the
 // mirror cannot show is a fallback (r47 BBC: every navigation read "Video fallback" for ~5 s).
@@ -676,7 +679,7 @@ export function startBrowserPage(options: {
         failure:error=>{if(current)settle(error)},packet:packet=>{
           if(!active||!current)return
           if(!bgMode&&!packet.fallback)epoch=epochOf(packet)
-          if(packet.fallback){kernelFallback=true;if(!bgMode)mirrorSelection=undefined;settle(packet.fallback);return}
+          if(packet.fallback){if(!first)answeredAt=performance.now();kernelFallback=true;if(!bgMode)mirrorSelection=undefined;settle(packet.fallback);return}
           if(!bgMode&&typeof packet.media_playing==='boolean')options.onMediaPlaying?.(packet.media_playing)
           present(packet)
         },presented:present},{preserveFrameOnFailure:true,retention,preattachedSubscription,liveCredits:()=>watched.value?Number.POSITIVE_INFINITY:1})
@@ -792,6 +795,7 @@ export function startBrowserPage(options: {
       const busyStart=options.mirrorBusyRetryMs??8000
       let busyWait=busyStart
       let refusals=0
+      let slipRetries=0
       for (let backoff=options.mirrorRetryMs??250; active; backoff=Math.min(4000,backoff*2)) {
         if(!promotedMirrorRun){
           if(displayReady&&!displayReady.value){await waitForReadiness(displayReady,retryAbort.signal);if(!active)return;backoff=options.mirrorRetryMs??250}
@@ -819,7 +823,14 @@ export function startBrowserPage(options: {
         if(parked){parked=false;if(typingWaiting)options.onError("Reconnecting… what you typed is kept and goes out when the page is back")}
         // The person's display changed size: the same page is subscribed again at the new layout, never through video.
         if(ended.failure instanceof Error&&ended.failure.message==='layout changed'){backoff=(options.mirrorRetryMs??250)/2;continue}
-        if(ended.painted&&(!ended.kernelFallback||ended.completed)){backoff=options.mirrorRetryMs??250;fallbackRetryMs=30_000;transientRetryMs=transientFallbackStart;busyWait=busyStart}
+        const stoodCleanly=(ended.stoodMs??0)>=FALLBACK_STABILITY_MS
+        if(ended.painted&&(!ended.kernelFallback||ended.completed)){
+          backoff=options.mirrorRetryMs??250;busyWait=busyStart
+          // Row 2686: only reset fallback backoff after a clean 10 s stretch (or a non-fallback exit),
+          // so a page that paints and slips again right away backs off instead of flickering in a loop.
+          if(!ended.kernelFallback||stoodCleanly){fallbackRetryMs=30_000;transientRetryMs=transientFallbackStart}
+        }
+        if(stoodCleanly)slipRetries=0
         if(/browser_cdp_timeout|kernel request timed out/.test(String((ended.failure as Error|undefined)?.message??ended.failure))){backoff=busyWait;busyWait=Math.min(30_000,busyWait*2)}
         // Row 1218: a transient link/timeout failure (even on first load before heldMirror exists) must stay on
         // DOM mirror + region video and retry rather than flipping to whole-page "Video fallback".
@@ -829,12 +840,20 @@ export function startBrowserPage(options: {
         // twice until a copy has stood for ten seconds. No word is said and the last picture stays. Video takes the view at once when
         // that would last: the subscription asked again for long itself, or a busy renderer makes the next try wait for seconds.
         if(!ended.kernelFallback&&!ended.askedLong&&refusedForNow(ended.failure)&&!/browser_cdp_timeout/.test((ended.failure as Error).message)){
-          if((ended.stoodMs??0)>=10_000)refusals=0
+          if(stoodCleanly)refusals=0
           if(++refusals<=2){diagnostic("mirror_refused_retry",ended.failure,{wire:2});await visibleAfter(options.canvas.ownerDocument,backoff,()=>active,retrySignal());continue}
+        }
+        // Row 2686: one passing observer slip gets a single immediate in-place retry before falling back to video;
+        // if the slip repeats within 10 s, video takes over once and background probes back off without flickering.
+        const passingSlip=ended.kernelFallback===true&&PASSING_KERNEL_FALLBACKS.has(ended.failure)
+        if(passingSlip&&!ended.askedLong&&++slipRetries<=1){
+          diagnostic("mirror_slip_retry",ended.failure,{wire:2})
+          await visibleAfter(options.canvas.ownerDocument,backoff,()=>active,retrySignal())
+          continue
         }
         if (options.videoFallback !== false && (!linkRecovery || ended.kernelFallback)) {
           const overBudget=ended.failure==='byte_budget'||ended.failure==='node_budget'
-          const transient=ended.kernelFallback===true&&(overBudget||ended.failure==='observer_unavailable')
+          const transient=ended.kernelFallback===true&&(overBudget||passingSlip)
           // A kernel run without the DOM mirror refuses every subscription: video is its view. Asking again closed that
           // video for half a second every few seconds (frames and wheel notches lost while it reopened).
           const mirrorDisabled=/\bMP-08: DOM mirroring disabled\b/.test(String((ended.failure as Error|undefined)?.message??ended.failure))

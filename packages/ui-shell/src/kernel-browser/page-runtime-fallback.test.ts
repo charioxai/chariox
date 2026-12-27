@@ -1400,3 +1400,210 @@ test("row 2099: the notice about input that was lost stays when the rest has gon
   assert.match(view.notices.at(-1) ?? "", /not delivered/)
   await view.runtime.close()
 })
+
+for (const reason of ["observer_exception", "css_incomplete"] as const) test(`row 2686: one passing ${reason} slip recovers to mirror at once without 30 s video fallback`, async () => {
+  for (const paintedFirst of [false, true]) {
+    const { container, canvas } = fakeSurface()
+    const modes: string[] = []
+    let mirrors = 0, displays = 0
+    const started = Date.now()
+    const runtime = startBrowserPage(
+      {
+        client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+        binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+        container, canvas, mirrorRetryMs: 5, transientFallbackRetryMs: 25,
+        onMode: mode => modes.push(mode), onError: assert.fail, onMirror() {},
+      },
+      {
+        mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+          const index = ++mirrors
+          const paint = () => h.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, device_scale_factor: 1 })
+          setTimeout(() => {
+            if (index === 1) {
+              if (paintedFirst) paint()
+              setTimeout(() => h.packet({ wire: 2, sequence: 2, fallback: reason }), 2)
+            } else {
+              paint()
+            }
+          }, 1)
+          return { renderer: { frame: {}, painted: true }, close: async () => {} }
+        }) as any,
+        display: async () => {
+          displays++
+          return { viewport: { width: 910, height: 460 }, documentId: "d1", next: async () => { await new Promise(r => setTimeout(r, 20)); return true }, input: async () => {}, close: async () => {} }
+        },
+      },
+    )
+    try {
+      const wantMirrors = paintedFirst ? 2 : 1
+      for (let i = 0; i < 80 && modes.filter(m => m === "mirror").length < wantMirrors && !modes.includes("video"); i++) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      assert.equal(displays, 0, `${reason} (paintedFirst=${paintedFirst}) must not open video on one passing slip`)
+      assert.ok(!modes.includes("video"), `${reason} (paintedFirst=${paintedFirst}) must not enter video mode: ${modes}`)
+      assert.equal(mirrors, 2, `${reason} (paintedFirst=${paintedFirst}) should recover on the single immediate retry`)
+      assert.equal(modes.at(-1), "mirror")
+      assert.ok(Date.now() - started < 1000, "recovery must happen at once, not after 30 s")
+    } finally { await runtime.close() }
+  }
+})
+
+test("row 2686: repeating observer_exception enters video once and probes silently with growing backoff (no flicker, no loop)", async () => {
+  const { container, canvas } = fakeSurface()
+  const modes: string[] = []
+  const probeTimes: number[] = []
+  let mirrors = 0, displays = 0, displayCloses = 0
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container, canvas, mirrorRetryMs: 5, transientFallbackRetryMs: 25,
+      onMode: mode => modes.push(mode), onError: assert.fail, onMirror() {},
+    },
+    {
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        const index = ++mirrors
+        if (index >= 3) probeTimes.push(Date.now())
+        setTimeout(() => h.packet({ wire: 2, sequence: 1, fallback: "observer_exception" }), 2)
+        return { renderer: { frame: {}, painted: false }, close: async () => {} }
+      }) as any,
+      display: async () => {
+        displays++
+        let closed = false
+        return {
+          viewport: { width: 910, height: 460 }, documentId: "d1",
+          next: async () => { await new Promise(r => setTimeout(r, 10)); return !closed },
+          input: async () => {},
+          close: async () => { if (!closed) { closed = true; displayCloses++ } },
+        }
+      },
+    },
+  )
+  try {
+    for (let i = 0; i < 80 && probeTimes.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 15))
+    assert.ok(probeTimes.length >= 3, `expected >=3 transient background probes (not stuck for 30 s), got ${probeTimes.length}`)
+    assert.equal(displays, 1, "video opens once and stays live across failed probes")
+    assert.equal(displayCloses, 0, "video must not close during failed background probes")
+    assert.deepEqual(modes, ["video"], `repeating slip must not flicker back to mirror: ${modes}`)
+    const gap1 = probeTimes[1]! - probeTimes[0]!
+    const gap2 = probeTimes[2]! - probeTimes[1]!
+    assert.ok(gap2 > gap1, `backoff must grow across repeated probes (gap1=${gap1}ms, gap2=${gap2}ms)`)
+  } finally { await runtime.close() }
+})
+
+test("row 2686: 10-second stability gate stops post-paint slip flicker while allowing later isolated slips to recover at once", async () => {
+  const now = performance.now.bind(performance); let ahead = 0
+  performance.now = () => now() + ahead
+  try {
+    // Part A: mirror paints, stands only 1 s, and slips again -> must back off and not reset retry ladder.
+    const a = fakeSurface()
+    const modesA: string[] = []
+    const videoFallbacks: number[] = []
+    let mirrorsA = 0, displaysA = 0
+    const runA = startBrowserPage(
+      {
+        client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+        binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+        container: a.container, canvas: a.canvas, mirrorRetryMs: 5, transientFallbackRetryMs: 30,
+        onMode: mode => { modesA.push(mode); if (mode === "video") videoFallbacks.push(Date.now()) },
+        onError: assert.fail, onMirror() {},
+      },
+      {
+        mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+          mirrorsA++
+          setTimeout(() => {
+            h.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, device_scale_factor: 1 })
+            ahead += 1000 // stood only 1 s (< 10 s stability gate)
+            setTimeout(() => h.packet({ wire: 2, sequence: 2, fallback: "observer_exception" }), 2)
+          }, 1)
+          return { renderer: { frame: {}, painted: true }, close: async () => {} }
+        }) as any,
+        display: async () => {
+          displaysA++
+          let closed = false
+          return {
+            viewport: { width: 910, height: 460 }, documentId: "d1",
+            next: async () => { await new Promise(r => setTimeout(r, 8)); return !closed },
+            input: async () => {}, close: async () => { closed = true },
+          }
+        },
+      },
+    )
+    try {
+      for (let i = 0; i < 120 && videoFallbacks.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      assert.ok(videoFallbacks.length >= 3, `expected >=3 fallback cycles, got ${videoFallbacks.length} (mirrors=${mirrorsA})`)
+      const firstGap = videoFallbacks[1]! - videoFallbacks[0]!
+      const secondGap = videoFallbacks[2]! - videoFallbacks[1]!
+      assert.ok(secondGap > firstGap, `post-paint slip under 10 s must keep doubling backoff (firstGap=${firstGap}ms, secondGap=${secondGap}ms)`)
+      assert.equal(displaysA, videoFallbacks.length)
+    } finally { await runA.close() }
+
+    // Part B: mirror stands 11 s between isolated slips -> each isolated slip recovers in place without video.
+    const b = fakeSurface()
+    const modesB: string[] = []
+    let mirrorsB = 0, displaysB = 0
+    const runB = startBrowserPage(
+      {
+        client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+        binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+        container: b.container, canvas: b.canvas, mirrorRetryMs: 5, transientFallbackRetryMs: 25,
+        onMode: mode => modesB.push(mode), onError: assert.fail, onMirror() {},
+      },
+      {
+        mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+          const index = ++mirrorsB
+          setTimeout(() => {
+            h.packet({ wire: 2, sequence: 1, reset: true, snapshot_complete: true, css_width: 910, css_height: 460, device_scale_factor: 1 })
+            if (index <= 3) {
+              ahead += 11_000 // stood >= 10 s cleanly before next isolated slip
+              setTimeout(() => h.packet({ wire: 2, sequence: 2, fallback: "observer_exception" }), 2)
+            }
+          }, 1)
+          return { renderer: { frame: {}, painted: true }, close: async () => {} }
+        }) as any,
+        display: async () => {
+          displaysB++
+          return { viewport: { width: 910, height: 460 }, documentId: "d1", next: async () => { await new Promise(r => setTimeout(r, 10)); return true }, input: async () => {}, close: async () => {} }
+        },
+      },
+    )
+    try {
+      for (let i = 0; i < 80 && mirrorsB < 4; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      assert.equal(mirrorsB, 4)
+      assert.equal(displaysB, 0, "isolated slips >10 s apart must each recover in place without video")
+      assert.ok(!modesB.includes("video"), `modes=${modesB}`)
+    } finally { await runB.close() }
+  } finally { performance.now = now }
+})
+
+test("row 2686: structural sprite_budget fallback still enters video at once without immediate in-place retry", async () => {
+  const { container, canvas } = fakeSurface()
+  const modes: string[] = []
+  let mirrors = 0, displays = 0
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container, canvas, mirrorRetryMs: 5, transientFallbackRetryMs: 25,
+      onMode: mode => modes.push(mode), onError: assert.fail, onMirror() {},
+    },
+    {
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        mirrors++
+        setTimeout(() => h.packet({ wire: 2, sequence: 1, fallback: "sprite_budget" }), 1)
+        return { renderer: { frame: {}, painted: false }, close: async () => {} }
+      }) as any,
+      display: async () => {
+        displays++
+        return { viewport: { width: 910, height: 460 }, documentId: "d1", next: async () => { await new Promise(r => setTimeout(r, 10)); return true }, input: async () => {}, close: async () => {} }
+      },
+    },
+  )
+  try {
+    for (let i = 0; i < 60 && !modes.includes("video"); i++) await new Promise(resolve => setTimeout(resolve, 10))
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.equal(mirrors, 1, "structural fallback must not spend an in-place retry or fast 25 ms probe")
+    assert.equal(displays, 1)
+    assert.deepEqual(modes, ["video"])
+  } finally { await runtime.close() }
+})
