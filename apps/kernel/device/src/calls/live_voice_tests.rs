@@ -1633,6 +1633,29 @@ async fn row_2269_a_stopped_hang_up_keeps_what_the_agent_said_before() {
     assert!(!conversation.farewell_queued(), "the call goes on");
 }
 
+/// Row 2630: a stopped hang-up with its own goodbye still keeps what the agent queued before it,
+/// even when the live voice had already held both while finishing its current reply.
+#[tokio::test]
+async fn row_2269_stopped_hang_up_with_words_keeps_earlier_agent_sentence() {
+    let (voice, phone, call_id, conversation) =
+        after_the_opening("row2269-stopped-words-keeps-before").await;
+    voice.says("The person is back tomorrow.", 1_000);
+    until("the voice answers", || conversation.is_agent_speaking()).await;
+    conversation.speak("Tell them the address.", false).await;
+    let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    voice
+        .until_received("conversation.item.create", |frame| {
+            frame.to_string().contains("Tell them the address.")
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(goodbyes(&voice), 0, "the stopped goodbye was said");
+    assert!(!conversation.farewell_queued(), "the call goes on");
+}
+
 /// A cough before the goodbye: nobody said anything, so the goodbye is said, once, and the call ends.
 #[tokio::test]
 async fn row_2269_after_a_noise_the_goodbye_is_still_said() {
@@ -1665,11 +1688,33 @@ async fn row_2269_a_caller_whom_the_service_does_not_announce_calls_the_goodbye_
     };
     until("the first answer is over", answered).await;
     assert!(matches!(heard(&conversation).await, Heard::Reply(_)));
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Hold an open voice reply until live_voice takes the goodbye into `held`, then end the reply
+    // so the caller's speech deterministically arrives during the quiet farewell-settle window.
+    let mut answer = reply("One moment.");
+    let end = answer.pop();
+    say(&voice, answer);
+    until("the voice answers", || conversation.is_agent_speaking()).await;
     let first = hang_up(&phone, &call_id, Some("Goodbye for now."));
-    until("the goodbye waits", || conversation.is_agent_speaking()).await;
+    until("the voice holds the goodbye", || {
+        conversation.farewell_held()
+    })
+    .await;
+    say(&voice, end.into_iter().collect());
+    until("the goodbye waits on a quiet line", || {
+        conversation.farewell_waiting_quietly()
+    })
+    .await;
     phone.voice.speech(20);
     phone.voice.silence(10);
+    until("the phone's ear hears the caller over the goodbye", || {
+        conversation.caller_first() || goodbyes(&voice) > 0
+    })
+    .await;
+    assert!(
+        conversation.caller_first(),
+        "the phone's ear should call the goodbye off"
+    );
+    assert_eq!(goodbyes(&voice), 0, "the goodbye must not be sent");
     tokio::time::sleep(Duration::from_millis(800)).await;
     let words = json!({"type": "conversation.item.input_audio_transcription.completed",
                        "transcript": "And your address?"});
@@ -1677,6 +1722,7 @@ async fn row_2269_a_caller_whom_the_service_does_not_announce_calls_the_goodbye_
     voice.says("It is Main Street 1.", 300);
     assert_eq!(first.await.unwrap().as_deref(), Some("And your address?"));
     assert_eq!(conversation.ended(), None);
+    assert_eq!(goodbyes(&voice), 0, "the goodbye must stay cancelled");
 }
 
 /// The service answers without having said that the caller stopped (Gemini Live after a noise): they talk no more.

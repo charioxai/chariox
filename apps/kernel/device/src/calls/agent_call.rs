@@ -286,13 +286,37 @@ struct Goodbye {
     words: Vec<String>,
 }
 
+/// One queued piece of agent speech; `goodbye` marks words queued by `hang_up` so cancelling that
+/// hang-up drops only its own goodbye and leaves earlier sentences in order (row 2630).
+#[derive(Debug, Clone)]
+pub(super) struct QueuedSpeech {
+    pub(super) text: String,
+    pub(super) goodbye: bool,
+}
+
+impl QueuedSpeech {
+    fn ordinary(text: String) -> Self {
+        Self {
+            text,
+            goodbye: false,
+        }
+    }
+
+    fn goodbye(text: String) -> Self {
+        Self {
+            text,
+            goodbye: true,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ConversationState {
     lines: Vec<CallTranscriptLine>,
     /// Reserved until the caller finishes, even if a note arrives in between.
     partial: Option<CallTranscriptLine>,
     next_seq: u64,
-    speech: VecDeque<String>,
+    speech: VecDeque<QueuedSpeech>,
     /// When the cascade's first queued words were queued: they wait while the caller talks (row 1297).
     speech_queued_at: Option<Instant>,
     /// The call ended with queued words not yet said.
@@ -344,6 +368,14 @@ struct ConversationState {
     goodbye: Option<Goodbye>,
     /// They did: a voice that holds it drops it.
     goodbye_called_off: bool,
+    /// A hang-up was cancelled without a caller interruption: a voice that holds its goodbye drops
+    /// only the goodbye and keeps any earlier sentences in order (row 2630).
+    goodbye_retracted: bool,
+    /// Test-visible live-voice state while a farewell is held before `send_guidance`.
+    #[cfg(test)]
+    farewell_held: bool,
+    #[cfg(test)]
+    farewell_waiting_quietly: bool,
     /// It was said, or its time was up.
     goodbye_over: bool,
     /// What the caller said since anybody answered them.
@@ -615,7 +647,9 @@ impl AgentConversation {
             if state.live {
                 // The voice takes guidance at any time: it says it next, in its own words.
                 if !text.is_empty() && !answered {
-                    state.speech.push_back(text.to_string());
+                    state
+                        .speech
+                        .push_back(QueuedSpeech::ordinary(text.to_string()));
                 }
                 state.reply = ReplyWindow::ListeningUntil(tokio::time::Instant::now() + SPEAK_WAIT);
                 if !wait || state.words_wait_for_the_voice().is_none() {
@@ -645,7 +679,9 @@ impl AgentConversation {
                         state.speech_queued_at = Some(now);
                     }
                     state.timer.mark(CallVoiceStage::ModelFirstToken, now);
-                    state.speech.push_back(text.to_string());
+                    state
+                        .speech
+                        .push_back(QueuedSpeech::ordinary(text.to_string()));
                     state.open_words.clear();
                     state.person_steered = false;
                     state.reply = ReplyWindow::Playing;
@@ -732,7 +768,9 @@ impl AgentConversation {
     pub fn queue_farewell(&self, text: &str) {
         let mut state = self.lock();
         if state.ended.is_none() {
-            state.speech.push_back(text.trim().to_string());
+            state
+                .speech
+                .push_back(QueuedSpeech::goodbye(text.trim().to_string()));
             state.farewell = true;
             self.speech_ready.notify_one();
         }
@@ -781,7 +819,9 @@ impl AgentConversation {
             }
             state.agent_failed = Some(reason.trim().to_string());
             state.speech.clear();
-            state.speech.push_back(AGENT_FAILED_LINE.to_string());
+            state
+                .speech
+                .push_back(QueuedSpeech::ordinary(AGENT_FAILED_LINE.to_string()));
             self.speech_ready.notify_one();
         }
         let note = match reason.trim() {
@@ -820,7 +860,9 @@ impl AgentConversation {
     pub fn say_for_kernel(&self, text: &str) {
         let mut state = self.lock();
         if state.ended.is_none() {
-            state.speech.push_back(text.trim().to_string());
+            state
+                .speech
+                .push_back(QueuedSpeech::ordinary(text.trim().to_string()));
             self.speech_ready.notify_one();
         }
     }
@@ -1051,6 +1093,29 @@ impl AgentConversation {
         std::mem::take(&mut self.lock().goodbye_called_off)
     }
 
+    /// True once after a hang-up was cancelled without a caller interruption: a voice that holds its
+    /// goodbye drops only the goodbye and keeps any earlier sentences in order (row 2630).
+    pub(super) fn goodbye_retracted(&self) -> bool {
+        std::mem::take(&mut self.lock().goodbye_retracted)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_farewell_wait_state(&self, held: bool, waiting_quietly: bool) {
+        let mut state = self.lock();
+        state.farewell_held = held;
+        state.farewell_waiting_quietly = waiting_quietly;
+    }
+
+    #[cfg(test)]
+    pub(super) fn farewell_held(&self) -> bool {
+        self.lock().farewell_held
+    }
+
+    #[cfg(test)]
+    pub(super) fn farewell_waiting_quietly(&self) -> bool {
+        self.lock().farewell_waiting_quietly
+    }
+
     /// The live voice's view of the caller's turn.
     pub(super) fn set_turn_open(&self, open: bool) {
         let mut state = self.lock();
@@ -1139,6 +1204,17 @@ impl ConversationState {
         self.speech_queued_at = None;
         self.farewell = false;
         self.goodbye_called_off = true;
+        self.goodbye_retracted = false;
+    }
+
+    /// A cancelled hang-up takes back only its own goodbye; any sentences queued before it stay in order (row 2630).
+    fn retract_cancelled_goodbye(&mut self) {
+        self.speech.retain(|item| !item.goodbye);
+        if self.speech.is_empty() {
+            self.speech_queued_at = None;
+        }
+        self.farewell = false;
+        self.goodbye_retracted = true;
     }
 
     /// The goodbye waits for the caller. The kernel's own words, once the agent cannot go on, do not.
@@ -1167,7 +1243,7 @@ impl Drop for GoodbyeEnds<'_> {
             return;
         }
         if state.farewell && self.has_words {
-            state.call_goodbye_off();
+            state.retract_cancelled_goodbye();
         }
         state.farewell = false;
         // The agent was about to go and goes on instead: its next words do not wait for an answer to its last ones.
@@ -1221,6 +1297,10 @@ impl AgentConversation {
 
     /// The next words the agent queued; the voice is speaking from now until it says it stopped.
     pub fn take_speech(&self) -> Option<String> {
+        self.take_speech_item().map(|item| item.text)
+    }
+
+    pub(super) fn take_speech_item(&self) -> Option<QueuedSpeech> {
         if self.is_muted() {
             return None;
         }
@@ -1269,7 +1349,7 @@ impl AgentConversation {
                 }),
             );
         }
-        Some(next)
+        Some(next.text)
     }
 
     /// Who is talking now. A `speak` waiting after the agent's words starts its quiet wait when the voice stops.

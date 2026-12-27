@@ -793,6 +793,83 @@ async fn row_2269_after_a_stopped_hang_up_on_a_muted_call_the_agent_can_speak_ag
     );
 }
 
+/// Row 2630: cancelling a hang-up that had its own goodbye before the voice has taken the
+/// sentence queued ahead of it drops only the goodbye; the earlier sentence is still spoken.
+#[tokio::test]
+async fn row_2269_cancelled_hang_up_keeps_queued_sentence_before_voice_takes_it() {
+    let phone = Phone::new("calls-agent-goodbye-cancel-keeps-queued").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    // Hold the voice from taking the first sentence until after the hang-up is cancelled.
+    conversation.set_muted(true);
+    conversation
+        .speak("They are back tomorrow. Please call again then.", false)
+        .await;
+    let first = {
+        let (service, call_id) = (Arc::clone(&phone.service), call_id.clone());
+        tokio::spawn(async move {
+            service
+                .agent_says_goodbye(&call_id, Some("Thank you, goodbye."))
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !conversation.farewell_queued() {
+        assert!(Instant::now() < deadline, "the goodbye never began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    conversation.set_muted(false);
+    phone.until_spoken("call again then").await;
+    let spoken = phone.voice.spoken();
+    assert!(
+        !spoken.iter().any(|said| said.contains("goodbye")),
+        "{spoken:?}"
+    );
+    assert!(!conversation.farewell_queued());
+    assert_eq!(conversation.ended(), None);
+}
+
+/// Row 2630: multiple sentences queued ahead of a cancelled hang-up stay in exact order while the
+/// hang-up's own goodbye is removed.
+#[tokio::test]
+async fn row_2269_cancelled_hang_up_keeps_multiple_queued_sentences_in_order() {
+    let conversation = Arc::new(AgentConversation::new(
+        "call-cancel-order".into(),
+        "room-1".into(),
+        "agent-1".into(),
+        "Take a message.".into(),
+        Box::new(|| {}),
+    ));
+    conversation.set_live(true);
+    conversation.speak("First sentence.", false).await;
+    conversation.speak("Second sentence.", false).await;
+    let first = {
+        let conversation = Arc::clone(&conversation);
+        tokio::spawn(async move { conversation.say_goodbye(Some("Thank you, goodbye.")).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !conversation.farewell_queued() {
+        assert!(Instant::now() < deadline, "the goodbye never began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert!(!conversation.farewell_queued());
+    assert_eq!(
+        conversation.take_speech().as_deref(),
+        Some("First sentence.")
+    );
+    assert_eq!(
+        conversation.take_speech().as_deref(),
+        Some("Second sentence.")
+    );
+    assert_eq!(conversation.take_speech(), None);
+}
+
 #[tokio::test]
 async fn one_agent_call_at_a_time_and_no_voice_means_no_answer() {
     let phone = Phone::new("calls-agent-one").await;

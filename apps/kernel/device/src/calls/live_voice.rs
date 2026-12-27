@@ -21,7 +21,7 @@ use crate::voice_capabilities::{
 };
 
 use super::agent_call::{
-    AgentConversation, CALL_ANSWERS, LIVE_VOICE_CALL_RULES, LIVE_VOICE_MANNER,
+    AgentConversation, QueuedSpeech, CALL_ANSWERS, LIVE_VOICE_CALL_RULES, LIVE_VOICE_MANNER,
 };
 use super::agent_loop::CallAudioSink;
 use super::alsa_bridge::CallAudioCapture;
@@ -785,7 +785,14 @@ pub async fn run_live_voice(
         }
     }
     // The voice owns the turn: the agent's guidance never cuts off a reply or adds a second answer to one caller turn.
-    let mut held: Option<String> = None;
+    let mut held: Vec<QueuedSpeech> = Vec::new();
+    let join_held = |items: &[QueuedSpeech]| {
+        items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let mut held_since = Instant::now();
     let mut caller_voiced_at: Option<Instant> = None;
     // The phone's own ear for words: it follows the noise of the line.
@@ -831,13 +838,17 @@ pub async fn run_live_voice(
                     // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
                     // folded in: the voice says it on its own turn once the caller stops, before the call ends.
                     if conversation.goodbye_called_off() {
-                        held = None;
+                        held.clear();
                     }
-                    if let Some(text) = held.take_if(|_| !conversation.farewell_queued()) {
-                        let guidance = DuplexGuidance::new(text);
+                    if conversation.goodbye_retracted() {
+                        held.retain(|item| !item.goodbye);
+                    }
+                    if !held.is_empty() && !conversation.farewell_queued() {
+                        let guidance = DuplexGuidance::new(join_held(&held));
                         if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
                             break Some(error);
                         }
+                        held.clear();
                     }
                 }
                 let pcm = uplink_resampler.process(&frame);
@@ -859,14 +870,14 @@ pub async fn run_live_voice(
                     }
                 }
                 if conversation.goodbye_called_off() {
-                    held = None;
+                    held.clear();
                 }
-                if let Some(text) = conversation.take_speech() {
+                if conversation.goodbye_retracted() {
+                    held.retain(|item| !item.goodbye);
+                }
+                if let Some(item) = conversation.take_speech_item() {
                     held_since = Instant::now();
-                    held = Some(match held.take() {
-                        Some(earlier) => format!("{earlier} {text}"),
-                        None => text,
-                    });
+                    held.push(item);
                 }
                 if let Some(turn) = caller_turn.finished(caller_voiced_at, Instant::now()) {
                     let now = Instant::now();
@@ -892,7 +903,7 @@ pub async fn run_live_voice(
                     || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
                 // Not every service says at once that the caller starts. While a goodbye waits and the line is quiet,
                 // the phone's own ear does.
-                let over_goodbye = held.is_some()
+                let over_goodbye = !held.is_empty()
                     && conversation.farewell_queued()
                     && !response_active
                     && outbound.is_empty()
@@ -904,15 +915,17 @@ pub async fn run_live_voice(
                 let muted = conversation.is_muted();
                 if muted || response_active || !outbound.is_empty() || caller_speaking {
                     line_quiet_since = Instant::now();
-                } else if line_quiet_since.elapsed() >= pause && !conversation.caller_first() {
-                    if let Some(text) = held.take() {
-                        let guidance = DuplexGuidance::new(text).with_speak_now(true);
-                        if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
-                            break Some(error);
-                        }
-                        // The voice owns the turn from the guidance until its reply has played.
-                        response_active = true;
+                } else if line_quiet_since.elapsed() >= pause
+                    && !conversation.caller_first()
+                    && !held.is_empty()
+                {
+                    let guidance = DuplexGuidance::new(join_held(&held)).with_speak_now(true);
+                    if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
+                        break Some(error);
                     }
+                    held.clear();
+                    // The voice owns the turn from the guidance until its reply has played.
+                    response_active = true;
                 }
                 if !outbound.is_empty() {
                     if !write_due_playback(
@@ -941,8 +954,16 @@ pub async fn run_live_voice(
                     conversation.time(|timer| timer.reply_finished());
                 }
                 let talks = !waits && (response_active || !outbound.is_empty());
-                conversation.set_speaking(talks || held.is_some(), None);
+                conversation.set_speaking(talks || !held.is_empty(), None);
                 conversation.set_voice_replying(response_active);
+                #[cfg(test)]
+                conversation.set_farewell_wait_state(
+                    !held.is_empty() && conversation.farewell_queued(),
+                    !held.is_empty()
+                        && conversation.farewell_queued()
+                        && !response_active
+                        && outbound.is_empty(),
+                );
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
@@ -1057,7 +1078,7 @@ pub async fn run_live_voice(
                             caller_turn_open = true;
                             caller_turn.caller_started();
                             conversation.time(|timer| timer.caller_started());
-                            conversation.set_speaking(talks || held.is_some(), Some(true));
+                            conversation.set_speaking(talks || !held.is_empty(), Some(true));
                         }
                         DuplexMark::CallerSpeechStopped => {
                             caller_turn_open = false;
@@ -1066,7 +1087,7 @@ pub async fn run_live_voice(
                             } else {
                                 conversation.time(|timer| timer.endpoint(now));
                             }
-                            conversation.set_speaking(talks || held.is_some(), Some(false));
+                            conversation.set_speaking(talks || !held.is_empty(), Some(false));
                         }
                         DuplexMark::CallerWords => {
                             // The service also understands a caller too quiet for the loudness check above.
@@ -1079,7 +1100,7 @@ pub async fn run_live_voice(
                         DuplexMark::ResponseStarted => {
                             // An answer means the caller's turn is over, also for a service that never marks its end.
                             caller_turn_open = false;
-                            conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(false));
+                            conversation.set_speaking(response_active || !outbound.is_empty() || !held.is_empty(), Some(false));
                             response_active = true;
                             reply.started(outbound.len());
                             conversation.voice_reply_began();
