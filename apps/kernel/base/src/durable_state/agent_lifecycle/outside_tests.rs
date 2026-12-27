@@ -251,6 +251,101 @@ fn outside_restart_ends_home_only_and_session_end_removes_only_its_targets() {
 }
 
 #[test]
+fn outside_retention_keeps_unread_questions_through_overflow() {
+    let f = Fixture::new();
+    subscribe(&f, "grant", true, vec![target("x", None)]);
+    let mut first = event("x", "x1");
+    first.refs.interaction_id = Some("decision".into());
+    first.value = OutsideEventValue::Interaction {
+        state: EventInteractionState::Pending,
+        pointer: None,
+        question: Some(Box::new(EventQuestion {
+            title: None,
+            message: "Which folder should I use?".into(),
+            choices: vec![],
+            text_reply: None,
+            expires_at_ms: None,
+            default_on_timeout: None,
+        })),
+        resolution: None,
+        shown_in: None,
+    };
+    publish(&f, "question", first);
+    for n in 0..8 {
+        publish(&f, &n.to_string(), event("x", "x1"));
+    }
+    f.store
+        .outside_mutate(Mutation::Bound {
+            id: "grant".into(),
+            limit: 4,
+        })
+        .unwrap();
+    let batch = list(&f, "grant");
+    assert!(matches!(
+        &batch.events[0].value,
+        OutsideEventValue::Interaction { question: Some(q), .. }
+            if q.message == "Which folder should I use?"
+    ));
+    assert!(matches!(
+        batch.events[1].value,
+        OutsideEventValue::Gap {
+            dropped: 5,
+            from: 2,
+            to: 6,
+            ..
+        }
+    ));
+    assert_eq!(batch.events.len(), 5);
+    assert!(batch.events.windows(2).all(|p| p[0].cursor < p[1].cursor));
+    let mut resolved = event("x", "x1");
+    resolved.refs.interaction_id = Some("decision".into());
+    resolved.value = OutsideEventValue::Interaction {
+        state: EventInteractionState::Resolved,
+        pointer: None,
+        question: None,
+        resolution: Some(EventResolution {
+            via: EventResolutionVia::Terminal,
+            choice_id: Some("selected".into()),
+        }),
+        shown_in: None,
+    };
+    publish(&f, "answer", resolved);
+    for n in 8..16 {
+        publish(&f, &n.to_string(), event("x", "x1"));
+    }
+    f.store
+        .outside_mutate(Mutation::Bound {
+            id: "grant".into(),
+            limit: 4,
+        })
+        .unwrap();
+    let after = list(&f, "grant");
+    assert_eq!(after.events[0], batch.events[0]);
+    assert!(matches!(&after.events[1].value,
+        OutsideEventValue::Interaction { resolution: Some(r), .. }
+            if r.choice_id.as_deref() == Some("selected")));
+    f.store
+        .outside_mutate(Mutation::Ack {
+            id: "grant".into(),
+            cursor: after.next_cursor,
+        })
+        .unwrap();
+    assert!(list(&f, "grant").events.is_empty());
+    let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+    let mut statement = db.prepare(
+        "SELECT payload FROM agent_outside_interaction_history WHERE subscription_id='grant' ORDER BY sequence"
+    ).unwrap();
+    let history = statement
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[0].contains("Which folder should I use?"));
+    assert!(history[1].contains("selected"));
+}
+
+#[test]
 fn outside_retention_returns_an_expired_cursor_and_an_ordered_gap() {
     let f = Fixture::new();
     subscribe(&f, "grant", true, vec![target("x", None)]);

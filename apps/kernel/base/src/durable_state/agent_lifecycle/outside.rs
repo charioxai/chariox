@@ -41,6 +41,12 @@ pub use producers::{publish_deadline, publish_task};
 pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     inbox_limit()?;
     outside_now_ms()?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_outside_interaction_history(
+            sequence INTEGER PRIMARY KEY, subscription_id TEXT NOT NULL, payload TEXT NOT NULL
+         );",
+    )
+    .map_err(sql)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS agent_outside_subscriptions(id TEXT PRIMARY KEY,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS agent_outside_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),kernel TEXT NOT NULL,machine TEXT NOT NULL); CREATE INDEX IF NOT EXISTS agent_inbox_notification_deadline ON agent_inbox(json_extract(payload,'$.value.deadline_ms')) WHERE room_id='' AND json_extract(payload,'$.type')='notification';").map_err(sql)
 }
 pub fn read(db: &Connection, id: &str) -> Result<Option<Part>, DaemonError> {
@@ -99,12 +105,35 @@ fn append(
         subscription_id: part.id.clone(),
     };
     let (room, agent) = recipient.address();
-    let inserted = tx.execute("INSERT OR IGNORE INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,?2,?3,?4,?5)", params![room, agent, event.kernel, occurrence, stored_event(event)?]).map_err(sql)?;
+    // The inbox sequence is also the reference to a decision in history. An
+    // acknowledgement retires only the reference. Never store unprojected text.
+    let payload = stored_event(event)?;
+    let decision = matches!(event.value, OutsideEventValue::Interaction { .. });
+    let row = if decision {
+        r#"{"type":"interaction"}"#
+    } else {
+        &payload
+    };
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload)
+         VALUES(?1,?2,?3,?4,?5)",
+            params![room, agent, event.kernel, occurrence, row],
+        )
+        .map_err(sql)?;
     if inserted > 0 {
-        part.latest = tx
-            .last_insert_rowid()
+        let sequence = tx.last_insert_rowid();
+        part.latest = sequence
             .try_into()
             .map_err(|_| error("invalid inbox sequence"))?;
+        if decision {
+            tx.execute(
+                "INSERT INTO agent_outside_interaction_history(sequence,subscription_id,payload)
+                 VALUES(?1,?2,?3)",
+                params![sequence, agent, payload],
+            )
+            .map_err(sql)?;
+        }
     }
     Ok(())
 }
@@ -689,7 +718,15 @@ impl DurableKernelStateStore {
                 "cursor is ahead of the inbox; use the cursor returned by list",
             ));
         }
-        let mut q = snapshot.prepare("SELECT sequence,payload FROM agent_inbox WHERE room_id='' AND agent_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3").map_err(sql)?;
+        let mut q = snapshot
+            .prepare(
+                "SELECT i.sequence,coalesce(h.payload,i.payload)
+             FROM agent_inbox i LEFT JOIN agent_outside_interaction_history h
+               ON h.sequence=i.sequence AND h.subscription_id=i.agent_id
+             WHERE i.room_id='' AND i.agent_id=?1 AND i.sequence>?2
+             ORDER BY i.sequence LIMIT ?3",
+            )
+            .map_err(sql)?;
         let rows = q
             .query_map(
                 params![id, sql_integer(after)?, limit.clamp(1, 1000) as i64],

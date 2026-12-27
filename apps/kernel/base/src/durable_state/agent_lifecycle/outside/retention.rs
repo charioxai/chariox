@@ -22,7 +22,8 @@ pub fn bound(tx: &Transaction<'_>, part: &mut Part, limit: usize) -> Result<(), 
     }
     let count: i64 = tx
         .query_row(
-            "SELECT count(*) FROM agent_inbox WHERE room_id='' AND agent_id=?1",
+            "SELECT count(*) FROM agent_inbox WHERE room_id='' AND agent_id=?1
+             AND json_extract(payload,'$.type') IS NOT 'interaction'",
             [&part.id],
             |row| row.get(0),
         )
@@ -40,7 +41,13 @@ pub fn bound(tx: &Transaction<'_>, part: &mut Part, limit: usize) -> Result<(), 
     let target = limit - limit / 16;
     let mut drop_count = count - target + 1;
     let (groups, last, health_floor, retained) = loop {
-        let mut query=tx.prepare("SELECT sequence,payload FROM agent_inbox WHERE room_id='' AND agent_id=?1 ORDER BY sequence LIMIT ?2").map_err(sql)?;
+        let mut query = tx
+            .prepare(
+                "SELECT sequence,payload FROM agent_inbox WHERE room_id='' AND agent_id=?1
+             AND json_extract(payload,'$.type') IS NOT 'interaction'
+             ORDER BY sequence LIMIT ?2",
+            )
+            .map_err(sql)?;
         let rows = query
             .query_map(params![part.id, drop_count as i64], |row| {
                 Ok((cursor_from_row(row)?, row.get::<_, String>(1)?))
@@ -113,7 +120,8 @@ pub fn bound(tx: &Transaction<'_>, part: &mut Part, limit: usize) -> Result<(), 
         drop_count = (drop_count + retained - target).min(count);
     };
     tx.execute(
-        "DELETE FROM agent_inbox WHERE room_id='' AND agent_id=?1 AND sequence<=?2",
+        "DELETE FROM agent_inbox WHERE room_id='' AND agent_id=?1 AND sequence<=?2
+         AND json_extract(payload,'$.type') IS NOT 'interaction'",
         params![part.id, sql_integer(last)?],
     )
     .map_err(sql)?;
@@ -141,6 +149,18 @@ pub fn bound(tx: &Transaction<'_>, part: &mut Part, limit: usize) -> Result<(), 
         // A gap occupies the source's last removed sequence, before every retained event.
         tx.execute("INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,'',?2,?3,?4,?5)",params![sql_integer(group.sequence)?,part.id,event.kernel,format!("gap-{}",group.sequence),stored_event(&event)?]).map_err(sql)?;
     }
+    // An earlier question must still be reachable after later status events
+    // turn into a gap, including when a reader resumes from the oldest cursor.
+    let first_decision = tx
+        .query_row(
+            "SELECT sequence FROM agent_inbox WHERE room_id='' AND agent_id=?1
+             AND json_extract(payload,'$.type')='interaction' ORDER BY sequence LIMIT 1",
+            [&part.id],
+            cursor_from_row,
+        )
+        .optional()
+        .map_err(sql)?;
+    let floor = first_decision.map_or(floor, |first| floor.min(first.saturating_sub(1)));
     part.floor = part.floor.max(floor);
     part.counted = Some(CountedInbox {
         at: part.latest,
@@ -150,8 +170,8 @@ pub fn bound(tx: &Transaction<'_>, part: &mut Part, limit: usize) -> Result<(), 
 }
 
 /// Unread notifications are dropped 7 days after their occurrence (their deadline), and the
-/// holder is told once, with a gap, how many it lost. Decision cards and the rest of the
-/// stream keep the count bound alone.
+/// holder is told once, with a gap, how many it lost. Decision references stay until
+/// acknowledgement and do not count toward the transient inbox limit.
 pub fn expire_notifications(tx: &Transaction<'_>, now_ms: u64) -> Result<(), DaemonError> {
     let expired: Vec<(String, u64)> = tx
         .prepare("SELECT agent_id,sequence FROM agent_inbox INDEXED BY agent_inbox_notification_deadline WHERE room_id='' AND json_extract(payload,'$.type')='notification' AND json_extract(payload,'$.value.deadline_ms')<=?1 ORDER BY agent_id,sequence")

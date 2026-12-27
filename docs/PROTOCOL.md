@@ -7243,7 +7243,10 @@ such entry (see Failed requests).
 Every source kernel filters its own durable part. The gateway commits imported
 records and each source cursor together before acknowledging that source. Target
 restart and relay loss preserve parts and cursors. Pending inboxes retain at most
-100,000 records, replacing removed ranges with explicit per-kernel gaps. Source
+100,000 transient records, replacing removed ranges with explicit per-kernel gaps.
+Interaction events use the inbox sequence to reference the subscription's durable
+decision history. Gaps never replace a decision. Acknowledgement removes the
+delivery reference and leaves the projected question and resolution in history. Source
 acknowledgements update bounded forwarding counters in the subscription metadata;
 those counters contain subject identifiers and counts only.
 
