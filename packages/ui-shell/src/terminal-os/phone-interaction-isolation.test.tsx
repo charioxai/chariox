@@ -7879,10 +7879,14 @@ test("1394 Wave 82: PromptFailures, SettingRefusal, ProjectWindow, ResponsibleSe
   assert.equal((responsibleMod.ResponsibleSection as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ResponsibleSection must be memoized")
   assert.equal((nodeSettingsMod.NodeSettings as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "NodeSettings must be memoized")
 
-  // Verify useAgentSettings subscribes selectively to configurationChanges rather than via useStore.
+  // Verify useAgentSettings delegates configuration polling to useAgentConfiguration,
+  // which subscribes selectively to configurationChanges rather than via useStore.
   const agentSettingsSrc = readFileSync(new URL("../../src/terminal-os/agent-settings.tsx", import.meta.url), "utf8")
+  const agentConfigSrc = readFileSync(new URL("../../src/terminal-os/data/use-agent-configuration.ts", import.meta.url), "utf8")
   assert.doesNotMatch(agentSettingsSrc, /useStore\(navigator\.prompts\.configurationChanges\)/)
-  assert.match(agentSettingsSrc, /navigator\.prompts\.configurationChanges\.subscribe/)
+  assert.match(agentSettingsSrc, /useAgentConfiguration\(navigator, agent, enabled, given\)/)
+  assert.doesNotMatch(agentConfigSrc, /useStore\(navigator\.prompts\.configurationChanges\)/)
+  assert.match(agentConfigSrc, /navigator\.prompts\.configurationChanges\.subscribe/)
 
   const kernelListeners = new Set<() => void>()
   const roomListeners = new Set<() => void>()
