@@ -610,11 +610,9 @@ impl KernelRuntimeState {
             return BTreeSet::new();
         };
         let unlinked =
-            match crate::transport::relay_discovery::authorization::routing_directory(&profile)
-                .await
+            match crate::transport::relay_discovery::authorization::revoked_kernels(&profile).await
             {
-                Ok(Some(directory)) => directory.revoked,
-                Ok(None) => return BTreeSet::new(),
+                Ok(revoked) => revoked,
                 Err(error) => {
                     if !matches!(error, DaemonError::CloudDiscoveryLimited { .. }) {
                         tracing::warn!(%error, "kernel directory unreadable; peer follows kept");

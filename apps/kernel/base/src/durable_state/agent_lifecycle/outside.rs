@@ -190,6 +190,9 @@ fn end(tx: &Transaction<'_>, part: &mut Part, reason: &str) -> Result<(), Daemon
 
 pub fn apply(tx: &Transaction<'_>, mutation: Mutation) -> Result<Outcome, DaemonError> {
     match mutation {
+        Mutation::KernelGone { id, kernel } => {
+            health::gone(tx, &id, &kernel)?;
+        }
         Mutation::KernelHealth {
             id,
             kernel,

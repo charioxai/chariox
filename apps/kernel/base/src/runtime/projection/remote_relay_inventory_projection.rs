@@ -99,6 +99,29 @@ impl RemoteRelayInventoryProjectionStore {
         }
     }
 
+    /// Only a new sighting of the missing peer interrupts a retry delay.
+    /// A refresh listing the same offline machines must not restart every pump.
+    pub async fn wait_for_reappearance(&self, kernel: &str, mut sequence: u64, mut online: bool) {
+        loop {
+            self.wait_for_change_after(sequence).await;
+            sequence = self.change_sequence();
+            let now = self.kernel_online(kernel);
+            if now && !online {
+                return;
+            }
+            online = now;
+        }
+    }
+
+    pub fn kernel_online(&self, kernel: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remote_kernels
+            .iter()
+            .any(|k| k.kernel_id == kernel)
+    }
+
     fn notify_inventory_changed(&self) {
         self.change_sequence.fetch_add(1, Ordering::SeqCst);
         self.notify.notify_waiters();
@@ -196,6 +219,31 @@ impl RemoteRelayInventoryProjectionStore {
             .filter(|machine| reads.iter().all(|linked| !linked.contains(*machine)))
             .cloned()
             .collect()
+    }
+
+    /// A durable follow can outlive a sign-in. Require two complete reads of the
+    /// active directory including this kernel, and a current published answer.
+    pub fn confirms_unlink(&self, directory: &str, local: &str, peer: &str) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.directory.as_deref() == Some(directory)
+            && state
+                .fresh_linked_kernels
+                .as_ref()
+                .is_some_and(|ids| ids.contains(local) && !ids.contains(peer))
+            && !state.remote_kernels.iter().any(|k| k.kernel_id == peer)
+            && state.machine_directory_reads.len() == 2
+            && state
+                .machine_directory_reads
+                .iter()
+                .all(|(dir, machines)| dir == directory && machines.is_some())
+            && state.directory_reads.len() == 2
+            && state
+                .directory_reads
+                .iter()
+                .all(|ids| ids.contains(local) && !ids.contains(peer))
     }
 
     /// Whether two reads of the directory exist, so a kernel can be told gone.
@@ -602,6 +650,52 @@ mod tests {
 
     // A kernel is gone for good only once two consecutive reads of the owner's directory
     // omit it; one miss, or an offline kernel the directory still links, is not.
+    #[test]
+    fn only_two_complete_current_reads_of_the_same_account_prove_a_follow_is_gone() {
+        let inventory = RemoteRelayInventoryProjectionStore::default();
+        let read = |dir: &str, ids: &[&str], complete: bool| {
+            let linked = kernels(ids);
+            inventory.record_directory_read(linked.clone());
+            inventory.record_directory_machines(dir, complete.then(|| kernels(&["m"])));
+            inventory.publish_live(
+                inventory.begin_live_pass(),
+                crate::local::RemoteMachineInventory {
+                    directory: Some(dir.into()),
+                    ..Default::default()
+                },
+                Vec::new(),
+                Some(linked),
+            );
+        };
+        let gone = || inventory.confirms_unlink("a", "local", "peer");
+        assert!(!gone(), "no answer");
+        read("a", &[], true);
+        read("a", &["local"], true);
+        assert!(!gone(), "empty list");
+        read("a", &["local"], false);
+        assert!(!gone(), "partial list");
+        read("b", &["local"], true);
+        read("a", &["local"], true);
+        assert!(!gone(), "changed account");
+        read("a", &["peer", "local"], true);
+        read("a", &["local"], true);
+        assert!(!gone(), "only one absence");
+        read("a", &["local", "offline"], true);
+        assert!(gone());
+        assert!(!inventory.confirms_unlink("a", "local", "offline"));
+        assert!(!inventory.confirms_unlink("b", "local", "peer"));
+        inventory.publish_live(
+            inventory.begin_live_pass(),
+            crate::local::RemoteMachineInventory {
+                directory: Some("a".into()),
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+        );
+        assert!(!gone(), "cached answer cannot confirm absence");
+    }
+
     #[test]
     fn a_kernel_is_gone_after_two_directory_reads_without_it() {
         let projection = RemoteRelayInventoryProjectionStore::default();

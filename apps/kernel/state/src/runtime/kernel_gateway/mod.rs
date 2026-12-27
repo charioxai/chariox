@@ -361,7 +361,28 @@ impl KernelGateway {
                 retryable,
             });
         }
-        let kernel = self.resolve(target).await?;
+        // A running event pump already knows the exact target id. Its link answers
+        // four times a second. Only discovery of a new link needs a directory renewal.
+        let connected = if matches!(request, LocalDaemonRequest::ListEvents(_))
+            && !self.is_self_hosted()
+            && self.job_targets.get(target).is_none()
+        {
+            let links = self.links.lock().await;
+            links
+                .get(target)
+                .filter(|link| link.usable())
+                .and_then(|link| {
+                    self.directory
+                        .live_id(target)
+                        .filter(|kernel| link.has_target_key(&kernel.public_key))
+                })
+        } else {
+            None
+        };
+        let kernel = match connected {
+            Some(kernel) => kernel,
+            None => self.resolve(target).await?,
+        };
         if let Some(expected) = expected {
             validate_machine_target(expected, &kernel)?;
         }

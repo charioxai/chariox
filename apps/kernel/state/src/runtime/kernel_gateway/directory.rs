@@ -162,6 +162,13 @@ impl Directory {
         })
     }
 
+    pub(super) fn live_id(&self, id: &str) -> Option<RelayKernelPresence> {
+        self.source
+            .kernels()
+            .into_iter()
+            .find(|k| k.kernel_id == id)
+    }
+
     /// The one kernel `name` means, live or not; unknown and ambiguous are errors.
     fn lookup_known(&self, name: &str) -> Result<RelayKernelPresence, GatewayError> {
         let seen = self.seen.lock().expect("directory poisoned");
