@@ -176,9 +176,10 @@ const STORE_CSS = `
 .store-window[data-compact="true"] .store-grid {
   grid-template-columns: minmax(0, 1fr);
 }
+/* contain-intrinsic-size sets the content box; .store-card adds 3 * --density-gap vertical padding + 2px border around the 48px icon. */
 .store-window[data-compact="true"] .store-card {
   content-visibility: auto;
-  contain-intrinsic-size: auto calc(var(--px) * 76);
+  contain-intrinsic-size: auto calc(var(--px) * 48);
   contain: layout style;
 }
 .store-card {
