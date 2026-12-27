@@ -148,8 +148,7 @@ impl AppControlService {
             &store.path().with_extension("client-app-view-handoff.db"),
             Some(handoff_notifier),
         )
-        .with_vault_views(views.clone(), user_views.clone(), client_view_vault.clone())
-        .with_chariox_publishers(super::builtin_apps::chariox_publisher_keys());
+        .with_vault_views(views.clone(), user_views.clone(), client_view_vault.clone());
         let confirmation_inputs = super::app_tcp::fence::AppConfirmationInputStore::default();
         let oauth_flows = super::app_oauth::AppOAuthFlowRegistry::default();
         let folder_grants = super::app_folder_grants::AppFolderGrantsControl::new(
@@ -158,11 +157,15 @@ impl AppControlService {
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        let worker_publisher = AppWorkerPublisher::new(workers.clone(), event_pump.clone())
+            .with_handoff(client_views.handoff_handle());
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        let committed_requests = worker_publisher.committed_requests_handle();
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let lifecycle = super::app_lifecycle::AppLifecycleService::new(
             store.clone(),
             admission.clone(),
-            AppWorkerPublisher::new(workers.clone(), event_pump.clone())
-                .with_handoff(client_views.handoff_handle()),
+            worker_publisher,
             folder_grants.clone(),
         );
         let preparation = super::app_package_preparation::AppPackagePreparation::new(
@@ -172,12 +175,13 @@ impl AppControlService {
             kernel_id,
         );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        let installs = super::app_install_control::AppInstallControl::new(
+        let installs = super::app_install_control::AppInstallControl::new_with_committed_requests(
             store.clone(),
             preparation.clone(),
             admission.clone(),
             lifecycle.clone(),
             client_views.handoff_handle(),
+            committed_requests,
         );
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),
@@ -759,6 +763,10 @@ impl chariox_kernel_base::app::upper_services::AppControlPort for AppControlServ
             let _ = (old, new);
             Ok(())
         }
+    }
+
+    fn pause_folder_grant_revocation(&self) -> Box<dyn Send + Sync> {
+        Box::new(self.folder_grants.pause_revocation_for_enrollment())
     }
 
     fn app_extension_tools_for_agent(

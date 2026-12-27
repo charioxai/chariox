@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::runtime::bounded_process::{BoundedCommandExt as _, Work};
 use std::path::{Path, PathBuf};
 
@@ -18,6 +20,7 @@ const CHARIOX_STATE_DIRECTORY_NAMES: &[&str] = &[
     "sessions",
     "daemon",
     "machine",
+    "visitors",
 ];
 const PROTECTED_DIRECTORY_ENV_NAMES: &[&str] = &[
     "CHARIOX_CAPABILITY_ISOLATION_ROOT",

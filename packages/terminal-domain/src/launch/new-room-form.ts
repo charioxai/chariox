@@ -6,8 +6,8 @@
 import type { KernelLaunch } from "../navigator/launch-store.js"
 import type { KernelId } from "../platform/kernel-link.js"
 import type { Collaborator, CollaborationLevel } from "../control-plane/control-plane.js"
-import { FREE_OPENCODE_ACCOUNT_LABEL, isFreeOpenCodeModel, providerAccountOptionLabel, providerAccountProfilesForProvider, signedOutAccountWarning, type ProviderAccountProfile } from "./account-options.js"
-import { catalogModelNamedBy, catalogModelOptions, formatBackendProviderLabel, isAlternateBackendProvider, modelIdForBackend, modelOptionServiceLabel, modelVariants, providerCatalogBackendOptions, providerHostsThirdPartyModels, recognizedBackendProviderId, selectConfiguredModel, selectConfiguredVariant, type BackendProviderId } from "./provider-catalog.js"
+import { FREE_OPENCODE_ACCOUNT_LABEL, isFreeOpenCodeModel, providerAccountFamily, providerAccountOptionLabel, providerAccountProfilesForProvider, signedOutAccountWarning, type ProviderAccountProfile } from "./account-options.js"
+import { catalogModelNamedBy, catalogModelOptions, formatBackendProviderLabel, isAlternateBackendProvider, modelIdForBackend, modelOptionServiceLabel, modelVariants, providerCatalogBackendOptions, providerHostsThirdPartyModels, recognizedBackendProviderId, selectConfiguredModel, selectConfiguredVariant, type BackendProviderId, type ProviderCatalog } from "./provider-catalog.js"
 import { launchCatalogScopeKey, type LaunchWorktree } from "./launch-data.js"
 
 export type RoomMode = "build" | "plan"
@@ -92,9 +92,13 @@ export type NewRoomCreate =
   | { readonly ready: true; readonly options: NewRoomOptions; readonly projectName: string | null }
   | { readonly ready: false; readonly reason: string }
 
+export type NewRoomUnreadyAction = "accounts"
+
 export interface NewRoomForm {
   readonly rows: readonly NewRoomRow[]
   readonly create: NewRoomCreate
+  /** Action that resolves the current create blocker, when one exists. */
+  readonly createAction?: NewRoomUnreadyAction
 }
 
 export interface NewRoomFormInput {
@@ -129,6 +133,21 @@ function worktreeLabel(worktree: LaunchWorktree): string {
   return worktree.label?.trim() || `${baseName(worktree.path)} / ${worktree.branch?.trim() || "detached"}`
 }
 
+function freeOpenCodeProviderOption(
+  catalog: ProviderCatalog | null,
+  defaultProviderOptions: readonly BackendProviderId[],
+  accounts: readonly ProviderAccountProfile[] | null | undefined,
+): BackendProviderId | undefined {
+  if (!catalog || !accounts) return undefined
+  return defaultProviderOptions.find(option => {
+    if (providerAccountFamily(option) !== "opencode") return false
+    const optionProfiles = providerAccountProfilesForProvider(option, accounts)
+    const selectedProfile = optionProfiles.find(profile => profile.is_default) ?? optionProfiles[0]
+    if (selectedProfile && selectedProfile.auth_state !== "not_configured" && selectedProfile.auth_state !== "authenticated") return false
+    return catalogModelOptions(catalog, option).some(candidate => isFreeOpenCodeModel(candidate.id))
+  })
+}
+
 export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
   const { launch, picks } = input
   const catalog = launch.catalog?.catalog ?? null
@@ -140,6 +159,7 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
   const standardProviderOptions = providerOptions.filter(option => !isAlternateBackendProvider(option))
   const defaultProviderOptions = standardProviderOptions.length > 0 ? standardProviderOptions : providerOptions
   const signedIn = accounts ? defaultProviderOptions.find(option => accounts.some(profile => profile.auth_state === "authenticated" && providerAccountProfilesForProvider(option, [profile]).length > 0)) : undefined
+  const freeOpenCode = signedIn === undefined ? freeOpenCodeProviderOption(catalog, defaultProviderOptions, accounts) : undefined
   const pickedKnownProvider = Boolean(picks.provider && providerOptions.includes(picks.provider as BackendProviderId))
   const knownProvider = catalog !== null && (
     defaults !== null
@@ -149,7 +169,7 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
   const provider: BackendProviderId | null = !knownProvider ? null
     : picks.provider && providerOptions.includes(picks.provider as BackendProviderId) ? picks.provider as BackendProviderId
     : configuredProvider ? (providerOptions.includes(configuredProvider) ? configuredProvider : defaultProviderOptions[0] ?? null)
-    : signedIn ?? defaultProviderOptions[0] ?? null
+    : signedIn ?? freeOpenCode ?? defaultProviderOptions[0] ?? null
   // No one chose this provider and none in the reply is signed in: its account must not be a signed-out one (tracker#387).
   const fallbackProvider = provider !== null && provider !== picks.provider && provider !== configuredProvider && signedIn === undefined
 
@@ -162,7 +182,11 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
   const modelCatalog = accountCatalog ?? (picks.account && !profiles.find(profile => profile.profile_id === account)?.is_default ? null : catalog)
   const models = provider ? catalogModelOptions(modelCatalog, provider) : []
   const configuredModel = picks.model ?? (provider === configuredProvider ? defaults?.model ?? "" : "")
-  const model = provider === null ? null : selectConfiguredModel(modelCatalog, configuredModel, provider) ?? models[0] ?? null
+  const configuredOrDefaultModel = provider === null ? null : selectConfiguredModel(modelCatalog, configuredModel, provider)
+  const model = provider === null ? null
+    : freeOpenCode && provider === freeOpenCode && !picks.model && !configuredModel && (!configuredOrDefaultModel || !isFreeOpenCodeModel(configuredOrDefaultModel.id))
+      ? models.find(candidate => isFreeOpenCodeModel(candidate.id)) ?? configuredOrDefaultModel ?? models[0] ?? null
+    : configuredOrDefaultModel ?? models[0] ?? null
   const variants = modelVariants(model)
   const variant = model === null ? null : selectConfiguredVariant(model, picks.variant ?? (provider === configuredProvider ? defaults?.effort ?? "" : ""))
   const availableServiceTiers = model?.serviceTiers ?? []
@@ -263,22 +287,23 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
     text("collaborations", "Collaborations", String(picks.collaborators?.length ?? 0)),
   ]
 
-  const reason = ((): string | null => {
-    if (catalog === null || (!knownProvider && defaults === null) || launch.projects === null) return `Connecting to ${input.kernelName}…`
-    if (project === "new" && !projectName) return "Name the new Project"
-    if (!sliceOptions.some(option => option.value === slice)) return "Choose an available slice"
-    if (provider === null) return "No provider is signed in on this machine"
-    if (accounts !== null && profiles.length === 0 && !freeOpenCodeNoAccount) return `${formatBackendProviderLabel(provider)} has no account on this machine. Sign in to it there first`
-    if (modelCatalog === null) return provider && account ? launch.accountCatalogProblems?.[launchCatalogScopeKey({ provider, account })] ?? "Reading this account’s models…" : "Reading this account’s models…"
-    if (model === null) return `${formatBackendProviderLabel(provider)} offers no model on this machine`
+  const blocker = ((): { readonly reason: string; readonly action?: NewRoomUnreadyAction } | null => {
+    if (catalog === null || (!knownProvider && defaults === null) || launch.projects === null) return { reason: `Connecting to ${input.kernelName}…` }
+    if (project === "new" && !projectName) return { reason: "Name the new Project" }
+    if (!sliceOptions.some(option => option.value === slice)) return { reason: "Choose an available slice" }
+    if (provider === null) return { reason: "No provider is signed in on this machine", action: "accounts" }
+    if (accounts !== null && profiles.length === 0 && !freeOpenCodeNoAccount) return { reason: `${formatBackendProviderLabel(provider)} has no account on this machine. Sign in to it there first`, action: "accounts" }
+    if (modelCatalog === null) return { reason: provider && account ? launch.accountCatalogProblems?.[launchCatalogScopeKey({ provider, account })] ?? "Reading this account’s models…" : "Reading this account’s models…" }
+    if (model === null) return { reason: `${formatBackendProviderLabel(provider)} offers no model on this machine` }
     if (fallbackProvider && accounts !== null && account !== null && picks.account === undefined) {
       const signedOut = signedOutAccountWarning(provider, accounts, account, model.id)
-      if (signedOut) return signedOut
+      if (signedOut) return { reason: signedOut, action: "accounts" }
     }
-    if (!workspaceId || !worktree) return "This machine has no workspace ready for a new Room"
-    if (account === null) return `Connecting to ${input.kernelName}…`
+    if (!workspaceId || !worktree) return { reason: "This machine has no workspace ready for a new Room" }
+    if (account === null) return { reason: `Connecting to ${input.kernelName}…` }
     return null
   })()
+  const reason = blocker?.reason ?? null
   const create: NewRoomCreate = reason !== null || provider === null || model === null || account === null || variant === null || workspaceId === null || worktree === null
     ? { ready: false, reason: reason ?? `Connecting to ${input.kernelName}…` }
     : {
@@ -297,5 +322,5 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
           ...(followsKernelDefault ? { followsKernelDefault: true as const } : {}),
         },
       }
-  return { rows, create }
+  return blocker?.action ? { rows, create, createAction: blocker.action } : { rows, create }
 }

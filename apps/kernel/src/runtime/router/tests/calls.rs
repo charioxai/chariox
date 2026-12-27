@@ -221,6 +221,7 @@ fn tap(harness: &LocalRouterTestHarness, scope: &str, card: &RuntimeInteraction,
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             client("phone"),
         )
@@ -431,7 +432,7 @@ fn row_1801_without_a_call_agent_the_ringing_card_says_so_and_names_the_setting(
     );
     // The locked screen says no more than that the agent cannot answer.
     let LocalDaemonResponse::PersonInbox { cards, .. } =
-        crate::runtime::person_inbox::locked_incoming_call_inbox_response(
+        crate::runtime::person_inbox::locked_call_inbox_response(
             &harness.runtime_state(),
             &client("phone"),
         )
@@ -817,6 +818,7 @@ fn ringing_card_info_log_traces_the_winning_choice_and_external_closures_without
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             });
             let mut caller = client("private-client-id");
             if action == "decline" {
@@ -938,8 +940,8 @@ fn row_1546_the_first_drawn_ringing_screen_of_each_call_is_logged_once_with_its_
 #[test]
 fn row_1546_the_ring_program_is_told_once_which_call_has_its_screen_drawn() {
     crate::test_support::isolated_env_test!();
-    // A socket's path must stay short; the isolated test folder's is not.
-    let session = tempfile::tempdir_in("/tmp").unwrap();
+    // A socket's path must stay short under sun_path even when TMPDIR or the isolated test folder is long.
+    let session = crate::test_support::TestSocketDirectory::new();
     std::env::set_var("XDG_RUNTIME_DIR", session.path());
     let harness = LocalRouterTestHarness::new();
     let state = harness.runtime_state();
@@ -1055,6 +1057,7 @@ fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_a
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             client("phone"),
         )
@@ -1582,6 +1585,7 @@ fn row_1289_ringing_card_decline_failure_reraises_card_with_guidance_instead_of_
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             client("phone"),
         )
@@ -1616,6 +1620,7 @@ fn row_1289_ringing_card_decline_failure_reraises_card_with_guidance_instead_of_
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             client("phone"),
         )
@@ -1841,4 +1846,97 @@ fn row_1802_the_person_deletes_an_ended_call_and_not_one_that_still_rings() {
     assert!(calls.is_empty(), "{calls:?}");
     let unknown = delete("phone", "call-unknown").unwrap_err().to_string();
     assert!(unknown.contains("There is no such call."), "{unknown}");
+}
+
+#[test]
+fn row_2094_caller_hangup_during_slow_card_answer_closes_call_without_another_modem_signal() {
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let (modem, bridge) = state.calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let (modem_call, scope, card) = ring(&harness, ANNA);
+    let call_id = open_calls(&harness).remove(0).call_id;
+    modem.delay_accepts(Duration::from_millis(250));
+
+    tap(&harness, &scope, &card, "answer");
+    wait_until(&harness, "modem accepted the answer", || {
+        modem.accept_history().len() == 1
+    });
+    // Caller hangs up while the answer is still finishing (`tracked.acting == true`). The
+    // modem signal during the action skips the call, and no second signal follows.
+    modem.remote_hangup("0", &modem_call).unwrap();
+    signal(&harness, ModemSignal::Calls);
+    assert!(
+        !state.calls().has_held_back(),
+        "no second ringing call was held back"
+    );
+    assert!(
+        state.calls().needs_reconcile(),
+        "skipped acting call must flag reconcile needed"
+    );
+
+    wait_until(&harness, "call closed after slow card answer", || {
+        open_calls(&harness).is_empty()
+    });
+    settle(&harness);
+    assert!(
+        ended_calls(&harness, CallEndReason::RemoteEnded)
+            .iter()
+            .any(|call| call.call_id == call_id),
+        "history must record RemoteEnded"
+    );
+    assert_eq!(
+        bridge.audio_use(&modem_call),
+        None,
+        "audio bridge must be released when the call closes"
+    );
+}
+
+#[test]
+fn row_2094_caller_hangup_during_slow_client_answer_closes_call_without_another_modem_signal() {
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let (modem, bridge) = state.calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let (modem_call, _, _) = ring(&harness, ANNA);
+    let call_id = open_calls(&harness).remove(0).call_id;
+    modem.delay_accepts(Duration::from_millis(250));
+
+    let hangup_state = harness.runtime_state();
+    let hangup_modem_call = modem_call.clone();
+    let hangup_task = harness.spawn_test_task(async move {
+        while modem.accept_history().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        modem.remote_hangup("0", &hangup_modem_call).unwrap();
+        hangup_state.reconcile_calls(ModemSignal::Calls).await;
+        assert!(!hangup_state.calls().has_held_back());
+        assert!(hangup_state.calls().needs_reconcile());
+    });
+
+    call(
+        &harness,
+        "phone",
+        CallCommand::Answer {
+            call_id: call_id.clone(),
+            handler: CallHandlerChoice::Person,
+        },
+    );
+    harness.block_on_test_task(hangup_task).unwrap();
+
+    wait_until(&harness, "call closed after slow client answer", || {
+        open_calls(&harness).is_empty()
+    });
+    settle(&harness);
+    assert!(
+        ended_calls(&harness, CallEndReason::RemoteEnded)
+            .iter()
+            .any(|call| call.call_id == call_id),
+        "history must keep RemoteEnded without being overwritten by Active"
+    );
+    assert_eq!(
+        bridge.audio_use(&modem_call),
+        None,
+        "audio bridge must be released when the call closes"
+    );
 }

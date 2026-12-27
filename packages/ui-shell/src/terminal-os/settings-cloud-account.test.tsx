@@ -180,3 +180,31 @@ test("two accounts with something in one App: the person says whose goes on, and
   assert.deepEqual(joins[1], { action: "join", accounts: ["a"], apps: { mail: "a" } })
   assert.equal(dialog()!.querySelector('[role="status"]')!.textContent, "Everything is together now. One App was put aside, with everything stored in it. 2 unsent drafts or Desks did not fit and are not shown.")
 })
+
+test("when the page is not let back in after restart, the dialog stops spinning and offers a working Close button", async t => {
+  let linkCalls = 0
+  const view: AccountJoinView = { current: earlier("now", { approval: approved }), others: [earlier("a", { rooms: 1, approval: approved })] }
+  const { press } = await show(t, [signedIn], {
+    linkUp: async () => {
+      linkCalls += 1
+      // First two calls are CloudAccount.read() and others.look(); third is outcome() after join restart.
+      if (linkCalls > 2) throw new Error("Chariox was restarted and this page was not let back in. Open Chariox again from its icon to check your accounts.")
+    },
+    join: action => action.action === "join"
+      ? { current: earlier("now"), others: [earlier("a", { rooms: 1 })], last: { state: "ordered", accounts: ["a"] } }
+      : view,
+  })
+  await press("bring-together")
+  await press("join-accounts")
+  await settle()
+  const alert = dialog()!.querySelector('[data-account-join-disconnected]')
+  assert.ok(alert, "expected disconnected alert in dialog")
+  assert.match(alert.textContent!, /Open Chariox again from its icon/)
+  assert.doesNotMatch(alert.textContent!, /Nothing was changed/, "must not claim nothing changed when outcome is unknown")
+  assert.equal(dialog()!.querySelector('[data-action="join-accounts"]'), null, "Bring together button hidden when disconnected")
+  const closeBtn = dialog()!.querySelector<HTMLButtonElement>('[data-action="close-account-join"]')!
+  assert.equal(closeBtn.disabled, false, "Close button must be enabled")
+  assert.equal(closeBtn.textContent, "Close")
+  await press("close-account-join")
+  assert.equal(dialog(), null, "Close button dismisses the dialog")
+})

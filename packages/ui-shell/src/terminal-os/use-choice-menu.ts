@@ -1,10 +1,27 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { flushSync } from "react-dom"
-import { useEffect, useLayoutEffect, type RefObject } from "react"
+import { useEffect, useLayoutEffect, useRef, type RefObject } from "react"
+import { acquirePhoneOverlay } from "./phone-overlay.js"
+import { useCompact } from "./use-compact.js"
+import { outOfReach } from "./out-of-reach.js"
+
+const isInert = (node: HTMLElement) => {
+  for (let at: HTMLElement | null = node; at; at = at.parentElement) if (at.inert) return true
+  return false
+}
 
 /** The menus whose rows open a second level: the pane's options and the Room panel's agent details, as the prototype's `compact` choices. */
 export const submenuParents = ".agent-options-menu, .session-flyout-panel, .prompt-plus-menu"
+
+/** True when a matched modal or sheet is still interactive, not hidden, inert, or animating out (`data-leaving`). */
+function isActiveModal(element: Element): boolean {
+  if (element.closest("[data-leaving], [inert], [hidden]")) return false
+  for (let at: Element | null = element; at; at = at.parentElement) {
+    if ("inert" in at && (at as HTMLElement).inert) return false
+  }
+  return true
+}
 
 /** True when CSS owns fixed bottom-sheet geometry for this menu: its PhoneSheet marks it before the menu is placed. A menu without one is placed at its control, on a phone too. */
 export function isPhoneSheetMenu(menu: HTMLElement): boolean {
@@ -21,7 +38,10 @@ function markHolder(menu: HTMLElement): () => void {
 }
 
 /** The prototype's flyout, anchored to its control (its start edge, or its end edge with `alignEnd`) and flipped at the viewport edge; "above" always draws it over the control, and "beside" puts it at the side of the menu that holds the control. */
-export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, revision: unknown = null, placement: "auto" | "above" | "beside" | "beside-bottom" = "auto", takeFocus = true, alignEnd = false, returnFocus: HTMLElement | null = null) {
+export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, revision: unknown = null, placement: "auto" | "above" | "beside" | "beside-bottom" = "auto", takeFocus = true, alignEnd = false, returnFocus: HTMLElement | null = null, onHome?: () => void) {
+  const compact = useCompact()
+  const homeCloseRef = useRef<() => void>(onHome ?? close)
+  homeCloseRef.current = onHome ?? close
   useLayoutEffect(() => {
     const menu = panel.current, view = anchor?.ownerDocument.defaultView
     if (!anchor || !menu || !view) return
@@ -80,6 +100,12 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
       position()
     }
     const phoneSheet = isPhoneSheetMenu(menu)
+    // Compact choice dropdowns without a PhoneSheet (e.g. PhoneBar window/more, BrowserAudioPill)
+    // register as phone overlays so home swipe lifts over them and dismisses them cleanly.
+    const terminalHost = compact && !phoneSheet
+      ? (menu.closest<HTMLElement>(".terminal-os") ?? anchor.closest<HTMLElement>(".terminal-os"))
+      : null
+    const releasePhoneOverlay = terminalHost ? acquirePhoneOverlay(terminalHost, () => { homeCloseRef.current() }) : null
     const unmark = phoneSheet ? null : markHolder(menu)
     if (!phoneSheet) {
       position()
@@ -91,8 +117,8 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
       ;(current ?? menu).focus()
     }
     view.addEventListener("resize", onResize)
-    return () => { unmark?.(); detachDesktop(); view.removeEventListener("resize", onResize) }
-  }, [anchor, panel, revision, placement, takeFocus, alignEnd])
+    return () => { releasePhoneOverlay?.(); unmark?.(); detachDesktop(); view.removeEventListener("resize", onResize) }
+  }, [anchor, panel, revision, placement, takeFocus, alignEnd, compact])
   useMenuKeys(anchor, panel, close, true, returnFocus)
 }
 
@@ -107,6 +133,8 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
     const outside = (event: PointerEvent) => {
       // A phone bottom-sheet scrim dismisses on click so touch taps are absorbed and never tap through to underlying controls.
       if ((event.target as Element | null)?.closest?.("[data-appearance-scrim], [data-phone-menu-scrim]")) { dismissedOutside = true; return }
+      // The bottom home edge owns the phone home swipe and dismisses overlays on commit via acquirePhoneOverlay; do not close on pointerdown before touchstart runs.
+      if ((event.target as Element | null)?.closest?.(".phone-home-edge")) return
       if (!panel.current?.contains(event.target as Node) && !anchor.contains(event.target as Node)) { dismissedOutside = true; close() }
     }
     let typed = "", typedAt = 0
@@ -114,7 +142,7 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
       if (event.defaultPrevented || ((event.key === "Escape" || event.key === "Tab") && anchor.contains(doc.activeElement) && (doc.activeElement as Element)?.matches("input, textarea, select, [contenteditable=true]"))) return
       // A phone sheet owns Tab throughout, including while its anchored choices are open.
       if (event.key === "Tab" && panel.current?.hasAttribute("data-phone-sheet")) return
-      const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true']")].at(-1)
+      const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true']")].filter(isActiveModal).at(-1)
       if (modal && !modal.contains(anchor) && !modal.contains(panel.current)) return
       const dialog = (event.target as Element | null)?.closest?.('[role="dialog"]')
       if (dialog && dialog !== panel.current && panel.current?.contains(dialog)) return
@@ -160,8 +188,8 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
     doc.addEventListener("pointerdown", outside, { passive: true }); doc.addEventListener("keydown", key, true)
     return () => {
       doc.removeEventListener("pointerdown", outside); doc.removeEventListener("keydown", key, true)
-      const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true'], [data-phone-sheet]")].at(-1)
-      if (!dismissedOutside && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock") && (!modal || modal.contains(opener))) opener.focus({ preventScroll: true })
+      const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true'], [data-phone-sheet]")].filter(isActiveModal).at(-1)
+      if (!dismissedOutside && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock") && !opener.closest(outOfReach) && !isInert(opener) && (!modal || modal.contains(opener))) opener.focus({ preventScroll: true })
     }
   }, [anchor, panel, close, navigation, returnFocus])
 }

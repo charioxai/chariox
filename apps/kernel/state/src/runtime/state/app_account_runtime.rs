@@ -6,7 +6,6 @@ use super::KernelRuntimeState;
 use crate::durable_state::app_accounts::{
     AccountAuthKind, AccountBinding, AccountCommand, AccountEndpoint,
 };
-use crate::durable_state::app_active_release::ActiveReleaseError;
 use crate::local::{
     AppAccountAuthKind, AppAccountEndpoint, AppAccountSummary, AppCredentialSummary,
     AppRequestErrorCode, LocalDaemonRequest, LocalDaemonResponse,
@@ -380,14 +379,6 @@ impl KernelRuntimeState {
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
-        .map_err(|error| match error {
-            ActiveReleaseError::NotActive => AppRequestErrorCode::NotFound,
-            ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => {
-                AppRequestErrorCode::Conflict
-            }
-            ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
-                AppRequestErrorCode::StorageUnavailable
-            }
-        })
+        .map_err(AppRequestErrorCode::from)
     }
 }

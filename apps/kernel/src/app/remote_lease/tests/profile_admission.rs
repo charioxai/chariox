@@ -601,7 +601,7 @@ async fn assert_leased_claude_home_credential(environment_changed: bool) {
                 } = event;
                 deferrals += notices
                     .iter()
-                    .filter(|notice| notice.contains("Deferred queued prompt"))
+                    .filter(|notice| notice.message.contains("Deferred queued prompt"))
                     .count();
             }
         }

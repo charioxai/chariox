@@ -46,6 +46,8 @@ export type AppInstallationSummary = {
   admission_paused: boolean
   /** Protocol 363: uninstalled, with its data kept for a reinstall. */
   data_kept: boolean
+  /** Protocol 1101: active release targets an older App contract and needs an update. */
+  needs_update?: boolean
 }
 
 export type AppUpdateSummary = {
@@ -58,7 +60,7 @@ export type AppUpdateSummary = {
   updated_at_ms: number
 }
 
-export type AppRequestErrorCode = "invalid_request" | "unauthorized" | "not_found" | "busy" | "limit_exceeded" | "conflict" | "digest_mismatch" | "storage_unavailable" | "receipt_expired" | "reserved_publisher" | "person_only"
+export type AppRequestErrorCode = "invalid_request" | "unauthorized" | "not_found" | "busy" | "limit_exceeded" | "conflict" | "digest_mismatch" | "storage_unavailable" | "receipt_expired" | "reserved_publisher" | "person_only" | "app_update_required"
 
 export type AppPackageUploadSummary = {
   handle: string

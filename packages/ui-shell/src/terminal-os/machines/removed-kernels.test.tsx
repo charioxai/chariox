@@ -11,6 +11,7 @@ import {
   type KernelId, type KernelsState, type MachinesState, type Navigator, type OutlineKernel, type PendingKernelRemoval,
 } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
+import { runMachinesUiAction, type MachinesUiContext } from "../ui-actions/machines-ui-actions.js"
 import { kernelUndoUntilText } from "../../ui/kernel-removal-copy.js"
 import { MachinesWindow } from "./machines-window.js"
 import { RemovedKernels } from "./removed-kernels.js"
@@ -39,13 +40,18 @@ const removal = (n: number): PendingKernelRemoval => ({
   undoUntil: until(),
 })
 
-async function mountRemoved(initial: readonly PendingKernelRemoval[], t: { after(fn: () => Promise<void> | void): void }) {
+async function mountRemoved(
+  initial: readonly PendingKernelRemoval[],
+  t: { after(fn: () => Promise<void> | void): void },
+  options: { readonly undoWindowMs?: number; readonly active?: boolean; readonly passContainerRef?: boolean } = {},
+) {
   const undone: string[] = []
   let list = [...initial]
   const data = createDataStore({ principal: "person-1", persistence: null })
   data.put(pendingKernelRemovalsResource, null, undefined, list)
   const navigator = {
     watchKernelRemovals: () => () => {},
+    listPendingKernelRemovals: async () => [...list],
     undoKernelRemoval: async (entry: PendingKernelRemoval) => {
       undone.push(entry.targetId)
       list = list.filter(item => item.targetId !== entry.targetId)
@@ -54,64 +60,183 @@ async function mountRemoved(initial: readonly PendingKernelRemoval[], t: { after
   } as unknown as Navigator
   const host = document.createElement("div")
   host.className = "terminal-os"
+  const view = document.createElement("div")
+  view.className = "machines-view"
+  host.append(view)
   document.body.append(host)
-  const root = createRoot(host)
-  t.after(async () => { await act(async () => root.unmount()); host.remove() })
-  await act(async () => root.render(<DataProvider store={data}><RemovedKernels navigator={navigator} notify={() => {}} /></DataProvider>))
-  return { host, undone }
+  const root = createRoot(view)
+  const containerRef = options.passContainerRef === false ? undefined : { current: view }
+  const render = async (active = options.active ?? true) => {
+    await act(async () => root.render(
+      <DataProvider store={data}>
+        <RemovedKernels navigator={navigator} notify={() => {}} active={active} containerRef={containerRef} undoWindowMs={options.undoWindowMs} />
+      </DataProvider>,
+    ))
+  }
+  const unmount = async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  }
+  t.after(unmount)
+  await render()
+  const addRemoval = async (entry: PendingKernelRemoval) => {
+    list = [...list, entry]
+    await act(async () => { data.put(pendingKernelRemovalsResource, null, undefined, list) })
+  }
+  return { host, view, data, navigator, undone, addRemoval, render, unmount }
 }
 
-test("Row 2325: 1 removed machine renders one direct Undo row without summary button", async t => {
-  const { host, undone } = await mountRemoved([removal(1)], t)
-  assert.equal(host.querySelector("[data-removed-kernels-summary]"), null)
-  const rows = host.querySelectorAll("[data-removed-kernel]")
-  assert.equal(rows.length, 1)
-  assert.match(rows[0]!.textContent ?? "", /Removed u21/)
-  await act(async () => { rows[0]!.querySelector("button")!.click() })
-  assert.deepEqual(undone, ["k-1"])
-  assert.equal(host.querySelector("[data-removed-kernels]"), null)
+test("Row 2388: opening Machines with 0, 1, or 7 previously removed machines renders no bar, no popup, and no toast", async t => {
+  for (const count of [0, 1, 7]) {
+    const initial = Array.from({ length: count }, (_, index) => removal(index + 1))
+    const { host, view, unmount } = await mountRemoved(initial, t)
+    assert.equal(view.querySelector(".machines-removed"), null, `${count} removed machines must render no bottom bar`)
+    assert.equal(host.querySelector("[data-removed-kernels]"), null)
+    assert.equal(host.querySelector("[data-removed-kernels-summary]"), null)
+    assert.equal(host.querySelector(".ds-toast[data-undo-delete]"), null, `${count} previously removed machines must not pop a toast on open`)
+    assert.equal(document.querySelector("[role='dialog'][aria-label='Removed machines']"), null)
+    await unmount()
+  }
 })
 
-test("Row 2325: 2 removed machines collapse to one summary line, open a list with individual Undos, and return to one row after Undo", async t => {
-  const { host, undone } = await mountRemoved([removal(1), removal(2)], t)
-  const summary = host.querySelector("[data-removed-kernels-summary]")
-  assert.ok(summary, "2 removals collapse into one summary row")
-  assert.match(summary.textContent ?? "", /2 machines removed/)
-  assert.equal(host.querySelectorAll("[data-removed-kernels] [data-removed-kernel]").length, 0, "individual rows stay out of the bottom bar")
+test("Row 2388: removing a machine shows one floating Undo ds-toast, Undo restores it, and a second removal replaces the single toast", async t => {
+  const { host, view, undone, addRemoval } = await mountRemoved([removal(1), removal(2)], t, { undoWindowMs: 5_000 })
+  assert.equal(host.querySelector(".ds-toast[data-undo-delete]"), null)
 
-  await act(async () => { summary.querySelector<HTMLButtonElement>("[data-action='show-removed-kernels']")!.click() })
-  const dialog = document.querySelector("[role='dialog'][aria-label='Removed machines']")
-  assert.ok(dialog, "Show opens the removed machines list")
-  const items = dialog.querySelectorAll("[data-removed-kernel]")
-  assert.equal(items.length, 2)
+  // Removing a machine while Machines is open shows a floating ds-toast without adding any bar inside .machines-view.
+  await addRemoval(removal(3))
+  assert.equal(view.querySelector(".machines-removed"), null)
+  const toast1 = host.querySelector<HTMLElement>(".ds-toast-region > .ds-toast[data-undo-delete='k-3']")
+  assert.ok(toast1, "fresh removal renders in the shared floating .ds-toast-region")
+  assert.match(toast1.textContent ?? "", /Removed u23/)
 
-  // Undoing one machine restores it and returns the bottom bar to the single direct row for the remaining machine.
-  await act(async () => { items[0]!.querySelector("button")!.click() })
-  assert.deepEqual(undone, ["k-1"])
-  assert.equal(document.querySelector("[role='dialog'][aria-label='Removed machines']"), null, "popup closes automatically once only 1 remains")
-  assert.equal(host.querySelector("[data-removed-kernels-summary]"), null)
-  assert.equal(host.querySelectorAll("[data-removed-kernel]").length, 1)
-  assert.match(host.querySelector("[data-removed-kernel]")!.textContent ?? "", /Removed u22/)
-})
+  // A back-to-back removal replaces the single floating toast rather than stacking multiple rows.
+  await addRemoval(removal(4))
+  const toasts = host.querySelectorAll<HTMLElement>(".ds-toast[data-undo-delete]")
+  assert.equal(toasts.length, 1, "only one floating Undo toast is shown at a time")
+  assert.equal(toasts[0]!.getAttribute("data-undo-delete"), "k-4")
+  assert.match(toasts[0]!.textContent ?? "", /Removed u24/)
 
-test("Row 2325: 7 removed machines stay ONE summary line ('7 machines removed') and open a list with Undo for each", async t => {
-  const seven = [1, 2, 3, 4, 5, 6, 7].map(removal)
-  const { host, undone } = await mountRemoved(seven, t)
-  const summary = host.querySelector("[data-removed-kernels-summary]")
-  assert.ok(summary, "7 removals collapse into one summary line")
-  assert.match(summary.textContent ?? "", /7 machines removed/)
-  assert.equal(host.querySelectorAll(".machines-removed-row").length, 1, "only one line at the bottom of the Machines window")
-
-  await act(async () => { summary.querySelector<HTMLButtonElement>("[data-action='show-removed-kernels']")!.click() })
-  const dialog = document.querySelector("[role='dialog'][aria-label='Removed machines']")
-  assert.ok(dialog, "clicking Show opens the list")
-  const items = dialog.querySelectorAll("[data-removed-kernel]")
-  assert.equal(items.length, 7, "all 7 removed machines have their own Undo")
-
-  await act(async () => { items[3]!.querySelector("button")!.click() })
+  // Clicking Undo restores the machine and clears the floating toast.
+  await act(async () => { toasts[0]!.querySelector<HTMLButtonElement>("[data-action='undo-remove-kernel']")!.click() })
   assert.deepEqual(undone, ["k-4"])
-  assert.equal(dialog.querySelectorAll("[data-removed-kernel]").length, 6)
-  assert.match(host.querySelector("[data-removed-kernels-summary]")!.textContent ?? "", /6 machines removed/)
+  assert.equal(host.querySelector(".ds-toast[data-undo-delete]"), null)
+})
+
+test("Row 2388: floating Undo toast disappears after its timeout or when Machines closes and does not return on reopen", async t => {
+  // 1) Auto-dismisses after its timeout.
+  const first = await mountRemoved([], t, { undoWindowMs: 40 })
+  await first.addRemoval(removal(1))
+  assert.ok(first.host.querySelector(".ds-toast[data-undo-delete='k-1']"))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 75)) })
+  assert.equal(first.host.querySelector(".ds-toast[data-undo-delete]"), null, "floating Undo toast disappears after its time")
+  await first.unmount()
+
+  // 2) Disappears immediately when Machines closes (unmounts) or becomes inactive.
+  const second = await mountRemoved([], t, { undoWindowMs: 5_000 })
+  await second.addRemoval(removal(2))
+  assert.ok(second.host.querySelector(".ds-toast[data-undo-delete='k-2']"))
+  await second.render(false)
+  assert.equal(second.host.querySelector(".ds-toast[data-undo-delete]"), null, "hiding/closing Machines clears the floating Undo toast")
+  await second.unmount()
+
+  // 3) Reopening Machines with k-2 still in the 24h server list does not show the toast again.
+  const reopened = await mountRemoved([removal(2)], t, { undoWindowMs: 5_000, passContainerRef: false })
+  assert.equal(reopened.host.querySelector(".ds-toast[data-undo-delete]"), null, "reopening Machines must not re-show an earlier removal's toast")
+  await reopened.unmount()
+
+  // 4) Cloud call signature without containerRef still portals the toast into .terminal-os and pauses dismissal on focus.
+  const focused = await mountRemoved([], t, { undoWindowMs: 40, passContainerRef: false })
+  await focused.addRemoval(removal(3))
+  const undoBtn = focused.host.querySelector<HTMLButtonElement>(".ds-toast[data-undo-delete='k-3'] [data-action='undo-remove-kernel']")
+  assert.ok(undoBtn, "toast renders into .terminal-os even when containerRef is omitted")
+  await act(async () => { undoBtn.focus() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 75)) })
+  assert.ok(focused.host.querySelector(".ds-toast[data-undo-delete='k-3']"), "focus holds the floating Undo toast open")
+  await act(async () => { undoBtn.blur() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 75)) })
+  assert.equal(focused.host.querySelector(".ds-toast[data-undo-delete]"), null, "blur lets the floating Undo toast dismiss")
+
+  // 5) Reopening Machines when DataStore still holds a stale [] cache while the server returns 7 older removals
+  // must NOT falsely pop a toast, yet a fresh removal afterward still shows one.
+  const staleData = createDataStore({ principal: "person-1", persistence: null })
+  staleData.put(pendingKernelRemovalsResource, null, undefined, [])
+  let serverList = Array.from({ length: 7 }, (_, i) => removal(i + 1))
+  let resolveFetch: ((entries: readonly PendingKernelRemoval[]) => void) | null = null
+  const staleNav = {
+    watchKernelRemovals: () => () => {},
+    listPendingKernelRemovals: () => new Promise<readonly PendingKernelRemoval[]>(resolve => {
+      resolveFetch = entries => {
+        staleData.put(pendingKernelRemovalsResource, null, undefined, entries)
+        resolve(entries)
+      }
+    }),
+    undoKernelRemoval: async () => {},
+  } as unknown as Navigator
+  const staleHost = document.createElement("div")
+  staleHost.className = "terminal-os"
+  const staleView = document.createElement("div")
+  staleHost.append(staleView)
+  document.body.append(staleHost)
+  const staleRoot = createRoot(staleView)
+  t.after(async () => { await act(async () => staleRoot.unmount()); staleHost.remove() })
+  await act(async () => staleRoot.render(
+    <DataProvider store={staleData}>
+      <RemovedKernels navigator={staleNav} notify={() => {}} active containerRef={{ current: staleView }} undoWindowMs={5_000} />
+    </DataProvider>,
+  ))
+  assert.equal(staleHost.querySelector(".ds-toast[data-undo-delete]"), null)
+  await act(async () => { resolveFetch!(serverList) })
+  assert.equal(staleHost.querySelector(".ds-toast[data-undo-delete]"), null, "refreshing 7 older removals over stale [] cache must not pop a toast")
+  serverList = [...serverList, removal(8)]
+  await act(async () => { staleData.put(pendingKernelRemovalsResource, null, undefined, serverList) })
+  assert.ok(staleHost.querySelector(".ds-toast[data-undo-delete='k-8']"), "a fresh removal after baseline refresh still pops the Undo toast")
+})
+
+test("Row 2388: agent kernel.undo_remove works for the full 24 hours by name or id even when Machines is closed", async () => {
+  let pending: PendingKernelRemoval[] = []
+  const undone: string[] = []
+  const context = {
+    outline: [],
+    navigator: {
+      listPendingKernelRemovals: async () => [...pending],
+      undoKernelRemoval: async (entry: PendingKernelRemoval) => {
+        undone.push(entry.targetId)
+        pending = pending.filter(each => each.targetId !== entry.targetId)
+      },
+    },
+    // No Machines window mounted: machineCommand would return not_applicable if called.
+    machineCommand: async () => ({ ok: false as const, code: "not_applicable", message: "Machines not open" }),
+  } as unknown as MachinesUiContext
+
+  // Empty list -> no_removed_kernel.
+  await assert.rejects(
+    () => Promise.resolve(runMachinesUiAction(context, "kernel.undo_remove", {})),
+    (error: unknown) => (error as { code?: string }).code === "no_removed_kernel",
+  )
+
+  // Two pending removals without a name -> ambiguous_kernel.
+  pending = [removal(1), removal(2)]
+  await assert.rejects(
+    () => Promise.resolve(runMachinesUiAction(context, "kernel.undo_remove", {})),
+    (error: unknown) => (error as { code?: string }).code === "ambiguous_kernel",
+  )
+
+  // Unknown name -> kernel_not_found.
+  await assert.rejects(
+    () => Promise.resolve(runMachinesUiAction(context, "kernel.undo_remove", { machine: "missing-box" })),
+    (error: unknown) => (error as { code?: string }).code === "kernel_not_found",
+  )
+
+  // By case-insensitive name with Machines closed -> succeeds and restores the machine.
+  const res1 = await runMachinesUiAction(context, "kernel.undo_remove", { machine: "U22" })
+  assert.deepEqual(res1, { undone: "u22", target_id: "k-2" })
+  assert.deepEqual(undone, ["k-2"])
+
+  // Single remaining removal without naming it -> succeeds.
+  const res2 = await runMachinesUiAction(context, "kernel.undo_remove", {})
+  assert.deepEqual(res2, { undone: "u21", target_id: "k-1" })
+  assert.deepEqual(undone, ["k-2", "k-1"])
 })
 
 test("Row 2325: Remove on an offline machine or reconnecting kernel removes at once without a confirmation dialog", async t => {

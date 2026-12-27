@@ -153,23 +153,34 @@ async fn an_ended_time_limit_raises_no_person_card_and_the_holder_extends_or_cle
     grant(&mut kernel, &mut holder).await;
     kernel.control("deadline-reached").await;
 
-    // No time-limit card reaches the person's interaction list; the bootstrap prompt is all.
+    // The holder sees the expired limit in the agent pane. Only the bootstrap
+    // prompt requires the person, even while the deadline is outstanding.
     let listed = holder.request(serde_json::json!({"ListOwnerInteractions":{}}));
     let cards = listed["response"]["OwnerInteractionsListed"]["interactions"]
         .as_array()
-        .unwrap_or_else(|| panic!("{listed}"))
-        .clone();
-    let ids = cards
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(cards.len(), 2, "{listed}");
+    let person_cards = cards
         .iter()
-        .map(|card| card["interaction_id"].as_str().unwrap_or(""))
+        .filter(|card| !card["person_only"].is_null())
+        .map(|card| card["interaction_id"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(ids, ["critical-test"], "{listed}");
-    assert!(
-        cards
-            .iter()
-            .all(|card| !card["title"].as_str().unwrap_or("").contains("time limit")),
-        "a time limit is never the person's card: {listed}"
-    );
+    assert_eq!(person_cards, ["critical-test"], "{listed}");
+    let deadline = cards
+        .iter()
+        .find(|card| {
+            card["interaction_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("agent-deadline-ended-access-vault-agent-"))
+        })
+        .unwrap_or_else(|| panic!("missing agent deadline status: {listed}"));
+    assert_eq!(deadline["session_id"], SESSION);
+    assert!(deadline["person_only"].is_null());
+    assert!(deadline["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|choice| choice["id"] == "extend_limit"));
 
     // The holder extends the reached limit for the owner: no kernel_access_human_only.
     let extended = holder.request(serde_json::json!({"SetAgentDeadline":{
@@ -182,6 +193,13 @@ async fn an_ended_time_limit_raises_no_person_card_and_the_holder_extends_or_cle
         extended["response"]["AgentDeadline"]["deadline"]["state"], "armed",
         "{extended}"
     );
+
+    let after = holder.request(serde_json::json!({"ListOwnerInteractions":{}}));
+    let remaining = after["response"]["OwnerInteractionsListed"]["interactions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(remaining.len(), 1, "{after}");
+    assert_eq!(remaining[0]["interaction_id"], "critical-test");
 
     // Letting the agent stay stopped is the same edit with no new limit.
     let cleared = holder.request(serde_json::json!({"SetAgentDeadline":{

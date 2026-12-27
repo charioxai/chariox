@@ -603,6 +603,30 @@ test('MP-08/MP-10: the toolbar history keys navigate Chromium history without in
   assert(!sent.some(x=>x.method==='Input.dispatchKeyEvent'));
  }
 });
+test('Back retries only the history read while Chrome attaches the current page', async () => {
+  for (const outcome of ['ready', 'changed', 'detached', 'other']) {
+    const { browser, sent } = fixture();
+    const { connection } = await browser.resolvePageTarget();
+    const send = connection.send;
+    const refusal = Object.assign(new Error(outcome === 'other'
+      ? 'Page.getNavigationHistory: another error'
+      : 'Page.getNavigationHistory: Not attached to an active page'), { code: 'browser_cdp_command_failed' });
+    let reads = 0;
+    connection.send = async (method, params) => {
+      if (method !== 'Page.getNavigationHistory') return send(method, params);
+      reads++;
+      if (outcome === 'changed') browser.documentIdsByTarget = new Map([[tab.target_id, 'other']]);
+      if (reads === 1 || outcome === 'detached') throw refusal;
+      return { currentIndex: 1, entries: [{ id: 11 }, { id: 22 }] };
+    };
+    const back = inputHostTab(browser, tab, { kind: 'key', key: 'BrowserBack' });
+    if (outcome === 'ready') await back;
+    else if (outcome === 'changed') await assert.rejects(back, { code: 'stale_document_reference' });
+    else await assert.rejects(back, error => error === refusal);
+    assert.equal(reads, outcome === 'ready' ? 2 : outcome === 'detached' ? 4 : 1);
+    assert.equal(sent.filter(item => item.method === 'Page.navigateToHistoryEntry').length, outcome === 'ready' ? 1 : 0);
+  }
+});
 test('MP-08/MP-10: Alt-arrow in a page (macOS Option-arrow caret movement) stays page input, never history', async () => {
  for (const key of ['ArrowLeft', 'ArrowRight']) {
   const {browser,sent}=fixture();
@@ -1169,4 +1193,30 @@ test('row 2099: a mirror input whose copy ended is refused before anything of it
     for (let endsAt = 1; endsAt <= all; endsAt++) { assert.deepEqual(await attempt(endsAt), { outcome: refusal, physical: 0 }, `${name}: refused at check ${endsAt} of ${all}`); refusedAt = endsAt; }
     assert.equal(refusedAt, all);
   }
+});
+
+test('row 2488: direct agent pointer move dispatches mouseMoved without pressing a button and enforces viewport and document fences', async () => {
+  const f = fixture();
+  let checked = 0;
+  await inputHostTab(f.browser, tab, { kind: 'move', x: 180, y: 110 }, {
+    viewport: { css_width: 432, css_height: 768 },
+    inputGuard: async () => { checked++; },
+  });
+  assert.equal(checked, 1, 'direct agent move checks the observed document fence');
+  assert.deepEqual(
+    f.sent.filter(c => c.method === 'Input.dispatchMouseEvent').map(c => c.params),
+    [{ type: 'mouseMoved', x: 180, y: 110, button: 'none', buttons: 0 }],
+    'dispatches only mouseMoved with no button press',
+  );
+  await assert.rejects(
+    inputHostTab(f.browser, tab, { kind: 'move', x: 500, y: 110 }, { viewport: { css_width: 432, css_height: 768 } }),
+    /outside|viewport/i,
+  );
+  await assert.rejects(
+    inputHostTab(f.browser, tab, { kind: 'move', x: 180, y: 110 }, {
+      viewport: { css_width: 432, css_height: 768 },
+      inputGuard: async () => { throw new Error('stale_document_reference'); },
+    }),
+    /stale_document_reference/,
+  );
 });

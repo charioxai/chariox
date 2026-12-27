@@ -62,8 +62,11 @@ impl PushCredential {
 }
 
 /// Commits exactly `files` (paths relative to the worktree, each one changed).
-/// Work on the default branch or a detached HEAD moves to a new
-/// `chariox/<slug>` branch first; a named `branch` is created or reused. The
+/// When `origin` is configured, work on its default branch moves to a new
+/// `chariox/<slug>` branch first (and naming that default branch is refused);
+/// a detached HEAD always moves to a new `chariox/<slug>` branch, and a named
+/// `branch` is created or reused. In a local-only repository with no `origin`
+/// remote, committing does not require a remote default branch. The
 /// `credential` lets the default branch be asked of a private `origin` when
 /// the clone does not know it.
 pub fn commit_workspace_changes(
@@ -167,8 +170,10 @@ enum BranchMove {
 
 /// The move to make before committing, or none when the current branch stays:
 /// a named branch other than the current one (switched to when it exists), or
-/// a fresh feature branch when the worktree is on the default branch or
-/// detached.
+/// a fresh feature branch when the worktree is on `origin`'s default branch or
+/// detached. When the repository has no `origin` remote there is no remote
+/// default branch to protect, so committing on the current local branch or a
+/// valid requested branch succeeds without querying `origin`.
 fn target_branch(
     worktree_path: &str,
     message: &str,
@@ -176,10 +181,14 @@ fn target_branch(
     credential: Option<&PushCredential>,
 ) -> Result<Option<BranchMove>, DaemonError> {
     let current = detect_git_branch(worktree_path)?;
-    let default = default_branch(worktree_path, credential)?;
+    let default = if origin_url(worktree_path)?.is_some() {
+        Some(default_branch(worktree_path, credential)?)
+    } else {
+        None
+    };
     let repo = std::path::Path::new(worktree_path);
     if let Some(name) = requested.map(str::trim).filter(|name| !name.is_empty()) {
-        if name == default
+        if default.as_deref() == Some(name)
             || name.len() > MAX_BRANCH_CHARS
             || !valid_branch_name(worktree_path, name)
         {
@@ -200,7 +209,7 @@ fn target_branch(
             },
         ));
     }
-    if current != "HEAD" && current != default {
+    if current != "HEAD" && default.as_deref() != Some(current.as_str()) {
         return Ok(None);
     }
     let slug = branch_slug(message);

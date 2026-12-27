@@ -667,3 +667,422 @@ async fn tcp_bind_account_oauth2_injects_token_and_maps_vault_errors_accurately(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn tcp_bind_account_calendar_allows_direct_standalone_and_mail_shared_grants() {
+    use crate::durable_state::app_accounts::{
+        AccountAuthKind, AccountBinding, AccountCommand, AccountEndpoint,
+    };
+    use crate::durable_state::app_installation_staging::AppVerifiedInstallationMutation;
+    use crate::durable_state::app_publishers::{AppPublisherMutation, BUILTIN_PIN_AUTHORITY};
+    use crate::durable_state::apps::{AppRegistryMutation, AppRegistryOutcome};
+    use crate::durable_state::DurableKernelStateStore;
+    use crate::runtime::app_oauth::{
+        OAuthError, OAuthTokenHttpClient, StoredOAuthCredential, TokenHttpResponse,
+    };
+    use chariox_app_package::{Limits, RouteSafety, TrustedPublisher, VerificationPolicy};
+    use chariox_app_runtime::installation::{
+        CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate,
+    };
+    use chariox_app_runtime::publisher_trust::TrustDecision;
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+
+    struct CalendarTestVault {
+        oauth_payload: String,
+    }
+    impl TcpAccountVault for CalendarTestVault {
+        fn secret(
+            &self,
+            credential_id: &str,
+            _host: &str,
+            _port: u16,
+        ) -> Result<(Option<String>, Zeroizing<String>), (&'static str, String)> {
+            match credential_id {
+                "cred-dav" => Ok((
+                    Some("alice@standin.test".into()),
+                    Zeroizing::new("dav-app-pass".into()),
+                )),
+                "cred-google" | "cred-ms" => Ok((
+                    Some("alice@example.test".into()),
+                    Zeroizing::new(self.oauth_payload.clone()),
+                )),
+                _ => Err(("ACCOUNT_UNAVAILABLE", "unknown credential".into())),
+            }
+        }
+        fn update_secret(
+            &self,
+            _credential_id: &str,
+            _host: &str,
+            _port: u16,
+            _new_secret: &str,
+        ) -> Result<(), (&'static str, String)> {
+            Ok(())
+        }
+    }
+
+    struct UnusedOAuthHttp;
+    impl OAuthTokenHttpClient for UnusedOAuthHttp {
+        fn post_form(
+            &self,
+            _url: &str,
+            _fields: &[(String, String)],
+            _provider_id: Option<&str>,
+        ) -> Result<TokenHttpResponse, OAuthError> {
+            unreachable!("cached token should not refresh")
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("chariox-tcp-cal-bind-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (server_cfg, client_cfg) = generate_localhost_tls(&dir);
+    let store = DurableKernelStateStore::open(dir.join("kernel.sqlite")).unwrap();
+
+    let key = SigningKey::from_bytes(&[73; 32]);
+    let publisher = TrustedPublisher {
+        publisher_id: "com.chariox".into(),
+        key_id: "builtin-test".into(),
+        public_key: key.verifying_key(),
+    };
+    store
+        .mutate_app_publisher(
+            "owner-1",
+            AppPublisherMutation::Enroll {
+                publisher: publisher.clone(),
+                expected_revision: 0,
+                decision: TrustDecision {
+                    decision_id: "pin-builtin".into(),
+                    authority_ref: BUILTIN_PIN_AUTHORITY.into(),
+                },
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+
+    let install_builtin = |installation_id: &str, app_id: &str| {
+        let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(
+            serde_json::json!({
+                "schema": "chariox.app.v2",
+                "appId": app_id,
+                "version": "1.0.0",
+                "displayName": app_id,
+                "publisher": { "id": "com.chariox", "keyId": "builtin-test", "name": "Chariox" },
+                "appContractVersion": 3,
+                "resourcePolicy": "chariox.app.resources.v1",
+                "brokerContract": "1.2.0",
+                "requiredFeatures": [],
+                "runtime": { "engine": "node", "entry": "runtime/index.mjs" },
+                "build": { "language": "javascript", "toolchain": "node-lts@24", "sdkVersion": "0.1.0" },
+                "ui": { "entry": "ui/index.html" },
+                "capabilities": {}
+            }),
+        )
+        .unwrap();
+        manifest.required_features = manifest.derive_features();
+        let files = BTreeMap::from([
+            (
+                "runtime/index.mjs".into(),
+                b"export default function register() {}".to_vec(),
+            ),
+            (
+                "ui/index.html".into(),
+                b"<!doctype html><title>App</title>".to_vec(),
+            ),
+        ]);
+        let bytes = chariox_app_package::v2::pack(&manifest, &files, &key, &[], &Limits::default())
+            .unwrap();
+        let trust = store
+            .trusted_app_publisher("owner-1", "com.chariox", "builtin-test")
+            .unwrap();
+        let verified = chariox_app_package::verify_app(
+            &bytes,
+            &VerificationPolicy::new(
+                crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                vec![publisher.clone()],
+            ),
+        )
+        .unwrap();
+        let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
+        let AppRegistryOutcome::Update(record) = store
+            .mutate_verified_app_installation(
+                "owner-1",
+                AppVerifiedInstallationMutation::CreateAndStage {
+                    installation_id: installation_id.into(),
+                    candidate,
+                    now_ms: 2,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected stage");
+        };
+        for op in [
+            AppRegistryMutation::Decide {
+                token: record.token.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: "approve".into(),
+                        authority_ref: BUILTIN_PIN_AUTHORITY.into(),
+                    },
+                },
+                now_ms: 3,
+            },
+            AppRegistryMutation::Quiesce {
+                token: record.token.clone(),
+                now_ms: 4,
+            },
+            AppRegistryMutation::MarkPrepared {
+                token: record.token.clone(),
+                now_ms: 5,
+            },
+        ] {
+            store.mutate_app_installation("owner-1", op).unwrap();
+        }
+        store
+            .mutate_verified_app_installation(
+                "owner-1",
+                AppVerifiedInstallationMutation::Commit {
+                    token: record.token,
+                    now_ms: 6,
+                },
+            )
+            .unwrap();
+    };
+    install_builtin("inst-calendar", "com.chariox.calendar");
+    install_builtin("inst-mail", crate::local::BUILTIN_MAIL_APP_ID);
+
+    // 1. Direct standalone CalDAV grant on Calendar itself.
+    store
+        .app_account_command(AccountCommand::Bind {
+            owner: "owner-1".into(),
+            installation: "inst-calendar".into(),
+            binding: AccountBinding {
+                account: "work-dav".into(),
+                credential: "calendar-account".into(),
+                vault_credential_id: "cred-dav".into(),
+                vault_binding_id: "vb-dav-1".into(),
+                allow: RouteSafety::Write,
+                auth_kind: AccountAuthKind::Secret,
+                tcp_endpoints: vec![AccountEndpoint {
+                    host: "caldav.example.test".into(),
+                    port: 443,
+                    starttls: false,
+                }],
+                bound_at_ms: 10,
+            },
+        })
+        .unwrap();
+    // 2. Direct standalone Google OAuth2 grant on Calendar itself.
+    store
+        .app_account_command(AccountCommand::Bind {
+            owner: "owner-1".into(),
+            installation: "inst-calendar".into(),
+            binding: AccountBinding {
+                account: "google-direct".into(),
+                credential: "calendar-account".into(),
+                vault_credential_id: "cred-google".into(),
+                vault_binding_id: "vb-google-1".into(),
+                allow: RouteSafety::Write,
+                auth_kind: AccountAuthKind::Oauth2,
+                tcp_endpoints: vec![AccountEndpoint {
+                    host: "www.googleapis.com".into(),
+                    port: 443,
+                    starttls: false,
+                }],
+                bound_at_ms: 11,
+            },
+        })
+        .unwrap();
+    // 3. Mail-shared calendar grant on Mail.
+    store
+        .app_account_command(AccountCommand::Bind {
+            owner: "owner-1".into(),
+            installation: "inst-mail".into(),
+            binding: AccountBinding {
+                account: "ms-shared".into(),
+                credential: "mail-calendar".into(),
+                vault_credential_id: "cred-ms".into(),
+                vault_binding_id: "vb-ms-1".into(),
+                allow: RouteSafety::Write,
+                auth_kind: AccountAuthKind::Oauth2,
+                tcp_endpoints: vec![AccountEndpoint {
+                    host: "graph.microsoft.com".into(),
+                    port: 443,
+                    starttls: false,
+                }],
+                bound_at_ms: 12,
+            },
+        })
+        .unwrap();
+    // 4. Mail-only account (not mail-calendar) must never bind as calendar.
+    store
+        .app_account_command(AccountCommand::Bind {
+            owner: "owner-1".into(),
+            installation: "inst-mail".into(),
+            binding: AccountBinding {
+                account: "mail-only".into(),
+                credential: "mail-account".into(),
+                vault_credential_id: "cred-google".into(),
+                vault_binding_id: "vb-mail-only".into(),
+                allow: RouteSafety::Write,
+                auth_kind: AccountAuthKind::Oauth2,
+                tcp_endpoints: vec![AccountEndpoint {
+                    host: "www.googleapis.com".into(),
+                    port: 443,
+                    starttls: false,
+                }],
+                bound_at_ms: 13,
+            },
+        })
+        .unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let stored_oauth = StoredOAuthCredential {
+        provider_id: "google".into(),
+        client_id: "cid".into(),
+        scopes: vec!["https://www.googleapis.com/auth/calendar".into()],
+        username: Some("alice@example.test".into()),
+        refresh_token: Zeroizing::new("1//rt".into()),
+        cached_access_token: Some(Zeroizing::new("ya29.cached-calendar-token".into())),
+        access_token_expires_at_ms: now_ms + 3_600_000,
+        client_secret: None,
+    };
+    let vault = Arc::new(CalendarTestVault {
+        oauth_payload: serde_json::to_string(&stored_oauth).unwrap(),
+    });
+    let policy = AppTcpPolicy::with_test_tls(
+        TcpAccess {
+            allowed_ports: vec![443],
+            allow_dynamic_hosts: true,
+            dns_srv_prefixes: vec![],
+            require_tls: true,
+            allow_start_tls: false,
+        },
+        Arc::clone(&client_cfg),
+        true,
+    );
+    let broker = super::AppTcpBroker::for_test(
+        store,
+        "owner-1".into(),
+        "inst-calendar".into(),
+        policy,
+        vault,
+        Arc::new(UnusedOAuthHttp),
+    );
+
+    let accounts = broker.calendar_accounts().await.unwrap();
+    let discovered: Vec<serde_json::Value> = accounts
+        .iter()
+        .map(|a| serde_json::to_value(a).unwrap())
+        .collect();
+    assert_eq!(discovered.len(), 3);
+
+    // Helper to register a real TLS stream tagged with a logical port-443 peer host.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = TlsAcceptor::from(server_cfg);
+    let accept_task = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _tls = acceptor.accept(tcp).await.unwrap();
+        }
+    });
+    for (stream_id, host) in [
+        ("s-dav", "caldav.example.test"),
+        ("s-google", "www.googleapis.com"),
+        ("s-ms", "graph.microsoft.com"),
+        ("s-evil", "evil.example.test"),
+    ] {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let tls = TlsTransport::handshake(
+            tcp,
+            Arc::clone(&client_cfg),
+            ServerName::try_from("localhost".to_string()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let managed = ManagedStream::spawn(
+            &tokio::runtime::Handle::current(),
+            host.into(),
+            443,
+            StreamTransport::Tls(Box::new(tls)),
+        );
+        broker
+            .inner
+            .streams
+            .lock()
+            .unwrap()
+            .insert(stream_id.into(), managed);
+    }
+    accept_task.await.unwrap();
+
+    // Direct standalone CalDAV bind succeeds through the real handle_bind_account entry point.
+    let dav_bound = broker
+        .handle_bind_account(serde_json::json!({
+            "streamId": "s-dav",
+            "accountLabel": "work-dav",
+            "expectedBindingId": "vb-dav-1",
+            "calendar": true
+        }))
+        .await
+        .unwrap();
+    assert_eq!(dav_bound["authKind"], "secret");
+    assert_eq!(dav_bound["bindingId"], "vb-dav-1");
+
+    // Direct standalone Google OAuth2 bind succeeds.
+    let google_bound = broker
+        .handle_bind_account(serde_json::json!({
+            "streamId": "s-google",
+            "accountLabel": "google-direct",
+            "expectedBindingId": "vb-google-1",
+            "calendar": true
+        }))
+        .await
+        .unwrap();
+    assert_eq!(google_bound["authKind"], "oauth2");
+    assert_eq!(google_bound["bindingId"], "vb-google-1");
+
+    // Mail-shared Microsoft OAuth2 bind still succeeds.
+    let ms_bound = broker
+        .handle_bind_account(serde_json::json!({
+            "streamId": "s-ms",
+            "accountLabel": "ms-shared",
+            "expectedBindingId": "vb-ms-1",
+            "calendar": true
+        }))
+        .await
+        .unwrap();
+    assert_eq!(ms_bound["authKind"], "oauth2");
+    assert_eq!(ms_bound["bindingId"], "vb-ms-1");
+
+    // Non-calendar Mail grant is rejected.
+    let mail_only_err = broker
+        .handle_bind_account(serde_json::json!({
+            "streamId": "s-google",
+            "accountLabel": "mail-only",
+            "expectedBindingId": "vb-mail-only",
+            "calendar": true
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(mail_only_err.code, "ACCOUNT_UNKNOWN");
+
+    // Direct grant cannot bind against an unbound host.
+    let wrong_host_err = broker
+        .handle_bind_account(serde_json::json!({
+            "streamId": "s-evil",
+            "accountLabel": "work-dav",
+            "expectedBindingId": "vb-dav-1",
+            "calendar": true
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_host_err.code, "ACCOUNT_UNKNOWN");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

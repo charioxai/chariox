@@ -9034,3 +9034,1167 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('Row 2564: scroll_to refreshes kernel pointer hover via 1px nudge+return when scrolled, skips after leave/no-op, and avoids Blink dedup on post-scroll move', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const mouseMoves = [];
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseMoved') {
+        mouseMoves.push([params.x, params.y]);
+      }
+      return {};
+    },
+  };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+  const stream = {
+    tab_id: 't', world, issued: 5, acked: 5, resetAt: 1, document_id: 'D1', policy,
+    resources: new Map(), attrSequence: new Map(), identity: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    pageScroll: JSON.stringify([0, 0]), scrollEpoch: 0,
+  };
+  const host = {
+    protection: policy, generation: 1, pageSize: () => ({ width: 800, height: 600 }),
+    scales: new Map(), tabs: new Map([['t', tab]]),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+  mirror.world = async () => world;
+  let scrollPos = [0, 0];
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.point(')) return { x: 200, y: 150, visible: true };
+    if (expr.includes('.scrollTo(')) {
+      const m = /\.scrollTo\((\{.*\})\)/.exec(expr);
+      const arg = m ? JSON.parse(m[1]) : { x: 0, y: 0 };
+      scrollPos = [arg.x, arg.y];
+      return { pos: scrollPos };
+    }
+    return null;
+  };
+
+  // 1. Hover at (200, 150) records stream.lastPointer once admitted by guard().
+  const moveRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'move', node_id: 'n1', x: 10, y: 10 } }, 'viewer');
+  assert.deepEqual(moveRes.input, { kind: 'move', x: 200, y: 150 });
+  await moveRes.guard();
+
+  // 2. scroll_to that actually moves the page does not block on or emit mouseMoved synchronously,
+  // and refreshes hover once after scrolling settles via 1px step and return.
+  const scrollRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 400 } }, 'viewer');
+  await scrollRes.perform();
+  assert.deepEqual(mouseMoves, [], 'scroll_to must not synchronously dispatch mouseMoved');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [[201, 150], [200, 150]], 'scroll_to nudges 1px and returns once scrolling settles');
+
+  // 3. A follow-up move at the exact same (200, 150) at the same hoverScrollEpoch does NOT double-nudge.
+  mouseMoves.length = 0;
+  const sameMove = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'move', node_id: 'n2', x: 10, y: 10 } }, 'viewer');
+  assert.deepEqual(sameMove.input, { kind: 'move', x: 200, y: 150 });
+  await sameMove.guard();
+
+  // 4. No-op scroll_to to the same position [0, 400] does NOT emit redundant mouseMoved nudges.
+  const noopScroll = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 400 } }, 'viewer');
+  await noopScroll.perform();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'no-op scroll_to does not emit spurious mouseMoved');
+
+  // 5. Script/page scroll bumps hoverScrollEpoch; a viewer move at the same viewport coords (200, 150) sets nudge: true
+  // and inputHostTab dispatches the 1px step + return with viewScale.
+  mirror.adoptLeavingPushed(stream, { scroll: [0, 600], ops: [] });
+  const postScriptMove = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'move', node_id: 'n3', x: 10, y: 10 } }, 'viewer');
+  assert.deepEqual(postScriptMove.input, { kind: 'move', x: 200, y: 150, nudge: true }, 'post-scroll same-coord move requests nudge to defeat Blink dedup');
+  const { inputHostTab } = await import('./kernel-browser-input.mjs');
+  const inputBrowser = {
+    committedPageDocument: () => ({ connection, sessionId: 'S' }),
+    inputCapture: { run: async (_c, _s, fn) => fn() },
+  };
+  await inputHostTab(inputBrowser, tab, { kind: 'mirror' }, {
+    viewport: { css_width: 800, css_height: 600 },
+    viewScale: 0.5,
+    documentCurrent: () => true,
+    resolveMirror: async () => postScriptMove,
+  });
+  assert.deepEqual(mouseMoves, [[100.5, 75], [100, 75]], 'inputHostTab nudges 1 CSS px (scaled by viewScale) and returns');
+
+  // 6. After leave, scroll_to does NOT re-hover.
+  mouseMoves.length = 0;
+  const leaveRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'leave' } }, 'viewer');
+  await leaveRes.guard();
+  const afterLeaveScroll = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 800 } }, 'viewer');
+  await afterLeaveScroll.perform();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'scroll_to after leave must not re-hover');
+});
+
+test('Row 2564 settle: N scroll_to steps emit zero mouseMoved during scrolling, at most one refresh after settling, and cancel on wheel, move, press, leave, document change, and close', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const mouseMoves = [];
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseMoved') {
+        mouseMoves.push([params.x, params.y]);
+      }
+      return {};
+    },
+  };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+  const makeStream = () => ({
+    id: 's', tab_id: 't', world, issued: 5, acked: 5, resetAt: 1, document_id: 'D1', policy,
+    resources: new Map(), attrSequence: new Map(), identity: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    pageScroll: JSON.stringify([0, 0]), scrollEpoch: 0,
+  });
+  const stream = makeStream();
+  const host = {
+    protection: policy, generation: 1, pageSize: () => ({ width: 800, height: 600 }),
+    scales: new Map(), tabs: new Map([['t', tab]]),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) },
+  };
+  const streams = new Map([['s', stream]]);
+  const mirror = new Mirror2({ host, require: () => stream, streams });
+  mirror.world = async () => world;
+  let scrollPos = [0, 0];
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.point(')) return { x: 200, y: 150, visible: true };
+    if (expr.includes('.hitCheck(')) return true;
+    if (expr.includes('.scrollTo(')) {
+      const m = /\.scrollTo\((\{.*\})\)/.exec(expr);
+      const arg = m ? JSON.parse(m[1]) : { x: 0, y: 0 };
+      scrollPos = [arg.x, arg.y];
+      return { pos: scrollPos };
+    }
+    return null;
+  };
+  const seedPointer = async () => {
+    const moveRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'move', node_id: 'n1', x: 10, y: 10 } }, 'viewer');
+    await moveRes.guard();
+  };
+  const scrollToY = async y => {
+    const r = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y } }, 'viewer');
+    await r.perform();
+  };
+
+  // N = 8 consecutive scroll_to steps at 15ms cadence: ZERO mouseMoved during all 8 steps, ONE refresh after settle.
+  await seedPointer();
+  for (let i = 1; i <= 8; i++) {
+    await scrollToY(i * 40);
+    assert.deepEqual(mouseMoves, [], `step ${i} of 8 must emit zero mouseMoved while scrolling`);
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.deepEqual(mouseMoves, [], 'still zero mouseMoved immediately after the 8th scroll step');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [[201, 150], [200, 150]], 'exactly one 1px nudge+return refresh after scrolling settles');
+
+  // Cancellation 1: a new wheel (scroll) input cancels a pending refresh.
+  mouseMoves.length = 0;
+  await scrollToY(400);
+  const wheelRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll', node_id: 'n1', x: 10, y: 10, delta_x: 0, delta_y: 40 } }, 'viewer');
+  await wheelRes.guard();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'wheel step cancels pending post-scroll refresh');
+
+  // Cancellation 2: a real pointer move cancels a pending refresh.
+  await scrollToY(460);
+  const realMove = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'move', node_id: 'n1', x: 12, y: 14 } }, 'viewer');
+  await realMove.guard();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'real pointer move cancels pending post-scroll refresh');
+
+  // Cancellation 3: a press (click) cancels a pending refresh.
+  await scrollToY(520);
+  const clickRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'click', node_id: 'n1', x: 10, y: 10 } }, 'viewer');
+  await clickRes.guard();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'click/press cancels pending post-scroll refresh');
+
+  // Cancellation 4: leave cancels a pending refresh.
+  await scrollToY(580);
+  const leaveRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'leave' } }, 'viewer');
+  await leaveRes.guard();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'leave cancels pending post-scroll refresh');
+
+  // Cancellation 5: another document cancels a pending refresh.
+  await seedPointer();
+  await scrollToY(640);
+  tab.document_id = 'D2';
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'document change cancels pending post-scroll refresh');
+  tab.document_id = 'D1';
+
+  // Cancellation 6: stream close/dispose cancels a pending refresh.
+  await seedPointer();
+  await scrollToY(700);
+  mirror.dispose(stream);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'stream dispose cancels pending post-scroll refresh');
+});
+
+test('materialize waits while an image request is in-flight instead of caching partial Page.getResourceContent bytes', async () => {
+  const bodies = new BrowserResponseBodies();
+  const obs = (method, params) => bodies.observe({ sessionId: 'S', method, params });
+  const photo = 'https://www.debian.org/Pics/debconf26_group_photo.jpg';
+  const partialJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x11)]);
+  const fullJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(128, 0x22), Buffer.from([0xff, 0xd9])]);
+  let getResourceContentCalls = 0;
+  const world = {
+    sessionId: 'S',
+    ref: 'obs',
+    frame: { id: 'F', loaderId: 'D1', url: 'https://www.debian.org/' },
+    connection: {
+      async send(method, params) {
+        if (method === 'Page.getResourceTree') return { frameTree: { frame: { id: 'F' }, resources: [{ url: photo }] } };
+        if (method === 'Page.getResourceContent') {
+          getResourceContentCalls++;
+          return { base64Encoded: true, content: partialJpeg.toString('base64') };
+        }
+        if (method === 'Network.getResponseBody' && params.requestId === 'req-photo') {
+          return { base64Encoded: true, body: fullJpeg.toString('base64') };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    },
+  };
+  const mirror = new Mirror2({ host: { browser: { responseBodies: bodies } } });
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loadedCount()')) return 3;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) return { near: [['r1', 684, 420, 287280]], all: ['r1'], hidden: [] };
+    throw new Error(`unexpected eval ${expr}`);
+  };
+  const stream = {
+    tab_id: 't1',
+    document_id: 'D1',
+    issued: 1,
+    acked: 1,
+    movedAt: 0,
+    pageScroll: '[0,0]',
+    frameSlots: new Map(),
+    resources: new Map([['r1', { key: 'r1', kind: 'image', url: photo, state: 'new', tries: 0, sent: false }]]),
+  };
+
+  // Start the image download: headers received, body still streaming (not finished yet).
+  obs('Network.requestWillBeSent', { requestId: 'req-photo', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: photo, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-photo', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: photo, status: 200 } });
+
+  // While in-flight, materialize must NOT read partial bytes from Page.getResourceContent or cache entry as ok.
+  const whileInFlight = await mirror.materialize(world, stream, null, 3);
+  assert.equal(whileInFlight.length, 0, 'must not emit truncated in-flight image');
+  assert.equal(getResourceContentCalls, 0, 'must not call Page.getResourceContent while request is pending');
+  assert.equal(stream.resources.get('r1').state, 'waiting');
+
+  // Once Network.loadingFinished arrives (even with unchanged page loadedCount=3), materialize retries and emits full bytes.
+  obs('Network.loadingFinished', { requestId: 'req-photo' });
+  const afterFinish = await mirror.materialize(world, stream, null, 3);
+  assert.equal(afterFinish.length, 1, 'must emit image once loadingFinished arrives');
+  assert.equal(Buffer.from(afterFinish[0].data_base64, 'base64').equals(fullJpeg), true, 'must emit complete JPEG bytes');
+  assert.equal(getResourceContentCalls, 0);
+
+  // A slow/hung download falls back to provisional Page.getResourceContent bytes once pendingUntil expires,
+  // and later replaces those provisional bytes with the complete response when Network.loadingFinished arrives.
+  const hungPhoto = 'https://www.debian.org/Pics/hung_photo.jpg';
+  stream.resources.set('r2', { key: 'r2', kind: 'image', url: hungPhoto, state: 'new', tries: 0, sent: false });
+  world.connection.send = async (method, params) => {
+    if (method === 'Page.getResourceTree') return { frameTree: { frame: { id: 'F' }, resources: [{ url: hungPhoto }] } };
+    if (method === 'Page.getResourceContent') {
+      getResourceContentCalls++;
+      return { base64Encoded: true, content: partialJpeg.toString('base64') };
+    }
+    if (method === 'Network.getResponseBody' && params.requestId === 'req-hung') {
+      return { base64Encoded: true, body: fullJpeg.toString('base64') };
+    }
+    throw new Error(`unexpected ${method}`);
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loadedCount()')) return 3;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) return { near: [['r2', 684, 420, 287280]], all: ['r2'], hidden: [] };
+    throw new Error(`unexpected eval ${expr}`);
+  };
+  obs('Network.requestWillBeSent', { requestId: 'req-hung', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: hungPhoto, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-hung', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: hungPhoto, status: 200, mimeType: 'image/jpeg' } });
+  const beforeExpiry = await mirror.materialize(world, stream, null, 3);
+  assert.equal(beforeExpiry.length, 0, 'slow request still waits before bounded expiry');
+  assert.ok(stream.resources.get('r2').pendingUntil > Date.now(), 'waiting entry records pendingUntil');
+  // Expire the request timestamp and verify materialize delivers provisional fallback bytes.
+  const reqEntry = [...bodies.requests.values()].find(e => e.requestId === 'req-hung');
+  reqEntry.startedAt = Date.now() - 10_000;
+  reqEntry.responseAt = Date.now() - 10_000;
+  stream.resources.get('r2').pendingUntil = Date.now() - 1;
+  const afterExpiry = await mirror.materialize(world, stream, null, 3);
+  assert.equal(afterExpiry.length, 1, 'slow/hung request must deliver provisional fallback after bounded wait');
+  assert.equal(Buffer.from(afterExpiry[0].data_base64, 'base64').equals(partialJpeg), true);
+  assert.equal(stream.resources.get('r2').provisional, true, 'timed-out fallback bytes stay marked provisional');
+  assert.equal(getResourceContentCalls, 1);
+
+  // When the slow download later finishes (after the 4 s provisional preview), full bytes replace the provisional ones.
+  obs('Network.loadingFinished', { requestId: 'req-hung' });
+  const afterLateFinish = await mirror.materialize(world, stream, null, 3);
+  assert.equal(afterLateFinish.length, 1, 'completed response must replace earlier provisional fallback bytes');
+  assert.equal(Buffer.from(afterLateFinish[0].data_base64, 'base64').equals(fullJpeg), true, 'replacement must deliver complete JPEG bytes');
+  assert.equal(stream.resources.get('r2').provisional, false, 'provisional flag clears once complete bytes arrive');
+});
+
+test('batched provisional replacements apply both full bodies even when the second read resolves before the first', async () => {
+  const bodies = new BrowserResponseBodies();
+  const obs = (method, params) => bodies.observe({ sessionId: 'S', method, params });
+  const urlA = 'https://www.debian.org/Pics/slow_a.jpg';
+  const urlB = 'https://www.debian.org/Pics/slow_b.jpg';
+  const partialA = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x11)]);
+  const partialB = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x22)]);
+  const fullA = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(128, 0xaa), Buffer.from([0xff, 0xd9])]);
+  const fullB = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(128, 0xbb), Buffer.from([0xff, 0xd9])]);
+
+  let releaseFirstRead;
+  const firstReadGate = new Promise(resolve => { releaseFirstRead = resolve; });
+  let secondReadResolved = false;
+
+  const world = {
+    sessionId: 'S',
+    frame: { id: 'F', loaderId: 'D1' },
+    documentId: 'D1',
+    ref: 'obs',
+    connection: {
+      send: async (method, params) => {
+        if (method === 'Page.getResourceTree') {
+          return { frameTree: { frame: { id: 'F' }, resources: [{ url: urlA }, { url: urlB }] } };
+        }
+        if (method === 'Page.getResourceContent') {
+          const buf = params.url === urlA ? partialA : partialB;
+          return { content: buf.toString('base64'), base64Encoded: true };
+        }
+        if (method === 'Network.getResponseBody') {
+          if (params.requestId === 'req-b') {
+            secondReadResolved = true;
+            queueMicrotask(() => releaseFirstRead());
+            return { body: fullB.toString('base64'), base64Encoded: true };
+          }
+          if (params.requestId === 'req-a') {
+            await firstReadGate;
+            return { body: fullA.toString('base64'), base64Encoded: true };
+          }
+        }
+        throw new Error(`unexpected CDP ${method}`);
+      },
+    },
+  };
+
+  const mirror = new Mirror2({ host: { browser: { responseBodies: bodies } } });
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loadedCount()')) return 2;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) {
+      return {
+        near: [['r1', 320, 240, 76800], ['r2', 320, 240, 76800]],
+        hidden: [],
+        all: ['r1', 'r2'],
+      };
+    }
+    return null;
+  };
+  const stream = {
+    tab_id: 'tab-1',
+    document_id: 'D1',
+    issued: 1,
+    movedAt: 0,
+    pageScroll: '0,0',
+    scrollEpoch: 0,
+    loadedCount: -1,
+    frameSlots: new Map(),
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'image', url: urlA, state: 'new', tries: 0, sent: false }],
+      ['r2', { key: 'r2', kind: 'image', url: urlB, state: 'new', tries: 0, sent: false }],
+    ]),
+  };
+
+  // Both slow images time out past 4 s and deliver provisional previews.
+  obs('Network.requestWillBeSent', { requestId: 'req-a', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: urlA, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-a', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: urlA, status: 200, mimeType: 'image/jpeg' } });
+  obs('Network.requestWillBeSent', { requestId: 'req-b', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: urlB, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-b', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: urlB, status: 200, mimeType: 'image/jpeg' } });
+  for (const req of bodies.requests.values()) {
+    req.startedAt = Date.now() - 10_000;
+    req.responseAt = Date.now() - 10_000;
+  }
+  const previews = await mirror.materialize(world, stream, null, 2);
+  assert.equal(previews.length, 2, 'both expired slow images deliver provisional previews');
+  assert.equal(stream.resources.get('r1').provisional, true);
+  assert.equal(stream.resources.get('r2').provisional, true);
+
+  // Simulate viewer ack pruning of the provisional preview bytes (line 1425): resource buffer is freed,
+  // while url and provisionalResourceId remain so late completion can still replace the preview.
+  for (const entry of [stream.resources.get('r1'), stream.resources.get('r2')]) {
+    entry.resource = entry.preview = null;
+    if (!entry.provisional) entry.url = '';
+  }
+
+  // Both finish together; startReading prefetches r2 alongside r1, and r2 resolves BEFORE r1.
+  obs('Network.loadingFinished', { requestId: 'req-a' });
+  obs('Network.loadingFinished', { requestId: 'req-b' });
+  const replacements = await mirror.materialize(world, stream, null, 2);
+  assert.equal(secondReadResolved, true, 'second prefetched read must have resolved while awaiting first');
+  assert.equal(replacements.length, 2, 'both completed images must replace their provisional previews');
+  const byKey = new Map(replacements.map(r => [r.key, Buffer.from(r.data_base64, 'base64')]));
+  assert.equal(byKey.get('r1')?.equals(fullA), true, 'r1 must receive complete bytes');
+  assert.equal(byKey.get('r2')?.equals(fullB), true, 'r2 must receive complete bytes even after out-of-order prefetch');
+  assert.equal(stream.resources.get('r1').provisional, false);
+  assert.equal(stream.resources.get('r2').provisional, false);
+});
+
+test('initial reset waits once for pending @import sub-sheets and delivers imported CSS in the first packet', async () => {
+  const policy = { id: 'p1' };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const stream = {
+    id: 's', tab_id: 't', scope: 'viewer', issued: 0, resetAt: 1, acked: 0, document_id: 'D1', policy,
+    viewportFirst: true, header: {}, resources: new Map(), attrSequence: new Map(),
+    clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '',
+  };
+  const decode = p => p.encoding === 'deflate' ? JSON.parse(inflateRawSync(Buffer.from(p.packet_base64, 'base64'), { finishFlush: zlib.Z_SYNC_FLUSH }).toString('utf8')) : p;
+  let snapCalls = 0, waitCalls = 0, prefetchCalls = 0;
+  const host = {
+    generation: 1, pageSize: () => ({ width: 768, height: 842 }), scales: new Map([['t', 1]]),
+    protection: policy,
+    browser: {
+      connection: {
+        isOpen: () => true,
+        send: async (method, params) => {
+          if (method === 'Runtime.evaluate') {
+            const expr = params.expression;
+            if (expr.includes('.snapshot(')) {
+              snapCalls++;
+              const loaded = snapCalls > 1;
+              const snap = {
+                root: 'n1', copy: snapCalls,
+                nodes: [
+                  { id: 'n1', parent: null, kind: 'document' },
+                  { id: 'n2', parent: 'n1', kind: 'element', tag: 'html', attrs: {} },
+                  { id: 'n3', parent: 'n2', kind: 'element', tag: 'style', attrs: {}, css: loaded ? '.hidecss{display:none}' : '.outer{color:red}' },
+                ],
+                ops: [], resources: [], sheets: [],
+                title: 'Debian', snapshot_complete: false,
+                snapshot_viewport_complete: loaded,
+                ...(loaded ? {} : { pending_imports: true }),
+                font_failures: [], scroll: [0, 0], focused: null, focus_visible: false,
+                selection: null, fragment: null, revision: snapCalls, opaque: false,
+                closed_candidates: false, full_pending: 0, media_playing: false,
+              };
+              return { result: { value: JSON.stringify(snap) } };
+            }
+            if (expr.includes('.waitPendingImports(')) {
+              waitCalls++;
+              return { result: { value: true } };
+            }
+            if (expr.includes('.opaqueBoxes()')) return { result: { value: [] } };
+          }
+          return { result: { value: null } };
+        },
+      },
+      documentIdsByTarget: new Map([['T', 'D1']]),
+      sessionsByTarget: new Map([['T', 'S1']]),
+      appTabs: { flushDrafts: async () => false },
+    },
+    mirrorTarget: async () => tab,
+    timing: Object.assign(() => {}, { event() {} }),
+  };
+  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+  const world = { connection: host.browser.connection, sessionId: 'S1', frame: { loaderId: 'D1', url: tab.url }, ref: 'obs' };
+  mirror.world = async () => world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.protectTargets = async () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.prefetchSheets = w => { prefetchCalls++; w.sheetReads = new Map(); };
+  mirror.sheetOps = async () => [];
+  mirror.frames = {
+    attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }),
+    project: (_s, p) => p,
+    hasPendingSheets: () => false,
+  };
+
+  const packet = decode(await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 0 }, 'viewer', undefined, Date.now() + 5000));
+  assert.equal(waitCalls, 1, 'must wait once for pending @import sub-sheets');
+  assert.equal(snapCalls, 2, 'must re-snapshot after @import sub-sheets settle');
+  assert.equal(prefetchCalls, 2, 'must refresh sheet prefetch after @import sub-sheets load');
+  assert.equal(packet.snapshot_viewport_complete, true, 'first packet delivered to viewer is viewport-complete');
+  assert.equal('pending_imports' in packet, false, 'internal pending_imports flag must not leak onto wire packet');
+  assert.ok(JSON.stringify(packet.nodes).includes('.hidecss{display:none}'), 'first packet must contain imported CSS');
+
+  // Subsequent resync on the same document_id must NOT wait a second time.
+  stream.resetAt = stream.issued + 1;
+  snapCalls = 0;
+  await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: packet.sequence }, 'viewer', undefined, Date.now() + 5000);
+  assert.equal(waitCalls, 1, 'must wait at most once per document_id');
+
+  // Timeout fallback (waitPendingImports returns false) still re-snapshots.
+  stream.waitedPendingImportsFor = null;
+  stream.resetAt = stream.issued + 1;
+  snapCalls = 0;
+  let timeoutWaitCalls = 0;
+  const origEval = host.browser.connection.send;
+  host.browser.connection.send = async (method, params) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('.waitPendingImports(')) {
+      timeoutWaitCalls++;
+      return { result: { value: false } };
+    }
+    return origEval(method, params);
+  };
+  const timeoutPacket = decode(await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: packet.sequence }, 'viewer', undefined, Date.now() + 5000));
+  assert.equal(timeoutWaitCalls, 1, 'waitPendingImports ran on fresh document reset');
+  assert.equal(snapCalls, 2, 'timeout fallback must still re-snapshot instead of shipping a stale pre-wait snapshot');
+  assert.equal(timeoutPacket.snapshot_viewport_complete, true, 're-snapshot after timeout reports fresh viewport completion');
+
+  // Flush command bypasses waitPendingImports.
+  stream.waitedPendingImportsFor = null;
+  stream.resetAt = stream.issued + 1;
+  snapCalls = 0;
+  await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: timeoutPacket.sequence, flush: true }, 'viewer', undefined, Date.now() + 5000);
+  assert.equal(timeoutWaitCalls, 1, 'flush must bypass waitPendingImports');
+  assert.equal(snapCalls, 1, 'flush must not re-snapshot');
+});
+
+test('initial reset waits once for render-blocking stylesheets and delivers styled CSS in the first packet', async () => {
+  const policy = { id: 'p1' };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const stream = {
+    id: 's', tab_id: 't', scope: 'viewer', issued: 0, resetAt: 1, acked: 0, document_id: 'D1', policy,
+    viewportFirst: true, header: {}, resources: new Map(), attrSequence: new Map(),
+    clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '',
+  };
+  let snapCalls = 0, waitCalls = 0, prefetchCalls = 0;
+  const host = {
+    generation: 1, pageSize: () => ({ width: 768, height: 842 }), scales: new Map([['t', 1]]),
+    protection: policy,
+    browser: {
+      connection: {
+        isOpen: () => true,
+        send: async (method, params) => {
+          if (method === 'Runtime.evaluate') {
+            const expr = params.expression;
+            if (expr.includes('.snapshot(')) {
+              snapCalls++;
+              const loaded = snapCalls > 1;
+              const snap = {
+                root: 'n1', copy: snapCalls,
+                nodes: [
+                  { id: 'n1', parent: null, kind: 'document' },
+                  { id: 'n2', parent: 'n1', kind: 'element', tag: 'html', attrs: {} },
+                  { id: 'n3', parent: 'n2', kind: 'element', tag: 'style', attrs: {}, css: loaded ? 'body{margin:0}' : '' },
+                ],
+                ops: [], resources: [], sheets: [],
+                title: 'Styled', snapshot_complete: false,
+                snapshot_viewport_complete: loaded,
+                ...(loaded ? {} : { blocking_sheets: true }),
+                font_failures: [], scroll: [0, 0], focused: null, focus_visible: false,
+                selection: null, fragment: null, revision: snapCalls, opaque: false,
+                closed_candidates: false, full_pending: 0, media_playing: false,
+              };
+              return { result: { value: JSON.stringify(snap) } };
+            }
+            if (expr.includes('.waitBlockingSheets(')) {
+              waitCalls++;
+              return { result: { value: true } };
+            }
+            if (expr.includes('.opaqueBoxes()')) return { result: { value: [] } };
+          }
+          return { result: { value: null } };
+        },
+      },
+      documentIdsByTarget: new Map([['T', 'D1']]),
+      sessionsByTarget: new Map([['T', 'S1']]),
+      appTabs: { flushDrafts: async () => false },
+    },
+    mirrorTarget: async () => tab,
+    timing: Object.assign(() => {}, { event() {} }),
+  };
+  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+  const world = { connection: host.browser.connection, sessionId: 'S1', frame: { loaderId: 'D1', url: tab.url }, ref: 'obs' };
+  mirror.world = async () => world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.protectTargets = async () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.prefetchSheets = w => { prefetchCalls++; w.sheetReads = new Map(); };
+  mirror.sheetOps = async () => [];
+  mirror.frames = {
+    attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }),
+    project: (_s, p) => p,
+    hasPendingSheets: () => false,
+  };
+
+  const packet = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 0 }, 'viewer', undefined, Date.now() + 5000);
+  assert.equal(waitCalls, 1, 'must wait once for pending render-blocking stylesheets');
+  assert.equal(snapCalls, 2, 'must re-snapshot after render-blocking stylesheets settle');
+  assert.equal(prefetchCalls, 2, 'must refresh sheet prefetch after render-blocking stylesheets load');
+  assert.equal(packet.snapshot_viewport_complete, true, 'first packet delivered to viewer is viewport-complete and styled');
+  assert.equal('blocking_sheets' in packet, false, 'internal blocking_sheets flag must not leak onto the wire packet');
+  assert.equal(packet.nodes.find(n => n[0] === 1 && Array.isArray(n) === false), undefined);
+  assert.ok(JSON.stringify(packet.nodes).includes('body{margin:0}'), 'first packet must contain loaded stylesheet CSS');
+
+  // A subsequent resync on the same document_id must NOT wait a second time.
+  stream.resetAt = stream.issued + 1;
+  snapCalls = 0;
+  await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: packet.sequence }, 'viewer', undefined, Date.now() + 5000);
+  assert.equal(waitCalls, 1, 'must wait at most once per document_id');
+
+  // Timeout fallback (waitBlockingSheets returns false) still re-snapshots so the viewer receives
+  // fresh DOM and snapshot_viewport_complete:true once the hold budget has elapsed.
+  stream.waitedBlockingSheetsFor = null;
+  stream.resetAt = stream.issued + 1;
+  snapCalls = 0;
+  let timeoutWaitCalls = 0;
+  const origEval = host.browser.connection.send;
+  host.browser.connection.send = async (method, params) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('.waitBlockingSheets(')) {
+      timeoutWaitCalls++;
+      return { result: { value: false } };
+    }
+    return origEval(method, params);
+  };
+  const timeoutPacket = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: packet.sequence }, 'viewer', undefined, Date.now() + 5000);
+  assert.equal(timeoutWaitCalls, 1, 'waitBlockingSheets ran on fresh document reset');
+  assert.equal(snapCalls, 2, 'timeout fallback must still re-snapshot instead of shipping a stale pre-wait snapshot');
+  assert.equal(timeoutPacket.snapshot_viewport_complete, true, 're-snapshot after timeout reports fresh viewport completion');
+});
+
+test('non-input DOM mutations coalesce until after animation-frame callbacks while user input and hidden tabs wake immediately', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let moCallback = null;
+  class FakeMutationObserver { constructor(cb) { moCallback = cb; } observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    return {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null, hasAttribute: n => map.has(n),
+      getAttributeNames: () => [...map.keys()],
+      matches: () => false, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20 }),
+    };
+  };
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body'), mount = mkEl('div', { id: 'mount' });
+  const styleEl = mkEl('style', { id: 'cssinjs' });
+  styleEl.sheet = { cssRules: [], disabled: false, media: { mediaText: '' }, ownerNode: styleEl };
+  html.childNodes = [head, body]; head.parentNode = html; body.parentNode = html;
+  head.childNodes = [styleEl]; styleEl.parentNode = head;
+  body.childNodes = [mount]; mount.parentNode = body;
+  const all = [html, head, styleEl, body, mount];
+  const listeners = new Map();
+  let nowMs = 5000;
+  let nextRafId = 0;
+  const rafQueue = new Map();
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'test', hidden: false,
+    documentElement: html, head, body, childNodes: [html],
+    fonts: { size: 0, addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    adoptedStyleSheets: [], activeElement: body, location: { origin: 'https://example.test', hash: '' },
+    getElementsByTagName: t => t === '*' ? all : all.filter(e => e.localName === t),
+    querySelectorAll: sel => sel.includes('style') ? [styleEl] : [],
+    getSelection: () => null,
+    addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); },
+    removeEventListener() {},
+    getRootNode() { return doc; },
+  };
+  html.parentNode = doc;
+  for (const n of all) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+    CSSStyleRule: class {}, CSSMediaRule: class {}, CSSSupportsRule: class {}, CSSLayerBlockRule: class {},
+    CSSContainerRule: class {}, CSSScopeRule: class {}, CSSGroupingRule: class {}, CSSLayerStatementRule: class {},
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => nowMs },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', position: 'static', float: 'none', boxSizing: 'content-box', marginTop: '0px', marginBottom: '0px', paddingTop: '0px', paddingBottom: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' }),
+    addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); },
+    removeEventListener() {}, URL,
+    requestAnimationFrame: cb => { const id = ++nextRafId; rafQueue.set(id, cb); return id; },
+    cancelAnimationFrame: id => { rafQueue.delete(id); },
+    setTimeout, clearTimeout,
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s-raf');
+  try {
+    obs.snapshot([], {});
+    // 1. Non-input DOM mutation holds waitDrain until after rAF callbacks finish so CSS-in-JS flushes atomically.
+    let settled = false;
+    const parked = obs.waitDrain(500).then(delta => { settled = true; return delta; });
+    const hero = mkEl('div', { class: '_7bs28v' }); hero.ownerDocument = doc; hero.parentNode = mount;
+    mount.childNodes.push(hero); all.push(hero);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [hero], removedNodes: [] }]);
+    await new Promise(r => setTimeout(r, 2));
+    assert.equal(settled, false, 'non-input mutation must wait for animation frame before waking waitDrain');
+    assert.equal(rafQueue.size, 1, 'observer scheduled one rAF frame wake');
+    // Simulate Aphrodite flushing CSS during the same rAF frame.
+    styleEl.sheet.cssRules = [{ cssText: '._7bs28v { height: 240px; }' }];
+    moCallback([{ type: 'childList', target: styleEl, addedNodes: [], removedNodes: [] }]);
+    for (const [id, cb] of [...rafQueue]) { rafQueue.delete(id); cb(nowMs); }
+    const delta = await parked;
+    assert.ok(JSON.stringify(delta.ops).includes('_7bs28v'), 'hydrated DOM included');
+    assert.ok(delta.ops.some(o => o.op === 'css' && String(o.css).includes('height: 240px')), 'same-frame CSS-in-JS flush included in the same delta');
+
+    // 2. User click updates lastInputAt so subsequent DOM mutation wakes immediately without waiting for rAF.
+    nowMs = 6000;
+    for (const fn of listeners.get('click') ?? []) fn({ composedPath: () => [body], target: body });
+    const parkedInput = obs.waitDrain(500);
+    const echo = mkEl('p', { id: 'echo' }); echo.ownerDocument = doc; echo.parentNode = mount;
+    mount.childNodes.push(echo); all.push(echo);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [echo], removedNodes: [] }]);
+    const inputDelta = await Promise.race([parkedInput, new Promise((_, rej) => setTimeout(() => rej(new Error('input echo stalled on rAF')), 15))]);
+    assert.ok(JSON.stringify(inputDelta.ops).includes('echo'), 'user input echo wakes immediately without waiting for rAF');
+    assert.equal(rafQueue.size, 0, 'input-driven mutation must not schedule rAF wake');
+
+    // 3. Hidden/background document wakes immediately without waiting for throttled rAF.
+    nowMs = 9000;
+    doc.hidden = true;
+    const parkedHidden = obs.waitDrain(500);
+    const bgNode = mkEl('p', { id: 'bg' }); bgNode.ownerDocument = doc; bgNode.parentNode = mount;
+    mount.childNodes.push(bgNode); all.push(bgNode);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [bgNode], removedNodes: [] }]);
+    const hiddenDelta = await Promise.race([parkedHidden, new Promise((_, rej) => setTimeout(() => rej(new Error('hidden tab stalled on rAF')), 15))]);
+    assert.ok(JSON.stringify(hiddenDelta.ops).includes('bg'), 'hidden document mutation wakes immediately');
+
+    // 4. Non-input mutation arriving BEFORE a credit enters read()/drain(), and external wake() (bulk ack),
+    //    must keep records coalescing until rAF fires (while forced drain(false, true) for command.flush drains immediately).
+    nowMs = 12000;
+    doc.hidden = false;
+    const betweenNode = mkEl('div', { class: '_between' }); betweenNode.ownerDocument = doc; betweenNode.parentNode = mount;
+    mount.childNodes.push(betweenNode); all.push(betweenNode);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [betweenNode], removedNodes: [] }]);
+    assert.equal(rafQueue.size, 1, 'mutation between credits armed rAF wake');
+    const preRead = obs.drain();
+    assert.equal(preRead.ops.length, 0, 'non-forced drain() must leave coalescing records pending for waitDrain');
+    assert.equal(rafQueue.size, 1, 'non-forced drain() must keep rAF wake armed');
+    // Bulk ack wakes parked waitDrain via obs.wake() without cancelling rAF coalescing.
+    const parkedAck = obs.waitDrain(500);
+    obs.wake();
+    const ackDelta = await parkedAck;
+    assert.equal(ackDelta.ops.length, 0, 'external obs.wake() must not prematurely drain coalescing records');
+    assert.equal(rafQueue.size, 1, 'external obs.wake() must keep rAF wake armed');
+    // Now park waitDrain again, flush CSS in the same rAF frame, and verify DOM + CSS arrive atomically.
+    const parkedAfter = obs.waitDrain(500);
+    styleEl.sheet.cssRules.push({ cssText: '._between { padding: 20px; }' });
+    moCallback([{ type: 'childList', target: styleEl, addedNodes: [], removedNodes: [] }]);
+    for (const [id, cb] of [...rafQueue]) { rafQueue.delete(id); cb(nowMs); }
+    const atomicDelta = await parkedAfter;
+    assert.ok(JSON.stringify(atomicDelta.ops).includes('_between'), 'between-credit DOM included after rAF');
+    assert.ok(atomicDelta.ops.some(o => o.op === 'css' && String(o.css).includes('padding: 20px')), 'same-frame CSS flush included atomically');
+    // 5. Explicit flush (drain(false, true)) forces immediate drain even while rAF is armed.
+    const flushNode = mkEl('div', { class: '_flushed' }); flushNode.ownerDocument = doc; flushNode.parentNode = mount;
+    mount.childNodes.push(flushNode); all.push(flushNode);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [flushNode], removedNodes: [] }]);
+    assert.equal(rafQueue.size, 1, 'mutation armed rAF wake before flush');
+    const flushed = obs.drain(false, true);
+    assert.ok(JSON.stringify(flushed.ops).includes('_flushed'), 'forced drain(false, true) flushes coalescing records immediately');
+    assert.equal(rafQueue.size, 0, 'forced drain(false, true) cancels pending rAF wake');
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('observer morph() only reuses detached nodes with matching id and class', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let moCallback = null;
+  class FakeMutationObserver {
+    constructor(cb) { moCallback = cb; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    return {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, parentElement: null, childNodes: [],
+      get children() { return this.childNodes.filter(c => c.nodeType === 1); },
+      isConnected: true, baseURI: 'https://example.test/',
+      get attributes() { return [...map.entries()].map(([name, value]) => ({ name, value })); },
+      getAttribute: name => (map.has(name) ? map.get(name) : null),
+      setAttribute: (name, value) => { map.set(name, String(value)); },
+      hasAttribute: name => map.has(name),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 100, top: 0, left: 0, right: 100, bottom: 100 }),
+    };
+  };
+  const mkText = data => ({ nodeType: 3, data, parentNode: null, isConnected: true, ownerDocument: null });
+  const attach = (parent, ...kids) => {
+    for (const k of kids) {
+      k.parentNode = parent;
+      if (k.nodeType === 1) k.parentElement = parent;
+      k.ownerDocument = doc;
+      parent.childNodes.push(k);
+    }
+  };
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+  const host = mkEl('div', { id: 'host' });
+  const skelA = mkEl('div', { class: '_9wgqyv wb-view' });
+  const skelB = mkEl('div', { class: '_izxg20 wb-view' });
+  const idHost = mkEl('div', { id: 'id-host' });
+  const panelOld = mkEl('div', { id: 'panel-a', class: 'box' });
+  const listWrap = mkEl('div', { class: 'suggestions' });
+  const itemOld = mkEl('div', { class: 'item' });
+  const itemTextOld = mkText('Ada');
+  const all = [html, head, body, host, skelA, skelB, idHost, panelOld, listWrap, itemOld];
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    createElement: tag => mkEl(tag),
+    getSelection: () => null, getElementsByTagName: () => all,
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc; html.ownerDocument = doc;
+  attach(html, head, body);
+  attach(body, host, idHost, listWrap);
+  attach(host, skelA, skelB);
+  attach(idHost, panelOld);
+  attach(listWrap, itemOld);
+  attach(itemOld, itemTextOld);
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+    CSSLayerStatementRule: class {},
+    devicePixelRatio: 1, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    matchMedia: () => ({ matches: true }),
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression('s-morph-id'), win);
+  const obs = win.__charioxMirror2.get('s-morph-id');
+  try {
+    const snap = obs.snapshot([], { density: 1 });
+    const recOf = pred => snap.nodes.find(pred);
+    const hostRec = recOf(n => n.attrs?.id === 'host');
+    const idHostRec = recOf(n => n.attrs?.id === 'id-host');
+    const skelARec = recOf(n => n.attrs?.class === '_9wgqyv wb-view');
+    const skelBRec = recOf(n => n.attrs?.class === '_izxg20 wb-view');
+    const panelRec = recOf(n => n.attrs?.id === 'panel-a');
+    const itemRec = recOf(n => n.attrs?.class === 'item');
+    assert.ok(hostRec && idHostRec && skelARec && skelBRec && panelRec && itemRec, 'initial nodes mirrored');
+
+    // 1a. Replacing skeleton divs with different-class banner divs must NOT morph.
+    skelA.isConnected = false; skelB.isConnected = false;
+    const bannerA = mkEl('div', { class: '_7bs28v wb-view' });
+    const bannerB = mkEl('div', { class: '_7bs28v wb-view' });
+    host.childNodes = [];
+    attach(host, bannerA, bannerB);
+    moCallback([{ type: 'childList', target: host, removedNodes: [skelA, skelB], addedNodes: [bannerA, bannerB] }]);
+    const d1 = obs.drain();
+    const hostCh = d1.ops.find(o => o.op === 'children' && o.id === hostRec.id);
+    assert.ok(hostCh, 'host children op emitted');
+    assert.ok(!hostCh.children.includes(skelARec.id), 'different-class banner must not reuse skeleton A node id');
+    assert.ok(!hostCh.children.includes(skelBRec.id), 'different-class banner must not reuse skeleton B node id');
+    assert.equal(hostCh.nodes.filter(n => n.tag === 'div').length, 2, 'both different-class replacement divs serialize as fresh nodes');
+
+    // 1b. Replacing a panel with the SAME class ('box') but different id ('panel-a' -> 'panel-b') must NOT morph.
+    panelOld.isConnected = false;
+    const panelNew = mkEl('div', { id: 'panel-b', class: 'box' });
+    idHost.childNodes = [];
+    attach(idHost, panelNew);
+    moCallback([{ type: 'childList', target: idHost, removedNodes: [panelOld], addedNodes: [panelNew] }]);
+    const d1b = obs.drain();
+    const idHostCh = d1b.ops.find(o => o.op === 'children' && o.id === idHostRec.id);
+    assert.ok(idHostCh, 'id-host children op emitted');
+    assert.ok(!idHostCh.children.includes(panelRec.id), 'different-id panel with same class must not reuse old panel node id');
+    assert.equal(idHostCh.nodes.filter(n => n.attrs?.id === 'panel-b').length, 1, 'different-id panel serializes as fresh node');
+
+    // 2. Rebuilding a suggestion item with the SAME id and class still morphs in place (same id, only text op).
+    itemOld.isConnected = false; itemTextOld.isConnected = false;
+    const itemNew = mkEl('div', { class: 'item' });
+    const itemTextNew = mkText('Bob');
+    attach(itemNew, itemTextNew);
+    listWrap.childNodes = [];
+    attach(listWrap, itemNew);
+    moCallback([{ type: 'childList', target: listWrap, removedNodes: [itemOld], addedNodes: [itemNew] }]);
+    const d2 = obs.drain();
+    assert.ok(d2.ops.some(o => o.op === 'text' && o.text === 'Bob'), 'same-class suggestion item still morphs text in place');
+    assert.ok(!d2.ops.some(o => o.op === 'children' && o.nodes?.length), 'same-class morph emits no fresh element nodes');
+
+    // 3. Recursive morph: same-class wrapper morphs, but a different-class child inside it gets a fresh node id.
+    itemNew.isConnected = false; itemTextNew.isConnected = false;
+    const subSkel = mkEl('div', { class: 'sub-skel' });
+    const itemWithChild = mkEl('div', { class: 'item' });
+    attach(itemWithChild, subSkel);
+    listWrap.childNodes = [];
+    attach(listWrap, itemWithChild);
+    moCallback([{ type: 'childList', target: listWrap, removedNodes: [itemNew], addedNodes: [itemWithChild] }]);
+    const d3 = obs.drain();
+    const subSkelRec = d3.ops.find(o => o.op === 'children' && o.id === itemRec.id)?.nodes?.find(n => n.attrs?.class === 'sub-skel');
+    assert.ok(subSkelRec, 'nested child serialized under morphed wrapper');
+    itemWithChild.isConnected = false; subSkel.isConnected = false;
+    const itemWithReal = mkEl('div', { class: 'item' });
+    const subReal = mkEl('div', { class: 'sub-real' });
+    attach(itemWithReal, subReal);
+    listWrap.childNodes = [];
+    attach(listWrap, itemWithReal);
+    moCallback([{ type: 'childList', target: listWrap, removedNodes: [itemWithChild], addedNodes: [itemWithReal] }]);
+    const d4 = obs.drain();
+    const itemCh = d4.ops.find(o => o.op === 'children' && o.id === itemRec.id);
+    assert.ok(itemCh, 'wrapper kept its id while swapping child');
+    assert.ok(!itemCh.children.includes(subSkelRec.id), 'different-class nested child must not reuse detached skeleton id');
+    assert.equal(itemCh.nodes.filter(n => n.attrs?.class === 'sub-real').length, 1, 'different-class nested child serializes fresh');
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('Row 2430: Mirror2 observer marks password inputs with inert chariox-password="1", strips untrusted chariox-password, and updates on type toggle', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let observerCb = null;
+  class FakeMutationObserver {
+    constructor(cb) { observerCb = cb; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class FakeDOMMatrixReadOnly { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', position: 'static', overflowX: 'visible', overflowY: 'visible',
+    transform: 'none', perspective: 'none', filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    contain: 'none', willChange: 'auto', contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
+    paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+    borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
+  };
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'pw-test',
+    baseURI: 'https://pw.example/', location: { href: 'https://pw.example/', hash: '' },
+    styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+    visibilityState: 'visible', fullscreenElement: null,
+  };
+  const allNodes = [];
+  const makeEl = (tag, attrMap, parent) => {
+    const map = new Map(Object.entries(attrMap ?? {}));
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      get attributes() { return [...map.entries()].map(([name, value]) => ({ name, value })); },
+      childNodes: [], children: [], validity: { customError: false }, validationMessage: '',
+      parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+      ownerDocument: doc, isConnected: true, assignedSlot: null, shadowRoot: null,
+      value: '', checked: false, selectedIndex: -1, selectionStart: 0, selectionEnd: 0,
+      get type() { return (map.get('type') ?? 'text').toLowerCase(); },
+      setAttr(k, v) { if (v === null) map.delete(k); else map.set(k, v); },
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      hasAttribute: (k) => map.has(k),
+      getRootNode: () => doc,
+      getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, width: 200, height: 32, right: 200, bottom: 32 }),
+      matches: () => false, querySelectorAll: () => [], _style: { ...defaultStyle },
+    };
+    if (parent) { parent.childNodes.push(node); parent.children.push(node); }
+    allNodes.push(node);
+    return node;
+  };
+  const html = makeEl('html', {}, null);
+  const body = makeEl('body', {}, html);
+  const pw = makeEl('input', { id: 'pw', type: 'password' }, body);
+  const spoof = makeEl('input', { id: 'spoof', type: 'text', 'chariox-password': '1' }, body);
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+  doc.getElementsByTagName = () => allNodes;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    DOMMatrixReadOnly: FakeDOMMatrixReadOnly, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    ShadowRoot: function ShadowRoot() {}, devicePixelRatio: 1, innerWidth: 390, innerHeight: 684, scrollX: 0, scrollY: 0,
+    getComputedStyle: (el) => el._style ?? defaultStyle,
+    addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout, performance: { now: () => 0 },
+  };
+  win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+  const obs = win.__charioxMirror2.get('s-pw');
+  try {
+    const snap = JSON.parse(JSON.stringify(obs.snapshot()));
+    const byId = new Map(snap.nodes.filter(n => n.attrs?.id).map(n => [n.attrs.id, n]));
+    const pwRec = byId.get('pw');
+    const spoofRec = byId.get('spoof');
+    assert.equal(pwRec.attrs.type, 'text', 'password input still travels as type="text"');
+    assert.equal(pwRec.attrs['chariox-password'], '1', 'password input carries inert chariox-password="1"');
+    assert.equal(spoofRec.attrs['chariox-password'], undefined, 'untrusted page chariox-password attribute on text input is stripped');
+
+    // Dynamic "Show password" toggle: type="password" -> type="text" re-serializes without chariox-password.
+    pw.setAttr('type', 'text');
+    observerCb([{ type: 'attributes', target: pw, attributeName: 'type' }]);
+    const showDelta = JSON.parse(JSON.stringify(await obs.waitDrain(500)));
+    const shownNode = showDelta.ops.flatMap(o => o.nodes ?? []).find(n => n.attrs?.id === 'pw');
+    assert.ok(shownNode, 'toggling input type password -> text re-serializes input node');
+    assert.equal(shownNode.attrs['chariox-password'], undefined, 'shown password input omits chariox-password');
+
+    // Dynamic hide toggle: type="text" -> type="password" re-serializes with chariox-password="1".
+    pw.setAttr('type', 'password');
+    observerCb([{ type: 'attributes', target: pw, attributeName: 'type' }]);
+    const hideDelta = JSON.parse(JSON.stringify(await obs.waitDrain(500)));
+    const hiddenNode = hideDelta.ops.flatMap(o => o.nodes ?? []).find(n => n.attrs?.id === 'pw');
+    assert.ok(hiddenNode, 'toggling input type text -> password re-serializes input node');
+    assert.equal(hiddenNode.attrs.type, 'text', 'hidden password input still travels as type="text"');
+    assert.equal(hiddenNode.attrs['chariox-password'], '1', 'hidden password input restores chariox-password="1"');
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('Row 2285 / 1826: noteHidden distinguishes dark-screen plain flush from Home left:true on activeTarget', () => {
+  const retired = [];
+  const hiddenNotified = [];
+  const host = {
+    activeTarget: 'target-fg',
+    tabs: new Map([
+      ['tab-fg', { tab_id: 'tab-fg', target_id: 'target-fg' }],
+      ['tab-bg', { tab_id: 'tab-bg', target_id: 'target-bg' }],
+    ]),
+    noteMirrorHidden: tabId => { hiddenNotified.push(tabId); },
+  };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  const origRetire = mirror.regions.retireStream.bind(mirror.regions);
+  mirror.regions.retireStream = (stream, reason) => {
+    retired.push({ id: stream.id, reason });
+    return origRetire(stream, reason);
+  };
+
+  // Dark screen (plain flush without left:true) on activeTarget keeps region leases and does not set stream.left.
+  const fgStream = { id: 'm-fg', tab_id: 'tab-fg' };
+  mirror.noteHidden(fgStream);
+  assert.ok(fgStream.hiddenAt !== undefined, 'dark-screen flush marks hiddenAt for credit fairness');
+  assert.equal(Boolean(fgStream.left), false, 'dark-screen flush does not mark stream left');
+  assert.deepEqual(retired, [], 'dark-screen flush on activeTarget does not retire region leases');
+
+  // Home / lit lock (flush:true, left:true) on activeTarget immediately sets stream.left and retires region leases.
+  mirror.noteHidden(fgStream, { left: true });
+  assert.equal(fgStream.left, true, 'left:true marks stream left');
+  assert.deepEqual(retired, [{ id: 'm-fg', reason: 'stream_hidden' }], 'left:true retires region leases immediately');
+
+  // Background tab plain flush still retires region leases immediately.
+  const bgStream = { id: 'm-bg', tab_id: 'tab-bg' };
+  mirror.noteHidden(bgStream);
+  assert.deepEqual(retired, [
+    { id: 'm-fg', reason: 'stream_hidden' },
+    { id: 'm-bg', reason: 'stream_hidden' },
+  ], 'background tab flush retires region leases');
+  assert.deepEqual(hiddenNotified, ['tab-fg', 'tab-fg', 'tab-bg'], 'host notified on each hide');
+});
+
+test('a new document can push while the previous document is still the last one issued', () => {
+  const connection = {};
+  const tab = { target_id: 'T' };
+  const host = { tabs: new Map([['t', tab]]), browser: { documentIdsByTarget: new Map([['T', 'new']]) } };
+  const stream = {
+    id: 's', wire: 2, tab_id: 't', issued: 4, document_id: 'old', resetAt: 5,
+    world: { connection, sessionId: 'session', contextId: 7, frame: { loaderId: 'new' } },
+    snapshotCopy: 2,
+  };
+  const mirror = new Mirror2({ host, streams: new Map([['s', stream]]) });
+  const push = (text, copy, context = 7) => mirror.onPushBinding(connection, {
+    method: 'Runtime.bindingCalled', sessionId: 'session', params: {
+      name: '__charioxMirror2Push', executionContextId: context,
+      payload: JSON.stringify({ id: 's', copy, delta: { ops: [{ op: 'text', id: 'n2', text }], changed: [], resources: [], sheets: [] } }),
+    },
+  });
+  push('retired context', 2, 6);
+  push('older snapshot', 1);
+  push('first', 2);
+  push('second', 2);
+  host.browser.documentIdsByTarget.set('T', 'next');
+  push('retired document', 2);
+  assert.deepEqual(mirror.takePushedDeltas(stream)?.ops.map(op => op.text), ['first', 'second']);
+  assert.equal(mirror.takePushedDeltas(stream), null);
+});
+
+// A small page: one value the page changes, and a viewer that applies every packet. Whatever happens to a change on its
+// way, the viewer ends with the page's value.
+for (const [kind, name] of [['kept_snapshot', 'pushed after a snapshot whose credit gave up'], ['cancelled', 'read by a credit that is then cancelled'],
+  ['failed_credit', 'read by a credit that then fails'], ['order', 'pushed while the next read is asked'], ['order_waiting', 'pushed before the answer a waiting credit gets'],
+  ['child_only', 'read from a nested page by a credit that then fails'], ['encoding', 'in a packet that cannot be encoded'], ['encoding_empty', 'after an empty packet that cannot be encoded']]) {
+  test(`a page change reaches the viewer: ${name}`, async () => {
+    const policy = { id: 'p1' }, tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+    const page = { value: 'v0', pending: [], copy: 0, turn: 0, snapshots: 0 }, hook = {}, lines = [];
+    const set = value => { page.value = value; page.pending.push({ op: 'attr', id: 'n2', name: 'title', value }); };
+    const state = { scroll: [0, 0], resources: [], sheets: [], focused: null, focus_visible: false, selection: null, media_playing: false, opaque: false, revision: 1, snapshot_complete: true, snapshot_viewport_complete: true };
+    const take = () => ({ ...state, turn: ++page.turn, changed: [], loaded: 0, ops: page.pending.splice(0) });
+    const snapshot = () => {
+      page.snapshots++; page.copy++; page.pending = [];
+      return { ...state, root: 'n1', copy: page.copy, ops: [], title: 'x', font_failures: [], fragment: null, closed_candidates: false, full_pending: 0,
+        nodes: [{ id: 'n1', parent: null, kind: 'document' }, { id: 'n2', parent: 'n1', kind: 'element', tag: 'html', attrs: { title: page.value } }] };
+    };
+    const once = async (key, otherwise) => { const run = hook[key]; hook[key] = null; return run ? run() : otherwise(); };
+    const send = async (method, { expression = '' }) => {
+      if (expression.includes('.snapshot(')) { const value = JSON.stringify(snapshot()); await once('snapshot', () => {}); return { result: { value } }; }
+      if (expression.includes('.waitDrain(')) return { result: { value: await once('wait', take) } };
+      if (expression.includes('.drain(')) return { result: { value: JSON.stringify(await once('drain', take)) } };
+      return { result: { value: expression.includes('.opaqueBoxes()') ? [] : null } };
+    };
+    const connection = { isOpen: () => true, send };
+    const world = { connection, sessionId: 'S1', contextId: 7, frame: { loaderId: 'D1', url: tab.url }, ref: 'obs' };
+    const stream = { id: 's', wire: 2, chain: Promise.resolve(), tab_id: 't', scope: 'viewer', issued: 0, resetAt: 0, acked: 0, document_id: null, policy, fallback: null, viewportFirst: true, header: {},
+      resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '' };
+    const host = { generation: 1, pageSize: () => ({ width: 768, height: 842 }), scales: new Map([['t', 1]]), protection: policy, tabs: new Map([['t', tab]]), mirrorTarget: async () => tab,
+      browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S1']]), appTabs: { flushDrafts: async () => { await once('later', () => {}); return false; } } },
+      timing: Object.assign(line => { if (line.startsWith('mirror2_late_change')) lines.push(line); }, { event() {} }) };
+    const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+    Object.assign(mirror, { world: async () => world, syncScriptFonts: async () => false, protectTargets: async () => {}, askWheelBackground() {}, askWheel: async () => {}, askBehindRead() {}, refreshFonts: async () => {}, prefetchSheets() {}, sheetOps: async () => [],
+      frames: { attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }), project: (_stream, source) => source, drain: async () => ({ ops: await once('child', () => []), resources: [], sheetOps: [], changed: [] }), hasPendingSheets: () => false } });
+    const push = () => mirror.onPushBinding(connection, { method: 'Runtime.bindingCalled', sessionId: 'S1', params: { name: '__charioxMirror2Push', executionContextId: 7, payload: JSON.stringify({ id: 's', copy: page.copy, delta: take() }) } });
+    const viewer = { value: null, sequence: 0 };
+    const ask = async (extra = {}, options) => {
+      const reply = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: viewer.sequence, wait_ms: 0, ...extra }, 'viewer', options);
+      const packet = reply.encoding === 'deflate' ? JSON.parse(inflateRawSync(Buffer.from(reply.packet_base64, 'base64'), { finishFlush: zlib.Z_SYNC_FLUSH }).toString('utf8')) : reply;
+      assert.equal(packet.fallback ?? null, null);
+      if (packet.reset) viewer.value = /v\d/.exec(JSON.stringify(packet.nodes))?.[0] ?? null;
+      for (const op of packet.ops ?? []) if (op.op === 'attr' && op.name === 'title') viewer.value = op.value;
+      viewer.sequence = Math.max(viewer.sequence, packet.sequence);
+    };
+    let failed = false;
+    if (kind === 'kept_snapshot') {
+      let answer; const gate = new Promise(resolve => { answer = resolve; }); hook.snapshot = () => gate;
+      mirror.busyMs = 60; await assert.rejects(ask(), { code: 'browser_cdp_timeout' }); mirror.busyMs = undefined;
+      set('v1'); push(); answer(); failed = true;
+    } else {
+      await ask();
+      if (kind === 'cancelled') { set('v1'); const abort = new AbortController(); hook.later = () => abort.abort(); await assert.rejects(ask({}, { signal: abort.signal })); failed = true; }
+      if (kind === 'failed_credit') { set('v1'); hook.later = () => { throw new Error('a later step failed'); }; await assert.rejects(ask(), /a later step failed/); failed = true; }
+      if (kind === 'child_only') { set('v1'); const nested = page.pending.splice(0); hook.child = () => nested; hook.later = () => { throw new Error('a later step failed'); }; }
+      if (kind.startsWith('encoding')) {
+        if (kind === 'encoding') set('v1');
+        const encode = mirror.encode.bind(mirror); mirror.encode = async () => { mirror.encode = encode; throw new Error('encoding failed'); };
+      }
+      if (kind === 'child_only' || kind.startsWith('encoding')) { await assert.rejects(ask(), /failed/); failed = true; if (kind === 'encoding_empty') set('v1'); }
+      if (kind === 'order') { set('v1'); hook.drain = () => { push(); set('v2'); return take(); }; }
+      if (kind === 'order_waiting') { hook.wait = () => { set('v1'); push(); set('v2'); return take(); }; await ask({ wait_ms: 200 }); }
+    }
+    for (let i = 0; i < 4; i++) await ask(i === 0 && failed ? { resend: true } : {});
+    assert.equal(viewer.value, page.value);
+    assert.deepEqual(lines, [`mirror2_late_change ${kind === 'order_waiting' ? 'order' : ['order', 'kept_snapshot'].includes(kind) ? kind : 'failed_credit'}`], 'one line for the one change');
+    assert.equal(page.snapshots, ['order', 'order_waiting', 'kept_snapshot'].includes(kind) ? 1 : 2, 'only a failed credit takes the page again');
+  });
+}
+
+test('a pushed change newer than the answer waits for the next packet', () => {
+  const mirror = new Mirror2({ host: {}, streams: new Map() }), op = text => ({ op: 'text', id: 'n2', text });
+  const stream = { pushedDeltas: [{ copy: 1, delta: { turn: 1, ops: [op('first')] } }, { copy: 1, delta: { turn: 3, ops: [op('third')] } }] };
+  assert.deepEqual(mirror.received(stream, { turn: 2, ops: [op('second')] }, 2, false).ops.map(entry => entry.text), ['first', 'second']);
+  assert.deepEqual(mirror.received(stream, { turn: 4, ops: [] }, 1, false).ops.map(entry => entry.text), ['third']);
+});
+
+test('a failed credit without changes, or on a page that is leaving, asks for no snapshot at once', () => {
+  const lines = [], leaving = { now: false }, tab = { tab_id: 't', target_id: 'T' };
+  const host = { tabs: new Map([['t', tab]]), browser: { documentIdsByTarget: new Map([['T', 'D1']]), leavingPage: () => leaving.now }, timing: line => lines.push(line) };
+  const mirror = new Mirror2({ host, streams: new Map() }), stream = { tab_id: 't', document_id: 'D1', issued: 4, resetAt: 1, world: {} };
+  mirror.received(stream, { turn: 1, ops: [] }, 0, false); mirror.creditFailed(stream);
+  assert.deepEqual([stream.resetAt, lines.length], [1, 0]);
+  leaving.now = true; mirror.received(stream, { turn: 2, ops: [{ op: 'text', id: 'n2', text: 'a' }] }, 0, false); mirror.creditFailed(stream);
+  assert.deepEqual([stream.resetAt, stream.leavingNeedsResync], [1, true]);
+  leaving.now = false; host.browser.documentIdsByTarget.set('T', 'D2'); mirror.received(stream, { turn: 3, ops: [{ op: 'text', id: 'n2', text: 'b' }] }, 0, false); mirror.creditFailed(stream);
+  assert.equal(stream.resetAt, 1, 'a new document starts with a snapshot anyway');
+});

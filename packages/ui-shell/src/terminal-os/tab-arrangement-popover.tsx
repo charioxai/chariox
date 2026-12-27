@@ -7,9 +7,13 @@ import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 
 import {
-  arrangementGlyph, arrangementPresets, assignWindowToSlot, makeArrangementDraft, removeWindowFromSlots, resizeCustomArrangement, selectArrangement, tabArrangementOf, tabsForFrame,
-  type Arrangement, type ArrangementGlyph, type WindowFrame, type WindowTab,
+  arrangementGlyph, tabArrangementOf, tabsForFrame,
+  type ArrangementGlyph, type WindowFrame, type WindowTab,
 } from "@chariox/terminal-os-model"
+import {
+  arrangementPresets, assignWindowToSlot, makeArrangementDraft, removeWindowFromSlots, resizeCustomArrangement, selectArrangement,
+  type Arrangement,
+} from "@chariox/terminal-os-model/dist/desk-arrangement.js"
 
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"

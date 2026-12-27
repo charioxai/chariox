@@ -8,7 +8,6 @@ import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, write
 import { createServer } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { ADMISSION_CONTRACT, ADMISSION_LABEL, buildMacosPkg, CONTEXT_DIR, formatPlan, packagePlan, PACKAGE_DIR, parseArguments, renderTemplate, UsageError } from './build-macos-pkg.mjs';
 
@@ -111,13 +110,17 @@ test('the release bundle\'s darwin layout is accepted, and chariox-cli is packag
 });
 
 test('the package puts the slice build context where this tree\'s release kernel looks for it', async () => {
-  // installed_slice_script looks in <the parent of its canonical executable's bin/>/RELEASE_SLICE_BUILD_CONTEXT,
-  // here /usr/local (realpath /usr/local/bin is itself), before /usr/lib; the kernel's own test covers a link to the executable.
-  const kernel = await readFile(join(dirname(fileURLToPath(import.meta.url)), '../apps/kernel/base/src/slice/local_docker.rs'), 'utf8');
-  const constant = name => kernel.match(new RegExp(`const ${name}: &str =\\s*"([^"]+)";`, 'u'))?.[1];
-  assert.equal(constant('RELEASE_SLICE_BUILD_CONTEXT'), CONTEXT);
-  assert.equal(join(dirname(dirname('/usr/local/bin/chariox-kernel')), constant('RELEASE_SLICE_BUILD_CONTEXT')), `/${CONTEXT_DIR}`);
-  assert.equal(constant('SLICE_DOCKER_PROVISIONER'), PROVISIONER);
+  // The macOS package uses the release bundle layout with /usr/local as its root.
+  const source = name => readFile(new URL(`../apps/kernel/base/src/${name}.rs`, import.meta.url), 'utf8');
+  const kernel = await source('slice/local_docker');
+  const layout = await source('release_layout');
+  const constant = (text, name) => text.match(new RegExp(`const ${name}: &str =\\s*"([^"]+)";`, 'u'))?.[1];
+  const bundleContext = constant(layout, 'RELEASE_BUNDLE_SLICE_BUILD_CONTEXT');
+  assert.equal(bundleContext, CONTEXT);
+  assert.equal(join(dirname(dirname('/usr/local/bin/chariox-kernel')), bundleContext), `/${CONTEXT_DIR}`);
+  assert.equal(constant(kernel, 'SLICE_DOCKER_PROVISIONER'), PROVISIONER);
+  assert.match(layout, /Self::ReleaseBundle \{ root \} => root\.join\(RELEASE_BUNDLE_SLICE_BUILD_CONTEXT\)/u);
+  assert.match(kernel, /crate::release_layout::slice_build_context_candidates\(executable, system_context\)/u);
   assert.match(kernel, /if !cfg!\(debug_assertions\) \{[^}]*return installed_slice_script\(/u);
 });
 
@@ -230,6 +233,9 @@ test('the uninstaller removes every packaged file, and keeps an App file that ch
   const fixture = await bundle(t)
   await mkdir(join(fixture.dir, 'share/chariox/apps'))
   for (const name of ['mail.chariox-app', 'mail.publisher.json']) await writeFile(join(fixture.dir, 'share/chariox/apps', name), name)
+  await mkdir(join(fixture.dir, 'share/chariox/agent-trigger-gateway/agent-trigger-assets'), { recursive: true })
+  await writeFile(join(fixture.dir, 'share/chariox/agent-trigger-gateway/agent-trigger-main.mjs'), 'export {}\n')
+  await writeFile(join(fixture.dir, 'share/chariox/agent-trigger-gateway/agent-trigger-assets/viewer.js'), 'export {}\n')
   const plan = await packagePlan(parseArguments(args(fixture, ['--unsigned']), {}))
   const uninstall = async change => {
     const root = await scratch(t)

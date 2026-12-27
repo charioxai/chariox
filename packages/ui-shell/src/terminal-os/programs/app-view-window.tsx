@@ -7,11 +7,17 @@ import { heldViewLink, type ClientStorage, type DictationRecorder, type KernelId
 import type { ShellState, WindowTab } from "@chariox/terminal-os-model"
 
 import { mountAppView, type AppViewTheme, type MountedAppView } from "@chariox/app-view-host/client.mjs"
-import { formatAppViewUpdateNeededMessage, type AppViewLoadProgress } from "../../user-app-views/native-app-view.js"
+import {
+  formatAppUpdateRequiredMessage,
+  formatAppViewUpdateNeededMessage,
+  type AppViewLoadProgress,
+} from "../../user-app-views/native-app-view.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { appViewThemeOf } from "../theme-paint.js"
+import { createBuiltInAppThemeDeliverer, loadBuiltInAppFontFaces } from "./app-view-fonts.js"
 import type { AppNavigationRequest } from "../app-deep-links.js"
 import { useAction } from "../data/use-action.js"
+import { useAppContractUpdate } from "../data/use-app-contract-update.js"
 import type { RemoteDevPackPayload } from "../data/use-app-dev-mode.js"
 import {
   claimOpenWithDelivery,
@@ -52,6 +58,7 @@ import { emptyAppFooter, type AppFooterActionEvent, type AppFooterState } from "
 import { AppViewFooter } from "./app-view-footer-view.js"
 import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoveryState } from "./app-view-handoff.js"
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
+import { writeAppClipboard } from "./app-view-clipboard.js"
 import { openAppLink } from "./app-view-link.js"
 import { createAppFileSaver } from "./app-view-save-file.js"
 import { saveBlob } from "./files/save-blob.js"
@@ -61,8 +68,9 @@ import { InstalledAppIcon } from "../dock.js"
 import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
 import { useAppAgentPick } from "./use-app-agent-pick.js"
-import { useDictation } from "../use-dictation.js"
+import { isDictationLive, useDictation } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
+import { notifyEmbeddedUserActivity } from "../../embedded-user-activity.js"
 import { KioskLinkContext } from "../shell-link.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { appViewStyles } from "./app-view-styles.js"
@@ -189,6 +197,7 @@ export const AppViewWindow = memo(function AppViewWindow({
   viewVisibleRef.current = viewVisible
   const slot0Ref = useRef<HTMLDivElement>(null)
   const mountedHandlesRef = useRef<Map<MountedAppView, boolean>>(new Map())
+  const builtInThemeDelivererRef = useRef(createBuiltInAppThemeDeliverer())
   const lookRef = useRef(look)
   lookRef.current = look
   const slot1Ref = useRef<HTMLDivElement>(null)
@@ -239,16 +248,17 @@ export const AppViewWindow = memo(function AppViewWindow({
     navigator, kernelId, installationId, appName: title, phone,
     onClosed: () => { if (foreground.current && surface.current) focusAppContent(surface.current) },
   })
-  const prevDictationRef = useRef({ phase: dictation.phase, partialText: dictation.partialText })
+  const reportedDictationPhase = isDictationLive(dictation.phase) ? dictation.phase : "idle"
+  const prevDictationRef = useRef({ phase: reportedDictationPhase, partialText: dictation.partialText })
   useEffect(() => {
     const prev = prevDictationRef.current
-    if (prev.phase === dictation.phase && prev.partialText === dictation.partialText) return
-    prevDictationRef.current = { phase: dictation.phase, partialText: dictation.partialText }
+    if (prev.phase === reportedDictationPhase && prev.partialText === dictation.partialText) return
+    prevDictationRef.current = { phase: reportedDictationPhase, partialText: dictation.partialText }
     dispatchTrustedDictation({
-      phase: dictation.phase,
+      phase: reportedDictationPhase,
       ...(dictation.partialText ? { partialText: dictation.partialText } : {}),
     })
-  }, [dictation.phase, dictation.partialText])
+  }, [reportedDictationPhase, dictation.partialText])
 
   useEffect(() => {
     mountedRef.current = true
@@ -411,12 +421,13 @@ export const AppViewWindow = memo(function AppViewWindow({
           slotBridge.agentPaneHint = hint
           if (isActive()) setAgentPane(current => applyAppAgentPaneHint(current, paneForSurface(hint)))
         },
+        onOpenLink: (input: unknown) => openAppLink(input, slotContainer(0).ownerDocument, kioskLinkRef.current),
+        onClipboardWrite: (input: unknown) => writeAppClipboard(input, slotContainer(0).ownerDocument),
+        onSaveFile: createAppFileSaver(slotContainer(0).ownerDocument, saveBlob),
         ...(trusted ? {
           onDictation: (action: AppDictationAction) => {
             if (isActive()) dictationActionRef.current(action)
           },
-          onOpenLink: (input: unknown) => openAppLink(input, slotContainer(0).ownerDocument, kioskLinkRef.current),
-          onSaveFile: createAppFileSaver(slotContainer(0).ownerDocument, saveBlob),
           onPickAgent: known => isActive() ? pickAgent(known) : Promise.resolve(null),
         } : {}),
         onPrepareReady: input => {
@@ -446,6 +457,10 @@ export const AppViewWindow = memo(function AppViewWindow({
 
     lastNavNonce.current = null
     const slotContainer = (slot: 0 | 1) => (slot === 0 ? slot0Ref.current! : slot1Ref.current!)
+    const prefetchLook = lookRef.current?.current()
+    const prefetchShellHost = surface.current?.closest<HTMLElement>(".shell") ?? surface.current?.closest<HTMLElement>(".terminal-os")
+    const prefetchThemeTokens = prefetchLook ? appViewThemeOf(prefetchLook, prefetchShellHost, { builtIn: true }).tokens : undefined
+    void loadBuiltInAppFontFaces(prefetchThemeTokens, viewWindow)
 
     const session = startAppViewSession({
       link: heldViewLink(navigator, kernelId),
@@ -469,9 +484,11 @@ export const AppViewWindow = memo(function AppViewWindow({
         const activeLook = lookRef.current?.current()
         const shellHost = surface.current?.closest<HTMLElement>(".shell") ?? surface.current?.closest<HTMLElement>(".terminal-os")
         const isBuiltIn = view.tier.kind === "trusted"
-        const initialTheme: AppViewTheme = activeLook
+        const baseInitialTheme: AppViewTheme = activeLook
           ? appViewThemeOf(activeLook, shellHost, { builtIn: isBuiltIn })
           : { base: viewWindow?.document.documentElement.dataset.theme === "dark" ? "dark" : "light", tokens: {} }
+        const initialBuiltIn = isBuiltIn ? builtInThemeDelivererRef.current.prepareInitial(baseInitialTheme) : null
+        const initialTheme: AppViewTheme = initialBuiltIn ? initialBuiltIn.initialTheme : baseInitialTheme
         const trackedCall: typeof view.call = (method, input, callOptions) => {
           const pending = view.call(method, input, callOptions)
           if (
@@ -500,8 +517,21 @@ export const AppViewWindow = memo(function AppViewWindow({
             contentReadySignaledRef.current = true
             revealAfterBootCall(token)
           },
+          onUserActivity: () => {
+            if (!mountedRef.current) return
+            notifyEmbeddedUserActivity(surface.current?.ownerDocument ?? document)
+          },
         })
         mountedHandlesRef.current.set(mountedHandle, isBuiltIn)
+        if (initialBuiltIn && !initialBuiltIn.complete) {
+          void builtInThemeDelivererRef.current.completeInitial(
+            initialBuiltIn.seq,
+            baseInitialTheme,
+            mountedHandle,
+            () => mountedHandlesRef.current.has(mountedHandle),
+            viewWindow,
+          )
+        }
         mountBridge.bridge.attachMount(mountedHandle)
         if (!viewVisibleRef.current) void mountedHandle.setVisible(false).catch(() => undefined)
         if (!isStaged) handOffFocus()
@@ -690,12 +720,21 @@ export const AppViewWindow = memo(function AppViewWindow({
           if (publicChanged) lastSerializedPublic = serialized
         }
       }
+      const builtInHandles: MountedAppView[] = []
       for (const [handle, isBuiltIn] of mountedHandlesRef.current) {
-        if (isBuiltIn && builtInChanged && builtInTheme) {
-          void handle.setTheme(builtInTheme).catch(() => undefined)
-        } else if (!isBuiltIn && publicChanged && publicTheme) {
+        if (isBuiltIn) {
+          builtInHandles.push(handle)
+        } else if (publicChanged && publicTheme) {
           void handle.setTheme(publicTheme).catch(() => undefined)
         }
+      }
+      if (builtInChanged && builtInTheme && builtInHandles.length > 0) {
+        void builtInThemeDelivererRef.current.deliverUpdate(
+          builtInTheme,
+          builtInHandles,
+          sink => mountedHandlesRef.current.has(sink as MountedAppView),
+          viewWindow,
+        )
       }
     }
     const schedulePush = (overrideLook?: ReturnType<LookHost["current"]>) => {
@@ -1026,9 +1065,24 @@ export const AppViewWindow = memo(function AppViewWindow({
   const kernelEntry = navigator.kernels?.get?.()?.byId?.[kernelId]
   const machineLabel = kernelEntry?.machineName?.trim() || kernelEntry?.name?.trim() || null
   const isUpdateNeeded = failure?.kind === "needs-update"
+  const isAppUpdateNeeded = phase === "failed" && failure?.kind === "app-needs-update"
+  const appContractUpdate = useAppContractUpdate({
+    active: isAppUpdateNeeded,
+    developer,
+    navigator,
+    kernelId,
+    installationId,
+    appId,
+    title,
+    onUpdated: () => sessionRef.current?.retry(),
+  })
   const failureMessage = isUpdateNeeded
     ? formatAppViewUpdateNeededMessage(machineLabel, title)
-    : `Could not open ${title}. Try again.`
+    : isAppUpdateNeeded
+      ? (appContractUpdate.state.kind === "idle"
+        ? formatAppUpdateRequiredMessage(title)
+        : appContractUpdate.state.message)
+      : `Could not open ${title}. Try again.`
   const appIconNode = appIcon
     ? <span className="app-view-placeholder-icon" data-app-view-icon="image"><AppIconArtwork src={appIcon} /></span>
     : <span className="app-view-placeholder-icon" data-app-view-icon="fallback"><InstalledAppIcon icon={null} /></span>
@@ -1181,6 +1235,44 @@ export const AppViewWindow = memo(function AppViewWindow({
                 >
                   Update
                 </button>
+              ) : isAppUpdateNeeded ? (
+                appContractUpdate.state.kind === "update-available" || appContractUpdate.state.kind === "failed" ? (
+                  <button
+                    type="button"
+                    className="button-inverted"
+                    data-action="update-app-contract"
+                    onClick={() => void appContractUpdate.startUpdate()}
+                  >
+                    Update
+                  </button>
+                ) : appContractUpdate.state.kind === "updating" || appContractUpdate.state.kind === "checking" ? (
+                  <button
+                    type="button"
+                    className="button-inverted"
+                    data-action="update-app-contract"
+                    disabled
+                  >
+                    {appContractUpdate.state.kind === "checking" ? "Checking…" : "Updating…"}
+                  </button>
+                ) : appContractUpdate.state.kind === "developer" ? (
+                  <button
+                    type="button"
+                    className="button-inverted"
+                    data-action="retry-app-view"
+                    onClick={() => sessionRef.current?.retry()}
+                  >
+                    Retry
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="button-inverted"
+                    data-action="check-app-update"
+                    onClick={() => void appContractUpdate.checkAvailability()}
+                  >
+                    {appContractUpdate.state.kind === "store-error" ? "Try again" : "Check again"}
+                  </button>
+                )
               ) : (
                 <button
                   type="button"

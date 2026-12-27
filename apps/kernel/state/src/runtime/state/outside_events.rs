@@ -569,11 +569,28 @@ impl InteractionPhase<'_> {
 }
 
 impl KernelRuntimeState {
+    pub fn mark_app_pumps_stopped(&self) {
+        let control = self.app_control();
+        control.wake_pump().stop();
+        control.validation_pump().stop();
+        control.event_pump().stop();
+    }
+
+    pub async fn wait_app_pumps_stopped(&self) {
+        let control = self.app_control();
+        tokio::join!(
+            control.wake_pump().wait_idle(),
+            control.validation_pump().wait_idle(),
+            control.event_pump().wait_idle(),
+        );
+    }
+
     /// The stop's first step, before anything it awaits: a provider launched
     /// while the stop waits here, or in a later stage the shutdown deadline cuts
     /// off, would never reach the cleanup that ends providers.
     pub async fn begin_shutdown(&self) {
         self.owned.provider_store.stop_launches_for_shutdown();
+        self.mark_app_pumps_stopped();
         let device = self.owned.device.clone();
         let _ = tokio::task::spawn_blocking(move || device.stop_camera_preview()).await;
         self.beat_deadline_clock_for_shutdown();

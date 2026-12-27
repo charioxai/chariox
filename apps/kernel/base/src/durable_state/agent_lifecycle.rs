@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: home-owned task/inbox transactions.
 //! No provider I/O occurs here. Intent commits precede every dispatch.
 pub const ROOM_ENDED_OR_AGENT_REMOVED_REASON: &str = "Room ended or agent removed";
@@ -135,6 +137,11 @@ pub const MESSAGE_LIMIT: usize = 32_768;
 /// sources never report still wakes and can tell it is stuck.
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
 pub const RESOLVED_WAIT_REASON: &str = "All obligations handled and wait sources resolved";
+pub const EXPIRED_WAIT_DEADLINE_REASON: &str = "Wait ended: deadline passed";
+pub const EXPIRED_WAIT_WATCH_GONE_REASON: &str = "Wait ended: watched sources are no longer live";
+pub const EXPIRED_WAIT_DEADLINE_AND_WATCH_GONE_REASON: &str =
+    "Wait ended: deadline passed and watched sources are no longer live";
+pub const CANCELLED_WAIT_REASON: &str = "Wait cancelled";
 pub const INBOX_RENAME_MIGRATION_OWNER: &str = "agent_lifecycle";
 pub const INBOX_RENAME_MIGRATION_KEY: &str = "row816_inbox_rename_migration";
 const INBOX_INDEX_BACKFILL_KEY: &str = "row780_inbox_index_backfill";
@@ -188,7 +195,7 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE TABLE IF NOT EXISTS agent_working_questions(task_id TEXT PRIMARY KEY,reason TEXT NOT NULL,reply TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_question_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_lifecycle_quarantine(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(kind,id));
-    CREATE TABLE IF NOT EXISTS agent_source_occurrences(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,success INTEGER NOT NULL,public_answer TEXT,UNIQUE(room_id,source_id,occurrence_id));
+    CREATE TABLE IF NOT EXISTS agent_source_occurrences(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,success INTEGER NOT NULL,public_answer TEXT,peer_only INTEGER NOT NULL DEFAULT 0,UNIQUE(room_id,source_id,occurrence_id));
     CREATE TABLE IF NOT EXISTS agent_inbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,agent_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,payload TEXT NOT NULL,UNIQUE(room_id,agent_id,source_id,occurrence_id));
     CREATE TABLE IF NOT EXISTS agent_inbox_refusals(sequence INTEGER PRIMARY KEY,first_refused_at_ms INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_inbox_start_failures(sequence INTEGER PRIMARY KEY,attempts INTEGER NOT NULL,last_error TEXT NOT NULL,retry_at_ms INTEGER NOT NULL);
@@ -224,6 +231,12 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     if !columns.iter().any(|c| c == "public_answer") {
         db.execute_batch("ALTER TABLE agent_source_occurrences ADD COLUMN public_answer TEXT")
             .map_err(sql)?;
+    }
+    if !columns.iter().any(|c| c == "peer_only") {
+        db.execute_batch(
+            "ALTER TABLE agent_source_occurrences ADD COLUMN peer_only INTEGER NOT NULL DEFAULT 0",
+        )
+        .map_err(sql)?;
     }
     let columns: Vec<String> = db
         .prepare("PRAGMA table_info(agent_delegation_messages)")
@@ -2712,24 +2725,35 @@ fn current(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonError> {
     }
     Ok(())
 }
-/// The task a turn began, when the owner has since resumed it: the task is on its Resume continuation.
+/// The task a turn belonged to when a resume or goal-edit continuation has since moved it on.
 fn continued_past(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
     prompt: &str,
 ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+    let task_id = goals::task_id_from_follow_up_prompt(prompt).unwrap_or(prompt);
     let row: Option<(String, String)> = tx
         .query_row(
             "SELECT prompt_id,payload FROM agent_tasks WHERE task_id=?1 AND room_id=?2 AND agent_id=?3",
-            params![prompt, room, agent],
+            params![task_id, room, agent],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(sql)?;
-    row.filter(|(current, _)| goals::is_owner_resume_prompt_id(current))
-        .map(|(current, payload)| decode_task(prompt, room, agent, &current, &payload))
-        .transpose()
+    let Some((current, payload)) = row else {
+        return Ok(None);
+    };
+    let task = decode_task(task_id, room, agent, &current, &payload)?;
+    let is_continuation = |id: &str| {
+        goals::is_owner_resume_prompt_id(id) || goals::is_goal_continuation_prompt_id(id)
+    };
+    let moved_on = (task.prompt_id != prompt && is_continuation(&task.prompt_id))
+        || task
+            .pending_prompt_id
+            .as_deref()
+            .is_some_and(|next| next != prompt && is_continuation(next));
+    Ok(moved_on.then_some(task))
 }
 fn new_admitted_task(
     tx: &Transaction<'_>,
@@ -2802,9 +2826,15 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
         {
             // A creator can hear its peer's end through a plain follow before or after its spawn's
             // follow does: its one receipt carries the answer whichever arrived first.
-            let stored = p.payload.get("public_answer").is_some();
-            let answered =
-                e.kind == "peer_event" && stored != e.payload.get("public_answer").is_some();
+            let stored = p.payload.get("public_answer");
+            let incoming = e.payload.get("public_answer");
+            let is_excerpt = |short: Option<&serde_json::Value>,
+                              full: Option<&serde_json::Value>| {
+                short.is_none() || full.and_then(peer_follows::follower_answer).as_ref() == short
+            };
+            let different = e.kind == "peer_event" && stored != incoming;
+            let upgrade = different && is_excerpt(stored, incoming);
+            let answered = upgrade || (different && is_excerpt(incoming, stored));
             let mut left = p.payload.clone();
             let mut right = e.payload.clone();
             if let (Some(left), Some(right)) = (left.as_object_mut(), right.as_object_mut()) {
@@ -2818,7 +2848,7 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
                 }
             }
             if left == right {
-                if answered && !stored {
+                if upgrade {
                     p.payload["public_answer"] = e.payload["public_answer"].clone();
                 }
                 let mut ids = std::collections::BTreeSet::new();
@@ -3270,6 +3300,8 @@ pub struct EventSubmitReceipt {
     pub stale: bool,
     /// Client-visible receipt, present only when this job recorded it.
     pub notice: Option<String>,
+    /// Classification of `notice` (`internal` for routine acceptance/pending receipts, `error` for steer conflict).
+    pub notice_kind: Option<crate::history::RuntimeNoticeKind>,
     /// The event, when the provider refused it and it is pending again.
     pub refused: Option<InboxEvent>,
 }
@@ -3294,6 +3326,7 @@ pub fn finish_provider_event_submit(
             steered: event.target_prompt_id.is_some(),
             stale: true,
             notice: None,
+            notice_kind: None,
             refused: None,
         }));
     }
@@ -3303,6 +3336,7 @@ pub fn finish_provider_event_submit(
             steered,
             stale: false,
             notice: None,
+            notice_kind: None,
             refused: None,
         }));
     }
@@ -3323,6 +3357,15 @@ pub fn finish_provider_event_submit(
         Outcome::Event(settled) => {
             let retired_refusal = settled.state == "expired" && state == "rejected";
             let refused = settled.state == "pending" || retired_refusal;
+            let notice_kind = (!retired_refusal).then(|| {
+                if state == "failed" {
+                    crate::history::RuntimeNoticeKind::Error
+                } else if matches!(settled.state.as_str(), "accepted" | "pending") {
+                    crate::history::RuntimeNoticeKind::Internal
+                } else {
+                    crate::history::RuntimeNoticeKind::Status
+                }
+            });
             Ok(Some(EventSubmitReceipt {
                 steered,
                 stale: false,
@@ -3333,6 +3376,7 @@ pub fn finish_provider_event_submit(
                         receipt_notice(&settled)
                     }
                 }),
+                notice_kind,
                 refused: refused.then_some(settled),
             }))
         }

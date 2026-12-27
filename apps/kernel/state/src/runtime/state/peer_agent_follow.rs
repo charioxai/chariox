@@ -6,9 +6,12 @@ use super::*;
 use crate::durable_state::agent_lifecycle::{
     self as ledger, peer_follows::PeerOutboxRow, Operation, Outcome, Registration,
 };
+use crate::transport::relay_discovery::authorization::{
+    cloud_directory_key, peer_follow_membership, DirectoryMembership,
+};
 use crate::transport::relay_peer::{
     PeerAgentAddress, PeerAgentOutcome, PeerAgentStamp, PeerOutcomeAck, RelayPeerRequest,
-    RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION as VERSION,
+    RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION as VERSION,
 };
 
 /// The first retry of an outcome the other kernel did not take, doubled up to the ceiling.
@@ -22,6 +25,12 @@ const KERNEL_DIRECTORY_READ_MS: u64 = 60 * 1_000;
 const OUTCOME_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// How many following kernels one delivery pass reaches at once.
 const OUTCOME_KERNELS_AT_ONCE: usize = 8;
+
+#[derive(Default)]
+pub struct PeerDirectory {
+    attempted_at: Option<u64>,
+    previous: Option<(String, DirectoryMembership)>,
+}
 
 fn ack(ack: PeerOutcomeAck) -> RelayPeerResponse {
     RelayPeerResponse::PeerAgentOutcomeAck {
@@ -116,7 +125,9 @@ impl KernelRuntimeState {
                     })?;
                 Ok(ack(PeerOutcomeAck::Accepted))
             }
-            _ => Err(ledger::error("peer agent protocol version mismatch")),
+            _ => Err(ledger::error(
+                crate::transport::relay_peer::PEER_AGENT_VERSION_MISMATCH,
+            )),
         }
     }
 
@@ -128,6 +139,12 @@ impl KernelRuntimeState {
         owner: &str,
         request: RelayPeerRequest,
     ) -> Result<RelayPeerResponse, DaemonError> {
+        if matches!(&request, RelayPeerRequest::DeliverPeerAgentOutcome { protocol_version, .. } if *protocol_version != VERSION)
+        {
+            return Err(ledger::error(
+                crate::transport::relay_peer::PEER_AGENT_VERSION_MISMATCH,
+            ));
+        }
         let RelayPeerRequest::DeliverPeerAgentOutcome {
             protocol_version: VERSION,
             delivery_id: _,
@@ -416,7 +433,7 @@ impl KernelRuntimeState {
         for row in self
             .owned
             .durable_state_store
-            .peer_agent_outbox_due(due_by, now)?
+            .peer_agent_outbox_due(due_by)?
         {
             by_kernel
                 .entry(row.subscriber_kernel_id.clone())
@@ -465,7 +482,6 @@ impl KernelRuntimeState {
             }
             store.agent_lifecycle(Operation::PeerOutboxRetry {
                 delivery,
-                now,
                 at: now.saturating_add(
                     RETRY_FIRST_MS
                         .saturating_mul(1 << row.attempts.min(16))
@@ -546,7 +562,7 @@ impl KernelRuntimeState {
         if follows.is_empty() {
             return Ok(());
         }
-        let unlinked = self.unlinked_kernels(now).await;
+        let unlinked = self.unlinked_kernels(now, &follows).await;
         for (registration, kernel) in follows {
             let Some(task) = store.agent_task(&registration.task_id)? else {
                 continue;
@@ -586,45 +602,78 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// The kernels Cloud's directory lists as unlinked from their owner (`REVOKED`); a stopped
-    /// kernel is listed `OFFLINE` and keeps its followers. Read with this kernel's credential at
-    /// most once a minute; an unreadable directory keeps the last answer.
-    async fn unlinked_kernels(&self, now: u64) -> BTreeSet<String> {
-        let last = self
-            .unlinked_kernels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some((read_at, unlinked)) = &last {
-            if now.saturating_sub(*read_at) < KERNEL_DIRECTORY_READ_MS {
-                return unlinked.clone();
-            }
-        }
-        let profile = self
-            .owned
-            .config_projection
-            .snapshot()
+    /// One fresh request per sweep, shared by every remote registration. A failed
+    /// request breaks the run of evidence and still counts toward the minute.
+    async fn unlinked_kernels(
+        &self,
+        now: u64,
+        follows: &[(Registration, String)],
+    ) -> BTreeSet<String> {
+        let config = self.owned.config_projection.snapshot();
+        let Some(profile) = config
             .cloud_relay
-            .filter(|profile| profile.kernel_credential.is_some());
-        let Some(profile) = profile else {
+            .as_ref()
+            .filter(|p| p.kernel_credential.is_some() && !p.kernel_unlinked)
+        else {
+            *self
+                .peer_directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = PeerDirectory::default();
             return BTreeSet::new();
         };
-        let unlinked =
-            match crate::transport::relay_discovery::authorization::revoked_kernels(&profile).await
+        let previous = {
+            let mut history = self
+                .peer_directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if history
+                .attempted_at
+                .is_some_and(|at| now.saturating_sub(at) < KERNEL_DIRECTORY_READ_MS)
             {
-                Ok(revoked) => revoked,
-                Err(error) => {
-                    if !matches!(error, DaemonError::CloudDiscoveryLimited { .. }) {
-                        tracing::warn!(%error, "kernel directory unreadable; peer follows kept");
-                    }
-                    return last.map(|(_, unlinked)| unlinked).unwrap_or_default();
+                return BTreeSet::new();
+            }
+            history.attempted_at = Some(now);
+            history.previous.take()
+        };
+        let linked = match peer_follow_membership(profile).await {
+            Ok(Some(linked)) => linked,
+            Ok(None) => return BTreeSet::new(),
+            Err(error) => {
+                if !matches!(error, DaemonError::CloudDiscoveryLimited { .. }) {
+                    tracing::warn!(%error, "kernel directory unreadable; peer follows kept");
                 }
-            };
-        *self
-            .unlinked_kernels
+                return BTreeSet::new();
+            }
+        };
+        let directory = cloud_directory_key(profile);
+        let current = self.owned.config_projection.snapshot();
+        if current.cloud_relay.as_ref() != Some(profile) || current.daemon_id != config.daemon_id {
+            return BTreeSet::new();
+        }
+        let latest = (directory, linked);
+        let removed = follows
+            .iter()
+            .map(|(_, kernel)| kernel)
+            .filter(|kernel| {
+                crate::runtime::projection::confirms_kernel_unlink(
+                    &latest.0,
+                    &config.daemon_id,
+                    kernel,
+                    previous
+                        .iter()
+                        .chain(std::iter::once(&latest))
+                        .map(|(dir, read)| {
+                            (dir.as_str(), &read.linked, read.linked_machines.is_some())
+                        }),
+                )
+            })
+            .cloned()
+            .collect();
+        self.peer_directory
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now, unlinked.clone()));
-        unlinked
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .previous = Some(latest);
+        removed
     }
 
     /// Following side: a follow held for a spawn whose answer was lost waits for the retry that

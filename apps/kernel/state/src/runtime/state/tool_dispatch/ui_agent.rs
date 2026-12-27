@@ -5,6 +5,8 @@
 
 #[path = "ui_batch.rs"]
 mod batch;
+#[path = "ui_catalog.rs"]
+mod catalog;
 
 use std::time::Duration;
 
@@ -33,6 +35,10 @@ const TOOLS: [&str; 6] = [CLIENTS, STATE, CATALOG, INVOKE, POINT_TOOL, HIGHLIGHT
 const LABEL_MAX_CHARS: usize = 200;
 /// How often a waiting call looks whether the agent's turn was stopped.
 const STOP_POLL: Duration = Duration::from_millis(100);
+/// Row 2493: how long a page opened for the person while the phone is locked waits for unlock.
+const PENDING_PERSON_PAGE_TTL: Duration = Duration::from_secs(15 * 60);
+/// Best-effort deadline for revealing a deferred page on the newly unlocked screen.
+const PENDING_PERSON_PAGE_DEADLINE: Duration = Duration::from_secs(5);
 
 pub fn is_ui_tool(name: &str) -> bool {
     TOOLS.contains(&name)
@@ -150,12 +156,24 @@ pub fn specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: CATALOG.into(),
-            description: "List shell/App actions a screen handles (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files, installed Apps). Run via chariox.ui_invoke.".into(),
-            input_schema: json!({"type": "object", "properties": {"target": target}, "additionalProperties": false}),
+            description: "List shell/App actions a screen handles (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files, installed Apps). Filter by action, prefix, or query for full inputSchema; omit filters for compact overview or paginate with cursor/limit. Run via chariox.ui_invoke. Opening \"phone\" only shows the Phone app; placing a phone call uses chariox.call.request (or chariox.call.place).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target": target,
+                    "action": {"type": "string", "description": "Exact action name (e.g. app.open_installed)"},
+                    "prefix": {"type": "string", "description": "Action family prefix (e.g. app, room, files)"},
+                    "query": {"type": "string", "description": "Case-insensitive search in action name and description"},
+                    "include_schemas": {"type": "boolean", "description": "Include full inputSchema (paged under 64 KiB) or compact params"},
+                    "cursor": {"type": "integer", "minimum": 0, "description": "0-based offset from previous next_cursor"},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum actions to return on this page"}
+                },
+                "additionalProperties": false
+            }),
         },
         RuntimeToolSpec {
             name: INVOKE.into(),
-            description: "Run a shell/App action on screen (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files); shows pointer/name. Fails if closed (UI_CLIENT_NOT_OPEN) or ambiguous (AMBIGUOUS_CLIENT), ask.".into(),
+            description: "Run a shell/App action on screen (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files); shows pointer/name. app.open with \"phone\" only opens the Phone screen and never dials a call — to place any phone call, call chariox.call.request (or chariox.call.place) instead. Fails if closed (UI_CLIENT_NOT_OPEN) or ambiguous (AMBIGUOUS_CLIENT), ask.".into(),
             input_schema: json!({"type": "object", "properties": {"target": target, "action": {"type": "string"}, "input": {"type": "object"}}, "required": ["action"], "additionalProperties": false}),
         },
         RuntimeToolSpec {
@@ -310,6 +328,32 @@ fn log_ui_tool(turn: &UiTurn, tool: &str, action: &str, target: &str, outcome: &
 /// An agent orders with its own tool, where that card or the owner's limits for ordering without asking decide.
 const VM_FOR_A_WAITING_COMMAND: &str = "Only the person can move a waiting command to a paid VM with this button. To ask for a machine yourself, use chariox.machines.acquire; when you hold it, start the command there with chariox.jobs.run and its allocation_ref as machine. The command keeps waiting here until you cancel it.";
 
+/// `app.open_installed` takes the installed App's name, app_id, or installation_id in `app`.
+/// Normalize common aliases (`app_id`, `name`, `installation_id`) onto `app` so callers that pass
+/// those keys succeed without failing schema checks, and give a clear refusal naming `app` otherwise.
+fn normalize_open_installed_input(action: &str, mut input: Value) -> Value {
+    if action != "app.open_installed" {
+        return input;
+    }
+    if let Some(map) = input.as_object_mut() {
+        if !map.contains_key("app") {
+            let alias = ["app_id", "name", "installation_id"]
+                .into_iter()
+                .find(|key| {
+                    map.get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                });
+            if let Some(key) = alias {
+                if let Some(value) = map.remove(key) {
+                    map.insert("app".into(), value);
+                }
+            }
+        }
+    }
+    input
+}
+
 /// The gates before the turn and the screen: the action is declared in the compiled catalogue,
 /// which holds none that is the person's alone, and its input is one the declared schema takes.
 fn declared_input(action: &str, input: &Value) -> Result<(), UiSurfaceError> {
@@ -324,8 +368,19 @@ fn declared_input(action: &str, input: &Value) -> Result<(), UiSurfaceError> {
     }
     let declared = declared_actions::find_declared(ui_surface::catalogue(), action)
         .map_err(|error| refusal(error.code, error.message))?;
-    declared_actions::check_input(declared, input)
-        .map_err(|error| refusal(error.code, error.message))?;
+    declared_actions::check_input(declared, input).map_err(|error| {
+        if action == "app.open_installed" && error.code == "invalid_input" {
+            refusal(
+                "invalid_input",
+                format!(
+                    "{} — pass \"app\" with the installed App's name, app_id, or installation_id (for example {{\"app\": \"Sheets\"}} or {{\"app\": \"com.chariox.univer\"}})",
+                    error.message
+                ),
+            )
+        } else {
+            refusal(error.code, error.message)
+        }
+    })?;
     Ok(())
 }
 
@@ -503,6 +558,8 @@ impl KernelRuntimeState {
         if !load.ok {
             return Err(not_opened(load.payload.to_string()));
         }
+        let surface_rx = self.ui_surfaces.subscribe_registered();
+        let lock_rx = self.device_services().subscribe_lock_changes();
         let opened = Box::pin(self.dispatch_authenticated_runtime_tool_call(
             auth_token,
             "chariox.kernel_browser",
@@ -514,6 +571,58 @@ impl KernelRuntimeState {
             return Err(not_opened(opened.payload.to_string()));
         }
         if opened.payload["shown_on_screen"] != true {
+            let persons_screen = |person: &str| self.turns_person(turn, person);
+            let audience = UiAudience {
+                origin: turn.origin.as_ref(),
+                person: &persons_screen,
+            };
+            if let Err(err) = self.ui_surfaces.resolve(&UiTarget::default(), &audience) {
+                if matches!(
+                    err.code.as_str(),
+                    "UI_CLIENT_VERSION_MISMATCH" | "UI_CLIENT_OUTDATED"
+                ) {
+                    return Err(err);
+                }
+            }
+            let tab_id = opened
+                .payload
+                .get("tab_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned);
+            // Row 2493: an earlier own-work browser open while locked may have cached
+            // `browser_shown_in(&prompt) == Some(false)` for this turn. Always attempt to show
+            // the explicitly requested person page on a live screen before falling back or failing.
+            if let (Some(owner), Some(tab_id)) = (turn.person.clone(), tab_id) {
+                if self
+                    .try_show_person_tab_now(&owner, turn.origin.as_ref(), &turn.agent, &tab_id)
+                    .await
+                {
+                    if let Ok(prompt) = self.acting_turn(turn) {
+                        self.ui_surfaces.note_browser_shown(&prompt, true);
+                    }
+                    let mut payload = opened.payload;
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("shown_on_screen".into(), Value::Bool(true));
+                    }
+                    return Ok(json!({"ok": true, "value": payload}));
+                }
+                if self.device_services().is_locked() {
+                    self.schedule_person_page_on_unlock(
+                        owner,
+                        turn.origin.clone(),
+                        turn.agent.clone(),
+                        tab_id,
+                        surface_rx,
+                        lock_rx,
+                    );
+                    let mut payload = opened.payload;
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("will_show_on_unlock".into(), Value::Bool(true));
+                    }
+                    return Ok(json!({"ok": true, "value": payload}));
+                }
+            }
             return Err(refusal(
                 "UI_CLIENT_NOT_OPEN",
                 format!(
@@ -522,6 +631,121 @@ impl KernelRuntimeState {
             ));
         }
         Ok(json!({"ok": true, "value": opened.payload}))
+    }
+
+    async fn try_show_person_tab_now(
+        &self,
+        owner: &str,
+        origin: Option<&UiClient>,
+        agent: &UiActionAgent,
+        tab_id: &str,
+    ) -> bool {
+        let persons_screen = |person: &str| self.same_owner(person, owner);
+        let audience = UiAudience {
+            origin,
+            person: &persons_screen,
+        };
+        let Ok(surface_id) = self.ui_surfaces.resolve(&UiTarget::default(), &audience) else {
+            return false;
+        };
+        let Ok(registered) = self.ui_surfaces.registrations(&surface_id) else {
+            return false;
+        };
+        let (action, input) = if registered
+            .iter()
+            .any(|decl| decl.name == "browser.tab_show")
+        {
+            let daemon_id = self.owned.config_projection.snapshot().daemon_id;
+            let input = if daemon_id.trim().is_empty() {
+                json!({ "tab_id": tab_id })
+            } else {
+                json!({ "tab_id": tab_id, "machine": daemon_id })
+            };
+            ("browser.tab_show", input)
+        } else if registered.iter().any(|decl| decl.name == "app.open") {
+            ("app.open", json!({ "app": "browser" }))
+        } else {
+            return false;
+        };
+        self.ui_surfaces
+            .call(
+                &surface_id,
+                agent.clone(),
+                action,
+                input,
+                PENDING_PERSON_PAGE_DEADLINE,
+                std::future::pending(),
+            )
+            .await
+            .is_ok()
+    }
+
+    /// Row 2493: remembers the latest page explicitly opened for the person while the phone is
+    /// locked and brings that exact Browser tab forward ONCE when the person unlocks and their
+    /// screen registers. Pages the assistant opened for its own work never call this.
+    fn schedule_person_page_on_unlock(
+        &self,
+        owner: String,
+        origin: Option<UiClient>,
+        agent: UiActionAgent,
+        tab_id: String,
+        mut surface_rx: tokio::sync::watch::Receiver<u64>,
+        mut lock_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        static NEXT_REVEAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let reveal_id = NEXT_REVEAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let state = self.clone();
+        let owner_key = self.provider_account_authority_owner_user_id(&owner);
+        let owner_slot = owner_key.clone();
+        let handle = tokio::spawn(async move {
+            let reveal = async {
+                loop {
+                    if matches!(
+                        state.look_at_oauth_tab(&owner_slot, &tab_id).await,
+                        crate::runtime::state::app_oauth_presentation::OAuthTabLook::Closed
+                    ) {
+                        break;
+                    }
+                    if state
+                        .try_show_person_tab_now(&owner, origin.as_ref(), &agent, &tab_id)
+                        .await
+                    {
+                        break;
+                    }
+                    tokio::select! {
+                        changed = surface_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        changed = lock_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(PENDING_PERSON_PAGE_TTL, reveal).await;
+            let mut slots = state
+                .pending_person_pages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slots
+                .get(&owner_slot)
+                .is_some_and(|(id, _)| *id == reveal_id)
+            {
+                slots.remove(&owner_slot);
+            }
+        });
+        let abort_handle = handle.abort_handle();
+        let mut slots = self
+            .pending_person_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, previous)) = slots.insert(owner_key, (reveal_id, abort_handle)) {
+            previous.abort();
+        }
     }
 
     /// The person's Assistant opened a page in the Browser: the page loads in a background tab, so the same turn
@@ -670,18 +894,20 @@ impl KernelRuntimeState {
                 }
             }
             CATALOG => {
-                let call: TargetArguments = serde_json::from_value(arguments).map_err(malformed)?;
+                let call: catalog::CatalogArguments =
+                    serde_json::from_value(arguments).map_err(malformed)?;
                 let registered =
                     surfaces.registrations(&surfaces.resolve(&call.target, &audience)?)?;
-                Ok(json!({"actions": registered}))
+                catalog::render_catalog(&registered, &call)
             }
             INVOKE => {
                 let call: InvokeArguments = serde_json::from_value(arguments).map_err(malformed)?;
-                declared_input(&call.action, &call.input)?;
+                let input = normalize_open_installed_input(&call.action, call.input);
+                declared_input(&call.action, &input)?;
                 let prompt = self.acting_turn(turn)?;
                 let surface = surfaces.resolve(&call.target, &audience)?;
                 registered(&surfaces.registrations(&surface)?, &call.action)?;
-                self.ui_call(turn, &prompt, &surface, &call.action, call.input)
+                self.ui_call(turn, &prompt, &surface, &call.action, input)
                     .await
                     .map(answered)
             }
@@ -766,5 +992,35 @@ impl KernelRuntimeState {
             }
             tokio::time::sleep(STOP_POLL).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod open_installed_input_tests {
+    use super::*;
+
+    #[test]
+    fn row_2571_app_open_installed_accepts_app_id_name_and_installation_id_and_names_app_on_refusal(
+    ) {
+        for (raw, expected) in [
+            (json!({"app": "Sheets"}), "Sheets"),
+            (
+                json!({"app_id": "com.chariox.univer"}),
+                "com.chariox.univer",
+            ),
+            (json!({"name": "Sheets"}), "Sheets"),
+            (json!({"installation_id": "app_123"}), "app_123"),
+        ] {
+            let normalized = normalize_open_installed_input("app.open_installed", raw);
+            assert_eq!(normalized["app"], expected);
+            declared_input("app.open_installed", &normalized).unwrap();
+        }
+        let err = declared_input("app.open_installed", &json!({})).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(
+            err.message.contains("\"app\""),
+            "refusal should name the right field `app`, got: {}",
+            err.message
+        );
     }
 }

@@ -645,6 +645,16 @@ impl PromptProviderRun {
             Self::Started(started) | Self::StartedWorkflow(started) => started.run.id(),
         }
     }
+
+    /// Session and agent of a provider run whose handshake is still starting for a message.
+    pub fn starting_target(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Started(started) | Self::StartedWorkflow(started) => {
+                Some((started.run.session_id(), started.run.agent_instance_id()?))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

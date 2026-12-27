@@ -55,6 +55,138 @@ const CALL_ONSET_MIN_DBFS: f32 = -48.0;
 const CALL_ONSET_MAX_DBFS: f32 = -28.0;
 const CALL_CONTINUE_HYSTERESIS_DB: f32 = 3.5;
 const CALL_CONTINUE_MIN_DBFS: f32 = -52.0;
+/// Quiet-room onset/continue floor used ONLY when the detector is seeded from a live pre-wake
+/// room noise floor ("Hey phone"), so quiet 1 m speech (~-54 dBFS) in a -65 dBFS room is heard
+/// without altering phone-call or double-press thresholds.
+const HEY_PHONE_ONSET_MIN_DBFS: f32 = -56.0;
+const HEY_PHONE_CONTINUE_MIN_DBFS: f32 = -59.5;
+
+#[derive(Debug, Clone, Copy)]
+struct AdaptiveProfile {
+    initial_noise_floor_dbfs: f32,
+    min_noise_floor_dbfs: f32,
+    max_noise_floor_dbfs: f32,
+    onset_margin_db: f32,
+    onset_min_dbfs: f32,
+    onset_max_dbfs: f32,
+    continue_hysteresis_db: f32,
+    continue_min_dbfs: f32,
+    fast_down_alpha: f32,
+    /// Number of initial idle frames that settle downward faster so a quiet room
+    /// reaches its true noise floor within ~200 ms of opening the microphone.
+    fast_init_frames: usize,
+    fast_init_down_alpha: f32,
+    /// When set to `Some((min_utterance_frames, short_hangover_frames))`, bursts
+    /// shorter than `min_utterance_frames` (such as a start chime or knock) end
+    /// after `short_hangover_frames` instead of holding a long utterance hangover.
+    short_burst_hangover: Option<(usize, usize)>,
+    /// Optional 2-stage cascaded 1-pole high-pass pole `a` (~215 Hz, -12 dB/oct) so
+    /// phone microphones with DC offset or 50/100/150 Hz rumble measure voice-band energy.
+    high_pass_alpha: Option<f64>,
+    /// When non-zero, ignore exact digital zeros (`rms <= SILENCE_DBFS`) and skip this many
+    /// initial non-zero idle frames before updating `noise_floor_dbfs` or `observed_idle`, so
+    /// PipeWire/ALSA startup zeros and ADC ramp-up do not plunge the floor while quiet rooms
+    /// still settle cleanly once warmup finishes.
+    startup_warmup_frames: usize,
+    /// Frame-to-level tolerance (dB) for `recover_line_noise`.
+    steady_tolerance_db: f32,
+    /// When set, `recover_line_noise` uses an EMA-smoothed steady level and while
+    /// `speaking && observed_idle` tracks any steady elevated band `>= floor + margin`,
+    /// breaking straddle deadlocks when room noise fluctuates across `continue_threshold`.
+    straddle_recover_margin_db: Option<f32>,
+}
+
+const CALL_ADAPTIVE_PROFILE: AdaptiveProfile = AdaptiveProfile {
+    initial_noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
+    min_noise_floor_dbfs: CALL_MIN_NOISE_FLOOR_DBFS,
+    max_noise_floor_dbfs: CALL_MAX_NOISE_FLOOR_DBFS,
+    onset_margin_db: CALL_ONSET_MARGIN_DB,
+    onset_min_dbfs: CALL_ONSET_MIN_DBFS,
+    onset_max_dbfs: CALL_ONSET_MAX_DBFS,
+    continue_hysteresis_db: CALL_CONTINUE_HYSTERESIS_DB,
+    continue_min_dbfs: CALL_CONTINUE_MIN_DBFS,
+    fast_down_alpha: 0.15,
+    fast_init_frames: 0,
+    fast_init_down_alpha: 0.15,
+    short_burst_hangover: None,
+    high_pass_alpha: None,
+    startup_warmup_frames: 0,
+    steady_tolerance_db: 2.0,
+    straddle_recover_margin_db: None,
+};
+
+/// Adaptive VAD profile for the phone's own microphone (double press): strips DC/low-frequency
+/// microphone rumble (2-stage cascaded 1-pole high-pass, ~215 Hz, -12 dB/oct), ignores
+/// PipeWire/ALSA startup zeros and a bounded 100 ms ADC ramp-up warmup, tracks quiet room floors
+/// down to -82 dBFS without clamping at telephone-line bounds, sheds short start chimes quickly,
+/// and recovers from rising/fluctuating room noise.
+const PHONE_MIC_INITIAL_NOISE_FLOOR_DBFS: f32 = -48.0;
+const PHONE_MIC_MIN_NOISE_FLOOR_DBFS: f32 = -82.0;
+const PHONE_MIC_MAX_NOISE_FLOOR_DBFS: f32 = -36.0;
+const PHONE_MIC_ONSET_MARGIN_DB: f32 = 7.5;
+const PHONE_MIC_ONSET_MIN_DBFS: f32 = -68.0;
+const PHONE_MIC_ONSET_MAX_DBFS: f32 = -28.0;
+const PHONE_MIC_CONTINUE_HYSTERESIS_DB: f32 = 1.5;
+const PHONE_MIC_CONTINUE_MIN_DBFS: f32 = -72.0;
+const PHONE_MIC_SHORT_BURST_HANGOVER_FRAMES: usize = 25;
+const PHONE_MIC_HIGH_PASS_ALPHA: f64 = 0.92;
+const PHONE_MIC_STARTUP_WARMUP_FRAMES: usize = 5;
+
+const PHONE_MIC_ADAPTIVE_PROFILE: AdaptiveProfile = AdaptiveProfile {
+    initial_noise_floor_dbfs: PHONE_MIC_INITIAL_NOISE_FLOOR_DBFS,
+    min_noise_floor_dbfs: PHONE_MIC_MIN_NOISE_FLOOR_DBFS,
+    max_noise_floor_dbfs: PHONE_MIC_MAX_NOISE_FLOOR_DBFS,
+    onset_margin_db: PHONE_MIC_ONSET_MARGIN_DB,
+    onset_min_dbfs: PHONE_MIC_ONSET_MIN_DBFS,
+    onset_max_dbfs: PHONE_MIC_ONSET_MAX_DBFS,
+    continue_hysteresis_db: PHONE_MIC_CONTINUE_HYSTERESIS_DB,
+    continue_min_dbfs: PHONE_MIC_CONTINUE_MIN_DBFS,
+    fast_down_alpha: 0.04,
+    fast_init_frames: 10,
+    fast_init_down_alpha: 0.25,
+    short_burst_hangover: Some((
+        CALL_MIN_UTTERANCE_SPEECH_FRAMES,
+        PHONE_MIC_SHORT_BURST_HANGOVER_FRAMES,
+    )),
+    high_pass_alpha: Some(PHONE_MIC_HIGH_PASS_ALPHA),
+    startup_warmup_frames: PHONE_MIC_STARTUP_WARMUP_FRAMES,
+    steady_tolerance_db: 4.0,
+    straddle_recover_margin_db: Some(1.5),
+};
+
+/// Foreground-voice end-of-sentence and chatter-trim constants (Row 2557, all in one place):
+/// Lower bound of the 1 dB voiced-frame histogram (`-72..=0 dBFS`, 73 bins = 146 B on stack).
+const FOREGROUND_HIST_MIN_DB: i32 = -72;
+const FOREGROUND_HIST_BINS: usize = 73;
+/// Minimum sustained voiced mass (`15 × 20 ms = 300 ms`) to anchor the foreground level so short
+/// clicks/coughs and pre-speech background chatter do not hijack it.
+const FOREGROUND_ANCHOR_FRAMES: usize = 15;
+/// Lower edge of the foreground syllable cluster (`anchor - 10 dB`) so quieter background talkers
+/// are excluded from the speaker's median level.
+const FOREGROUND_CLUSTER_BELOW_DB: i32 = 10;
+/// Upper edge of the foreground syllable cluster (`anchor + 6 dB`) so occasional loud vowels stay
+/// inside the median without skewing it upward.
+const FOREGROUND_CLUSTER_ABOVE_DB: i32 = 6;
+/// Drop below the foreground speaker's median syllable level (`10 dB`) for continuation and trim:
+/// keeps natural `-6..-10 dB` fading sentence endings intact while cutting talkers `13–18 dB` below.
+const FOREGROUND_CONTINUE_DROP_DB: f32 = 10.0;
+/// Strong-foreground margin (`6 dB` below median): frames this close to the foreground speaker
+/// break an active silence streak on frame 1 (zero latency on real hesitations), while marginal
+/// frames (`-10..-6 dB`) require `FOREGROUND_RESUME_FRAMES` consecutive frames so brief background
+/// vowel crests cannot reset the pause timer.
+const FOREGROUND_STRONG_RESUME_DROP_DB: f32 = 6.0;
+/// Minimum lift above the room-noise continue threshold (`1 dB`) before foreground resume filtering
+/// and chatter trimming activate, leaving quiet / 1 m speakers byte-for-byte unchanged.
+const FOREGROUND_ACTIVE_MARGIN_DB: f32 = 1.0;
+/// Consecutive foreground frames (`3 × 20 ms = 60 ms`) needed to break an active silence streak
+/// or anchor leading/trailing trim so isolated 20–40 ms background vowel crests do not hold or pad.
+pub const FOREGROUND_RESUME_FRAMES: usize = 3;
+/// Leading padding (`20 × 20 ms = 400 ms`, matching `PRE_ROLL`) kept before the first foreground
+/// frame so soft initial consonants are never clipped when trimming pre-owner chatter.
+pub const FOREGROUND_LEAD_FRAMES: usize = 20;
+/// Trailing padding (`15 × 20 ms = 300 ms`) kept after the last foreground frame so soft final
+/// consonants stay intact while dropping background chatter recorded during the `1.2 s` pause.
+pub const FOREGROUND_TAIL_FRAMES: usize = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialHypothesis {
@@ -705,6 +837,34 @@ pub fn pcm16_rms_dbfs(pcm: &[u8]) -> f32 {
     ((20.0 * rms.log10()) as f32).clamp(SILENCE_DBFS, 0.0)
 }
 
+/// Computes RMS energy in dBFS after a 2-stage cascaded 1-pole high-pass filter
+/// (`y1[n] = a*(y1[n-1]+x[n]-x[n-1])`, `y2[n] = a*(y2[n-1]+y1[n]-y1[n-1])`, ~215 Hz, -12 dB/oct)
+/// so phone microphones with DC offset or 50/100/150 Hz hum report voice-band loudness.
+fn pcm16_high_pass_rms_dbfs(pcm: &[u8], alpha: f64, state: &mut (f64, f64, f64, f64)) -> f32 {
+    let samples = pcm.as_chunks::<2>().0;
+    if samples.is_empty() {
+        return SILENCE_DBFS;
+    }
+    let (mut prev_x1, mut prev_y1, mut prev_x2, mut prev_y2) = *state;
+    let mut sum_sq = 0.0_f64;
+    for pair in samples {
+        let x = f64::from(i16::from_le_bytes(*pair)) / 32768.0;
+        let y1 = alpha * (prev_y1 + x - prev_x1);
+        prev_x1 = x;
+        prev_y1 = y1;
+        let y2 = alpha * (prev_y2 + y1 - prev_x2);
+        prev_x2 = y1;
+        prev_y2 = y2;
+        sum_sq += y2 * y2;
+    }
+    *state = (prev_x1, prev_y1, prev_x2, prev_y2);
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    if rms <= 0.0 {
+        return SILENCE_DBFS;
+    }
+    ((20.0 * rms.log10()) as f32).clamp(SILENCE_DBFS, 0.0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BargeInEvent {
     Silent,
@@ -728,15 +888,23 @@ pub struct BargeInDetector {
     speech_threshold_dbfs: f32,
     min_speech_frames: usize,
     hangover_frames: usize,
-    adaptive: bool,
+    adaptive: Option<AdaptiveProfile>,
+    track_foreground: bool,
     noise_floor_dbfs: f32,
+    idle_frames: usize,
+    startup_warmup_seen: usize,
     observed_idle: bool,
     steady_level: Option<(f32, usize)>,
+    hpf_state: (f64, f64, f64, f64),
     speaking: bool,
     speech_streak: usize,
     silence_streak: usize,
+    foreground_resume_streak: usize,
     utterance_speech_frames: usize,
     utterance_total_frames: usize,
+    foreground_hist: [u16; FOREGROUND_HIST_BINS],
+    foreground_level_dbfs: Option<f32>,
+    last_foreground_trim_dbfs: Option<f32>,
     last_stats: Option<VadUtteranceStats>,
     pending_speech_ended: bool,
     pending: Vec<u8>,
@@ -766,15 +934,51 @@ impl BargeInDetector {
             speech_threshold_dbfs,
             min_speech_frames: min_speech_frames.max(1),
             hangover_frames,
-            adaptive: false,
+            adaptive: None,
+            track_foreground: false,
             noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
+            idle_frames: 0,
+            startup_warmup_seen: 0,
             observed_idle: false,
             steady_level: None,
+            hpf_state: (0.0, 0.0, 0.0, 0.0),
             speaking: false,
             speech_streak: 0,
             silence_streak: 0,
+            foreground_resume_streak: 0,
             utterance_speech_frames: 0,
             utterance_total_frames: 0,
+            foreground_hist: [0; FOREGROUND_HIST_BINS],
+            foreground_level_dbfs: None,
+            last_foreground_trim_dbfs: None,
+            last_stats: None,
+            pending_speech_ended: false,
+            pending: Vec::new(),
+        }
+    }
+
+    fn with_adaptive_profile(profile: AdaptiveProfile) -> Self {
+        Self {
+            speech_threshold_dbfs: profile.onset_min_dbfs,
+            min_speech_frames: CALL_MIN_SPEECH_FRAMES,
+            hangover_frames: CALL_HANGOVER_FRAMES,
+            adaptive: Some(profile),
+            track_foreground: false,
+            noise_floor_dbfs: profile.initial_noise_floor_dbfs,
+            idle_frames: 0,
+            startup_warmup_seen: 0,
+            observed_idle: false,
+            steady_level: None,
+            hpf_state: (0.0, 0.0, 0.0, 0.0),
+            speaking: false,
+            speech_streak: 0,
+            silence_streak: 0,
+            foreground_resume_streak: 0,
+            utterance_speech_frames: 0,
+            utterance_total_frames: 0,
+            foreground_hist: [0; FOREGROUND_HIST_BINS],
+            foreground_level_dbfs: None,
+            last_foreground_trim_dbfs: None,
             last_stats: None,
             pending_speech_ended: false,
             pending: Vec::new(),
@@ -785,23 +989,13 @@ impl BargeInDetector {
     /// onset/continuation hysteresis and a 600 ms hangover so quiet speakerphone voices and
     /// natural inter-word pauses stay intact as one utterance without extra endpoint delay.
     pub fn for_phone_call() -> Self {
-        Self {
-            speech_threshold_dbfs: CALL_ONSET_MIN_DBFS,
-            min_speech_frames: CALL_MIN_SPEECH_FRAMES,
-            hangover_frames: CALL_HANGOVER_FRAMES,
-            adaptive: true,
-            noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
-            observed_idle: false,
-            steady_level: None,
-            speaking: false,
-            speech_streak: 0,
-            silence_streak: 0,
-            utterance_speech_frames: 0,
-            utterance_total_frames: 0,
-            last_stats: None,
-            pending_speech_ended: false,
-            pending: Vec::new(),
-        }
+        Self::with_adaptive_profile(CALL_ADAPTIVE_PROFILE)
+    }
+
+    /// Phone-microphone adaptive VAD (row 2500): follows quiet room floors with high-pass DC/hum
+    /// rejection, startup zero/ADC-ramp protection, and moving-room floor recovery.
+    pub fn for_phone_mic() -> Self {
+        Self::with_adaptive_profile(PHONE_MIC_ADAPTIVE_PROFILE)
     }
 
     /// Ends an utterance only after this many silent 20 ms frames.
@@ -811,6 +1005,75 @@ impl BargeInDetector {
         self
     }
 
+    /// Tracks the foreground speaker's sustained syllable level inside each utterance so
+    /// end-of-sentence detection follows that voice instead of staying open on background talkers
+    /// 13–18 dB quieter, while leaving quiet / 1 m speakers unchanged.
+    pub fn tracking_foreground_voice(mut self) -> Self {
+        self.track_foreground = true;
+        self
+    }
+
+    /// Median active syllable level of the foreground speaker in the current utterance, once at
+    /// least `300 ms` of sustained voiced audio has been observed.
+    pub fn foreground_level_dbfs(&self) -> Option<f32> {
+        self.foreground_level_dbfs
+    }
+
+    /// Returns the foreground-relative dBFS threshold for trimming leading/trailing background
+    /// chatter when a strong foreground speaker is present above the room noise floor, or `None`
+    /// for quiet / 1 m speakers so zero bytes are trimmed.
+    pub fn foreground_trim_threshold_dbfs(&self) -> Option<f32> {
+        if !self.track_foreground {
+            return None;
+        }
+        let threshold = self.foreground_level_dbfs? - FOREGROUND_CONTINUE_DROP_DB;
+        (threshold > self.base_continue_threshold_dbfs() + FOREGROUND_ACTIVE_MARGIN_DB)
+            .then_some(threshold)
+    }
+
+    /// Foreground trim threshold preserved from the utterance that just ended on `SpeechEnded`.
+    pub fn last_foreground_trim_threshold_dbfs(&self) -> Option<f32> {
+        self.last_foreground_trim_dbfs
+    }
+
+    /// Room-noise continuation threshold without foreground lifting (used to distinguish quiet
+    /// room silence from real background chatter when deciding whether a final re-decode is needed).
+    pub fn base_continue_threshold_dbfs(&self) -> f32 {
+        if let Some(profile) = self.adaptive {
+            (self.onset_threshold_dbfs() - profile.continue_hysteresis_db)
+                .max(profile.continue_min_dbfs)
+        } else {
+            self.speech_threshold_dbfs
+        }
+    }
+
+    /// Measures per-20 ms frame loudness in dBFS using the same frequency band (2-stage
+    /// high-pass filter when configured, raw PCM RMS otherwise) as [`Self::step_frame`].
+    pub fn frame_levels_dbfs(&self, pcm: &[u8]) -> Vec<f32> {
+        let (frames, _) = pcm.as_chunks::<VAD_FRAME_BYTES>();
+        let mut levels = Vec::with_capacity(frames.len());
+        match self.adaptive.and_then(|profile| profile.high_pass_alpha) {
+            Some(alpha) => {
+                // Seed stage-1 input memory from sample 0 so a steady DC offset at the start
+                // of a pre-rolled slice does not create a false step impulse on frame 0.
+                let first_x = frames
+                    .first()
+                    .and_then(|frame| frame.as_chunks::<2>().0.first())
+                    .map_or(0.0, |pair| f64::from(i16::from_le_bytes(*pair)) / 32768.0);
+                let mut state = (first_x, 0.0, 0.0, 0.0);
+                for frame in frames {
+                    levels.push(pcm16_high_pass_rms_dbfs(frame, alpha, &mut state));
+                }
+            }
+            None => {
+                for frame in frames {
+                    levels.push(pcm16_rms_dbfs(frame));
+                }
+            }
+        }
+        levels
+    }
+
     /// How many 20 ms frames the pause within the current utterance has lasted.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn pause_frames(&self) -> usize {
@@ -818,41 +1081,77 @@ impl BargeInDetector {
     }
 
     pub fn onset_threshold_dbfs(&self) -> f32 {
-        if self.adaptive {
-            (self.noise_floor_dbfs + CALL_ONSET_MARGIN_DB)
-                .clamp(CALL_ONSET_MIN_DBFS, CALL_ONSET_MAX_DBFS)
+        if let Some(profile) = self.adaptive {
+            (self.noise_floor_dbfs + profile.onset_margin_db)
+                .clamp(profile.onset_min_dbfs, profile.onset_max_dbfs)
         } else {
             self.speech_threshold_dbfs
         }
     }
 
     pub fn continue_threshold_dbfs(&self) -> f32 {
-        if self.adaptive {
-            (self.onset_threshold_dbfs() - CALL_CONTINUE_HYSTERESIS_DB).max(CALL_CONTINUE_MIN_DBFS)
-        } else {
-            self.speech_threshold_dbfs
+        let base = self.base_continue_threshold_dbfs();
+        if self.track_foreground {
+            if let Some(fg) = self.foreground_level_dbfs {
+                return base.max(fg - FOREGROUND_CONTINUE_DROP_DB);
+            }
         }
+        base
     }
 
     pub fn noise_floor_dbfs(&self) -> f32 {
         self.noise_floor_dbfs
     }
 
+    pub fn observed_idle(&self) -> bool {
+        self.observed_idle
+    }
+
+    /// Seeds the adaptive noise floor from an already-open microphone stream (such as the
+    /// wake-word listener) so post-wake speech starting at byte 0 is detected immediately,
+    /// including quiet 1 m speech in a quiet room, without affecting phone calls or double press.
+    pub fn with_initial_noise_floor(mut self, floor_dbfs: f32) -> Self {
+        if let Some(profile) = self.adaptive.as_mut() {
+            self.noise_floor_dbfs =
+                floor_dbfs.clamp(profile.min_noise_floor_dbfs, profile.max_noise_floor_dbfs);
+            profile.onset_min_dbfs = profile.onset_min_dbfs.min(HEY_PHONE_ONSET_MIN_DBFS);
+            profile.continue_min_dbfs = profile.continue_min_dbfs.min(HEY_PHONE_CONTINUE_MIN_DBFS);
+            self.observed_idle = true;
+            self.startup_warmup_seen = profile.startup_warmup_frames;
+        }
+        self
+    }
+
     pub fn last_utterance_stats(&self) -> Option<VadUtteranceStats> {
         self.last_stats
+    }
+
+    pub fn utterance_speech_frames(&self) -> usize {
+        self.utterance_speech_frames
     }
 
     pub fn reset(&mut self) {
         self.speaking = false;
         self.speech_streak = 0;
         self.silence_streak = 0;
+        self.foreground_resume_streak = 0;
         self.utterance_speech_frames = 0;
         self.utterance_total_frames = 0;
+        self.foreground_hist = [0; FOREGROUND_HIST_BINS];
+        self.foreground_level_dbfs = None;
+        self.last_foreground_trim_dbfs = None;
         self.last_stats = None;
-        self.noise_floor_dbfs = CALL_INITIAL_NOISE_FLOOR_DBFS;
+        self.noise_floor_dbfs = self
+            .adaptive
+            .map_or(CALL_INITIAL_NOISE_FLOOR_DBFS, |profile| {
+                profile.initial_noise_floor_dbfs
+            });
+        self.idle_frames = 0;
+        self.startup_warmup_seen = 0;
         self.pending_speech_ended = false;
         self.steady_level = None;
         self.observed_idle = false;
+        self.hpf_state = (0.0, 0.0, 0.0, 0.0);
         self.pending.clear();
     }
 
@@ -938,15 +1237,65 @@ impl BargeInDetector {
         events
     }
 
+    fn record_foreground_frame(&mut self, rms: f32) {
+        if !self.track_foreground {
+            return;
+        }
+        let bin = (rms.round() as i32 - FOREGROUND_HIST_MIN_DB)
+            .clamp(0, (FOREGROUND_HIST_BINS - 1) as i32) as usize;
+        self.foreground_hist[bin] = self.foreground_hist[bin].saturating_add(1);
+
+        // Anchor at the highest dB bin with >= 300 ms of sustained speech at or above it so
+        // brief clicks/coughs and pre-speech background chatter are both ignored.
+        let mut acc = 0usize;
+        let mut anchor_bin = None;
+        for idx in (0..FOREGROUND_HIST_BINS).rev() {
+            acc = acc.saturating_add(usize::from(self.foreground_hist[idx]));
+            if acc >= FOREGROUND_ANCHOR_FRAMES {
+                anchor_bin = Some(idx);
+                break;
+            }
+        }
+        let Some(anchor) = anchor_bin else {
+            return;
+        };
+        let lo = anchor.saturating_sub(FOREGROUND_CLUSTER_BELOW_DB as usize);
+        let hi = (anchor + FOREGROUND_CLUSTER_ABOVE_DB as usize).min(FOREGROUND_HIST_BINS - 1);
+        let total: usize = self.foreground_hist[lo..=hi]
+            .iter()
+            .map(|&count| usize::from(count))
+            .sum();
+        let half = total.div_ceil(2);
+        let mut seen = 0usize;
+        for idx in lo..=hi {
+            seen += usize::from(self.foreground_hist[idx]);
+            if seen >= half {
+                self.foreground_level_dbfs = Some((idx as i32 + FOREGROUND_HIST_MIN_DB) as f32);
+                break;
+            }
+        }
+    }
+
     // A line already above onset cannot reach the idle estimator. Only learn a
     // low, steady band here so the peaks and pauses of speech do not raise it.
-    fn recover_line_noise(&mut self, rms: f32) {
-        if rms > CALL_MAX_NOISE_FLOOR_DBFS || rms < self.continue_threshold_dbfs() {
+    fn recover_line_noise(&mut self, rms: f32, profile: AdaptiveProfile) {
+        let min_recover = match profile.straddle_recover_margin_db {
+            Some(margin) if self.speaking && self.observed_idle => self.noise_floor_dbfs + margin,
+            _ => self.base_continue_threshold_dbfs(),
+        };
+        if rms > profile.max_noise_floor_dbfs || rms < min_recover {
             self.steady_level = None;
             return;
         }
         let (level, frames) = match self.steady_level {
-            Some((level, frames)) if (rms - level).abs() <= 2.0 => (level, frames + 1),
+            Some((level, frames)) if (rms - level).abs() <= profile.steady_tolerance_db => {
+                let next_level = if profile.straddle_recover_margin_db.is_some() {
+                    level * 0.9 + rms * 0.1
+                } else {
+                    level
+                };
+                (next_level, frames + 1)
+            }
             _ => (rms, 1),
         };
         // At startup a steady line can mask all idle frames. Once idle has
@@ -958,20 +1307,50 @@ impl BargeInDetector {
             return;
         }
         self.steady_level = None;
-        self.noise_floor_dbfs = level;
+        self.noise_floor_dbfs =
+            level.clamp(profile.min_noise_floor_dbfs, profile.max_noise_floor_dbfs);
         // Only discount an uninterrupted noise bed present from startup.
         // Never retroactively remove speech from an established turn.
-        if !self.observed_idle && self.utterance_total_frames == frames - 1 {
+        if !self.observed_idle && self.utterance_total_frames < frames {
             self.utterance_speech_frames = 0;
             self.silence_streak = frames - 1;
         }
         self.observed_idle = true;
     }
 
+    fn update_idle_noise_floor(&mut self, rms: f32, profile: AdaptiveProfile) {
+        if profile.startup_warmup_frames > 0 {
+            if rms <= SILENCE_DBFS {
+                return;
+            }
+            if !self.observed_idle && self.startup_warmup_seen < profile.startup_warmup_frames {
+                self.startup_warmup_seen += 1;
+                return;
+            }
+        }
+        self.observed_idle = true;
+        let clamped_rms = rms.clamp(profile.min_noise_floor_dbfs, profile.max_noise_floor_dbfs);
+        let alpha = if clamped_rms < self.noise_floor_dbfs {
+            if self.idle_frames < profile.fast_init_frames {
+                profile.fast_init_down_alpha
+            } else {
+                profile.fast_down_alpha
+            }
+        } else {
+            0.03
+        };
+        self.idle_frames = self.idle_frames.saturating_add(1);
+        self.noise_floor_dbfs = (self.noise_floor_dbfs * (1.0 - alpha) + clamped_rms * alpha)
+            .clamp(profile.min_noise_floor_dbfs, profile.max_noise_floor_dbfs);
+    }
+
     fn step_frame(&mut self, frame: &[u8]) -> BargeInEvent {
-        let rms = pcm16_rms_dbfs(frame);
-        if self.adaptive {
-            self.recover_line_noise(rms);
+        let rms = match self.adaptive.and_then(|profile| profile.high_pass_alpha) {
+            Some(alpha) => pcm16_high_pass_rms_dbfs(frame, alpha, &mut self.hpf_state),
+            None => pcm16_rms_dbfs(frame),
+        };
+        if let Some(profile) = self.adaptive {
+            self.recover_line_noise(rms, profile);
         }
         let onset_threshold = self.onset_threshold_dbfs();
         let continue_threshold = self.continue_threshold_dbfs();
@@ -981,36 +1360,66 @@ impl BargeInDetector {
                 if self.speech_streak >= self.min_speech_frames {
                     self.speaking = true;
                     self.silence_streak = 0;
+                    self.foreground_resume_streak = 0;
                     self.utterance_speech_frames = self.speech_streak;
                     self.utterance_total_frames = self.speech_streak;
+                    self.foreground_hist = [0; FOREGROUND_HIST_BINS];
+                    self.foreground_level_dbfs = None;
+                    self.last_foreground_trim_dbfs = None;
+                    self.record_foreground_frame(rms);
                     return BargeInEvent::SpeechOnset;
                 }
             } else {
                 self.speech_streak = 0;
-                if self.adaptive {
-                    self.observed_idle = true;
-                    let clamped_rms =
-                        rms.clamp(CALL_MIN_NOISE_FLOOR_DBFS, CALL_MAX_NOISE_FLOOR_DBFS);
-                    let alpha = if clamped_rms < self.noise_floor_dbfs {
-                        0.15
-                    } else {
-                        0.03
-                    };
-                    self.noise_floor_dbfs = (self.noise_floor_dbfs * (1.0 - alpha)
-                        + clamped_rms * alpha)
-                        .clamp(CALL_MIN_NOISE_FLOOR_DBFS, CALL_MAX_NOISE_FLOOR_DBFS);
+                if let Some(profile) = self.adaptive {
+                    self.update_idle_noise_floor(rms, profile);
                 }
             }
             BargeInEvent::Silent
         } else {
             self.utterance_total_frames += 1;
+            let fg_active = self.foreground_trim_threshold_dbfs().is_some();
             if rms >= continue_threshold {
-                self.utterance_speech_frames += 1;
-                self.silence_streak = 0;
+                self.record_foreground_frame(rms);
+                let strong_foreground = self
+                    .foreground_level_dbfs
+                    .is_some_and(|fg| rms >= fg - FOREGROUND_STRONG_RESUME_DROP_DB);
+                if fg_active && self.silence_streak > 0 && !strong_foreground {
+                    self.foreground_resume_streak += 1;
+                    if self.foreground_resume_streak >= FOREGROUND_RESUME_FRAMES {
+                        self.utterance_speech_frames += self.foreground_resume_streak;
+                        self.silence_streak = 0;
+                        self.foreground_resume_streak = 0;
+                    }
+                    // Hold `silence_streak` constant during tentative confirmation so real gaps
+                    // are never inflated; if the burst drops back below threshold, the held frames
+                    // are added back into `silence_streak`.
+                } else {
+                    self.utterance_speech_frames += 1 + self.foreground_resume_streak;
+                    self.silence_streak = 0;
+                    self.foreground_resume_streak = 0;
+                }
                 BargeInEvent::Speaking
             } else {
-                self.silence_streak += 1;
-                if self.silence_streak >= self.hangover_frames {
+                let aborted = self.foreground_resume_streak;
+                self.foreground_resume_streak = 0;
+                self.silence_streak += aborted + 1;
+                let short_burst_hangover = self
+                    .adaptive
+                    .and_then(|profile| profile.short_burst_hangover)
+                    .filter(|(min_frames, _)| self.utterance_speech_frames < *min_frames)
+                    .map(|(_, short_hangover)| short_hangover);
+                if short_burst_hangover.is_some() {
+                    if let Some(profile) = self.adaptive {
+                        self.update_idle_noise_floor(rms, profile);
+                    }
+                }
+                let effective_hangover = match short_burst_hangover {
+                    Some(short_hangover) => self.hangover_frames.min(short_hangover),
+                    None => self.hangover_frames,
+                };
+                if self.silence_streak >= effective_hangover {
+                    self.last_foreground_trim_dbfs = self.foreground_trim_threshold_dbfs();
                     self.last_stats = Some(VadUtteranceStats {
                         speech_frames: self.utterance_speech_frames,
                         total_frames: self.utterance_total_frames,
@@ -1020,8 +1429,11 @@ impl BargeInDetector {
                     self.speaking = false;
                     self.speech_streak = 0;
                     self.silence_streak = 0;
+                    self.foreground_resume_streak = 0;
                     self.utterance_speech_frames = 0;
                     self.utterance_total_frames = 0;
+                    self.foreground_hist = [0; FOREGROUND_HIST_BINS];
+                    self.foreground_level_dbfs = None;
                     BargeInEvent::SpeechEnded
                 } else {
                     BargeInEvent::Speaking

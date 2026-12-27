@@ -19,6 +19,7 @@ pub(in crate::runtime) struct WorkerSpy {
     pub(in crate::runtime) id: String,
     pub(in crate::runtime) url: String,
     pub(in crate::runtime) requests: Arc<AtomicUsize>,
+    pub(super) controls: Arc<std::sync::Mutex<Vec<RelayPeerRequest>>>,
     /// The `(leased agent, deadline)` pairs the worker was asked to enforce.
     pub(in crate::runtime) deadlines: DeadlineRequests,
     pub(in crate::runtime) discovery_started: Arc<Notify>,
@@ -42,6 +43,8 @@ impl WorkerSpy {
         let worker_id = id.clone();
         let requests = Arc::new(AtomicUsize::new(0));
         let counter = requests.clone();
+        let controls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker_controls = controls.clone();
         let deadlines = Arc::new(std::sync::Mutex::new(Vec::new()));
         let worker_deadlines = deadlines.clone();
         let discovery_started = Arc::new(Notify::new());
@@ -93,6 +96,7 @@ impl WorkerSpy {
                             let decoded = relay_crypto::decrypt_payload_for_private_key(&worker.relay_private_key, &encrypted_request).unwrap();
                             let request: RelayPeerRequest = serde_json::from_slice(&crate::transport::framed_plaintext::open(&decoded.plaintext).unwrap().0).unwrap();
                             if !matches!(&request, RelayPeerRequest::DrainLeasedRuntimeProjection { .. }) {
+                                worker_controls.lock().unwrap().push(request.clone());
                                 counter.fetch_add(1, Ordering::SeqCst);
                             }
                             if matches!(&request, RelayPeerRequest::LaunchLeasedNativeProviderRun { leased_agent_id, .. } if leased_agent_id == "stale-agent") && worker_native_recovery.load(Ordering::SeqCst) {
@@ -184,6 +188,7 @@ impl WorkerSpy {
             id,
             url,
             requests,
+            controls,
             deadlines,
             discovery_started,
             release_discovery,

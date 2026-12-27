@@ -1,7 +1,17 @@
 // Row 664: focused unit tests for TabHistoryRegistry trimming, restoration, redaction, and edge cases.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { HISTORY_ENTRY_LIMIT, TabHistoryRegistry, sanitizedHistoryUrl } from "./kernel-browser-history.mjs";
+import {
+  HISTORY_ENTRY_LIMIT,
+  TabHistoryRegistry,
+  sanitizedHistoryUrl,
+  FORM_DRAFT_FIELD_LIMIT,
+  FORM_DRAFT_VALUE_LIMIT,
+  FORM_DRAFT_TOTAL_BYTES,
+  TabFormDraftRegistry,
+  normalizeDraftUrl,
+  isSensitiveFieldMeta,
+} from "./kernel-browser-history.mjs";
 import { BrowserHeaderState } from "./kernel-browser-header.mjs";
 
 test("sanitizedHistoryUrl admits only clean HTTP(S) URLs without credentials, blocked schemes, or protected values", () => {
@@ -868,4 +878,135 @@ test("Row 2003: a page that keeps refusing its history is asked ever less often,
   await refuseFor(20_000, () => viewer.update());
   const afterwards = await refuseFor(60_000);
   assert.ok(afterwards <= 13, `${afterwards} reads in the minute after other events`);
+});
+
+test("Row 2520: normalizeDraftUrl strips hash and rejects non-HTTP(S), credentials, blocked, and protected URLs", () => {
+  assert.equal(normalizeDraftUrl("https://example.com/compose?draft=1#top"), "https://example.com/compose?draft=1");
+  assert.equal(normalizeDraftUrl("http://127.0.0.1:8080/form#s1"), "http://127.0.0.1:8080/form");
+  assert.equal(normalizeDraftUrl("about:blank"), null);
+  assert.equal(normalizeDraftUrl("file:///tmp/form.html"), null);
+  assert.equal(normalizeDraftUrl("https://user:pass@example.com/form"), null);
+  assert.equal(normalizeDraftUrl("https://example.com/?token=vault-secret-99", ["vault-secret-99"]), null);
+});
+
+test("Row 2520: isSensitiveFieldMeta allows normal text fields and rejects password, OTP, payment, and secret fields", () => {
+  for (const ok of [
+    { tag: "textarea", type: "", name: "body", id: "comment-body", autocomplete: "", ariaLabel: "Reply", placeholder: "Write your opinion" },
+    { tag: "input", type: "text", name: "subject", id: "topic", autocomplete: "off", ariaLabel: "Subject", placeholder: "Shipping note" },
+    { tag: "input", type: "email", name: "contact_email", id: "email", autocomplete: "email", ariaLabel: "", placeholder: "" },
+    { tag: "input", type: "search", name: "q", id: "search", autocomplete: "", ariaLabel: "", placeholder: "Spin search" },
+  ]) {
+    assert.equal(isSensitiveFieldMeta(ok), false, `expected allowed: ${JSON.stringify(ok)}`);
+  }
+  for (const blocked of [
+    { tag: "input", type: "password", name: "p", id: "p", autocomplete: "", ariaLabel: "", placeholder: "" },
+    { tag: "input", type: "hidden", name: "x", id: "x", autocomplete: "", ariaLabel: "", placeholder: "" },
+    { tag: "input", type: "checkbox", name: "c", id: "c", autocomplete: "", ariaLabel: "", placeholder: "" },
+    { tag: "input", type: "text", name: "code", id: "code", autocomplete: "one-time-code", ariaLabel: "", placeholder: "" },
+    { tag: "input", type: "text", name: "n", id: "n", autocomplete: "section-pay cc-number", ariaLabel: "", placeholder: "" },
+    { tag: "input", type: "text", name: "cvv", id: "cvv", autocomplete: "", ariaLabel: "", placeholder: "" },
+    { tag: "input", type: "text", name: "userPassword", id: "u", autocomplete: "", ariaLabel: "", placeholder: "" },
+    { tag: "input", type: "text", name: "api_key", id: "k", autocomplete: "", ariaLabel: "", placeholder: "" },
+    { tag: "input", type: "text", name: "x", id: "otpCode", autocomplete: "", ariaLabel: "", placeholder: "" },
+    { tag: "input", type: "text", name: "x", id: "x", autocomplete: "", ariaLabel: "Recovery code", placeholder: "" },
+    { tag: "input", type: "text", name: "pin", id: "p", autocomplete: "", ariaLabel: "", placeholder: "" },
+    { tag: "textarea", type: "", name: "seed_phrase", id: "s", autocomplete: "", ariaLabel: "", placeholder: "" },
+  ]) {
+    assert.equal(isSensitiveFieldMeta(blocked), true, `expected blocked: ${JSON.stringify(blocked)}`);
+  }
+});
+
+test("Row 2520: TabFormDraftRegistry filters secrets, bounds sizes, tracks reloads/navigations, and purges on redact/sign_out_site", () => {
+  const reg = new TabFormDraftRegistry();
+  const url = "https://mail.example.com/compose?id=7#frag";
+  const changed = reg.observe("host-tab-1", url, [
+    { tag: "input", type: "text", id: "subj", name: "subject", formIndex: 0, index: 0, defaultValue: "", value: "Half-written subject" },
+    { tag: "textarea", type: "", id: "body", name: "body", formIndex: 0, index: 0, defaultValue: "", value: "Draft body text" },
+    { tag: "input", type: "password", id: "pw", name: "password", formIndex: 0, index: 0, defaultValue: "", value: "hunter2" },
+    { tag: "input", type: "text", id: "note", name: "note", formIndex: 0, index: 0, defaultValue: "", value: "contains vault-tok-42 inside" },
+  ], { documentId: "doc-1", protectedValues: ["vault-tok-42"] });
+  assert.equal(changed, true);
+
+  const saved = reg.serialize("host-tab-1", "https://mail.example.com/compose?id=7", ["vault-tok-42"]);
+  assert.equal(saved.url, "https://mail.example.com/compose?id=7");
+  assert.equal(saved.fields.length, 2);
+  assert.deepEqual(saved.fields.map(f => [f.id, f.value]), [
+    ["subj", "Half-written subject"],
+    ["body", "Draft body text"],
+  ]);
+
+  // Retroactive Vault protection strips newly protected values immediately.
+  assert.equal(reg.redact(["Half-written subject"]), true);
+  assert.deepEqual(reg.serialize("host-tab-1", url, ["Half-written subject"]).fields.map(f => f.id), ["body"]);
+
+  // Restore into a fresh registry across restart.
+  const restarted = new TabFormDraftRegistry();
+  restarted.restoreTab("host-tab-1", { form_draft: reg.serialize("host-tab-1", url, ["Half-written subject"]) });
+  assert.ok(restarted.pendingFor("host-tab-1"));
+  // Transient about:blank during startup must NOT wipe the pending draft.
+  restarted.noteLiveTab("host-tab-1", "about:blank", "doc-blank");
+  assert.ok(restarted.pendingFor("host-tab-1"));
+  assert.ok(restarted.serialize("host-tab-1", "https://mail.example.com/compose?id=7", []));
+  // Mark restored on doc-2: stays persisted for a second crash on doc-2, but manual reload (doc-3) clears it.
+  restarted.markRestored("host-tab-1", "doc-2");
+  assert.equal(restarted.pendingFor("host-tab-1"), null);
+  assert.ok(restarted.serialize("host-tab-1", url, []));
+  restarted.noteLiveTab("host-tab-1", url, "doc-3");
+  assert.equal(restarted.serialize("host-tab-1", url, []), null, "manual reload clears applied draft");
+
+  // Sign-out clears matching site and subdomains only.
+  reg.observe("host-tab-2", "https://other.org/form", [
+    { tag: "textarea", type: "", id: "t", name: "t", formIndex: -1, index: 0, defaultValue: "", value: "keep me" },
+  ], { documentId: "doc-o", protectedValues: [] });
+  assert.equal(reg.clearSite("example.com"), true);
+  assert.equal(reg.serialize("host-tab-1", url, []), null);
+  assert.equal(reg.serialize("host-tab-2", "https://other.org/form", []).fields[0].value, "keep me");
+
+  // Bounds enforcement: caps field count and total bytes.
+  const many = Array.from({ length: FORM_DRAFT_FIELD_LIMIT + 10 }, (_, i) => ({
+    tag: "textarea", type: "", id: `f${i}`, name: `f${i}`, formIndex: -1, index: i, defaultValue: "", value: "x".repeat(FORM_DRAFT_VALUE_LIMIT + 50),
+  }));
+  reg.observe("host-tab-3", "https://other.org/big", many, { documentId: "doc-b", protectedValues: [] });
+  const bounded = reg.serialize("host-tab-3", "https://other.org/big", []);
+  assert.ok(bounded.fields.length <= FORM_DRAFT_FIELD_LIMIT);
+  const totalLen = bounded.fields.reduce((n, f) => n + f.value.length + f.defaultValue.length, 0);
+  assert.ok(totalLen <= FORM_DRAFT_TOTAL_BYTES, `totalLen ${totalLen} <= ${FORM_DRAFT_TOTAL_BYTES}`);
+});
+
+test("Row 2520: partial restore keeps unmatched fields pending until they mount and drops only missing fields on exhaustion", () => {
+  const reg = new TabFormDraftRegistry();
+  const url = "https://mail.example.com/compose";
+  const fields = [
+    { tag: "input", type: "text", id: "subject", name: "subject", formIndex: 0, index: 0, defaultValue: "", value: "Async subject" },
+    { tag: "textarea", type: "", id: "lateBody", name: "lateBody", formIndex: 0, index: 0, defaultValue: "", value: "Mounted later" },
+  ];
+  assert.equal(reg.restoreTab("host-tab-1", { form_draft: { url, fields } }), true);
+  assert.deepEqual(reg.pendingFor("host-tab-1").indices, [0, 1]);
+
+  // First pass matches only field 0 (subject); field 1 stays pending and serialize still keeps both fields.
+  assert.equal(reg.markFieldsRestored("host-tab-1", [0], "doc-1"), false);
+  assert.deepEqual(reg.pendingFor("host-tab-1").fields.map(f => f.id), ["lateBody"]);
+  assert.deepEqual(reg.pendingFor("host-tab-1").indices, [1]);
+  assert.deepEqual(reg.serialize("host-tab-1", url, []).fields.map(f => f.id), ["subject", "lateBody"]);
+
+  // Second pass matches field 1 (lateBody); pending queue empties cleanly.
+  assert.equal(reg.markFieldsRestored("host-tab-1", [1], "doc-1"), true);
+  assert.equal(reg.pendingFor("host-tab-1"), null);
+  assert.deepEqual(reg.serialize("host-tab-1", url, []).fields.map(f => f.id), ["subject", "lateBody"]);
+
+  // Observing live DOM while field 1 is still pending updates/clears field 0 without losing pending field 1.
+  const regMid = new TabFormDraftRegistry();
+  regMid.restoreTab("host-tab-mid", { form_draft: { url, fields } });
+  regMid.markFieldsRestored("host-tab-mid", [0], "doc-m");
+  regMid.observe("host-tab-mid", url, [], { documentId: "doc-m", protectedValues: [] });
+  assert.deepEqual(regMid.serialize("host-tab-mid", url, []).fields.map(f => f.id), ["lateBody"]);
+  assert.deepEqual(regMid.pendingFor("host-tab-mid").fields.map(f => f.id), ["lateBody"]);
+
+  // If a late field never mounts and retry budget ends, clearPendingRestore keeps only matched fields.
+  const reg2 = new TabFormDraftRegistry();
+  reg2.restoreTab("host-tab-2", { form_draft: { url, fields } });
+  reg2.markFieldsRestored("host-tab-2", [0], "doc-2");
+  reg2.clearPendingRestore("host-tab-2");
+  assert.equal(reg2.pendingFor("host-tab-2"), null);
+  assert.deepEqual(reg2.serialize("host-tab-2", url, []).fields.map(f => f.id), ["subject"]);
 });

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useContext, useMemo } from "react"
 import type { ToolDisplay, ToolDisplayBlock } from "@chariox/tool-display"
-import { parseToolDisplay, type KernelId } from "@chariox/terminal-domain"
+import type { KernelId } from "@chariox/terminal-domain"
+import { parseToolDisplay } from "@chariox/terminal-domain/dist/transcript/tool-display.js"
 import { parseUnifiedDiff } from "../markdown/diff-view.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"

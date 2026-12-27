@@ -127,6 +127,12 @@ SPDX-FileCopyrightText = "Mermaid contributors as identified in the distribution
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
+path = ["apps/kernel/slice-linux-docker/docker/python-xlib.zip"]
+precedence = "closest"
+SPDX-FileCopyrightText = "python-xlib contributors listed in scripts/licensing/native/python-xlib.txt"
+SPDX-License-Identifier = "LGPL-2.1-or-later"
+
+[[annotations]]
 path = ["THIRD_PARTY_LICENSES.md", "scripts/licensing/native/**"]
 precedence = "override"
 SPDX-FileCopyrightText = "Upstream authors named in each text"

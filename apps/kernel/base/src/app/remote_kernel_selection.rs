@@ -2,6 +2,9 @@ use chariox_relay::protocol::{RelayKernelPresence, RelayMachinePresence};
 
 use crate::error::DaemonError;
 
+/// How the message starts when the relay lists no kernel of the machine at all.
+pub const NO_LIVE_KERNEL_FOUND: &str = "no live remote kernel found for machine";
+
 pub fn select_remote_kernel(
     kernels: Vec<RelayKernelPresence>,
     machine_ref: &str,
@@ -37,7 +40,7 @@ pub fn no_remote_kernel_available_message(
         .collect::<Vec<_>>();
     if kernels.is_empty() || candidates.is_empty() {
         return format!(
-            "no live remote kernel found for machine `{machine_ref}`; next: run `/machine kernels {machine_ref}`, reconnect that machine, or choose another worker",
+            "{NO_LIVE_KERNEL_FOUND} `{machine_ref}`; next: run `/machine kernels {machine_ref}`, reconnect that machine, or choose another worker",
         );
     }
     if candidates

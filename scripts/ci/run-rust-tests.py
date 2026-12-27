@@ -616,12 +616,124 @@ def build_kernel_lib_artifacts(out_dir):
     return 0
 
 
+def _load_prebuilt_manifest(root):
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"missing manifest.json at {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"unreadable or truncated manifest.json at {manifest_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"manifest.json at {manifest_path} is not a JSON object")
+    return manifest
+
+
+def _resolve_artifact_file(root, rel):
+    if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
+        raise ValueError(f"manifest.json contains invalid artifact path {rel!r}")
+    path = (root / rel).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"manifest.json artifact path escapes download directory: {rel!r}") from exc
+    return path
+
+
+def verify_prebuilt_kernel_bins(prebuilt_dir, expected_commit=None):
+    """Verify manifest.json and every program it names are complete after download."""
+    root = Path(prebuilt_dir).resolve()
+    manifest = _load_prebuilt_manifest(root)
+    commit = (
+        expected_commit.strip()
+        if isinstance(expected_commit, str) and expected_commit.strip()
+        else subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    )
+    if manifest.get("source_commit") != commit:
+        raise ValueError(
+            f"source_commit {manifest.get('source_commit')!r} does not match expected HEAD {commit!r}"
+        )
+    sha_map = manifest.get("sha256")
+    if not isinstance(sha_map, dict) or not sha_map:
+        raise ValueError("manifest.json is missing its sha256 table")
+
+    named_rels = set()
+    for key in ("node_worker_binary", "device_test_binary"):
+        rel = manifest.get(key)
+        if not isinstance(rel, str) or not rel:
+            raise ValueError(f"manifest.json is missing required entry {key}")
+        named_rels.add(rel)
+
+    targets = manifest.get("targets")
+    if not isinstance(targets, dict):
+        raise ValueError("manifest.json is missing its targets table")
+    for target, spec in KERNEL_TEST_TARGETS.items():
+        top_rel = manifest.get(spec["manifest_binary_key"])
+        target_entry = targets.get(target)
+        if not isinstance(target_entry, dict):
+            raise ValueError(f"manifest.json is missing target entry {target}")
+        target_rel = target_entry.get("binary")
+        if not isinstance(top_rel, str) or not top_rel or target_rel != top_rel:
+            raise ValueError(
+                f"manifest.json binary mismatch for target {target}: {target_rel!r} vs {top_rel!r}"
+            )
+        expected_manifest_dir = str(Path(spec["manifest_dir"]).resolve())
+        recorded_dir = target_entry.get("manifest_dir") or manifest.get(spec["manifest_dir_key"])
+        if recorded_dir != expected_manifest_dir:
+            raise ValueError(
+                f"manifest.json manifest_dir mismatch for {target}: {recorded_dir!r} != {expected_manifest_dir!r}"
+            )
+        named_rels.add(target_rel)
+
+    for rel in sha_map:
+        if not isinstance(rel, str) or not rel:
+            raise ValueError(f"manifest.json sha256 table has invalid path key {rel!r}")
+        named_rels.add(rel)
+
+    verified = []
+    for rel in sorted(named_rels):
+        expected_sha = sha_map.get(rel)
+        if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            raise ValueError(f"manifest.json is missing a valid sha256 digest for {rel}")
+        path = _resolve_artifact_file(root, rel)
+        if not path.is_file():
+            raise ValueError(f"missing program {rel} at {path}")
+        size = path.stat().st_size
+        if size <= 0:
+            raise ValueError(f"empty program {rel} at {path} (0 bytes)")
+        actual_sha = sha256_file(path)
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"program {rel} is truncated or corrupted ({size} bytes; sha256 {actual_sha} != {expected_sha})"
+            )
+        path.chmod(0o755)
+        verified.append(rel)
+    return manifest, verified
+
+
+def verify_kernel_lib_artifacts(prebuilt_dir, expected_commit=None):
+    try:
+        manifest, verified = verify_prebuilt_kernel_bins(prebuilt_dir, expected_commit=expected_commit)
+    except ValueError as exc:
+        print(
+            f"::error::Download of kernel-lib-bins is incomplete or corrupted: {exc}.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    print(
+        f"KERNEL_LIB_BINS_VERIFIED {len(verified)} programs ({manifest['source_commit']})",
+        flush=True,
+    )
+    return 0
+
+
 def resolve_prebuilt_kernel_lib(prebuilt_dir, target):
     if target not in KERNEL_TEST_TARGETS:
         raise ValueError(f"Unknown kernel test target: {target}")
     spec = KERNEL_TEST_TARGETS[target]
     root = Path(prebuilt_dir).resolve()
-    manifest = json.loads((root / "manifest.json").read_text())
+    manifest = _load_prebuilt_manifest(root)
     current_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if manifest.get("source_commit") != current_head:
         raise ValueError(
@@ -637,8 +749,8 @@ def resolve_prebuilt_kernel_lib(prebuilt_dir, target):
     test_rel = manifest.get("targets", {}).get(target, {}).get("binary") or manifest.get(spec["manifest_binary_key"])
     if not test_rel:
         raise ValueError(f"Prebuilt kernel test manifest missing binary for target {target}")
-    worker_bin = root / worker_rel
-    test_bin = root / test_rel
+    worker_bin = _resolve_artifact_file(root, worker_rel)
+    test_bin = _resolve_artifact_file(root, test_rel)
     for rel, path in ((worker_rel, worker_bin), (test_rel, test_bin)):
         if not path.is_file():
             raise ValueError(f"Prebuilt artifact binary missing: {path}")
@@ -1210,7 +1322,7 @@ def workspace_targets(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=["kernel", "kernel-build", "workspace", "protocol"])
+    parser.add_argument("suite", choices=["kernel", "kernel-build", "verify-prebuilt-bins", "workspace", "protocol"])
     parser.add_argument("--target", choices=["all", *KERNEL_TEST_TARGETS], default="all")
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--shards", type=int, default=None)
@@ -1221,6 +1333,7 @@ def main():
     parser.add_argument("--record-inventory", action="store_true")
     parser.add_argument("--out-dir")
     parser.add_argument("--prebuilt-dir")
+    parser.add_argument("--expected-commit")
     parser.add_argument("--workspace-command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     shards = args.shards if args.shards is not None else 1
@@ -1237,6 +1350,10 @@ def main():
         if not args.out_dir:
             parser.error("kernel-build suite requires --out-dir")
         return build_kernel_lib_artifacts(args.out_dir)
+    if args.suite == "verify-prebuilt-bins":
+        if not args.prebuilt_dir:
+            parser.error("verify-prebuilt-bins suite requires --prebuilt-dir")
+        return verify_kernel_lib_artifacts(args.prebuilt_dir, expected_commit=args.expected_commit)
     if args.suite == "kernel":
         return kernel_lib_shard(
             args.shard,

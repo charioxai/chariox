@@ -90,7 +90,6 @@ pub enum LocalDaemonRequest {
     ConfigureAppAutomation(ConfigureAppAutomationRequest),
     DisableAppAutomation(DisableAppAutomationRequest),
     PauseAppAutomation(PauseAppAutomationRequest),
-    OpenAppView(OpenAppViewRequest),
     InspectAppView(InspectAppViewRequest),
     InspectAppConfirmationInput(InspectAppConfirmationInputRequest),
     ClientAppView(ClientAppViewRequest),

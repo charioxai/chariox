@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { structure } from "@chariox/terminal-os-model"
+
 // The room a page's own scrollbar takes beside its document. The kernel measures it on the real page and reports it with the
 // `gutter` operation, zero in its Chrome unless a page asks for `scrollbar-gutter: stable` or a skin on a kernel that shows bars.
 // The copy lays the document out beside an invisible bar of exactly that width, so its text wraps where the page's does. No other
@@ -11,16 +13,25 @@ export const NO_GUTTER: Mirror2Gutter = { width: 0, hidden: [false, false] }
 
 const parts = ':root::-webkit-scrollbar-thumb,:root::-webkit-scrollbar-track,:root::-webkit-scrollbar-corner,:root::-webkit-scrollbar-button'
 
+// Row 2423: W3C/Chromium UA fullscreen layout & ::backdrop rules at zero layer specificity so author
+// :fullscreen / ::backdrop rules override defaults while top-layer box geometry matches Chromium.
+const fullscreenUaLayer = `@layer chariox-native-fullscreen{
+:where(:not(:root)[chariox-fullscreen]){position:fixed!important;inset:0!important;margin:0!important;box-sizing:border-box!important;min-width:0!important;max-width:none!important;min-height:0!important;max-height:none!important;width:100%!important;height:100%!important;transform:none!important;border:0;padding:0;background:transparent;overflow:visible;color:inherit}
+:where(iframe[chariox-fullscreen]){border:0!important;padding:0!important}
+:where(video[chariox-fullscreen],img[chariox-fullscreen],canvas[chariox-fullscreen]){object-fit:contain;background:${structure["fullscreen-backdrop"]}}
+:where([chariox-fullscreen])::backdrop{position:fixed;inset:0;background:${structure["fullscreen-backdrop"]}}
+}`
+
 /** Chrome and Safari lay a styled bar out at its own width on every platform, overlay scrollbars included. */
 export function nativeScrollbarStyle(width = 0): string {
-  return width > 0 ? `@layer chariox-native-scrollbar{
+  return (width > 0 ? `@layer chariox-native-scrollbar{
 :where(:not(:root)){scrollbar-width:none!important}
 :root{scrollbar-width:auto!important;scrollbar-color:auto!important}
 :root::-webkit-scrollbar{all:initial!important;width:${width}px!important;height:0!important}
 ${parts}{all:initial!important}
 }` : `@layer chariox-native-scrollbar{
 :where(*){scrollbar-width:none!important}
-}`
+}`) + '\n' + fullscreenUaLayer
 }
 
 const hiddenScrollbars = new WeakMap<Document, { x: boolean; y: boolean }>()

@@ -133,9 +133,20 @@ pub struct RequestPopupCustomChoiceArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestPopupFileRequestArgs {
+    #[serde(default)]
+    pub multiple: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accept: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestPopupArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<RequestPopupViewArgs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_request: Option<RequestPopupFileRequestArgs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<bool>,
     pub message: String,
@@ -612,6 +623,20 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                         "properties": {"request": {"type": "object"}},
                         "additionalProperties": false,
                         "description": "A card that asks for one specific action. request is one kernel request (the shape chariox_kernel_request takes). The card shows the kernel's own description of exactly that request (your title and message are ignored) and asks for the Chariox passkey. The person decides: nothing runs before they approve; on approval the kernel runs it and returns its result; on Cancel nothing runs (status cancelled). Blocks until decided (wait is ignored). A read of your own Room (ListAgents, GetSessionState and the like, with this Room's session_id) asks nobody: it runs at once with ran true. To act without asking, use chariox_kernel_request."
+                    },
+                    "file_request": {
+                        "type": "object",
+                        "properties": {
+                            "multiple": {"type": "boolean", "default": false},
+                            "accept": {
+                                "type": "array",
+                                "maxItems": 16,
+                                "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "description": "Optional file type filters: file extensions like \".txt\" or \".pdf\", MIME types like \"application/pdf\", MIME wildcards like \"image/*\", or \"*/*\"."
+                            }
+                        },
+                        "additionalProperties": false,
+                        "description": "Ask the person to choose one or more files (up to 8 files, 512 KiB total). The kernel sanitizes names, saves private copies, and returns their paths in files."
                     },
                     "custom_choice": {
                         "type": "object",

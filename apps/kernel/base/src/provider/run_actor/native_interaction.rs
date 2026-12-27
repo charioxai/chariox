@@ -39,6 +39,18 @@ pub trait ProviderNativeInteractionBridge: Send + Sync {
         interaction: RuntimeInteraction,
     ) -> Result<ProviderNativeInteractionResolution, DaemonError>;
 
+    /// Like `request_blocking`, but withdraws the card and returns a withdrawn resolution if
+    /// `still_pending` returns `false` (for example, when the upstream provider settles or cancels
+    /// a form on its own).
+    fn request_blocking_while(
+        &self,
+        session_id: &str,
+        interaction: RuntimeInteraction,
+        _still_pending: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<ProviderNativeInteractionResolution, DaemonError> {
+        self.request_blocking(session_id, interaction)
+    }
+
     fn request_codex_workspace_approval_blocking(
         &self,
         session_id: &str,
@@ -70,6 +82,10 @@ pub struct ProviderNativeInteractionResolution {
     pub status: String,
     pub choice_id: Option<String>,
     pub reply: Option<String>,
+    /// Protocol 1101 / peer 482 (row 2409): validated file payloads returned across the encrypted
+    /// peer link so a worker kernel materializes private copies for its leased agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<crate::local::InteractionFileReply>,
     /// Internal kernel flag: true only when an admitted card was withdrawn (stop/end/shutdown),
     /// never serialized on the relay peer wire.
     #[serde(skip)]

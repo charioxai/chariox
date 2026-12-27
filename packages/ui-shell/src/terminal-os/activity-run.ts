@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { activityCountsSummary, editedFilesInTitle, toolActivityKind } from "@chariox/terminal-domain"
+import { activityCountsSummary, editedFilesInTitle, toolActivityKind } from "@chariox/terminal-domain/dist/transcript/activity-label.js"
 
 /** `stopped`: the person stopped the call, or its turn ended while it ran; neither is a failure. */
 export type ActivityStatus = "running" | "failed" | "stopped" | "done"

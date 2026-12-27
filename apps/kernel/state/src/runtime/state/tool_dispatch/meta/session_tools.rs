@@ -276,10 +276,11 @@ impl KernelRuntimeState {
         session: &crate::session::RuntimeSession,
         metaagent: &crate::agent::AgentInstance,
         args: MetaTurnBlobArgs,
+        offset: usize,
     ) -> Result<RuntimeToolResult, DaemonError> {
         if self.room_agent_tools_enabled() {
             return self
-                .read_room_history(session, metaagent, args.blob_id, args.session_id)
+                .read_room_history(session, metaagent, args.blob_id, args.session_id, offset)
                 .await;
         }
         for target in self.meta_owned_regular_agents(session.id(), metaagent) {

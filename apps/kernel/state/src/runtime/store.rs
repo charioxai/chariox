@@ -31,11 +31,13 @@ use crate::durable_state::app_publishers::{AppPublisherError, AppPublisherMutati
 use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
 use crate::local::{
-    AppInstallOperationRequest, AppPackageUploadPhase, BeginAppInstallRequest,
+    AppInstallOperationRequest, AppInstallOperationSummary, AppPackageUploadPhase,
+    AppPackageUploadSummary, AppRequestErrorCode, BeginAppInstallRequest,
     BeginAppPackageUploadRequest, BeginAppUpdateRequest, LocalDaemonRequest, LocalDaemonResponse,
     PutAppPackageUploadChunkRequest, StoreAppDetail, StoreAppInstallStatus, StoreAppSummary,
     StorePublisherSummary, StoreRequest, StoreResponse,
 };
+use crate::runtime::app_control::AppControlService;
 use crate::runtime::app_operation_budget::AppOperationBudget;
 use crate::runtime::builtin_apps::chariox_publisher_keys;
 use crate::runtime::command::KernelCommand;
@@ -49,6 +51,11 @@ const STORE_CATALOG_SCHEMA: &str = "chariox.store.catalog.v1";
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
 const STORE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded wait when App upload or install storage is transiently busy (for example
+/// while startup maintenance or built-in App bootstrap runs right after kernel start).
+const STORE_BUSY_WAIT_LIMIT: Duration = Duration::from_secs(15);
+const STORE_BUSY_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+const STORE_BUSY_MAX_BACKOFF: Duration = Duration::from_millis(200);
 /// Package downloads: connect and first byte within the Store's 15 s, then the body runs as long as it
 /// keeps moving. A gap of `stall` with no bytes ends it, and one overall deadline (the first-byte limit
 /// plus the signed package length at `min_bytes_per_sec`) bounds the whole request, so a 13 MB App
@@ -1057,6 +1064,8 @@ struct InstalledAppInfo {
     installation_id: String,
     version: String,
     generation: u64,
+    package_digest: String,
+    pending_update: bool,
 }
 
 fn collect_release_installations(
@@ -1074,6 +1083,8 @@ fn collect_release_installations(
                     installation_id: inst.installation_id,
                     version: active.release.version,
                     generation: inst.generation,
+                    package_digest: active.release.package_digest,
+                    pending_update: inst.pending_generation.is_some(),
                 },
             );
         }
@@ -1132,6 +1143,164 @@ fn store_upload_request_id(request_id: &str, package_digest: &str) -> String {
     hasher.update(package_digest.as_bytes());
     let digest = format!("{:x}", hasher.finalize());
     format!("store-upload-{}", &digest[..32])
+}
+
+fn auto_update_request_id(installation_id: &str, generation: u64, package_digest: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(installation_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(generation.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(package_digest.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    format!("store-contract-update-{}", &digest[..32])
+}
+
+async fn resolve_verified_catalog(
+    config: &DaemonConfig,
+) -> Result<Option<(String, SignedCatalogV1, TrustedPublisher)>, DaemonError> {
+    let store_config = &config.user_config.store;
+    if let Some(LinkedCloudStore { registry, assumed }) = linked_cloud_store(config)? {
+        match fetch_verified_catalog(registry).await {
+            // This Cloud has no Store of its own.
+            Err(DaemonError::LocalTransport { message, .. })
+                if assumed && message == CATALOG_NOT_FOUND_MESSAGE => {}
+            fetched => return Ok(Some(fetched?)),
+        }
+    }
+    let Some(registry) = resolve_store(store_config)? else {
+        return Ok(None);
+    };
+    Ok(Some(fetch_verified_catalog(registry).await?))
+}
+
+/// Automatically updates any installed Release-channel App whose active release
+/// targets an older App contract (`IncompatibleContract`) when a newer compatible
+/// release is published in the configured Store. Makes zero network requests when
+/// every installed App is already compatible.
+pub async fn auto_update_incompatible_apps(
+    config: &DaemonConfig,
+    runtime: &KernelRuntimeState,
+    owner: &str,
+) {
+    let Ok(installed) = load_installed_map(runtime, owner).await else {
+        return;
+    };
+    if installed.is_empty() {
+        return;
+    }
+    let check_store = runtime.durable_state_store().clone();
+    let check_owner = owner.to_owned();
+    let incompatible: Vec<(String, InstalledAppInfo)> = tokio::task::spawn_blocking(move || {
+        installed
+            .into_iter()
+            .filter(|(_, info)| {
+                !info.pending_update
+                    && check_store.active_app_needs_update(&check_owner, &info.installation_id)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+    if incompatible.is_empty() {
+        return;
+    }
+    let (store_url, catalog, verified_key) = match resolve_verified_catalog(config).await {
+        Ok(Some(fetched)) => fetched,
+        Ok(None) => return,
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "app.store.auto_update",
+                "Skipping automatic Store update check for incompatible Apps",
+                serde_json::json!({ "owner": owner, "error": error.to_string() }),
+            );
+            return;
+        }
+    };
+    for (app_id, info) in incompatible {
+        let Some(entry) = catalog.apps.iter().find(|entry| {
+            entry.app_id == app_id
+                && entry.version != info.version
+                && entry.package_sha256 != info.package_digest
+                && entry.min_kernel_protocol <= crate::local::LOCAL_DAEMON_PROTOCOL_VERSION
+        }) else {
+            continue;
+        };
+        let request_id = auto_update_request_id(
+            &info.installation_id,
+            info.generation,
+            &entry.package_sha256,
+        );
+        let lookup_store = runtime.durable_state_store().clone();
+        let lookup_owner = owner.to_owned();
+        let lookup_req_id = request_id.clone();
+        let already_started = tokio::task::spawn_blocking(move || {
+            lookup_store
+                .first_app_install_status(&lookup_owner, &lookup_req_id)
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if already_started {
+            continue;
+        }
+        let package_url = match resolve_package_url(&store_url, &entry.package_url) {
+            Ok(url) => url,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "app.store.auto_update",
+                    "Skipping incompatible App auto-update due to invalid package URL",
+                    serde_json::json!({ "owner": owner, "app_id": app_id, "error": error.to_string() }),
+                );
+                continue;
+            }
+        };
+        let install = StoreInstall {
+            owner: owner.to_owned(),
+            package_url,
+            package_sha256: entry.package_sha256.clone(),
+            package_bytes: entry.package_bytes,
+            verified_key: verified_key.clone(),
+            existing: Some(info),
+            request_id: request_id.clone(),
+            target_session: String::new(),
+            owner_turn_consent: None,
+        };
+        let run = runtime.app_control().store_installs().begin(
+            owner,
+            &app_id,
+            &entry.version,
+            &request_id,
+        );
+        match install.run(runtime, &run).await {
+            Ok(_) => run.handed_over(),
+            Err(DaemonError::LocalTransport { operation, message }) => {
+                run.failed(operation);
+                crate::logging::warn_with_fields(
+                    "app.store.auto_update",
+                    "Automatic Store update failed for incompatible App",
+                    serde_json::json!({
+                        "owner": owner,
+                        "app_id": app_id,
+                        "code": operation,
+                        "error": message,
+                    }),
+                );
+            }
+            Err(error) => {
+                run.failed("store_install_failed");
+                crate::logging::warn_with_fields(
+                    "app.store.auto_update",
+                    "Automatic Store update failed for incompatible App",
+                    serde_json::json!({
+                        "owner": owner,
+                        "app_id": app_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+    }
 }
 
 fn join_status(
@@ -1246,6 +1415,17 @@ pub async fn execute(
     command: &KernelCommand,
     request: &StoreRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
+    let consent = runtime.owner_agent_install_consent(command);
+    execute_with_consent(config, runtime, command, request, consent).await
+}
+
+async fn execute_with_consent(
+    config: &DaemonConfig,
+    runtime: &KernelRuntimeState,
+    command: &KernelCommand,
+    request: &StoreRequest,
+    owner_turn_consent: Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
+) -> Result<LocalDaemonResponse, DaemonError> {
     let owner = crate::runtime::app_control::owner(command).map_err(|code| {
         store_error(
             "unauthorized",
@@ -1262,31 +1442,12 @@ pub async fn execute(
             result: StoreResponse::Progress { installs },
         });
     }
-    let store_config = &config.user_config.store;
-    let mut linked_catalog = None;
-    if let Some(LinkedCloudStore { registry, assumed }) = linked_cloud_store(config)? {
-        linked_catalog = match fetch_verified_catalog(registry).await {
-            // This Cloud has no Store of its own.
-            Err(DaemonError::LocalTransport { message, .. })
-                if assumed && message == CATALOG_NOT_FOUND_MESSAGE =>
-            {
-                None
-            }
-            fetched => Some(fetched?),
-        };
-    }
-    let (store_url, catalog, verified_key) = match linked_catalog {
-        Some(fetched) => fetched,
-        None => {
-            let Some(registry) = resolve_store(store_config)? else {
-                return Ok(LocalDaemonResponse::Store {
-                    result: StoreResponse::NotConfigured {
-                        message: STORE_NOT_CONFIGURED_MESSAGE.into(),
-                    },
-                });
-            };
-            fetch_verified_catalog(registry).await?
-        }
+    let Some((store_url, catalog, verified_key)) = resolve_verified_catalog(config).await? else {
+        return Ok(LocalDaemonResponse::Store {
+            result: StoreResponse::NotConfigured {
+                message: STORE_NOT_CONFIGURED_MESSAGE.into(),
+            },
+        });
     };
     let installed = load_installed_map(runtime, &owner).await?;
 
@@ -1412,39 +1573,28 @@ pub async fn execute(
                     );
                     replay_cmd.caller.user_id = Some(owner);
                     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-                    let replay_response = runtime
-                        .app_control()
-                        .installs()
-                        .execute(runtime, &replay_cmd, &replay_req)
-                        .await
-                        .ok_or_else(|| {
-                            store_error("storage_unavailable", "App install service unavailable")
-                        })?;
+                    let operation = execute_install_step_with_busy_wait(
+                        runtime,
+                        &replay_cmd,
+                        &replay_req,
+                        None,
+                        STORE_BUSY_WAIT_LIMIT,
+                        "App install replay rejected",
+                    )
+                    .await?;
                     #[cfg(not(any(
                         target_os = "macos",
                         all(target_os = "linux", target_env = "gnu")
                     )))]
-                    let replay_response = return Err(store_error(
+                    let operation: AppInstallOperationSummary = return Err(store_error(
                         "unsupported_platform",
                         "App installs are not supported on this platform",
                     ));
-                    return match replay_response {
-                        LocalDaemonResponse::AppInstallOperationStatus { operation } => {
-                            Ok(LocalDaemonResponse::Store {
-                                result: StoreResponse::InstallStarted {
-                                    operation: Box::new(operation),
-                                },
-                            })
-                        }
-                        LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
-                            "store_install_failed",
-                            format!("App install replay rejected ({code:?})"),
-                        )),
-                        _ => Err(store_error(
-                            "store_install_failed",
-                            "unexpected response from App install controller",
-                        )),
-                    };
+                    return Ok(LocalDaemonResponse::Store {
+                        result: StoreResponse::InstallStarted {
+                            operation: Box::new(operation),
+                        },
+                    });
                 }
                 Err(InstallOperationError::NotFound) => {}
                 Err(err) => {
@@ -1466,6 +1616,7 @@ pub async fn execute(
                 existing: installed.get(app_id).cloned(),
                 request_id: request_id.clone(),
                 target_session,
+                owner_turn_consent,
             };
             let run = runtime.app_control().store_installs().begin(
                 &owner,
@@ -1473,13 +1624,39 @@ pub async fn execute(
                 &entry.version,
                 request_id,
             );
+            let app_id_for_log = app_id.clone();
+            let version_for_log = entry.version.clone();
             let runtime = runtime.clone();
             tokio::spawn(async move {
                 let result = install.run(&runtime, &run).await;
                 match &result {
                     Ok(_) => run.handed_over(),
-                    Err(DaemonError::LocalTransport { operation, .. }) => run.failed(operation),
-                    Err(_) => run.failed("store_install_failed"),
+                    Err(DaemonError::LocalTransport { operation, message }) => {
+                        crate::logging::warn_with_fields(
+                            "app.store",
+                            "Store App install refused",
+                            serde_json::json!({
+                                "app_id": app_id_for_log,
+                                "version": version_for_log,
+                                "code": operation,
+                                "reason": message,
+                            }),
+                        );
+                        run.failed(operation);
+                    }
+                    Err(err) => {
+                        crate::logging::warn_with_fields(
+                            "app.store",
+                            "Store App install refused",
+                            serde_json::json!({
+                                "app_id": app_id_for_log,
+                                "version": version_for_log,
+                                "code": "store_install_failed",
+                                "reason": err.to_string(),
+                            }),
+                        );
+                        run.failed("store_install_failed");
+                    }
                 }
                 result
             })
@@ -1499,6 +1676,7 @@ struct StoreInstall {
     existing: Option<InstalledAppInfo>,
     request_id: String,
     target_session: String,
+    owner_turn_consent: Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
 }
 
 impl StoreInstall {
@@ -1516,6 +1694,7 @@ impl StoreInstall {
             existing,
             request_id,
             target_session,
+            owner_turn_consent,
         } = self;
         let max_bytes = usize::try_from(MAX_UPLOAD_ARCHIVE_BYTES).unwrap_or(64 * 1024 * 1024);
         let on_received = run.meter(package_bytes);
@@ -1575,17 +1754,14 @@ impl StoreInstall {
         let mut upload_cmd =
             KernelCommand::from_local_request("store-upload", None, None, &begin_upload);
         upload_cmd.caller.user_id = Some(owner.clone());
-        let LocalDaemonResponse::AppPackageUploadStatus { upload } = runtime
-            .app_control()
-            .execute(&upload_cmd, &begin_upload)
-            .await
-            .ok_or_else(|| store_error("storage_unavailable", "App upload service unavailable"))?
-        else {
-            return Err(store_error(
-                "store_upload_failed",
-                "failed to initialize App package upload",
-            ));
-        };
+        let upload = execute_upload_step_with_busy_wait(
+            runtime.app_control(),
+            &upload_cmd,
+            &begin_upload,
+            STORE_BUSY_WAIT_LIMIT,
+            "failed to initialize App package upload",
+        )
+        .await?;
 
         if upload.phase == AppPackageUploadPhase::Receiving {
             const CHUNK_SIZE: usize = 512 * 1024;
@@ -1609,15 +1785,14 @@ impl StoreInstall {
                         &put_req,
                     );
                     put_cmd.caller.user_id = Some(owner.clone());
-                    match runtime.app_control().execute(&put_cmd, &put_req).await {
-                        Some(LocalDaemonResponse::AppPackageUploadStatus { .. }) => {}
-                        _ => {
-                            return Err(store_error(
-                                "store_upload_failed",
-                                "failed while uploading App package chunk",
-                            ));
-                        }
-                    }
+                    execute_upload_step_with_busy_wait(
+                        runtime.app_control(),
+                        &put_cmd,
+                        &put_req,
+                        STORE_BUSY_WAIT_LIMIT,
+                        "failed while uploading App package chunk",
+                    )
+                    .await?;
                     offset += chunk.len() as u64;
                 }
             }
@@ -1647,35 +1822,132 @@ impl StoreInstall {
         install_cmd.caller.user_id = Some(owner);
 
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        let response = runtime
-            .app_control()
-            .installs()
-            .execute(runtime, &install_cmd, &install_req)
-            .await
-            .ok_or_else(|| store_error("storage_unavailable", "App install service unavailable"))?;
+        let operation = execute_install_step_with_busy_wait(
+            runtime,
+            &install_cmd,
+            &install_req,
+            owner_turn_consent,
+            STORE_BUSY_WAIT_LIMIT,
+            "App install rejected",
+        )
+        .await?;
 
         #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-        let response = return Err(store_error(
+        let operation: AppInstallOperationSummary = return Err(store_error(
             "unsupported_platform",
             "App installs are not supported on this platform",
         ));
 
-        match response {
-            LocalDaemonResponse::AppInstallOperationStatus { operation } => {
-                Ok(LocalDaemonResponse::Store {
-                    result: StoreResponse::InstallStarted {
-                        operation: Box::new(operation),
-                    },
-                })
+        Ok(LocalDaemonResponse::Store {
+            result: StoreResponse::InstallStarted {
+                operation: Box::new(operation),
+            },
+        })
+    }
+}
+
+/// Waits for transient `Busy` responses from `AppPackageUploadControl` (for example while
+/// startup maintenance, built-in App bootstrap, or a restarting kernel holds the upload store
+/// lock or admission permits) so a Store install/update right after kernel start succeeds
+/// without requiring a second press.
+async fn execute_upload_step_with_busy_wait(
+    control: &AppControlService,
+    command: &KernelCommand,
+    request: &LocalDaemonRequest,
+    wait_limit: Duration,
+    failure_message: &str,
+) -> Result<AppPackageUploadSummary, DaemonError> {
+    let deadline = Instant::now() + wait_limit;
+    let mut backoff = STORE_BUSY_INITIAL_BACKOFF;
+    loop {
+        match control.execute(command, request).await {
+            None => {
+                return Err(store_error(
+                    "storage_unavailable",
+                    "App upload service unavailable",
+                ));
             }
-            LocalDaemonResponse::AppRequestFailed { code } => Err(store_error(
-                "store_install_failed",
-                format!("App install rejected ({code:?})"),
-            )),
-            _ => Err(store_error(
-                "store_install_failed",
-                "unexpected response from App install controller",
-            )),
+            Some(LocalDaemonResponse::AppPackageUploadStatus { upload }) => return Ok(upload),
+            Some(LocalDaemonResponse::AppRequestFailed {
+                code: AppRequestErrorCode::Busy,
+            }) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(store_error(
+                        "store_upload_failed",
+                        format!("{failure_message} (App storage busy)"),
+                    ));
+                }
+                tokio::time::sleep(backoff.min(remaining)).await;
+                backoff = backoff.saturating_mul(2).min(STORE_BUSY_MAX_BACKOFF);
+            }
+            Some(LocalDaemonResponse::AppRequestFailed { code }) => {
+                return Err(store_error(
+                    "store_upload_failed",
+                    format!("{failure_message} ({code:?})"),
+                ));
+            }
+            Some(_) => {
+                return Err(store_error("store_upload_failed", failure_message));
+            }
+        }
+    }
+}
+
+/// Waits for transient `Busy` responses from `AppInstallControl` (for example while startup
+/// built-in App installs momentarily saturate App admission permits).
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+async fn execute_install_step_with_busy_wait(
+    runtime: &KernelRuntimeState,
+    command: &KernelCommand,
+    request: &LocalDaemonRequest,
+    owner_turn_consent: Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
+    wait_limit: Duration,
+    rejected_prefix: &str,
+) -> Result<AppInstallOperationSummary, DaemonError> {
+    let deadline = Instant::now() + wait_limit;
+    let mut backoff = STORE_BUSY_INITIAL_BACKOFF;
+    loop {
+        match runtime
+            .app_control()
+            .installs()
+            .execute_with_consent(runtime, command, request, owner_turn_consent.clone())
+            .await
+        {
+            None => {
+                return Err(store_error(
+                    "storage_unavailable",
+                    "App install service unavailable",
+                ));
+            }
+            Some(LocalDaemonResponse::AppInstallOperationStatus { operation }) => {
+                return Ok(operation);
+            }
+            Some(LocalDaemonResponse::AppRequestFailed {
+                code: AppRequestErrorCode::Busy,
+            }) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(store_error(
+                        "store_install_failed",
+                        format!("{rejected_prefix} (Busy)"),
+                    ));
+                }
+                tokio::time::sleep(backoff.min(remaining)).await;
+                backoff = backoff.saturating_mul(2).min(STORE_BUSY_MAX_BACKOFF);
+            }
+            Some(LocalDaemonResponse::AppRequestFailed { code }) => {
+                return Err(store_error(
+                    "store_install_failed",
+                    format!("{rejected_prefix} ({code:?})"),
+                ));
+            }
+            Some(_) => {
+                return Err(store_error(
+                    "store_install_failed",
+                    "unexpected response from App install controller",
+                ));
+            }
         }
     }
 }
@@ -1699,7 +1971,8 @@ pub fn store_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: "chariox.store.get".into(),
-            description: "Get verified details, access summary, and install status for one Store App.".into(),
+            description:
+                "Get verified details, access summary, and install status for one Store App.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1711,7 +1984,7 @@ pub fn store_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: "chariox.store.install".into(),
-            description: "Install or update a signed Store App on this machine (prompts the owner for approval).".into(),
+            description: "Install or update a signed Store App on this machine.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1726,13 +1999,301 @@ pub fn store_tool_specs() -> Vec<RuntimeToolSpec> {
     ]
 }
 
+const STORE_INSTALL_PREPARE_WAIT: Duration = Duration::from_secs(15);
+const STORE_INSTALL_PREPARE_POLL: Duration = Duration::from_millis(25);
+
+fn app_install_failure_code(code: &str) -> &'static str {
+    match code {
+        "app_install_node_runtime_unavailable" => "app_install_node_runtime_unavailable",
+        "app_install_node_configured_unusable" => "app_install_node_configured_unusable",
+        "app_wasm_runtime" => "app_wasm_runtime",
+        "app_wasm_containment" => "app_wasm_containment",
+        "app_install_node_package_requires_rebuild" => "app_install_node_package_requires_rebuild",
+        "app_install_package_incompatible_protocol" => "app_install_package_incompatible_protocol",
+        "app_install_package_incompatible_sdk" => "app_install_package_incompatible_sdk",
+        "app_install_package_incompatible_contract" => "app_install_package_incompatible_contract",
+        "app_install_package_unsupported_feature" => "app_install_package_unsupported_feature",
+        "app_aot_incompatible" => "app_aot_incompatible",
+        "app_install_package_import_not_allowed" => "app_install_package_import_not_allowed",
+        "app_install_package_incompatible_resource_policy" => {
+            "app_install_package_incompatible_resource_policy"
+        }
+        "app_install_agents_right_reserved" => "app_install_agents_right_reserved",
+        "app_install_chariox_key_unknown" => "app_install_chariox_key_unknown",
+        "app_install_package_invalid_signature" => "app_install_package_invalid_signature",
+        "app_install_package_invalid_developer_key" => "app_install_package_invalid_developer_key",
+        "app_install_publisher_not_enrolled" => "app_install_publisher_not_enrolled",
+        "app_install_package_untrusted_publisher" => "app_install_package_untrusted_publisher",
+        "app_install_publisher_revoked" | "publisher_revoked" => "app_install_publisher_revoked",
+        "app_register_publisher_conflict" => "app_register_publisher_conflict",
+        "app_register_new_version_required" => "app_register_new_version_required",
+        "app_update_schema_downgrade" => "app_update_schema_downgrade",
+        "app_install_insufficient_storage" => "app_install_insufficient_storage",
+        "app_install_cancelled" => "app_install_cancelled",
+        "app_install_session_unavailable" => "app_install_session_unavailable",
+        "app_install_busy" => "app_install_busy",
+        "app_install_limit" => "app_install_limit",
+        c if c.starts_with("app_update_migration_failed") => "app_update_migration_failed",
+        c if c.starts_with("app_lifecycle_deadline") => "app_lifecycle_deadline",
+        _ => "app_install_failed",
+    }
+}
+
+/// Plain-language failure reason with the next step, matching the Store and approval UI.
+fn app_install_failure_reason(code: &str) -> &'static str {
+    if code.starts_with("app_lifecycle_deadline_") {
+        return "The App took too long to start. Try again when the machine is less busy.";
+    }
+    if code.starts_with("app_update_migration_failed_") {
+        return "The update couldn't convert your saved data. Contact the App publisher before updating.";
+    }
+    match code {
+        "app_install_node_runtime_unavailable" => {
+            "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again."
+        }
+        "app_install_node_configured_unusable" => {
+            "Chariox is set to use a Node.js that is gone from this machine or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox."
+        }
+        "app_wasm_runtime" => {
+            "The App runtime on this machine isn't installed correctly. Reinstall Chariox."
+        }
+        "app_wasm_containment" => {
+            "This machine can't isolate the App safely. Install it on another machine."
+        }
+        "app_install_node_package_requires_rebuild" => {
+            "This App was built for an older runtime. Ask the publisher for a newer version."
+        }
+        "app_install_package_incompatible_protocol"
+        | "app_install_package_incompatible_sdk"
+        | "app_install_package_incompatible_contract"
+        | "app_install_package_unsupported_feature"
+        | "app_aot_incompatible" => {
+            "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version."
+        }
+        "app_install_package_import_not_allowed"
+        | "app_install_package_incompatible_resource_policy" => {
+            "This App needs features this machine doesn't allow. Ask the publisher for a compatible version."
+        }
+        "app_install_agents_right_reserved" => {
+            "Only Apps from Chariox can send messages to your agents. Ask the publisher for a version without this."
+        }
+        "app_install_chariox_key_unknown" => {
+            "This copy of the App doesn't carry Chariox's current signature. Update Chariox, then install the App again from the Store."
+        }
+        "app_install_package_invalid_signature" | "app_install_package_invalid_developer_key" => {
+            "Chariox couldn't verify the App's signature. Ask the publisher for a signed copy."
+        }
+        "app_install_publisher_not_enrolled" | "app_install_package_untrusted_publisher" => {
+            "This machine doesn't trust the App's publisher. Ask the machine owner to verify the publisher."
+        }
+        "app_install_publisher_revoked" | "publisher_revoked" => {
+            "This publisher is no longer trusted. Choose an App from a trusted publisher."
+        }
+        "app_register_publisher_conflict" => {
+            "This update is from a different publisher. Get the update from the original publisher."
+        }
+        "app_register_new_version_required" => {
+            "This version has already been published with different contents. Ask the publisher for a newer version."
+        }
+        "app_update_schema_downgrade" => {
+            "This App version is too old for your saved data. Choose a newer version."
+        }
+        "app_update_migration_failed" => {
+            "The update couldn't convert your saved data. Contact the App publisher before updating."
+        }
+        "app_install_upload_digest_mismatch"
+        | "app_install_release_archive_mismatch"
+        | "app_install_package_integrity_mismatch"
+        | "app_aot_integrity" => {
+            "The App files don't match the published package. Get a new copy from the publisher."
+        }
+        "app_install_package_archive_limit"
+        | "app_install_release_limit"
+        | "app_aot_limit" => {
+            "This App exceeds the machine's installation limits. Ask the publisher for a smaller package."
+        }
+        "app_install_package_invalid_manifest"
+        | "app_install_package_invalid_schema"
+        | "app_install_package_invalid_arguments"
+        | "app_install_package_invalid_archive"
+        | "app_install_package_invalid_path"
+        | "app_install_package_duplicate_path"
+        | "app_install_package_invalid_component"
+        | "app_install_package_missing_entry"
+        | "app_install_package_unexpected_entry"
+        | "app_install_release_unsafe"
+        | "app_aot_compile" => {
+            "The App package is invalid. Ask the publisher for a corrected copy."
+        }
+        "app_install_insufficient_storage" => {
+            "There isn't enough disk space for this App. Free up space on this machine."
+        }
+        "app_install_package_io"
+        | "app_view_handoff_storage_unavailable"
+        | "app_install_storage"
+        | "app_lifecycle_storage"
+        | "app_aot_store" => {
+            "Chariox couldn't access the App files. Check disk space and file permissions on this machine."
+        }
+        "app_install_upload_aborted"
+        | "app_install_upload_incomplete"
+        | "app_install_upload_missing_or_expired" => {
+            "The App upload didn't finish or has expired. Try installing the App again."
+        }
+        "app_dev_unlock_kernel_vault" => {
+            "The Vault is locked. Unlock it on this machine to install the App."
+        }
+        "app_lifecycle_live_limit" => {
+            "This machine is running as many Apps as it can. Stop an unused App to make room."
+        }
+        "app_install_limit" => {
+            "An installation limit was reached. Finish any pending installs, then try again."
+        }
+        "app_install_busy"
+        | "app_lifecycle_busy"
+        | "app_aot_busy"
+        | "app_lifecycle_restart_deferred" => {
+            "This machine is busy. Wait a moment and try again."
+        }
+        "app_lifecycle_deadline" | "app_lifecycle_registration_deadline" => {
+            "The App took too long to start. Try again when the machine is less busy."
+        }
+        "app_view_handoff_timeout" | "app_view_handoff_conflict" => {
+            "Chariox couldn't switch to the new version. Save your work and close the App before updating."
+        }
+        "app_install_commit_unknown" => {
+            "Chariox couldn't confirm the installation. Check your installed Apps before installing again."
+        }
+        "app_install_session_unavailable" => {
+            "The Room that requested the installation is unavailable. Start the installation from an active Room."
+        }
+        "app_install_cancelled"
+        | "app_install_stopped"
+        | "app_install_approval_expired"
+        | "app_install_cancelled_or_expired"
+        | "app_lifecycle_registration_cancelled"
+        | "app_lifecycle_stopped" => {
+            "The installation was cancelled or expired. Start a new installation if you still want the App."
+        }
+        "app_install_stale"
+        | "app_install_authority_changed"
+        | "app_lifecycle_authority"
+        | "app_install_conflict" => {
+            "The installation changed while it was being prepared. Check the current version before installing again."
+        }
+        "store_install_conflict" => {
+            "An install is already in progress. Wait a moment and try again."
+        }
+        "store_publisher_untrusted" => {
+            "This machine doesn't have a trusted publisher pin for this Store. Restore its built-in publisher pin, then try again."
+        }
+        "store_digest_mismatch"
+        | "store_catalog_invalid"
+        | "store_catalog_expired"
+        | "store_catalog_untrusted"
+        | "store_signature_invalid" => {
+            "The Store couldn't be verified right now. Try again later."
+        }
+        "store_download_timeout" => {
+            "The App download stalled. Check your connection and try again."
+        }
+        "store_unavailable" => {
+            "The Store isn't reachable right now. Try again in a moment."
+        }
+        "storage_unavailable" => {
+            "This machine couldn't save the App. Try again in a moment."
+        }
+        _ => "The App couldn't be installed right now. Check the App version and this machine, then try again.",
+    }
+}
+
+fn plain_store_install_error(err: DaemonError) -> DaemonError {
+    match err {
+        DaemonError::LocalTransport { operation, message }
+            if matches!(
+                operation,
+                "store_install_conflict"
+                    | "store_publisher_untrusted"
+                    | "store_digest_mismatch"
+                    | "store_catalog_invalid"
+                    | "store_catalog_expired"
+                    | "store_catalog_untrusted"
+                    | "store_signature_invalid"
+                    | "store_download_timeout"
+                    | "store_unavailable"
+                    | "store_install_failed"
+                    | "store_upload_failed"
+                    | "publisher_revoked"
+                    | "storage_unavailable"
+            ) || operation.starts_with("app_") =>
+        {
+            let _ = message;
+            store_error(operation, app_install_failure_reason(operation))
+        }
+        other => other,
+    }
+}
+
+/// Wait for package verification (`Preparing`) to settle so `chariox.store.install` reports
+/// pre-approval failures (such as an incompatible contract) directly to the agent in plain words
+/// instead of returning `ok: true` with `phase: "preparing"` when no approval card will appear.
+async fn await_store_install_preparation(
+    runtime: &KernelRuntimeState,
+    owner: &str,
+    mut operation: crate::local::AppInstallOperationSummary,
+) -> Result<crate::local::AppInstallOperationSummary, DaemonError> {
+    let deadline = Instant::now() + STORE_INSTALL_PREPARE_WAIT;
+    while (operation.phase == crate::local::AppInstallOperationPhase::Preparing
+        || (operation.phase == crate::local::AppInstallOperationPhase::AwaitingApproval
+            && operation.interaction_id.is_none()))
+        && Instant::now() < deadline
+    {
+        runtime.app_control().installs().pump(runtime).await;
+        let status_req = LocalDaemonRequest::GetAppInstallOperation(AppInstallOperationRequest {
+            request_id: operation.request_id.clone(),
+        });
+        let mut status_cmd =
+            KernelCommand::from_local_request("store-install-status", None, None, &status_req);
+        status_cmd.caller.user_id = Some(owner.to_owned());
+        if let Some(LocalDaemonResponse::AppInstallOperationStatus { operation: next }) = runtime
+            .app_control()
+            .installs()
+            .execute(runtime, &status_cmd, &status_req)
+            .await
+        {
+            operation = next;
+            if operation.phase != crate::local::AppInstallOperationPhase::Preparing
+                && !(operation.phase == crate::local::AppInstallOperationPhase::AwaitingApproval
+                    && operation.interaction_id.is_none())
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(STORE_INSTALL_PREPARE_POLL).await;
+    }
+    match operation.phase {
+        crate::local::AppInstallOperationPhase::Failed => {
+            let code = operation.failure.as_deref().unwrap_or("app_install_failed");
+            Err(store_error(
+                app_install_failure_code(code),
+                app_install_failure_reason(code),
+            ))
+        }
+        crate::local::AppInstallOperationPhase::Cancelled => Err(store_error(
+            "app_install_cancelled",
+            app_install_failure_reason("app_install_cancelled"),
+        )),
+        _ => Ok(operation),
+    }
+}
+
 pub async fn dispatch_store_tool(
     runtime: &KernelRuntimeState,
     auth_token: &str,
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> Result<RuntimeToolResult, DaemonError> {
-    let (session_id, owner) = runtime.store_tool_caller(auth_token)?;
+    let (session_id, owner, agent_id) = runtime.store_tool_caller_agent(auth_token)?;
 
     match tool_name {
         "chariox.store.list" => {
@@ -1821,15 +2382,18 @@ pub async fn dispatch_store_tool(
                 request_id,
                 session_id: Some(session_id.clone()),
             });
+            let owner_turn_consent = agent_id
+                .as_deref()
+                .and_then(|agent| runtime.owner_agent_install_consent_for_run(&session_id, agent));
             let mut cmd = KernelCommand::from_local_request(
                 "mcp-store-install",
                 Some(session_id),
                 None,
                 &req,
             );
-            cmd.caller.user_id = Some(owner);
+            cmd.caller.user_id = Some(owner.clone());
             let config = runtime.config_snapshot().await;
-            let response = execute(
+            let response = execute_with_consent(
                 &config,
                 runtime,
                 &cmd,
@@ -1837,8 +2401,24 @@ pub async fn dispatch_store_tool(
                     LocalDaemonRequest::Store(inner) => inner,
                     _ => unreachable!(),
                 },
+                owner_turn_consent,
             )
-            .await?;
+            .await
+            .map_err(plain_store_install_error)?;
+            let response = match response {
+                LocalDaemonResponse::Store {
+                    result: StoreResponse::InstallStarted { operation },
+                } => {
+                    let settled =
+                        await_store_install_preparation(runtime, &owner, *operation).await?;
+                    LocalDaemonResponse::Store {
+                        result: StoreResponse::InstallStarted {
+                            operation: Box::new(settled),
+                        },
+                    }
+                }
+                other => other,
+            };
             Ok(RuntimeToolResult {
                 ok: true,
                 payload: serde_json::to_value(response).unwrap_or_default(),
@@ -2467,6 +3047,7 @@ pub mod tests {
                     upload_handle: "upload-1".into(),
                     update: None,
                     deployment,
+                    owner_turn_consent: None,
                 }),
                 review: None,
                 interaction_id: None,
@@ -3429,5 +4010,1006 @@ pub mod tests {
             Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
             None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
         }
+    }
+
+    #[tokio::test]
+    async fn row_2350_auto_update_incompatible_apps_updates_old_contract_from_store_and_skips_compatible(
+    ) {
+        use crate::durable_state::app_installation_staging::AppVerifiedInstallationMutation;
+        use crate::durable_state::apps::{AppRegistryMutation, AppRegistryOutcome};
+        use chariox_app_package::v2::{
+            ActionDoes, AgentActionGroup, Build, ManifestV2, RequiredFeature, RuntimeV2,
+        };
+        use chariox_app_package::{
+            verify_app, Capabilities, Limits, Publisher, Ui, VerificationPolicy,
+        };
+        use chariox_app_runtime::installation::{
+            CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate,
+        };
+        use chariox_app_runtime::release_store::{ReleaseStore, StageBudget};
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[97u8; 32]);
+        let publisher = TrustedPublisher {
+            publisher_id: "com.example.row2350store".into(),
+            key_id: "store-k1".into(),
+            public_key: signing.verifying_key(),
+        };
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let pack_app = |version: &str, contract_version: u32| -> Vec<u8> {
+            let manifest = ManifestV2 {
+                schema: "chariox.app.v2".into(),
+                app_id: "com.example.row2350store.board".into(),
+                version: version.into(),
+                display_name: Some("Store Board".into()),
+                icon: None,
+                publisher: Publisher {
+                    id: publisher.publisher_id.clone(),
+                    key_id: publisher.key_id.clone(),
+                    name: "Row 2350 Store Publisher".into(),
+                },
+                app_contract_version: contract_version,
+                resource_policy: "chariox.app.resources.v1".into(),
+                world: None,
+                broker_contract: Some("1.1.0".into()),
+                required_features: vec![RequiredFeature::NodeV8],
+                runtime: RuntimeV2::Node {
+                    entry: "runtime/index.mjs".into(),
+                },
+                build: Build {
+                    language: "javascript".into(),
+                    toolchain: "node-lts@24".into(),
+                    sdk_version: "0.1.0".into(),
+                },
+                ui: Some(Ui {
+                    entry: "ui/index.html".into(),
+                    agent_panel: None,
+                    links: Default::default(),
+                    window_mode: Default::default(),
+                }),
+                tools: Some("schemas/tools.json".into()),
+                events: None,
+                actions: None,
+                ui_actions: None,
+                agent_actions: vec![AgentActionGroup {
+                    id: "all".into(),
+                    name: "Use Board".into(),
+                    does: ActionDoes::Read,
+                    labels: Default::default(),
+                    per: Vec::new(),
+                    actions: vec!["ping".into()],
+                }],
+                capabilities: Capabilities::default(),
+                migrations: None,
+                idempotent_tools: vec!["ping".into()],
+            };
+            let tools = serde_json::json!({
+                "tools": [{
+                    "name": "ping",
+                    "description": "Ping",
+                    "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} },
+                    "outputSchema": { "type": "object", "additionalProperties": false, "properties": { "ok": { "type": "boolean" } }, "required": ["ok"] }
+                }]
+            });
+            let files = BTreeMap::from([
+                (
+                    "runtime/index.mjs".into(),
+                    b"export default { register(r) { r.tool('ping'); }, async callTool() { return '{\"ok\":true}'; }, async deliverEvent() { return 'null'; }, async lifecycle() { return null; }, async deliverWake() {} };".to_vec(),
+                ),
+                (
+                    "ui/index.html".into(),
+                    b"<!doctype html><main>Store Board</main>".to_vec(),
+                ),
+                (
+                    "schemas/tools.json".into(),
+                    serde_json::to_vec(&tools).unwrap(),
+                ),
+            ]);
+            chariox_app_package::v2::pack(&manifest, &files, &signing, &[], &Limits::default())
+                .expect("pack store fixture")
+        };
+
+        let v3_initial = pack_app("1.0.0", chariox_app_package::v2::APP_CONTRACT_VERSION_V2);
+        let v2_old = pack_app("1.0.0", 2);
+        let v3_update = pack_app("1.1.0", chariox_app_package::v2::APP_CONTRACT_VERSION_V2);
+        let v3_update_sha = format!("sha256:{:x}", Sha256::digest(&v3_update));
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let now_ms = crate::session::unix_epoch_ms();
+        let catalog = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms.saturating_sub(1_000),
+            "expires_at_ms": now_ms.saturating_add(3_600_000),
+            "publisher": {
+                "id": publisher.publisher_id,
+                "name": "Row 2350 Store Publisher",
+                "key_id": publisher.key_id
+            },
+            "apps": [{
+                "app_id": "com.example.row2350store.board",
+                "display_name": "Store Board",
+                "summary": "Updated board",
+                "description": "Updated board",
+                "category": "Productivity",
+                "version": "1.1.0",
+                "publisher": {
+                    "id": publisher.publisher_id,
+                    "name": "Row 2350 Store Publisher",
+                    "key_id": publisher.key_id
+                },
+                "min_kernel_protocol": 1000,
+                "required_features": ["node_v8"],
+                "runtime_engine": "node",
+                "package_url": "/v1/packages/com.example.row2350store.board/1.1.0/board.chariox-app",
+                "package_sha256": v3_update_sha,
+                "package_bytes": v3_update.len() as u64
+            }]
+        });
+        let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+        let pkg_bytes = v3_update.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.starts_with("GET /v1/catalog.json") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&catalog_bytes);
+                } else if line.starts_with("GET /v1/catalog.sig") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig_text.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(sig_text.as_bytes());
+                } else if line.starts_with(
+                    "GET /v1/packages/com.example.row2350store.board/1.1.0/board.chariox-app",
+                ) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pkg_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&pkg_bytes);
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: Some(format!("http://{addr}")),
+            publisher_id: Some(publisher.publisher_id.clone()),
+            key_id: Some(publisher.key_id.clone()),
+            public_key_base64: Some(pub_b64),
+        };
+        let runtime = build_store_test_runtime(&config);
+        let store = runtime.durable_state_store().clone();
+
+        // Install a compatible contract-3 release at generation 1.
+        let verified_initial = verify_app(
+            &v3_initial,
+            &VerificationPolicy::new(
+                crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                vec![publisher.clone()],
+            ),
+        )
+        .unwrap();
+        ReleaseStore::open_or_create(store.path())
+            .unwrap()
+            .stage(
+                &verified_initial,
+                &v3_initial,
+                StageBudget {
+                    max_stage_bytes: 2 * 1024 * 1024,
+                    reserved_bytes: 2 * 1024 * 1024,
+                    host_reserve_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_publisher(
+                "alice",
+                AppPublisherMutation::Enroll {
+                    publisher: publisher.clone(),
+                    expected_revision: 0,
+                    decision: TrustDecision {
+                        decision_id: "enroll-store-2350".into(),
+                        authority_ref: "kernel-test".into(),
+                    },
+                    now_ms: 1,
+                },
+            )
+            .unwrap();
+        let trust = store
+            .trusted_app_publisher("alice", &publisher.publisher_id, &publisher.key_id)
+            .unwrap();
+        let candidate = VerifiedInstallCandidate::from_verified(&verified_initial, &trust).unwrap();
+        let AppRegistryOutcome::Update(staged) = store
+            .mutate_verified_app_installation(
+                "alice",
+                AppVerifiedInstallationMutation::CreateAndStage {
+                    installation_id: "store-board".into(),
+                    candidate,
+                    now_ms: 2,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected staged first install");
+        };
+        store
+            .mutate_app_installation(
+                "alice",
+                AppRegistryMutation::Decide {
+                    token: staged.token.clone(),
+                    decision: CapabilityDecision::Approved {
+                        approval: CapabilityApproval {
+                            decision_id: "approve-store-v1".into(),
+                            authority_ref: "kernel-test".into(),
+                        },
+                    },
+                    now_ms: 3,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_installation(
+                "alice",
+                AppRegistryMutation::Quiesce {
+                    token: staged.token.clone(),
+                    now_ms: 4,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_installation(
+                "alice",
+                AppRegistryMutation::MarkPrepared {
+                    token: staged.token.clone(),
+                    now_ms: 5,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_verified_app_installation(
+                "alice",
+                AppVerifiedInstallationMutation::Commit {
+                    token: staged.token,
+                    now_ms: 6,
+                },
+            )
+            .unwrap();
+
+        // 1. Compatible installed App: auto-update makes ZERO Store HTTP calls.
+        auto_update_incompatible_apps(&config, &runtime, "alice").await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "compatible Apps must not query the Store on startup"
+        );
+
+        // 2. Replace stored archive with signed contract-2 package (post-upgrade state).
+        let v2_hex = format!("{:x}", Sha256::digest(&v2_old));
+        let v2_digest = format!("sha256:{v2_hex}");
+        let db_path = store.path().to_path_buf();
+        let releases_dir = db_path.parent().unwrap().join(format!(
+            "app-releases-{:x}",
+            Sha256::digest(db_path.file_name().unwrap().as_encoded_bytes())
+        ));
+        let entry_dir = releases_dir.join(&v2_hex);
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        let archive_path = entry_dir.join("envelope.cxapp");
+        std::fs::write(&archive_path, &v2_old).unwrap();
+        std::fs::set_permissions(&archive_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(&entry_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let active_json: String = conn
+                .query_row(
+                    "SELECT active_json FROM app_installations WHERE installation_id = 'store-board'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut active_val: serde_json::Value = serde_json::from_str(&active_json).unwrap();
+            active_val["release"]["package_digest"] = serde_json::Value::String(v2_digest.clone());
+            conn.execute(
+                "UPDATE app_installations SET active_json = ?1 WHERE installation_id = 'store-board'",
+                [serde_json::to_string(&active_val).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE app_installation_stage_trust SET package_digest = ?1 WHERE installation_id = 'store-board' AND generation = 1",
+                [&v2_digest],
+            )
+            .unwrap();
+            let update_json: String = conn
+                .query_row(
+                    "SELECT record_json FROM app_installation_updates WHERE installation_id = 'store-board' AND generation = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut update_val: serde_json::Value = serde_json::from_str(&update_json).unwrap();
+            update_val["release"]["package_digest"] = serde_json::Value::String(v2_digest.clone());
+            conn.execute(
+                "UPDATE app_installation_updates SET record_json = ?1 WHERE installation_id = 'store-board' AND generation = 1",
+                [serde_json::to_string(&update_val).unwrap()],
+            )
+            .unwrap();
+        }
+        assert!(store.active_app_needs_update("alice", "store-board"));
+
+        // 3. auto_update_incompatible_apps fetches catalog + v1.1.0 package and starts BeginAppUpdate.
+        auto_update_incompatible_apps(&config, &runtime, "alice").await;
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let req_id = auto_update_request_id("store-board", 1, &v3_update_sha);
+        let op = store.first_app_install_status("alice", &req_id).unwrap();
+        assert_eq!(op.package_digest, v3_update_sha);
+        assert_eq!(op.token.installation_id, "store-board");
+        assert_eq!(op.token.base_generation, 1);
+
+        // 4. Re-running auto_update_incompatible_apps is idempotent (does not re-download).
+        auto_update_incompatible_apps(&config, &runtime, "alice").await;
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        let _ = std::fs::set_permissions(&entry_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&archive_path, std::fs::Permissions::from_mode(0o600));
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+        let _ = server.join();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    fn spawn_installable_signed_store(
+        app_id: &str,
+        package_bytes: Vec<u8>,
+        on_package_request: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> UserStoreConfig {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let signing = SigningKey::from_bytes(&[53u8; 32]);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let pkg_sha256 = format!("sha256:{:x}", Sha256::digest(&package_bytes));
+        let now_ms = crate::session::unix_epoch_ms();
+        let publisher = serde_json::json!({
+            "id": "com.example.row2420",
+            "name": "Row 2420 Store",
+            "key_id": "row2420-key",
+        });
+        let catalog = serde_json::to_vec(&serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 300_000,
+            "publisher": publisher,
+            "apps": [{
+                "app_id": app_id,
+                "display_name": "Row 2420 Demo",
+                "summary": "Startup busy-wait regression test package",
+                "description": "Tests Store install waiting for busy App upload storage.",
+                "category": "Productivity",
+                "version": "1.0.0",
+                "publisher": publisher,
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "node",
+                "package_url": format!("/v1/packages/{app_id}/1.0.0/demo.chariox-app"),
+                "package_sha256": pkg_sha256,
+                "package_bytes": package_bytes.len(),
+            }],
+        }))
+        .unwrap();
+        let signature =
+            base64::engine::general_purpose::STANDARD.encode(signing.sign(&catalog).to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let pkg = Arc::new(package_bytes);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (catalog, signature, pkg, hook) = (
+                    catalog.clone(),
+                    signature.clone(),
+                    Arc::clone(&pkg),
+                    on_package_request.clone(),
+                );
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut target = String::new();
+                    let _ = reader.read_line(&mut target);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    let (content_type, body): (&str, &[u8]) = if target.contains("/v1/catalog.json")
+                    {
+                        ("application/json", &catalog)
+                    } else if target.contains("/v1/catalog.sig") {
+                        ("text/plain", signature.as_bytes())
+                    } else {
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                        ("application/octet-stream", &pkg)
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                });
+            }
+        });
+        UserStoreConfig {
+            url: Some(url),
+            publisher_id: Some("com.example.row2420".into()),
+            key_id: Some("row2420-key".into()),
+            public_key_base64: Some(pub_b64),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn row_2420_store_install_waits_for_busy_upload_storage_lock_on_first_try() {
+        let _guard = crate::env_lock::lock();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        // Release the upload-store OS directory lock 150 ms after the Store serves the archive.
+        let (served_tx, served_rx) = std::sync::mpsc::channel::<()>();
+        let served_tx = Arc::new(Mutex::new(Some(served_tx)));
+        let hook = Arc::new(move || {
+            if let Some(tx) = served_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(());
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        // >512 KiB exercises both BeginAppPackageUpload and multi-chunk PutAppPackageUploadChunk.
+        config.user_config.store = spawn_installable_signed_store(
+            "com.example.row2420.lock",
+            vec![0x5a; 600 * 1024],
+            Some(hook),
+        );
+        let runtime = build_store_test_runtime(&config);
+
+        // Hold the exact OS directory lock that startup upload maintenance / restarting kernel takes.
+        let holder = chariox_app_runtime::package_upload::PackageUploadStore::open_or_create(
+            runtime.durable_state_store().path(),
+            chariox_app_runtime::package_upload::UploadLimits::default(),
+            crate::session::unix_epoch_ms(),
+        )
+        .expect("acquire upload store directory lock");
+        let releaser = std::thread::spawn(move || {
+            let _ = served_rx.recv_timeout(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+
+        let req = LocalDaemonRequest::Store(StoreRequest::Install {
+            app_id: "com.example.row2420.lock".into(),
+            version: Some("1.0.0".into()),
+            request_id: "row2420-upload-lock-first-try".into(),
+            session_id: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-row2420-lock", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+        let LocalDaemonRequest::Store(inner) = &req else {
+            unreachable!()
+        };
+
+        let response = execute(&config, &runtime, &cmd, inner).await.expect(
+            "Store install must wait for busy upload storage instead of failing on first try",
+        );
+        match response {
+            LocalDaemonResponse::Store {
+                result: StoreResponse::InstallStarted { operation },
+            } => assert_eq!(operation.request_id, "row2420-upload-lock-first-try"),
+            other => panic!("expected InstallStarted, got {other:?}"),
+        }
+        releaser.join().unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn row_2420_store_install_waits_for_busy_admission_permits_on_first_try() {
+        let _guard = crate::env_lock::lock();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = spawn_installable_signed_store(
+            "com.example.row2420.permits",
+            vec![0x3c; 64 * 1024],
+            None,
+        );
+        let runtime = build_store_test_runtime(&config);
+
+        // Saturate all 8 App admission permits (simulating startup built-in App bootstrap).
+        let mut held = Vec::new();
+        while let Ok(permit) = runtime.app_control().try_admit() {
+            held.push(permit);
+        }
+        assert!(!held.is_empty(), "expected admission permits to saturate");
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(held);
+        });
+
+        let req = LocalDaemonRequest::Store(StoreRequest::Install {
+            app_id: "com.example.row2420.permits".into(),
+            version: Some("1.0.0".into()),
+            request_id: "row2420-permits-first-try".into(),
+            session_id: None,
+        });
+        let mut cmd = KernelCommand::from_local_request("store-row2420-permits", None, None, &req);
+        cmd.caller.user_id = Some("alice".into());
+        let LocalDaemonRequest::Store(inner) = &req else {
+            unreachable!()
+        };
+
+        let response = execute(&config, &runtime, &cmd, inner)
+            .await
+            .expect("Store install must wait for saturated startup admission permits");
+        match response {
+            LocalDaemonResponse::Store {
+                result: StoreResponse::InstallStarted { operation },
+            } => assert_eq!(operation.request_id, "row2420-permits-first-try"),
+            other => panic!("expected InstallStarted, got {other:?}"),
+        }
+        releaser.await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test]
+    async fn row_2420_busy_wait_bounds_timeout_and_does_not_sleep_on_non_busy_error() {
+        let _guard = crate::env_lock::lock();
+        let config = DaemonConfig::for_tests();
+        let runtime = build_store_test_runtime(&config);
+
+        // 1. Persistent Busy fails cleanly once wait_limit elapses (never hangs).
+        let mut held = Vec::new();
+        while let Ok(permit) = runtime.app_control().try_admit() {
+            held.push(permit);
+        }
+        let payload = b"row2420-bound";
+        let begin_req = LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
+            request_id: "row2420-bound".into(),
+            expected_size: payload.len() as u64,
+            sha256: format!("sha256:{:x}", Sha256::digest(payload)),
+        });
+        let mut begin_cmd =
+            KernelCommand::from_local_request("row2420-bound", None, None, &begin_req);
+        begin_cmd.caller.user_id = Some("alice".into());
+
+        let started = Instant::now();
+        let upload_err = execute_upload_step_with_busy_wait(
+            runtime.app_control(),
+            &begin_cmd,
+            &begin_req,
+            Duration::from_millis(80),
+            "failed to initialize App package upload",
+        )
+        .await
+        .expect_err("persistent Busy must time out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            upload_err.to_string().contains("App storage busy"),
+            "unexpected upload timeout error: {upload_err}"
+        );
+
+        let replay_req = LocalDaemonRequest::GetAppInstallOperation(AppInstallOperationRequest {
+            request_id: "row2420-bound-install".into(),
+        });
+        let mut replay_cmd =
+            KernelCommand::from_local_request("row2420-bound-install", None, None, &replay_req);
+        replay_cmd.caller.user_id = Some("alice".into());
+        let install_err = execute_install_step_with_busy_wait(
+            &runtime,
+            &replay_cmd,
+            &replay_req,
+            None,
+            Duration::from_millis(80),
+            "App install rejected",
+        )
+        .await
+        .expect_err("persistent Busy on install controller must time out");
+        assert!(
+            install_err.to_string().contains("(Busy)"),
+            "unexpected install timeout error: {install_err}"
+        );
+        drop(held);
+
+        // 2. Non-Busy failure (InvalidRequest: expected_size = 0) returns immediately without sleeping.
+        let bad_req = LocalDaemonRequest::BeginAppPackageUpload(BeginAppPackageUploadRequest {
+            request_id: "row2420-invalid".into(),
+            expected_size: 0,
+            sha256: format!("sha256:{:x}", Sha256::digest(payload)),
+        });
+        let mut bad_cmd = KernelCommand::from_local_request("row2420-bad", None, None, &bad_req);
+        bad_cmd.caller.user_id = Some("alice".into());
+        let started = Instant::now();
+        let invalid_err = execute_upload_step_with_busy_wait(
+            runtime.app_control(),
+            &bad_cmd,
+            &bad_req,
+            Duration::from_secs(5),
+            "failed to initialize App package upload",
+        )
+        .await
+        .expect_err("InvalidRequest must fail immediately");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "non-Busy error must not wait for busy timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            invalid_err.to_string().contains("InvalidRequest"),
+            "unexpected invalid error: {invalid_err}"
+        );
+    }
+
+    fn spawn_signed_store_server_with_package(
+        app_id: &str,
+        signing: &SigningKey,
+        package_bytes: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let now_ms = crate::session::unix_epoch_ms();
+        let pkg_sha = format!("{:x}", Sha256::digest(&package_bytes));
+        let pkg_path = format!("/v1/packages/{app_id}/1.0.0/{pkg_sha}.chariox-app");
+        let payload = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 3_600_000,
+            "publisher": { "id": "com.example", "name": "Developer", "key_id": "state-key" },
+            "apps": [{
+                "app_id": app_id,
+                "display_name": "Sheets",
+                "summary": "Test app",
+                "description": "Test app",
+                "category": "Productivity",
+                "version": "1.0.0",
+                "publisher": { "id": "com.example", "name": "Developer", "key_id": "state-key" },
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "node",
+                "package_url": pkg_path,
+                "package_sha256": format!("sha256:{pkg_sha}"),
+                "package_bytes": package_bytes.len()
+            }]
+        });
+        let catalog_bytes = serde_json::to_vec(&payload).unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let pkg_req = format!("GET {pkg_path} ");
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    break;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                if request_line.starts_with("GET /v1/catalog.json ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&catalog_bytes);
+                } else if request_line.starts_with("GET /v1/catalog.sig ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig_text.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(sig_text.as_bytes());
+                } else if request_line.starts_with(&pkg_req) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        package_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&package_bytes);
+                    break;
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn build_store_tool_test_runtime(
+        config: &DaemonConfig,
+        session: crate::session::RuntimeSession,
+        run: crate::provider::RuntimeProviderRun,
+    ) -> KernelRuntimeState {
+        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        app.sessions_mut().restore_session(session);
+        app.providers_mut().insert_run_for_test(run);
+        let cfg_store = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        KernelRuntimeState::new_with_owned_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            cfg_store,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        )
+    }
+
+    #[tokio::test]
+    async fn row_2576_store_install_tool_reports_pre_approval_failure_in_plain_words() {
+        let tmp = crate::test_support::TestTempDir::new("chariox-r2576-store-fail");
+        let signing = SigningKey::from_bytes(&[71; 32]);
+        let mut manifest: chariox_app_package::Manifest =
+            serde_json::from_value(serde_json::json!({
+                "schema": "chariox.app.v1",
+                "appId": "com.example.state",
+                "version": "1.0.0",
+                "publisher": { "id": "com.example", "keyId": "state-key", "name": "Developer" },
+                "sdkVersion": chariox_app_package::SUPPORTED_SDK_VERSION,
+                "appContractVersion": 1,
+                "minKernelProtocol": u32::MAX,
+                "resourcePolicy": "chariox.app.resources.v1",
+                "runtime": { "engine": "node", "entry": "runtime/main.js" },
+                "ui": { "entry": "ui/index.html" },
+                "capabilities": {}
+            }))
+            .unwrap();
+        manifest.min_kernel_protocol = u32::MAX;
+        let files = std::collections::BTreeMap::from([
+            (
+                "runtime/main.js".into(),
+                b"export default () => {};".to_vec(),
+            ),
+            (
+                "ui/index.html".into(),
+                b"<!doctype html><title>App</title>".to_vec(),
+            ),
+        ]);
+        let bad_pkg = chariox_app_package::pack(
+            &manifest,
+            &files,
+            &signing,
+            &chariox_app_package::Limits::default(),
+        )
+        .unwrap();
+
+        let (url, handle) =
+            spawn_signed_store_server_with_package("com.example.state", &signing, bad_pkg);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+
+        let mut config = DaemonConfig::for_tests().with_session_history_root(tmp.path().join("h"));
+        config.user_config.state.path =
+            Some(tmp.path().join("kernel.sqlite").display().to_string());
+        config.user_config.history.operational.path =
+            Some(tmp.path().join("operational.sqlite").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(tmp.path().join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path = Some(
+            tmp.path()
+                .join("artifact-index.sqlite")
+                .display()
+                .to_string(),
+        );
+        config.user_config.store.url = Some(url);
+        config.user_config.store.publisher_id = Some("com.example".into());
+        config.user_config.store.key_id = Some("state-key".into());
+        config.user_config.store.public_key_base64 = Some(pub_b64);
+
+        let mut session = crate::session::RuntimeSession::new(
+            "r2576-session",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace",
+            "worktree",
+            "machine",
+            "kernel",
+        );
+        session.add_member("alice", None, crate::session::CollaborationLevel::Full);
+        let session_id = session.id().to_owned();
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "run-r2576",
+            session_id,
+            Some("agent-r2576".into()),
+            "opencode".to_string(),
+        );
+        run.set_runtime_mcp_auth_token(Some("tok-r2576".into()));
+        let runtime = build_store_tool_test_runtime(&config, session, run);
+
+        let err = dispatch_store_tool(
+            &runtime,
+            "tok-r2576",
+            "chariox.store.install",
+            serde_json::json!({
+                "app_id": "com.example.state",
+                "request_id": "store-r2576-incompat"
+            }),
+        )
+        .await
+        .expect_err("incompatible package must fail chariox.store.install instead of returning ok/preparing");
+        let msg = crate::error::runtime_tool::message(&err);
+        assert_eq!(
+            msg,
+            "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version."
+        );
+
+        let (_, owner) = runtime
+            .store_tool_caller("tok-r2576")
+            .expect("store tool caller resolves owner");
+        let progress = runtime
+            .app_control()
+            .store_installs()
+            .read(runtime.durable_state_store(), &owner);
+        let failed = progress
+            .iter()
+            .find(|p| p.request_id == "store-r2576-incompat")
+            .expect("failed install remains readable in Store progress");
+        assert_eq!(failed.step, crate::local::StoreInstallStep::Failed);
+        assert_eq!(
+            failed.failure.as_deref(),
+            Some("app_install_package_incompatible_protocol")
+        );
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn row_2576_store_install_tool_waits_for_verified_package_without_second_approval() {
+        let tmp = crate::test_support::TestTempDir::new("chariox-r2576-store-ok");
+        let signing = SigningKey::from_bytes(&[71; 32]);
+        let (valid_pkg, _) = crate::durable_state::app_state::fixture_event_package();
+
+        let (url, handle) =
+            spawn_signed_store_server_with_package("com.example.state", &signing, valid_pkg);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+
+        let mut config = DaemonConfig::for_tests().with_session_history_root(tmp.path().join("h"));
+        config.user_config.state.path =
+            Some(tmp.path().join("kernel.sqlite").display().to_string());
+        config.user_config.history.operational.path =
+            Some(tmp.path().join("operational.sqlite").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(tmp.path().join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path = Some(
+            tmp.path()
+                .join("artifact-index.sqlite")
+                .display()
+                .to_string(),
+        );
+        config.user_config.store.url = Some(url);
+        config.user_config.store.publisher_id = Some("com.example".into());
+        config.user_config.store.key_id = Some("state-key".into());
+        config.user_config.store.public_key_base64 = Some(pub_b64);
+
+        let mut session = crate::session::RuntimeSession::new(
+            "r2576-session-ok",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace",
+            "worktree",
+            "machine",
+            "kernel",
+        );
+        session.add_member("alice", None, crate::session::CollaborationLevel::Full);
+        let session_id = session.id().to_owned();
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "run-r2576-ok",
+            session_id,
+            Some("agent-r2576-ok".into()),
+            "opencode".to_string(),
+        );
+        run.set_runtime_mcp_auth_token(Some("tok-r2576-ok".into()));
+        let runtime = build_store_tool_test_runtime(&config, session, run);
+
+        let res = dispatch_store_tool(
+            &runtime,
+            "tok-r2576-ok",
+            "chariox.store.install",
+            serde_json::json!({
+                "app_id": "com.example.state",
+                "request_id": "store-r2576-valid"
+            }),
+        )
+        .await
+        .expect("valid signed Store package passes preparation");
+        assert!(res.ok);
+        let op = &res.payload["Store"]["result"]["operation"];
+        // A signed Store install already has consent. Preparation must finish
+        // before the tool returns, without creating another approval request.
+        assert_eq!(op["phase"], "queued");
+        assert!(op["package_digest"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(op["interaction_id"].is_null());
+        let _ = handle.join();
     }
 }

@@ -897,10 +897,13 @@ fn refresh_room_list_projected_activity(
         }
         let was_working = agent_summary.activity.working;
         let had_active_prompt = agent_summary.activity.active_prompt_count > 0;
+        let had_unread_idle = agent_summary.activity.unread_idle_output;
+        let was_waiting = agent_summary.activity.waiting;
         agent_summary.activity.working = true;
         agent_summary.activity.active_prompt_count =
             agent_summary.activity.active_prompt_count.max(1);
         agent_summary.activity.unread_idle_output = false;
+        agent_summary.activity.waiting = false;
         if !was_working {
             summary.activity.working_agent_count =
                 summary.activity.working_agent_count.saturating_add(1);
@@ -908,6 +911,14 @@ fn refresh_room_list_projected_activity(
         if !had_active_prompt {
             summary.activity.active_prompt_count =
                 summary.activity.active_prompt_count.saturating_add(1);
+        }
+        if had_unread_idle {
+            summary.activity.unread_idle_agent_count =
+                summary.activity.unread_idle_agent_count.saturating_sub(1);
+        }
+        if was_waiting {
+            summary.activity.waiting_agent_count =
+                summary.activity.waiting_agent_count.saturating_sub(1);
         }
     }
 }

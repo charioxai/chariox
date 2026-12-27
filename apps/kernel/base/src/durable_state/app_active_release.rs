@@ -37,6 +37,16 @@ struct CachedActiveReleaseMetadata {
         Result<Vec<(String, Vec<crate::local::NotificationSourceOption>)>, ActiveReleaseError>,
 }
 
+#[derive(Clone)]
+enum CachedActiveReleaseEntry {
+    Verified(Arc<CachedActiveReleaseMetadata>),
+    IncompatibleContract,
+}
+
+// The startup update scan and the first feed subscription can ask for the
+// same archive concurrently. Only readers of that exact release should wait.
+type ReleaseSlot = Arc<Mutex<Option<CachedActiveReleaseEntry>>>;
+
 /// Bounded in-memory cache of verified active-release metadata and compiled
 /// event catalogs keyed by `(owner_id, installation_id, generation,
 /// package_digest, trust_revision)`.
@@ -47,7 +57,7 @@ struct CachedActiveReleaseMetadata {
 /// and signature verifications on hot read paths like `ListAppInstallations`.
 #[derive(Default)]
 pub struct ActiveReleaseMetadataCache {
-    entries: Mutex<HashMap<ActiveReleaseCacheKey, Arc<CachedActiveReleaseMetadata>>>,
+    entries: Mutex<HashMap<ActiveReleaseCacheKey, ReleaseSlot>>,
     #[cfg(any(test, feature = "test-support"))]
     verify_count: std::sync::atomic::AtomicUsize,
 }
@@ -66,22 +76,21 @@ impl std::fmt::Debug for ActiveReleaseMetadataCache {
 }
 
 impl ActiveReleaseMetadataCache {
-    fn get(&self, key: &ActiveReleaseCacheKey) -> Option<Arc<CachedActiveReleaseMetadata>> {
-        let guard = self.entries.lock().ok()?;
-        guard.get(key).cloned()
-    }
-
-    fn insert(&self, key: ActiveReleaseCacheKey, value: Arc<CachedActiveReleaseMetadata>) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.retain(|existing, _| {
-                !(existing.owner_id == key.owner_id
-                    && existing.installation_id == key.installation_id)
-            });
-            if guard.len() >= MAX_ACTIVE_RELEASE_CACHE_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(key, value);
+    fn slot(&self, key: ActiveReleaseCacheKey) -> ReleaseSlot {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = entries.get(&key) {
+            return Arc::clone(slot);
         }
+        entries.retain(|existing, _| {
+            existing.owner_id != key.owner_id || existing.installation_id != key.installation_id
+        });
+        if entries.len() >= MAX_ACTIVE_RELEASE_CACHE_ENTRIES {
+            entries.clear();
+        }
+        Arc::clone(entries.entry(key).or_default())
     }
 
     fn evict_installation(&self, owner_id: &str, installation_id: &str) {
@@ -111,8 +120,18 @@ pub enum ActiveReleaseError {
     NotActive,
     Untrusted,
     Unavailable,
+    IncompatibleContract,
     Invalid,
     Storage,
+}
+
+fn map_verify_error(error: chariox_app_package::PackageError) -> ActiveReleaseError {
+    match error.code {
+        chariox_app_package::ErrorCode::IncompatibleContract => {
+            ActiveReleaseError::IncompatibleContract
+        }
+        _ => ActiveReleaseError::Invalid,
+    }
 }
 
 pub struct ActiveRelease {
@@ -136,7 +155,19 @@ impl ActiveRelease {
         let bytes = ReleaseStore::open_or_create(store_path)
             .and_then(|store| store.open_stored_archive(binding.package_digest()))
             .and_then(|mut archive| archive.read_bytes())
-            .map_err(|_| ActiveReleaseError::Unavailable)?;
+            .map_err(|error| {
+                crate::logging::warn_with_fields(
+                    "app.release",
+                    "App active release load refused",
+                    serde_json::json!({
+                        "installation_id": binding.token().installation_id,
+                        "generation": binding.token().generation,
+                        "publisher_id": trust.publisher().publisher_id,
+                        "reason": format!("{error:?}"),
+                    }),
+                );
+                ActiveReleaseError::Unavailable
+            })?;
         Ok(Self {
             bytes,
             binding,
@@ -170,8 +201,32 @@ impl ActiveRelease {
                 vec![self.trust.publisher().clone()],
             ),
         )
-        .map_err(|_| ActiveReleaseError::Invalid)?;
+        .map_err(|error| {
+            crate::logging::warn_with_fields(
+                "app.release",
+                "App active release verification refused",
+                serde_json::json!({
+                    "installation_id": self.binding.token().installation_id,
+                    "generation": self.binding.token().generation,
+                    "publisher_id": self.trust.publisher().publisher_id,
+                    "code": format!("{:?}", error.code),
+                    "reason": error.message,
+                }),
+            );
+            map_verify_error(error)
+        })?;
         if verified.package_digest() != self.binding.package_digest() {
+            crate::logging::warn_with_fields(
+                "app.release",
+                "App active release verification refused",
+                serde_json::json!({
+                    "installation_id": self.binding.token().installation_id,
+                    "app_id": verified.manifest().app_id,
+                    "version": verified.manifest().version,
+                    "generation": self.binding.token().generation,
+                    "reason": "package_digest_mismatch",
+                }),
+            );
             return Err(ActiveReleaseError::Invalid);
         }
         Ok(verified)
@@ -183,6 +238,7 @@ impl From<ActiveReleaseError> for crate::local::AppRequestErrorCode {
     fn from(error: ActiveReleaseError) -> Self {
         match error {
             ActiveReleaseError::NotActive => Self::NotFound,
+            ActiveReleaseError::IncompatibleContract => Self::AppUpdateRequired,
             ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => Self::Conflict,
             ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
                 Self::StorageUnavailable
@@ -253,15 +309,31 @@ impl DurableKernelStateStore {
             package_digest: binding.package_digest().to_owned(),
             trust_revision: trust.revision(),
         };
-        if let Some(cached) = self.active_release_cache.get(&key) {
-            return Ok((generation, cached));
+        let slot = self.active_release_cache.slot(key);
+        let mut entry = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = entry.clone() {
+            return match cached {
+                CachedActiveReleaseEntry::Verified(metadata) => Ok((generation, metadata)),
+                CachedActiveReleaseEntry::IncompatibleContract => {
+                    Err(ActiveReleaseError::IncompatibleContract)
+                }
+            };
         }
         let release = ActiveRelease::load(self.path(), binding, trust)?;
-        let verified = release.verify()?;
         #[cfg(any(test, feature = "test-support"))]
         self.active_release_cache
             .verify_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let verified = match release.verify() {
+            Ok(verified) => verified,
+            Err(ActiveReleaseError::IncompatibleContract) => {
+                *entry = Some(CachedActiveReleaseEntry::IncompatibleContract);
+                return Err(ActiveReleaseError::IncompatibleContract);
+            }
+            Err(err) => return Err(err),
+        };
         let capabilities = verified.manifest().capabilities.clone();
         let capabilities_json =
             serde_json::to_value(&capabilities).map_err(|_| ActiveReleaseError::Invalid);
@@ -294,8 +366,17 @@ impl DurableKernelStateStore {
             incoming_catalog,
             outgoing_events,
         });
-        self.active_release_cache.insert(key, Arc::clone(&metadata));
+        *entry = Some(CachedActiveReleaseEntry::Verified(Arc::clone(&metadata)));
         Ok((generation, metadata))
+    }
+
+    /// True when the installation's active release uses an older App contract
+    /// than this kernel runs and needs an update before it can start.
+    pub fn active_app_needs_update(&self, owner: &str, installation: &str) -> bool {
+        matches!(
+            self.cached_active_app_metadata(owner, installation),
+            Err(ActiveReleaseError::IncompatibleContract)
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -410,7 +491,7 @@ impl DurableKernelStateStore {
                 vec![trust.publisher().clone()],
             ),
         )
-        .map_err(|_| ActiveReleaseError::Invalid)?;
+        .map_err(map_verify_error)?;
         if verified.package_digest() != package_digest {
             return Err(ActiveReleaseError::Invalid);
         }

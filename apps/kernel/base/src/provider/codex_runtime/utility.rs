@@ -367,6 +367,7 @@ mod tests {
                     choice_id: None,
                     reply: None,
                     withdrawn: false,
+                    files: Vec::new(),
                 });
             }
             Ok(crate::provider::ProviderNativeInteractionResolution {
@@ -374,6 +375,7 @@ mod tests {
                 choice_id: Some("allow_once".into()),
                 reply: Some("allow".into()),
                 withdrawn: false,
+                files: Vec::new(),
             })
         }
     }

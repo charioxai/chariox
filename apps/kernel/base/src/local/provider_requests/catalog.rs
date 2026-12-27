@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #[cfg(test)]
 use super::super::api::ProviderCatalogExecutionLocation;
 use crate::config::DaemonConfig;
@@ -1361,10 +1364,11 @@ fn opencode_go_probe_for_key(key: &str, observed_at_ms: u64) -> OpenCodeGoProbe 
     if crate::is_test_harness() {
         return status_only(OpenCodeGoUsage::Unavailable);
     }
-    let response = crate::outbound_dial::agent_builder()
+    let usage_url = "https://opencode.ai/zen/go/v1/usage";
+    let response = crate::outbound_dial::agent_builder_for_url(usage_url)
         .timeout(std::time::Duration::from_secs(10))
         .build()
-        .get("https://opencode.ai/zen/go/v1/usage")
+        .get(usage_url)
         .set("Authorization", &format!("Bearer {key}"))
         .set("User-Agent", "chariox-kernel/provider-usage")
         .call();
@@ -1424,10 +1428,11 @@ pub fn opencode_console_key_accepted_by_zen(key: &str) -> bool {
     if crate::is_test_harness() {
         return false;
     }
-    crate::outbound_dial::agent_builder()
+    let models_url = "https://opencode.ai/zen/v1/models";
+    crate::outbound_dial::agent_builder_for_url(models_url)
         .timeout(std::time::Duration::from_secs(10))
         .build()
-        .get("https://opencode.ai/zen/v1/models")
+        .get(models_url)
         .set("Authorization", &format!("Bearer {key}"))
         .set("User-Agent", "chariox-kernel/provider-usage")
         .call()
@@ -1438,6 +1443,8 @@ pub fn opencode_console_key_accepted_by_zen(key: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenCodeCopyCheck {
     CliMissing,
+    NestedConfinement,
+    ConfinementUnavailable,
     Rejected,
     Inconclusive,
 }
@@ -1459,6 +1466,12 @@ pub fn check_copied_opencode_login(
         Ok(()) => {}
         Err(DaemonError::ProviderExecutableNotFound { .. }) => {
             return Err(OpenCodeCopyCheck::CliMissing)
+        }
+        Err(error) if crate::provider::state_confinement::is_nested_confinement_error(&error) => {
+            return Err(OpenCodeCopyCheck::NestedConfinement)
+        }
+        Err(error) if crate::provider::state_confinement::is_confinement_error(&error) => {
+            return Err(OpenCodeCopyCheck::ConfinementUnavailable)
         }
         Err(_) => return Err(OpenCodeCopyCheck::Inconclusive),
     }

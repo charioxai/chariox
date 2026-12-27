@@ -21,12 +21,20 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-box > .prompt-composer { grid-column: auto; grid-row: auto; align-self: stretch; width: 100%; min-width: 0; min-height: 0; }
 .terminal-os .prompt-bar .prompt-controls { display: flex; align-items: center; gap: var(--size-4); min-width: 0; }
 .terminal-os .prompt-bar .prompt-controls > .prompt-plus { grid-column: auto; grid-row: auto; flex: 0 0 auto; margin-left: -3px; }
-.terminal-os .prompt-bar .prompt-controls-settings { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; container-type: inline-size; }
+.terminal-os .prompt-bar .prompt-controls-settings { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: var(--density-gap); container-type: inline-size; }
+.terminal-os .prompt-bar .prompt-controls-settings > .prompt-settings { width: auto; flex: 1 1 0; }
+.terminal-os .prompt-bar .prompt-recipient { flex: 0 1 auto; min-width: 0; max-width: 7em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 500; padding-inline-start: var(--density-pad-block); }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-box { gap: 4px; padding: 8px 10px 6px 10px; border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: var(--lens, color-mix(in srgb, var(--panel) 88%, transparent)); backdrop-filter: var(--frost, none); }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-controls-settings, .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-mute"], .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-voice-conversation"] { display: none; }
 .terminal-os .prompt-plus-menu .prompt-context-ring { margin: 0; flex: 0 0 auto; }
 .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"] { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: calc(999 * var(--px)); margin-left: 0; }
 .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:hover:not(:disabled), .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: var(--size-6); padding: calc(4 * var(--px)) calc(6 * var(--px)) calc(4 * var(--px)) var(--size-12); border-radius: calc(26 * var(--px)); }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls { display: flex; align-items: center; gap: var(--size-6); width: 100%; min-width: 0; }
+.terminal-os .prompt-bar[data-unlocked-talk] :is(.prompt-composer, .prompt-plus, .prompt-controls-settings, .prompt-files, .skill-chips, .prompt-resize-handle, [data-action="toggle-voice-conversation"], [data-action="toggle-microphone"]) { display: none; }
+.terminal-os .prompt-bar .prompt-unlocked-talk-lead { display: flex; align-items: center; gap: var(--size-8); flex: 1 1 auto; min-width: 0; min-height: var(--density-row); }
+.terminal-os .prompt-bar .prompt-unlocked-talk-status { flex: 0 0 auto; font-weight: 500; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.terminal-os .prompt-bar .prompt-unlocked-talk-lead .dictation-waveform { flex: 1 1 auto; min-width: 0; }
 .terminal-os .prompt-bar .prompt-controls > .prompt-toolbar { grid-column: auto; grid-row: auto; flex: 0 0 auto; gap: var(--size-2); }
 .terminal-os .prompt-bar .prompt-setting > :is(.icon, .provider-icon, .kernel-status-dot) { flex: 0 0 auto; }
 .terminal-os .prompt-bar .prompt-setting > .provider-icon:empty { display: none; }
@@ -65,7 +73,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .phone-model-trigger-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .prompt-bar .phone-model-summary { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
 .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"].active { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); border: var(--rule); border-color: color-mix(in srgb, var(--accent) 34%, transparent); }
-.terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="connecting"] { animation: voice-talk-pulse calc(var(--desk-slide-duration) * 4) ease-in-out infinite; }
+.terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="connecting"], .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="reconnecting"] { animation: voice-talk-pulse calc(var(--desk-slide-duration) * 4) ease-in-out infinite; }
 .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="listening"] { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); border: var(--rule); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
 .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="thinking"] { background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--accent); border: var(--rule); border-color: var(--accent); animation: voice-talk-pulse calc(var(--desk-slide-duration) * 5) ease-in-out infinite; }
 .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="speaking"] { background: var(--accent); color: var(--paper); border: var(--rule); border-color: var(--accent); }
@@ -96,6 +104,9 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-box { display: flex; flex-direction: column; gap: 6px; padding: 8px 8px 6px 10px; border-radius: 16px; }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-controls { display: flex; align-items: center; gap: 4px; width: 100%; }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-composer { min-height: calc(var(--prompt-composer-line-height) + 4px); padding: 2px 4px; white-space: pre-wrap; }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: calc(4 * var(--px)); padding: calc(3 * var(--px)) calc(4 * var(--px)) calc(3 * var(--px)) var(--size-12); border-radius: calc(26 * var(--px)); }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls { display: flex; align-items: center; gap: calc(4 * var(--px)); width: 100%; min-width: 0; }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-unlocked-talk-lead { min-height: var(--touch-target); }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-resize-handle { top: calc(-7 * var(--px)); height: calc(18 * var(--px)); }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-plus { margin-left: -2px; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; align-content: center; column-gap: var(--density-gap); row-gap: 0; padding: 0 var(--density-pad-block); border-radius: var(--density-radius); text-align: left; }
@@ -103,5 +114,12 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .phone-model-trigger-name { grid-column: 2; grid-row: 1; line-height: 1.15; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .prompt-model-mode { grid-column: 2; grid-row: 2; justify-self: start; line-height: 1.1; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .phone-model-summary { display: none; }
+@container (max-width: 120px) {
+.terminal-os .prompt-bar .phone-model-summary { display: none; }
+}
+@container (max-width: 80px) {
+.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) { display: inline-flex; align-items: center; justify-content: center; width: var(--touch-target); gap: 0; padding: 0; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) > :not(.provider-icon) { display: none; }
+}
 }
 `

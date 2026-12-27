@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::subtree::{room_command, world};
 use super::*;
 
@@ -906,5 +908,138 @@ fn admission_failure_reason_scrubs_room_vault_observations() {
             "path after `=` must be redacted from admission failure reason: {reason}"
         );
         assert!(reason.contains("[redacted]"), "{reason}");
+    });
+}
+
+#[test]
+fn row_2399_send_agent_message_refuses_unstarted_agent_with_unknown_model_without_queuing() {
+    run_large_stack_async_test("row2399-send-msg-unknown-model", || async {
+        use crate::provider::{
+            OpenCodeProviderCatalog, OpenCodeProviderInfo, OpenCodeProviderModel,
+        };
+        use std::collections::BTreeMap;
+
+        let world = world("row2399-send-msg-unknown-model").await;
+        let runtime = &world.router.runtime_state;
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        let account = world
+            .app
+            .lock()
+            .await
+            .provider_account_profile_registry()
+            .create_managed(owner, "opencode", "OpenCode 2399")
+            .unwrap();
+
+        let make_catalog = |models: &[&str]| OpenCodeProviderCatalog {
+            all: vec![OpenCodeProviderInfo {
+                id: "opencode".to_string(),
+                name: "OpenCode".to_string(),
+                remote_machine_aliases: Vec::new(),
+                models: models
+                    .iter()
+                    .map(|id| {
+                        (
+                            (*id).to_string(),
+                            OpenCodeProviderModel {
+                                id: (*id).to_string(),
+                                name: (*id).to_string(),
+                                status: "active".to_string(),
+                                aliases: Vec::new(),
+                                limit: None,
+                                variants: BTreeMap::new(),
+                                service_tiers: Vec::new(),
+                                default_service_tier: None,
+                            },
+                        )
+                    })
+                    .collect(),
+            }],
+            default: BTreeMap::from([("opencode".to_string(), "big-pickle".to_string())]),
+            connected: vec!["opencode".to_string()],
+        };
+        let catalog_req = crate::local::GetProviderCatalogRequest {
+            provider: Some("opencode".to_string()),
+            account_profiles: BTreeMap::from([(
+                "opencode".to_string(),
+                account.profile_id.clone(),
+            )]),
+            ..Default::default()
+        };
+        let cache_key = crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+            owner,
+            &catalog_req,
+        );
+
+        // Temporarily list the model so spawn creates the unstarted agent, then remove it from
+        // the account's catalog before the first message is sent.
+        world
+            .app
+            .lock()
+            .await
+            .provider_catalog_projection_store()
+            .update_scoped(
+                &cache_key,
+                make_catalog(&["big-pickle", "not-in-account-free"]),
+            );
+
+        let parent = world.ids["peer"].clone();
+        let origin_prompt_id = world
+            .app
+            .lock()
+            .await
+            .sessions()
+            .get_session(&world.room)
+            .unwrap()
+            .active_prompt_for_agent(&parent)
+            .expect("peer turn is running")
+            .id()
+            .to_string();
+
+        let spawn_cmd = format!(
+            "agent spawn bogus2399 --provider opencode --account-profile {} --model opencode/not-in-account-free",
+            account.profile_id
+        );
+        let spawned = room_command(&world, "peer", &spawn_cmd).await;
+        assert!(spawned.ok, "{spawned:?}");
+        let target_id = spawned.payload["response"]["agent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        world
+            .app
+            .lock()
+            .await
+            .provider_catalog_projection_store()
+            .update_scoped(&cache_key, make_catalog(&["big-pickle"]));
+
+        let sent_err = world
+            .router
+            .dispatch_authenticated_runtime_tool_call(
+                &world.tokens["peer"],
+                "chariox.send_agent_message",
+                serde_json::json!({
+                    "agent": target_id,
+                    "message": "Reply with ok",
+                    "origin_prompt_id": origin_prompt_id,
+                    "urgent": false,
+                }),
+            )
+            .await
+            .expect_err("send_agent_message to unstarted agent with unknown model must be refused");
+        assert!(
+            sent_err
+                .to_string()
+                .contains("unknown model \"opencode/not-in-account-free\""),
+            "{sent_err:?}"
+        );
+        let inbox = runtime
+            .durable_state_store()
+            .agent_inbox(&world.room, &target_id, 0)
+            .unwrap();
+        assert!(
+            inbox.is_empty(),
+            "refused message must never stay queued in target inbox: {inbox:?}"
+        );
     });
 }

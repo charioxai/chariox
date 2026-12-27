@@ -27,7 +27,7 @@
       <div id="grid"></div>
     </section>
     <aside><div id="agenda"></div></aside>
-    <p id="status" role="status"></p>
+    <div id="statusBar"><p id="status" role="status"></p><button id="retry" type="button" hidden>Try again</button></div>
     <footer>
       <button id="today">Today</button><button id="calendars">Calendars</button><button id="inbox">Inbox<span id="inboxCount" class="badge" hidden></span></button>
     </footer>
@@ -42,8 +42,24 @@
   </dialog>
   <dialog id="panel" aria-label="Calendar options">
     <div id="choices"></div>
-    <footer><button id="sync">Sync</button><button id="done">Done</button></footer>
+    <footer><button id="addAccount" type="button">Add account</button><button id="sync">Sync</button><button id="done">Done</button></footer>
     <p id="feedback" role="status"></p>
+  </dialog>
+  <dialog id="connectDialog" aria-label="Connect calendar account">
+    <form id="connectForm">
+      <header><button type="button" id="connectCancel">Cancel</button><button type="button" id="connectSubmit">Sign in with Google</button></header>
+      <label>Provider<select id="connectProvider">
+        <option value="google">Google Calendar</option>
+        <option value="microsoft">Microsoft Calendar</option>
+        <option value="caldav">CalDAV server</option>
+      </select></label>
+      <label id="connectEmailRow">Email<input id="connectEmail" type="email" placeholder="you@example.com" maxlength="254"></label>
+      <label id="connectLabelRow">Account label<input id="connectLabel" type="text" placeholder="personal" maxlength="64"></label>
+      <p id="connectHelp"></p>
+      <button type="button" id="connectAbort" hidden>Cancel sign-in</button>
+      <p id="connectStatus" role="status"></p>
+      <p id="connectError" role="alert"></p>
+    </form>
   </dialog>
   <dialog id="detail" aria-label="Event details">
     <div id="summary"></div>

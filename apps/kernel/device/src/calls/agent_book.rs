@@ -11,7 +11,9 @@ use crate::local::{
     CallTranscriptLine, CallVoiceMode,
 };
 
-use super::agent_call::{start_voice, AgentConversation, CallVoiceEngine, ConversationEnd};
+use super::agent_call::{
+    start_voice, AgentConversation, CallVoiceEngine, ConversationEnd, Farewell,
+};
 use super::agent_loop::{CallAgentConfig, CallAudioDebugConfig};
 use super::answering::{interrupt_error, AnswerInterrupt};
 use super::book::{end, PlaceOutcome, TrackedCall};
@@ -202,11 +204,11 @@ impl Drop for HandingOver<'_> {
 }
 
 /// The agent takes over a connected call the person talks on.
-fn can_hand_over(call: &CallSnapshot) -> Result<(), DaemonError> {
+fn can_hand_over(call: &CallSnapshot, sim_numbers: &[String]) -> Result<(), DaemonError> {
     if call
         .number
         .as_deref()
-        .is_some_and(|number| is_emergency_number(number, &[]))
+        .is_some_and(|number| is_emergency_number(number, sim_numbers))
     {
         return Err(refuse(
             "call_emergency",
@@ -293,8 +295,9 @@ impl CallService {
     }
 
     /// Starts the planned live voice: it connects and starts its opening line. A voice that cannot talk leaves the
-    /// call to the phone's own voice, with the reason. `ready` is the opening line's sound when the phone has it: the
-    /// phone says it, and nothing waits for the voice to connect.
+    /// call to the phone's own voice when it is downloaded, or refuses with `call_no_voice_ready` before any call is
+    /// accepted when no local voice can speak (row 2224). `ready` is the opening line's sound when the phone has it:
+    /// the phone says it, and nothing waits for the voice to connect.
     async fn start_engine(
         &self,
         call_id: &str,
@@ -303,16 +306,27 @@ impl CallService {
         ready: Option<Vec<u8>>,
         brief: LiveVoiceBrief<'_>,
         owner_id: &str,
-    ) -> (CallVoiceEngine, VoiceAudit) {
+    ) -> Result<(CallVoiceEngine, VoiceAudit), DaemonError> {
         let (provider_id, voice) = match plan {
             LiveVoicePick::StepByStep { reason } => {
-                return (
+                if !self.local_voice_ready() {
+                    return Err(refuse(
+                        "call_no_voice_ready",
+                        super::live_voice::no_cascade_voice_note(reason.as_deref()),
+                        false,
+                    ));
+                }
+                return Ok((
                     CallVoiceEngine::Cascade,
                     VoiceAudit::cascade(self.local_voice_services(), reason),
-                )
+                ));
             }
             LiveVoicePick::Live { provider_id, voice } => (provider_id, voice),
         };
+        // Without a downloaded local voice we cannot fall back if the background live connection
+        // fails, so ignore the kept opening audio and wait for live voice to connect and speak the
+        // opening line before returning (and before cutting the mic).
+        let ready = self.local_voice_ready().then_some(ready).flatten();
         let instructions = live_voice_instructions(&LiveVoiceBrief {
             greeting_said: ready.is_some(),
             ..brief
@@ -348,7 +362,7 @@ impl CallService {
                 pcm,
                 connecting,
             };
-            return (CallVoiceEngine::Live(LiveStart::Opening(opening)), audit);
+            return Ok((CallVoiceEngine::Live(LiveStart::Opening(opening)), audit));
         }
         let started = self
             .connect_live_voice(
@@ -364,9 +378,21 @@ impl CallService {
         match started {
             Ok(live) => {
                 let audit = audit(live.stand_in);
-                (CallVoiceEngine::Live(LiveStart::Talking(live)), audit)
+                Ok((CallVoiceEngine::Live(LiveStart::Talking(live)), audit))
             }
             Err(reason) => {
+                if !self.local_voice_ready() {
+                    crate::logging::warn_with_fields(
+                        "calls.voice",
+                        "the live voice could not start and the phone's own voice is not downloaded; refusing call voice",
+                        serde_json::json!({ "call_id": call_id, "reason": reason }),
+                    );
+                    return Err(refuse(
+                        "call_no_voice_ready",
+                        super::live_voice::no_voice_on_start_note(&reason),
+                        false,
+                    ));
+                }
                 crate::logging::warn_with_fields(
                     "calls.voice",
                     "the live voice could not start; the call uses this phone's voice",
@@ -376,10 +402,10 @@ impl CallService {
                 // An outgoing call's agent was briefed for the live voice when it dialed; an incoming call's agent
                 // is briefed after this, for the voice the call really has.
                 conversation.live_voice_failed(&note, !brief.incoming);
-                (
+                Ok((
                     CallVoiceEngine::Cascade,
                     VoiceAudit::cascade(self.local_voice_services(), Some(note)),
-                )
+                ))
             }
         }
     }
@@ -558,7 +584,7 @@ impl CallService {
         owner_id: &str,
         context: &CallContext,
     ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
-        let opened = self.open_parts(tracked, owner_id).await;
+        let opened = self.open_parts(tracked, conversation, owner_id).await;
         let (parts, config) = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -597,9 +623,9 @@ impl CallService {
         );
         let on_fallback = {
             let (me, call_id) = (me.clone(), call_id.clone());
-            Box::new(move |reason: String| {
+            Box::new(move |reason: String, fallback_active: bool| {
                 if let Some(service) = me.upgrade() {
-                    service.live_voice_stopped(&call_id, reason);
+                    service.live_voice_stopped(&call_id, reason, fallback_active);
                 }
             })
         };
@@ -620,6 +646,7 @@ impl CallService {
             config,
             greeting,
             engine,
+            self.local_voice_ready(),
             on_fallback,
             on_exit,
         )
@@ -629,6 +656,7 @@ impl CallService {
     async fn open_parts(
         &self,
         tracked: &TrackedCall,
+        conversation: &Arc<AgentConversation>,
         owner_id: &str,
     ) -> Result<(super::agent_call::CallVoiceParts, CallAgentConfig), DaemonError> {
         let handle = self
@@ -643,6 +671,38 @@ impl CallService {
                     false,
                 )
             })?;
+        // Re-arm in-call DSP switches on the live active voice session BEFORE opening capture/sink
+        // or playing the agent's first word, so a speaker toggle while dialling/ringing cannot
+        // leave in-call playback/record on a stale voice session and the first word is never cut.
+        // Do not hold `audio_ops` across `on_call_active()` / `reopen_voice()`: `take_over` and
+        // `hangup` acquire `audio_ops` and must preempt an unresponsive chip immediately; the DSP
+        // bridge serializes post-reopen mixer writes under its `active` lock.
+        {
+            let bridge = Arc::clone(&self.bridge);
+            let modem_call_id = tracked.modem_call_id.clone();
+            let rearmed =
+                tokio::task::spawn_blocking(move || bridge.on_call_active(&modem_call_id))
+                    .await
+                    .map_err(|error| {
+                        refuse("calls_audio_incall_unverified", error.to_string(), true)
+                    })
+                    .and_then(|res| res);
+            if let Err(error) = rearmed {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "in-call audio re-arm before first reply failed",
+                    serde_json::json!({
+                        "call_id": tracked.snapshot.call_id,
+                        "modem_call_id": tracked.modem_call_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+        if conversation.ended().is_some() {
+            return Err(refuse("call_ended", "The agent left the call.", false));
+        }
+        let (uplink_sample_rate_hz, uplink_channels) = (handle.sample_rate_hz, handle.channels);
         let (open_done_tx, open_done_rx) = tokio::sync::watch::channel(false);
         let call_id = tracked.snapshot.call_id.clone();
         self.pending_voice_opens
@@ -681,13 +741,104 @@ impl CallService {
             // bridge streams) before `_clear` notifies a waiting remote take-over.
             let _ = parts_tx.send(result);
         });
-        let parts = parts_rx.await.map_err(|_| {
+        let mut parts = parts_rx.await.map_err(|_| {
             refuse(
                 "calls_voice_unavailable",
                 "The call audio worker stopped.",
                 true,
             )
         })??;
+        if let Some((arecord_binary, uplink_pcm)) =
+            self.bridge.uplink_proof_device(&tracked.modem_call_id)
+        {
+            let cancelled = conversation.cancelled_flag();
+            let runtime = tokio::runtime::Handle::current();
+            let recover_me = self.me.clone();
+            let recover_bridge = Arc::clone(&self.bridge);
+            let recover_call_id = tracked.snapshot.call_id.clone();
+            let recover_modem_id = tracked.modem_call_id.clone();
+            let recover_cancelled = Arc::clone(&cancelled);
+            let recover: super::uplink_proof::UplinkRecoverFn =
+                Arc::new(move |attempt, on_done| {
+                    let me = recover_me.clone();
+                    let bridge = Arc::clone(&recover_bridge);
+                    let call_id = recover_call_id.clone();
+                    let modem_call_id = recover_modem_id.clone();
+                    let cancelled = Arc::clone(&recover_cancelled);
+                    runtime.spawn(async move {
+                        let started = std::time::Instant::now();
+                        let mut reopened = false;
+                        if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            if let Some(service) = me.upgrade() {
+                                // Do not hold `audio_ops` across `recover_silent_uplink()` /
+                                // `reopen_voice()` so `take_over` and `hangup` never wait on an
+                                // unresponsive chip; the DSP bridge serializes post-reopen mixer
+                                // writes under its `active` lock.
+                                let still_active = !cancelled
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    && service.open_call(&call_id).is_some_and(|call| {
+                                        call.state == CallState::Active
+                                            && matches!(call.handler, CallHandler::Agent { .. })
+                                            && !call.audio.muted
+                                    });
+                                if still_active {
+                                    let bridge = Arc::clone(&bridge);
+                                    let blocking_modem_call_id = modem_call_id.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        bridge.recover_silent_uplink(&blocking_modem_call_id)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(ok)) => reopened = ok,
+                                        Ok(Err(error)) => {
+                                            crate::logging::warn_with_fields(
+                                                "calls.audio",
+                                                "silent uplink recovery reopen failed",
+                                                serde_json::json!({
+                                                    "call_id": call_id,
+                                                    "modem_call_id": modem_call_id,
+                                                    "attempt": attempt,
+                                                    "error": error.to_string(),
+                                                }),
+                                            );
+                                        }
+                                        Err(error) => {
+                                            crate::logging::warn_with_fields(
+                                                "calls.audio",
+                                                "silent uplink recovery task failed",
+                                                serde_json::json!({
+                                                    "call_id": call_id,
+                                                    "modem_call_id": modem_call_id,
+                                                    "attempt": attempt,
+                                                    "error": error.to_string(),
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        on_done(reopened, started.elapsed().as_millis() as u64);
+                    });
+                });
+            let dead_conversation = Arc::clone(conversation);
+            let on_dead: super::uplink_proof::UplinkDeadFn = Arc::new(move |state_text| {
+                dead_conversation.mark_uplink_silent(state_text);
+            });
+            parts.sink = super::uplink_proof::wrap_with_alsa_tap(
+                tracked.snapshot.call_id.clone(),
+                tracked.modem_call_id.clone(),
+                parts.sink,
+                &arecord_binary,
+                &uplink_pcm,
+                uplink_sample_rate_hz,
+                uplink_channels,
+                Arc::clone(&self.bridge),
+                cancelled,
+                recover,
+                on_dead,
+            );
+        }
         let direction = match tracked.snapshot.direction {
             CallDirection::Incoming => ModemCallDirection::Incoming,
             CallDirection::Outgoing => ModemCallDirection::Outgoing,
@@ -726,14 +877,20 @@ impl CallService {
         }
     }
 
-    /// The live voice failed during the call and the cascade took over: the record says so, with the reason.
-    fn live_voice_stopped(&self, call_id: &str, reason: String) {
+    /// The live voice failed during the call: when `fallback_active` is true the cascade took over,
+    /// otherwise no local voice is downloaded so the record keeps only the live service and true reason.
+    fn live_voice_stopped(&self, call_id: &str, reason: String, fallback_active: bool) {
         let local = self.local_voice_services();
         if let Some(open) = self.lock().calls.get_mut(call_id) {
             let mut services = open.snapshot.audit.voice_services.clone();
-            services.extend(local);
+            let mode = if fallback_active {
+                services.extend(local);
+                CallVoiceMode::Cascade
+            } else {
+                open.snapshot.audit.voice_mode
+            };
             VoiceAudit {
-                mode: CallVoiceMode::Cascade,
+                mode,
                 services,
                 fallback: Some(reason),
             }
@@ -766,8 +923,13 @@ impl CallService {
             "the agent's voice stopped; the kernel hangs up the call",
             serde_json::json!({ "call_id": call_id }),
         );
-        let Ok(tracked) = self.begin_action(call_id, |call| match call.state {
-            CallState::Active => Ok(()),
+        let Ok(tracked) = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
+            (CallState::Active, CallHandler::Agent { .. }) => Ok(()),
+            (CallState::Active, CallHandler::Person) => Err(refuse(
+                "call_person_on_call",
+                "The person took this call; it is theirs to end.",
+                false,
+            )),
             _ => Err(refuse("call_not_active", "The call is not active.", false)),
         }) else {
             return;
@@ -805,6 +967,9 @@ impl CallService {
         actor: CallActor,
     ) -> Result<(CallSnapshot, Arc<AgentConversation>), DaemonError> {
         self.agent_busy()?;
+        self.check_call_voice_ready(&binding.owner_id, &binding.live_voice)
+            .await
+            .map_err(|reason| refuse("call_no_voice_ready", reason, false))?;
         let plan = self
             .plan_call_voice(&binding.owner_id, &binding.live_voice)
             .await?;
@@ -818,7 +983,7 @@ impl CallService {
         // While the phone still rings: a live voice that cannot talk is known before the caller hears anything, and
         // the one that can has its opening line ready when the call is answered. Stop immediately if the person
         // declines or takes over while the engine connects.
-        let (engine, voice_audit) = tokio::select! {
+        let started = tokio::select! {
             biased;
             interrupt = self.wait_for_answer_interrupt(call_id) => {
                 self.finish_action(call_id, None);
@@ -839,6 +1004,14 @@ impl CallService {
                 },
                 &binding.owner_id,
             ) => started,
+        };
+        let (engine, voice_audit) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                // Release acting without accepting on the modem: the call stays ringing (row 2224).
+                self.finish_action(call_id, None);
+                return Err(error);
+            }
         };
         if let Err(error) = self
             .answer_ringing(call_id, &mut tracked, CallAudioUse::KernelVoice)
@@ -867,7 +1040,7 @@ impl CallService {
         let parts_outcome = tokio::select! {
             biased;
             interrupt = self.wait_for_answer_interrupt(call_id) => PartsOutcome::Interrupted(interrupt),
-            opened = self.open_parts(&tracked, &binding.owner_id) => match opened {
+            opened = self.open_parts(&tracked, &conversation, &binding.owner_id) => match opened {
                 Ok((parts, config)) => PartsOutcome::Ready(Box::new((parts, config))),
                 Err(error) => PartsOutcome::Failed(error),
             },
@@ -1050,9 +1223,26 @@ impl CallService {
         binding: AgentBinding,
         actor: CallActor,
     ) -> Result<PlaceOutcome, DaemonError> {
+        self.place_for_agent_with_source(
+            number,
+            super::dial_country::DialSource::Direct,
+            binding,
+            actor,
+        )
+        .await
+    }
+
+    /// Dials for an agent, qualifying saved contacts without a country code when abroad.
+    pub async fn place_for_agent_with_source(
+        &self,
+        number: &str,
+        source: super::dial_country::DialSource,
+        binding: AgentBinding,
+        actor: CallActor,
+    ) -> Result<PlaceOutcome, DaemonError> {
         let number = normalize_dial_number(number)
             .map_err(|error| refuse("call_invalid_number", format!("{error}."), false))?;
-        if is_emergency_number(&number, &[]) {
+        if self.is_emergency_number(&number) {
             crate::logging::info_with_fields(
                 "calls.emergency",
                 "an agent call to an emergency number was refused",
@@ -1061,6 +1251,9 @@ impl CallService {
             return Ok(PlaceOutcome::EmergencyNumber(number));
         }
         self.agent_busy()?;
+        self.check_call_voice_ready(&binding.owner_id, &binding.live_voice)
+            .await
+            .map_err(|reason| refuse("call_no_voice_ready", reason, false))?;
         let plan = self
             .plan_call_voice(&binding.owner_id, &binding.live_voice)
             .await?;
@@ -1070,10 +1263,55 @@ impl CallService {
             .as_ref()
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
-        let call = self.dial(&modem_id, &number).await?;
+        let outgoing_greeting = greeting(
+            CallDirection::Outgoing,
+            binding.opening.as_deref(),
+            &binding.context,
+        );
+        // Without a downloaded local voice we cannot fall back once the callee picks up, so prove
+        // the live voice service can open and speak before dialing the remote number (row 2224).
+        if !self.local_voice_ready() {
+            if let LiveVoicePick::Live { provider_id, voice } = &plan {
+                let probe_conversation =
+                    self.new_conversation("outgoing-voice-check", &binding, &plan);
+                let instructions = live_voice_instructions(&LiveVoiceBrief {
+                    greeting: &outgoing_greeting,
+                    greeting_said: false,
+                    incoming: false,
+                    instruction: &binding.instruction,
+                    context: &binding.context,
+                    system_prompt_additions: binding.system_prompt_additions.as_deref(),
+                });
+                let live = self
+                    .connect_live_voice(
+                        "outgoing-voice-check",
+                        &probe_conversation,
+                        &binding.owner_id,
+                        provider_id,
+                        voice.clone(),
+                        &instructions,
+                        true,
+                    )
+                    .await
+                    .map_err(|reason| {
+                        crate::logging::warn_with_fields(
+                            "calls.voice",
+                            "the live voice could not start and the phone's own voice is not downloaded; refusing outgoing call before dialing",
+                            serde_json::json!({ "reason": reason }),
+                        );
+                        refuse(
+                            "call_no_voice_ready",
+                            super::live_voice::no_voice_on_start_note(&reason),
+                            false,
+                        )
+                    })?;
+                live.close().await;
+            }
+        }
+        let (call, dialled_number) = self.dial(&modem_id, &number, source).await?;
         let now_ms = crate::session::unix_epoch_ms();
         let (mut snapshot, adopted_existing) =
-            self.reserve_outgoing_tracked(&modem_id, &call, &number, now_ms, true, |s| {
+            self.reserve_outgoing_tracked(&modem_id, &call, &dialled_number, now_ms, true, |s| {
                 s.audit.handler_chosen_by = Some(actor);
                 bind(s, &binding);
                 if let LiveVoicePick::StepByStep {
@@ -1117,11 +1355,7 @@ impl CallService {
                 AgentCall {
                     conversation,
                     voice: None,
-                    greeting: greeting(
-                        CallDirection::Outgoing,
-                        binding.opening.as_deref(),
-                        &binding.context,
-                    ),
+                    greeting: outgoing_greeting,
                     voice_plan: plan,
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),
@@ -1173,7 +1407,7 @@ impl CallService {
         else {
             return;
         };
-        let (engine, voice_audit) = self
+        let (engine, voice_audit) = match self
             .start_engine(
                 call_id,
                 &conversation,
@@ -1189,7 +1423,32 @@ impl CallService {
                 },
                 &owner_id,
             )
-            .await;
+            .await
+        {
+            Ok(started) => started,
+            Err(error) => {
+                let reason = super::live_voice::reason(&error);
+                if let Some(open) = self.lock().calls.get_mut(call_id) {
+                    VoiceAudit {
+                        mode: CallVoiceMode::None,
+                        services: Vec::new(),
+                        fallback: Some(reason.clone()),
+                    }
+                    .apply(&mut open.snapshot);
+                }
+                conversation.live_voice_failed(&reason, false);
+                crate::logging::warn_with_fields(
+                    "calls.voice",
+                    "an outgoing agent call was answered but no voice could speak; hanging up",
+                    serde_json::json!({ "call_id": call_id, "reason": reason }),
+                );
+                conversation.end(ConversationEnd::CallEnded);
+                let _ = self
+                    .hangup_call(&tracked.modem_id, &tracked.modem_call_id)
+                    .await;
+                return;
+            }
+        };
         let still_agent_owned = || {
             conversation.ended().is_none()
                 && matches!(
@@ -1364,6 +1623,17 @@ impl CallService {
         }
     }
 
+    /// The call ended with a preserved modem/QMI cause: the agent receives why it ended (row 2542).
+    pub fn stop_agent_voice_with_cause(
+        &self,
+        call_id: &str,
+        cause: super::agent_call::CallEndDetails,
+    ) {
+        if let Some(conversation) = self.conversation(call_id) {
+            conversation.end_with_cause(ConversationEnd::CallEnded, cause);
+        }
+    }
+
     pub async fn join_voice(&self, call_id: &str) {
         let voice = self
             .agent_calls
@@ -1397,22 +1667,23 @@ impl CallService {
         call_id: &str,
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
-        let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
-            (
-                CallState::Active | CallState::Dialing | CallState::RingingOut,
-                CallHandler::Agent { .. },
-            ) => Ok(()),
-            (CallState::Active | CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
-                "call_not_agent",
-                "No agent is talking on this call.",
-                false,
-            )),
-            _ => Err(refuse(
-                "call_not_active",
-                "Only an active or outgoing call can be taken over.",
-                false,
-            )),
-        })?;
+        let tracked =
+            self.begin_preemptable_action(call_id, |call| match (&call.state, &call.handler) {
+                (
+                    CallState::Active | CallState::Dialing | CallState::RingingOut,
+                    CallHandler::Agent { .. },
+                ) => Ok(()),
+                (CallState::Active | CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
+                    "call_not_agent",
+                    "No agent is talking on this call.",
+                    false,
+                )),
+                _ => Err(refuse(
+                    "call_not_active",
+                    "Only an active or outgoing call can be taken over.",
+                    false,
+                )),
+            })?;
         let conversation = self.conversation(call_id);
         log_step(call_id, "take_over_pressed");
         // Order (design 1029, section 4): stop the agent's audio, then the microphone, then the handler.
@@ -1420,20 +1691,34 @@ impl CallService {
             conversation.end(ConversationEnd::PersonTookOver);
             self.join_voice(call_id).await;
         }
-        let bridge = Arc::clone(&self.bridge);
-        let modem_call_id = tracked.modem_call_id.clone();
+        if self.call_is_ending_or_ended(call_id) {
+            return Err(refuse("call_not_found", "The call ended.", false));
+        }
         let muted = self
             .agent_calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(call_id)
             .is_some_and(|call| call.person_muted);
-        let handed = tokio::task::spawn_blocking(move || {
-            bridge.hand_over(&modem_call_id, CallAudioUse::Person, muted)
-        })
-        .await
-        .map_err(|error| refuse("call_take_over_failed", error.to_string(), true))
-        .and_then(|handed| handed);
+        // Hold `audio_ops` around the bridge hand-over so a hang-up meanwhile ends the modem call at once
+        // and schedules `stop_bridge_blocking` right after this finishes (leaving no sound path open).
+        let handed = {
+            let _audio = self.audio_ops.lock().await;
+            if self.call_is_ending_or_ended(call_id) {
+                return Err(refuse("call_not_found", "The call ended.", false));
+            }
+            let bridge = Arc::clone(&self.bridge);
+            let modem_call_id = tracked.modem_call_id.clone();
+            tokio::task::spawn_blocking(move || {
+                bridge.hand_over(&modem_call_id, CallAudioUse::Person, muted)
+            })
+            .await
+            .map_err(|error| refuse("call_take_over_failed", error.to_string(), true))
+            .and_then(|handed| handed)
+        };
+        if self.call_is_ending_or_ended(call_id) {
+            return Err(refuse("call_not_found", "The call ended.", false));
+        }
         if let Err(error) = handed {
             // The agent is silent but the caller cannot hear the person yet: no success, and a retry stays open.
             crate::logging::warn_with_fields(
@@ -1478,7 +1763,7 @@ impl CallService {
         let talking = self
             .open_call(call_id)
             .ok_or_else(|| refuse("call_not_found", "The call ended.", false))?;
-        can_hand_over(&talking)?;
+        can_hand_over(&talking, &self.emergency_numbers())?;
         self.agent_busy()?;
         // Answer returns while the handset bridge starts; the bridge handle is settled after it.
         self.audio_settled().await;
@@ -1502,6 +1787,9 @@ impl CallService {
                 false,
             ));
         }
+        self.check_call_voice_ready(&binding.owner_id, &binding.live_voice)
+            .await
+            .map_err(|reason| refuse("call_no_voice_ready", reason, false))?;
         let plan = self
             .plan_call_voice(&binding.owner_id, &binding.live_voice)
             .await?;
@@ -1520,7 +1808,10 @@ impl CallService {
         log_step(call_id, "voice_ready");
         // A mute or speaker change of the last moment ends first; the call itself may have ended meanwhile.
         self.audio_settled().await;
-        let tracked = match self.begin_action(call_id, can_hand_over) {
+        let emergency_numbers = self.emergency_numbers();
+        let tracked = match self
+            .begin_preemptable_action(call_id, |call| can_hand_over(call, &emergency_numbers))
+        {
             Ok(tracked) => tracked,
             Err(error) => {
                 engine.close().await;
@@ -1529,17 +1820,29 @@ impl CallService {
         };
         // Detach any active remote client audio stream before the agent takes ownership of the line.
         self.stop_remote_audio(call_id, "handed_to_agent");
-        let bridge = Arc::clone(&self.bridge);
-        let modem_call_id = tracked.modem_call_id.clone();
         // The agent starts heard, whatever the person's own microphone was.
         let mut tracked = tracked;
         let person_muted = std::mem::take(&mut tracked.snapshot.audio.muted);
-        let cut = tokio::task::spawn_blocking(move || {
-            bridge.hand_over(&modem_call_id, CallAudioUse::KernelVoice, false)
-        })
-        .await
-        .map_err(|error| refuse("call_hand_to_agent_failed", error.to_string(), true))
-        .and_then(|res| res);
+        let cut = {
+            let _audio = self.audio_ops.lock().await;
+            if self.call_is_ending_or_ended(call_id) {
+                drop(_audio);
+                engine.close().await;
+                return Err(refuse("call_not_found", "The call ended.", false));
+            }
+            let bridge = Arc::clone(&self.bridge);
+            let modem_call_id = tracked.modem_call_id.clone();
+            tokio::task::spawn_blocking(move || {
+                bridge.hand_over(&modem_call_id, CallAudioUse::KernelVoice, false)
+            })
+            .await
+            .map_err(|error| refuse("call_hand_to_agent_failed", error.to_string(), true))
+            .and_then(|res| res)
+        };
+        if self.call_is_ending_or_ended(call_id) {
+            engine.close().await;
+            return Err(refuse("call_not_found", "The call ended.", false));
+        }
         if let Err(error) = cut {
             crate::logging::warn_with_fields(
                 "calls.audio",
@@ -1568,13 +1871,21 @@ impl CallService {
         {
             Ok(opened) => opened,
             Err(error) => {
+                if self.call_is_ending_or_ended(call_id) {
+                    return Err(refuse("call_not_found", "The call ended.", false));
+                }
                 // Restore the handset mic so the person can keep talking if the voice loop failed to open.
-                let bridge = Arc::clone(&self.bridge);
-                let modem_call_id = tracked.modem_call_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    bridge.hand_over(&modem_call_id, CallAudioUse::Person, person_muted)
-                })
-                .await;
+                {
+                    let _audio = self.audio_ops.lock().await;
+                    if !self.call_is_ending_or_ended(call_id) {
+                        let bridge = Arc::clone(&self.bridge);
+                        let modem_call_id = tracked.modem_call_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            bridge.hand_over(&modem_call_id, CallAudioUse::Person, person_muted)
+                        })
+                        .await;
+                    }
+                }
                 self.finish_action(call_id, None);
                 return Err(error);
             }
@@ -1661,7 +1972,19 @@ impl CallService {
                 .await
         });
         let (end, refused) = tokio::select! {
-            started = &mut starting => return started.map_err(|_| not_started()),
+            started = &mut starting => {
+                return match started {
+                    Ok(Ok(engine)) => Ok(engine),
+                    Ok(Err(error)) => {
+                        conversation.end(ConversationEnd::PersonTookOver);
+                        Err(error)
+                    }
+                    Err(_) => {
+                        conversation.end(ConversationEnd::PersonTookOver);
+                        Err(not_started())
+                    }
+                };
+            }
             () = self.call_is_over(&conversation.call_id) => (
                 ConversationEnd::CallEnded,
                 refuse("call_not_found", "The call ended.", false),
@@ -1677,7 +2000,7 @@ impl CallService {
         };
         conversation.end(end);
         tokio::spawn(async move {
-            if let Ok((engine, _)) = starting.await {
+            if let Ok(Ok((engine, _))) = starting.await {
                 engine.close().await;
             }
         });
@@ -1734,6 +2057,23 @@ impl CallService {
         Ok(tracked.snapshot.clone())
     }
 
+    /// The agent wants to end its call: it says its goodbye, unless the caller still talks. Then their words come back,
+    /// once, and the call goes on (row 2269). Only the agent's `hang_up` asks; every other end is at once.
+    pub async fn agent_says_goodbye(
+        &self,
+        call_id: &str,
+        farewell: Option<&str>,
+    ) -> Option<String> {
+        let conversation = self.conversation(call_id)?;
+        conversation
+            .until_torn_down(std::time::Duration::from_secs(15))
+            .await;
+        if conversation.ended().is_some() || self.open_call(call_id).is_none() {
+            return None;
+        }
+        conversation.say_goodbye(farewell).await
+    }
+
     /// The agent ends its call: it says its farewell first, then the call ends; its summary goes into the audit.
     pub async fn agent_hang_up(
         &self,
@@ -1752,17 +2092,52 @@ impl CallService {
         let ended = conversation.ended();
         let result = if ended.is_none() && self.open_call(call_id).is_some() {
             if let Some(farewell) = farewell.filter(|text| !text.trim().is_empty()) {
-                conversation.queue_farewell(farewell);
+                conversation.queue_farewell(Farewell::Kernel(farewell));
             }
-            // Row 1297: words the agent queued are said before the line closes, never cut silently.
+            // Row 1297: words the agent queued are said before the line closes, never cut silently. The agent's own
+            // `hang_up` has waited for them already ([`Self::agent_says_goodbye`]).
             conversation.say_queued_before_hang_up();
-            if conversation.is_agent_speaking() {
+            if conversation.is_agent_speaking() && !conversation.goodbye_over() {
                 conversation
                     .finish_speaking(std::time::Duration::from_secs(15))
                     .await;
             }
+            // Only a person take-over turns this into call_person_on_call; if the person or caller
+            // hung up during the goodbye, fall through to begin_action so its refusal keeps
+            // agent_calls (and transcript lines) intact until publish_calls stores the final record.
+            if conversation.ended() == Some(ConversationEnd::PersonTookOver)
+                && self.open_call(call_id).is_some()
+            {
+                return Err(refuse(
+                    "call_person_on_call",
+                    "The person took this call; it is theirs to end.",
+                    false,
+                ));
+            }
+            let tracked = match self.begin_action(call_id, |call| match &call.handler {
+                CallHandler::Agent { .. } => Ok(()),
+                CallHandler::Person => Err(refuse(
+                    "call_person_on_call",
+                    "The person took this call; it is theirs to end.",
+                    false,
+                )),
+                _ => Err(refuse(
+                    "call_not_agent",
+                    "No agent is talking on this call.",
+                    false,
+                )),
+            }) {
+                Ok(tracked) => tracked,
+                Err(_) if conversation.ended() == Some(ConversationEnd::PersonTookOver) => {
+                    return Err(refuse(
+                        "call_person_on_call",
+                        "The person took this call; it is theirs to end.",
+                        false,
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
             conversation.end(ConversationEnd::CallEnded);
-            let tracked = self.begin_action(call_id, |_| Ok(()))?;
             let agent_id = conversation.agent_id.clone();
             let mut snapshot = self
                 .end_tracked(

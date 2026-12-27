@@ -78,8 +78,8 @@ pub fn room_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
             return Some(spec);
         }
         if spec.name == "chariox.history.read" {
-            spec.description = "Read a sanitized public event_ref returned by chariox.history.search. Room authorization and current protection are revalidated; no filesystem/blob fallback. Limited to the caller room, even under /sudo.".into();
-            spec.input_schema = serde_json::json!({"type":"object","required":["event_ref"],"properties":{"event_ref":{"type":"string"},"session_id":{"type":"string"}},"additionalProperties":false});
+            spec.description = "Read a sanitized public event_ref returned by chariox.history.search. For a longer event, pass next_offset as offset with the same event_ref until next_offset is null; truncated true on that last page: the rest is not kept here. Each page rechecks authorization and protection. Limited to the caller room, even under /sudo.".into();
+            spec.input_schema = serde_json::json!({"type":"object","required":["event_ref"],"properties":{"event_ref":{"type":"string"},"offset":{"type":"integer","minimum":0},"session_id":{"type":"string"}},"additionalProperties":false});
             return Some(spec);
         }
         if spec.name == "chariox.history.turn" {
@@ -162,7 +162,7 @@ mod history_search_tests {
         let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&shape).unwrap()));
         assert_eq!(
             hash,
-            "aa2ffa2de1e41d9c637974136141a4aa27815986b9138caf0019f72dc6291155"
+            "c84df1324c121918b37a20f778fa35c5886ee88b4b553c2af09b2917de1dfdd2"
         );
         for name in [
             "chariox.history.search",

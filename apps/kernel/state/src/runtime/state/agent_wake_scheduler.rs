@@ -276,6 +276,10 @@ impl KernelRuntimeState {
         // due wakes must not wait with it. One pass at a time.
         let mut orphan_sweep = tokio::task::JoinSet::new();
         let mut last_orphan_sweep: Option<Instant> = None;
+        // Waiting-command delivery looks up process owners in the same registry
+        // and writes outside/inbox events synchronously; keep it beside the wake
+        // loop, one pass at a time, so due wakes never wait on it.
+        let mut process_waits = tokio::task::JoinSet::new();
         let mut recovered = false;
         let mut worker_recovered = false;
         loop {
@@ -324,7 +328,11 @@ impl KernelRuntimeState {
                     .is_ok();
             }
             step.enter("watched process waits");
-            self.deliver_process_waits();
+            while process_waits.try_join_next().is_some() {}
+            if process_waits.is_empty() {
+                let state = self.clone();
+                process_waits.spawn_blocking(move || state.deliver_process_waits());
+            }
             step.enter("the wake tick");
             let monitor = &self.owned.agent_wakes;
             let paused = monitor.stall_fault.as_ref().is_some_and(|p| p.exists());

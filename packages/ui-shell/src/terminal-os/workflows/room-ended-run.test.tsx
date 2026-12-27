@@ -80,3 +80,16 @@ test("row 2135 the card follows the queued run, also after its Runs were left an
   await show([{ ...stopped("r3"), status: "Running", queue_item_id: "q-item" }])
   assert.match(card("r1").textContent ?? "", /Started again\./)
 })
+
+test("row 2183 a queued prompt that never started before the Room ended says so and offers Run again", async t => {
+  const { asked, card, again } = await runs(
+    t,
+    async () => ({ WorkflowRunInvoked: { workflow_run: { id: "r4" } } }),
+    { queue_item_id: "q-waiting", started_at_ms: null, node_runs: [] },
+  )
+  assert.match(card("r1").textContent ?? "", /Not started: the Room was ended\./)
+  assert.ok(again(), "a queued prompt that carries its input can still be run again")
+  await act(async () => { again()!.click() })
+  assert.deepEqual(asked, [{ InvokeWorkflowEndpoint: { session_id: "room", workflow_ref: "w1", endpoint_ref: "e1", queue_ref: "q1", prompt: "Check r1" } }])
+  assert.match(card("r1").textContent ?? "", /Started again\./)
+})

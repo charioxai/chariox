@@ -86,10 +86,6 @@ export function uninstallAppRequest(installationId: string, expectedGeneration: 
     ...(deleteData ? { delete_data: true } : {}) } }
 }
 
-export function openAppViewRequest(sessionId: string, installationId: string) {
-  return { OpenAppView: { session_id: sessionId, installation_id: installationId } }
-}
-
 export function getAppWorkerRequest(installationId: string) {
   return { GetAppWorker: { installation_id: installationId } }
 }

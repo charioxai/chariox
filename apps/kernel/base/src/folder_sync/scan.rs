@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -23,13 +23,51 @@ pub struct DiskFile {
     pub modified_ms: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    changed: SystemTime,
+}
+
+impl FileStamp {
+    fn stable(meta: &fs::Metadata, scan_start: SystemTime) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let modified = meta.modified().ok()?;
+        // Editors can preserve mtime when saving or replacing a file.
+        #[cfg(unix)]
+        let changed = UNIX_EPOCH.checked_add(Duration::new(
+            meta.ctime().try_into().ok()?,
+            meta.ctime_nsec().try_into().ok()?,
+        ))?;
+        #[cfg(not(unix))]
+        let changed = modified;
+        // A second write can share the timestamp of a recent read. Only memoize
+        // after a full clock tick, even on filesystems with second precision.
+        if scan_start.duration_since(modified.max(changed)).ok()? <= Duration::from_secs(1) {
+            return None;
+        }
+        Some(Self {
+            size: meta.len(),
+            modified,
+            #[cfg(unix)]
+            changed,
+        })
+    }
+}
+
+pub(super) type HashCache = HashMap<String, (FileStamp, String)>;
+
 /// Walks `root` recursively without ever following symlinks, returning every regular file
 /// relative to `root` using forward-slash separators.
 pub fn scan_disk(
     root: &Path,
     guard: &StateGuard,
     ignore_patterns: &[String],
-    cached_hashes: &mut HashMap<String, (u64, u64, String)>,
+    cached_hashes: &mut HashCache,
 ) -> Result<BTreeMap<String, DiskFile>, String> {
     guard.check_replace(root)?;
     let meta = fs::symlink_metadata(root)
@@ -41,7 +79,14 @@ pub fn scan_disk(
         ));
     }
     let mut files = BTreeMap::new();
-    walk_dir(root, root, ignore_patterns, cached_hashes, &mut files)?;
+    walk_dir(
+        root,
+        root,
+        ignore_patterns,
+        SystemTime::now(),
+        cached_hashes,
+        &mut files,
+    )?;
     // Prune stale cache entries for deleted files.
     cached_hashes.retain(|rel, _| files.contains_key(rel));
     Ok(files)
@@ -51,7 +96,8 @@ fn walk_dir(
     root: &Path,
     current: &Path,
     ignore_patterns: &[String],
-    cached_hashes: &mut HashMap<String, (u64, u64, String)>,
+    scan_start: SystemTime,
+    cached_hashes: &mut HashCache,
     out: &mut BTreeMap<String, DiskFile>,
 ) -> Result<(), String> {
     let entries = fs::read_dir(current)
@@ -83,7 +129,7 @@ fn walk_dir(
             continue;
         }
         if meta.is_dir() {
-            walk_dir(root, &path, ignore_patterns, cached_hashes, out)?;
+            walk_dir(root, &path, ignore_patterns, scan_start, cached_hashes, out)?;
         } else if meta.is_file() {
             let size = meta.len();
             let modified_ms = meta
@@ -92,18 +138,18 @@ fn walk_dir(
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            let sha256 = if let Some((c_size, c_mtime, c_sha)) = cached_hashes.get(&rel_path) {
-                if *c_size == size && *c_mtime == modified_ms {
-                    c_sha.clone()
-                } else {
+            let stamp = FileStamp::stable(&meta, scan_start);
+            let sha256 = match cached_hashes.get(&rel_path) {
+                Some((old, digest)) if Some(old) == stamp.as_ref() => digest.clone(),
+                _ => {
                     let digest = sha256_file(&path)?;
-                    cached_hashes.insert(rel_path.clone(), (size, modified_ms, digest.clone()));
+                    if let Some(stamp) = stamp {
+                        cached_hashes.insert(rel_path.clone(), (stamp, digest.clone()));
+                    } else {
+                        cached_hashes.remove(&rel_path);
+                    }
                     digest
                 }
-            } else {
-                let digest = sha256_file(&path)?;
-                cached_hashes.insert(rel_path.clone(), (size, modified_ms, digest.clone()));
-                digest
             };
             out.insert(
                 rel_path.clone(),
@@ -119,7 +165,14 @@ fn walk_dir(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static HASH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn sha256_file(path: &Path) -> Result<String, String> {
+    #[cfg(test)]
+    HASH_READS.set(HASH_READS.get() + 1);
     let mut file =
         File::open(path).map_err(|err| format!("cannot read `{}`: {err}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -301,4 +354,36 @@ pub fn validate_rel_path(rel_path: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn same_tick_is_read_again_but_quiet_scans_reuse_verified_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("note");
+    fs::write(&path, b"before").unwrap();
+    let tick = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut cache = HashCache::new();
+    let mut scan = |start| {
+        let mut files = BTreeMap::new();
+        walk_dir(root, root, &[], start, &mut cache, &mut files).unwrap();
+        files.remove("note").unwrap()
+    };
+    let before = scan(tick);
+    fs::write(&path, b"edited").unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(tick)
+        .unwrap();
+    let quiet = SystemTime::now() + Duration::from_secs(3);
+    let after = scan(quiet);
+    assert_eq!(before.modified_ms, after.modified_ms);
+    assert_ne!(before.sha256, after.sha256);
+    let reads = HASH_READS.get();
+    for _ in 0..100 {
+        assert_eq!(scan(quiet), after);
+    }
+    assert_eq!(HASH_READS.get() - reads, 0, "quiet scans rehashed the file");
 }

@@ -5,7 +5,7 @@ export { clientStorageChoiceKey } from "./platform/client-storage.js"
 export { announcesMissedEvents, detachFromSession, isAttachmentGoneError, KernelRefusal, kernelResourcesSentinel, uiSurfaceSentinel, refusedByKernel, withheldByDeviceLock, type KernelResourceRefusal, type KernelResourceWatch } from "./platform/kernel-link.js"
 export { KernelNeedsUpdate, requireWebKernelProtocol, webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 export { retryDelayAfter, kernelLinkRetryDelaysMs, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
-export { DICTATION_MAX_AUDIO_BYTES, DICTATION_MAX_DURATION_SECONDS, dictationMessage, DictationRecorderError, type DictationPort, type DictationCapture, type DictationFailure, type DictationNotice, type DictationRecorder, type DictationRecording, type LiveDictationRecording } from "./platform/dictation.js"
+export { DICTATION_MAX_AUDIO_BYTES, DICTATION_MAX_DURATION_SECONDS, dictationMessage, DictationRecorderError, type DictationPort, type DictationCapture, type DictationFailure, type DictationNotice, type DictationRecorder, type DictationRecorderEvents, type DictationRecording, type LiveDictationRecording } from "./platform/dictation.js"
 export { OffloadSettingError, kernelSupportsOffloadDefaultPolicy, kernelSupportsOffloadLimits, offloadDefaultPolicyMinimumProtocolVersion, offloadDefaultPolicyPath, offloadDefaultPolicyShown, offloadLimitsMinimumProtocolVersion, offloadLimitsShown, type ConfirmedOffloadSetting, offloadWithoutAskingPath, offloadWithoutAskingResource, startKernelMachineAcquisition, type KernelMachineAcquisition, type OffloadChange, type OffloadSetting } from "./machine-acquisition/kernel-machine-acquisition.js"
 export { browserH264MinimumProtocolVersion, browserH264Resource, kernelSupportsBrowserH264, startKernelBrowserH264, type KernelBrowserH264 } from "./browser-video/kernel-browser-h264.js"
 export { kernelSupportsUsageLimitResume, startKernelUsageLimitResume, usageLimitResumeMinimumProtocolVersion, usageLimitResumePath, usageLimitResumeResource, type KernelUsageLimitResume, type UsageLimitResume } from "./usage-limit/kernel-usage-limit-resume.js"
@@ -204,10 +204,9 @@ export { onTurnEnd, type TurnEnd } from "./turn-end.js"
 export * from "./usage-view.js"
 // Loaded lazily by agent-usage-menu and settings-accounts so cold Room paint does not carry it.
 export type { AccountTopAgentView, AccountUsageReadingView, AgentConsumptionView } from "./usage-consumption-view.js"
-export { parseToolDisplay } from "./transcript/tool-display.js"
-export { formatSentAt, formatTurnDuration, turnActivitySummary, type TurnLineItem } from "./transcript/turn-line.js"
+export { formatSentAt, formatTurnDuration } from "./transcript/turn-line.js"
+export type { TurnLineItem } from "./transcript/turn-activity-summary.js"
 export { mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString } from "./transcript/tool-call-records.js"
-export { activityCountsSummary, editedFilesInTitle, toolActivityKind } from "./transcript/activity-label.js"
 export type { ClipboardPort } from "./platform/clipboard.js"
 export * from "@chariox/kernel-transport/extension-requests"
 export * from "./extensions/extension-grants.js"
@@ -274,7 +273,7 @@ export type { AppAgentPermission } from "./data/app-agent-permissions-resource.j
 export { feedKey, startKernelResourceFeed, type FeedParams, type FeedWatcher, type KernelResourceFeed } from "./data/kernel-feed.js"
 export { machineNameSet, setMachineNameRequest } from "./machine-name/machine-name.js"
 export { applyToMachines, type MachineApplyOutcome } from "./launch/apply-to-machines.js"
-export { pickDefaultStoreKernel, readSelectedMachine, resolveSelectedMachine, saveSelectedMachine, selectedMachineStoragePrefix } from "./launch/selected-machine.js"
+export { pickDefaultStoreKernel, readSelectedMachine, resolveSelectedMachine, retainSelectedMachineDefault, saveSelectedMachine, selectedMachineStoragePrefix } from "./launch/selected-machine.js"
 export { newRoomPicksStoragePrefix, noRememberedPicks, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, saveNewRoomPicks, type RememberedPicks } from "./launch/new-room-picks.js"
 
 export { attachmentRetryPauses, holdRoomAttachment, type RoomAttachment, type RoomAttachmentOptions } from "./platform/room-attachment.js"
@@ -340,4 +339,5 @@ export {
   type LockScreenCard,
   type LockScreenCardKind,
   type LockTalk,
+  type LockTalkAgent,
 } from "./device/kernel-lock.js"

@@ -7,6 +7,19 @@ export const kernelLastSeenText = (heartbeat: number | null, now: number) =>
 
 export const shortKernelId = (kernelId: string) => kernelId.replace(/^kernel-/, "").slice(0, 8)
 
+/** Short kernel id shown only when entries in a list share a computer or display name, so they can be told apart at a glance. */
+export function siblingKernelTag(
+  kernel: { readonly id: string; readonly name: string; readonly machineId?: string | null },
+  all: readonly { readonly id: string; readonly name: string; readonly machineId?: string | null }[],
+): string | null {
+  const sameComputer = Boolean(kernel.machineId)
+    && all.some(other => other.id !== kernel.id && other.machineId === kernel.machineId)
+  const sameName = all.some(
+    other => other.id !== kernel.id && other.name.trim().toLowerCase() === kernel.name.trim().toLowerCase(),
+  )
+  return sameComputer || sameName ? shortKernelId(kernel.id) : null
+}
+
 /** One line that tells a live kernel from a stale one: its own id, whether it is connected, and when it last did anything. */
 export const kernelRemovalIdentityText = (kernelId: string, connected: boolean, heartbeat: number | null, now: number) =>
   `Machine ${shortKernelId(kernelId)} · ${connected ? "Connected" : "Offline"} · last active ${heartbeat === null ? "unknown" : `${formatElapsed(heartbeat, now)} ago`}`

@@ -21,6 +21,7 @@ mod handed_over_run;
 mod lost_process;
 mod mcp_paging;
 mod owner_wait;
+mod peer_task_follow;
 mod recurring_after_turn;
 mod row1035_earlier_wakes;
 mod row1892_taken_over;

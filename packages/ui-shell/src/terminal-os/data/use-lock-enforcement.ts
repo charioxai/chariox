@@ -3,6 +3,7 @@
 // Lock enforcement stays active even before a lock screen or its controls load.
 import { useEffect, useMemo, useRef } from "react"
 import {
+  deviceLockRequest,
   deviceLockResource,
   kernelRefusesDeviceLock,
   kernelSupportsDeviceLock,
@@ -16,6 +17,15 @@ import { useDataStore } from "./data-context.js"
 import { useHolders } from "./use-resource.js"
 
 export const lockFeedParams = Object.freeze({ area: "lock" })
+
+/** Sends a lock-screen device action (`pause_sound`, `resume_sound`, `talk_to`, …) through the data layer. */
+export function sendDeviceLockAction(
+  navigator: Pick<Navigator, "requestKernel">,
+  kernelId: KernelId,
+  payload: Parameters<typeof deviceLockRequest>[0],
+) {
+  return navigator.requestKernel(kernelId, deviceLockRequest(payload) as unknown as Record<string, unknown>)
+}
 
 /** Watches `device_area { area: "lock" }` for every known >= 1040 kernel and returns the locked device screen, keeping the overlay closed-fail across temporary reconnects. */
 export function useEnforcedDeviceLock(
@@ -84,6 +94,24 @@ export function useEnforcedScreenBlanked(outline: readonly OutlineKernel[]): boo
 }
 
 /**
+ * Row 2544: brief kernel-owned press-to-talk refusal (e.g. "Talk is already open.", "Finish the call to talk.")
+ * shown on the open screen or over an active call until the kernel clears `talk`.
+ */
+export function useEnforcedDeviceTalkNotice(outline: readonly OutlineKernel[]): string | null {
+  const holders = useHolders(deviceLockResource)
+  return useMemo(() => {
+    for (const kernel of outline) {
+      const lock = holders.find(entry => entry.kernel === kernel.id)?.data
+      const answer = lock?.enforced_for_client && lock.talk?.state === "failed"
+        ? lock.talk.answer?.trim()
+        : undefined
+      if (answer) return answer
+    }
+    return null
+  }, [outline, holders])
+}
+
+/**
  * Engages the kernel-owned device lock (row 1156) when either:
  * 1. The hardware Power key reaches the shell (`KeyboardEvent.key === "Power"`), or
  * 2. The user is idle on this device screen for `auto_lock_secs` (with or without a PIN configured). A kiosk phone's
@@ -137,6 +165,9 @@ export function useDeviceAutoLock(
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Power") {
+        // Row 2429: on a kiosk phone, kiosk_screen.py and the kernel evdev watcher own Power so a
+        // double press can talk without locking; never lock immediately on press-1 keydown here.
+        if (kiosk) return
         event.preventDefault()
         engageLock()
         return
@@ -158,5 +189,5 @@ export function useDeviceAutoLock(
       document.removeEventListener("touchstart", onActivity)
       document.removeEventListener("wheel", onActivity)
     }
-  }, [navigator, store, targetKernelId, autoLockSecs])
+  }, [navigator, store, targetKernelId, autoLockSecs, kiosk])
 }

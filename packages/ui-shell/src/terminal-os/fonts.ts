@@ -18,18 +18,30 @@ export const shellFontFiles = {
 declare const __CHARIOX_SHELL_FONT_BASE__: string | undefined
 // The Cloud page serves the fonts from its origin's /assets/fonts; the standalone page, which any static server
 // may host under any path, sets a base relative to itself.
-const fontBase = typeof __CHARIOX_SHELL_FONT_BASE__ === "string" ? __CHARIOX_SHELL_FONT_BASE__ : "/assets/fonts/"
+export const shellFontBase = typeof __CHARIOX_SHELL_FONT_BASE__ === "string" ? __CHARIOX_SHELL_FONT_BASE__ : "/assets/fonts/"
 
-const face = (family: string, file: string, format: string, range?: string, weight = 400) =>
-  `@font-face { font-family: "${family}"; src: url("${fontBase}${file}") format("${format}"); font-style: normal; font-weight: ${weight}; font-display: swap;${range ? ` unicode-range: ${range};` : ""} }`
+export interface ShellFontFaceSpec {
+  readonly family: string
+  readonly file: string
+  readonly mime: "font/woff2" | "font/ttf"
+  readonly format: "woff2" | "truetype"
+  readonly weight: number
+  readonly unicodeRange?: string
+}
 
-export const shellFontFaces = [
-  face("Instrument Sans", shellFontFiles.instrumentSansLatinExtended, "woff2", latinExtended),
-  face("Instrument Sans", shellFontFiles.instrumentSansLatin, "woff2", latin),
-  face("Bitstream Vera Sans", shellFontFiles.bitstreamVeraSans, "truetype"),
-  face("Bitstream Vera Sans", shellFontFiles.bitstreamVeraSansBold, "truetype", undefined, 700),
-  face("Bitstream Vera Sans Mono", shellFontFiles.bitstreamVeraSansMono, "truetype"),
-].join("\n")
+export const shellFontFaceSpecs: readonly ShellFontFaceSpec[] = [
+  { family: "Instrument Sans", file: shellFontFiles.instrumentSansLatinExtended, mime: "font/woff2", format: "woff2", weight: 400, unicodeRange: latinExtended },
+  { family: "Instrument Sans", file: shellFontFiles.instrumentSansLatin, mime: "font/woff2", format: "woff2", weight: 400, unicodeRange: latin },
+  { family: "Bitstream Vera Sans", file: shellFontFiles.bitstreamVeraSans, mime: "font/ttf", format: "truetype", weight: 400 },
+  { family: "Bitstream Vera Sans", file: shellFontFiles.bitstreamVeraSansBold, mime: "font/ttf", format: "truetype", weight: 700 },
+  { family: "Bitstream Vera Sans Mono", file: shellFontFiles.bitstreamVeraSansMono, mime: "font/ttf", format: "truetype", weight: 400 },
+]
+
+export const shellFontFaces = shellFontFaceSpecs
+  .map(spec =>
+    `@font-face { font-family: "${spec.family}"; src: url("${shellFontBase}${spec.file}") format("${spec.format}"); font-style: normal; font-weight: ${spec.weight}; font-display: swap;${spec.unicodeRange ? ` unicode-range: ${spec.unicodeRange};` : ""} }`,
+  )
+  .join("\n")
 
 /**
  * Fetches the faces a Room's first paint draws in (the shell's Latin text, the agent pane's regular, bold and code) while the
@@ -38,7 +50,7 @@ export const shellFontFaces = [
  */
 export function preloadShellFonts(document: Document): void {
   for (const file of [shellFontFiles.instrumentSansLatin, shellFontFiles.bitstreamVeraSans, shellFontFiles.bitstreamVeraSansBold, shellFontFiles.bitstreamVeraSansMono]) {
-    const href = `${fontBase}${file}`
+    const href = `${shellFontBase}${file}`
     if (document.head.querySelector(`link[rel="preload"][href="${href}"]`)) continue
     const link = document.createElement("link")
     link.setAttribute("rel", "preload")

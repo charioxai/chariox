@@ -41,6 +41,9 @@ impl KernelRuntimeState {
         let Some(condition) = self.durable_state_store().take_writer_condition_change() else {
             return;
         };
+        if condition == DurableWriterCondition::StorageFull {
+            self.observe_storage_space(crate::runtime::person_inbox::low_space::StorageSpace::Full);
+        }
         for session_id in sessions {
             let recipients = attachments.list_session_attachment_ids(&session_id);
             if condition != DurableWriterCondition::Stopped {
@@ -89,17 +92,67 @@ impl KernelRuntimeOwnedState {
         recipient_attachment_ids: Vec<String>,
         message: impl Into<String>,
     ) {
+        self.record_notice_with_kind(
+            session_id,
+            provider_run_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Status,
+            message,
+        );
+    }
+
+    pub fn record_internal_notice(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        message: impl Into<String>,
+    ) {
+        self.record_notice_with_kind(
+            session_id,
+            provider_run_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Internal,
+            message,
+        );
+    }
+
+    pub fn record_error_notice(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        message: impl Into<String>,
+    ) {
+        self.record_notice_with_kind(
+            session_id,
+            provider_run_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Error,
+            message,
+        );
+    }
+
+    pub fn record_notice_with_kind(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        notice_kind: crate::history::RuntimeNoticeKind,
+        message: impl Into<String>,
+    ) {
         let agent_id = provider_run_id.and_then(|run_id| {
             self.provider_store
                 .get_run(run_id)
                 .ok()
                 .and_then(|run| run.agent_instance_id().map(str::to_string))
         });
-        self.record_notice_for_agent(
+        self.record_notice_for_agent_with_kind(
             session_id,
             provider_run_id,
             agent_id.as_deref(),
             recipient_attachment_ids,
+            notice_kind,
             message,
         );
     }
@@ -112,24 +165,66 @@ impl KernelRuntimeOwnedState {
         recipient_attachment_ids: Vec<String>,
         message: impl Into<String>,
     ) {
-        self.record_notice_entry(
-            SessionHistoryEntry::notice(session_id, provider_run_id, agent_id, message),
+        self.record_notice_for_agent_with_kind(
+            session_id,
+            provider_run_id,
+            agent_id,
             recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Status,
+            message,
         );
     }
 
-    /// Row 2144: the first start with tools or plugins of the person's own takes minutes.
-    pub fn tell_opencode_is_being_prepared(&self, run: &crate::provider::RuntimeProviderRun) {
-        if crate::provider::opencode_install_pending(run) {
-            self.record_notice_for_agent(
-                run.session_id(),
-                Some(run.id()),
-                run.agent_instance_id(),
-                self.attachment_store
-                    .list_session_attachment_ids(run.session_id()),
-                "OpenCode is being prepared: it installs what your own OpenCode tools and plugins need. This happens once and can take a few minutes; then the agent goes on by itself.",
-            );
-        }
+    pub fn record_internal_notice_for_agent(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        agent_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        message: impl Into<String>,
+    ) {
+        self.record_notice_for_agent_with_kind(
+            session_id,
+            provider_run_id,
+            agent_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Internal,
+            message,
+        );
+    }
+
+    pub fn record_error_notice_for_agent(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        agent_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        message: impl Into<String>,
+    ) {
+        self.record_notice_for_agent_with_kind(
+            session_id,
+            provider_run_id,
+            agent_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Error,
+            message,
+        );
+    }
+
+    pub fn record_notice_for_agent_with_kind(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        agent_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        notice_kind: crate::history::RuntimeNoticeKind,
+        message: impl Into<String>,
+    ) {
+        self.record_notice_entry(
+            SessionHistoryEntry::notice(session_id, provider_run_id, agent_id, message)
+                .with_notice_kind(notice_kind),
+            recipient_attachment_ids,
+        );
     }
 
     pub fn record_notice_entry(
@@ -181,11 +276,14 @@ impl KernelRuntimeOwnedState {
         } else {
             self.append_operational_history_entry(&entry, turn_prompt_id, None, None);
         }
-        self.terminal_stream.record_notice(
+        self.terminal_stream.record_notice_with_kind(
             session_id,
             provider_run_id,
             agent_id,
             recipient_attachment_ids,
+            entry
+                .notice_kind
+                .unwrap_or(crate::history::RuntimeNoticeKind::Status),
             message.clone(),
         );
         self.notify_metaagent_trace_activity(session_id, agent_id);

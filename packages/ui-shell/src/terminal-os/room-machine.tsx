@@ -3,6 +3,7 @@
 // The machine a Room agent, and so a Room terminal, runs on: the prototype's route chip.
 import { memo } from "react"
 import type { AgentSummary } from "@chariox/terminal-domain"
+import { MachineName } from "./machine-name.js"
 
 export type RoomMachine = { readonly kind: "slice" | "kernel"; readonly name: string; readonly reachable: boolean }
 
@@ -14,5 +15,5 @@ export function agentMachine(place: AgentSummary | undefined, remote: { readonly
 
 export const RoomRoute = memo(function RoomRoute({ machine }: { readonly machine: RoomMachine }) {
   const state = machine.reachable ? "reachable" : "unreachable"
-  return <span className="room-agent-route"><span className={`kernel-status-dot ${state}`} role="img" aria-label={`${machine.kind === "slice" ? "Slice" : "Machine"} ${machine.name} ${state}`} /><span>{machine.name}</span><small>· {machine.kind === "slice" ? "Slice" : "Remote"}</small></span>
+  return <span className="room-agent-route"><span className={`kernel-status-dot ${state}`} role="img" aria-label={`${machine.kind === "slice" ? "Slice" : "Machine"} ${machine.name} ${state}`} /><MachineName name={machine.name} /><small>· {machine.kind === "slice" ? "Slice" : "Remote"}</small></span>
 })

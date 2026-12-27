@@ -2,12 +2,15 @@
 //! UPower's display device is the one battery the shell shows, combined from every battery the
 //! machine has. Battery saving is Chariox's own (`battery_saving`).
 use super::signals::{Place, Watched};
-use super::{log_warn, properties, refusals, timed_out};
+use super::{absent, log_warn, properties, refusals, running, timed_out};
 use crate::error::DaemonError;
-use crate::local::{BatteryState, BatteryWarning, NotChargingReason, PowerState};
+use crate::local::{
+    BatteryState, BatteryWarning, DeviceAvailability, NotChargingReason, PowerState,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use zbus::fdo::DBusProxy;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
 use zbus::Connection;
 
@@ -18,6 +21,20 @@ const DEVICE: &str = "org.freedesktop.UPower.Device";
 // UpDeviceKind: what the display device stands for.
 const KIND_BATTERY: u32 = 2;
 const KIND_UPS: u32 = 3;
+const NO_BATTERY_REASON: &str =
+    "This machine has no battery, which is normal for a desktop or a server. It runs on external power.";
+
+fn has_battery(props: &HashMap<String, OwnedValue>) -> bool {
+    let present = props
+        .get("IsPresent")
+        .and_then(|value| value.downcast_ref::<bool>().ok())
+        .unwrap_or(false);
+    let kind = props
+        .get("Type")
+        .and_then(|value| value.downcast_ref::<u32>().ok())
+        .unwrap_or(0);
+    present && matches!(kind, KIND_BATTERY | KIND_UPS)
+}
 
 /// UpDeviceState. A battery waiting to charge or to discharge is on external power and holds its
 /// charge, as when a charge limit is reached.
@@ -210,6 +227,43 @@ pub const WATCHED: Watched = Watched {
     object_manager: None,
 };
 
+/// What changes whether this machine has a battery at all (row 1827): UPower starting or
+/// stopping, or the display device's presence or kind changing (e.g., removable battery or UPS).
+pub const PRESENCE: Watched = Watched {
+    service: super::POWER,
+    objects: Place::At(DISPLAY_DEVICE),
+    properties: &[(DEVICE, &["IsPresent", "Type"])],
+    levels: &[],
+    signals: &[],
+    object_manager: None,
+};
+
+/// Whether this machine has a battery through UPower. Checking only that `org.freedesktop.UPower`
+/// owns a bus name is not enough: desktops and VMs routinely run `upowerd` with no battery
+/// (`IsPresent = false`), which would otherwise advertise `DeviceArea::Power` and leave
+/// Settings -> Battery stuck loading forever.
+pub async fn availability(bus: &Result<DBusProxy<'static>, String>) -> DeviceAvailability {
+    match running(bus, super::POWER).await {
+        DeviceAvailability::Available { .. } => {
+            let Ok(proxy) = bus else {
+                return absent("This machine has no D-Bus system bus.");
+            };
+            match Power::new(proxy.inner().connection(), Path::new(""))
+                .read(DISPLAY_DEVICE, DEVICE)
+                .await
+            {
+                Ok(battery) if has_battery(&battery) => DeviceAvailability::Available {
+                    service: "UPower".into(),
+                },
+                Ok(_) => absent(NO_BATTERY_REASON),
+                Err(DaemonError::MachineRequest { message, .. }) => absent(message),
+                Err(error) => absent(error.to_string()),
+            }
+        }
+        missing => missing,
+    }
+}
+
 /// What the battery panel shows: the charge, whether it charges, its warning, and whether a
 /// charger is plugged in.
 pub const PANEL: &[Watched] = &[
@@ -275,22 +329,15 @@ impl<'a> Power<'a> {
 
     pub async fn status(&self) -> Result<PowerState, DaemonError> {
         let battery = self.read(DISPLAY_DEVICE, DEVICE).await?;
+        if !has_battery(&battery) {
+            return Err(failure("power_no_battery", NO_BATTERY_REASON));
+        }
         let number = |name: &str| {
             battery
                 .get(name)
                 .and_then(|value| value.downcast_ref::<u32>().ok())
                 .unwrap_or(0)
         };
-        let present = battery
-            .get("IsPresent")
-            .and_then(|value| value.downcast_ref::<bool>().ok())
-            .unwrap_or(false);
-        if !present || !matches!(number("Type"), KIND_BATTERY | KIND_UPS) {
-            return Err(failure(
-                "power_no_battery",
-                "This machine has no battery, which is normal for a desktop or a server. It runs on external power.",
-            ));
-        }
         // UPower tells a time only while it can estimate one; zero stands for not known.
         let seconds = |name: &str| {
             battery

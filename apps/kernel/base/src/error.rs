@@ -795,8 +795,35 @@ fn leaves_the_peer_unknown(code: &str) -> bool {
     matches!(
         code,
         "target_disconnected"
+            | chariox_relay::protocol::REPLY_BACKPRESSURE_CODE
             | PEER_ANSWER_DROPPED_CODE
             | PEER_DIRECT_DISCONNECTED_CODE
             | PEER_DIRECT_AMBIGUOUS_CODE
     )
+}
+
+#[cfg(test)]
+mod peer_delivery_error_tests {
+    use super::DaemonError;
+
+    #[test]
+    fn row2125_reply_backpressure_leaves_the_peer_unknown_unlike_target_backpressure() {
+        let on_the_way_back = DaemonError::RelayTransport {
+            operation: "read relay peer response",
+            code: chariox_relay::protocol::REPLY_BACKPRESSURE_CODE.into(),
+            message: "the relay queue carrying the peer reply is full".into(),
+            retryable: true,
+        };
+        assert!(on_the_way_back.is_peer_answer_lost());
+        assert!(!on_the_way_back.is_answered_peer_refusal());
+
+        let on_the_way_there = DaemonError::RelayTransport {
+            operation: "read relay peer response",
+            code: chariox_relay::protocol::TARGET_BACKPRESSURE_CODE.into(),
+            message: "target daemon relay queue is full".into(),
+            retryable: true,
+        };
+        assert!(!on_the_way_there.is_peer_answer_lost());
+        assert!(on_the_way_there.is_answered_peer_refusal());
+    }
 }

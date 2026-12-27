@@ -32,7 +32,8 @@ pub fn is_goal_continuation_turn(task: &AgentTaskExecution, prompt_id: &str) -> 
         || ledger::goals::is_check(task, prompt_id)
         || ledger::goals::is_completion_check_prompt_id(prompt_id)
         || task.pending_prompt_id.as_deref().is_some_and(|pending| {
-            ledger::goals::is_check(task, pending)
+            pending != prompt_id
+                || ledger::goals::is_check(task, pending)
                 || ledger::goals::is_completion_check_prompt_id(pending)
         })
     {
@@ -814,8 +815,53 @@ impl KernelRuntimeState {
             }
         } else if action == "cancel" {
             Box::pin(self.cancel_agent_task_resources(&next)).await?;
-        } else if action == "pause" || action == "edit" {
+        } else if action == "pause" {
             self.stop_goal_turn(&task).await?;
+        } else if action == "edit" {
+            if next.state == ExecutionState::Working && next.pending_prompt_id.is_some() {
+                let continued = async {
+                    self.stop_goal_turn(&task).await?;
+                    let agent = self.owned.agent_store.get_agent(&next.agent_id)?;
+                    let attachment = self.ensure_agent_message_attachment(&next.room_id, &agent)?;
+                    Box::pin(
+                        self.dispatch_task_continuation_with_context(
+                            &next,
+                            &attachment,
+                            self.owned
+                                .goal_continuation_context(&next)?
+                                .unwrap_or_default(),
+                            None,
+                        ),
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = continued {
+                    // A failed stop or dispatch cannot leave an edited running goal claiming to run
+                    // without an executor. Clear the pending continuation and block cleanly.
+                    let pending = next
+                        .pending_prompt_id
+                        .clone()
+                        .unwrap_or_else(|| next.prompt_id.clone());
+                    let _ = self.owned.durable_state_store.agent_lifecycle(
+                        Operation::EndFailedTurn {
+                            task: next.task_id.clone(),
+                            prompt: pending,
+                            reason: format!(
+                                "Goal edit could not start the updated objective: {}. Resume when the provider is ready.",
+                                crate::secret_redaction::redact_secrets(&error.to_string())
+                            ),
+                        },
+                    );
+                    self.owned.session_snapshot(session.id())?;
+                    self.owned
+                        .terminal_stream
+                        .notify_terminal_projection_change(session.id());
+                    return Err(error);
+                }
+            } else {
+                self.stop_goal_turn(&task).await?;
+            }
         }
         let effects_completed = std::time::Instant::now();
         let snapshot = self.owned.session_snapshot(session.id())?;
@@ -862,7 +908,11 @@ impl KernelRuntimeState {
             .owned
             .prompt_state_owner
             .active_prompt_for_agent(&session, &task.agent_id)
-            .filter(|p| p.id() == task.prompt_id || Some(p.id()) == check)
+            .filter(|p| {
+                p.id() == task.prompt_id
+                    || Some(p.id()) == task.pending_prompt_id.as_deref()
+                    || Some(p.id()) == check
+            })
         else {
             return Ok(());
         };
@@ -885,14 +935,23 @@ impl KernelRuntimeState {
             if let Some(dispatch) = cancellation.dispatch {
                 self.spawn_prompt_abort(dispatch, self.provider_runtime_lanes.clone());
             }
-        } else if let Some(cancellation) = self.owned.cancel_local_prompt_if_matches(
-            &task.room_id,
-            &task.agent_id,
-            prompt.source_attachment_id(),
-            Some(prompt.id()),
-        )? {
-            if let Some(dispatch) = cancellation.dispatch {
-                self.spawn_prompt_abort(dispatch, self.provider_runtime_lanes.clone());
+        } else {
+            let local = match self.owned.cancel_local_prompt_if_matches(
+                &task.room_id,
+                &task.agent_id,
+                prompt.source_attachment_id(),
+                Some(prompt.id()),
+            ) {
+                // It ended by itself meanwhile.
+                Err(
+                    DaemonError::NoActivePrompt { .. } | DaemonError::NoActiveProviderRun { .. },
+                ) => return Ok(()),
+                local => local?,
+            };
+            if let Some(cancellation) = local {
+                if let Some(dispatch) = cancellation.dispatch {
+                    self.spawn_prompt_abort(dispatch, self.provider_runtime_lanes.clone());
+                }
             }
         }
         Ok(())
@@ -1321,5 +1380,63 @@ mod tests {
             assert!(parse_goal_prompt(text).is_err());
         }
         assert!(parse_goal_prompt("/goalpost work").unwrap().is_none());
+    }
+
+    #[test]
+    fn is_goal_continuation_turn_rejects_superseded_turn_when_edit_pending() {
+        let mut task = AgentTaskExecution {
+            unblock: None,
+            task_id: "p".into(),
+            room_id: "room".into(),
+            agent_id: "agent".into(),
+            owner_user_id: "owner".into(),
+            prompt_id: "p".into(),
+            pending_prompt_id: Some("goal-continue-p-1".into()),
+            provider_run_id: Some("run".into()),
+            state: ExecutionState::Working,
+            revision: 3,
+            blocked_revision: 0,
+            correction_used: false,
+            owner_action: None,
+            question_reply: None,
+            reason: "Owner edited objective; continuing with the updated objective".into(),
+            wait: None,
+            obligations: vec![],
+            goal: Some(ledger::goals::AgentGoal {
+                schema_version: 1,
+                id: "goal:p".into(),
+                owner_user_id: "owner".into(),
+                room_id: "room".into(),
+                agent_id: "agent".into(),
+                objective: "Updated".into(),
+                original_prompt_id: "p".into(),
+                legacy_run_id: None,
+                objective_revision: 2,
+                created_at_ms: 1,
+                active_elapsed_ms: 0,
+                waiting_elapsed_ms: 0,
+                state_since_ms: 1,
+                check_in_minutes: 10,
+                next_check_in_ms: None,
+                paused: false,
+                continuation_sequence: 1,
+                check_count: 0,
+                evaluation: None,
+                final_answer: None,
+                evidence: vec![],
+            }),
+            for_a_guest: false,
+            last_progress_at_ms: 1,
+        };
+        assert!(
+            !is_goal_continuation_turn(&task, "p"),
+            "old superseded turn must not schedule a retry over the edited continuation"
+        );
+        assert!(
+            is_goal_continuation_turn(&task, "goal-continue-p-1"),
+            "the edited continuation itself remains eligible for transient retry"
+        );
+        task.pending_prompt_id = None;
+        assert!(is_goal_continuation_turn(&task, "p"));
     }
 }

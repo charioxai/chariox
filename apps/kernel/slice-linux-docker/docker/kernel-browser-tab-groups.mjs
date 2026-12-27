@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import {NativeTabState,nativeWindowChangedBinding,nativeBoundsPayload} from "./kernel-browser-native-tab-state.mjs";
 // MP-08/MP-11 (Miguel 2026-10-14 19:54Z): a built-in component extension of the
 // kernel's own Chromium groups each agent's Tabs in the native tab strip under the
@@ -12,6 +14,7 @@ import { setTimeout as delay } from "node:timers/promises";
 // The id is derived from this public key (no private key exists for it).
 const key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwYnjYNb6F8Ak7OPn0a85KRhnnRvl5QsdWIl3tFtHPubMMulPEXLM8cmUT8vgE3lmHYkwpPAowsy9nSQJIvGg72eSsOQDqcieYRlY6mrrHOQq8SGfdYN5R/a5iEzOivE4q9GaM/dIQ11NYMs2X45oL172k2rvsZ0QqbC/oEMhWAwFrHidbB3yx/O7txxTz6Ds0/o97sSGHGvdsM1dtLN0nvOJkYbX6PFEADq3wP/eQzfiPsda6rH4whZejgrFDyuOXMv7dfjHFLWseuVG7XCPMB0vBBULhhLrDoTezQAteqBOmsAuRTAhws60ucpF8J1b3vvu/HcZBCwygdTmV/5o3QIDAQAB";
 export const TAB_GROUPS_EXTENSION_ID = "ecideajikgeiboaphimcgeahicjgcfea";
+export const TAB_GROUPS_LOAD_TIMEOUT_MS = 12_000;
 export const TAB_AUDIO_BINDING = "__charioxBrowserAudio";
 export const TAB_AUDIO_OFFSCREEN_PATH = "/offscreen.html";
 const manifest = { manifest_version: 3, name: "Chariox tab groups", version: "1", key, permissions: ["tabs", "tabGroups", "debugger", "favicon", "tabCapture", "offscreen"], background: { service_worker: "sw.js" } };
@@ -224,6 +227,11 @@ globalThis.charioxTabs = {
     }
     return { codec: "opus", sample_rate_hz: 48000, channels: 2, frame_duration_us: 20000 };
   },
+  async setAudioSpeaker(target, speaker) {
+    if (!audioCaptures.has(target)) return false;
+    try { audioPort?.postMessage({ op: "speaker", target, speaker: speaker !== false }); } catch {}
+    return true;
+  },
   async stopAudioCapture(target) {
     audioCaptures.delete(target);
     try { audioPort?.postMessage({ op: "stop", target }); } catch {}
@@ -391,16 +399,22 @@ function frameHasSignal(audioData) {
 }
 
 function stopTarget(target) {
-  const cleanup = active.get(target);
-  if (!cleanup) return;
+  const entry = active.get(target);
+  if (!entry) return;
   active.delete(target);
-  cleanup();
+  entry.stop();
 }
 
 port.onMessage.addListener(async msg => {
   if (!msg || typeof msg !== "object") return;
   if (msg.op === "stop") {
     stopTarget(msg.target);
+    return;
+  }
+  if (msg.op === "speaker") {
+    if (typeof msg.target === "string") {
+      active.get(msg.target)?.setSpeaker?.(msg.speaker !== false);
+    }
     return;
   }
   if (msg.op !== "start" || typeof msg.target !== "string" || typeof msg.streamId !== "string") return;
@@ -414,23 +428,44 @@ port.onMessage.addListener(async msg => {
   let reader = null;
   let localPlaybackCtx = null;
   let localPlaybackSource = null;
+  let desiredSpeaker = msg.speaker !== false;
   let stopped = false;
+  const closeLocalPlayback = () => {
+    try { localPlaybackSource?.disconnect?.(); } catch {}
+    try { localPlaybackCtx?.close?.()?.catch?.(() => {}); } catch {}
+    localPlaybackSource = null;
+    localPlaybackCtx = null;
+  };
+  const applyLocalPlayback = enabled => {
+    desiredSpeaker = enabled !== false;
+    if (stopped || !stream) return;
+    if (!desiredSpeaker) {
+      closeLocalPlayback();
+      return;
+    }
+    if (localPlaybackCtx || typeof AudioContext === "undefined") return;
+    try {
+      localPlaybackCtx = new AudioContext();
+      localPlaybackSource = localPlaybackCtx.createMediaStreamSource(stream);
+      localPlaybackSource.connect(localPlaybackCtx.destination);
+      localPlaybackCtx.resume?.()?.catch?.(() => {});
+    } catch {
+      closeLocalPlayback();
+    }
+  };
   const finish = (notifyReason) => {
     if (stopped) return;
     stopped = true;
     active.delete(target);
     try { reader?.cancel?.()?.catch?.(() => {}); } catch {}
     try { if (encoder && encoder.state !== "closed") encoder.close(); } catch {}
-    try { localPlaybackSource?.disconnect?.(); } catch {}
-    try { localPlaybackCtx?.close?.()?.catch?.(() => {}); } catch {}
-    localPlaybackSource = null;
-    localPlaybackCtx = null;
+    closeLocalPlayback();
     try { stream?.getTracks?.().forEach(track => track.stop()); } catch {}
     if (notifyReason) {
       try { port.postMessage({ op: "ended", target, reason: notifyReason }); } catch {}
     }
   };
-  active.set(target, () => finish(null));
+  active.set(target, { stop: () => finish(null), setSpeaker: applyLocalPlayback });
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: msg.streamId } },
@@ -513,21 +548,9 @@ port.onMessage.addListener(async msg => {
       return true;
     };
     // tabCapture mutes the tab's default host output; route it back to AudioContext.destination
-    // so same-computer viewers keep hearing local_audio during simultaneous remote capture. Row 1764: an App's
-    // sound that a screen elsewhere hears stays off this machine's speaker.
-    if (msg.speaker !== false && typeof AudioContext !== "undefined") {
-      try {
-        localPlaybackCtx = new AudioContext();
-        localPlaybackSource = localPlaybackCtx.createMediaStreamSource(stream);
-        localPlaybackSource.connect(localPlaybackCtx.destination);
-        localPlaybackCtx.resume?.()?.catch?.(() => {});
-      } catch {
-        try { localPlaybackSource?.disconnect?.(); } catch {}
-        try { localPlaybackCtx?.close?.()?.catch?.(() => {}); } catch {}
-        localPlaybackSource = null;
-        localPlaybackCtx = null;
-      }
-    }
+    // only while a same-computer viewer watches this tab (Row 2272). Row 1764: an App's sound
+    // that a screen elsewhere hears stays off this machine's speaker.
+    applyLocalPlayback(desiredSpeaker);
     reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
     let silentCount = TRAILING_SILENT_FRAMES;
     while (!stopped) {
@@ -587,7 +610,7 @@ const colorOf = label => colors[[...label].reduce((sum, c) => (sum * 31 + c.code
 
 export class ChromeTabGroups {
   constructor(connection, onChange, onAudioEvent = null) {
-    this.connection = connection; this.session = null; this.signature = "[]"; this.syncEpoch = 0; this.agentOpeners = new Map();
+    this.connection = connection; this.session = null; this.everAttached = false; this.signature = "[]"; this.syncEpoch = 0; this.agentOpeners = new Map();
     this.closeAbort = new AbortController();
     this.onAudioEvent = onAudioEvent;
     this.audioOff = typeof onAudioEvent === "function" && typeof connection.subscribe === "function"
@@ -600,8 +623,10 @@ export class ChromeTabGroups {
       : null;
     this.nativeState=new NativeTabState(connection,()=>{this.session=null;},onChange);
   }
-  async load(directory) {
-    const { id } = await this.connection.send("Extensions.loadUnpacked", { path: directory });
+  async load(directory, { timeoutMs = TAB_GROUPS_LOAD_TIMEOUT_MS } = {}) {
+    // Row 2016: cold Chromium on a slow disk can take >5s to unpack and register the
+    // component extension; pass a startup-sized CDP timeout instead of the 5s pipe default.
+    const { id } = await this.connection.send("Extensions.loadUnpacked", { path: directory }, undefined, { timeoutMs });
     if (id !== TAB_GROUPS_EXTENSION_ID) throw new Error("MP-11: unexpected kernel tab-groups extension id");
     this.directory = directory;
   }
@@ -622,12 +647,14 @@ export class ChromeTabGroups {
     if(this.session)return this.session;
     return this.connecting??=(async()=>{
       // Removal/disablement never revives a cached native owner snapshot.
-      let worker=await this.worker(10);
+      // Row 2016: on a cold slow-disk launch wait longer before concluding the worker is missing
+      // so we do not needlessly uninstall and reload an extension whose service worker is still starting.
+      let worker=await this.worker(this.directory&&!this.everAttached?30:10);
       if(this.nativeState.closed)throw Error('MP-11: native state observer closed');
       if(!worker&&this.directory){
         await this.connection.send("Extensions.uninstall",{id:TAB_GROUPS_EXTENSION_ID}).catch(()=>{});
         if(this.nativeState.closed)throw Error('MP-11: native state observer closed');
-        await this.load(this.directory);this.signature="[]";worker=await this.worker(40);
+        await this.load(this.directory);this.signature="[]";worker=await this.worker(60);
       }
       if(this.nativeState.closed)throw Error('MP-11: native state observer closed');
       if(!worker)throw Error("MP-11: kernel tab-groups extension unavailable");
@@ -646,7 +673,7 @@ export class ChromeTabGroups {
         if(result?.value===true){
           if(this.keepaliveTarget)await this.connection.send("Runtime.evaluate",{expression:`charioxTabs.keepalive(${JSON.stringify(this.keepaliveTarget)})`,awaitPromise:true},sessionId);
           if(this.nativeState.closed)throw Error('MP-11: native state observer closed');
-          this.session=sessionId;return sessionId;
+          this.session=sessionId;this.everAttached=true;return sessionId;
         }
         this.nativeState.detach();this.signature="[]";
         if(attempt)throw Error("MP-11: kernel tab-groups extension unavailable");
@@ -699,6 +726,7 @@ export class ChromeTabGroups {
   mutedTargets(){return this.evaluate("charioxTabs.mutedTargets()");}
   audibleTargets(){return this.evaluate("charioxTabs.audibleTargets()");}
   startAudioCapture(target,speaker=true){return this.evaluate(`charioxTabs.startAudioCapture(${JSON.stringify(target)},${speaker!==false})`);}
+  setAudioSpeaker(target,speaker){return this.evaluate(`charioxTabs.setAudioSpeaker(${JSON.stringify(target)},${speaker!==false})`);}
   stopAudioCapture(target){return this.evaluate(`charioxTabs.stopAudioCapture(${JSON.stringify(target)})`);}
   stopAllAudioCaptures(){return this.evaluate("charioxTabs.stopAllAudioCaptures()");}
   keepalive(target){this.keepaliveTarget=target;return this.evaluate(`charioxTabs.keepalive(${JSON.stringify(target)})`);}

@@ -36,28 +36,98 @@ const WHISPER_SILENCE_PEAK_THRESHOLD: f32 = 0.01; // -40.0 dBFS
 const PRE_AGC_SILENCE_RMS_THRESHOLD: f32 = 0.003_162; // -50.0 dBFS
 const PRE_AGC_SILENCE_PEAK_THRESHOLD: f32 = 0.005_012; // -46.0 dBFS
 const WHISPER_FRAME_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ as usize / 50; // 20 ms
+/// Minimum Whisper encoder context (192 × 20 ms = 3.84 s) so very short clips keep clean acoustic context.
+const WHISPER_MIN_AUDIO_CTX: i32 = 192;
+/// Trailing silence margin added beyond trimmed speech (96 × 20 ms = 1.92 s) before rounding up.
+const WHISPER_AUDIO_CTX_MARGIN_FRAMES: usize = 96;
+/// Alignment quantum for dynamic Whisper encoder context (64 × 20 ms = 1.28 s).
+const WHISPER_AUDIO_CTX_QUANTUM: i32 = 64;
+/// Language detection only needs up to 5.12 s (256 × 20 ms) of speech from the first spoken word.
+const WHISPER_LID_MAX_AUDIO_CTX: i32 = 256;
+/// Minimal 100 ms silence slice used to prime `state->exp_n_audio_ctx` in `whisper_full_with_state`
+/// before `lang_detect` without running an encoder pass (`duration_ms = 100` hits `seek + delta_min >= seek_end`).
+const WHISPER_PRIME_SILENCE_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ as usize / 10;
+
+fn is_whisper_speech_frame(frame: &[f32]) -> bool {
+    if frame.is_empty() {
+        return false;
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f32;
+    for &sample in frame {
+        let abs = sample.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum_sq += f64::from(sample) * f64::from(sample);
+    }
+    let rms = (sum_sq / frame.len() as f64).sqrt() as f32;
+    rms >= WHISPER_SILENCE_RMS_THRESHOLD || peak >= WHISPER_SILENCE_PEAK_THRESHOLD
+}
+
+/// Trims excess leading and trailing silence from 16 kHz mono samples while retaining
+/// `WHISPER_PAD_SAMPLES` (250 ms) of acoustic margin on each side. Returns `None` if no 20 ms
+/// frame exceeds the local silence floor.
+pub fn trim_whisper_silence(samples: &[f32]) -> Option<&[f32]> {
+    if samples.is_empty() {
+        return None;
+    }
+    let first = samples
+        .chunks(WHISPER_FRAME_SAMPLES)
+        .position(is_whisper_speech_frame)?;
+    let last = samples
+        .chunks(WHISPER_FRAME_SAMPLES)
+        .rposition(is_whisper_speech_frame)?;
+    let start = (first * WHISPER_FRAME_SAMPLES).saturating_sub(super::audio::WHISPER_PAD_SAMPLES);
+    let end = ((last + 1) * WHISPER_FRAME_SAMPLES)
+        .saturating_add(super::audio::WHISPER_PAD_SAMPLES)
+        .min(samples.len());
+    Some(&samples[start..end])
+}
 
 /// Returns true when at least one 20 ms frame exceeds the local silence floor.
 pub fn has_whisper_speech(samples: &[f32]) -> bool {
-    if samples.is_empty() {
-        return false;
+    trim_whisper_silence(samples).is_some()
+}
+
+/// Row 2556: chooses Whisper's encoder context (`audio_ctx`, in 20 ms frames) for `sample_count`
+/// 16 kHz samples so short and medium utterances encode only their real length plus margin instead
+/// of always running a full 30 s (`1500`-frame) pass. Returns `0` (model default) for recordings
+/// near or above the full 30 s window so multi-chunk seeking stays unchanged.
+pub fn whisper_audio_ctx_for_samples(sample_count: usize, max_audio_ctx: i32) -> i32 {
+    if max_audio_ctx <= 0 || sample_count == 0 {
+        return 0;
     }
-    for frame in samples.chunks(WHISPER_FRAME_SAMPLES) {
-        let mut sum_sq = 0.0_f64;
-        let mut peak = 0.0_f32;
-        for &sample in frame {
-            let abs = sample.abs();
-            if abs > peak {
-                peak = abs;
-            }
-            sum_sq += f64::from(sample) * f64::from(sample);
-        }
-        let rms = (sum_sq / frame.len() as f64).sqrt() as f32;
-        if rms >= WHISPER_SILENCE_RMS_THRESHOLD || peak >= WHISPER_SILENCE_PEAK_THRESHOLD {
-            return true;
-        }
+    let max_frames = max_audio_ctx as usize;
+    let needed = sample_count
+        .div_ceil(WHISPER_FRAME_SAMPLES)
+        .saturating_add(WHISPER_AUDIO_CTX_MARGIN_FRAMES);
+    if needed >= max_frames {
+        return 0;
     }
-    false
+    let quantum = WHISPER_AUDIO_CTX_QUANTUM as usize;
+    let rounded = needed
+        .div_ceil(quantum)
+        .saturating_mul(quantum)
+        .max(WHISPER_MIN_AUDIO_CTX.min(max_audio_ctx) as usize);
+    if rounded >= max_frames {
+        0
+    } else {
+        rounded as i32
+    }
+}
+
+/// Encoder context (`audio_ctx`) used for the language-detection pass: capped at 5.12 s so LID
+/// never pays for a full 30 s encoder pass even on long recordings.
+pub fn whisper_lid_audio_ctx(decode_ctx: i32, max_audio_ctx: i32) -> i32 {
+    if max_audio_ctx <= 0 {
+        return 0;
+    }
+    if decode_ctx > 0 {
+        decode_ctx.min(WHISPER_LID_MAX_AUDIO_CTX).min(max_audio_ctx)
+    } else {
+        WHISPER_LID_MAX_AUDIO_CTX.min(max_audio_ctx)
+    }
 }
 
 /// Checks raw 16 kHz mono s16le PCM against the local silence floor before AGC amplification.
@@ -205,33 +275,58 @@ impl SpeechEngine for WhisperEngine {
         languages: &RecognitionLanguages,
         hints: &[String],
     ) -> Result<Transcription, String> {
-        if !has_whisper_speech(samples) {
+        let Some(trimmed) = trim_whisper_silence(samples) else {
             return Ok(Transcription {
                 text: String::new(),
                 language: languages.label(),
             });
-        }
+        };
         let initial_prompt = super::hints::whisper_initial_prompt(hints);
         let context = self.context(model)?;
         let _held = self.cores.hold_this_thread();
-        let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
-        // Row 2446: guess language at most once over the whole recording (Whisper's encoder always
-        // pads to 30 s, so whole-recording LID costs the same as a short clause while seeing every
-        // spoken word) and decode the full recording in one pass.
-        let language = resolve_whisper_language(languages, |candidates| {
-            let mut lid_state = context
-                .create_state()
-                .map_err(|error| format!("cannot start the speech model: {error}"))?;
-            most_likely(&mut lid_state, samples, candidates, threads)
-        })?;
-        let mut decode_state = context
+        let threads = self
+            .cores
+            .threads()
+            .min(std::thread::available_parallelism().map_or(2, |count| count.get()))
+            .max(1);
+        let max_audio_ctx = context.model_n_audio_ctx();
+        let decode_audio_ctx = whisper_audio_ctx_for_samples(trimmed.len(), max_audio_ctx);
+        let lid_audio_ctx = whisper_lid_audio_ctx(decode_audio_ctx, max_audio_ctx);
+        let mut state = context
             .create_state()
             .map_err(|error| format!("cannot start the speech model: {error}"))?;
+        // Row 2446 / Row 2556: detect language at most once using a bounded encoder window
+        // (<= 5.12 s). In whisper.cpp, `whisper_full_with_state` runs auto LID before applying
+        // `params.audio_ctx`, so running short-context LID here avoids a full 30 s encoder pass on
+        // both `Auto` and `Only(2+)` recordings.
+        let mut language = if context.is_multilingual() {
+            resolve_whisper_language(languages, |candidates| {
+                detect_whisper_language(
+                    &mut state,
+                    trimmed,
+                    Some(candidates),
+                    lid_audio_ctx,
+                    threads,
+                )
+            })?
+        } else {
+            Some("en".to_string())
+        };
+        if language.is_none() && lid_audio_ctx > 0 && context.is_multilingual() {
+            language = Some(detect_whisper_language(
+                &mut state,
+                trimmed,
+                None,
+                lid_audio_ctx,
+                threads,
+            )?);
+        }
         transcribe_whisper_span(
-            &mut decode_state,
-            samples,
+            &mut state,
+            trimmed,
             language.as_deref(),
             threads,
+            decode_audio_ctx,
             initial_prompt.as_deref(),
             hints,
         )
@@ -269,11 +364,19 @@ fn transcribe_whisper_span(
     samples: &[f32],
     language: Option<&str>,
     threads: usize,
+    audio_ctx: i32,
     initial_prompt: Option<&str>,
     hints: &[String],
 ) -> Result<Transcription, String> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_language(language);
+    // Always set `audio_ctx` explicitly (`0` restores the model's full 30 s multi-chunk window
+    // after a short-context language-detection pass on the same `WhisperState`).
+    params.set_audio_ctx(audio_ctx);
+    // When `audio_ctx > 0`, the entire trimmed utterance fits inside one encoder window with margin;
+    // `single_segment` prevents a second wasted encoder pass on trailing silence padding while
+    // keeping multi-chunk timestamp seeking intact for >=28 s (`audio_ctx == 0`) recordings.
+    params.set_single_segment(audio_ctx > 0);
     if let Some(prompt) = initial_prompt {
         params.set_initial_prompt(prompt);
     }
@@ -311,33 +414,114 @@ fn transcribe_whisper_span(
     })
 }
 
-/// The person's language Whisper finds most likely in `samples`, among their languages only.
-fn most_likely(
+/// Sets `state->exp_n_audio_ctx` before calling `lang_detect`: `duration_ms = 100` reaches
+/// `state->exp_n_audio_ctx = params.audio_ctx` inside `whisper_full_with_state` and exits at
+/// `seek + delta_min >= seek_end` without running the encoder.
+fn prime_audio_ctx(state: &mut WhisperState, audio_ctx: i32, threads: usize) -> Result<(), String> {
+    if audio_ctx <= 0 {
+        return Ok(());
+    }
+    let silence = [0.0_f32; WHISPER_PRIME_SILENCE_SAMPLES];
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_language(Some("en"));
+    params.set_duration_ms(100);
+    params.set_audio_ctx(audio_ctx);
+    params.set_n_threads(threads as i32);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    state
+        .full(params, &silence)
+        .map_err(|error| format!("language detection setup failed: {error}"))
+}
+
+/// Detects the spoken language in `samples` using a bounded encoder window (`lid_audio_ctx`),
+/// restricting to `candidates` when provided.
+fn detect_whisper_language(
     state: &mut WhisperState,
     samples: &[f32],
-    candidates: &[String],
+    candidates: Option<&[String]>,
+    lid_audio_ctx: i32,
     threads: usize,
 ) -> Result<String, String> {
+    prime_audio_ctx(state, lid_audio_ctx, threads)?;
+    let lid_samples = if lid_audio_ctx > 0 {
+        let cap = (lid_audio_ctx as usize).saturating_mul(WHISPER_FRAME_SAMPLES);
+        &samples[..samples.len().min(cap)]
+    } else {
+        samples
+    };
     state
-        .pcm_to_mel(samples, threads)
+        .pcm_to_mel(lid_samples, threads)
         .map_err(|error| format!("language detection failed: {error}"))?;
-    let (_, probabilities) = state
+    let (best_lang_id, probabilities) = state
         .lang_detect(0, threads)
         .map_err(|error| format!("language detection failed: {error}"))?;
-    candidates
-        .iter()
-        .max_by(|a, b| {
-            let p = |code: &str| {
-                whisper_rs::get_lang_id(code)
-                    .and_then(|id| probabilities.get(id as usize).copied())
-                    .unwrap_or(0.0)
-            };
-            p(a).total_cmp(&p(b))
-        })
-        .cloned()
-        .ok_or_else(|| "no language to detect among".to_string())
+    match candidates {
+        Some(candidates) => candidates
+            .iter()
+            .max_by(|a, b| {
+                let p = |code: &str| {
+                    whisper_rs::get_lang_id(code)
+                        .and_then(|id| probabilities.get(id as usize).copied())
+                        .unwrap_or(0.0)
+                };
+                p(a).total_cmp(&p(b))
+            })
+            .cloned()
+            .ok_or_else(|| "no language to detect among".to_string()),
+        None => Ok(whisper_rs::get_lang_str(best_lang_id)
+            .unwrap_or("en")
+            .to_string()),
+    }
 }
 
 pub fn is_language_code(code: &str) -> bool {
     whisper_rs::get_lang_id(code).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_2556_audio_ctx_scales_with_real_utterance_length_and_falls_back_near_30s() {
+        let sr = crate::local::DICTATION_SAMPLE_RATE_HZ as usize;
+        assert_eq!(whisper_audio_ctx_for_samples(0, 1500), 0);
+        assert_eq!(whisper_audio_ctx_for_samples(sr, 1500), 192); // 1 s -> 3.84 s ctx
+        assert_eq!(whisper_audio_ctx_for_samples(3 * sr, 1500), 256); // 3 s -> 5.12 s ctx
+        assert_eq!(whisper_audio_ctx_for_samples(5 * sr, 1500), 384); // 5 s -> 7.68 s ctx
+        assert_eq!(whisper_audio_ctx_for_samples(13 * sr, 1500), 768); // 13 s -> 15.36 s ctx
+        assert_eq!(whisper_audio_ctx_for_samples(28 * sr, 1500), 0); // >=28 s -> full 30 s default
+        assert_eq!(whisper_audio_ctx_for_samples(45 * sr, 1500), 0); // >30 s -> full 30 s multi-chunk
+        assert!(
+            whisper_audio_ctx_for_samples(3 * sr, 1500)
+                < whisper_audio_ctx_for_samples(13 * sr, 1500)
+        );
+    }
+
+    #[test]
+    fn row_2556_lid_audio_ctx_caps_at_short_window() {
+        assert_eq!(whisper_lid_audio_ctx(192, 1500), 192);
+        assert_eq!(whisper_lid_audio_ctx(256, 1500), 256);
+        assert_eq!(whisper_lid_audio_ctx(768, 1500), 256);
+        assert_eq!(whisper_lid_audio_ctx(0, 1500), 256);
+    }
+
+    #[test]
+    fn row_2556_trim_whisper_silence_removes_excess_leading_and_trailing_silence() {
+        let sr = crate::local::DICTATION_SAMPLE_RATE_HZ as usize;
+        // 1 s leading silence + 2 s tone + 1.5 s trailing silence (as after endpointer stop).
+        let mut pcm = vec![0.0_f32; sr];
+        pcm.extend((0..(2 * sr)).map(|i| (i as f32 * 0.1).sin() * 0.1));
+        pcm.extend(vec![0.0_f32; sr + sr / 2]);
+        let trimmed = trim_whisper_silence(&pcm).expect("speech must be found");
+        // Kept: 0.25 s pre-pad + 2.0 s speech + 0.25 s post-pad = 2.5 s.
+        assert_eq!(
+            trimmed.len(),
+            2 * sr + 2 * super::super::audio::WHISPER_PAD_SAMPLES
+        );
+        assert!(trim_whisper_silence(&vec![0.0_f32; sr]).is_none());
+    }
 }

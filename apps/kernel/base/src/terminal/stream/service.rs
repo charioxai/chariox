@@ -615,12 +615,32 @@ impl TerminalStreamService {
         recipient_attachment_ids: Vec<String>,
         message: impl Into<String>,
     ) -> RuntimeNoticeRecord {
+        self.record_notice_with_kind(
+            session_id,
+            provider_run_id,
+            agent_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Status,
+            message,
+        )
+    }
+
+    pub fn record_notice_with_kind(
+        &mut self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        agent_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        notice_kind: crate::history::RuntimeNoticeKind,
+        message: impl Into<String>,
+    ) -> RuntimeNoticeRecord {
         let record = RuntimeNoticeRecord {
             session_id: session_id.to_string(),
             provider_run_id: provider_run_id.map(str::to_string),
             agent_id: agent_id.map(str::to_string),
             pending_recipient_attachment_ids: recipient_attachment_ids.clone(),
             recipient_attachment_ids,
+            notice_kind,
             message: message.into(),
         };
 

@@ -94,9 +94,6 @@ pub fn request_session_scope(request: &LocalDaemonRequest) -> Option<SessionMemb
                 ))
             }
         }
-        LocalDaemonRequest::OpenAppView(request) => Some(SessionMembershipScope::SessionId(
-            request.session_id.clone(),
-        )),
         LocalDaemonRequest::SetAppViewPanel(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),
@@ -1208,6 +1205,7 @@ mod tests {
                     custom_reply: None,
                     passkey: None,
                     passkey_remember_minutes: None,
+                    files: None,
                 },
             )),
             Some(SessionMembershipScope::SessionId("session-1".to_string()))

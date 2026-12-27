@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1042: builder-side generator and verifier for Chariox's signed latest-release feed.
 // Never reads or touches private signing keys; produces `latest.json` plus a `request.json`
 // handoff for `scripts/sign-latest-release-feed.mjs` on the owner's Mac.
@@ -7,6 +9,7 @@ import { lstat, mkdir, readFile, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { publicKeyFromHex, SCHEMA as BUNDLE_SCHEMA } from "./release-bundle.mjs"
+import { assertRoomInKernelUpdate } from "./release-limits.mjs"
 
 export const FEED_SCHEMA = "chariox.latest-release.v1"
 export const SIGN_REQUEST_SCHEMA = "chariox.latest-release-sign-request.v1"
@@ -17,8 +20,8 @@ const fail = message => { throw new Error(message) }
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex")
 
 function validateVersion(version) {
-  if (typeof version !== "string" || !/^\d+(?:\.\d+)+$/.test(version)) {
-    fail("release feed version must be dotted numeric (e.g. 0.2.0)")
+  if (typeof version !== "string" || !/^\d+(?:\.\d+)+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)) {
+    fail("release feed version must be dotted numeric with an optional ending (e.g. 0.2.0 or 0.2.0-staging.1)")
   }
 }
 
@@ -83,6 +86,8 @@ export async function buildFeed({ version, publishedAt, releaseBase = DEFAULT_RE
       }
     }
 
+    await assertRoomInKernelUpdate({ archiveBytes: archiveStat.size, manifestBytes: manifestBytes.length, files: manifest.files.length,
+      unpackedBytes: manifest.files.reduce((sum, file) => sum + file.size, manifestBytes.length) })
     const archiveBytes = await readFile(bundle.archivePath)
     const prefix = `v${version}/chariox-${version}-${bundle.platform}`
     platforms[bundle.platform] = {

@@ -146,6 +146,7 @@ fn assert_home_run_identity(native: bool) {
                 settlement_requested: false,
                 active_tools: Default::default(),
                 active_tool_started_at_ms: Default::default(),
+                active_tool_output: Default::default(),
                 active_background_tools: Default::default(),
             },
         );
@@ -177,7 +178,9 @@ fn assert_home_run_identity(native: bool) {
                     merge_key: Some("worker-output".into()),
                     bytes: b"worker answer".to_vec(),
                 }],
-                notices: vec!["worker notice".into()],
+                notices: vec![crate::transport::relay_peer::RelayProjectedNotice::status(
+                    "worker notice",
+                )],
                 completions: if native {
                     vec![]
                 } else {

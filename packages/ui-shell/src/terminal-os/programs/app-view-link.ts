@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// A link the person clicks in a Chariox-signed App opens where Chariox opens its own links: a new tab, or the
+// A link the person clicks in an App opens where Chariox opens its own links: a new tab, or the
 // Chariox browser where this screen is the whole device. The click is the person's word, so no card asks again.
 import { coded } from "../../user-app-views/native-app-view.js"
 

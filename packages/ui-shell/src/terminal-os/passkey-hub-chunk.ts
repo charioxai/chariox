@@ -7,6 +7,7 @@ import type { AppInstallFailure, PasskeyHub, PasskeyHubDeps } from "./passkey-hu
 
 type PasskeyHubModule = { readonly createPasskeyHub: (deps: PasskeyHubDeps) => PasskeyHub }
 type RetainedKernel = { readonly kernelId: KernelId; release: (() => void) | null }
+type ClaimedInstallFailure = { readonly kernelId: KernelId; readonly requestId: string; release: (() => void) | null }
 
 const defaultRetryDelaysMs = [2_000, 4_000, 8_000, 10_000] as const
 const defaultSchedule = (run: () => void, delayMs: number) => {
@@ -23,6 +24,9 @@ export function createDeferredPasskeyHub(
   const state = createStore<PasskeyPopupState>({ entries: [], focus: null })
   const installFailures = createStore<readonly AppInstallFailure[]>([])
   const retained = new Set<RetainedKernel>()
+  const claimedFailures = new Set<ClaimedInstallFailure>()
+  const acknowledgedFailures = new Set<string>()
+  const acknowledgedPairs: Array<{ readonly kernelId: KernelId; readonly requestId: string }> = []
   let inner: PasskeyHub | null = null
   let loading: Promise<PasskeyHub | null> | null = null
   let stopMirrors: (() => void) | null = null
@@ -60,6 +64,15 @@ export function createDeferredPasskeyHub(
       for (const token of [...retained]) {
         if (retained.has(token) && !token.release) token.release = created.retain(token.kernelId)
       }
+      for (const claim of [...claimedFailures]) {
+        if (claimedFailures.has(claim) && !claim.release) {
+          claim.release = created.claimInstallFailure?.(claim.kernelId, claim.requestId) ?? null
+        }
+      }
+      for (const ack of acknowledgedPairs) {
+        created.acknowledgeInstallFailure?.(ack.kernelId, ack.requestId)
+      }
+      acknowledgedPairs.length = 0
       return created
     }, () => {
       loading = null
@@ -82,6 +95,31 @@ export function createDeferredPasskeyHub(
       const link = deps.openLink(kernelId)
       try { return await run(link) } finally { void link.close().catch(() => undefined) }
     },
+    claimInstallFailure(kernelId, requestId) {
+      if (closed) return () => {}
+      const key = `${kernelId}\n${requestId}`
+      installFailures.update(known => known.filter(failure => failure.requestId !== key))
+      if (inner?.claimInstallFailure) return inner.claimInstallFailure(kernelId, requestId)
+      const claim: ClaimedInstallFailure = { kernelId, requestId, release: null }
+      claimedFailures.add(claim)
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        claimedFailures.delete(claim)
+        claim.release?.()
+        claim.release = null
+      }
+    },
+    acknowledgeInstallFailure(kernelId, requestId) {
+      const key = `${kernelId}\n${requestId}`
+      installFailures.update(known => known.filter(failure => failure.requestId !== key))
+      if (inner?.acknowledgeInstallFailure) { inner.acknowledgeInstallFailure(kernelId, requestId); return }
+      if (!acknowledgedFailures.has(key)) {
+        acknowledgedFailures.add(key)
+        acknowledgedPairs.push({ kernelId, requestId })
+      }
+    },
     dismissInstallFailure: requestId => {
       installFailures.update(known => known.filter(failure => failure.requestId !== requestId))
       inner?.dismissInstallFailure(requestId)
@@ -95,6 +133,13 @@ export function createDeferredPasskeyHub(
         token.release = null
       }
       retained.clear()
+      for (const claim of [...claimedFailures]) {
+        claim.release?.()
+        claim.release = null
+      }
+      claimedFailures.clear()
+      acknowledgedFailures.clear()
+      acknowledgedPairs.length = 0
       stopMirrors?.()
       stopMirrors = null
       inner?.close()

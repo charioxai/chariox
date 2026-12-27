@@ -176,6 +176,7 @@ async fn the_owner_gets_one_card_and_approving_it_lets_the_kernel_join() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     assert!(
         !state.interaction_person_only(&answer),

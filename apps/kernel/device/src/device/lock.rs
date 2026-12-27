@@ -46,6 +46,9 @@ struct PersistedLockRecord {
     /// Opt-in "Hey phone" while locked. `None` / `Some(false)` means off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hey_phone_while_locked: Option<bool>,
+    /// The agent chosen for this device's own screen (Home bar, Talk, and power-key double press).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    talk_to: Option<crate::local::LockTalkAgent>,
     #[serde(default)]
     screen_thumbprints: BTreeSet<String>,
 }
@@ -109,6 +112,25 @@ impl LockRuntime {
     }
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TalkStopSource {
+    Button,
+    Power,
+    DarkScreen,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl TalkStopSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Button => "button",
+            Self::Power => "power",
+            Self::DarkScreen => "dark_screen",
+        }
+    }
+}
+
 struct LockInner {
     state_path: PathBuf,
     spoken_turns: super::spoken_turns::SpokenTurns,
@@ -127,9 +149,11 @@ struct LockInner {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk_stop: tokio::sync::watch::Sender<u64>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    talk_stop_event: tokio::sync::watch::Sender<(u64, TalkStopSource)>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk: Mutex<Option<crate::local::LockTalk>>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    talk_to: Mutex<Option<crate::local::LockTalkAgent>>,
+    last_talk_ended_at: Mutex<Option<std::time::Instant>>,
 }
 
 #[derive(Clone)]
@@ -176,9 +200,11 @@ impl LockController {
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk_stop: tokio::sync::watch::channel(0u64).0,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            talk_stop_event: tokio::sync::watch::channel((0u64, TalkStopSource::Button)).0,
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk: Mutex::new(None),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-            talk_to: Mutex::new(None),
+            last_talk_ended_at: Mutex::new(None),
         }))
     }
 
@@ -234,22 +260,134 @@ impl LockController {
         self.0.talk_stop.subscribe()
     }
 
+    /// Fires alongside `talk_stop` with the exact source (`Button`, `Power`, or `DarkScreen`).
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn subscribe_talk_stop_event(&self) -> tokio::sync::watch::Receiver<(u64, TalkStopSource)> {
+        self.0.talk_stop_event.subscribe()
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn record_talk_stop(&self, source: TalkStopSource) {
+        *self
+            .0
+            .last_talk_ended_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+        self.0
+            .talk_stop
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
+        self.0.talk_stop_event.send_modify(|(seq, kind)| {
+            *seq = seq.wrapping_add(1);
+            *kind = source;
+        });
+        crate::logging::info_with_fields(
+            "voice.press_to_talk",
+            "talk stop received",
+            serde_json::json!({ "source": source.as_str() }),
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn clear_talk_press_and_stop(&self, source: TalkStopSource) {
+        self.0.talk_press.send_if_modified(|known| {
+            if known.is_some() {
+                *known = None;
+                true
+            } else {
+                false
+            }
+        });
+        self.record_talk_stop(source);
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn stop_talk_from_power(&self) {
+        self.clear_talk_press_and_stop(TalkStopSource::Power);
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn talk_in_progress(&self) -> bool {
+        self.talk().is_some_and(|talk| {
+            matches!(
+                talk.state,
+                crate::local::LockTalkState::Listening
+                    | crate::local::LockTalkState::Understanding
+                    | crate::local::LockTalkState::Heard
+                    | crate::local::LockTalkState::Thinking
+                    | crate::local::LockTalkState::Answering
+            )
+        })
+    }
+
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn set_talk_press(&self, pressed_ms: Option<u64>) {
-        let mut stopped = false;
+        self.update_talk_press(pressed_ms, false);
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn update_talk_press(&self, pressed_ms: Option<u64>, went_dark: bool) {
+        let mut ended = false;
         self.0.talk_press.send_if_modified(|known| {
             let changed = *known != pressed_ms;
             if known.is_some() && pressed_ms.is_none() {
-                stopped = true;
+                ended = true;
             }
             *known = pressed_ms;
             changed
         });
-        if stopped {
-            self.0
-                .talk_stop
-                .send_modify(|seq| *seq = seq.wrapping_add(1));
+        if !ended && went_dark && pressed_ms.is_none() && self.talk_in_progress() {
+            ended = true;
         }
+        if ended {
+            let source = if went_dark {
+                TalkStopSource::DarkScreen
+            } else {
+                TalkStopSource::Power
+            };
+            self.record_talk_stop(source);
+        }
+    }
+
+    /// Clears a handled or cancelled press without incrementing `talk_stop` and without
+    /// clobbering a newer press that arrived concurrently.
+    /// Clears a handled, ignored, or interrupted Talk press only if it is still the same
+    /// timestamp (never clobbering a newer concurrent press and never emitting a spurious Stop).
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn clear_talk_press_if(&self, pressed_ms: u64) -> bool {
+        let mut cleared = false;
+        self.0.talk_press.send_if_modified(|known| {
+            if *known == Some(pressed_ms) {
+                *known = None;
+                cleared = true;
+                true
+            } else {
+                false
+            }
+        });
+        if cleared {
+            *self
+                .0
+                .last_talk_ended_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+        }
+        cleared
+    }
+
+    /// True while Talk is active, a Talk press is pending, or Talk ended within `grace`.
+    /// Prevents double-press Talk from accidentally locking the screen while letting a later
+    /// short power press lock cleanly once an ignored/interrupted Talk press has been cleared
+    /// and the grace period has elapsed.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn talk_active_or_just_ended(&self, grace: std::time::Duration) -> bool {
+        if self.talk().is_some() || self.0.talk_press.borrow().is_some() {
+            return true;
+        }
+        self.0
+            .last_talk_ended_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|ended_at| ended_at.elapsed() < grace)
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -261,14 +399,9 @@ impl LockController {
             .clone()
     }
 
-    /// The agent on this device's screen when it was used last.
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    /// The agent chosen for this device's own screen (persisted across kernel restarts).
     pub fn talk_to(&self) -> Option<crate::local::LockTalkAgent> {
-        self.0
-            .talk_to
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.lock_runtime().persisted.talk_to.clone()
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -284,8 +417,17 @@ impl LockController {
             .talk
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let ended = known.is_some() && talk.is_none();
         let changed = *known != talk;
         *known = talk;
+        drop(known);
+        if ended {
+            *self
+                .0
+                .last_talk_ended_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+        }
         changed
     }
 
@@ -566,12 +708,7 @@ impl LockController {
                     self.cancel_pin_wait();
                     if !waiting_for_pin {
                         #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-                        {
-                            self.set_talk_press(None);
-                            self.0
-                                .talk_stop
-                                .send_modify(|seq| *seq = seq.wrapping_add(1));
-                        }
+                        self.clear_talk_press_and_stop(TalkStopSource::Button);
                     }
                 } else {
                     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -580,16 +717,19 @@ impl LockController {
                 Ok(self.snapshot())
             }
             LockCommand::TalkTo { agent } => {
-                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-                {
-                    *self
-                        .0
-                        .talk_to
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()) = agent;
+                let changed = {
+                    let mut guard = self.lock_runtime();
+                    if guard.persisted.talk_to == agent {
+                        false
+                    } else {
+                        guard.persisted.talk_to = agent;
+                        true
+                    }
+                };
+                if changed {
+                    self.persist().await?;
+                    self.notify_state_change();
                 }
-                #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
-                let _ = agent;
                 Ok(self.snapshot())
             }
             LockCommand::SetTalkWhileLocked { on } => {
@@ -880,6 +1020,7 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
         cards: Vec::new(),
         sound: None,
         talk: None,
+        talk_to: None,
         talk_while_locked: guard.persisted.talk_while_locked,
         hey_phone_while_locked: guard.persisted.hey_phone_while_locked,
         hey_phone_status: guard.hey_phone_status.clone(),
@@ -1322,7 +1463,14 @@ pub mod linux {
 
     const EV_KEY: u16 = 1;
     const KEY_POWER: u16 = 116;
+    /// `<linux/input.h>`: `_IOW('E', 0xa0, int)` — stamp evdev events on `CLOCK_MONOTONIC`.
+    const EVIOCSCLOCKID: libc::Ioctl = 0x4004_45a0 as libc::Ioctl;
     pub const POWER_SHORT_PRESS_MAX: std::time::Duration = std::time::Duration::from_millis(1500);
+    /// Matches `TALK_SECOND_PRESS_SECS = 0.35` in `kiosk_screen.py` (row 2429).
+    pub const POWER_DOUBLE_PRESS_WINDOW: std::time::Duration =
+        std::time::Duration::from_millis(350);
+    const TALK_END_LOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
+    pub const POWER_KEY_TALK_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PowerKeyEvent {
@@ -1330,9 +1478,22 @@ pub mod linux {
         Release,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PowerKeyOutcome {
+        None,
+        /// A short single press completed on an awake, non-talking screen; lock after
+        /// `POWER_DOUBLE_PRESS_WINDOW` unless a second press cancels it.
+        PendingLock,
+        /// A second press arrived within `POWER_DOUBLE_PRESS_WINDOW`, cancelling any pending lock.
+        DoublePress,
+    }
+
     #[derive(Debug, Default)]
     pub struct PowerKeyTracker {
-        pressed_at: Option<(std::time::Instant, bool)>,
+        pressed_at: Option<(std::time::Duration, bool, bool)>,
+        pending_release_at: Option<std::time::Duration>,
+        suppress_release: bool,
+        origin: Option<std::time::Instant>,
     }
 
     impl PowerKeyTracker {
@@ -1345,16 +1506,68 @@ pub mod linux {
             at: std::time::Instant,
             screen_blanked: bool,
         ) -> bool {
+            self.on_event_with_talk(event, at, screen_blanked, false)
+        }
+
+        /// Same as [`Self::on_event`], also suppressing lock transitions while Talk is active or
+        /// within its post-end grace window.
+        pub fn on_event_with_talk(
+            &mut self,
+            event: PowerKeyEvent,
+            at: std::time::Instant,
+            screen_blanked: bool,
+            talking: bool,
+        ) -> bool {
+            let origin = *self.origin.get_or_insert(at);
+            let elapsed = at.saturating_duration_since(origin);
+            matches!(
+                self.on_power_event(event, elapsed, screen_blanked, talking),
+                PowerKeyOutcome::PendingLock
+            )
+        }
+
+        /// Monotonic-timestamp power-key tracker used by `watch_power_key_device` (row 2429):
+        /// distinguishes single-press lock, double-press talk (cancels pending lock), and
+        /// single-press stop-talk (never locks).
+        pub fn on_power_event(
+            &mut self,
+            event: PowerKeyEvent,
+            at: std::time::Duration,
+            screen_blanked: bool,
+            talking: bool,
+        ) -> PowerKeyOutcome {
             match event {
                 PowerKeyEvent::Press => {
-                    self.pressed_at = Some((at, screen_blanked));
-                    false
+                    if let Some(release_at) = self.pending_release_at.take() {
+                        if at >= release_at
+                            && at.saturating_sub(release_at) <= POWER_DOUBLE_PRESS_WINDOW
+                        {
+                            self.pressed_at = None;
+                            self.suppress_release = true;
+                            return PowerKeyOutcome::DoublePress;
+                        }
+                    }
+                    self.suppress_release = false;
+                    self.pressed_at = Some((at, screen_blanked, talking));
+                    PowerKeyOutcome::None
                 }
                 PowerKeyEvent::Release => {
-                    let Some((down_at, was_blanked)) = self.pressed_at.take() else {
-                        return false;
+                    if self.suppress_release {
+                        self.suppress_release = false;
+                        self.pressed_at = None;
+                        return PowerKeyOutcome::None;
+                    }
+                    let Some((down_at, was_blanked, was_talking)) = self.pressed_at.take() else {
+                        return PowerKeyOutcome::None;
                     };
-                    !was_blanked && at.saturating_duration_since(down_at) < POWER_SHORT_PRESS_MAX
+                    if at.saturating_sub(down_at) >= POWER_SHORT_PRESS_MAX {
+                        return PowerKeyOutcome::None;
+                    }
+                    if was_blanked || was_talking || talking {
+                        return PowerKeyOutcome::None;
+                    }
+                    self.pending_release_at = Some(at);
+                    PowerKeyOutcome::PendingLock
                 }
             }
         }
@@ -1381,6 +1594,13 @@ pub mod linux {
 
     /// Parses one raw Linux `struct input_event` buffer and returns a `KEY_POWER` press or release.
     pub fn parse_input_event_power_key(bytes: &[u8]) -> Option<PowerKeyEvent> {
+        parse_input_event_power_key_with_time(bytes).map(|(ev, _)| ev)
+    }
+
+    /// Parses one raw Linux `struct input_event` buffer into `(event, timestamp)`.
+    pub fn parse_input_event_power_key_with_time(
+        bytes: &[u8],
+    ) -> Option<(PowerKeyEvent, Option<std::time::Duration>)> {
         let timeval_len = std::mem::size_of::<libc::timeval>();
         let event_len = std::mem::size_of::<libc::input_event>();
         if bytes.len() < event_len || timeval_len + 8 > bytes.len() {
@@ -1397,11 +1617,26 @@ pub mod linux {
         if ev_type != EV_KEY || code != KEY_POWER {
             return None;
         }
-        match value {
-            1 => Some(PowerKeyEvent::Press),
-            0 => Some(PowerKeyEvent::Release),
-            _ => None,
+        let event = match value {
+            1 => PowerKeyEvent::Press,
+            0 => PowerKeyEvent::Release,
+            _ => return None,
+        };
+        let mut tv = std::mem::MaybeUninit::<libc::timeval>::uninit();
+        // SAFETY: `bytes.len() >= timeval_len` was checked above and `timeval` is POD.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                tv.as_mut_ptr().cast::<u8>(),
+                timeval_len,
+            );
         }
+        // SAFETY: all bytes of `tv` were just initialized.
+        let tv = unsafe { tv.assume_init() };
+        let timestamp = (tv.tv_sec >= 0 && tv.tv_usec >= 0).then(|| {
+            std::time::Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32).saturating_mul(1000))
+        });
+        Some((event, timestamp))
     }
 
     pub fn discover_power_key_devices_in(
@@ -1485,6 +1720,11 @@ pub mod linux {
                 }
                 Err(_) => return,
             };
+            use std::os::fd::AsRawFd as _;
+            let clock_id: libc::c_int = libc::CLOCK_MONOTONIC;
+            // SAFETY: EVIOCSCLOCKID reads a single `int` clock id and mutates only kernel fd state.
+            let monotonic_clock =
+                unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSCLOCKID, &clock_id) } == 0;
             let Ok(async_fd) = AsyncFd::new(file) else {
                 return;
             };
@@ -1492,35 +1732,87 @@ pub mod linux {
             let mut buf = vec![0u8; event_len];
             let mut filled = 0usize;
             let mut tracker = PowerKeyTracker::default();
+            let fallback_origin = std::time::Instant::now();
+            let mut pending_lock_deadline: Option<tokio::time::Instant> = None;
+            let mut talk_press_rx = controller.subscribe_talk_press();
             loop {
-                let Ok(mut guard) = async_fd.readable().await else {
-                    break;
-                };
-                match guard.try_io(|inner| inner.get_ref().read(&mut buf[filled..])) {
-                    Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => {
-                        filled += n;
-                        if filled == event_len {
-                            filled = 0;
-                            if let Some(ev) = parse_input_event_power_key(&buf) {
-                                let should_lock = tracker.on_event(
-                                    ev,
-                                    std::time::Instant::now(),
-                                    controller.is_screen_blanked(),
-                                );
-                                if should_lock && controller.lock_from_power_or_sleep().await {
-                                    log_info(
-                                        "device locked by power button",
-                                        serde_json::json!({ "device": path.display().to_string() }),
-                                    );
-                                    tell.changed();
-                                }
-                            }
+                tokio::select! {
+                    biased;
+                    changed = talk_press_rx.changed(), if pending_lock_deadline.is_some() => {
+                        if changed.is_ok() && talk_press_rx.borrow_and_update().is_some() {
+                            pending_lock_deadline = None;
                         }
                     }
-                    Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Ok(Err(_)) => break,
-                    Err(_would_block) => continue,
+                    readable = async_fd.readable() => {
+                        let Ok(mut guard) = readable else {
+                            break;
+                        };
+                        match guard.try_io(|inner| inner.get_ref().read(&mut buf[filled..])) {
+                            Ok(Ok(0)) => break,
+                            Ok(Ok(n)) => {
+                                filled += n;
+                                if filled == event_len {
+                                    filled = 0;
+                                    if let Some((ev, ev_time)) = parse_input_event_power_key_with_time(&buf) {
+                                        let at = if monotonic_clock {
+                                            ev_time.unwrap_or_else(|| fallback_origin.elapsed())
+                                        } else {
+                                            fallback_origin.elapsed()
+                                        };
+                                        let outcome = tracker.on_power_event(
+                                            ev,
+                                            at,
+                                            controller.is_screen_blanked(),
+                                            controller.talk_active_or_just_ended(TALK_END_LOCK_GRACE),
+                                        );
+                                        match outcome {
+                                            PowerKeyOutcome::PendingLock if !controller.is_locked() => {
+                                                if controller.has_own_screen() {
+                                                    pending_lock_deadline = Some(
+                                                        tokio::time::Instant::now()
+                                                            + POWER_DOUBLE_PRESS_WINDOW,
+                                                    );
+                                                } else if controller
+                                                    .lock_from_power_or_sleep()
+                                                    .await
+                                                {
+                                                    log_info(
+                                                        "device locked by power button",
+                                                        serde_json::json!({ "device": path.display().to_string() }),
+                                                    );
+                                                    tell.changed();
+                                                }
+                                            }
+                                            PowerKeyOutcome::DoublePress => {
+                                                pending_lock_deadline = None;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Ok(Err(_)) => break,
+                            Err(_would_block) => continue,
+                        }
+                    }
+                    _ = async {
+                        match pending_lock_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        pending_lock_deadline = None;
+                        if !controller.talk_active_or_just_ended(TALK_END_LOCK_GRACE)
+                            && controller.lock_from_power_or_sleep().await
+                        {
+                            log_info(
+                                "device locked by power button",
+                                serde_json::json!({ "device": path.display().to_string() }),
+                            );
+                            tell.changed();
+                        }
+                    }
                 }
             }
             tokio::time::sleep(INITIAL_RETRY).await;
@@ -1658,13 +1950,16 @@ pub mod linux {
         let (presses, state_dir) = (controller.clone(), dir.to_path_buf());
         // Read here, not after the slower question to the desktop: a person talks at once after the double press.
         // Only what the key handler changes counts: listening can also have begun with a tap, which it does not know.
-        let handler = std::sync::Mutex::new((None, false));
+        let handler = std::sync::Mutex::new((None, false, None));
         let read_press = move || {
-            let now = crate::device_interface::KioskScreenFile::read_talk_press(&state_dir);
+            let now = crate::device_interface::KioskScreenFile::read_talk_state(&state_dir);
             let mut before = handler.lock().unwrap_or_else(|error| error.into_inner());
             let went_dark = now.1 && !before.1;
-            if now.0 != before.0 || went_dark {
-                presses.set_talk_press(now.0);
+            let power_stop = now.2.is_some() && now.2 != before.2;
+            if power_stop {
+                presses.stop_talk_from_power();
+            } else if now.0 != before.0 || went_dark {
+                presses.update_talk_press(now.0, went_dark);
             }
             *before = now;
         };
@@ -1933,5 +2228,130 @@ mod row_1409_talk_stop_tests {
             talk_stop.has_changed().unwrap(),
             "stopping a Hey phone turn must fire talk_stop even when talk_press was None"
         );
+    }
+
+    #[tokio::test]
+    async fn row_2557_talk_stop_event_distinguishes_button_power_and_dark_screen() {
+        let dir = TestTempDir::new("chariox-row2557-talk-stop-source");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        let mut stop_event = lock.subscribe_talk_stop_event();
+        let _ = *stop_event.borrow_and_update();
+
+        // 1. UI button tap -> Button
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        lock.run_command(LockCommand::Talk { on: false }, None, async { false })
+            .await
+            .unwrap();
+        assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::Button);
+
+        // 2. Explicit power stop (even when talk_press is already None after button tap) -> Power
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Answering)));
+        lock.stop_talk_from_power();
+        assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::Power);
+
+        // 3. Screen goes dark during Hey phone / Answering -> DarkScreen
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Answering)));
+        lock.update_talk_press(None, true);
+        assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::DarkScreen);
+
+        // 4. KioskScreenFile wake-talk & talk_stop_ms roundtrip
+        let runtime = TestTempDir::new("chariox-row2557-kiosk-state");
+        assert!(crate::device_interface::KioskScreenFile::request_wake_talk(
+            Some(runtime.path())
+        ));
+        let wake_text = std::fs::read_to_string(
+            runtime
+                .path()
+                .join(crate::device_interface::KIOSK_WAKE_TALK_FILE),
+        )
+        .unwrap();
+        assert!(wake_text.contains("wake_talk_ms"));
+        let pid = std::process::id();
+        std::fs::write(
+            runtime
+                .path()
+                .join(crate::device_interface::KIOSK_SCREEN_STATE_FILE),
+            format!(r#"{{"screen_blanked":false,"pid":{pid},"talk_pressed_ms":null,"talk_stop_ms":9876}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::device_interface::KioskScreenFile::read_talk_state(runtime.path()),
+            (None, false, Some(9876))
+        );
+    }
+
+    #[tokio::test]
+    async fn row_2536_clearing_interrupted_press_allows_short_power_key_lock_after_grace_with_hey_phone_off(
+    ) {
+        let dir = TestTempDir::new("chariox-row2536-power-key-after-talk");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        assert!(
+            !lock.hey_phone_while_locked(),
+            "test exercises the Hey phone disabled path"
+        );
+
+        // Talk press starts, then an incoming ring interrupts Talk and clears show_talk(None).
+        let pressed_ms = 42_000_u64;
+        lock.set_talk_press(Some(pressed_ms));
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        lock.set_talk(None);
+
+        // Before clearing the interrupted press, talk_active_or_just_ended stays permanently true
+        // and blocks a short power press from locking even after the grace window.
+        let grace = std::time::Duration::from_millis(25);
+        assert!(lock.talk_active_or_just_ended(grace));
+
+        // Clearing the interrupted press (even with Hey phone off) starts the grace window
+        // without emitting a spurious talk_stop.
+        let mut talk_stop = lock.subscribe_talk_stop();
+        let _ = *talk_stop.borrow_and_update();
+        assert!(lock.clear_talk_press_if(pressed_ms));
+        assert!(!talk_stop.has_changed().unwrap());
+
+        // Inside the grace window, short power press is still suppressed.
+        let mut tracker = linux::PowerKeyTracker::default();
+        let t0 = std::time::Instant::now();
+        assert!(!tracker.on_event_with_talk(
+            linux::PowerKeyEvent::Press,
+            t0,
+            false,
+            lock.talk_active_or_just_ended(grace),
+        ));
+        assert!(!tracker.on_event_with_talk(
+            linux::PowerKeyEvent::Release,
+            t0 + std::time::Duration::from_millis(5),
+            false,
+            lock.talk_active_or_just_ended(grace),
+        ));
+
+        // After the grace window elapses, the next short power press cleanly locks the screen.
+        tokio::time::sleep(grace + std::time::Duration::from_millis(15)).await;
+        assert!(!lock.talk_active_or_just_ended(grace));
+        let t1 = std::time::Instant::now();
+        assert!(!tracker.on_event_with_talk(
+            linux::PowerKeyEvent::Press,
+            t1,
+            false,
+            lock.talk_active_or_just_ended(grace),
+        ));
+        assert!(tracker.on_event_with_talk(
+            linux::PowerKeyEvent::Release,
+            t1 + std::time::Duration::from_millis(120),
+            false,
+            lock.talk_active_or_just_ended(grace),
+        ));
+    }
+
+    #[tokio::test]
+    async fn row_2536_clear_talk_press_if_does_not_clobber_newer_press() {
+        let dir = TestTempDir::new("chariox-row2536-clear-if");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        let presses = lock.subscribe_talk_press();
+        lock.set_talk_press(Some(100));
+        lock.set_talk_press(Some(200));
+        assert!(!lock.clear_talk_press_if(100));
+        assert_eq!(*presses.borrow(), Some(200));
+        assert!(lock.clear_talk_press_if(200));
+        assert_eq!(*presses.borrow(), None);
     }
 }

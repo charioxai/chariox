@@ -94,7 +94,7 @@ export function localUiAccount(deps: {
     others,
     async read() {
       const mine = attempt
-      await deps.linkUp()
+      try { await deps.linkUp() } catch { return }
       let profile: CloudRelayProfile | null = null
       // A kernel without an account refuses the question.
       try { profile = (await answer<{ profile?: CloudRelayProfile | null }>(cloudRelayStatusRequest(), "CloudRelayStatus")).profile ?? null } catch { /* no account */ }

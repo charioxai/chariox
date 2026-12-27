@@ -14,6 +14,13 @@ pub struct BackgroundToolActivity {
     pub ephemeral: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolOutputActivity {
+    pub last_output_at_ms: Option<u64>,
+    pub last_output_line: Option<String>,
+    last_output_fingerprint: Option<(usize, u64)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ActivePromptState {
     pub prompt_id: Option<String>,
@@ -26,6 +33,9 @@ pub struct ActivePromptState {
     /// When each open tool in `active_tools` started (unix ms): a later update of the same tool
     /// keeps its first start.
     pub active_tool_started_at_ms: BTreeMap<String, u64>,
+    /// Latest non-empty output observed for each open tool in `active_tools`, updated only when
+    /// the tool's output actually changes (status-only updates do not reset the quiet clock).
+    pub active_tool_output: BTreeMap<String, ToolOutputActivity>,
     /// Background tools/subagents launched inside this open turn (`background: true, finished_at_ms: null`)
     /// until their end arrives or the turn settles.
     pub active_background_tools: BTreeMap<String, BackgroundToolActivity>,
@@ -45,15 +55,17 @@ impl ActivePromptState {
         self.settlement_requested = true;
     }
 
-    pub fn observe_provider_tool(&mut self, merge_key: Option<&str>, bytes: &[u8]) {
+    /// Updates tracked tool state from a provider tool event. Returns `true`
+    /// when a tool call newly opened so callers can wake a backed-off resource watch.
+    pub fn observe_provider_tool(&mut self, merge_key: Option<&str>, bytes: &[u8]) -> bool {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-            return;
+            return false;
         };
         let Some(record) = value.as_object() else {
-            return;
+            return false;
         };
         let Some(status) = provider_tool_record_status(record) else {
-            return;
+            return false;
         };
         let id = ["id", "call_id", "tool_call_id"]
             .into_iter()
@@ -61,16 +73,29 @@ impl ActivePromptState {
             .or(merge_key)
             .filter(|id| !id.is_empty());
         let Some(id) = id else {
-            return;
+            return false;
         };
+        let mut newly_opened = false;
         match provider_tool_phase(&status) {
             Some(ProviderToolPhase::Open) => {
                 // Any new foreground tool step means the provider resumed turn progress, so
                 // synthetic ephemeral background entries from earlier steps no longer hold open.
                 self.clear_ephemeral_background_tools();
+                newly_opened = !self.active_tools.contains_key(id);
                 self.active_tool_started_at_ms
                     .entry(id.to_string())
                     .or_insert_with(crate::session::unix_epoch_ms);
+                if let Some(output_text) = extract_provider_tool_output_text(record) {
+                    let fingerprint = output_text_fingerprint(&output_text);
+                    let entry = self.active_tool_output.entry(id.to_string()).or_default();
+                    if entry.last_output_fingerprint != Some(fingerprint) {
+                        entry.last_output_fingerprint = Some(fingerprint);
+                        entry.last_output_at_ms = Some(crate::session::unix_epoch_ms());
+                        if let Some(line) = last_non_empty_output_line(&output_text) {
+                            entry.last_output_line = Some(line);
+                        }
+                    }
+                }
                 self.active_tools.insert(
                     id.to_string(),
                     crate::provider::ProviderPromptChunk {
@@ -86,6 +111,7 @@ impl ActivePromptState {
             Some(ProviderToolPhase::Ended) => {
                 self.active_tools.remove(id);
                 self.active_tool_started_at_ms.remove(id);
+                self.active_tool_output.remove(id);
             }
             None => {}
         }
@@ -119,6 +145,7 @@ impl ActivePromptState {
                 self.active_background_tools.remove(id);
             }
         }
+        newly_opened
     }
 
     fn take_failed_provider_tools(
@@ -126,6 +153,7 @@ impl ActivePromptState {
         reason: &str,
     ) -> Vec<crate::provider::ProviderPromptChunk> {
         self.active_tool_started_at_ms.clear();
+        self.active_tool_output.clear();
         self.active_background_tools.clear();
         std::mem::take(&mut self.active_tools)
             .into_values()
@@ -171,9 +199,174 @@ impl ActivePromptState {
             .map(|(_, tool)| (tool.name.clone(), tool.started_at_ms))
     }
 
+    /// Last observed output timestamp and redacted last non-empty output line for the currently
+    /// running foreground tool (matching [`Self::running_tool`]).
+    pub fn running_tool_output(&self) -> (Option<u64>, Option<String>) {
+        let Some((id, _)) = self
+            .active_tool_started_at_ms
+            .iter()
+            .filter(|(id, _)| self.active_tools.contains_key(*id))
+            .min_by_key(|(id, started)| (**started, (*id).clone()))
+        else {
+            return (None, None);
+        };
+        self.active_tool_output
+            .get(id)
+            .map(|entry| (entry.last_output_at_ms, entry.last_output_line.clone()))
+            .unwrap_or((None, None))
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn has_active_provider_tools(&self) -> bool {
         !self.active_tools.is_empty()
+    }
+}
+
+const MAX_STILL_OUTPUT_LINE_CHARS: usize = 160;
+
+/// Extracts the last non-empty line from command or tool output, stripping ANSI escape sequences
+/// and control characters, redacting secrets, and bounding length for display in a decision card.
+pub fn last_non_empty_output_line(text: &str) -> Option<String> {
+    let cleaned = strip_ansi_sequences(text);
+    let raw_line = cleaned
+        .split(['\n', '\r'])
+        .rev()
+        .map(sanitize_single_line)
+        .find(|line| !line.is_empty())?;
+    let redacted = crate::secret_redaction::redact_secrets(&raw_line);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(trimmed, MAX_STILL_OUTPUT_LINE_CHARS))
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_single_line(line: &str) -> String {
+    line.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+fn output_text_fingerprint(text: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    (text.len(), hasher.finish())
+}
+
+fn extract_provider_tool_output_text(
+    record: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let from_value = |value: &serde_json::Value| -> Option<String> {
+        match value {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+            serde_json::Value::Object(map) => ["stdout", "stderr", "output", "text"]
+                .into_iter()
+                .filter_map(|key| map.get(key).and_then(serde_json::Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_non_empty(),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .filter_map(|item| {
+                    item.get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            item.get("content")
+                                .and_then(|c| c.get("text"))
+                                .and_then(serde_json::Value::as_str)
+                        })
+                })
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_non_empty(),
+            _ => None,
+        }
+    };
+    if let Some(text) = record.get("output").and_then(from_value) {
+        return Some(text);
+    }
+    if let Some(state) = record.get("state").and_then(serde_json::Value::as_object) {
+        if let Some(text) = state.get("output").and_then(from_value) {
+            return Some(text);
+        }
+        if let Some(text) = state
+            .get("metadata")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|meta| meta.get("output"))
+            .and_then(from_value)
+        {
+            return Some(text);
+        }
+    }
+    if let Some(meta) = record
+        .get("metadata")
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(text) = ["output", "stdout", "stderr"]
+            .into_iter()
+            .find_map(|key| meta.get(key).and_then(from_value))
+        {
+            return Some(text);
+        }
+    }
+    record.get("text").and_then(from_value)
+}
+
+trait IntoNonEmpty {
+    fn into_non_empty(self) -> Option<String>;
+}
+
+impl IntoNonEmpty for String {
+    fn into_non_empty(self) -> Option<String> {
+        (!self.trim().is_empty()).then_some(self)
     }
 }
 
@@ -379,8 +572,14 @@ impl ActiveTurnStore {
             (turn, replaced)
         };
         for replaced_turn in replaced {
+            crate::runtime::process_resources::set_open_tools_for_key(
+                &replaced_turn.provider_run_id,
+                false,
+                false,
+            );
             record_active_turn_clear(replaced_turn);
         }
+        crate::runtime::process_resources::wake_for_key(&turn.provider_run_id);
         record_active_turn_event(&turn, "active_turn_start", turn.settlement_requested);
     }
 
@@ -481,6 +680,7 @@ impl ActiveTurnStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(provider_run_id);
+        crate::runtime::process_resources::set_open_tools_for_key(provider_run_id, false, false);
         if let Some(turn) = removed {
             record_active_turn_clear(turn);
         }
@@ -520,6 +720,11 @@ impl ActiveTurnStore {
         };
         let removed_count = removed.len();
         for turn in removed {
+            crate::runtime::process_resources::set_open_tools_for_key(
+                &turn.provider_run_id,
+                false,
+                false,
+            );
             record_active_turn_clear(turn);
         }
         removed_count
@@ -803,6 +1008,7 @@ mod tests {
             settlement_requested: false,
             active_tools: BTreeMap::new(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         };
 
@@ -828,6 +1034,7 @@ mod tests {
             settlement_requested: false,
             active_tools: BTreeMap::new(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         };
 
@@ -1283,5 +1490,65 @@ mod tests {
         .unwrap();
         activity.observe_provider_tool(Some("call-fg-1"), &fg_done);
         assert_eq!(activity.running_tool(), Some(("Bash".to_string(), 2_000)));
+    }
+
+    #[test]
+    fn row2548_tool_output_tracks_last_line_redacts_secrets_and_ignores_unchanged_updates() {
+        let mut activity = ActivePromptState::default();
+        let initial = serde_json::to_vec(&serde_json::json!({
+            "id": "call-1",
+            "tool": "bash",
+            "status": "running",
+            "output": "step 1\n\u{1b}[32mVERDICT: PASS\u{1b}[0m\n\n",
+        }))
+        .unwrap();
+        activity.observe_provider_tool(Some("call-1"), &initial);
+        let (first_at, first_line) = activity.running_tool_output();
+        assert!(first_at.is_some());
+        assert_eq!(first_line.as_deref(), Some("VERDICT: PASS"));
+
+        // Re-emitting the exact same output or a status-only update must not advance last_output_at_ms.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        activity.observe_provider_tool(Some("call-1"), &initial);
+        let status_only = serde_json::to_vec(&serde_json::json!({
+            "id": "call-1",
+            "tool": "bash",
+            "status": "running",
+        }))
+        .unwrap();
+        activity.observe_provider_tool(Some("call-1"), &status_only);
+        assert_eq!(activity.running_tool_output().0, first_at);
+        assert_eq!(
+            activity.running_tool_output().1.as_deref(),
+            Some("VERDICT: PASS")
+        );
+
+        // New output updates both the timestamp and the last line, redacting secrets.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let updated = serde_json::to_vec(&serde_json::json!({
+            "id": "call-1",
+            "tool": "bash",
+            "status": "running",
+            "output": "step 1\ntoken=ghp_1234567890abcdef1234567890abcdef1234",
+        }))
+        .unwrap();
+        activity.observe_provider_tool(Some("call-1"), &updated);
+        let (second_at, second_line) = activity.running_tool_output();
+        assert!(second_at.unwrap() >= first_at.unwrap());
+        let line = second_line.expect("redacted line present");
+        assert!(
+            !line.contains("ghp_1234567890abcdef1234567890abcdef1234"),
+            "secret must be redacted from last output line: {line}"
+        );
+
+        // Ending the tool clears its tracked output state.
+        let ended = serde_json::to_vec(&serde_json::json!({
+            "id": "call-1",
+            "tool": "bash",
+            "status": "completed",
+        }))
+        .unwrap();
+        activity.observe_provider_tool(Some("call-1"), &ended);
+        assert_eq!(activity.running_tool_output(), (None, None));
     }
 }

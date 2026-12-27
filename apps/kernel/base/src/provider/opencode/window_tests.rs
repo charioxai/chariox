@@ -241,6 +241,7 @@ fn only_what_the_window_needs_is_passed_on() {
         ("GET", "/api/event"),
         // Another conversation.
         ("POST", "/api/session/ses_2/command"),
+        ("POST", "/api/session/ses_2/form/frm_1/reply"),
         // Sign-ins, shells, files and everything else the server can do.
         ("POST", "/api/integration/openai/connect/key"),
         ("POST", "/api/permission/saved"),

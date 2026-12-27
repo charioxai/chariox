@@ -1,8 +1,6 @@
 import type { SendRequest } from "./kernel-files.js"
 import { CommandFailure, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
-import { reportFailure, withKernel } from "./kernels-command.js"
-import { defaultKernelEndpoint } from "./cli-options.js"
-import { LocalIpcClient } from "./ipc.js"
+import { reportFailure, withAgentKernel } from "./kernels-command.js"
 import { deleteFinishedAgentsRequest, destroyAgentRequest } from "./ipc-requests.js"
 
 type Agent = { id: string; agent_ref?: string; alias?: string | null; state?: string | undefined }
@@ -82,12 +80,7 @@ export async function runAgentDeleteCommand(argv: string[]): Promise<boolean> {
     const options = { dryRun: flags.has("--dry-run"), finished: flags.has("--finished") }
     const run = (send: SendRequest) => runAgentDelete(positionals[0]!, flags.get("--session") as string | undefined, send, options)
     const socket = flags.get("--socket") as string | undefined
-    let result: unknown
-    if (socket || kernel) result = await withKernel({ socket, kernel, timeoutSeconds: 30 }, run)
-    else {
-      const client = new LocalIpcClient(defaultKernelEndpoint(), { controlRequestRetryDeadlineMs: 0, controlResponseStallMs: 30000 })
-      try { result = await run(body => client.send(body)) } finally { await client.close() }
-    }
+    const result = await withAgentKernel({ socket, kernel, timeoutSeconds: 30 }, run)
     console.log(JSON.stringify(result))
   } catch (error) { reportFailure(error, kernel ?? null) }
   return true

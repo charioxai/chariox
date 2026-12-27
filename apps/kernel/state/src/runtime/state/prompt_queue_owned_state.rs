@@ -956,6 +956,9 @@ impl KernelRuntimeOwnedState {
             self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
             pruned += 1;
         }
+        if pruned > 0 {
+            self.archive_and_publish_terminal_workflow_runs(session_id)?;
+        }
         Ok(pruned)
     }
 
@@ -1548,7 +1551,7 @@ impl KernelRuntimeOwnedState {
             prompt.prompt_origin(),
             Some(sequence),
         );
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             Some(&context.provider_run_id),
             self.other_attachment_ids(session_id, attachment_id),
@@ -1928,7 +1931,8 @@ impl KernelRuntimeOwnedState {
                 (!provider_run_id.is_empty()).then_some(provider_run_id),
                 Some(agent_id),
                 note,
-            ),
+            )
+            .with_notice_reason(crate::history::SessionHistoryNoticeReason::SteerUnconfirmed),
             self.attachment_store
                 .list_session_attachment_ids(session_id),
             Some(turn_prompt_id),
@@ -2152,7 +2156,7 @@ impl KernelRuntimeOwnedState {
             prompt.prompt_origin(),
             Some(sequence),
         );
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             Some(&projected_provider_run_id),
             self.other_attachment_ids(session_id, attachment_id),
@@ -2266,7 +2270,7 @@ impl KernelRuntimeOwnedState {
                         ),
                     })?;
                 self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
-                self.record_notice(
+                self.record_internal_notice(
                     session_id,
                     Some(&projected_provider_run_id),
                     self.other_attachment_ids(session_id, &source_attachment_id),
@@ -2500,10 +2504,13 @@ impl KernelRuntimeOwnedState {
                 hook();
             }
         });
-        if self
+        let removed = self
             .remove_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)?
-            .is_some()
-        {
+            .is_some();
+        if removed || prompt.workflow_run_id().is_some() {
+            self.archive_and_publish_terminal_workflow_runs(session_id)?;
+        }
+        if removed {
             self.session_snapshot(session_id)?;
         }
         Ok(())
@@ -2550,7 +2557,7 @@ impl KernelRuntimeOwnedState {
         if !self.room_has_any_queued_prompt(session) {
             self.withdraw_room_vault_unlock_if_unwaited(session_id);
         }
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.other_attachment_ids(session_id, attachment_id),
@@ -2739,7 +2746,7 @@ impl KernelRuntimeOwnedState {
                 ),
             })?;
         self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.other_attachment_ids(session_id, attachment_id),

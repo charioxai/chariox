@@ -63,6 +63,34 @@ pub trait CallAudioBridge: Send + Sync {
     }
     /// The person takes the call from the kernel's voice: the phone's microphone goes back to the call.
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError>;
+    /// Called once a bridged call reaches `Active` (e.g. an outgoing call is answered) so the
+    /// bridge can reopen a stale voice path (after a pre-pickup speaker change), re-arm in-call
+    /// DSP switches on the live voice session, and verify readback.
+    fn on_call_active(&self, call_id: &str) -> Result<(), DaemonError> {
+        let _ = call_id;
+        Ok(())
+    }
+    /// Reopens the voice path and re-arms in-call DSP switches when audible outbound reply audio
+    /// does not appear on `VOICE_RECORD_TX` (`hw:0,4`). Returns `Ok(true)` when the path was
+    /// reopened, or `Ok(false)` when the call is no longer active unmuted kernel voice.
+    fn recover_silent_uplink(&self, call_id: &str) -> Result<bool, DaemonError> {
+        let _ = call_id;
+        Ok(false)
+    }
+    /// Returns `(arecord_binary, uplink_capture_pcm)` when the bridge exposes a `VOICE_RECORD_TX`
+    /// uplink tap (`MultiMedia5`) for live level proof.
+    fn uplink_proof_device(&self, call_id: &str) -> Option<(String, String)> {
+        let _ = call_id;
+        None
+    }
+    /// Monotonic count of successful voice-path reopens on this bridge (speaker switches in
+    /// `set_audio_route`, pick-up reopen in `on_call_active`, or closed-loop recovery in
+    /// `recover_silent_uplink`). Read lock-free by uplink monitoring so a muted speaker
+    /// round-trip (on then off) or pre-first-write reopen still restarts a stopped reader once.
+    fn voice_reopen_count(&self, call_id: &str) -> u64 {
+        let _ = call_id;
+        0
+    }
     /// Moves an active call to kernel/remote audio: cuts the phone's handset microphone while keeping DSP routes open.
     fn hand_to_kernel_voice(&self, call_id: &str) -> Result<(), DaemonError> {
         let _ = call_id;
@@ -162,6 +190,14 @@ pub struct LoopbackCallBridge {
     start_delay: Mutex<std::time::Duration>,
     /// The code the next starts of a call's audio are refused with, for tests of what the person sees then.
     start_refusal: Mutex<Option<&'static str>>,
+    /// One-shot barrier pausing the next `hand_to_person` / `hand_to_kernel_voice` for concurrency tests.
+    #[cfg(test)]
+    hand_over_gate: Mutex<
+        Option<(
+            std::sync::mpsc::SyncSender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
 }
 
 impl LoopbackCallBridge {
@@ -212,6 +248,35 @@ impl LoopbackCallBridge {
             .start_delay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = delay;
+    }
+
+    #[cfg(test)]
+    pub fn pause_next_hand_over(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *self
+            .hand_over_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    #[cfg(test)]
+    fn wait_hand_over_gate(&self) {
+        let gate = self
+            .hand_over_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }
     }
 
     pub fn refuse_starts(&self, code: Option<&'static str>) {
@@ -338,6 +403,8 @@ impl CallAudioBridge for LoopbackCallBridge {
     }
 
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {
+        #[cfg(test)]
+        self.wait_hand_over_gate();
         let mut state = self.lock();
         let handle = state.active.get_mut(call_id).ok_or_else(|| {
             super::refuse(
@@ -353,6 +420,8 @@ impl CallAudioBridge for LoopbackCallBridge {
     }
 
     fn hand_to_kernel_voice(&self, call_id: &str) -> Result<(), DaemonError> {
+        #[cfg(test)]
+        self.wait_hand_over_gate();
         let mut state = self.lock();
         let handle = state.active.get_mut(call_id).ok_or_else(|| {
             super::refuse(

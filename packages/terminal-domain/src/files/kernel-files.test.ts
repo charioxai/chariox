@@ -518,3 +518,70 @@ test("PR6 open() hands full head bytes to textPage(0) once without a duplicate R
   assert.equal(kernel.requests.filter(request => "ReadKernelFile" in request).length, readsBefore + 2, "second textPage(0) reads fresh from the kernel")
   files.close()
 })
+
+test("row 2120: a listing preserves the kernel's natural order across pages without re-sorting", async () => {
+  const pages = [
+    {
+      path: "/home/me/photos",
+      truncated: true,
+      entries: [
+        { name: "dir-1", kind: "directory", size: 0, modified_ms: 1, revision: "r1", mode: 0o755 },
+        { name: "dir-2", kind: "directory", size: 0, modified_ms: 1, revision: "r2", mode: 0o755 },
+        { name: "dir-10", kind: "directory", size: 0, modified_ms: 1, revision: "r3", mode: 0o755 },
+      ],
+    },
+    {
+      path: "/home/me/photos",
+      truncated: false,
+      entries: [
+        { name: "file-1.png", kind: "file", size: 1, modified_ms: 1, revision: "r4", mode: 0o644 },
+        { name: "file-2.png", kind: "file", size: 1, modified_ms: 1, revision: "r5", mode: 0o644 },
+        { name: "file-10.png", kind: "file", size: 1, modified_ms: 1, revision: "r6", mode: 0o644 },
+        { name: "file-100.png", kind: "file", size: 1, modified_ms: 1, revision: "r7", mode: 0o644 },
+        { name: "file-1000.png", kind: "file", size: 1, modified_ms: 1, revision: "r8", mode: 0o644 },
+        { name: "file-1001.png", kind: "file", size: 1, modified_ms: 1, revision: "r9", mode: 0o644 },
+      ],
+    },
+  ]
+  const seenOffsets: number[] = []
+  const files = new KernelFilesModel(
+    k1,
+    async request => {
+      const offset = (request as { ListKernelDirectory?: { offset?: number } }).ListKernelDirectory?.offset ?? 0
+      seenOffsets.push(offset)
+      return { KernelDirectoryListed: offset === 0 ? pages[0] : pages[1] }
+    },
+    { watch: () => () => {} },
+  )
+  const listing = await files.list("/home/me/photos")
+  assert.deepEqual(seenOffsets, [0, 3])
+  assert.deepEqual(
+    listing.entries.map(entry => entry.name),
+    ["dir-1", "dir-2", "dir-10", "file-1.png", "file-2.png", "file-10.png", "file-100.png", "file-1000.png", "file-1001.png"],
+  )
+  files.close()
+})
+
+test("row 2120: paginated FakeKernel listing returns folders and numbered files in Finder order", async () => {
+  const kernel = new FakeKernel()
+  kernel.pageSize = 3
+  for (const name of ["dir-10", "dir-2", "dir-1"]) kernel.put(`/home/me/nums/${name}`, "", "directory")
+  for (const name of ["file-1001", "file-1000", "file-100", "file-10", "file-2", "file-1"]) kernel.put(`/home/me/nums/${name}`, "x")
+  const files = model(kernel)
+  const listing = await files.list("/home/me/nums")
+  assert.deepEqual(
+    listing.entries.map(entry => `${entry.kind}:${entry.name}`),
+    [
+      "directory:dir-1",
+      "directory:dir-2",
+      "directory:dir-10",
+      "file:file-1",
+      "file:file-2",
+      "file:file-10",
+      "file:file-100",
+      "file:file-1000",
+      "file:file-1001",
+    ],
+  )
+  files.close()
+})

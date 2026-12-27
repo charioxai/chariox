@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import ICAL from 'ical.js';
-import { instant } from '../ui/time.mjs';
+import { instant, wall } from '../ui/time.mjs';
 import { key } from './store.mjs';
 
 const xml = new XMLParser({ removeNSPrefix: true, parseTagValue: false, trimValues: true });
@@ -20,6 +20,50 @@ function milliseconds(time, property) {
   return time.toJSDate().getTime();
 }
 
+const VALID_REPEAT = new Set(['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY']);
+const pad2 = (n) => String(n).padStart(2, '0');
+const isNonUtcZone = (zone) => Boolean(zone && zone !== 'UTC' && zone !== 'Etc/UTC');
+function wallStamp(ms, zone) {
+  const local = wall(ms, zone);
+  const sec = pad2(new Date(ms).getUTCSeconds());
+  return ICAL.Time.fromString(`${local}:${sec}`);
+}
+function formatUntil(until, timeZone) {
+  if (!until) return '';
+  if (!until.isDate && until.zone === ICAL.Timezone.utcTimezone && isNonUtcZone(timeZone)) {
+    return wall(until.toJSDate().getTime(), timeZone).slice(0, 10);
+  }
+  return `${String(until.year).padStart(4, '0')}-${pad2(until.month)}-${pad2(until.day)}`;
+}
+function isSimpleEditableRule(master, series, rrule) {
+  if (!rrule || !VALID_REPEAT.has(rrule.freq) || !rrule.until || rrule.count != null) return false;
+  if ((rrule.interval ?? 1) !== 1) return false;
+  if (Object.keys(rrule.parts || {}).length > 0) return false;
+  if (master.getAllProperties('rrule').length !== 1) return false;
+  if (master.hasProperty('exdate') || master.hasProperty('rdate')) return false;
+  if (Object.keys(series.exceptions || {}).length > 0) return false;
+  return true;
+}
+function readAlarms(component, master) {
+  const own = component.getAllSubcomponents('valarm');
+  const alarms = own.length ? own : master.getAllSubcomponents('valarm');
+  const mins = [];
+  for (const alarm of alarms) {
+    const trigger = alarm.getFirstPropertyValue('trigger');
+    if (trigger?.toSeconds && trigger.toSeconds() <= 0) {
+      const m = Math.round(-trigger.toSeconds() / 60);
+      if (!mins.includes(m)) mins.push(m);
+    }
+  }
+  return [mins[0] ?? -1, mins[1] ?? -1];
+}
+function readTravelMinutes(field) {
+  const value = field('x-apple-travel-duration')?.getFirstValue();
+  if (!value) return 0;
+  const seconds = typeof value.toSeconds === 'function' ? value.toSeconds() : ICAL.Duration.fromString(String(value)).toSeconds();
+  return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds / 60) : 0;
+}
+
 function readResource(c, href, revision, source, now, bounds = { startMs: now - 90 * day, endMs: now + 365 * day }) {
   const root = new ICAL.Component(ICAL.parse(source));
   const master = root.getAllSubcomponents('vevent').find((v) => !v.hasProperty('recurrence-id'));
@@ -29,18 +73,48 @@ function readResource(c, href, revision, source, now, bounds = { startMs: now - 
   const cancelled = (component) => component?.getFirstPropertyValue('status') === 'CANCELLED';
   if (cancelled(master)) return [{ id: resource, deleted: true }];
 
-  function read({ item, startDate, endDate }, occurrence) {
+  const masterDtStart = master.getFirstProperty('dtstart');
+  const masterZone = masterDtStart?.getParameter('tzid') || undefined;
+  const rrule = master.getFirstPropertyValue('rrule');
+  const editableSeries = Boolean(series.isRecurring() && isSimpleEditableRule(master, series, rrule));
+  const repeat = editableSeries ? rrule.freq : '';
+  const until = editableSeries ? formatUntil(rrule.until, masterZone) : '';
+  let untilMs = null;
+  if (
+    series.isRecurring() &&
+    isNonUtcZone(masterZone) &&
+    series.startDate.zone === ICAL.Timezone.localTimezone &&
+    rrule?.until &&
+    !rrule.until.isDate &&
+    rrule.until.zone === ICAL.Timezone.utcTimezone
+  ) {
+    // ical.js compares floating DTSTART (no VTIMEZONE) against UTC UNTIL as if both were UTC.
+    // Convert UNTIL to the series wall clock on this parsed copy before expanding.
+    untilMs = rrule.until.toJSDate().getTime();
+    rrule.until = wallStamp(untilMs, masterZone);
+  }
+
+  function read({ item, startDate, endDate }, occurrence, isFirstOccurrence = false) {
     const component = item.component;
     const field = (name) => component.getFirstProperty(name) ?? master.getFirstProperty(name);
     const attendees = (component.hasProperty('attendee') ? component : master).getAllProperties('attendee');
     const organizer = field('organizer') && email(field('organizer'));
     const self = attendees.find((p) => email(p).toLowerCase() === c.username?.toLowerCase());
-    const alarm = component.getFirstSubcomponent('valarm') ?? master.getFirstSubcomponent('valarm');
-    const trigger = alarm?.getFirstPropertyValue('trigger');
+    const [reminderMinutes, secondReminderMinutes] = readAlarms(component, master);
+    const url = field('url')?.getFirstValue() ?? '';
+    const travelMinutes = readTravelMinutes(field);
+    const timeZone = field('dtstart')?.getParameter('tzid') || undefined;
+    const identity = occurrence
+      ? editableSeries && isFirstOccurrence
+        ? { id: resource, seriesId: resource, source }
+        : {
+            id: key(resource, occurrence.toString()),
+            seriesId: resource,
+            ...(editableSeries ? {} : { readOnly: true }),
+          }
+      : { id: resource, source };
     return {
-      ...(occurrence
-        ? { id: key(resource, occurrence.toString()), seriesId: resource, readOnly: true }
-        : { id: resource, source }),
+      ...identity,
       calendarId: c.id,
       remoteId: href,
       operationId: series.uid || decodeURIComponent(new URL(href).pathname.split('/').pop()).replace(/\.ics$/i, ''),
@@ -48,14 +122,20 @@ function readResource(c, href, revision, source, now, bounds = { startMs: now - 
       title: item.summary || series.summary || 'Untitled',
       startMs: milliseconds(startDate, field('dtstart')),
       endMs: milliseconds(endDate, field('dtend') ?? field('dtstart')),
+      ...(timeZone ? { timeZone } : {}),
       location: item.location ?? series.location ?? '',
       notes: item.description ?? series.description ?? '',
+      ...(url ? { url } : {}),
+      ...(travelMinutes > 0 ? { travelMinutes } : {}),
+      ...(repeat ? { repeat } : {}),
+      ...(until ? { until } : {}),
       allDay: startDate.isDate,
       guests: attendees.map(email),
       organizer,
       invited: Boolean(self && organizer?.toLowerCase() !== c.username?.toLowerCase()),
       response: self?.getParameter('partstat')?.toLowerCase(),
-      reminderMinutes: trigger?.toSeconds ? -trigger.toSeconds() / 60 : -1,
+      reminderMinutes,
+      ...(secondReminderMinutes >= 0 ? { secondReminderMinutes } : {}),
       free: field('transp')?.getFirstValue() === 'TRANSPARENT',
     };
   }
@@ -68,14 +148,16 @@ function readResource(c, href, revision, source, now, bounds = { startMs: now - 
   let steps = 0;
   for (let next = iterator.next(); next; next = iterator.next()) {
     if (++steps > 50000) throw Error('Too many CalDAV occurrences to sync.');
-    if (next.toJSDate().getTime() > maxEnd + day) break;
+    const nextMs = milliseconds(next, masterDtStart);
+    if (nextMs > maxEnd + day) break;
+    if (untilMs != null && nextMs > untilMs) break;
     // A cancelled override may have only RECURRENCE-ID and STATUS, without DTSTART.
     const exception =
       series.exceptions[next.toString()] ??
       series.exceptions[next.convertToZone(ICAL.Timezone.utcTimezone).toString()] ??
       series.exceptions[series.findRangeException(next)];
     if (cancelled(exception?.component)) continue;
-    const event = read(series.getOccurrenceDetails(next), next);
+    const event = read(series.getOccurrenceDetails(next), next, steps === 1);
     if (windows.some((b) => event.endMs > b.startMs && event.startMs < b.endMs)) result.push(event);
   }
   return result;
@@ -104,11 +186,21 @@ function encodeEvent(e, action, username, operation = randomUUID()) {
     item.summary = e.title;
     item.location = e.location;
     item.description = e.notes;
-    const start = stamp(e.startMs),
-      end = stamp(e.endMs);
+    const useWallZone = !e.allDay && isNonUtcZone(e.timeZone);
+    const start = useWallZone ? wallStamp(e.startMs, e.timeZone) : stamp(e.startMs);
+    const end = useWallZone ? wallStamp(e.endMs, e.timeZone) : stamp(e.endMs);
     start.isDate = end.isDate = Boolean(e.allDay);
     item.startDate = start;
     item.endDate = end;
+    const dtstartProp = component.getFirstProperty('dtstart');
+    const dtendProp = component.getFirstProperty('dtend');
+    if (useWallZone) {
+      dtstartProp?.setParameter('tzid', e.timeZone);
+      dtendProp?.setParameter('tzid', e.timeZone);
+    } else {
+      dtstartProp?.removeParameter('tzid');
+      dtendProp?.removeParameter('tzid');
+    }
     component.updatePropertyWithValue('transp', e.free ? 'TRANSPARENT' : 'OPAQUE');
     item.sequence = (item.sequence || 0) + 1;
     const people = component.getAllProperties('attendee');
@@ -122,12 +214,40 @@ function encodeEvent(e, action, username, operation = randomUUID()) {
       if (!username?.includes('@')) throw Error('An email address is required to send invitations.');
       component.addPropertyWithValue('organizer', 'mailto:' + username);
     }
+    component.removeAllProperties('url');
+    if (e.url) component.addPropertyWithValue('url', e.url);
+    component.removeAllProperties('x-apple-travel-duration');
+    if (e.travelMinutes > 0) {
+      component.addPropertyWithValue(
+        'x-apple-travel-duration',
+        ICAL.Duration.fromSeconds(60 * e.travelMinutes),
+      );
+    }
+    component.removeAllProperties('rrule');
+    if (e.repeat) {
+      if (!VALID_REPEAT.has(e.repeat)) throw Error('Unsupported repeat rule.');
+      const zone = e.allDay ? 'UTC' : e.timeZone || 'UTC';
+      const untilRaw = String(e.until || '').trim();
+      const firstDay = wall(e.startMs, zone).slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(untilRaw) || untilRaw < firstDay || !Number.isFinite(Date.parse(untilRaw))) {
+        throw Error('Choose an end date on or after the first event.');
+      }
+      const untilStamp = e.allDay
+        ? untilRaw.replaceAll('-', '')
+        : caldavTime(instant(untilRaw + 'T23:59', zone) + 59000);
+      component.addPropertyWithValue('rrule', ICAL.Recur.fromString(`FREQ=${e.repeat};UNTIL=${untilStamp}`));
+    }
     component.removeAllSubcomponents('valarm');
-    if (e.reminderMinutes >= 0) {
+    const alerts = [
+      ...new Set(
+        [e.reminderMinutes, e.secondReminderMinutes].filter((m) => Number.isInteger(m) && m >= 0),
+      ),
+    ];
+    for (const minutes of alerts) {
       const alarm = new ICAL.Component('valarm');
       alarm.addPropertyWithValue('action', 'DISPLAY');
       alarm.addPropertyWithValue('description', e.title);
-      alarm.addPropertyWithValue('trigger', ICAL.Duration.fromSeconds(-60 * e.reminderMinutes));
+      alarm.addPropertyWithValue('trigger', ICAL.Duration.fromSeconds(-60 * minutes));
       component.addSubcomponent(alarm);
     }
   }
@@ -274,9 +394,19 @@ export function davProvider(account, request, clock = Date.now) {
         body,
       });
       try {
-        if (result.headers?.etag) return readResource(c, url, result.headers.etag, body, clock())[0];
+        const now = clock();
+        const untilMs = e.repeat && e.until ? Date.parse(e.until) + 2 * day : e.endMs;
+        const bounds = {
+          startMs: Math.min(now - 90 * day, e.startMs - day),
+          endMs: Math.max(now + 365 * day, untilMs),
+        };
+        const parse = (etag, text) => {
+          const items = readResource(c, url, etag, text, now, bounds);
+          return e.repeat && items.length > 1 ? items : items[0];
+        };
+        if (result.headers?.etag) return parse(result.headers.etag, body);
         const fresh = await request(account, url);
-        return readResource(c, url, fresh.headers?.etag, fresh.text, clock())[0];
+        return parse(fresh.headers?.etag, fresh.text);
       } catch (error) {
         throw Object.assign(error, { committed: true });
       }

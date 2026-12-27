@@ -454,7 +454,7 @@ test("Recents keeps unsaved numbers out of the address book and does not dial on
 })
 
 for (const [reason, message] of [
-  ["dropped", "The call couldn’t connect. Check your SIM and mobile service, then try again."],
+  ["dropped", "The call did not go through. Check mobile service or the number and try again."],
   ["remote_ended", "The call ended before it connected. Check the number and try again."],
 ] as const) {
   test(`Phone explains an outgoing attempt that ended before answer (${reason}) and allows retry`, async t => {
@@ -2013,4 +2013,269 @@ test("Row 2259: hanging Mute/Speaker does not wedge keypad or next call after Ha
   await settle()
   assert.equal(Boolean(host.querySelector("[data-phone-incall='call-2259-next-2']")), false, "late takeOver reply must not resurrect ended call-2")
   assert.ok(resolveSpeaker1 !== null)
+})
+
+test("row 2542: outgoing agent call ended by operator before answer shows PhoneWindow banner, PhoneInCall cause, and Recents label", async t => {
+  const client = new FakePhoneClient()
+  const store = createDataStore({ principal: "person", persistence: null })
+  const agentCall: CallSnapshot = {
+    call_id: "call-2542-agent-out",
+    direction: "outbound",
+    number: "+358401234567",
+    state: "dialing",
+    handler: { kind: "agent", instruction: "Book a table" },
+    voice_mode: "cascade",
+    muted: false,
+    speaker: false,
+    started_at_ms: 10_000,
+    missed: false,
+  }
+  client.openCalls = [agentCall]
+  store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: [agentCall], missed_count: 0 })
+
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  assert.ok(host.querySelector("[data-phone-incall='call-2542-agent-out']"), "agent outgoing call is visible while dialing")
+
+  const endedByOperator: CallSnapshot = {
+    ...agentCall,
+    state: "ended",
+    end_reason: "dropped",
+    end_cause: "credit_or_barred",
+    ended_at_ms: 12_000,
+  }
+  client.openCalls = []
+  client.historyCalls.unshift(endedByOperator)
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, await client.status())
+  })
+  await settle()
+
+  const banner = host.querySelector("[data-phone-error] .phone-error-text")?.textContent
+  assert.equal(
+    banner,
+    "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+    "PhoneWindow must show the operator-ended failure banner for outgoing agent calls",
+  )
+
+  await click("[data-action='dismiss-phone-error']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error]"), null, "Dismiss clears the banner")
+
+  await click("[data-phone-tab='recents']")
+  await settle()
+  const recentSub = host.querySelector("[data-call-log-entry='call-2542-agent-out'] .phone-row-sub")?.textContent ?? ""
+  assert.ok(recentSub.includes("Outgoing · Ended by operator"), `Recents must distinguish operator end, got: ${recentSub}`)
+
+  await click("[data-call-log-entry='call-2542-agent-out'] [data-action='phone-recent-info']")
+  await settle()
+  const detailReason = host.querySelector("[data-call-detail-end-reason]")?.textContent ?? ""
+  assert.ok(
+    detailReason.includes("The call did not go through. The operator ended it. Check the SIM's credit or try again."),
+    `Recent detail must show operator-ended cause, got: ${detailReason}`,
+  )
+
+  // PhoneInCall shows operator cause when rendering an ended unanswered outbound dropped call.
+  const inCallHost = document.createElement("div")
+  document.body.appendChild(inCallHost)
+  const inCallRoot = createRoot(inCallHost)
+  t.after(async () => { await act(async () => { inCallRoot.unmount() }); inCallHost.remove() })
+  await act(async () => {
+    inCallRoot.render(
+      <PhoneInCall
+        call={endedByOperator}
+        contactName="Restaurant"
+        photo={null}
+        lines={[]}
+        nowMs={13_000}
+        busy={false}
+        onToggleMute={() => {}}
+        onToggleSpeaker={() => {}}
+        onSendDtmf={() => {}}
+        onAnswer={() => {}}
+        onDecline={() => {}}
+        onHangup={() => {}}
+        onTakeOver={() => {}}
+      />,
+    )
+  })
+  assert.equal(
+    inCallHost.querySelector("[data-call-status-line]")?.textContent,
+    "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+    "PhoneInCall must distinguish operator termination from generic Call ended",
+  )
+})
+
+test("row 2542: busy, declined, busy_or_refused, and network causes render their own plain words without claiming credit", async t => {
+  for (const spec of [
+    {
+      cause: "busy" as const,
+      end_reason: "remote_ended",
+      listLabel: "Outgoing · Line busy",
+      sentence: "The line is busy.",
+    },
+    {
+      cause: "declined" as const,
+      end_reason: "declined",
+      listLabel: "Outgoing · Declined",
+      sentence: "The call was declined.",
+    },
+    {
+      cause: "busy_or_refused" as const,
+      end_reason: "remote_ended",
+      listLabel: "Outgoing · Busy or refused",
+      sentence: "The call did not go through. The line was busy or the call was refused.",
+    },
+    {
+      cause: "network" as const,
+      end_reason: "dropped",
+      listLabel: "Outgoing · Call failed",
+      sentence: "The call did not go through. Check mobile service or the number and try again.",
+    },
+  ]) {
+    const client = new FakePhoneClient()
+    const store = createDataStore({ principal: "person", persistence: null })
+    const outCall: CallSnapshot = {
+      call_id: `call-2542-${spec.cause}`,
+      direction: "outbound",
+      number: "+14155550130",
+      state: "ringing_out",
+      handler: { kind: "person" },
+      voice_mode: "none",
+      muted: false,
+      speaker: false,
+      started_at_ms: 10_000,
+      missed: false,
+    }
+    client.openCalls = [outCall]
+    client.historyCalls = []
+    const { host, click } = await mountPhone(t, client, 52_000, store)
+    const ended: CallSnapshot = {
+      ...outCall,
+      state: "ended",
+      end_reason: spec.end_reason,
+      end_cause: spec.cause,
+      ended_at_ms: 12_000,
+    }
+    client.openCalls = []
+    client.historyCalls.unshift(ended)
+    await act(async () => {
+      store.put(phoneStatusResource, phoneKernel.id, undefined, await client.status())
+    })
+    await settle()
+
+    const banner = host.querySelector("[data-phone-error] .phone-error-text")?.textContent ?? ""
+    assert.equal(banner, spec.sentence, `${spec.cause} banner`)
+    assert.ok(!banner.toLowerCase().includes("credit"), `${spec.cause} banner must not mention credit`)
+    assert.ok(!banner.toLowerCase().includes("operator"), `${spec.cause} banner must not mention operator`)
+
+    await click("[data-phone-tab='recents']")
+    await settle()
+    assert.equal(host.querySelector("[data-phone-error]"), null, `${spec.cause} banner clears on Calls`)
+    const rowSub = host.querySelector(`[data-call-log-entry='call-2542-${spec.cause}'] .phone-row-sub`)?.textContent ?? ""
+    assert.ok(rowSub.includes(spec.listLabel), `${spec.cause} list label got: ${rowSub}`)
+
+    await click(`[data-call-log-entry='call-2542-${spec.cause}'] [data-action='phone-recent-info']`)
+    await settle()
+    assert.equal(host.querySelector("[data-phone-error]"), null, `${spec.cause} detail must not duplicate banner`)
+    assert.equal(host.querySelector("[data-call-detail-end-reason]")?.textContent, spec.sentence)
+  }
+})
+
+test("row 2542: operator-ended banner stays only where dialled and clears when opening Calls or detail", async t => {
+  const client = new FakePhoneClient()
+  const store = createDataStore({ principal: "person", persistence: null })
+  const outCall: CallSnapshot = {
+    call_id: "call-2542-clear-on-tab",
+    direction: "outbound",
+    number: "+14155550119",
+    state: "ringing_out",
+    handler: { kind: "person" },
+    voice_mode: "none",
+    muted: false,
+    speaker: false,
+    started_at_ms: 10_000,
+    missed: false,
+  }
+  client.openCalls = [outCall]
+  client.historyCalls = []
+
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  const endedByOperator: CallSnapshot = {
+    ...outCall,
+    state: "ended",
+    end_reason: "dropped",
+    end_cause: "credit_or_barred",
+    ended_at_ms: 12_000,
+  }
+  client.openCalls = []
+  client.historyCalls.unshift(endedByOperator)
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, await client.status())
+  })
+  await settle()
+
+  assert.equal(
+    host.querySelector("[data-phone-error] .phone-error-text")?.textContent,
+    "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+    "banner shows on Keypad where the person dialled",
+  )
+
+  // Opening Calls clears the top banner without needing Dismiss; list already shows the cause.
+  await click("[data-phone-tab='recents']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error]"), null, "banner clears when opening Calls")
+  const rowSub = host.querySelector("[data-call-log-entry='call-2542-clear-on-tab'] .phone-row-sub")?.textContent ?? ""
+  assert.ok(rowSub.includes("Outgoing · Ended by operator"), `Calls list shows operator end, got: ${rowSub}`)
+
+  // Opening Call detail keeps the top banner absent so the sentence appears only once in the detail box.
+  await click("[data-call-log-entry='call-2542-clear-on-tab'] [data-action='phone-recent-info']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error]"), null, "detail view must not duplicate the banner on top")
+  assert.equal(
+    host.querySelector("[data-call-detail-end-reason]")?.textContent,
+    "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+  )
+
+  // Returning to Keypad keeps the banner cleared.
+  await click("[data-phone-tab='keypad']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error]"), null, "banner stays cleared on return to Keypad")
+})
+test("Row 2259: waiting Mute/Speaker/Hang up buttons render visible waiting indicator styles across call surfaces", async () => {
+  const { batteryModeStyles } = await import("../../battery-mode.js")
+  const convStyle = document.head.querySelector<HTMLStyleElement>('style[data-chariox-sheet="phone-conversation"]')?.textContent ?? ""
+  assert.match(convStyle, /@keyframes\s+phone-control-spin\b/, "phone-conversation defines phone-control-spin keyframes")
+  assert.match(convStyle, /\.phone-control-btn\[aria-busy="true"\]::after\s*\{[^}]*animation:\s*phone-control-spin\b/, "waiting phone control button renders spinning ring via ::after")
+  assert.match(convStyle, /\.phone-control-btn:disabled:not\(\[aria-busy="true"\]\)\s*\{[^}]*opacity:/, "disabled non-waiting sibling control dims visibly")
+  assert.match(convStyle, /button\.button-danger\[data-solid=true\]\[aria-busy="true"\]\s*\{[^}]*opacity:\s*1;/, "waiting Hang up keeps opacity: 1 so button and ring stay crisp")
+  assert.match(convStyle, /button\.button-danger\[data-solid=true\]\[aria-busy="true"\]::after\s*\{[^}]*animation:\s*phone-control-spin\b/, "waiting Hang up button renders spinning ring via ::after")
+  assert.match(convStyle, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, "reduced-motion fallback keeps waiting ring static")
+  assert.match(
+    batteryModeStyles,
+    /:root\[data-battery-mode="saving"\] \.terminal-os :is\(\.shell, \.call-layer\) \.phone-conversation-actions > button\.button-danger\[data-solid=true\]\[data-action="phone-hangup"\]\[aria-busy="true"\]::after/,
+    "battery-saving selector for full-screen Hang up strictly beats lazy phone-conversation specificity",
+  )
+})
+
+test("row 2212: placing a call when the machine connection drops shows plain guidance instead of raw Failed to fetch", async t => {
+  const client = new FakePhoneClient()
+  client.place = async () => { throw new TypeError("Failed to fetch") }
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+
+  await click("[data-dial-key='5']")
+  await click("[data-dial-key='5']")
+  await click("[data-dial-key='5']")
+  await click("[data-action='phone-place-call']")
+  await settle()
+
+  const notice = host.querySelector("[data-phone-error] .phone-error-text")?.textContent
+  assert.equal(notice, "Couldn’t start the call. Try again.")
+  assert.doesNotMatch(notice ?? "", /Failed to fetch/i)
+
+  // Real machine/modem messages remain intact.
+  client.place = async () => { throw new Error("No SIM card inserted.") }
+  await click("[data-action='phone-place-call']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error] .phone-error-text")?.textContent, "No SIM card inserted.")
 })

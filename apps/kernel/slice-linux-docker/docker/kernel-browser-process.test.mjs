@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MD-DISPLAY-04: repeated failed browser recovery settles its real owned Xvfb.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,7 +21,8 @@ const launchFolders=async name=>{
 };
 
 test('MP-08/MP-10 the kernel browser screen fits its largest page and Chrome band',{skip:process.platform!=='linux'},()=>{
- const host=new HostChromium('/unstarted');
+ // Isolate from runner CHARIOX_KERNEL_BROWSER_HEADLESS=1: this checks headed desktop sizing without starting a screen.
+ const host=new HostChromium('/unstarted',{environment:{}});
  // The owned desktop holds the largest headed page (its per-side bound) and Chrome's band above it.
  assert.deepEqual(host.desktop.size,{width:pageBound.headed.side,height:pageBound.headed.side+chromeBandHeight});
  assert.equal(host.scale,1,'screen capacity never selects DSF2 rendering');
@@ -343,12 +346,13 @@ setInterval(()=>{},1000);
  }
 });
 
-test('row 665: headless and headed launches disable background timer and renderer throttling',async()=>{
- const {launchArguments}=await import('./kernel-browser-process.mjs');
+test('ordinary hidden tabs rely on Chrome native throttling instead of global disable-backgrounding flags',async()=>{
+ const {launchArguments,launchFlagVisibility}=await import('./kernel-browser-process.mjs');
  for(const [headless,display] of [[true,false],[false,false],[false,true]]){
   const args=launchArguments('/private',headless,display);
   for(const flag of ['--disable-renderer-backgrounding','--disable-background-timer-throttling','--disable-backgrounding-occluded-windows']){
-   assert.ok(args.includes(flag),`expected ${flag} for headless=${headless} display=${display}`);
+   assert.ok(!args.includes(flag),`unexpected global ${flag} for headless=${headless} display=${display}`);
+   assert.equal(Object.hasOwn(launchFlagVisibility,flag),false,`retired ${flag} must leave launchFlagVisibility`);
   }
  }
 });
@@ -707,4 +711,15 @@ test('row 2072 at rest the host asks its helper threads for nothing', linuxOnly,
   assert.deepEqual(seen.filter(type => type !== 'Timeout'), [], 'no file is read through the thread pool');
   assert(seen.length <= 1, `${seen.length - 1} looks in 1.3 seconds`);
  });
+});
+
+test('row 2406: launchArguments passes saved windowLayout to --window-size and keeps default geometry when absent', async () => {
+ const {launchArguments} = await import('./kernel-browser-process.mjs');
+ const {displayGeometry} = await import('./kernel-browser-geometry.mjs');
+ const withSaved = launchArguments('/private', false, true, 1, [], [], true, [], {width: 390, height: 704});
+ assert(withSaved.includes(`--window-size=390,${704 + chromeBandHeight}`), `expected saved --window-size in ${JSON.stringify(withSaved)}`);
+ const headlessSaved = launchArguments('/private', true, false, 1, [], [], false, [], {width: 900, height: 600});
+ assert(headlessSaved.includes('--window-size=900,600'), `expected headless saved --window-size in ${JSON.stringify(headlessSaved)}`);
+ const defaultArgs = launchArguments('/private', false, true, 1, [], [], true, [], null);
+ assert(defaultArgs.includes(`--window-size=${displayGeometry.width},${displayGeometry.height + chromeBandHeight}`));
 });

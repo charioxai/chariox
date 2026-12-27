@@ -542,6 +542,15 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
         other => panic!("expected NeedsYou approval card, got {other:?}"),
     }
 
+    let expected_thread_len = harness
+        .runtime_state()
+        .messages_service()
+        .get_thread("alice", &thread_id, None, None)
+        .unwrap()
+        .1
+        .len()
+        + 1;
+
     harness
         .dispatch_as_user(
             "alice",
@@ -552,14 +561,21 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
         )
         .expect("answer approval card");
 
-    // Wait briefly for the spawned Send settlement task to deliver the SMS.
+    // Wait for the spawned Send settlement task to deliver the SMS via the modem and commit it to
+    // the thread store (`send_sms` completes before `record_sms_message` persists the row).
     harness.block_on_test_task(async {
-        for _ in 0..40 {
-            if backend.sent_messages().len() == 2 {
+        for _ in 0..200 {
+            let committed = harness
+                .runtime_state()
+                .messages_service()
+                .get_thread("alice", &thread_id, None, None)
+                .is_ok_and(|(_, msgs)| msgs.len() >= expected_thread_len);
+            if backend.sent_messages().len() == 2 && committed {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -1233,6 +1249,7 @@ impl SendPreviewRig {
                     custom_reply: None,
                     passkey: None,
                     passkey_remember_minutes: None,
+                    files: None,
                 }),
             )
             .expect("answer the send-preview card");
@@ -1982,6 +1999,7 @@ fn messages_sms_send_preview_card_is_person_only_across_all_agent_paths() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
 
     // Path 2: Owner Room reach RespondToInteraction is refused.
@@ -2259,39 +2277,39 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
     assert!(lowered.ok);
 }
 
-#[test]
-fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
-    fn wait_woken(
-        rig: &SendPreviewRig,
-        card_id: &str,
-    ) -> crate::durable_state::agent_lifecycle::InboxEvent {
-        let state = rig.harness.runtime_state();
-        let store = state.durable_state_store();
-        rig.harness.block_on_test_task(async {
-            for _ in 0..80 {
-                if let Some(event) = store
-                    .agent_inbox(&rig.session, &rig.agent, 0)
-                    .unwrap()
-                    .into_iter()
-                    .find(|event| {
-                        event.kind == "sms_send_answered"
-                            && event.payload["card_id"] == card_id
-                            && event.attempted_at_ms.is_some()
-                    })
-                {
-                    return event;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-            let current = store
+fn wait_woken(
+    rig: &SendPreviewRig,
+    card_id: &str,
+) -> crate::durable_state::agent_lifecycle::InboxEvent {
+    let state = rig.harness.runtime_state();
+    let store = state.durable_state_store();
+    rig.harness.block_on_test_task(async {
+        for _ in 0..80 {
+            if let Some(event) = store
                 .agent_inbox(&rig.session, &rig.agent, 0)
                 .unwrap()
                 .into_iter()
-                .find(|event| event.payload["card_id"] == card_id);
-            panic!("idle agent was not woken immediately for {card_id}: {current:?}");
-        })
-    }
+                .find(|event| {
+                    event.kind == "sms_send_answered"
+                        && event.payload["card_id"] == card_id
+                        && event.attempted_at_ms.is_some()
+                })
+            {
+                return event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let current = store
+            .agent_inbox(&rig.session, &rig.agent, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.payload["card_id"] == card_id);
+        panic!("idle agent was not woken immediately for {card_id}: {current:?}");
+    })
+}
 
+#[test]
+fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
     // 1. Send wakes the idle agent immediately (no 30s sweep).
     {
         let rig = SendPreviewRig::new_local();
@@ -2583,4 +2601,224 @@ fn row_1968_a_read_text_waits_locked_until_the_person_opens_the_vault() {
             vec![("Are you free?".into(), None), ("At six then".into(), None)]
         )
     );
+}
+
+#[test]
+fn messages_row2534_agent_gets_uncertain_state_and_sentence_and_can_send_again() {
+    let rig = SendPreviewRig::new_local();
+    rig.set_agent_texts(AgentSwitch::Allow);
+    let _ = rig.launch_agent(&rig.agent);
+
+    // 1. Direct agent send that becomes uncertain returns state="uncertain" and the plain sentence.
+    rig.backend.uncertain_next_send(None);
+    let first = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+12025550899", "body": "On my way" }),
+        )
+        .expect("uncertain send returns ok tool result");
+    assert_eq!(first.payload["kind"], "sent");
+    assert_eq!(first.payload["message"]["state"], "uncertain");
+    assert_eq!(
+        first.payload["message"]["error_message"],
+        crate::messages::UNCERTAIN_SMS_MESSAGE
+    );
+    assert_eq!(
+        first.payload["status"],
+        crate::messages::UNCERTAIN_SMS_MESSAGE
+    );
+
+    // 2. When the person asks the agent to send again, there is no block and no extra question.
+    let second = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+12025550899", "body": "On my way (second ask)" }),
+        )
+        .expect("second send allowed without block");
+    assert_eq!(second.payload["kind"], "sent");
+    assert_eq!(second.payload["message"]["state"], "sent");
+    assert_eq!(rig.backend.sent_messages().len(), 2);
+
+    // 3. Send-preview approval card reports status="uncertain" and the plain sentence in inbox.
+    rig.set_agent_texts(AgentSwitch::Ask);
+    rig.backend.uncertain_next_send(None);
+    let waiting = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+12025550899", "body": "Approved uncertain send" }),
+        )
+        .expect("held on send-preview card");
+    let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
+    rig.answer(&card_id, "send");
+    let event = wait_woken(&rig, &card_id);
+    assert_eq!(event.payload["status"], "uncertain");
+    assert!(
+        event.payload["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(crate::messages::UNCERTAIN_SMS_MESSAGE)),
+        "{event:?}"
+    );
+}
+
+#[test]
+fn person_asked_owner_agent_sends_sms_without_card_while_off_paid_guest_and_autonomous_stay_gated()
+{
+    let rig = SendPreviewRig::new_local();
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Ask,
+    );
+
+    // 1) Autonomous call (no owner turn) still raises the Send/Cancel preview card.
+    let autonomous = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+12025550303", "body": "Unasked text." }),
+        )
+        .expect("autonomous send raises preview card");
+    assert_eq!(autonomous.payload["kind"], "approval_requested");
+    assert!(rig.backend.sent_messages().is_empty());
+
+    // 2) Owner asks their Room agent in this turn: normal SMS sends without a card.
+    rig.harness.with_app_mut(|app| {
+        crate::test_support::admit_room_test_turn(app, &rig.session, &rig.agent);
+    });
+    let sent = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+12025550303", "body": "On my way." }),
+        )
+        .expect("person-asked owner agent sends SMS without preview card");
+    assert_eq!(
+        sent.payload["kind"], "sent",
+        "person-asked send must go out without card: {}",
+        sent.payload
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    // 3) Paid / premium-area SMS stays gated on a card (payment boundary).
+    let paid_reply = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+18765550100", "body": "DONATE" }),
+        )
+        .expect("paid number still requests preview card");
+    assert_eq!(paid_reply.payload["kind"], "approval_requested");
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    // 4) Switch Off stays refused even when the person asked in this turn.
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Off,
+    );
+    let off_err = rig
+        .tool(
+            MESSAGES_SEND,
+            serde_json::json!({ "to": "+12025550303", "body": "Blocked by off." }),
+        )
+        .expect_err("AgentSwitch::Off must still refuse even on a person-asked turn");
+    assert!(
+        off_err.to_string().contains("TURNED_OFF") || off_err.to_string().contains("off"),
+        "expected TURNED_OFF refusal: {off_err}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    // 5) Guest-owned agent stays refused even with an active prompt.
+    crate::runtime::state::agent_texts::set_for_test(
+        &rig.harness.runtime_state(),
+        AgentSwitch::Ask,
+    );
+    let guest_agent_id = rig.harness.with_app_mut(|app| {
+        let mut req = crate::agent::CreateAgentRequest::new(rig.session.clone(), "dev-stub");
+        req.alias = Some("guest-sms-agent".to_string());
+        req.owner_user_id = "guest-user".to_string();
+        req.works_for_a_guest = true;
+        let guest_agent = app.spawn_agent(req).unwrap();
+        let guest_attachment = crate::app::KernelSessionService::new(app)
+            .attach(crate::attachment::AttachRequest::for_user(
+                &rig.session,
+                "guest-sms-attachment",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+                "guest-user",
+            ))
+            .unwrap();
+        let turn = crate::session::PromptQueueItem::new(
+            app.sessions_mut().reserve_prompt_id(),
+            guest_attachment.id(),
+            guest_agent.id(),
+            "send sms",
+            crate::session::PromptStatus::Queued,
+        );
+        app.prompt_owner_submit_prepared_prompt(&rig.session, turn, false)
+            .unwrap();
+        guest_agent.id().to_string()
+    });
+    let guest_err = rig
+        .harness
+        .block_on_test_task(async {
+            rig.harness
+                .runtime_state()
+                .dispatch_meta_runtime_tool_call_for_agent(
+                    &rig.session,
+                    &guest_agent_id,
+                    MESSAGES_SEND,
+                    serde_json::json!({ "to": "+12025550303", "body": "Guest text." }),
+                )
+                .await
+        })
+        .expect_err("guest agent must stay refused from sending owner SMS");
+    assert!(
+        guest_err.to_string().contains("messages_owner_only")
+            || guest_err.to_string().contains("Only the phone owner"),
+        "unexpected guest SMS error: {guest_err}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    // 6) Forwarded cross-kernel SMS (`messages_for_approved_agent`): `forwarded_person_asked = true`
+    //    sends ordinary SMS without refusal, while `false` (autonomous or external grant) stays refused.
+    let forwarded_auto_err = rig
+        .harness
+        .block_on_test_task(async {
+            rig.harness
+                .runtime_state()
+                .messages_for_approved_agent(
+                    &rig.owner,
+                    "reach:remote-run-1",
+                    MessagesCommand::Send {
+                        to: "+12025550303".into(),
+                        body: "Remote autonomous text.".into(),
+                    },
+                    false,
+                )
+                .await
+        })
+        .expect_err("forwarded autonomous reach send must stay refused on Ask");
+    assert_eq!(
+        crate::runtime::kernel_access::Refusal::exact(&forwarded_auto_err),
+        Some(crate::runtime::kernel_access::Refusal::TextNeedsApproval)
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    let forwarded_asked = rig
+        .harness
+        .block_on_test_task(async {
+            rig.harness
+                .runtime_state()
+                .messages_for_approved_agent(
+                    &rig.owner,
+                    "reach:remote-run-1",
+                    MessagesCommand::Send {
+                        to: "+12025550303".into(),
+                        body: "Remote person-asked text.".into(),
+                    },
+                    true,
+                )
+                .await
+        })
+        .expect("forwarded person-asked reach send must succeed without refusal");
+    assert!(
+        matches!(forwarded_asked, MessagesResult::Sent { .. }),
+        "expected MessagesResult::Sent, got {forwarded_asked:?}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 2);
 }

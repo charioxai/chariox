@@ -603,6 +603,7 @@ impl KernelRuntimeOwnedState {
                     choice_id: None,
                     reply: None,
                     withdrawn: false,
+                    files: Vec::new(),
                 });
             }
             return Ok(());

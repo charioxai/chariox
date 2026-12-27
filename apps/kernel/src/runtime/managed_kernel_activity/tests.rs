@@ -1138,4 +1138,5 @@ fn reporter_starts_only_for_an_exact_confirmed_managed_kernel() {
     config.host_machine_id = "different-machine".to_string();
     assert!(ManagedKernelActivityReporter::from_runtime(&config, Some(&registration)).is_err());
 }
+mod upload;
 mod working_agents;

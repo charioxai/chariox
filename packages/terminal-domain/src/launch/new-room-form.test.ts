@@ -126,7 +126,7 @@ test("tracker#387 a reply that omits the signed-in provider never readies Create
   assert.deepEqual([row(listed, "provider").value, row(listed, "account").value, listed.create.ready], ["antigravity", "copy-8f89775e", true])
 
   const omitted = drill(["claude-headless", "claude-p"])
-  assert.deepEqual(omitted.create, { ready: false, reason: "claude-1 needs sign-in. Sign in through Provider Accounts." })
+  assert.deepEqual(omitted.create, { ready: false, reason: "claude-1 needs sign-in. Sign in through Accounts." })
 
   const pickedClaude = drill(["claude-headless", "claude-p"], { provider: "claude-p" })
   assert.equal(pickedClaude.create.ready, true, "a person who picks the signed-out provider still may")
@@ -338,4 +338,31 @@ test("Row 313: a free OpenCode model with no signed-in account says it is free a
     providerAccountWarning("opencode", [], "default", null, "opencode/gpt-5.4") ?? "",
     /default is not available on this machine/,
   )
+})
+
+test("Row 2580: with no signed-in provider, free OpenCode models are chosen over signed-out Claude and ready to start", () => {
+  const mixedCatalog = {
+    all: [
+      { id: "claude-p", name: "Claude", models: Object.fromEntries([model("claude-haiku-5-5", ["low"])]) },
+      {
+        id: "opencode",
+        name: "OpenCode Zen",
+        models: Object.fromEntries([model("gpt-5.4"), model("deepseek-v4.1-flash-free")]),
+      },
+    ],
+    default: { "claude-p": "claude-haiku-5-5", opencode: "gpt-5.4" },
+    connected: ["claude-p", "opencode"],
+  }
+  const mixedAccounts = [
+    account("claude", "claude-1", "claude-1", true, "not_configured"),
+    account("opencode", "opencode-1", "opencode-1", true, "not_configured"),
+  ]
+  const form = resolve({
+    defaults: { provider: null, model: null, effort: null },
+    catalog: { catalog: mixedCatalog, accounts: mixedAccounts, revisions: null },
+  })
+  assert.equal(row(form, "provider").value, "opencode")
+  assert.equal(row(form, "model").value, "opencode/deepseek-v4.1-flash-free")
+  assert.equal(row(form, "account").display, "Free model · no sign-in needed")
+  assert.equal(form.create.ready, true)
 })

@@ -344,3 +344,329 @@ fn a_refused_save_of_a_failed_entry_is_saved_after_the_notices_deadline_too() {
     assert_eq!(stored_run(&db, &run).0, "Failed");
     drop(blocker);
 }
+
+fn queued_prompt_count(db: &rusqlite::Connection, session: &str) -> i64 {
+    db.query_row(
+        "SELECT COUNT(*) FROM durable_workflow_hot_entities WHERE session_id=?1 AND entity_kind='queued_prompt'",
+        [session],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn stored_runs_for_queue_item(
+    db: &rusqlite::Connection,
+    session: &str,
+    queue_item_id: &str,
+) -> Vec<crate::session::WorkflowRun> {
+    let mut stmt = db
+        .prepare(
+            "SELECT payload_json FROM durable_workflow_runs
+             WHERE session_id=?1 AND json_extract(payload_json,'$.queue_item_id')=?2",
+        )
+        .unwrap();
+    stmt.query_map(rusqlite::params![session, queue_item_id], |row| {
+        row.get::<_, String>(0)
+    })
+    .unwrap()
+    .map(|row| serde_json::from_str::<crate::session::WorkflowRun>(&row.unwrap()).unwrap())
+    .collect()
+}
+
+fn enqueue_waiting_manual_prompt(
+    runtime: &KernelRuntimeState,
+    session: &str,
+    prompt: &str,
+) -> (String, String, crate::session::WorkflowQueuedPrompt) {
+    let snapshot = runtime.owned.session_store.get_session(session).unwrap();
+    let workflow = snapshot.workflows()[0].id().to_string();
+    let endpoint = snapshot.workflows()[0].endpoints()[0].id().to_string();
+    let (outcome, _) = runtime
+        .owned
+        .workflow_enqueue_prompt_and_maybe_start(
+            session,
+            &workflow,
+            &endpoint,
+            Some(prompt.to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+    let crate::app::workflow_runtime::WorkflowLaunchOutcome::Enqueued { queued_prompt, .. } =
+        outcome
+    else {
+        panic!("expected busy workflow to enqueue the second prompt");
+    };
+    (workflow, endpoint, *queued_prompt)
+}
+
+fn assert_queued_prompt_settled(
+    runtime: &KernelRuntimeState,
+    session: &str,
+    queued: &crate::session::WorkflowQueuedPrompt,
+    expected_prompt: &str,
+) {
+    let db = database(runtime);
+    assert_eq!(
+        queued_prompt_count(&db, session),
+        0,
+        "ended Room must not leave queued prompts in durable_workflow_hot_entities"
+    );
+    let runs = stored_runs_for_queue_item(&db, session, queued.id());
+    assert_eq!(
+        runs.len(),
+        1,
+        "waiting workflow prompt must remain visible once in run history"
+    );
+    let run = &runs[0];
+    assert_eq!(run.status(), crate::session::WorkflowRunStatus::Stopped);
+    assert!(
+        run.node_runs().is_empty(),
+        "a queued prompt that never started must have no node runs"
+    );
+    assert_eq!(run.invocation_prompt(), Some(expected_prompt));
+    assert_eq!(run.queue_item_id(), Some(queued.id()));
+    assert!(
+        run.was_stopped_with_ended_room(),
+        "failure events must record cause room_ended: {:?}",
+        run.failure_events()
+    );
+    let message = run
+        .failure_events()
+        .last()
+        .map(|event| event.message())
+        .unwrap_or("");
+    assert!(
+        message.contains("Not started: the Room was ended"),
+        "expected clear not-started room-ended reason, got: {message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_a_room_ends_waiting_workflow_prompts_and_reopen_plus_restart_starts_nothing() {
+    let (runtime, session, active_run, blocker, _root) = tokio::task::block_in_place(blocked_entry);
+    let (workflow, endpoint, queued) = tokio::task::block_in_place(|| {
+        enqueue_waiting_manual_prompt(&runtime, &session, "queued while busy")
+    });
+    assert_eq!(
+        queued_prompt_count(&database(&runtime), &session),
+        1,
+        "queued prompt must be durable before ending the Room"
+    );
+
+    runtime.end_session(&session).await.unwrap();
+    assert_queued_prompt_settled(&runtime, &session, &queued, "queued while busy");
+
+    runtime
+        .restore_ended_room(&session, "test_reopen")
+        .await
+        .unwrap();
+    let reopened = runtime.owned.session_store.get_session(&session).unwrap();
+    assert!(
+        reopened.workflow_queued_prompts().is_empty(),
+        "reopened Room must not keep queued prompts from before it ended"
+    );
+    let crate::local::LocalDaemonResponse::WorkflowRunsListed { workflow_runs, .. } = runtime
+        .owned
+        .workflow_list_runs(
+            crate::local::ListWorkflowRunsRequest {
+                session_id: session.clone(),
+                workflow_ref: Some(workflow.clone()),
+                cursor: None,
+                limit: None,
+            },
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("expected WorkflowRunsListed response");
+    };
+    assert!(
+        workflow_runs.iter().any(|run| {
+            run.queue_item_id() == Some(queued.id())
+                && run.status() == crate::session::WorkflowRunStatus::Stopped
+                && run.was_stopped_with_ended_room()
+                && run
+                    .failure_events()
+                    .last()
+                    .is_some_and(|event| event.message().contains("Not started: the Room was ended"))
+        }),
+        "reopened Room must keep the stopped queued prompt readable in ListWorkflowRuns: {workflow_runs:?}"
+    );
+
+    let config = runtime.owned.config_projection.snapshot();
+    drop(blocker);
+    drop(runtime);
+
+    let runtime = tokio::task::block_in_place(|| {
+        runtime_state_from_app(DaemonApp::bootstrap(config).unwrap())
+    });
+    let _ = runtime.recover_durable_runtime_after_restart().await;
+
+    let restarted = runtime.owned.session_store.get_session(&session).unwrap();
+    assert!(
+        restarted.workflow_queued_prompts().is_empty(),
+        "restarted reopened Room must have no queued prompts"
+    );
+    let db = database(&runtime);
+    let open_runs: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM durable_workflow_runs WHERE session_id=?1 AND status NOT IN ('Stopped','Completed','Failed')",
+            [&session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        open_runs, 0,
+        "restarting after reopening an ended Room must not start the old queued prompt by itself"
+    );
+    assert_settled(&runtime, &active_run);
+    assert_queued_prompt_settled(&runtime, &session, &queued, "queued while busy");
+
+    // A new prompt explicitly started by a person in the reopened Room still starts normally.
+    let (outcome, _) = tokio::task::block_in_place(|| {
+        runtime.owned.workflow_enqueue_prompt_and_maybe_start(
+            &session,
+            &workflow,
+            &endpoint,
+            Some("started after reopen".into()),
+            None,
+            None,
+        )
+    })
+    .unwrap();
+    let crate::app::workflow_runtime::WorkflowLaunchOutcome::Started { workflow_run, .. } = outcome
+    else {
+        panic!("a new prompt started in the reopened Room must start normally");
+    };
+    assert_eq!(
+        workflow_run.invocation_prompt(),
+        Some("started after reopen")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_a_room_settles_obligation_waiting_on_queued_workflow_prompt() {
+    let (runtime, session, _active_run, blocker, _root) =
+        tokio::task::block_in_place(blocked_entry);
+    let (_, _, queued) = tokio::task::block_in_place(|| {
+        enqueue_waiting_manual_prompt(&runtime, &session, "queued for waiter")
+    });
+    let before = runtime.owned.session_store.get_session(&session).unwrap();
+    assert_eq!(
+        runtime
+            .owned
+            .agent_workflow_obligation_outcome(&before, queued.id())
+            .unwrap(),
+        None,
+        "obligation must stay open while prompt is queued"
+    );
+
+    runtime.end_session(&session).await.unwrap();
+    runtime
+        .restore_ended_room(&session, "test_reopen")
+        .await
+        .unwrap();
+    let reopened = runtime.owned.session_store.get_session(&session).unwrap();
+    assert_eq!(
+        runtime
+            .owned
+            .agent_workflow_obligation_outcome(&reopened, queued.id())
+            .unwrap(),
+        Some(false),
+        "obligation waiting on a queued prompt must settle when the Room ends"
+    );
+    let settled_run = runtime
+        .owned
+        .agent_workflow_run_of(&reopened, queued.id())
+        .unwrap()
+        .expect("stopped queued prompt must resolve via agent_workflow_run_of");
+    assert_eq!(
+        settled_run.status(),
+        crate::session::WorkflowRunStatus::Stopped
+    );
+    let answer = crate::runtime::state::agent_workflow_tasks::workflow_failure_answer(&settled_run);
+    assert!(
+        answer["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Not started: the Room was ended"),
+        "waiter failure answer must explain the Room ended: {answer}"
+    );
+    drop(blocker);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_prompt_an_older_kernel_left_in_an_ended_room_is_settled_at_the_start() {
+    let (runtime, session, active_run, blocker, _root) = tokio::task::block_in_place(blocked_entry);
+    let (_, _, queued) = tokio::task::block_in_place(|| {
+        enqueue_waiting_manual_prompt(&runtime, &session, "left by older kernel")
+    });
+    let config = runtime.owned.config_projection.snapshot();
+    let mut room = serde_json::to_value(
+        runtime
+            .owned
+            .session_store
+            .get_session(&session)
+            .unwrap()
+            .durable_runtime_snapshot(),
+    )
+    .unwrap();
+    room["status"] = serde_json::json!("Ended");
+    assert_eq!(room["workflow_queued_prompts"].as_array().unwrap().len(), 1);
+    let db = database(&runtime);
+    drop(blocker);
+    drop(runtime);
+    db.execute(
+        "INSERT INTO durable_state_events(event_id,kind,subject_id,timestamp_ms,payload_json) VALUES('older-kernel-queued-end','session.ended',?1,?2,?3)",
+        rusqlite::params![
+            session,
+            crate::session::unix_epoch_ms() as i64,
+            serde_json::json!({"session": room, "reason": "runtime_end_session"}).to_string()
+        ],
+    )
+    .unwrap();
+    assert_eq!(queued_prompt_count(&db, &session), 1);
+    drop(db);
+
+    let runtime = tokio::task::block_in_place(|| {
+        runtime_state_from_app(DaemonApp::bootstrap(config.clone()).unwrap())
+    });
+    assert_settled(&runtime, &active_run);
+    assert_queued_prompt_settled(&runtime, &session, &queued, "left by older kernel");
+
+    runtime
+        .restore_ended_room(&session, "test_reopen")
+        .await
+        .unwrap();
+    drop(runtime);
+
+    let runtime = tokio::task::block_in_place(|| {
+        runtime_state_from_app(DaemonApp::bootstrap(config).unwrap())
+    });
+    let _ = runtime.recover_durable_runtime_after_restart().await;
+    assert_queued_prompt_settled(&runtime, &session, &queued, "left by older kernel");
+    let restarted = runtime.owned.session_store.get_session(&session).unwrap();
+    assert!(restarted.workflow_queued_prompts().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_save_of_an_ended_room_does_not_resurrect_its_queued_prompt() {
+    let (runtime, session, active_run, blocker, _root) = tokio::task::block_in_place(blocked_entry);
+    let (_, _, queued) = tokio::task::block_in_place(|| {
+        enqueue_waiting_manual_prompt(&runtime, &session, "late save queued prompt")
+    });
+    let before_the_end = runtime.owned.session_store.get_session(&session).unwrap();
+    assert_eq!(before_the_end.workflow_queued_prompts().len(), 1);
+
+    runtime.end_session(&session).await.unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .persist_workflow_runtime_transition(&before_the_end, "late_save")
+        .unwrap();
+
+    assert_settled(&runtime, &active_run);
+    assert_queued_prompt_settled(&runtime, &session, &queued, "late save queued prompt");
+    drop(blocker);
+}

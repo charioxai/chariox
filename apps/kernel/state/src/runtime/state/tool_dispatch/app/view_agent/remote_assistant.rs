@@ -47,8 +47,24 @@ impl KernelRuntimeState {
             .check_inspected_release(None, &binding)
             .await
             .map_err(|_| stale_release())?;
-        let action =
-            declared_actions::find_declared(&facts.declared, name).map_err(action_error)?;
+        self.app_control()
+            .user_views()
+            .renew(owner, view_id, tokio::time::Instant::now());
+        if name == "chariox.lease" {
+            let lease_ms = self
+                .app_control()
+                .user_views()
+                .lease_duration(view_id)
+                .unwrap_or(crate::runtime::user_app_views::ASSISTANT_LEASE)
+                .as_millis();
+            return Ok(json!({ "lease_ms": lease_ms }));
+        }
+        if name == "chariox.methods" {
+            let rules = self.agent_rules_for(&binding, &facts).await?;
+            return Ok(assistant_methods_payload(&binding, &facts, &rules));
+        }
+        let action = declared_actions::find_declared(&facts.declared, name)
+            .map_err(|err| with_methods_discovery_hint(action_error(err)))?;
         declared_actions::check_input(action, &input).map_err(action_error)?;
         let (input, by_person) = match self
             .remote_door(call, &binding, &facts, name, input.into())

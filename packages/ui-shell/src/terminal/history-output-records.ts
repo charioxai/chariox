@@ -1,17 +1,16 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { historyPageEntryRecord } from "@chariox/terminal-domain"
+import { historyPageEntryRecord, type ProviderCatalog } from "@chariox/terminal-domain"
 import { expandHistoryPageSequences } from "./history-page-sequences.js"
 import { terminalPromptAttachmentKind } from "./prompt-attachment-controller.js"
 import {
-  terminalRuntimeNoticeEntryKey,
+  parseRuntimeNoticeKind,
+  parseRuntimeNoticeReason,
   terminalRuntimeNoticeEntryRole,
-  terminalRuntimeNoticeIsPromptDelivery,
-  terminalRuntimeNoticeIsSteerDelivery,
-  terminalRuntimeNoticeIsTaskStatus,
   terminalRuntimeNoticeShouldRenderInAgentPane,
   terminalRuntimeNoticeText,
 } from "../terminal-runtime-notice.js"
+import type { RuntimeNoticeKind } from "@chariox/kernel-client"
 import type {
   TerminalOutputEntry,
   TerminalOutputRole,
@@ -60,6 +59,7 @@ import {
 type TerminalHistoryEntryProjectionOptions = {
   fallbackAgentId: string | null
   mergeScope?: string | null
+  catalog?: ProviderCatalog | null | undefined
 }
 
 type TerminalHistoryEntryProjection =
@@ -139,11 +139,9 @@ export function projectTerminalHistoryEntry(
   const header = terminalOutputRecordHeader(record)
   const outputKind = header.outputKind
   const source = readStringField(record, "source")
-  const deadlineRefusal = outputKind === "notice"
-    && readStringField(record, "notice_reason") === "agent_deadline_reached"
-  const noticeReason = deadlineRefusal ? "agent_deadline_reached" as const
-    : outputKind === "notice" && terminalRuntimeNoticeIsSteerDelivery(text) ? "steer_unconfirmed" as const
-    : outputKind === "notice" && terminalRuntimeNoticeIsPromptDelivery(text) ? "prompt_unconfirmed" as const : undefined
+  const noticeKind = outputKind === "notice" ? (parseRuntimeNoticeKind(record.notice_kind) ?? "status") : undefined
+  const noticeReason = outputKind === "notice" ? parseRuntimeNoticeReason(record.notice_reason) : undefined
+  const deadlineRefusal = noticeReason === "agent_deadline_reached"
   const transcriptProjection = outputKind === "notice"
     ? null
     : terminalRecordTranscriptProjection(record, text)
@@ -151,12 +149,13 @@ export function projectTerminalHistoryEntry(
     ? transcriptProjection.renderInAgentPane
     : shouldRenderTerminalHistoryRecordInAgentPane(outputKind, text, source, {
         passiveTelemetry: externalProviderObservedEntryIsPassiveTelemetry(record),
+        noticeKind,
       })
   if (!shouldRender && !deadlineRefusal) {
     return { state: "ignored", reason: "filtered" }
   }
 
-  const role = deadlineRefusal ? "status" : transcriptProjection?.role ?? historyOutputRole(outputKind, text)
+  const role = deadlineRefusal ? "status" : transcriptProjection?.role ?? historyOutputRole(outputKind, text, noticeKind)
   const entryText = terminalOutputEntryText(role, transcriptProjection?.text ?? text)
   const agentId = header.agentId ?? options.fallbackAgentId
   if (!agentId) {
@@ -183,9 +182,7 @@ export function projectTerminalHistoryEntry(
     role,
     ...externalProviderMetadata,
   }) : undefined
-  const key = outputKind === "notice" && terminalRuntimeNoticeIsTaskStatus(entryText)
-    ? terminalRuntimeNoticeEntryKey(agentId, header.providerRunId, entryText)
-    : terminalHistoryEntryKey({
+  const key = terminalHistoryEntryKey({
     providerRunId,
     mergeKey,
     mergeScope: options.mergeScope ?? null,
@@ -197,7 +194,7 @@ export function projectTerminalHistoryEntry(
     append,
     replace,
   })
-  const shownText = outputKind === "notice" ? terminalRuntimeNoticeText(entryText) : entryText
+  const shownText = outputKind === "notice" ? terminalRuntimeNoticeText(entryText, options.catalog) : entryText
   return {
     state: "projected",
     key,
@@ -215,6 +212,7 @@ export function projectTerminalHistoryEntry(
     entry: {
       key,
       role,
+      ...(noticeKind ? { noticeKind } : {}),
       ...(noticeReason ? { noticeReason } : {}),
       agentId,
       // The "history" fallback scopes cache keys, never a kernel run identity.
@@ -429,10 +427,10 @@ export function shouldRenderTerminalHistoryRecordInAgentPane(
   kind: string,
   text: string,
   source?: string | null,
-  options: { readonly passiveTelemetry?: boolean } = {},
+  options: { readonly passiveTelemetry?: boolean; readonly noticeKind?: RuntimeNoticeKind } = {},
 ): boolean {
   if (kind === "notice") {
-    return terminalRuntimeNoticeShouldRenderInAgentPane(text)
+    return terminalRuntimeNoticeShouldRenderInAgentPane(text, options.noticeKind)
   }
   return terminalRecordShouldRenderInAgentPane(kind, text, {
     externalObserved: isExternalProviderObservedSource(source),
@@ -440,9 +438,9 @@ export function shouldRenderTerminalHistoryRecordInAgentPane(
   })
 }
 
-function historyOutputRole(kind: string, text: string): TerminalOutputRole {
+function historyOutputRole(kind: string, text: string, noticeKind?: RuntimeNoticeKind): TerminalOutputRole {
   if (kind === "notice") {
-    return terminalRuntimeNoticeEntryRole(text)
+    return terminalRuntimeNoticeEntryRole(noticeKind)
   }
   return terminalRecordTranscriptProjection({ kind }, text).role
 }

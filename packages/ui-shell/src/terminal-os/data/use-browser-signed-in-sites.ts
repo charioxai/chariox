@@ -70,8 +70,8 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
    * Says whether the machine answered. A repeated read goes over the connection that is open anyway (`shared`) and
    * shows nothing until its answer is there.
    */
-  const loadOne = useCallback(async (id: KernelId, shared?: Pick<Navigator, "requestKernel">): Promise<boolean> => {
-    if (!host) return false
+  const loadOne = useCallback(async (id: KernelId, shared?: Pick<Navigator, "requestKernel">): Promise<{ readonly answered: boolean; readonly status?: BrowserSitesState["status"] }> => {
+    if (!host) return { answered: false }
     const seq = (seqRef.current.get(id) ?? 0) + 1
     seqRef.current.set(id, seq)
     const isCurrent = () => mountedRef.current && hostRef.current === host && activeIdsRef.current.has(id) && seqRef.current.get(id) === seq
@@ -82,15 +82,15 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
       const reply = link
         ? await (await link.client).send(browserSignedInSitesRequest, { timeoutMs: readLimitMs, retryOnTimeout: false })
         : await boundedSend({ send: sharedSend(shared!, id) }, runAfter)(browserSignedInSitesRequest)
-      if (!isCurrent()) return true
+      if (!isCurrent()) return { answered: true }
       const parsed = parseBrowserSignedInSitesReply(reply)
       updateKernelState(id, () => ({ status: parsed.state, sites: parsed.sites }))
-      return true
+      return { answered: true, status: parsed.state }
     } catch {
-      if (!isCurrent()) return false
+      if (!isCurrent()) return { answered: false }
       // Keep last-known site rows when a background refresh fails; only show error when nothing was loaded yet.
       updateKernelState(id, previous => (hasKnownSites(previous) ? previous! : { status: "error", sites: [] }))
-      return false
+      return { answered: false }
     } finally {
       await link?.close().catch(() => {})
     }
@@ -144,7 +144,7 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
     const ids = idsKey.split("\0") as KernelId[]
     return pollWhileVisible(async () => {
       const answered = await Promise.all(ids.map(id => loadOne(id, navigator)))
-      if (!answered.includes(true)) throw Error("no machine answered")
+      if (!answered.some(entry => entry.answered)) throw Error("no machine answered")
     }, { intervalMs: 5000, immediate: false })
   }, [host, idsKey, loadOne, navigator])
 
@@ -191,7 +191,7 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
   return {
     byKernel,
     signingOut,
-    refresh: async (id: KernelId): Promise<void> => { await loadOne(id) },
+    refresh: async (id: KernelId): Promise<BrowserSitesState["status"] | undefined> => (await loadOne(id)).status,
     signOut: signOutAction.run,
   }
 }

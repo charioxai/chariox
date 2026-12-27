@@ -13,7 +13,6 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac as _};
 use serde_json::json;
 use sha2::Sha256;
-use tokio::sync::Notify;
 
 use crate::boundary_constants::{ROOM_TOOL_REFUSED_CODE, ROOM_TOOL_RETRY_CODE};
 use crate::config::{CredentialVaultUnlockPolicy, DaemonConfig, UserCredentialVaultConfig};
@@ -443,6 +442,24 @@ pub fn retain_remembered_machines(
     })
 }
 
+pub fn retire_cloud_directory_machines(
+    host_machine_id: &str,
+    projection: &RemoteRelayInventoryProjectionStore,
+) -> Result<u64, DaemonError> {
+    let mut generation = 0;
+    DaemonConfig::update_machine_registry(|registry| {
+        generation =
+            projection.retire_cloud_directory(crate::runtime::machine_presence::reconcile(
+                registry,
+                Vec::new(),
+                &projection.online_machine_ids(),
+                host_machine_id,
+                unix_epoch_ms(),
+            ));
+    })?;
+    Ok(generation)
+}
+
 // --- runtime_transport local auth & agent_cli token ---
 
 pub static KERNEL_LOCAL_AUTH_TOKEN: OnceLock<Option<Arc<str>>> = OnceLock::new();
@@ -476,14 +493,6 @@ pub fn agent_cli_authenticator(run: &RuntimeProviderRun) -> Option<Hmac<Sha256>>
 pub fn agent_cli_token_for_run(run: &RuntimeProviderRun) -> Option<String> {
     let signature = URL_SAFE_NO_PAD.encode(agent_cli_authenticator(run)?.finalize().into_bytes());
     Some(format!("{AGENT_CLI_PREFIX}{}.{signature}", run.id()))
-}
-
-// --- runtime::cloud_machine_notices wake ---
-
-pub static CLOUD_MACHINE_NOTICES_WAKE: Notify = Notify::const_new();
-
-pub fn enrollment_changed() {
-    CLOUD_MACHINE_NOTICES_WAKE.notify_one();
 }
 
 // --- runtime::state::tool_dispatch::app::view_agent ---

@@ -837,6 +837,8 @@ pub fn on_behalf_of_for_forward(
                 | LocalDaemonRequest::GetPersonInbox(_)
                 | LocalDaemonRequest::ListInboxCards(_)
                 | LocalDaemonRequest::SetAppAgentRule(_)
+                | LocalDaemonRequest::Messages(_)
+                | LocalDaemonRequest::Device(_)
         ) && directory::reads_person_asked(kernel)
             && runtime_state.reach_person_asked(&origin.grant_id),
     }

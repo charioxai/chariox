@@ -105,3 +105,62 @@ test("row 1668: app_install banner and notification card show plain wording for 
     assert.doesNotMatch(listText, /"appId"|"actions"|\{/)
   }
 })
+
+test("row 2576: app_install notification uses Store display name (Sheets) instead of fallback package id (Univer)", async () => {
+  const { personInboxResource } = await import("@chariox/terminal-domain")
+  const rawReview = {
+    actions: [],
+    appId: "com.chariox.univer",
+    capabilities: { filePicker: true },
+    publisherId: "com.chariox",
+    publisherName: "Chariox",
+    version: "1.0.1",
+  }
+  const inbox = personInboxResource.sanitize({
+    cards: [{
+      card_id: "app_install_sheets",
+      session_id: "room-1",
+      snoozed_until_ms: null,
+      delivery: "banner_and_sound",
+      origin: { kind: "app", label: "Univer", app_id: "com.chariox.univer", app_name: "Univer" },
+      body: {
+        needs_you: {
+          interaction: {
+            surface: "card",
+            card_type: "app_install",
+            id: "app_install_sheets",
+            kernel_operation_id: "install:inst-sheets",
+            kind: "choice",
+            level: "critical",
+            title: "Install App",
+            message: `Install this App with the declared capabilities?\n\n${JSON.stringify(rawReview, null, 2)}`,
+            requested_at_ms: 1_700_000_000_000,
+            choices: [
+              { id: "approve", label: "Install", style: "primary" },
+              { id: "decline", label: "Cancel", style: "secondary" },
+            ],
+            app_install: {
+              request_id: "req-sheets",
+              operation: "install",
+              review: rawReview,
+            },
+          },
+        },
+      },
+    }],
+    mutes: [],
+  })
+  const card = inbox?.cards[0]
+  assert.ok(card && card.kind === "needs_you")
+  const entry = {
+    key: `k1:${card.cardId}`,
+    kernel: { id: "k1", name: "box-1" },
+    card,
+  } as unknown as InboxEntry
+
+  const content = bannerContent(entry, { appDisplayName: "Sheets" })
+  assert.equal(content.senderLabel, "Sheets")
+  assert.equal(content.originLabel, "Sheets · box-1")
+  assert.equal(content.title, "Install Sheets?")
+  assert.doesNotMatch(`${content.senderLabel} ${content.title}`, /Univer/i)
+})

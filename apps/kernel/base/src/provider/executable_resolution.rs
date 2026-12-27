@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -304,6 +306,9 @@ pub fn standard_install_candidates(executable: &str) -> Vec<PathBuf> {
         if executable == "claude" {
             candidates.push(home.join(".claude/local").join(&name));
         }
+        if executable == "opencode" {
+            candidates.push(home.join(".opencode/bin").join(&name));
+        }
     }
     candidates.push(PathBuf::from("/opt/homebrew/bin").join(&name));
     candidates
@@ -469,5 +474,32 @@ mod tests {
                 "retargeting symlink to a new version directory must change executable revision"
             );
         }
+    }
+
+    #[test]
+    fn row_2113_standard_install_candidates_for_opencode_includes_npm_global_and_opencode_bin() {
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        let home = crate::test_support::TestTempDir::new("opencode-std-candidates");
+        std::env::set_var("HOME", home.path());
+        let name = format!("opencode{}", std::env::consts::EXE_SUFFIX);
+
+        let candidates = super::standard_install_candidates("opencode");
+        assert_eq!(
+            candidates,
+            vec![
+                home.path().join(".local/bin").join(&name),
+                home.path().join(".npm-global/bin").join(&name),
+                home.path().join(".bun/bin").join(&name),
+                home.path().join(".opencode/bin").join(&name),
+                PathBuf::from("/opt/homebrew/bin").join(&name),
+            ]
+        );
+        let codex_name = format!("codex{}", std::env::consts::EXE_SUFFIX);
+        assert!(
+            !super::standard_install_candidates("codex")
+                .contains(&home.path().join(".opencode/bin").join(&codex_name)),
+            "opencode-specific bin dir must only apply to opencode"
+        );
     }
 }

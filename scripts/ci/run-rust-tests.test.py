@@ -6,6 +6,9 @@
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -306,6 +309,111 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             with mock.patch.object(MODULE.subprocess, "check_output", return_value="deadbeef\n"):
                 with self.assertRaises(ValueError):
                     MODULE.resolve_prebuilt_kernel_lib(str(out_dir), "group-surface")
+
+    def test_row_2551_verify_prebuilt_kernel_bins_catches_cutoff_download_and_passes_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "kernel-lib-bins"
+            deps = out_dir / "deps"
+            deps.mkdir(parents=True)
+            rels = {
+                "node_worker_binary": "chariox-app-node-worker",
+                "device_test_binary": "deps/chariox-kernel-device-lib-test",
+                "base_test_binary": "deps/chariox-kernel-base-lib-test",
+                "state_test_binary": "deps/chariox-kernel-state-lib-test",
+                "group_state_test_binary": "deps/chariox-kernel-group-state-lib-test",
+                "group_runtime_test_binary": "deps/chariox-kernel-group-runtime-lib-test",
+                "group_surface_test_binary": "deps/chariox-kernel-group-surface-lib-test",
+            }
+
+            def populate_complete(dest):
+                shutil.rmtree(dest, ignore_errors=True)
+                (dest / "deps").mkdir(parents=True)
+                sha_map = {}
+                for key, rel in rels.items():
+                    p = dest / rel
+                    p.write_bytes(f"#!/bin/sh\necho {key}\n".encode())
+                    p.chmod(0o644)  # actions/download-artifact strips execute bits
+                    sha_map[rel] = MODULE.sha256_file(p)
+                targets = {
+                    name: {
+                        "binary": spec["binary_rel"],
+                        "manifest_dir": str(Path(spec["manifest_dir"]).resolve()),
+                    }
+                    for name, spec in MODULE.KERNEL_TEST_TARGETS.items()
+                }
+                manifest = {
+                    "source_commit": "deadbeef",
+                    "manifest_dir": str(Path("apps/kernel").resolve()),
+                    "base_manifest_dir": str(Path("apps/kernel/base").resolve()),
+                    "device_manifest_dir": str(Path("apps/kernel/device").resolve()),
+                    "state_manifest_dir": str(Path("apps/kernel/state").resolve()),
+                    **rels,
+                    "targets": targets,
+                    "sha256": sha_map,
+                }
+                (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+                return manifest
+
+            def run_cli_verify(dest, commit="deadbeef"):
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT),
+                        "verify-prebuilt-bins",
+                        "--prebuilt-dir",
+                        str(dest),
+                        "--expected-commit",
+                        commit,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            # 1. Cut-off download leaving an empty directory (no manifest.json) must fail closed with a clear sentence.
+            empty_dir = tmp_path / "cutoff-empty"
+            empty_dir.mkdir()
+            res_empty = run_cli_verify(empty_dir)
+            self.assertEqual(res_empty.returncode, 1)
+            self.assertIn("Download of kernel-lib-bins is incomplete or corrupted", res_empty.stderr)
+            self.assertIn("missing manifest.json", res_empty.stderr)
+            self.assertNotIn("Traceback", res_empty.stderr)
+
+            # 2. Truncated manifest.json fails closed.
+            populate_complete(out_dir)
+            (out_dir / "manifest.json").write_text('{"source_commit": "deadb')
+            res_bad_json = run_cli_verify(out_dir)
+            self.assertEqual(res_bad_json.returncode, 1)
+            self.assertIn("unreadable or truncated manifest.json", res_bad_json.stderr)
+
+            # 3. Missing any single named binary (even one not used by this shard) fails closed.
+            populate_complete(out_dir)
+            (out_dir / "deps/chariox-kernel-group-runtime-lib-test").unlink()
+            res_missing = run_cli_verify(out_dir)
+            self.assertEqual(res_missing.returncode, 1)
+            self.assertIn("missing program deps/chariox-kernel-group-runtime-lib-test", res_missing.stderr)
+
+            # 4. Truncated binary (partial bytes, wrong sha256) fails closed.
+            populate_complete(out_dir)
+            (out_dir / "deps/chariox-kernel-state-lib-test").write_bytes(b"#!/bin/sh\n")
+            res_trunc = run_cli_verify(out_dir)
+            self.assertEqual(res_trunc.returncode, 1)
+            self.assertIn("truncated or corrupted", res_trunc.stderr)
+            self.assertIn("deps/chariox-kernel-state-lib-test", res_trunc.stderr)
+
+            # 5. Wrong source_commit fails closed.
+            populate_complete(out_dir)
+            res_commit = run_cli_verify(out_dir, commit="cafebabe")
+            self.assertEqual(res_commit.returncode, 1)
+            self.assertIn("source_commit", res_commit.stderr)
+
+            # 6. Complete download passes and restores 0755 execute bits on every program.
+            populate_complete(out_dir)
+            res_ok = run_cli_verify(out_dir)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertIn("KERNEL_LIB_BINS_VERIFIED 7 programs (deadbeef)", res_ok.stdout)
+            for rel in rels.values():
+                self.assertEqual((out_dir / rel).stat().st_mode & 0o111, 0o111)
 
     def test_workspace_targets_runs_state_and_kernel_non_lib_and_doc_targets(self):
         metadata = json.dumps({

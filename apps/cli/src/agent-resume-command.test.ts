@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { parseAgentResumeArgv, runAgentResume } from "./agent-resume-command.js"
+import { parseAgentResumeArgv, runAgentResume, runAgentResumeCommand } from "./agent-resume-command.js"
+import { replyWith, startFakeKernel } from "./fake-unix-kernel.test-support.js"
 
 function kernel(calls: Record<string, unknown>[]) {
   return async (body: Record<string, unknown>) => {
@@ -74,4 +75,43 @@ test("a room agent and a sub-agent of another room that share a name are ambiguo
   await runAgentResume("worker", true, "room-b", send)
   const sent = calls.at(-1) as { UpdateAgentConfig: Record<string, unknown> }
   assert.deepEqual([sent.UpdateAgentConfig.session_id, sent.UpdateAgentConfig.agent_id], ["room-b", "b-child"])
+})
+
+test("row 2391: agent resume uses CHARIOX_DAEMON_SOCKET when CHARIOX_KERNEL_URL is unset", async t => {
+  const kernel = await startFakeKernel((socket, frame) => {
+    if ("ListAgents" in frame.request) {
+      return replyWith(socket, frame, { response: { AgentsListed: { agents: [{ id: "agent-1", agent_ref: "a1", alias: "worker" }] } } })
+    }
+    replyWith(socket, frame, { response: { AgentConfigUpdated: {} } })
+  })
+  const output: unknown[] = []
+  const stderr: string[] = []
+  const saved = {
+    url: process.env.CHARIOX_KERNEL_URL,
+    token: process.env.CHARIOX_AGENT_CLI_TOKEN,
+    port: process.env.CHARIOX_KERNEL_PORT,
+    socket: process.env.CHARIOX_DAEMON_SOCKET,
+    exit: process.exitCode,
+  }
+  t.mock.method(console, "log", (value: unknown) => { output.push(JSON.parse(String(value))) })
+  t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { stderr.push(String(chunk)); return true })
+  try {
+    delete process.env.CHARIOX_KERNEL_URL
+    delete process.env.CHARIOX_AGENT_CLI_TOKEN
+    process.env.CHARIOX_KERNEL_PORT = "1"
+    process.env.CHARIOX_DAEMON_SOCKET = kernel.path
+    process.exitCode = undefined
+    assert.equal(await runAgentResumeCommand(["agent", "resume", "worker", "--session", "room"]), true)
+    assert.deepEqual(stderr, [])
+    assert.equal(process.exitCode, undefined)
+    assert.ok(kernel.frames.some(frame => "UpdateAgentConfig" in frame.request))
+    assert.equal(output.length, 1)
+  } finally {
+    if (saved.url === undefined) delete process.env.CHARIOX_KERNEL_URL; else process.env.CHARIOX_KERNEL_URL = saved.url
+    if (saved.token === undefined) delete process.env.CHARIOX_AGENT_CLI_TOKEN; else process.env.CHARIOX_AGENT_CLI_TOKEN = saved.token
+    if (saved.port === undefined) delete process.env.CHARIOX_KERNEL_PORT; else process.env.CHARIOX_KERNEL_PORT = saved.port
+    if (saved.socket === undefined) delete process.env.CHARIOX_DAEMON_SOCKET; else process.env.CHARIOX_DAEMON_SOCKET = saved.socket
+    process.exitCode = saved.exit
+    await kernel.close()
+  }
 })

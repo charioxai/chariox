@@ -31,9 +31,9 @@ export const lockScreenStyles = `
 .terminal-os .device-lock-screen:focus-visible {
   outline: 0;
 }
-/* The cover needs pointerup for swipe-to-unlock. Only the list should pan vertically; never pinch-zoom the lock screen. */
+/* The cover handles swipe-to-unlock directly so horizontal pan never cancels a sideways-starting swipe; only the list pans vertically. */
 .terminal-os .device-lock-screen[data-lock-stage="cover"] {
-  touch-action: pan-x;
+  touch-action: none;
 }
 .terminal-os .device-lock-screen[data-screen-blanked="true"] {
   background: black;
@@ -391,8 +391,8 @@ export const lockScreenStyles = `
   font-variant-numeric: tabular-nums;
 }
 .terminal-os .device-lock-screen .device-lock-talk-mic {
-  width: calc(var(--px) * 72);
-  height: calc(var(--px) * 72);
+  width: calc(var(--px) * 84);
+  height: calc(var(--px) * 84);
   display: grid;
   place-items: center;
   padding: 0;
@@ -400,7 +400,7 @@ export const lockScreenStyles = `
   background: var(--card-glass);
   border: var(--rule);
   color: var(--ink);
-  touch-action: manipulation;
+  touch-action: pan-x pan-y;
 }
 .terminal-os .device-lock-screen .device-lock-talk-mic:enabled {
   background: var(--ink);
@@ -437,6 +437,7 @@ export const lockScreenStyles = `
   align-self: stretch;
   width: 100%;
   overflow-y: auto;
+  touch-action: pan-y;
   display: grid;
   align-content: start;
   gap: calc(var(--density-gap) * 2);

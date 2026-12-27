@@ -761,6 +761,19 @@ impl KernelRuntimeState {
         agent_id: &str,
         prompt_id: &str,
     ) -> Result<(), DaemonError> {
+        self.settle_interrupted_inbox_delivery_after_restart_with_reason(
+            session_id, agent_id, prompt_id, None,
+        )
+        .await
+    }
+
+    pub async fn settle_interrupted_inbox_delivery_after_restart_with_reason(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        detail: Option<&str>,
+    ) -> Result<(), DaemonError> {
         let store = &self.owned.durable_state_store;
         let rows = store.agent_events_for_prompt(session_id, agent_id, prompt_id)?;
         let Some(lead) = rows
@@ -788,6 +801,7 @@ impl KernelRuntimeState {
                 room: session_id.to_string(),
                 agent: agent_id.to_string(),
                 sequence: lead.sequence,
+                detail: detail.map(str::to_owned),
                 now: crate::session::unix_epoch_ms(),
             },
         )?;
@@ -1041,9 +1055,11 @@ impl KernelRuntimeState {
                     .workflow_maybe_start_next_queued_prompt(session.id()),
             );
         }
-        // Workspace claims are process-local, while blocked workflow nodes are durable.  After
-        // a restart the old claim cannot still be held, so retry those nodes explicitly instead
-        // of leaving event-delivery runs parked in `BlockedOnWorkspaceClaim` forever.
+        // Active workflow nodes re-acquired their process-local workspace claims during
+        // `restore_durable_state()` before recovery began. Retrying blocked nodes here unblocks
+        // runs whose former holder finished or ended during recovery, while runs waiting behind
+        // a still-running holder stay in `BlockedOnWorkspaceClaim` and mark that holder contended
+        // so they wake as soon as it ends.
         self.spawn_workflow_prompt_dispatches(self.owned.workflow_retry_blocked_claims());
         summary
     }
@@ -1430,6 +1446,20 @@ impl KernelRuntimeState {
             Ok(())
         })
         .await?;
+
+        let released_claim = match (prompt.workflow_run_id(), prompt.workflow_node_run_id()) {
+            (Some(workflow_run_id), Some(workflow_node_run_id)) => {
+                self.owned.release_workflow_node_workspace_claim(
+                    session_id,
+                    workflow_run_id,
+                    workflow_node_run_id,
+                )
+            }
+            _ => false,
+        };
+        if released_claim {
+            self.spawn_workflow_prompt_dispatches(self.owned.workflow_retry_blocked_claims());
+        }
 
         // The workflow run already exists; only its provider prompt was orphaned.
         // Recover the next provider prompt directly instead of asking the workflow
@@ -1827,6 +1857,11 @@ impl KernelRuntimeState {
                 Err(error) => return Err(error),
             }
         };
+        let _starting_guard = started.starting_target().map(|(session_id, agent_id)| {
+            self.owned
+                .session_projection
+                .begin_starting_prompt_run(session_id, agent_id)
+        });
         let _initialization_permit = self
             .provider_runtime_lanes
             .acquire(started.provider_run_id())

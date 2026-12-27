@@ -9,7 +9,7 @@ use crate::durable_state::agent_lifecycle::Operation;
 use crate::runtime::room_tool_admission::{denied, retry_later};
 use crate::transport::relay_peer::{
     PeerAgentAddress, PeerAgentRefusal, PeerAgentStamp, PeerCallerAuthority, RelayPeerRequest,
-    RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION,
+    RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION,
 };
 
 const PEER_AGENT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -340,7 +340,7 @@ impl KernelRuntimeState {
                 urgent,
                 reply_requested,
             } => RelayPeerRequest::PeerAgentMessage {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 request_id,
                 sender: caller.stamp,
                 target,
@@ -350,7 +350,7 @@ impl KernelRuntimeState {
                 caller_authority: caller.authority,
             },
             PeerAgentCall::Cancel => RelayPeerRequest::PeerAgentCancel {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 request_id,
                 sender: caller.stamp,
                 target,
@@ -382,7 +382,7 @@ impl KernelRuntimeState {
         }
         let caller = self.peer_agent_caller(sender, kernel)?;
         let request = RelayPeerRequest::SubscribePeerAgent {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id: subscription.clone(),
             sender: caller.stamp,
             target,
@@ -405,7 +405,7 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         let caller = self.peer_agent_caller(sender, kernel)?;
         let request = RelayPeerRequest::UnsubscribePeerAgent {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             subscription_id: subscription.into(),
             generation: PEER_FOLLOW_GENERATION,
         };
@@ -494,7 +494,7 @@ impl KernelRuntimeState {
         // peer: only a link this attempt wrote is its to take back.
         let link_is_new = self.record_created_peer(created.clone())?;
         let request = RelayPeerRequest::SpawnRoomPeer {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id,
             sender: caller.stamp,
             sender_name: sender
@@ -586,7 +586,7 @@ impl KernelRuntimeState {
             ));
         };
         let request = RelayPeerRequest::DeleteRoomPeer {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id: created.peer.clone(),
             sender: PeerAgentStamp {
                 kernel_id: config.daemon_id,
@@ -762,7 +762,7 @@ impl KernelRuntimeState {
                 &owner,
                 start.kernel,
                 RelayPeerRequest::StartRoomWorkflow {
-                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                     request_id: start.request_id,
                     sender,
                     room: start.room.into(),

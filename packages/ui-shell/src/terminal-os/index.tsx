@@ -83,6 +83,7 @@ import { phoneBarChunk } from "./phone-bar-chunk.js"
 import { roomTerminalChunk } from "./room-terminal-chunk.js"
 import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { loadPhoneSheetControls } from "./phone-sheet.js"
+import { dismissPhoneOverlays, usePhoneOverlay } from "./phone-overlay.js"
 import { loadNotificationCenter } from "./notification-center/notification-center-chunk.js"
 import { openDockApp, openDockApps, type DockAppId } from "./dock-apps.js"
 import { emptyFavoriteEntries, favoriteEntries, sameFavoriteEntries, type FavoriteEntries } from "./favorite-entries.js"
@@ -113,8 +114,9 @@ import type { PanelChoice } from "./ui-actions/shell-ui-actions.js"
 import type { PanelShows } from "./ui-actions/shell-ui-state.js"
 import { UiSurface } from "./data/ui-surface-chunk.js"
 import { Tooltip } from "./tooltip.js"
-import { ShellToasts } from "./shell-toasts.js"
+import { ReloadNotice, ShellToasts } from "./shell-toasts.js"
 import { reportGlassIn } from "./glass-mark.js"
+import { isUnlockedTalkRunning, UnlockedTalkGlassMark, useUnlockedTalk } from "./unlocked-talk-state.js"
 import { keepLinksInKiosk, useKioskPhone, kioskWindow, openKioskLink } from "./kiosk-links.js"
 import type { ShellNotice, ShellNoticeSource } from "./shell-notice.js"
 import { reportUiError } from "./ui-error.js"
@@ -129,7 +131,7 @@ import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { startTalkEvent, unfoldPromptEvent } from "./use-phone-prompt.js"
 import { dockApp } from "./dock-apps.js"
 import { useTalkWhileLocked } from "./talk-while-locked.js"
-import { useDeviceAutoLock, useEnforcedDeviceLock, useEnforcedScreenBlanked } from "./data/use-lock-enforcement.js"
+import { sendDeviceLockAction, useDeviceAutoLock, useEnforcedDeviceLock, useEnforcedDeviceTalkNotice, useEnforcedScreenBlanked } from "./data/use-lock-enforcement.js"
 import { deviceKind, deviceKindKey, usePersonLayout } from "./person-layout.js"
 import { useFullscreen } from "./use-fullscreen.js"
 import { useShellState, type ShellSession } from "./use-shell-state.js"
@@ -155,12 +157,14 @@ import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-message
 import { MachineServicesContext, useMachineServices } from "./data/use-machine-services.js"
 import { useAppSound } from "./data/use-app-sound.js"
 import { agentCallErrorDismissMs, useActiveAgentCalls } from "./data/use-active-agent-calls.js"
-import { useInboxAnswer } from "./data/use-inbox-answer.js"
+import { useInboxAnswer, useRequestedIncomingAgentCalls } from "./data/use-inbox-answer.js"
 import { useStartingCalls } from "./data/use-starting-calls.js"
 import { useTurnOnBatterySaving } from "./data/use-turn-on-battery-saving.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "./screen-lock-context.js"
 import { setPageScreenBlanked } from "./page-screen-blank.js"
+import { answeringKernelIds, loadingRoomListKernels } from "./data/kernel-outline.js"
+import type { PageUpdateBusyState, PageUpdateSource, PageUpdateWatcher } from "./page-update.js"
 import { kernelPinsRooms } from "./data/room-pins.js"
 import { awaitsWorkflowRoom, openWorkflowWindow, placeNewWorkflow, selectedWorkflowRoom } from "./workflows/workflow-window-state.js"
 import { newWorkflow, workflowRoomReady, type WorkflowRoom } from "./workflows/new-workflow.js"
@@ -168,7 +172,7 @@ import { useStartupTarget } from "./use-startup-target.js"
 import { Overlay as InviteOverlay } from "./overlay.js"
 import type { InviteHost } from "./startup-target.js"
 import type { CallScreenDrawn } from "./programs/phone/use-call-screen-drawn.js"
-import { AppsLauncher, DeskOverview, IncomingCallSurface, LazyOwnerViewIndicator, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, UninstallAppConfirm, WorkflowWindows } from "./lazy-surfaces.js"
+import { AppsLauncher, DeskOverview, DeviceLockScreen, DeviceTalkNotice, IncomingCallSurface, LazyOwnerViewIndicator, loadDeviceLockScreen, loadDeviceTalkNotice, loadIncomingCallSurface, loadPromptSound, loadPromptVoiceConversation, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, UninstallAppConfirm, WorkflowWindows } from "./lazy-surfaces.js"
 
 
 export type TerminalOsOptions = {
@@ -214,6 +218,8 @@ export type TerminalOsOptions = {
   readonly screenLock?: unknown
   /** Optional assistants controller override (used until Row 1134's kernel resource lands). */
   readonly assistants?: AssistantsController
+  /** Optional server-announced web build source for silent auto-updates when idle. */
+  readonly pageUpdate?: PageUpdateSource
 }
 
 export function startTerminalOs(document: Document, options: TerminalOsOptions): () => void {
@@ -259,7 +265,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   }
 }
 
-function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
+function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, assistants: providedAssistants, pageUpdate, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
   useEffect(() => { prefetchLazySurfaces() }, [])
   useCloseShellRegistries(navigator)
   const filesRegistry = useShellFilesRegistry(navigator, data)
@@ -284,6 +290,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   useEffect(() => () => ownedAssistantsController?.dispose(), [ownedAssistantsController])
   const assistantsController = providedAssistants ?? ownedAssistantsController!
   const assistantRows = useStore(assistantsController.rows)
+  const assistantsByKernel = useStore(navigator.assistants)
   const assistantMachinesRef = useRef<readonly { readonly id: KernelId; readonly name: string }[]>([])
   const nextAssistantMachines = useMemo(() => kernelChoicesOutline.map(kernel => ({ id: kernel.id, name: kernel.name })), [kernelChoicesOutline])
   if (nextAssistantMachines.length !== assistantMachinesRef.current.length || nextAssistantMachines.some((m, i) => m.id !== assistantMachinesRef.current[i]!.id || m.name !== assistantMachinesRef.current[i]!.name)) {
@@ -300,7 +307,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   }), [announcement])
   const { entries: cards, loadedKernels: inboxLoadedKernels, served: servedInboxes } = usePersonInboxWithLoaded(navigator, outline)
   const activeAgentCalls = useActiveAgentCalls(navigator, kernelChoicesOutline, cards, announce)
-  useAppSound(navigator, kernelChoicesOutline.filter(kernel => kernel.availability.listed && kernel.id !== local).map(kernel => kernel.id).join("\n"))
+  const hasAppSound = useAppSound(navigator, kernelChoicesOutline.filter(kernel => kernel.availability.listed && kernel.id !== local).map(kernel => kernel.id).join("\n"))
   const inboxCardState = useInboxCardState(navigator, announce)
   const [incomingCallErrors, setIncomingCallErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
   const clearIncomingCallError = useCallback((key: string) => {
@@ -332,6 +339,13 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   )
   const startingCalls = useStartingCalls(ringingCalls, local ?? null, outline, inboxCalls)
   const incomingCalls = startingCalls.entries.length > 0 ? startingCalls.entries : inboxCalls
+  const requestedIncomingAgent = useRequestedIncomingAgentCalls({
+    incomingCalls,
+    answeringCalls,
+    activeAgentCalls: activeAgentCalls.entries,
+    answeredCalls: activeAgentCalls.answered,
+    orphanDismissMs: agentCallErrorDismissMs,
+  })
   useEffect(() => {
     if (incomingCallErrors.size === 0) return
     const activeKeys = new Set(incomingCalls.map(entry => entry.key))
@@ -447,7 +461,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const localRestarted = localSessionRestarted(kernelChoicesOutline)
   useEffect(() => () => passkeys.close(), [passkeys])
   // An App install waits for its owner on the kernel it was started on, wherever that owner looks: every machine that answers is followed, not only those with an open Room.
-  const answering = kernelChoicesOutline.filter(kernel => kernel.connectivity.state === "connected").map(kernel => kernel.id).join("\n")
+  const answering = answeringKernelIds(kernelChoicesOutline)
   useEffect(() => {
     const stops = answering.split("\n").filter(Boolean).map(id => passkeys.retain(id as KernelId))
     return () => { for (const stop of stops) stop() }
@@ -502,6 +516,15 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const dock = useDock(layout, machineApps)
   const appIcons = useMemo(() => windowAppIcons(machineApps), [machineApps])
   const [uninstallTarget, setUninstallTarget] = useState<UninstallAppTarget | null>(null)
+  const [appUninstallRevision, setAppUninstallRevision] = useState(0)
+  const handleAppUninstalled = useCallback((target: UninstallAppTarget, watchReinstall: WatchReinstall) => {
+    setUninstallTarget(null)
+    setAppUninstallRevision(current => current + 1)
+    const dockId = installedAppDockId(target.kernelId, target.installationId)
+    if (dock.preferences.kept.includes(dockId)) dock.remove(dockId)
+    change?.(current => closeAppViewTabs(current, target.kernelId, target.installationId))
+    recordAnnouncement(previous => ({ message: `${target.name} uninstalled`, sequence: (previous?.sequence ?? 0) + 1, watchReinstall }))
+  }, [dock, change, recordAnnouncement])
   const requestAppUninstall = useCallback((app: UninstallAppTarget) => {
     setUninstallTarget({
       kernelId: app.kernelId,
@@ -612,7 +635,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   })
   const firstScreen = useRef(false)
   const noKernels = directoryState === "ready" && kernelChoicesOutline.length === 0
-  const listing = useMemo(() => ({ directory: directoryState === "loading", kernels: new Set(kernelChoicesOutline.filter(kernel => kernel.roomList.state === "loading" && (kernel.connectivity.state === "unknown" || kernel.connectivity.state === "connecting" || kernel.connectivity.state === "connected")).map(kernel => kernel.id)) }), [directoryState, kernelChoicesOutline])
+  const listing = useMemo(() => ({ directory: directoryState === "loading", kernels: loadingRoomListKernels(kernelChoicesOutline) }), [directoryState, kernelChoicesOutline])
   const hasEnrollment = Boolean(machineEnrollment) || hasContributedEnrollment(extensions)
   useEffect(() => {
     if (!hasEnrollment || !noKernels || session.status !== "ready" || firstScreen.current) return
@@ -704,7 +727,10 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       return bringTabForward(switchDesk(current, deskId), windowId, tabId)
     })
   }, [popouts.focus, change])
+  const hostRef = useRef(host)
+  hostRef.current = host
   const returnToDesk = useCallback(() => {
+    dismissPhoneOverlays(hostRef.current)
     setOverlay(null)
     setOverlayQuery(undefined)
     change?.(clearActiveDeskFocus)
@@ -822,6 +848,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const windowClose = useWindowClose(shown, change ? popouts.close : null)
   const floating = compact && !popouts.child
   const [phoneAssistant, setPhoneAssistant] = useState<{ key: string; sequence: number; parkSequence: number; focused: boolean } | null>(null)
+  // Row 2507: the assistant chosen for the phone's Home screen and Talk; backed by kernel LockState.talk_to.
+  const [chosenPhoneAssistantKey, setChosenPhoneAssistantKey] = useState<string | null>(null)
   const parkPhoneAssistant = useCallback(() => {
     setPhoneAssistant(current => current ? { ...current, parkSequence: current.parkSequence + 1 } : current)
   }, [])
@@ -850,7 +878,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     notice: shownNotice,
     desktopApps: machineApps,
   } : null, [readyState, uiSurfaceOutline, dock.preferences.kept, dock.preferences.hidden, dock.reveal.revealed, badges, agentsPanel.open, agentsPanel.controls.pinned, agentsPanel.controls.width, uiSurfaceTheme, compact, totals, topBarAutoHide, headersHidden, fullscreen.active, shownNotice, machineApps])
-  const uiSurface = <UiSurface host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence} panelShows={panelShows}
+  const uiSurface = <UiSurface ReloadNotice={ReloadNotice} host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence} panelShows={panelShows}
     onSurfaceOpened={floating ? parkPhoneAssistant : undefined}
     context={session.status === "ready" && change ? {
       state: session.state, change: edit => flushSync(() => change(edit)), outline, currentKernel: selectedMachine.kernel, openers: actions,
@@ -921,6 +949,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     focusPrompt()
   }, [compact, agentsPanel, host, focusPrompt])
   const enforcedLock = useEnforcedDeviceLock(navigator, kernelChoicesOutline)
+  const deviceTalkNotice = useEnforcedDeviceTalkNotice(kernelChoicesOutline)
+  const unlockedTalk = useUnlockedTalk(kernelChoicesOutline)
   useDeviceAutoLock(navigator, kernelChoicesOutline, kiosk !== null)
   const screenLocked = Boolean(enforcedLock && !popouts.child)
   const [linkTool, setLinkTool] = useState(false)
@@ -945,6 +975,10 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const handleLockEmergencyCallChange = useCallback((next: { readonly callId: string | null; readonly placing: boolean }) => {
     setLockEmergencyCall(prev => (prev.callId === next.callId && prev.placing === next.placing ? prev : next))
   }, [])
+  // Row 2390: allow unlocking the locked phone while the agent is in a call, keeping the call alive and docked on the open phone.
+  const [unlockOverCall, setUnlockOverCall] = useState<{ readonly callId: string; readonly nonce: number; readonly initialDigit?: string | undefined } | null>(null)
+  const [minimizedAgentCallId, setMinimizedAgentCallId] = useState<string | null>(null)
+  const unlockOverCallNonceRef = useRef(0)
   const previousLockedKernelRef = useRef<KernelId | null>(null)
   useEffect(() => {
     const currentLocked = enforcedLock?.kernel.id ?? null
@@ -959,6 +993,50 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const cancelCreatingMachine = useCallback<CancelCreatingMachine>(creatingId => cancelCreatingMachineRef.current ? cancelCreatingMachineRef.current(creatingId) : Promise.resolve(true), [])
   const registerCancelMachine = useCallback((cancel: CancelCreatingMachine | null) => { cancelCreatingMachineRef.current = cancel }, [])
   const audibleTabs = useAudibleBrowserTabs()
+  const pageUpdateBusy: PageUpdateBusyState = {
+    hasOpenCall: incomingCalls.length > 0
+      || activeAgentCalls.entries.length > 0
+      || activeAgentCalls.answered.length > 0
+      || activeAgentCalls.remoteCalls.length > 0
+      || claimedRemoteCall !== null
+      || startingCalls.entries.length > 0
+      || lockEmergencyCall.placing
+      || lockEmergencyCall.callId !== null,
+    hasAudibleBrowser: audibleTabs.length > 0 || hasAppSound,
+    hasActiveAgentUi: uiPresence.get().using.length > 0,
+    hasOverlay: overlay !== null || uninstallTarget !== null || windowClose.confirmation !== null || inviteUnavailable,
+  }
+  const pageUpdateBusyRef = useRef<PageUpdateBusyState>(pageUpdateBusy)
+  pageUpdateBusyRef.current = pageUpdateBusy
+  const pageUpdateWatcherRef = useRef<PageUpdateWatcher | null>(null)
+  useEffect(() => {
+    if (popouts.child) return
+    const doc = host.ownerDocument
+    const view = doc.defaultView
+    if (!view) return
+    let cancelled = false
+    let stopPresence: (() => void) | null = null
+    void import("./page-update.js").then(({ createPageUpdateWatcher }) => {
+      if (cancelled) return
+      const watcher = createPageUpdateWatcher({
+        view,
+        document: doc,
+        getBusy: () => ({ ...pageUpdateBusyRef.current, hasActiveAgentUi: uiPresence.get().using.length > 0 }),
+        ...(pageUpdate ? { source: pageUpdate } : {}),
+      })
+      pageUpdateWatcherRef.current = watcher
+      stopPresence = uiPresence.subscribe(() => watcher.notifyBusyChanged())
+    }, () => { /* chunk failed to load; Reload Chariox recovery handles it */ })
+    return () => {
+      cancelled = true
+      stopPresence?.()
+      pageUpdateWatcherRef.current?.dispose()
+      pageUpdateWatcherRef.current = null
+    }
+  }, [host, pageUpdate, popouts.child, uiPresence])
+  useEffect(() => {
+    pageUpdateWatcherRef.current?.notifyBusyChanged()
+  }, [pageUpdateBusy.hasOpenCall, pageUpdateBusy.hasAudibleBrowser, pageUpdateBusy.hasOverlay])
   const audibleSources = useMemo(() => locateAudibleSources(audibleTabs, shown), [audibleTabs, shown])
   const hiddenDeskAudio = useMemo(() => audibleSources.some(source => source.hiddenDesk), [audibleSources])
   const hasDockBrowserAudio = audibleSources.some(source => source.hiddenDesk || source.windowMinimized)
@@ -1020,7 +1098,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const openAssistant = useCallback((row: PersonAssistantRow) => {
     shellPerson.current.picks += 1
     if (floating) {
-      setPhoneAssistant(current => ({ key: assistantKey(row), sequence: (current?.sequence ?? 0) + 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
+      const key = assistantKey(row)
+      setChosenPhoneAssistantKey(key)
+      setPhoneAssistant(current => ({ key, sequence: (current?.sequence ?? 0) + 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
       return
     }
     change?.(current => openProgram(current, { programId: "assistants", kernelId: null, assistantKey: assistantKey(row) }))
@@ -1039,6 +1119,21 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   }, [assistantRows, openAssistant])
   const navFrame = shown ? activeDesk(shown).windows.find(candidate => candidate.id === activeDesk(shown).focusedWindowId && !candidate.minimized) : null
   const navTab = navFrame ? (tabsForFrame(navFrame).find(tab => tab.id === (navFrame as { activeTabId?: string }).activeTabId) ?? tabsForFrame(navFrame)[0]) : null
+  const unlockedTalkSurface = useMemo(() => [
+    shown ? activeDesk(shown).id : "",
+    navFrame?.id ?? "",
+    navTab?.id ?? "",
+    navTab && typeof navTab.kind === "string" ? navTab.kind : "",
+    navTab && typeof navTab.activeRoomView === "string" ? navTab.activeRoomView : "",
+    navTab ? String(browserShow(navTab)?.nonce ?? "") : "",
+    navTab ? String(phoneTabRequest(navTab)?.nonce ?? "") : "",
+    overlay ?? "",
+    agentsPanel.open ? "1" : "0",
+    phoneAssistant ? `${phoneAssistant.key}:${phoneAssistant.sequence}:${phoneAssistant.focused ? 1 : 0}` : "",
+    uninstallTarget ? `${uninstallTarget.kernelId}/${uninstallTarget.installationId}` : "",
+    inviteUnavailable ? "1" : "0",
+    windowClose.confirmation !== null ? "1" : "0",
+  ].join("\0"), [shown, navFrame?.id, navTab, overlay, agentsPanel.open, phoneAssistant, uninstallTarget, inviteUnavailable, windowClose.confirmation])
   const bannerInbox = useMemo(() => bannerEntries(inbox, navTab), [inbox, navTab])
   const banners = useNotificationBanners(bannerInbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, storage, noticePrincipal)
   // Row 1135: any pointer, key or input the person uses in the shell. A New assistant that answers after the person did
@@ -1055,12 +1150,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     const startInput = personInput.current
     void import("./assistants/assistant-actions.js").then(m => m.runCreateAssistant({
       machineId, outline: kernelChoicesOutline, selectedKernel: selectedMachine.kernel, navigator, controller: assistantsController,
-      existingCount: assistantRows.length,
       // Opening it finishes the person's own click: that is their navigation.
       openAssistant: row => { if (personInput.current === startInput) openAssistant(row) },
       announce,
     }))
-  }, [kernelChoicesOutline, selectedMachine.kernel, navigator, assistantsController, assistantRows.length, openAssistant, announce])
+  }, [kernelChoicesOutline, selectedMachine.kernel, navigator, assistantsController, openAssistant, announce])
   const mutateAssistant = useCallback((change: () => void | Promise<void>) => { void import("./assistants/assistant-actions.js").then(m => m.runAssistantMutation(change, announce)) }, [announce])
   const setDefaultAssistant = useCallback((key: string) => mutateAssistant(() => assistantsController.setDefault(key)), [mutateAssistant, assistantsController])
   const renameAssistant = useCallback((key: string, name: string) => mutateAssistant(() => assistantsController.rename(key, name)), [mutateAssistant, assistantsController])
@@ -1079,17 +1173,58 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       if (phoneAssistant?.focused) return focus(phoneAssistant.key)
       // When a floating phone Assistant opened or sits parked beside the standalone Browser, keep the Browser composer aimed at that Assistant.
       if (phoneAssistant && navTab && featureId(navTab) === "browser") return focus(phoneAssistant.key)
-      return null
     }
     // The focused window's tab (as the navigation signature reads it). A window opened without a choice shows the person's own default;
     // it records that choice (assistants-window.tsx) at once, and never steals another person's assistant when none is marked default.
     const defaultRow = defaultAssistantOf(assistantRows)
     return navTab && featureId(navTab) === "assistants" ? focus(selectedAssistantKey(navTab) ?? (defaultRow ? assistantKey(defaultRow) : null)) : null
   }, [navTab, assistantRows, floating, phoneAssistant])
+  const phoneLockKernel = (kiosk || compact) ? localKernelId : null
+  const [syncedKernelTalkTo, setSyncedKernelTalkTo] = useState<{ readonly session_id: string; readonly agent_id: string } | null | undefined>(undefined)
+  const kernelHomeAssistant = useMemo(() => {
+    if (!phoneLockKernel || !syncedKernelTalkTo) return null
+    return assistantRows.find(row =>
+      row.kernel_id === phoneLockKernel
+      && row.session_id === syncedKernelTalkTo.session_id
+      && row.agent_id === syncedKernelTalkTo.agent_id
+    ) ?? null
+  }, [phoneLockKernel, syncedKernelTalkTo, assistantRows])
+  useEffect(() => {
+    if (floating && chosenPhoneAssistantKey === null && kernelHomeAssistant) {
+      setChosenPhoneAssistantKey(assistantKey(kernelHomeAssistant))
+    }
+  }, [floating, chosenPhoneAssistantKey, kernelHomeAssistant])
+  const phoneHomeAssistant = useMemo(() => {
+    if (!floating) return null
+    if (chosenPhoneAssistantKey !== null) {
+      return assistantRows.find(row => assistantKey(row) === chosenPhoneAssistantKey) ?? null
+    }
+    return kernelHomeAssistant
+  }, [floating, chosenPhoneAssistantKey, assistantRows, kernelHomeAssistant])
   const talkingTo = assistantFocus?.row?.session_id && assistantFocus.row.agent_id
     ? { kernelId: assistantFocus.row.kernel_id, sessionId: assistantFocus.row.session_id, agentId: assistantFocus.row.agent_id }
-    : promptWindow?.kind === "room" && focusedAgentId ? { kernelId: promptWindow.room.kernelId, sessionId: promptWindow.room.sessionId, agentId: focusedAgentId } : null
-  useTalkWhileLocked(navigator, kernelChoicesOutline, kiosk ? localKernelId : null, talkingTo)
+    : promptWindow?.kind === "room" && focusedAgentId
+      ? { kernelId: promptWindow.room.kernelId, sessionId: promptWindow.room.sessionId, agentId: focusedAgentId }
+      : floating && phoneHomeAssistant?.session_id && phoneHomeAssistant.agent_id
+        ? { kernelId: phoneHomeAssistant.kernel_id, sessionId: phoneHomeAssistant.session_id, agentId: phoneHomeAssistant.agent_id }
+        : null
+  const phoneLockAssistantsLoaded = phoneLockKernel !== null
+    && (phoneLockKernel in assistantsByKernel || assistantRows.some(row => row.kernel_id === phoneLockKernel))
+  // Never clobber a kernel-persisted talk_to before phoneLockKernel's own assistants snapshot has arrived.
+  const waitingForKernelAssistant = chosenPhoneAssistantKey === null
+    && syncedKernelTalkTo !== null
+    && syncedKernelTalkTo !== undefined
+    && talkingTo === null
+    && !phoneLockAssistantsLoaded
+  const talkSyncTarget = syncedKernelTalkTo === undefined || waitingForKernelAssistant ? undefined : talkingTo
+  const savedTalkTo = useTalkWhileLocked(navigator, kernelChoicesOutline, phoneLockKernel, talkSyncTarget)
+  useEffect(() => {
+    setSyncedKernelTalkTo(current => {
+      if (current === savedTalkTo) return current
+      if (current && savedTalkTo && current.session_id === savedTalkTo.session_id && current.agent_id === savedTalkTo.agent_id) return current
+      return savedTalkTo
+    })
+  }, [savedTalkTo])
   const [pendingLockCard, setPendingLockCard] = useState<{
     readonly kernelId: KernelId
     readonly cardId: string
@@ -1177,6 +1312,21 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     return false
   }
   const callLock = enforcedLock?.kernel.id ?? null
+  const activeAgentCallIdsKey = activeAgentCalls.entries.map(entry => entry.call.call_id).join("\n")
+  useEffect(() => {
+    if (!screenLocked) {
+      if (unlockOverCall !== null) setUnlockOverCall(null)
+      return
+    }
+    if (unlockOverCall && !activeAgentCallIdsKey.split("\n").includes(unlockOverCall.callId)) {
+      setUnlockOverCall(null)
+    }
+  }, [screenLocked, unlockOverCall, activeAgentCallIdsKey])
+  useEffect(() => {
+    if (minimizedAgentCallId && !activeAgentCallIdsKey.split("\n").includes(minimizedAgentCallId)) {
+      setMinimizedAgentCallId(null)
+    }
+  }, [minimizedAgentCallId, activeAgentCallIdsKey])
   // Over the lock screen only this phone's own calls are shown, whoever answers them: the person or the agent.
   const callOfLock = callLock !== null
     && [incomingCalls, activeAgentCalls.entries, activeAgentCalls.answered].some(calls => calls.some(entry => entry.kernel.id === callLock))
@@ -1196,8 +1346,16 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           locked={callLock !== null}
           lockOwnedCallId={screenLocked ? lockEmergencyCall.callId : null}
           lockPlacingEmergency={screenLocked && lockEmergencyCall.placing}
+          suppressLockedAgentCallId={screenLocked ? unlockOverCall?.callId ?? null : null}
+          minimizedAgentCallId={minimizedAgentCallId}
+          onMinimizedAgentCallIdChange={setMinimizedAgentCallId}
+          onUnlockLockedAgentCall={(callId, initialDigit) => {
+            unlockOverCallNonceRef.current += 1
+            setUnlockOverCall({ callId, nonce: unlockOverCallNonceRef.current, ...(initialDigit ? { initialDigit } : {}) })
+          }}
           localKernelId={localKernelId}
           pendingKeys={answeringCalls}
+          requestedAgentKeys={requestedIncomingAgent.keys}
           incomingActionErrors={incomingCallErrors}
           pendingAgentCallKeys={activeAgentCalls.pending}
           navigator={navigator}
@@ -1206,6 +1364,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           onCallScreenDrawn={callScreenDrawn}
           onAnswer={(entry, choiceId, onThisDevice) => {
             clearIncomingCallError(entry.key)
+            if (choiceId === "agent_answers") requestedIncomingAgent.mark(entry)
             setAnsweringCalls(current => new Set(current).add(entry.key))
             const remoteCallId = !onThisDevice && choiceId === "answer" && entry.card.kind === "needs_you"
               ? /^call-ring-(.+)$/.exec(entry.card.interaction.id.trim())?.[1]?.trim() ?? null
@@ -1220,6 +1379,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           }}
           onGuideIncoming={async (entry, text) => {
             clearIncomingCallError(entry.key)
+            requestedIncomingAgent.mark(entry)
             setAnsweringCalls(current => new Set(current).add(entry.key))
             try {
               const answered = await answerCall(entry, "agent_answers", text)
@@ -1258,6 +1418,19 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       ) : null
 
   const [topBarMenuCount, setTopBarMenuCount] = useState(0)
+  const activeUnlockedTalk = !screenLocked && !popouts.child && unlockedTalk && !incomingCallSurface ? unlockedTalk : null
+  const clearedAnsweredTalkRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!activeUnlockedTalk || activeUnlockedTalk.talk.state !== "answered") {
+      clearedAnsweredTalkRef.current = null
+      return
+    }
+    const key = `${activeUnlockedTalk.kernelId}\0${activeUnlockedTalk.talk.words}\0${activeUnlockedTalk.talk.answer}`
+    if (clearedAnsweredTalkRef.current === key) return
+    clearedAnsweredTalkRef.current = key
+    void sendDeviceLockAction(navigator, activeUnlockedTalk.kernelId, { action: "talk", on: false })
+      .catch(error => reportUiError("device.lock.talk", error))
+  }, [navigator, activeUnlockedTalk])
   const onTopBarMenuOpenChange = useCallback((open: boolean) => {
     setTopBarMenuCount(current => Math.max(0, current + (open ? 1 : -1)))
   }, [])
@@ -1316,6 +1489,16 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const onDockOpenSettings = useCallback(() => dockHandlersRef.current.openSettings(), [])
   const onDockToggleAgentsPanel = useCallback(() => dockHandlersRef.current.toggleAgentsPanel(), [])
   const phoneCalendar = useMemo(() => machineApps.find(app => app.kernelId === phoneKernel && app.appId === "com.chariox.calendar" && app.channel === "release"), [machineApps, phoneKernel])
+  const onAssistantPromptSubmitted = floating
+    ? (row: PersonAssistantRow) => {
+        setChosenPhoneAssistantKey(assistantKey(row))
+        if (!phoneAssistant?.focused && navTab && featureId(navTab) === "assistants") {
+          change?.(current => openProgram(current, { programId: "assistants", kernelId: null, assistantKey: assistantKey(row) }))
+          return
+        }
+        setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
+      }
+    : openAssistant
   const shellChromeHandlersRef = useRef({
     onDesk: returnToDesk,
     onSettingsSection: openSettingsSection,
@@ -1323,9 +1506,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     openDictationSettings,
     openVaultById,
     openRoom,
-    onAssistantPromptSubmitted: floating
-      ? (row: PersonAssistantRow) => setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
-      : openAssistant,
+    onAssistantPromptSubmitted,
   })
   shellChromeHandlersRef.current = {
     onDesk: returnToDesk,
@@ -1334,9 +1515,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     openDictationSettings,
     openVaultById,
     openRoom,
-    onAssistantPromptSubmitted: floating
-      ? row => setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
-      : openAssistant,
+    onAssistantPromptSubmitted,
   }
   const onPanelChoiceApplied = useCallback((applied: PanelChoice) => {
     setPanelChoice(current => current === applied ? null : current)
@@ -1358,11 +1537,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const renderAgentsPanel = useCallback((controls: AgentsPanelControls) => (
     shellPrincipal
       ? <AgentsPanelUsageBridge usageState={providerUsageState} place={controls} focusedAgent={focusedAgentKey} shows={showPanel} openArchive={onPanelOpenArchive} choice={panelChoice} choiceApplied={onPanelChoiceApplied} navigator={navigator} layout={layout} openRoom={openRoomByPerson} startButton={startButton} onUsageVisible={setPanelUsageOpen}
-        assistants={assistantRows} assistantMachines={assistantMachines} selectedAssistant={panelSelectedAssistant} onOpenAssistant={openAssistant} onCreateAssistant={createAssistant} onNewRoom={onPanelNewRoom}
+        assistants={assistantRows} assistantMachines={assistantMachines} selectedAssistant={panelSelectedAssistant} onOpenAssistant={openAssistant} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onNewRoom={onPanelNewRoom}
         favoriteRooms={roomFavorites} toggleFavorite={onPanelToggleFavorite} pinnedProjects={pinnedProjects}
         openProject={onPanelOpenProject} toggleProjectPin={onPanelToggleProjectPin} />
       : null
-  ), [shellPrincipal, providerUsageState, focusedAgentKey, showPanel, onPanelOpenArchive, panelChoice, onPanelChoiceApplied, navigator, layout, openRoomByPerson, startButton, setPanelUsageOpen, assistantRows, assistantMachines, panelSelectedAssistant, openAssistant, createAssistant, onPanelNewRoom, roomFavorites, onPanelToggleFavorite, pinnedProjects, onPanelOpenProject, onPanelToggleProjectPin])
+  ), [shellPrincipal, providerUsageState, focusedAgentKey, showPanel, onPanelOpenArchive, panelChoice, onPanelChoiceApplied, navigator, layout, openRoomByPerson, startButton, setPanelUsageOpen, assistantRows, assistantMachines, panelSelectedAssistant, openAssistant, createAssistant, setDefaultAssistant, renameAssistant, deleteAssistant, onPanelNewRoom, roomFavorites, onPanelToggleFavorite, pinnedProjects, onPanelOpenProject, onPanelToggleProjectPin])
   const turnOnBatterySaving = useTurnOnBatterySaving(navigator, announce)
   const bannerTargetsRef = useRef({ openMessages, openPhone, openAssistantForInbox, openAccounts, openSoftwareUpdate, openRoom, actions, inboxCardState, personNotices, turnOnBatterySaving })
   bannerTargetsRef.current = { openMessages, openPhone, openAssistantForInbox, openAccounts, openSoftwareUpdate, openRoom, actions, inboxCardState, personNotices, turnOnBatterySaving }
@@ -1396,7 +1575,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     resolve: (creatingId: string, agent: import("@chariox/terminal-domain").AgentRef & { readonly title: string }) => popouts.changeWindows({ kind: "resolve", creatingId, room: { kernelId: agent.kernelId, roomId: agent.sessionId, agentId: agent.agentId, title: agent.title } }),
     drop: (creatingId: string) => popouts.changeWindows({ kind: "drop", creatingId }),
   }), [popouts.changeWindows])
-  const onSelectPhoneAssistant = useCallback((key: string) => setPhoneAssistant(current => current && { ...current, key, focused: true }), [])
+  const onSelectPhoneAssistant = useCallback((key: string) => {
+    shellPerson.current.picks += 1
+    setChosenPhoneAssistantKey(key)
+    setPhoneAssistant(current => current && { ...current, key, focused: true })
+  }, [])
   const onClosePhoneAssistant = useCallback(() => setPhoneAssistant(null), [])
   const machineNameOf = useCallback((id: string) => assistantMachines.find(kernel => kernel.id === id)?.name, [assistantMachines])
   const hasPhoneOverlay = compact && overlay !== null
@@ -1405,11 +1588,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     host.dataset.phoneWindow = "true"
     return () => { delete host.dataset.phoneWindow }
   }, [host, hasPhoneWindow])
-  useLayoutEffect(() => {
-    if (!hasPhoneOverlay) return
-    host.dataset.phoneOverlay = "true"
-    return () => { delete host.dataset.phoneOverlay }
-  }, [host, hasPhoneOverlay])
+  usePhoneOverlay(() => host, hasPhoneOverlay)
 
   return (
     <KioskWifiContext.Provider value={phone?.localWifi && phone.machine === localKernelId ? localKernelId : null}>
@@ -1487,27 +1666,24 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         </div>
       ) : null}
       {needsEnvironmentBridge ? <Suspense fallback={null}><LazyEnvironmentPopoutsBridge navigator={navigator} kernels={outline} state={environmentState} onState={handleEnvironmentState} /></Suspense> : null}
-      {shown ? <ReadyDesktop directoryReady={directoryState === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} withdraw={withdraw} dictationRecorder={dictation} openDictationSettings={openDictationSettings} openVault={onDeskOpenVault} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={desktopNeedsFullOutline(shown) ? outline : kernelChoicesOutline} kernelChoices={kernelChoicesOutline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} providerUsageState={providerUsageState} files={filesRegistry} inbox={inbox} focusedInboxCardId={focusedInboxCardId} clearFocusedInboxCard={clearFocusedInboxCard} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
-      {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={assistantFocus} shellPerson={shellPerson}
+      {shown ? <ReadyDesktop directoryReady={directoryState === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} withdraw={withdraw} dictationRecorder={dictation} openDictationSettings={openDictationSettings} openVault={onDeskOpenVault} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} onAppUninstalled={handleAppUninstalled} appUninstallRevision={appUninstallRevision} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={desktopNeedsFullOutline(shown) ? outline : kernelChoicesOutline} kernelChoices={kernelChoicesOutline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} providerUsageState={providerUsageState} files={filesRegistry} inbox={inbox} focusedInboxCardId={focusedInboxCardId} clearFocusedInboxCard={clearFocusedInboxCard} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
+      {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={assistantFocus} homeAssistant={phoneHomeAssistant} shellPerson={shellPerson}
         canEnsureDefaultAssistant={canEnsureDefaultAssistant}
         onEnsureDefaultAssistant={ensureDefaultAssistant}
         // The Prompt bar calls it only while that assistant is still the composer's recipient (a dismissed float is not).
         // Leave an already-open or edge-parked floating window where the person put it (Row 1366).
         onAssistantPromptSubmitted={onPromptAssistantSubmitted} registerCancelMachine={registerCancelMachine} openAccounts={onPromptOpenAccounts} openDictationSettings={onPromptOpenDictationSettings} dictationRecorder={dictation} voicePlayer={voicePlayer} voiceAudioDriver={voiceAudioDriver} capture={promptCapture} notes={promptNotes} request={promptRequest} notify={announce} key={session.principal} navigator={navigator} state={shown ?? session.state} storage={storage} principal={session.principal}
+        unlockedTalk={activeUnlockedTalk}
+        unlockedTalkSurfaceKey={activeUnlockedTalk?.talk.state === "nothing_heard" ? unlockedTalkSurface : undefined}
         creation={promptCreation} openRoom={onPromptOpenRoom} /> : null}
+      {session.status !== "ready" && activeUnlockedTalk && isUnlockedTalkRunning(activeUnlockedTalk.talk.state) ? <UnlockedTalkGlassMark /> : null}
       {session.status === "ready" && !popouts.child && !screenLocked ? <ShellKeys rebindRef={rebindRef} onCloseWindow={windowClose.requestClose} closingWindow={windowClose.confirmation !== null || uninstallTarget !== null} session={session} storage={storage} overlay={overlay} overlayQuery={overlayQuery} setOverlay={next => { if (next === null) setOverlayQuery(undefined); setOverlay(next) }} requestPrompt={requestPrompt} focusPrompt={focusPrompt} toggleDock={dock.toggleHidden} toggleTopBar={toggleTopBar} toggleHeaders={toggleHeaders} toggleFullscreen={fullscreen.toggle} audioSources={audibleSources} onMuteDesk={muteDeskAudio} /> : null}
       {session.status === "ready" && overlay === "workflows" ? <WorkflowWindows state={session.state} navigator={navigator} close={closeOverlay} newWorkflow={newWorkflowWindow} choose={chooseOverviewWindow} /> : null}
       {session.status === "ready" && overlay === "apps" ? <AppsLauncher kernel={selectedMachine.kernel} kept={dock.preferences.kept} badges={badges} open={openDock} initialQuery={overlayQuery} openApp={app => actions.openApp(app.id)} keep={dock.keep} remove={dock.remove}
         onDeleteApp={requestAppUninstall} modalOpen={uninstallTarget !== null}
         onClose={opened => { setOverlayQuery(undefined); setOverlay(null); if (opened) openShellAppView(opened.kernelId, opened.installationId, opened.name) }} /> : null}
       {session.status === "ready" && overlay === "rooms" ? <RoomWindows state={session.state} navigator={navigator} outline={outline} close={closeOverlay} newRoom={openNewRoomFromOverlay} choose={chooseOverviewWindow} openRoom={openRoomFromOverlay} /> : null}
-      {uninstallTarget ? <UninstallAppConfirm navigator={navigator} target={uninstallTarget} host={host} onClose={() => setUninstallTarget(null)} onUninstalled={(target, watchReinstall) => {
-        setUninstallTarget(null)
-        const dockId = installedAppDockId(target.kernelId, target.installationId)
-        if (dock.preferences.kept.includes(dockId)) dock.remove(dockId)
-        change?.(current => closeAppViewTabs(current, target.kernelId, target.installationId))
-        recordAnnouncement(previous => ({ message: `${target.name} uninstalled`, sequence: (previous?.sequence ?? 0) + 1, watchReinstall }))
-      }} /> : null}
+      {uninstallTarget ? <UninstallAppConfirm navigator={navigator} target={uninstallTarget} host={host} onClose={() => setUninstallTarget(null)} onUninstalled={handleAppUninstalled} /> : null}
       {inviteUnavailable && <InviteOverlay label="Invite" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={dismissInvite}><PlaceholderView icon="link" title="Invite links are unavailable" line="This build does not accept invite links." /></InviteOverlay>}
       {windowClose.confirmation}
       {uiSurface}
@@ -1526,6 +1702,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           hidden={Boolean(enforcedLock || popouts.child)}
           compact={compact}
           targets={bannerTargets}
+          storage={storage}
         />
       ) : null}
       <ShellToasts
@@ -1540,33 +1717,39 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       />
     </div>
     {screenLocked && enforcedLock ? (
-      <Suspense fallback={<div className="device-lock-wait" aria-hidden="true" />}>
-        <LazyDeviceLockScreen
-          navigator={navigator}
-          kernelId={enforcedLock.kernel.id}
-          machineName={enforcedLock.kernel.name}
-          initialState={enforcedLock.state}
-          notificationTargets={{
-            openMessages,
-            openPhone: kernelId => openPhone(kernelId, "recents"),
-            openNotifications: () => actions.openApp("notifications"),
-            openCard: (kernelId, cardId, cardKind) => {
-              setPendingLockCard({ kernelId, cardId, cardKind, deadlineMs: Date.now() + 5_000, inboxAtTap: servedInboxes.get(kernelId) })
-            },
-          }}
-          onPhone={Boolean(kiosk)}
-          onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
-          onEmergencyCallChange={handleLockEmergencyCallChange}
-          callActive={callOfLock}
-          onUnlocked={({ startTalk: wantsTalk }) => {
-            previousLockedKernelRef.current = null
-            passkeys.wake(enforcedLock.kernel.id)
-            if (wantsTalk) startTalk()
-          }}
-        />
-      </Suspense>
+      <DeviceLockScreen
+        navigator={navigator}
+        kernelId={enforcedLock.kernel.id}
+        machineName={enforcedLock.kernel.name}
+        initialState={enforcedLock.state}
+        notificationTargets={{
+          openMessages,
+          openPhone: kernelId => openPhone(kernelId, "recents"),
+          openNotifications: () => actions.openApp("notifications"),
+          openCard: (kernelId, cardId, cardKind) => {
+            setPendingLockCard({ kernelId, cardId, cardKind, deadlineMs: Date.now() + 5_000, inboxAtTap: servedInboxes.get(kernelId) })
+          },
+        }}
+        onPhone={Boolean(kiosk)}
+        onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
+        onEmergencyCallChange={handleLockEmergencyCallChange}
+        callActive={callOfLock}
+        unlockRequest={unlockOverCall}
+        onCancelUnlockRequest={() => setUnlockOverCall(null)}
+        onUnlocked={({ startTalk: wantsTalk }) => {
+          const unlockedCallId = unlockOverCall?.callId ?? null
+          if (unlockedCallId) setMinimizedAgentCallId(unlockedCallId)
+          setUnlockOverCall(null)
+          previousLockedKernelRef.current = null
+          passkeys.wake(enforcedLock.kernel.id)
+          if (wantsTalk) startTalk()
+        }}
+      />
     ) : null}
     {screenLocked ? incomingCallSurface : null}
+    {!popouts.child && deviceTalkNotice && (!screenLocked || callOfLock) ? (
+      <DeviceTalkNotice message={deviceTalkNotice} />
+    ) : null}
     </CarryProvider>
     </WindowAppIcons.Provider></DownloadAnnouncementContext.Provider>
     </OpenMachinesRowContext.Provider></NonSmsKernels.Provider></SmsKernels.Provider></StoreAvailable.Provider></OpenMessagesContext.Provider></OpenContactsContext.Provider></OpenPhoneContext.Provider></OpenAssistantContext.Provider></OpenCallAgentRemedyContext.Provider></OpenAccountsContext.Provider></OpenSoftwareUpdateContext.Provider>
@@ -1593,7 +1776,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
 
 const PhoneStatusBar = lazy(() => withWindowDecoders(import("./phone-status-bar.js")))
 const LazyBrowserAudioPill = lazy(() => import("./browser-audio-indicator.js").then(m => ({ default: m.BrowserAudioPill })))
-const LazyDeviceLockScreen = lazy(() => import("./lock-screen.js"))
 const phoneAssistantHost = deferredChunk("phone-assistant-host", () => import("./phone-assistant-host.js"))
 export const loadPhoneAssistantHost = phoneAssistantHost.load
 const PhoneAssistantHostSlot = memo(function PhoneAssistantHostSlot(props: Omit<ComponentProps<typeof import("./phone-assistant-host.js")["default"]>, "waitingSessions">) {
@@ -1601,7 +1783,7 @@ const PhoneAssistantHostSlot = memo(function PhoneAssistantHostSlot(props: Omit<
   const waitingSessions = useWaitingAssistantSessions()
   return chunk === "loading" || chunk === "failed" ? null : <chunk.default {...props} waitingSessions={waitingSessions} />
 })
-const phoneWarmup = [loadPhoneSheetControls, loadPhoneModelSheet, loadPhoneAssistantHost, loadAgentsPanelChunk, loadSettingsWindow, loadNotificationCenter]
+const phoneWarmup = [loadIncomingCallSurface, loadDeviceLockScreen, loadPromptVoiceConversation, loadPromptSound, loadDeviceTalkNotice, loadPhoneSheetControls, loadPhoneModelSheet, loadPhoneAssistantHost, loadAgentsPanelChunk, loadSettingsWindow, loadNotificationCenter]
 
 function closeAppViewTabs(state: ShellState, kernelId: KernelId, installationId: string): ShellState {
   let next = state
@@ -1778,7 +1960,7 @@ export const SettingsWindowSlot = memo(function SettingsWindowSlot({ entry, sett
   return <entry.SettingsWindow services={services} programs={programs} request={request} section={section} />
 })
 
-const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machines, machinesFocus, extensions, focusPopout, changeWindows, popOutWindow, returnWindow, favorites, favoriteActions, builtins, machineApps, roomViews, openRoom, onPrepared, onCloseWindow, state, change, compact, sidePanelOpen, navigator, data, outline, kernelChoices = outline, roomBrowser, storage, look, principal, settingsRequest, hasEnrollment, settingsFor, providerUsageState, files, inbox, focusedInboxCardId, clearFocusedInboxCard, onNewRoom, onOpenMachineUpdate, onClaimRemoteCall, onReleaseRemoteCall, notify, withdraw, dictationRecorder, openDictationSettings, openVault, tabAudio, assistants, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onOpenAssistantBrowserTab, registerOpenApp }: { /** Whose saved Room layouts the Desks draw until the session confirms the person. */ readonly rememberedPrincipal: string | null; readonly directoryReady: boolean; readonly files: FilesRegistryApi | undefined; readonly inbox: readonly InboxEntry[]; readonly focusedInboxCardId: string | null; readonly clearFocusedInboxCard: () => void; readonly environment: EnvironmentPopoutsState; readonly machines?: MachineContributions; readonly machinesFocus: MachinesFocus | null; readonly extensions?: TerminalOsExtensions; readonly focusPopout: (frameId: string) => boolean; readonly changeWindows: (action: WindowPopoutAction) => void; readonly popOutWindow: (deskId: string, frameId: string) => void; readonly returnWindow?: () => void; readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly builtins: DesktopBuiltins; readonly machineApps: readonly MachineAppEntry[]; readonly roomViews: RoomViewRegistry; readonly openRoom: (room: RoomLaunch) => Promise<void>; readonly onPrepared: () => void; readonly onCloseWindow: (windowId: string) => void; readonly outline: readonly OutlineKernel[]; readonly kernelChoices?: readonly OutlineKernel[]; readonly storage: ClientStorage; readonly look: SettingsServices["look"]; readonly principal: string | null; readonly settingsRequest: SettingsRequest | null; readonly hasEnrollment: boolean; readonly settingsFor: (accountRegistry: ProviderAccountsRegistry, usage?: ProviderUsageAccountsSlice) => SettingsServices; readonly providerUsageState: ProviderUsageStateStore; readonly state: ShellState; readonly change: Change; readonly compact: boolean; readonly sidePanelOpen: boolean; readonly navigator: Navigator; readonly data: DataStore; readonly roomBrowser: RoomBrowserHost | undefined; readonly onNewRoom: () => void; readonly onOpenMachineUpdate?: (kernelId: KernelId) => void; readonly onClaimRemoteCall: (claim: { readonly kernelId: KernelId; readonly callId: string; readonly streamId?: string }) => void; readonly onReleaseRemoteCall: (kernelId: KernelId, callId: string) => void; readonly notify: (message: string) => void; readonly withdraw: (message: string) => void; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined; readonly openVault?: ((kernelId: KernelId) => void) | undefined; readonly assistants: readonly PersonAssistantRow[]; readonly onCreateAssistant: (machineId: KernelId | null) => void; readonly onSetDefaultAssistant: (key: string) => void; readonly onRenameAssistant: (key: string, name: string) => void; readonly onDeleteAssistant: (key: string) => void; readonly onOpenAssistantBrowserTab?: ((kernelId: KernelId, tabId: string) => void) | undefined; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly registerOpenApp?: (fn: ((kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean) | null) => void }) {
+const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machines, machinesFocus, extensions, focusPopout, changeWindows, popOutWindow, returnWindow, favorites, favoriteActions, builtins, machineApps, onAppUninstalled, appUninstallRevision = 0, roomViews, openRoom, onPrepared, onCloseWindow, state, change, compact, sidePanelOpen, navigator, data, outline, kernelChoices = outline, roomBrowser, storage, look, principal, settingsRequest, hasEnrollment, settingsFor, providerUsageState, files, inbox, focusedInboxCardId, clearFocusedInboxCard, onNewRoom, onOpenMachineUpdate, onClaimRemoteCall, onReleaseRemoteCall, notify, withdraw, dictationRecorder, openDictationSettings, openVault, tabAudio, assistants, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onOpenAssistantBrowserTab, registerOpenApp }: { /** Whose saved Room layouts the Desks draw until the session confirms the person. */ readonly rememberedPrincipal: string | null; readonly directoryReady: boolean; readonly files: FilesRegistryApi | undefined; readonly inbox: readonly InboxEntry[]; readonly focusedInboxCardId: string | null; readonly clearFocusedInboxCard: () => void; readonly environment: EnvironmentPopoutsState; readonly machines?: MachineContributions; readonly machinesFocus: MachinesFocus | null; readonly extensions?: TerminalOsExtensions; readonly focusPopout: (frameId: string) => boolean; readonly changeWindows: (action: WindowPopoutAction) => void; readonly popOutWindow: (deskId: string, frameId: string) => void; readonly returnWindow?: () => void; readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly builtins: DesktopBuiltins; readonly machineApps: readonly MachineAppEntry[]; readonly onAppUninstalled?: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void; readonly appUninstallRevision?: number; readonly roomViews: RoomViewRegistry; readonly openRoom: (room: RoomLaunch) => Promise<void>; readonly onPrepared: () => void; readonly onCloseWindow: (windowId: string) => void; readonly outline: readonly OutlineKernel[]; readonly kernelChoices?: readonly OutlineKernel[]; readonly storage: ClientStorage; readonly look: SettingsServices["look"]; readonly principal: string | null; readonly settingsRequest: SettingsRequest | null; readonly hasEnrollment: boolean; readonly settingsFor: (accountRegistry: ProviderAccountsRegistry, usage?: ProviderUsageAccountsSlice) => SettingsServices; readonly providerUsageState: ProviderUsageStateStore; readonly state: ShellState; readonly change: Change; readonly compact: boolean; readonly sidePanelOpen: boolean; readonly navigator: Navigator; readonly data: DataStore; readonly roomBrowser: RoomBrowserHost | undefined; readonly onNewRoom: () => void; readonly onOpenMachineUpdate?: (kernelId: KernelId) => void; readonly onClaimRemoteCall: (claim: { readonly kernelId: KernelId; readonly callId: string; readonly streamId?: string }) => void; readonly onReleaseRemoteCall: (kernelId: KernelId, callId: string) => void; readonly notify: (message: string) => void; readonly withdraw: (message: string) => void; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined; readonly openVault?: ((kernelId: KernelId) => void) | undefined; readonly assistants: readonly PersonAssistantRow[]; readonly onCreateAssistant: (machineId: KernelId | null) => void; readonly onSetDefaultAssistant: (key: string) => void; readonly onRenameAssistant: (key: string, name: string) => void; readonly onDeleteAssistant: (key: string) => void; readonly onOpenAssistantBrowserTab?: ((kernelId: KernelId, tabId: string) => void) | undefined; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly registerOpenApp?: (fn: ((kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean) | null) => void }) {
   const { drafts: environmentDrafts, models: environmentModels } = environment
   const { kernel: machine, select: selectMachine } = useSelectedMachine()
   usePreparedWindowData(navigator, data, machine?.id ?? null, compact)
@@ -1957,7 +2139,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     : key === "messages" ? <ChunkedWindow key={tab.id} render={windows => <windows.MessagesWindow navigator={navigator} initial={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} initialThreadId={messagesThread(tab)} initialPeer={messagesPeer(tab)} kernels={outline} dictationRecorder={dictationRecorder} storage={storage} principal={principal} openDictationSettings={openDictationSettings} notify={notify} onOpenVault={openVault} />} />
     : key === "assistants" ? <ChunkedWindow key={tab.id} render={windows => <windows.AssistantsWindow tab={tab} navigator={navigator} kernels={kernelChoices} assistants={assistants} selectedKey={selectedAssistantKey(tab)} focused={deskActive && focused} deskActive={deskActive} sidePanelOpen={sidePanelOpen} roomBrowser={roomBrowser} onOpenBrowserTab={onOpenAssistantBrowserTab} onSelect={assistant => change(current => windows.selectTabAssistant(current, windowId, tab.id, assistant))} onCreate={onCreateAssistant} onSetDefault={onSetDefaultAssistant} onRename={onRenameAssistant} onDelete={onDeleteAssistant} />} />
     : key === "contacts" ? <ChunkedWindow key={tab.id} render={windows => <windows.ContactsWindow navigator={navigator} initial={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} initialImportPath={contactsImportPath(tab)} kernels={kernelChoices} />} />
-    : key === "store" ? <ChunkedWindow key={tab.id} render={windows => <windows.StoreWindow navigator={navigator} kernels={kernelChoices} initialKernelId={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} compact={compact} openApp={(kernelId, installationId, name) => { const found = machineApps.find(entry => entry.kernelId === kernelId && entry.installationId === installationId); openAppView(kernelId, installationId, name, found?.windowMode) }} />} />
+    : key === "store" ? <ChunkedWindow key={tab.id} render={windows => <windows.StoreWindow navigator={navigator} kernels={kernelChoices} initialKernelId={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} compact={compact} onAppUninstalled={onAppUninstalled} uninstallRevision={appUninstallRevision} openApp={(kernelId, installationId, name) => { const found = machineApps.find(entry => entry.kernelId === kernelId && entry.installationId === installationId); openAppView(kernelId, installationId, name, found?.windowMode) }} />} />
     : key === "settings" ? <SettingsChunkedWindow key={tab.id} cached="settings" render={entry => <SettingsWindowSlot entry={entry} settingsFor={settingsFor} providerUsageState={providerUsageState} navigator={navigator} state={state} current={deskActive && focused} openAppView={openAppView} request={deskActive && focused ? settingsRequest : null} section={(hasEnrollment && kernelChoices.length === 0 ? "machines" : "appearance")} />} /> : renderProgramTab(tab)
   }
   const openAppForNotification = useNotificationAppOpener(navigator, machineApps, kernelChoices, openAppView, notify, withdraw)

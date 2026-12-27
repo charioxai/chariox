@@ -25,6 +25,7 @@ struct FixtureOptions {
     permission_level: AgentPermissionLevel,
     client_interface: ProviderClientInterface,
     grant_watched_process: bool,
+    agent_cli: bool,
     pty_env: BTreeMap<String, String>,
 }
 
@@ -39,6 +40,7 @@ impl Default for FixtureOptions {
             permission_level: AgentPermissionLevel::Yolo,
             client_interface: ProviderClientInterface::Chariox,
             grant_watched_process: false,
+            agent_cli: false,
             pty_env: BTreeMap::new(),
         }
     }
@@ -71,6 +73,13 @@ async fn confinement_fixture(options: FixtureOptions) -> ConfinementFixture {
             .with_permission_level(options.permission_level)
             .with_client_interface(options.client_interface);
     request.write_access_mode = options.write_access_mode;
+    if options.agent_cli {
+        request.agent_cli_endpoint = Some("ws://127.0.0.1:43651".into());
+        request = request.with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+            "http://127.0.0.1:43652/mcp",
+            "fixture-only",
+        ));
+    }
     let mut run = RuntimeProviderRun::new(
         "confinement-test-run",
         &request,
@@ -193,6 +202,42 @@ async fn wait_for_wake_answer(
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn watched_command_uses_the_starting_runs_cli_without_inheriting_host_state() {
+    if !crate::test_support::has_user_namespaces() {
+        return;
+    }
+    let f = confinement_fixture(FixtureOptions {
+        agent_cli: true,
+        ..FixtureOptions::default()
+    })
+    .await;
+    let reply = f
+        .state
+        .dispatch_agent_wake_tool(
+            Some(&f.run),
+            "chariox.events.process",
+            &serde_json::json!({
+                "label": "agent cli",
+                "argv": ["/bin/sh", "-c", concat!(
+                    "test \"$CHARIOX_KERNEL_URL\" = ws://127.0.0.1:43651 && ",
+                    "test -n \"$CHARIOX_AGENT_CLI_TOKEN\" && ",
+                    "test -z \"$CHARIOX_HOME\" && ",
+                    "test \"$CHARIOX_KERNEL_STATE_CONFINED\" = 1"
+                )],
+            }),
+            &f.task,
+        )
+        .await
+        .unwrap();
+    let wake = reply["wake_id"].as_str().unwrap();
+    let registration = reply["registration_id"].as_str().unwrap().to_string();
+    yield_and_settle(&f.state, &f.task, f.run.id(), vec![registration]);
+    let (answer, _) = wait_for_wake_answer(&f.state, &f.task, wake).await;
+    f.state.owned.agent_wakes.processes.shutdown();
+    assert_eq!(answer["exit_code"], 0, "{answer}");
 }
 
 #[tokio::test]

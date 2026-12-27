@@ -133,3 +133,42 @@ for (const [names, likeness] of [[['Alice', 'Bob'], 'only the text'], [['Card', 
   assert.equal(reaim(doc, aim, true), 'gone', 'the card is gone')
   dom.window.close()
 })
+
+test('Row 1840: uniqueOnly requires uniqueness in both source and target docs and tolerates mirror visited href changes', () => {
+  // Mirror links always carry href="#" (unvisited) or href="" (visited).
+  const domTwo = new JSDOM('<!doctype html><body><a href="#">hide</a><a href="#">hide</a></body>')
+  const dup0 = domTwo.window.document.querySelectorAll('a')[0]!
+  dup0.getBoundingClientRect = () => ({ left: 10, top: 10, x: 10, y: 10, width: 60, height: 20, right: 70, bottom: 30, toJSON() {} })
+  const dupAim = aimOf(dup0, [20, 20], domTwo.window.document)
+  domTwo.window.document.elementFromPoint = () => dup0
+
+  // Repeated links in both source and new doc -> ambiguous under uniqueOnly.
+  assert.equal(reaim(domTwo.window.document, dupAim, true, true), 'ambiguous')
+
+  // Two rows -> one row left after reload: target was not unique when clicked -> still ambiguous under uniqueOnly.
+  const domOneLeft = new JSDOM('<!doctype html><body><a href="#">hide</a></body>')
+  const leftLink = domOneLeft.window.document.querySelector('a')!
+  leftLink.getBoundingClientRect = () => ({ left: 10, top: 10, x: 10, y: 10, width: 60, height: 20, right: 70, bottom: 30, toJSON() {} })
+  domOneLeft.window.document.elementFromPoint = () => leftLink
+  assert.equal(reaim(domOneLeft.window.document, dupAim, true, true), 'ambiguous')
+
+  // Unique mirror link whose visited state changed ("#" -> "") still matches in both same-doc and uniqueOnly retries.
+  const domUnvisited = new JSDOM('<!doctype html><body><a href="#">Read story</a><a href="#">Other</a></body>')
+  const story = domUnvisited.window.document.querySelectorAll('a')[0]!
+  story.getBoundingClientRect = () => ({ left: 10, top: 10, x: 10, y: 10, width: 90, height: 20, right: 100, bottom: 30, toJSON() {} })
+  const storyAim = aimOf(story, [20, 20], domUnvisited.window.document)
+  const domVisited = new JSDOM('<!doctype html><body><a href="">Read story</a><a href="#">Other</a></body>')
+  const visitedStory = domVisited.window.document.querySelectorAll('a')[0]!
+  assert.equal((reaim(domVisited.window.document, storyAim, true, false) as { element: Element }).element, visitedStory)
+  assert.equal((reaim(domVisited.window.document, storyAim, true, true) as { element: Element }).element, visitedStory)
+
+  // Unique in source but duplicated in new doc -> ambiguous under uniqueOnly.
+  const domNowDup = new JSDOM('<!doctype html><body><a href="#">Read story</a><a href="#">Read story</a></body>')
+  assert.equal(reaim(domNowDup.window.document, storyAim, true, true), 'ambiguous')
+
+  domTwo.window.close()
+  domOneLeft.window.close()
+  domUnvisited.window.close()
+  domVisited.window.close()
+  domNowDup.window.close()
+})

@@ -1429,3 +1429,620 @@ fn row_1286_unlimited_apps_without_pressure_and_strict_order_under_memory_pressu
     control.lifecycle().shutdown_blocking().unwrap();
     assert!(all_reaped(&observations));
 }
+
+#[test]
+fn row_2225_opening_a_new_visible_app_under_memory_pressure_pauses_previous_foreground_app() {
+    use crate::runtime::app_memory_pressure::TestMemoryPressureGuard;
+    use crate::runtime::app_views::AppViewBinding;
+    let _no_pressure = TestMemoryPressureGuard::set(false);
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    for id in ["mail", "calendar"] {
+        crate::durable_state::app_state::fixture_installation(&store, "alice", id);
+    }
+    let (control, observations) = make_control(&store, Arc::new(NativeFixture::compile().unwrap()));
+    control
+        .lifecycle()
+        .0
+        .fixture
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lifecycle = Some(Mode::Lifecycle);
+    for id in ["mail", "calendar"] {
+        control.seed_dormant("alice", id);
+    }
+    let open_user_view = |id: &str| {
+        control
+            .user_views()
+            .open(
+                "alice",
+                AppViewBinding {
+                    owner: "alice".into(),
+                    installation: id.into(),
+                    generation: 1,
+                    panel: Default::default(),
+                    logical_tab: None,
+                },
+                id,
+            )
+            .unwrap()
+    };
+
+    // Start Mail with a visible view and Calendar dormant (no active worker).
+    let _mail_view = open_user_view("mail");
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control, &store, "alice", "mail",
+        )
+        .await
+        .expect("mail starts");
+        lease.touch();
+    });
+    assert!(control.active_app_lease("alice", "mail").is_some());
+
+    // Under real memory pressure, opening visible Calendar supersedes Mail as the foreground App:
+    // Mail pauses cleanly to Dormant and Calendar starts immediately.
+    let _pressure = TestMemoryPressureGuard::set(true);
+    let _cal_view = open_user_view("calendar");
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control, &store, "alice", "calendar",
+        )
+        .await
+        .expect("opening Calendar under memory pressure must pause Mail and start Calendar");
+        lease.touch();
+    });
+    assert!(control.active_app_lease("alice", "calendar").is_some());
+    wait(|| {
+        control.is_app_dormant("alice", "mail")
+            && control.active_app_lease("alice", "mail").is_none()
+    });
+
+    // Switching back to Mail while memory is still tight pauses Calendar and resumes Mail.
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control, &store, "alice", "mail",
+        )
+        .await
+        .expect("reopening Mail under memory pressure must pause Calendar and resume Mail");
+        lease.touch();
+    });
+    assert!(control.active_app_lease("alice", "mail").is_some());
+    wait(|| {
+        control.is_app_dormant("alice", "calendar")
+            && control.active_app_lease("alice", "calendar").is_none()
+    });
+
+    drop(_pressure);
+    control.lifecycle().shutdown_blocking().unwrap();
+    assert!(all_reaped(&observations));
+}
+
+#[test]
+fn row_2310_person_open_restarts_failed_or_quarantined_app_and_reports_specific_failure() {
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    let native = Arc::new(NativeFixture::compile().unwrap());
+    let (control, observations) = make_control(&store, native);
+
+    // Record 4 consecutive failures (`app_worker_exited`) so the App is both Failed and Quarantined.
+    let admission = store
+        .claim_active_app_start(
+            "alice",
+            "installed",
+            "crashed-attempt",
+            false,
+            crate::runtime::app_operation_budget::AppOperationBudget::from_supervisor(|| false),
+        )
+        .unwrap();
+    for _ in 0..4 {
+        store
+            .record_app_worker(
+                &admission,
+                WorkerPhase::Failed,
+                true,
+                Some("app_worker_exited"),
+                crate::runtime::app_operation_budget::AppOperationBudget::from_supervisor(|| false),
+            )
+            .unwrap();
+    }
+    let failed = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.phase, WorkerPhase::Failed);
+    assert!(failed.is_quarantined());
+
+    // Background/agent on-demand call respects quarantine AND explains why it failed.
+    let bg_err = runtime
+        .block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+            &control,
+            &store,
+            "alice",
+            "installed",
+        ))
+        .err()
+        .expect("quarantined background call must fail");
+    assert!(
+        bg_err.to_string().contains("exited unexpectedly"),
+        "expected specific failure reason, got: {bg_err}"
+    );
+
+    // Pressing/opening the App as the person clears the failure/quarantine and starts it immediately.
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control,
+            &store,
+            "alice",
+            "installed",
+        )
+        .await
+        .expect("person opening a failed/quarantined App must start it again");
+        lease.touch();
+    });
+    let running = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(running.phase, WorkerPhase::Running);
+    assert_eq!(running.failures, 0);
+    assert_eq!(running.failure, None);
+
+    control.lifecycle().shutdown_blocking().unwrap();
+    assert!(all_reaped(&observations));
+}
+
+#[test]
+fn row_2225_background_view_changes_poll_under_memory_pressure_never_pauses_foreground_app() {
+    use crate::runtime::app_memory_pressure::TestMemoryPressureGuard;
+    use crate::runtime::app_views::AppViewBinding;
+    let _no_pressure = TestMemoryPressureGuard::set(false);
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    for id in ["mail", "calendar"] {
+        crate::durable_state::app_state::fixture_installation(&store, "alice", id);
+    }
+    let (control, observations) = make_control(&store, Arc::new(NativeFixture::compile().unwrap()));
+    control
+        .lifecycle()
+        .0
+        .fixture
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lifecycle = Some(Mode::Lifecycle);
+    for id in ["mail", "calendar"] {
+        control.seed_dormant("alice", id);
+    }
+    let open_user_view = |id: &str| {
+        control
+            .user_views()
+            .open(
+                "alice",
+                AppViewBinding {
+                    owner: "alice".into(),
+                    installation: id.into(),
+                    generation: 1,
+                    panel: Default::default(),
+                    logical_tab: None,
+                },
+                id,
+            )
+            .unwrap()
+    };
+
+    // Both Mail and Calendar have open visible windows on the desk.
+    let _mail_view = open_user_view("mail");
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control, &store, "alice", "mail",
+        )
+        .await
+        .expect("mail starts");
+        lease.touch();
+    });
+
+    // Under real memory pressure, the person opens Calendar -> Mail pauses to Dormant.
+    let _pressure = TestMemoryPressureGuard::set(true);
+    let _cal_view = open_user_view("calendar");
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control, &store, "alice", "calendar",
+        )
+        .await
+        .expect("calendar starts by pausing mail");
+        lease.touch();
+    });
+    wait(|| {
+        control.is_app_dormant("alice", "mail")
+            && control.active_app_lease("alice", "mail").is_none()
+    });
+    assert!(control.active_app_lease("alice", "calendar").is_some());
+
+    // Mail's open window sends a background `view_changes` poll (ordinary on-demand path)
+    // and a background wake calls `evict_idle_app("alice", "mail")`:
+    // neither may pause Calendar (the App in front).
+    let evicted = runtime.block_on(crate::runtime::app_on_demand::evict_idle_app(
+        &control, &store, "alice", "mail",
+    ));
+    assert!(
+        !evicted,
+        "background eviction for a paused visible App must never pause the App in front"
+    );
+    let poll_err = runtime
+        .block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+            &control, &store, "alice", "mail",
+        ))
+        .err()
+        .expect("background view_changes poll must not evict foreground Calendar under pressure");
+    assert!(
+        poll_err.to_string().contains("memory"),
+        "expected memory pressure reason, got: {poll_err}"
+    );
+    assert!(
+        control.active_app_lease("alice", "calendar").is_some(),
+        "foreground Calendar must remain running"
+    );
+    assert!(
+        control.is_app_dormant("alice", "mail"),
+        "paused Mail must remain dormant"
+    );
+
+    drop(_pressure);
+    control.lifecycle().shutdown_blocking().unwrap();
+    assert!(all_reaped(&observations));
+}
+
+#[test]
+fn row_2310_background_view_changes_polls_on_crashing_app_reach_quarantine_and_return_reason() {
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    let (control, observations) = make_control(&store, Arc::new(NativeFixture::compile().unwrap()));
+    // Make every start fail immediately on registration, simulating a crashing App.
+    control
+        .lifecycle()
+        .0
+        .fixture
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lifecycle = Some(Mode::WrongHandlers);
+    control.seed_dormant("alice", "installed");
+
+    for attempt_num in 1..=4_u32 {
+        let err = runtime
+            .block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+                &control,
+                &store,
+                "alice",
+                "installed",
+            ))
+            .err()
+            .expect("crashing App start must fail");
+        assert!(
+            !err.to_string().contains("The App is not running"),
+            "must surface specific failure reason on attempt {attempt_num}, got: {err}"
+        );
+        let status = store
+            .app_worker_status("alice", "installed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.phase, WorkerPhase::Failed);
+        assert_eq!(status.failures, attempt_num);
+        if attempt_num < 4 {
+            // Advance past backoff so the next background poll attempts another restart.
+            rusqlite::Connection::open(scratch.0.join("kernel.sqlite"))
+                .unwrap()
+                .execute(
+                    "UPDATE app_worker_lifecycle SET updated_ms=updated_ms-60000 WHERE installation_id='installed'",
+                    [],
+                )
+                .unwrap();
+        }
+    }
+
+    let quarantined = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert!(quarantined.is_quarantined());
+    let spawns_at_quarantine = observations.lock().unwrap().len();
+
+    // Even after waiting past backoff, a 5th background poll is refused at quarantine
+    // without spawning another worker and still returns the specific failure reason.
+    rusqlite::Connection::open(scratch.0.join("kernel.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE app_worker_lifecycle SET updated_ms=updated_ms-60000 WHERE installation_id='installed'",
+            [],
+        )
+        .unwrap();
+    let err = runtime
+        .block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+            &control,
+            &store,
+            "alice",
+            "installed",
+        ))
+        .err()
+        .expect("quarantined App must refuse background poll");
+    assert!(!err.to_string().contains("The App is not running"));
+    assert_eq!(
+        observations.lock().unwrap().len(),
+        spawns_at_quarantine,
+        "quarantined background poll must not spawn another worker"
+    );
+
+    // Once healthy, an explicit person open/press clears quarantine and starts cleanly.
+    control
+        .lifecycle()
+        .0
+        .fixture
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lifecycle = Some(Mode::Lifecycle);
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control,
+            &store,
+            "alice",
+            "installed",
+        )
+        .await
+        .expect("explicit person press clears quarantine");
+        lease.touch();
+    });
+    let recovered = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.phase, WorkerPhase::Running);
+    assert_eq!(recovered.failures, 0);
+
+    control.lifecycle().shutdown_blocking().unwrap();
+    assert!(all_reaped(&observations));
+}
+
+#[test]
+fn row_2225_paused_camera_frame_call_under_memory_pressure_leaves_foreground_app_running() {
+    use crate::runtime::app_memory_pressure::TestMemoryPressureGuard;
+    use crate::runtime::app_views::AppViewBinding;
+    use crate::runtime::state::app_view_runtime::{is_explicit_person_view_call, ViewCaller};
+
+    let _no_pressure = TestMemoryPressureGuard::set(false);
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    for id in ["camera", "calendar"] {
+        crate::durable_state::app_state::fixture_installation(&store, "alice", id);
+    }
+    let (control, observations) = make_control(&store, Arc::new(NativeFixture::compile().unwrap()));
+    control
+        .lifecycle()
+        .0
+        .fixture
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .lifecycle = Some(Mode::Lifecycle);
+    for id in ["camera", "calendar"] {
+        control.seed_dormant("alice", id);
+    }
+    let open_user_view = |id: &str| {
+        control
+            .user_views()
+            .open(
+                "alice",
+                AppViewBinding {
+                    owner: "alice".into(),
+                    installation: id.into(),
+                    generation: 1,
+                    panel: Default::default(),
+                    logical_tab: None,
+                },
+                id,
+            )
+            .unwrap()
+    };
+
+    // Camera starts visible first; then under memory pressure the person opens Calendar,
+    // which pauses Camera to Dormant while Camera's window remains open.
+    let _camera_view = open_user_view("camera");
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control, &store, "alice", "camera",
+        )
+        .await
+        .expect("camera starts");
+        lease.touch();
+    });
+
+    let _pressure = TestMemoryPressureGuard::set(true);
+    let _cal_view = open_user_view("calendar");
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control, &store, "alice", "calendar",
+        )
+        .await
+        .expect("calendar starts by pausing camera");
+        lease.touch();
+    });
+    wait(|| {
+        control.is_app_dormant("alice", "camera")
+            && control.active_app_lease("alice", "camera").is_none()
+    });
+    let cal_lease = control
+        .active_app_lease("alice", "calendar")
+        .expect("calendar must be running");
+
+    // Quiet reservation (used for background polls on live Apps) must not advance foreground recency,
+    // whereas an explicit press reservation does.
+    let seq_before = cal_lease.last_used_seq();
+    let quiet_slot = cal_lease
+        .reserve_call_quiet(Duration::from_secs(5))
+        .expect("quiet reserve");
+    drop(quiet_slot);
+    assert_eq!(
+        cal_lease.last_used_seq(),
+        seq_before,
+        "background poll reserve_call_quiet must not advance last_used_seq"
+    );
+    let loud_slot = cal_lease
+        .reserve_call(Duration::from_secs(5))
+        .expect("explicit reserve");
+    drop(loud_slot);
+    assert!(
+        cal_lease.last_used_seq() > seq_before,
+        "explicit reserve_call must advance last_used_seq"
+    );
+    drop(cal_lease);
+
+    // Paused Camera's automatic loop methods (`camera_preview_frame`, `camera_status`,
+    // `camera_viewfinder_stop`) must take the ordinary on-demand path, be refused under
+    // memory pressure, and leave foreground Calendar running.
+    let owner = ViewCaller::Owner(None);
+    for method in [
+        "camera_preview_frame",
+        "camera_status",
+        "camera_viewfinder_stop",
+    ] {
+        assert!(
+            !is_explicit_person_view_call(&owner, method),
+            "{method} must not count as an explicit press"
+        );
+        let err = runtime
+            .block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+                &control, &store, "alice", "camera",
+            ))
+            .err()
+            .expect("paused Camera loop call under pressure must not pause foreground Calendar");
+        assert!(
+            err.to_string().contains("memory"),
+            "expected memory pressure message for {method}, got: {err}"
+        );
+        assert!(
+            control.active_app_lease("alice", "calendar").is_some(),
+            "Calendar must remain running after Camera's {method}"
+        );
+        assert!(
+            control.is_app_dormant("alice", "camera"),
+            "Camera must remain dormant after {method}"
+        );
+    }
+
+    // An explicit person press in Camera (e.g. restarting viewfinder or pressing shutter)
+    // DOES supersede Calendar and resume Camera.
+    assert!(is_explicit_person_view_call(
+        &owner,
+        "camera_viewfinder_start"
+    ));
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control, &store, "alice", "camera",
+        )
+        .await
+        .expect("explicit Camera press must resume Camera and pause Calendar");
+        lease.touch();
+    });
+    assert!(control.active_app_lease("alice", "camera").is_some());
+    wait(|| {
+        control.is_app_dormant("alice", "calendar")
+            && control.active_app_lease("alice", "calendar").is_none()
+    });
+
+    drop(_pressure);
+    control.lifecycle().shutdown_blocking().unwrap();
+    assert!(all_reaped(&observations));
+}
+
+#[test]
+fn row_2310_person_open_restarts_dormant_app_whose_background_wake_crashed_during_backoff() {
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    let (control, observations) = make_control(&store, Arc::new(NativeFixture::compile().unwrap()));
+
+    // Simulate a dormant App whose dormant catalog is still cached when a background wake
+    // tried to start it and crashed (leaving Failed with failures=1 inside the 1s backoff window).
+    control.seed_dormant("alice", "installed");
+    let admission = store
+        .claim_active_app_start(
+            "alice",
+            "installed",
+            "wake-crashed-attempt",
+            false,
+            crate::runtime::app_operation_budget::AppOperationBudget::from_supervisor(|| false),
+        )
+        .unwrap();
+    store
+        .record_app_worker(
+            &admission,
+            WorkerPhase::Failed,
+            true,
+            Some("app_worker_exited"),
+            crate::runtime::app_operation_budget::AppOperationBudget::from_supervisor(|| false),
+        )
+        .unwrap();
+    assert!(control.is_app_dormant("alice", "installed"));
+
+    // Background caller still respects restart backoff.
+    let bg_err = runtime
+        .block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+            &control,
+            &store,
+            "alice",
+            "installed",
+        ))
+        .err()
+        .expect("background call during backoff must be deferred");
+    assert!(
+        bg_err.to_string().contains("waiting a moment")
+            || bg_err.to_string().contains("exited unexpectedly"),
+        "expected specific failure/backoff message, got: {bg_err}"
+    );
+
+    // Explicit person open/press bypasses backoff even while the dormant catalog is still cached.
+    runtime.block_on(async {
+        let lease = crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            &control,
+            &store,
+            "alice",
+            "installed",
+        )
+        .await
+        .expect("explicit person open must restart dormant+failed App immediately during backoff");
+        lease.touch();
+    });
+    let running = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(running.phase, WorkerPhase::Running);
+    assert_eq!(running.failures, 0);
+
+    control.lifecycle().shutdown_blocking().unwrap();
+    assert!(all_reaped(&observations));
+}

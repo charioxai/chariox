@@ -2,6 +2,7 @@
 //! belong to the kernel; the worker can only return a bounded proposed decision.
 mod json;
 mod validation;
+pub mod when;
 pub use json::{canonical_json, parse_json, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -229,6 +230,14 @@ pub struct Definition {
     pub config_sha256: String,
 }
 impl Definition {
+    pub fn profile(&self) -> &'static str {
+        if when::is_module(&self.module_sha256) {
+            when::PROFILE
+        } else {
+            PROFILE
+        }
+    }
+
     pub fn validate(&self) -> Result<(), Failure> {
         if self.abi != ABI
             || self.module_sha256.len() != 71
@@ -238,6 +247,9 @@ impl Definition {
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         {
             return Err(Failure::GateInvalidInput);
+        }
+        if when::is_module(&self.module_sha256) {
+            when::validate(&self.config)?;
         }
         if sha256(&canonical_json(&self.config.clone().into(), CONFIG_BYTES)?) != self.config_sha256
         {

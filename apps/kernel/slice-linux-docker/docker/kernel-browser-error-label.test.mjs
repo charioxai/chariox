@@ -1,6 +1,6 @@
 // MP-11: supplementary diagnostics privacy regression.
 import test from 'node:test';import assert from 'node:assert/strict';
-import {hostErrorLabel,mirrorExceptionReason,hostFailureMessage,browserLaunchFailureReason,decodeExitSignal,extractChromiumFatalLocation,classifyBrowserExit,browserExitLogLine,browserExitSummary,isCrashExit} from './kernel-browser-error-label.mjs';
+import {hostErrorLabel,mirrorExceptionReason,hostFailureMessage,machineCannotStart,browserLaunchFailureReason,decodeExitSignal,extractChromiumFatalLocation,classifyBrowserExit,browserExitLogLine,browserExitSummary,isCrashExit} from './kernel-browser-error-label.mjs';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {nativeReadbackFailure} from './kernel-browser-native-readback.mjs';
 test('MP-11 ordinary unprefixed failures retain public source location without private data',()=>{
@@ -58,6 +58,7 @@ test('launch failures retain specific safe namespace, sandbox and executable cau
  for(const [stderr,spawnCode,reason]of [
   ['unshare: write failed /proc/self/uid_map: Operation not permitted\n',undefined,'browser_namespace_permission_denied'],
   ['unshare: unshare failed: Operation not permitted',undefined,'browser_namespace_permission_denied'],
+  ['unshare: unshare failed: No space left on device\n',undefined,'browser_user_namespaces_disabled'],
   ['mount: /etc: permission denied.',undefined,'browser_policy_mount_denied'],
   ['No usable sandbox! private-canary',undefined,'browser_sandbox_unavailable'],
   ['Missing X server or $DISPLAY',undefined,'browser_display_unavailable'],
@@ -104,7 +105,15 @@ test('MP-08/MP-10/MP-11 normalized controller failures retain declared public co
 
 // MP-08/MP-10/MP-11 the real private desktop failed before Chromium existed on the fresh host.
 test('owned desktop failures retain fixed prerequisite and readiness causes privately',()=>{
- for(const name of ['bwrap','Xvfb','dbus-daemon','openbox','setxkbmap'])assert.match(hostFailureMessage({message:`MP-08: owned desktop prerequisite unavailable (${name})`}),new RegExp('desktop_prerequisite_'+name.toLowerCase().replaceAll('-','_')+'_unavailable'));
+ for(const name of ['bwrap','Xvfb','dbus-daemon','openbox','setxkbmap']){
+  const err={message:`MP-08: owned desktop prerequisite unavailable (${name})`};
+  assert.match(hostFailureMessage(err),new RegExp('desktop_prerequisite_'+name.toLowerCase().replaceAll('-','_')+'_unavailable'));
+  assert.equal(machineCannotStart(err),true,`missing ${name} is a lasting start failure`);
+ }
+ assert.equal(machineCannotStart({message:'MP-08: desktop executable unavailable'}),true);
+ assert.equal(machineCannotStart({message:'MP-08: physical key channel unavailable (Pillow missing)'}),true);
+ assert.equal(machineCannotStart({message:'MP-08: physical key channel unavailable (Xlib missing)'}),true);
+ assert.equal(machineCannotStart({message:'MP-08: desktop readiness timeout'}),false,'transient readiness timeout is not a lasting refusal');
  assert.match(hostFailureMessage({message:'MP-08: desktop child exited before readiness'}),/desktop_child_exited_before_readiness/);
  assert.match(hostFailureMessage({message:'MP-08: AT-SPI bus configuration unavailable'}),/desktop_at_spi_configuration_unavailable/);
  assert.match(hostFailureMessage({message:'MP-08: desktop failed to become ready (openbox, exit 1)'}),/desktop_openbox_failed_to_start/);
@@ -233,4 +242,23 @@ test('row 1218 fix 7: region_excluded refusal labels as region_subscribe_exclude
  const {UserDomainRefusal}=await import('./kernel-browser-refusal.mjs');
  assert.equal(hostErrorLabel(new UserDomainRefusal('stale_reference','region_excluded')),'region_subscribe_excluded');
  assert.equal(hostErrorLabel(new UserDomainRefusal('stale_reference','region_retired')),'navigation_race region_retired');
+});
+
+test('row 2233: Extensions.loadUnpacked and tab-groups failures retain safe method, reason and source frame without private paths',()=>{
+ const pathErr={name:'Error',code:'browser_cdp_command_failed',message:'Extensions.loadUnpacked: File path cannot be resolved.',stack:'Error\n at ChromeTabGroups.load (/tmp/private-canary/kernel-browser-tab-groups.mjs:604:29)'};
+ assert.equal(hostErrorLabel(pathErr),'host_error Error browser_cdp_command_failed Extensions.loadUnpacked extension_path_unresolvable kernel-browser-tab-groups.mjs:604:29');
+ assert(!hostErrorLabel(pathErr).includes('private-canary'));
+
+ const missingDomain={name:'Error',code:'browser_cdp_command_failed',message:"Extensions.loadUnpacked: 'Extensions.loadUnpacked' wasn't found",stack:'Error\n at ChromeTabGroups.load (/x/kernel-browser-tab-groups.mjs:604:29)'};
+ assert.equal(hostErrorLabel(missingDomain),'host_error Error browser_cdp_command_failed Extensions.loadUnpacked extensions_domain_unavailable kernel-browser-tab-groups.mjs:604:29');
+
+ const loadFailed={name:'Error',code:'browser_cdp_command_failed',message:'Extensions.loadUnpacked: Failed to load extension.'};
+ assert.equal(hostErrorLabel(loadFailed),'host_error Error browser_cdp_command_failed Extensions.loadUnpacked extension_load_failed');
+
+ const idMismatch={name:'Error',message:'MP-11: unexpected kernel tab-groups extension id',stack:'Error\n at ChromeTabGroups.load (/x/kernel-browser-tab-groups.mjs:605:53)'};
+ assert.equal(hostErrorLabel(idMismatch),'host_error Error tab_groups_extension_id_mismatch kernel-browser-tab-groups.mjs:605:53');
+
+ const untrusted={name:'Error',code:'browser_cdp_command_failed',message:'Extensions.loadUnpacked: /tmp/private-canary/secret',stack:'Error\n at ChromeTabGroups.load (/tmp/private-canary/kernel-browser-tab-groups.mjs:604:29)'};
+ assert.equal(hostErrorLabel(untrusted),'host_error Error browser_cdp_command_failed Extensions.loadUnpacked kernel-browser-tab-groups.mjs:604:29');
+ assert(!hostErrorLabel(untrusted).includes('private-canary'));
 });

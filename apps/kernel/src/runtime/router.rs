@@ -30,6 +30,7 @@ mod account_kernels;
 pub(crate) mod agent_turn_bridge;
 mod caller_identity_bridge;
 mod card_action;
+mod cloud_account_tool;
 mod cloud_relay_bridge;
 mod composition;
 mod dispatch;
@@ -63,11 +64,13 @@ mod room_exec_place;
 mod runtime_tool_bridge;
 mod service_parity;
 mod skills_v2_dispatch;
+mod slice_authorization;
 mod slice_relay_token_bridge;
 #[cfg(test)]
 pub(in crate::runtime) use slice_relay_token_bridge::ManagedSliceRelayIdentity;
 pub(crate) use slice_relay_token_bridge::ManagedSliceRelayTokenInstallRequest;
 mod archived_rooms;
+mod kernel_request_paging;
 mod provider_discovery;
 mod provider_updates;
 mod status_projection_bridge;
@@ -181,6 +184,7 @@ mod tests {
     mod person_contacts;
     mod person_doc;
     mod prompt_input_history_owner;
+    mod prompt_settings_owner;
     mod provider_run_read_owner;
     mod provider_run_selection_owner;
     mod recall_owner;
@@ -313,6 +317,7 @@ mod tests {
     mod assistants;
     mod browser_import;
     mod credential_enrollment;
+    mod delete_conversation_purge;
     mod interactive_command_admission;
     mod kernel_browser;
     #[cfg(unix)]
@@ -355,6 +360,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod device;
     mod dictation;
+    mod kernel_request_rooms_paging;
     mod messages;
     mod outside_events;
     #[cfg(unix)]
@@ -370,6 +376,7 @@ mod tests {
     mod session_actor_projection;
     mod session_lifecycle_projection;
     mod session_read_projection;
+    mod slice_authorization;
     mod slice_hosted_placement;
     mod stack_budget;
     mod status_projection;

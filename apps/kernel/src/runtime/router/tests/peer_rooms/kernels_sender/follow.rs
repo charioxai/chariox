@@ -4,11 +4,12 @@ use super::*;
 use crate::durable_state::agent_lifecycle::{InboxEvent, Operation};
 use crate::transport::relay_peer::{
     PeerAgentAddress, PeerAgentOutcome, PeerAgentStamp, PeerOutcomeAck, RelayPeerResponse,
-    RELAY_PEER_PROTOCOL_VERSION,
+    PEER_AGENT_PROTOCOL_VERSION,
 };
 use crate::transport::relay_peer_agents::PeerEventKind;
 
 mod creator;
+mod installed;
 pub(super) mod offline;
 mod pre_enrollment;
 
@@ -104,10 +105,7 @@ impl Kernel {
             .lock()
             .await
             .durable_state_store()
-            .peer_agent_outbox_due(
-                crate::session::unix_epoch_ms() + 60 * 60 * 1_000,
-                crate::session::unix_epoch_ms(),
-            )
+            .peer_agent_outbox_due(crate::session::unix_epoch_ms() + 60 * 60 * 1_000)
             .unwrap()
     }
 
@@ -157,7 +155,7 @@ fn source_of(b: &Kernel) -> String {
 
 fn subscribe_request(subscription: &str, generation: u64, room: &str) -> RelayPeerRequest {
     RelayPeerRequest::SubscribePeerAgent {
-        protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
         request_id: format!("{subscription}-{generation}"),
         sender: PeerAgentStamp {
             kernel_id: "follower".into(),
@@ -186,7 +184,7 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source_id, source_of(&b));
         assert_eq!(events[0].payload["event"], "turn_ended", "{:?}", events[0]);
-        // A follower that did not create the peer gets what happened, not the peer's text.
+        // This turn ended without answer text.
         assert!(events[0].payload.get("public_answer").is_none());
         assert!(
             b.outbox_drained().await,
@@ -421,10 +419,10 @@ fn a_creator_that_follows_its_peer_again_from_a_later_turn_hears_its_end_once_wi
     });
 }
 
-/// Review 1869: the answer goes only where the peer was created. A follower on a kernel outside
-/// that spawn is owed the turn end without the peer's text, in B's outbox and on the wire.
+/// Two kernels follow the same peer. The creator gets the full receipt and the
+/// other kernel gets the answer excerpt.
 #[test]
-fn a_follower_outside_the_spawn_is_owed_a_created_peers_end_without_its_answer() {
+fn an_ordinary_follower_on_another_kernel_gets_the_answer_excerpt() {
     run_peer_test("peer-follow-answer-scope", || async {
         let (a, b) = two_kernels(
             "peer-follow-answer-scope",
@@ -468,7 +466,10 @@ fn a_follower_outside_the_spawn_is_owed_a_created_peers_end_without_its_answer()
             .filter(|row| row.subscriber_kernel_id == other)
             .collect();
         assert_eq!(ordinary.len(), 1, "{owed:?}");
-        assert_eq!(ordinary[0].public_answer, None, "{:?}", ordinary[0]);
+        assert_eq!(
+            ordinary[0].public_answer.as_ref().unwrap()["excerpt"],
+            SHORT_ANSWER
+        );
         unlink(&[&a, &b]);
     });
 }
@@ -525,7 +526,7 @@ fn the_same_peer_outcome_delivered_twice_is_one_inbox_row() {
         let owed = b.outbox().await;
         assert_eq!(owed.len(), 1, "{owed:?}");
         let deliver = RelayPeerRequest::DeliverPeerAgentOutcome {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             delivery_id: owed[0].delivery_id.clone(),
             outcome: PeerAgentOutcome::Event {
                 subscription_id: follow["registration_id"].as_str().unwrap().into(),
@@ -583,7 +584,7 @@ fn an_older_generation_of_a_follow_changes_nothing() {
         b.peer_request(
             &a.id,
             RelayPeerRequest::UnsubscribePeerAgent {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 subscription_id: "follow-g".into(),
                 generation: 2,
             },
@@ -616,7 +617,7 @@ fn another_kernel_of_the_owner_cannot_end_someone_elses_follow() {
         b.peer_request(
             "peer-follow-intruder-c",
             RelayPeerRequest::UnsubscribePeerAgent {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 subscription_id: "follow-i".into(),
                 generation: 9,
             },
@@ -643,7 +644,7 @@ fn another_kernel_of_the_owner_cannot_end_someone_elses_follow() {
         b.peer_request(
             &a.id,
             RelayPeerRequest::UnsubscribePeerAgent {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 subscription_id: "follow-i".into(),
                 generation: 1,
             },
@@ -1025,6 +1026,130 @@ fn a_follow_kept_past_its_turn_is_listed_and_unsubscribed_in_a_later_turn() {
             "no wake after the unsubscribe"
         );
         assert!(b.outbox().await.is_empty(), "B no longer owes the follower");
+        unlink(&[&a, &b]);
+    });
+}
+
+#[test]
+fn audit_deleting_followed_room_still_delivers_end_notice_to_other_kernel_without_words() {
+    run_peer_test("peer-follow-delete-room-end-notice", || async {
+        let (a, b, _task, _follow) = followed("peer-follow-delete-room-end-notice").await;
+        let word = "peerfollowsecretword93412";
+
+        // Seed conversation words on B (both in operational history and in an unsent peer_agent_outbox row).
+        let (op_db, state_db) = {
+            let app = b.app.lock().await;
+            let history = app.operational_history_store().clone();
+            let entry = crate::history::SessionHistoryEntry::provider_output(
+                &b.room,
+                "run-peer-del",
+                Some(b.agent.id()),
+                crate::terminal::TerminalOutputKind::ProviderOutput,
+                Some("ans-peer-del".into()),
+                format!("Secret answer containing {word}"),
+            );
+            history
+                .append_transcript(
+                    &entry,
+                    crate::history::HistoryEventTurnContext {
+                        session_id: Some(b.room.clone()),
+                        agent_id: Some(b.agent.id().into()),
+                        provider_run_id: Some("run-peer-del".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let cfg = app.config();
+            (cfg.operational_history_path(), cfg.durable_state_path())
+        };
+
+        // Insert a pending unsent peer_agent_outbox row carrying words in public_answer.
+        {
+            let conn = rusqlite::Connection::open(&state_db).unwrap();
+            let now = crate::session::unix_epoch_ms() as i64;
+            conn.execute(
+                "INSERT INTO peer_agent_outbox
+                 (delivery_id, subscription_id, subscriber_kernel_id, owner, target_room, target_agent, occurrence_id, event, attempts, next_attempt_at_ms, public_answer, expires_at_ms)
+                 VALUES ('deliv-words-1', 'sub-words-1', ?1, ?2, ?3, ?4, 'occ-words-1', 'turn_ended', 0, ?5, ?6, ?7)",
+                rusqlite::params![
+                    a.id,
+                    OWNER,
+                    b.room,
+                    b.agent.id(),
+                    now + 3_600_000,
+                    format!("{{\"text\":\"Answer {word}\"}}"),
+                    i64::MAX,
+                ],
+            )
+            .unwrap();
+        }
+
+        // Delete B's Room through the real DeleteSession command.
+        let req =
+            crate::local::LocalDaemonRequest::DeleteSession(crate::local::DeleteSessionRequest {
+                session_ref: b.room.clone(),
+                workspace_id: None,
+            });
+        let mut cmd = crate::runtime::command::KernelCommand::from_local_request(
+            "del-followed-b",
+            None,
+            None,
+            &req,
+        );
+        cmd.caller = b
+            .router
+            .local_terminal_caller(
+                crate::runtime::command::KernelCommandSource::LocalIpc,
+                "audit",
+            )
+            .await;
+        b.router
+            .dispatch(cmd, req)
+            .await
+            .expect("deleting B's room should succeed");
+
+        // 1. Follower A on the other kernel MUST still receive the source_lost end notice.
+        let events = a.peer_events_after_delivery(1).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.source_id == source_of(&b) && e.payload["event"] == "source_lost"),
+            "follower on kernel A must still receive source_lost end notice when B's room is deleted: {events:?}"
+        );
+
+        // 2. Pending outbox notice row stays, but its words (public_answer) are scrubbed to NULL,
+        // and B's operational.db has 0 raw hits of the conversation word.
+        let conn = rusqlite::Connection::open(&state_db).unwrap();
+        let (kept_row, answer_text): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(public_answer) FROM peer_agent_outbox WHERE delivery_id = 'deliv-words-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            kept_row, 1,
+            "unsent peer_agent_outbox notice row must remain"
+        );
+        assert_eq!(
+            answer_text, None,
+            "public_answer words must be scrubbed from peer_agent_outbox"
+        );
+        drop(conn);
+
+        let op_bytes = std::fs::read(&op_db).unwrap_or_default();
+        assert!(
+            !op_bytes.windows(word.len()).any(|w| w == word.as_bytes()),
+            "operational.db must have 0 raw hits of deleted room's word"
+        );
+        let state_bytes = std::fs::read(&state_db).unwrap_or_default();
+        assert!(
+            !state_bytes
+                .windows(word.len())
+                .any(|w| w == word.as_bytes()),
+            "state.db must have 0 raw hits of deleted room's word"
+        );
+
         unlink(&[&a, &b]);
     });
 }

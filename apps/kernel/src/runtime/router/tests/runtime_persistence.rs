@@ -1,24 +1,9 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 async fn reboot_after_owner_release(config: DaemonConfig) -> DaemonApp {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    loop {
-        match DaemonApp::bootstrap(config.clone()) {
-            Ok(app) => return app,
-            Err(DaemonError::LocalTransport {
-                operation: "durable_state.acquire_owner",
-                message,
-            }) if message == "durable state is already owned by another kernel"
-                && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::task::yield_now().await;
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            Err(error) => {
-                panic!("MP-08/MP-10 daemon should reboot after actor owner release: {error}")
-            }
-        }
-    }
+    crate::test_support::bootstrap_after_test_owner_exit(config).await
 }
 
 #[tokio::test]

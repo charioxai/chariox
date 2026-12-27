@@ -447,3 +447,86 @@ fn pre_dormancy_schema_migrates_without_disabling_existing_restart_intent() {
         .execute("UPDATE app_worker_lifecycle SET dormant=2", [])
         .is_err());
 }
+
+#[test]
+fn a_kernel_restart_clears_a_prior_worker_failure_so_recovery_starts_it_again() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    fixture_event_catalog(&store);
+    let admission = claim(&store, "attempt-1");
+    store
+        .record_app_worker(
+            &admission,
+            WorkerPhase::Failed,
+            true,
+            Some("app_worker_exited"),
+            budget(),
+        )
+        .unwrap();
+    // Immediately after failure, backoff holds recovery back.
+    assert!(store
+        .app_worker_recovery_candidates(None)
+        .unwrap()
+        .is_empty());
+    // After a kernel restart, the stale prior-run failure resets to stopped so
+    // recovery starts the App again with a clean failure count.
+    drop(store);
+    let store = fixture.open();
+    let row = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.phase, WorkerPhase::Stopped);
+    assert!(row.desired_running);
+    assert_eq!(row.failure, None);
+    assert_eq!(row.failures, 0);
+    assert_eq!(
+        store.app_worker_recovery_candidates(None).unwrap(),
+        vec![("alice".into(), "installed".into())]
+    );
+}
+
+#[test]
+fn recovery_candidates_include_a_failed_worker_once_backoff_elapses_but_not_when_quarantined() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    fixture_event_catalog(&store);
+    let admission = claim(&store, "attempt-1");
+    store
+        .record_app_worker(
+            &admission,
+            WorkerPhase::Failed,
+            true,
+            Some("app_worker_exited"),
+            budget(),
+        )
+        .unwrap();
+    assert!(store
+        .app_worker_recovery_candidates(None)
+        .unwrap()
+        .is_empty());
+    // Backdate updated_ms past the 1s backoff for failure #1.
+    rusqlite::Connection::open(fixture.0.join("kernel.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE app_worker_lifecycle SET updated_ms=updated_ms-2000 WHERE installation_id='installed'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        store.app_worker_recovery_candidates(None).unwrap(),
+        vec![("alice".into(), "installed".into())]
+    );
+    // Quarantined (> RESTARTS failures) stays excluded even after backoff time.
+    rusqlite::Connection::open(fixture.0.join("kernel.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE app_worker_lifecycle SET failures=4,updated_ms=updated_ms-60000 WHERE installation_id='installed'",
+            [],
+        )
+        .unwrap();
+    assert!(store
+        .app_worker_recovery_candidates(None)
+        .unwrap()
+        .is_empty());
+}

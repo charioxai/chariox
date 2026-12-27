@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """MP-08 / MP-11: shared host/slice native operations; no lifecycle authority."""
 import base64
 import importlib.util
@@ -10,6 +12,19 @@ import signal
 import subprocess
 import sys
 import tempfile
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), Path(__file__).with_name(name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# Row 2315: load native-x11 first so the kernel's private python-xlib 0.33 bundle is on sys.path
+# before any Xlib import (Ubuntu 22.04 / Debian 11 ship system python3-xlib 0.29 without Xlib.ext.res).
+load('native-x11')
+
 try:
     from Xlib import X, display
     from Xlib.ext import xtest
@@ -20,13 +35,6 @@ except ModuleNotFoundError as error:
     from selkies.Xlib import X, display
     from selkies.Xlib.ext import xtest
 from PIL import Image
-
-
-def load(name):
-    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), Path(__file__).with_name(name + '.py'))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 class NativeProtectionChanged(ValueError):

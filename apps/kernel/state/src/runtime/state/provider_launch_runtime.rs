@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
@@ -477,8 +478,12 @@ impl KernelRuntimeState {
                 });
             }
             let config = owned.config_projection.snapshot();
-            let launch_request = self
+            let explicit_model_requested =
+                !request.model.trim().is_empty() && request.model.trim() != "default";
+            let mut launch_request = self
                 .prepare_provider_launch_request_with_vault(launch_request, "launch provider run")
+                .await?;
+            self.validate_provider_launch_model(&mut launch_request, explicit_model_requested)
                 .await?;
             self.authorize_provider_launch_grant(external_grant_id, &request)?;
             if let Some(run) = owned.reusable_provider_run_for_launch(&launch_request)? {
@@ -602,6 +607,11 @@ impl KernelRuntimeState {
         if let crate::app::PromptProviderRun::Ready(provider_run_id) = started {
             return Ok(provider_run_id);
         }
+        let _starting_guard = started.starting_target().map(|(session_id, agent_id)| {
+            self.owned
+                .session_projection
+                .begin_starting_prompt_run(session_id, agent_id)
+        });
         let handshake_failed = |error: tokio::task::JoinError| DaemonError::LocalTransport {
             operation: "initialize provider runtime",
             message: error.to_string(),
@@ -615,13 +625,6 @@ impl KernelRuntimeState {
                 .provider_runtime_lanes
                 .acquire(started.provider_run_id())
                 .await;
-            if let Ok(run) = state
-                .owned
-                .provider_store
-                .get_run(started.provider_run_id())
-            {
-                state.owned.tell_opencode_is_being_prepared(&run);
-            }
             let handshake = started.handshake(state.owned.provider_store.spawn_gate(), task_cancel);
             let binding = tokio::task::spawn_blocking(handshake)
                 .await
@@ -752,6 +755,44 @@ impl KernelRuntimeState {
         (!has_active_prompt).then(|| run.id().to_string())
     }
 
+    /// Row 2058: returns the registration id when an idle agent's prompt is still resolving
+    /// provider account/model prerequisites before a `Starting` provider run exists.
+    pub fn preparing_prompt_start_without_active_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<u64> {
+        let has_active_prompt = self.agent_has_active_prompt(session_id, agent_id).ok()?;
+        if has_active_prompt {
+            return None;
+        }
+        self.owned
+            .provider_store
+            .preparing_prompt_start_id(session_id, agent_id)
+    }
+
+    /// Cancels an observed pre-start prompt preparation only if that exact preparation is still
+    /// active and the agent still has no active prompt. Returns `Ok(false)` if preparation already
+    /// handed off to a `Starting` run or activated a prompt.
+    pub fn stop_preparing_prompt_start_for_stop(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        expected_id: u64,
+    ) -> Result<bool, DaemonError> {
+        if self.agent_has_active_prompt(session_id, agent_id)? {
+            return Ok(false);
+        }
+        let stopped_by = self.owned.cancel_initiator(attachment_id);
+        Ok(self.owned.provider_store.stop_preparing_prompt_start(
+            session_id,
+            agent_id,
+            expected_id,
+            stopped_by,
+        ))
+    }
+
     pub fn agent_has_active_prompt(
         &self,
         session_id: &str,
@@ -844,7 +885,6 @@ impl KernelRuntimeState {
         run: &crate::provider::RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
     ) -> Result<Option<crate::provider::ProviderRuntimeBinding>, DaemonError> {
-        self.owned.tell_opencode_is_being_prepared(run);
         self.owned
             .provider_store
             .initialize_runtime_binding_with_credentials(run, credentials)
@@ -879,6 +919,7 @@ impl KernelRuntimeState {
             }
         }
         let mut retry_metaagent_event_dispatches = WorkflowPromptDispatches::default();
+        let mut launched_run = None;
         {
             let owned = &self.owned;
             let result = owned.finish_provider_launch_success(started, binding);
@@ -903,11 +944,18 @@ impl KernelRuntimeState {
                         owned.log_ready_run_queue_look(&run, agent_id);
                         let _ = owned.session_snapshot(run.session_id());
                     }
+                    launched_run = Some(run);
                 }
                 Err(error) => {
                     self.fail_provider_launch_in_lane(started, &error).await;
                 }
             }
+        }
+        if let Some(run) = launched_run {
+            self.with_app_side_effect(|app| {
+                app.retain_leased_provider_run_if_leased(&run);
+            })
+            .await;
         }
         self.spawn_workflow_prompt_dispatches(retry_metaagent_event_dispatches);
     }

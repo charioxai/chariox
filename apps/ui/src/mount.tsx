@@ -3,7 +3,7 @@
 import { createSelfHostedControlPlane, storedKernelsKey, type StoredKernel } from "@chariox/control-plane-none"
 import { DEFAULT_CONTROL_PLANE_URL } from "@chariox/kernel-client/default-control-plane"
 import { browserRelayKeyStore } from "@chariox/kernel-transport/browser-relay-identity"
-import { createDataStore, personDocResource, startNavigator, whenKernelReady, type ClientStorage } from "@chariox/terminal-domain"
+import { createDataStore, personDocResource, RelayAccessEndedError, startNavigator, whenKernelReady, type ClientStorage } from "@chariox/terminal-domain"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { closeOtherMachineWindows, loadShellState, lookKit, saveShellState, type ShellState } from "@chariox/terminal-os-model"
 import { startTerminalOs } from "@chariox/ui-shell"
@@ -70,10 +70,28 @@ function deviceAccount(view: Window, storage: ClientStorage, principal: string, 
   return localUiAccount({
     cloudOrigin,
     request: request => navigator.requestKernel(kernelId, request),
-    linkUp: () => new Promise(resolve => {
-      const up = () => navigator.kernels.get().byId[kernelId]?.link?.state === "ready"
-      if (up()) return resolve()
-      const stop = navigator.kernels.subscribe(() => { if (up()) { stop(); resolve() } })
+    linkUp: () => new Promise<void>((resolve, reject) => {
+      const check = (): "wait" | "ready" | Error => {
+        const item = navigator.kernels.get().byId[kernelId]
+        if (item?.link?.state === "ready") return "ready"
+        if (item?.link?.state === "access-expired" || item?.connectivity.state === "access-expired") {
+          return new RelayAccessEndedError("Chariox was restarted and this page was not let back in. Open Chariox again from its icon to check your accounts.")
+        }
+        if (item?.link?.state === "needs-update" || item?.connectivity.state === "needs-update") {
+          return new Error("Chariox was updated and this page was not let back in. Open Chariox again from its icon to check your accounts.")
+        }
+        return "wait"
+      }
+      const first = check()
+      if (first === "ready") return resolve()
+      if (first instanceof Error) return reject(first)
+      const stop = navigator.kernels.subscribe(() => {
+        const next = check()
+        if (next === "wait") return
+        stop()
+        if (next === "ready") resolve()
+        else reject(next)
+      })
     }),
     ready: () => whenKernelReady(navigator.kernels, kernelId),
     bringAlong: takeBringAlong(view),

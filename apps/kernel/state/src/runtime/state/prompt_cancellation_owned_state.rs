@@ -158,6 +158,9 @@ impl KernelRuntimeOwnedState {
         ended_turn: &crate::durable_prompt_state::EndedTurnSettlement,
     ) -> Result<(), DaemonError> {
         if ended_turn.workflow_step.is_none() {
+            if ended_turn.prompt.workflow_run_id().is_some() {
+                self.archive_and_publish_terminal_workflow_runs(session_id)?;
+            }
             return Ok(());
         }
         // Only an ended run leaves the Room (for the archive): its step's end is already written.
@@ -835,9 +838,11 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
     ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
-        self.voice
-            .replies()
-            .publish_turn_cancelled(session_id, agent_id);
+        self.voice.replies().publish_turn_cancelled_for_prompt(
+            session_id,
+            agent_id,
+            Some(prompt.id()),
+        );
         self.record_prompt_ending_settlement(
             session_id,
             agent_id,
@@ -1111,9 +1116,11 @@ impl KernelRuntimeOwnedState {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
-        self.voice
-            .replies()
-            .publish_turn_cancelled(session_id, target_agent_id);
+        self.voice.replies().publish_turn_cancelled_for_prompt(
+            session_id,
+            target_agent_id,
+            Some(prompt.id()),
+        );
         self.store_begun_cancellation(session_id, target_agent_id, &active_prompt)?;
         // Only a stop that counts names who asked for it: after one that was taken back, the next
         // one is the first again.
@@ -1126,7 +1133,7 @@ impl KernelRuntimeOwnedState {
         );
         self.note_prompt_settlement_requested(provider_run.id());
         let recipients = self.other_attachment_ids(session_id, attachment_id);
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             Some(provider_run.id()),
             recipients,

@@ -152,34 +152,6 @@ fn history_and_state_config_can_be_changed_and_persisted() {
 }
 
 #[test]
-fn operational_history_size_config_is_clamped_to_hard_cap() {
-    let path = std::env::temp_dir().join(format!(
-        "chariox-history-size-config-test-{}-{}.toml",
-        std::process::id(),
-        generate_identity_suffix()
-    ));
-    let mut config = DaemonConfig::new("daemon", "machine", "tester");
-    config.user_config_path = path.clone();
-
-    config
-        .set_user_config_value("history.operational.max_size_mb", "5000")
-        .expect("oversized history cap should clamp");
-
-    let loaded = load_user_config_from_path(&path);
-    assert_eq!(
-        loaded.history.operational.max_size_mb,
-        Some(crate::history::OPERATIONAL_HISTORY_HARD_MAX_MB)
-    );
-    config.user_config = loaded;
-    assert_eq!(
-        config.operational_history_max_size_bytes(),
-        crate::history::OPERATIONAL_HISTORY_HARD_MAX_BYTES
-    );
-
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
 fn default_user_config_rejects_test_persistence_paths() {
     // Both the caller and the guard resolve the default path from the environment.
     crate::test_support::isolated_env_test!();

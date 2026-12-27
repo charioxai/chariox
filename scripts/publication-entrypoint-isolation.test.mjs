@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { drillDockerLabels } from "./lib/drill-docker-owner.mjs"
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
@@ -367,6 +369,101 @@ printf 'split kernel and gateway rejected missing local auth files\n'
       baseImage,
     ], { timeout: 25_000, maxBuffer: 256 * 1024 })
     assert.match(stdout, /split kernel and gateway rejected missing local auth files/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test("publication entrypoint delegates a dedicated cgroup to uid 1001 and generates standalone machine identity", {
+  skip: dockerSkip ?? false,
+  timeout: 45_000,
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), "chariox-publication-cgroup-"))
+  const wrapper = join(root, "run.sh")
+  const fakeKernel = join(root, "chariox-kernel")
+  const fakeGateway = join(root, "gateway.js")
+  await copyFile(join(repositoryRoot, "docker/publication/entrypoint.sh"), join(root, "entrypoint.sh"))
+  await copyFile(join(repositoryRoot, "docker/publication/wait-for-tcp.mjs"), join(root, "wait-for-tcp.mjs"))
+  await writeFile(fakeKernel, `#!/usr/bin/env node
+const assert = require("node:assert/strict")
+const fs = require("node:fs")
+const net = require("node:net")
+assert.equal(process.getuid(), 1001)
+assert.match(process.env.CHARIOX_MACHINE_ID || "", /^machine-[a-f0-9]{32}$/)
+const cgroup = fs.readFileSync("/proc/self/cgroup", "utf8").trim()
+assert.equal(cgroup, "0::/chariox-kernel")
+fs.mkdirSync("/sys/fs/cgroup/chariox-kernel/chariox-" + process.pid + "/runs", { recursive: true })
+const server = net.createServer((socket) => socket.end())
+server.listen(43118, "127.0.0.1", () => console.log("kernel delegated cgroup ok"))
+setTimeout(() => process.exit(0), 5000).unref()
+`, { mode: 0o755 })
+  await writeFile(fakeGateway, `const assert = require("node:assert/strict")
+const fs = require("node:fs")
+assert.equal(process.getuid(), 1003)
+assert.equal(fs.readFileSync("/proc/self/cgroup", "utf8").trim(), "0::/")
+console.log("gateway outside kernel cgroup ok")
+process.exit(0)
+`, { mode: 0o644 })
+  await writeFile(wrapper, `#!/usr/bin/env bash
+set -euo pipefail
+useradd --create-home --uid 1001 --shell /bin/bash chariox
+useradd --create-home --uid 1002 --shell /usr/sbin/nologin chariox-action
+useradd --create-home --uid 1003 --shell /usr/sbin/nologin chariox-gateway
+mkdir -p /publication /workspace /opt/chariox/apps/server/dist /run/chariox-publication-capabilities
+printf '{}\\n' > /publication/publication.json
+cp /test/entrypoint.sh /usr/local/bin/chariox-publication-container
+cp /test/wait-for-tcp.mjs /usr/local/bin/chariox-wait-for-tcp.mjs
+cp /test/chariox-kernel /usr/local/bin/chariox-kernel
+cp /test/gateway.js /opt/chariox/apps/server/dist/index.js
+chmod 755 /usr/local/bin/chariox-publication-container /usr/local/bin/chariox-kernel
+exec /usr/local/bin/chariox-publication-container standalone
+`, { mode: 0o755 })
+
+  try {
+    const failure = await execFileAsync("docker", [
+      "run",
+      "--rm",
+      ...drillDockerLabels(import.meta.url),
+      "--security-opt",
+      "no-new-privileges",
+      "--security-opt",
+      "writable-cgroups=true",
+      "--cap-drop",
+      "ALL",
+      "--cap-add",
+      "CHOWN",
+      "--cap-add",
+      "SETUID",
+      "--cap-add",
+      "SETGID",
+      "--cap-add",
+      "DAC_OVERRIDE",
+      "--cap-add",
+      "FOWNER",
+      "--cap-add",
+      "KILL",
+      "--entrypoint",
+      "/test/run.sh",
+      "-e",
+      "HOME=/home/chariox",
+      "-e",
+      "CHARIOX_CONFIG_DIR=/home/chariox/.config/chariox",
+      "-e",
+      "CHARIOX_DATA_DIR=/home/chariox/.local/share/chariox",
+      "-e",
+      "CHARIOX_RUNTIME_DIR=/home/chariox/.cache/chariox/runtime",
+      "-e",
+      "CHARIOX_SESSION_HISTORY_DIR=/home/chariox/.local/share/chariox/sessions",
+      "-v",
+      `${root}:/test:ro`,
+      baseImage,
+    ], { timeout: 30_000, maxBuffer: 512 * 1024 }).then(
+      () => null,
+      (error) => error,
+    )
+    assert.ok(failure)
+    assert.match(String(failure.stdout), /kernel delegated cgroup ok/)
+    assert.match(String(failure.stdout), /gateway outside kernel cgroup ok/)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

@@ -25,7 +25,7 @@ import { startRoomSession, type RoomListing, type RoomSession, type RoomViewSnap
 import type { Collaboration, KernelDirectory, PendingKernelRemoval } from "../control-plane/control-plane.js"
 import { readCompletePublicSnapshot, type InventorySessionSource, type ProjectSource, type PublicSnapshot } from "../inventory/public-snapshot.js"
 import { applyConfirmedChange, applyRowsChanged, readRowsChanged, type RowsChange } from "../inventory/rows-delta.js"
-import { announcesMissedEvents, announcesUnlock, KernelRefusal, refusedByKernel, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type KernelSendOptions } from "../platform/kernel-link.js"
+import { announcesMissedEvents, announcesUnlock, deviceLockedIn, KernelRefusal, refusedByKernel, withheldByDeviceLock, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type KernelSendOptions } from "../platform/kernel-link.js"
 import { pageVisibility, shareKernelLinks, type LinkLiveness, type LinkVisibility } from "../platform/shared-kernel-links.js"
 import { kernelLinkRetryDelaysMs, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 import { acknowledgeAgentOutputSeenRequest } from "@chariox/kernel-transport/agent-output"
@@ -34,7 +34,7 @@ import { projectPinRequest } from "../requests/project-pin.js"
 import { roomChangeRequest, type RoomChange } from "../requests/room-lifecycle.js"
 import { createStore, type Store } from "../store.js"
 import type { LaunchCatalogScope } from "../launch/launch-data.js"
-import { setProviderRegistry } from "../launch/provider-catalog.js"
+import { registeredProviders, setProviderRegistry, type ProviderRegistryEntry } from "../launch/provider-catalog.js"
 import { automaticKernelRetryDelay, kernelIsDormant, kernelRetryPolicy } from "./kernel-retry-policy.js"
 import { variantPayload } from "../platform/kernel-response.js"
 import { answerWaitMs, boundedSend } from "./bounded-send.js"
@@ -185,6 +185,7 @@ export interface Navigator {
   readonly canForgetKernels?: boolean
   forgetKernel(kernelId: KernelId): Promise<KernelChangeResult>
   watchKernelRemovals?(): () => void
+  listPendingKernelRemovals?(): Promise<readonly PendingKernelRemoval[]>
   undoKernelRemoval?(removal: PendingKernelRemoval): Promise<void>
   /** Registers a cleanup hook run when `close()` tears down this navigator (used by lazy extensions). */
   onClose?(listener: () => void | Promise<void>): () => void
@@ -213,6 +214,7 @@ interface KernelConnection {
   /** The Room-list subscription was accepted; false while it is being asked for or retried. */
   watching: boolean
   watchPending: boolean
+  watchAgain: boolean
   watchFailures: number
   /** Why Room changes are not announced; kept visible next to every snapshot until the subscription works. */
   watchProblem: string | null
@@ -402,10 +404,14 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   }
   const skillsChanges = new Set<(kernelId: KernelId, change: SkillCatalogEvent) => void>()
   const observedLinks = new Map<KernelId, KernelLinkStatus>()
+  const lastRelayMachineName = new Map<KernelId, string>()
   const openKernelLink = shareKernelLinks(deps.openKernelLink, deps.liveness, (kernelId, status) => {
     if (closed) return
-    if (status === null) { observedLinks.delete(kernelId); return }
+    if (status === null) { observedLinks.delete(kernelId); lastRelayMachineName.delete(kernelId); return }
     observedLinks.set(kernelId, status)
+    if (status.state === "ready" && typeof status.machineName === "string" && status.machineName.trim()) {
+      lastRelayMachineName.set(kernelId, status.machineName.trim())
+    }
     // The list's source is chosen again before the change is derived: a source that dropped hands its own machine over carried, so
     // that machine's kernels are never read, even for a moment, as on a machine no list names (a stopped one would lose its word).
     chooseMachinesFrom()
@@ -422,17 +428,30 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   let signedOut = false
   const createdKey = (kernelId: KernelId, roomId: string) => JSON.stringify([kernelId, roomId])
   const launch = createStore<LaunchState>(noLaunch)
+  /** Seeds remembered providers that are not yet registered (or only derived) without overwriting live registry entries. */
+  const seedRememberedProviders = (providers: readonly ProviderRegistryEntry[] | undefined) => {
+    if (!providers?.length) return
+    const known = new Map(registeredProviders().map(entry => [entry.id, entry] as const))
+    const missing = providers.filter(entry => {
+      const existing = known.get(entry.id)
+      if (!existing) return true
+      if (existing.derived === undefined) return false
+      return entry.derived === undefined || (existing.derived === "fallback" && entry.derived === "catalog")
+    })
+    if (missing.length) setProviderRegistry(missing)
+  }
   /** Shows launch data the last page remembered until the kernel answers; it never replaces a part the kernel already said. */
   const showRememberedLaunch = (kernelId: KernelId, remembered: Partial<KernelLaunch>) => {
-    if (remembered.catalog?.providers?.length) setProviderRegistry(remembered.catalog.providers)
-    for (const catalog of Object.values(remembered.accountCatalogs ?? {})) {
-      if (catalog.providers?.length) setProviderRegistry(catalog.providers)
+    const current = launchOf(launch.get(), kernelId)
+    if (current.catalog == null) seedRememberedProviders(remembered.catalog?.providers)
+    for (const [scope, catalog] of Object.entries(remembered.accountCatalogs ?? {})) {
+      if (current.accountCatalogs?.[scope] == null) seedRememberedProviders(catalog.providers)
     }
     launch.update(state => {
-      const current = launchOf(state, kernelId)
-      const missing = Object.fromEntries(Object.entries(remembered).filter(([key]) => current[key as keyof KernelLaunch] == null))
+      const latest = launchOf(state, kernelId)
+      const missing = Object.fromEntries(Object.entries(remembered).filter(([key]) => latest[key as keyof KernelLaunch] == null))
       for (const field of ["agentConfigurations", "workspaceWorktrees", "accountCatalogs", "roomNames"] as const) {
-        if (remembered[field]) missing[field] = { ...remembered[field], ...current[field] }
+        if (remembered[field]) missing[field] = { ...remembered[field], ...latest[field] }
       }
       return applyLaunch(state, kernelId, missing)
     })
@@ -784,6 +803,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   const watchRooms = (kernelId: KernelId, connection: KernelConnection) => {
     if (connection.watching || connection.watchPending) return
     connection.watchPending = true
+    connection.watchAgain = false
     const live = () => !closed && connections.get(kernelId) === connection
     connection.link.watchRoomList().then(() => {
       connection.watchPending = false
@@ -796,6 +816,12 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       if (recovered) void connection.inventory.read()
     }, error => {
       if (!live()) return
+      // The kernel withholds Room-list watching while this device's screen is locked; unlock announces missed events and resumes it.
+      if (withheldByDeviceLock(error)) {
+        connection.watchPending = false
+        if (connection.watchAgain && connection.link.status().state === "ready") watchRooms(kernelId, connection)
+        return
+      }
       // Keep the remembered list while a restart races subscription setup.
       if (connection.link.status().state === "ready" && !isKernelAwayMessage(errorReason(error))) {
         connection.watchProblem = `Room changes are not announced: ${errorReason(error)}`
@@ -829,21 +855,24 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   }
 
   // Only changes of the rows the lists show are heard: the Room list reads no relay, machine, terminal or account data.
-  const lastRelayMachineName = new Map<KernelId, string>()
   const onEvent = (kernelId: KernelId, connection: KernelConnection, event: KernelEventRecord) => {
     connection.launch.hear(event)
     if (machinesFrom === kernelId) connection.machines.hear(event)
     if (event.event === "relay_status_changed") {
-      const status = (event as { readonly status?: { readonly machine_alias?: unknown; readonly os_machine_name?: unknown } }).status
+      const status = (event as { readonly status?: { readonly machine_alias?: unknown; readonly os_machine_name?: unknown; readonly machine_name_chosen?: unknown } }).status
       const name = [status?.machine_alias, status?.os_machine_name].find((value): value is string => typeof value === "string" && Boolean(value.trim()))?.trim()
+      const chosen = typeof status?.machine_name_chosen === "boolean" ? status.machine_name_chosen : undefined
       if (name) {
         const prior = lastRelayMachineName.get(kernelId)
+        const osName = typeof status?.os_machine_name === "string" ? status.os_machine_name.trim() : ""
         lastRelayMachineName.set(kernelId, name)
-        const priors = prior && prior !== name ? [prior] : []
-        updateKernels(state => applyObservedMachineName(state, kernelId, name, priors))
+        const priors = [prior, chosen === false ? null : osName].filter((value): value is string => Boolean(value) && value !== name)
+        updateKernels(state => applyObservedMachineName(state, kernelId, name, priors, { chosen, authoritative: true }))
       }
       return
     }
+    const locked = deviceLockedIn(event)
+    if (locked !== null) connection.inventory.setLocked(locked)
     if (event.event === "client_catalog_changed") {
       const rawRevision = (event as { readonly revision?: unknown }).revision
       const revision = typeof rawRevision === "number" ? rawRevision : null
@@ -857,6 +886,11 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     if (event.event === "room_list_changed") { connection.inventory.revalidate("changed"); return }
     if (announcesMissedEvents(event)) {
       if (!announcesUnlock(event)) connection.lastCatalogRevision = null
+      connection.inventory.setLocked(false)
+      if (!connection.watching && connection.link.status().state === "ready") {
+        if (connection.watchPending) connection.watchAgain = true
+        else watchRooms(kernelId, connection)
+      }
       for (const listener of [...missedEventListeners.get(kernelId) ?? []]) listener(event)
       connection.staleSnapshot = connection.staleSnapshot ?? connection.snapshot
       connection.snapshot = null
@@ -940,7 +974,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     })
     const initialSnapshot = cached && inventory.state().phase === "fresh" ? cached.snapshot : null
     const provisionalBase = initialSnapshot ?? cached?.snapshot ?? displayedSnapshots.get(kernelId) ?? null
-    connection = { link, stop: () => {}, watching: false, watchPending: false, watchFailures: 0, watchProblem: null, cancelWatchRetry: null, inventory, snapshot: initialSnapshot, staleSnapshot: provisionalBase, lastCatalogRevision: null, pendingRowChanges: [], readInvalidated: false, launch: reader, machines: machinesReader, readSentAt: null }
+    connection = { link, stop: () => {}, watching: false, watchPending: false, watchAgain: false, watchFailures: 0, watchProblem: null, cancelWatchRetry: null, inventory, snapshot: initialSnapshot, staleSnapshot: provisionalBase, lastCatalogRevision: null, pendingRowChanges: [], readInvalidated: false, launch: reader, machines: machinesReader, readSentAt: null }
     const stopStatus = link.onStatus(() => onLinkStatus(kernelId, connection))
     const stopEvents = link.onEvent(event => {
       if (event.event === "room_list_rows_changed" && !connection.inventory.reading() && restatesLists(kernelId, event as RowsChanged)) return
@@ -978,7 +1012,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
           data?.retainKernels(present)
           for (const kernelId of kernels.get().order) {
             if (!present.has(kernelId)) {
-              closeConnection(kernelId); failures.delete(kernelId); notBefore.delete(kernelId); unconsumedRemembered.delete(kernelId); displayedSnapshots.delete(kernelId)
+              closeConnection(kernelId); failures.delete(kernelId); notBefore.delete(kernelId); unconsumedRemembered.delete(kernelId); displayedSnapshots.delete(kernelId); lastRelayMachineName.delete(kernelId)
               rooms.update(state => forgetKernelRooms(state, kernelId))
               agents.update(state => forgetKernelAgents(state, kernelId))
               assistants.update(state => forgetKernelAssistants(state, kernelId))
@@ -1268,6 +1302,16 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
         kernelRemovalWatchers++
         void syncKernelRemovals()
         return () => { kernelRemovalWatchers-- }
+      },
+      async listPendingKernelRemovals() {
+        if (closed || signedOut || !deps.directory.listPendingRemovals) return []
+        const owner = ownerEpoch
+        const read = ++kernelRemovalRead
+        const pending = await deps.directory.listPendingRemovals()
+        if (!closed && !signedOut && owner === ownerEpoch && read === kernelRemovalRead && data) {
+          data.put(pendingKernelRemovalsResource, null, undefined, pending)
+        }
+        return pending
       },
       async undoKernelRemoval(removal: PendingKernelRemoval) {
         await deps.directory.undoRemoval!(removal)

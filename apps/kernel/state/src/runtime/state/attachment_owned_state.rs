@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 impl KernelRuntimeOwnedState {
@@ -135,6 +137,7 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         if !self.room_agent_tools_enabled()
             || command.is_terminal_caller()
+            || self.assistant_caller(command).is_some()
             || (command.caller.connection_class.is_none() && command.caller.metaagent_id.is_none())
         {
             // No connection class denotes a kernel-owned command, never an
@@ -178,12 +181,19 @@ impl KernelRuntimeState {
 
     /// MP-08/MP-11 SB-01: admission assigns the human/automation attachment
     /// role; a caller-selected terminal capability never establishes provenance.
+    /// Row 2400 (tracker #388): an Assistant acts for the person and keeps the
+    /// terminal capability level it requested, while other agents stay AutomationOnly.
     pub async fn attach_for_caller(
         &self,
         mut request: crate::attachment::AttachRequest,
         terminal_caller: bool,
     ) -> Result<crate::attachment::RuntimeAttachment, DaemonError> {
+        let assistant_caller = self
+            .interaction_answerer
+            .as_ref()
+            .is_some_and(|caller| self.assistant_caller_for(caller).is_some());
         if !terminal_caller
+            && !assistant_caller
             && matches!(
                 request.capability_level,
                 crate::attachment::ClientCapabilityLevel::FullTerminal

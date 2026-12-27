@@ -484,14 +484,24 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
 })
 
 test("node CI job runs workspace tests with --no-bail and fails non-zero listing all failing packages", async t => {
+  const { nodeTestGroups } = await import("./run-node-tests.mjs")
+  const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
   const nodeJobStart = workflow.indexOf("\n  node:\n")
   const nextJobStart = workflow.indexOf("\n  python:\n", nodeJobStart + 1)
   assert.ok(nodeJobStart >= 0 && nextJobStart > nodeJobStart, "node job block must exist in ci.yml")
   const nodeJob = workflow.slice(nodeJobStart, nextJobStart)
-  assert.match(nodeJob, /node --test scripts\/\*\.test\.mjs scripts\/checks\/\*\.test\.mjs scripts\/drills\/live-drill-record\.test\.mjs/)
-  assert.match(nodeJob, /pnpm run test:review-regressions/)
-  assert.match(nodeJob, /pnpm run test:slice-provisioner/)
-  assert.match(nodeJob, /pnpm -r --no-bail --workspace-concurrency=1 run test/)
+  assert.match(nodeJob, /node scripts\/run-node-tests\.mjs --no-bail/)
+  assert.equal(pkg.scripts.test, "node scripts/run-node-tests.mjs")
+  const groups = nodeTestGroups({ noBail: true })
+  assert.deepEqual(
+    groups.map(group => group.name),
+    ["root-scripts", "review-regressions", "slice-provisioner", "browser-session-import", "workspace-packages"],
+  )
+  assert.ok(groups[0].args.includes("scripts/drills/live-drill-record.test.mjs"))
+  assert.deepEqual(groups[1].args, ["run", "test:review-regressions"])
+  assert.deepEqual(groups[2].args, ["run", "test:slice-provisioner"])
+  assert.deepEqual(groups[3].args, ["run", "test:browser-session-import"])
+  assert.deepEqual(groups[4].args, ["-r", "--no-bail", "--workspace-concurrency=1", "run", "test"])
 
   const root = await mkdtemp(join(tmpdir(), "pnpm-no-bail-proof-"))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -521,4 +531,271 @@ test("node CI job runs workspace tests with --no-bail and fails non-zero listing
   await writePkg("second-red", 0)
   const green = spawnSync("pnpm", ["-r", "--no-bail", "--workspace-concurrency=1", "run", "test"], { cwd: root, encoding: "utf8" })
   assert.equal(green.status, 0, `expected exit 0 when all packages pass:\n${green.stdout}\n${green.stderr}`)
+})
+
+function assertSetupEnrollmentDrillGate(source) {
+  const rustJob = yamlJobBlock(source, "rust")
+  const wsTestIdx = rustJob.indexOf("      - name: Test workspace packages and kernel integration\n")
+  const pnpmStepIdx = rustJob.indexOf("      - name: Set up pnpm for Setup enrollment drill\n")
+  const drillStepIdx = rustJob.indexOf("      - name: Setup enrollment drill\n")
+  assert.ok(wsTestIdx >= 0, "rust job must include Test workspace packages and kernel integration")
+  assert.ok(pnpmStepIdx > wsTestIdx, "rust job must set up pnpm after kernel integration tests for the Setup enrollment drill")
+  assert.ok(drillStepIdx > pnpmStepIdx, "rust job must run Setup enrollment drill after setting up pnpm")
+
+  const sliceStep = start => {
+    const end = rustJob.indexOf("\n      - name:", start + 1)
+    return rustJob.slice(start, end < 0 ? undefined : end)
+  }
+  const pnpmStep = sliceStep(pnpmStepIdx)
+  assert.match(pnpmStep, /^        if: matrix\.suite == 'workspace' && matrix\.part == 'tests'$/m)
+  assert.match(pnpmStep, /^        uses: pnpm\/action-setup@v4$/m)
+
+  const drillStep = sliceStep(drillStepIdx)
+  assert.match(drillStep, /^        if: matrix\.suite == 'workspace' && matrix\.part == 'tests'$/m)
+  assert.doesNotMatch(drillStep, /^\s*continue-on-error:/m, "Setup enrollment drill cannot ignore failures")
+  const runBody = drillStep.split("        run: |\n")[1]
+  assert.ok(runBody, "Setup enrollment drill must have a shell run block")
+  const script = runBody
+    .split("\n")
+    .filter(line => line.startsWith("          "))
+    .map(line => line.slice(10))
+    .join("\n")
+  assert.doesNotMatch(script, /\|\||set \+e|;\s*true\b/, "Setup enrollment drill must not mask failures")
+  assert.match(script, /pnpm install --frozen-lockfile --ignore-scripts --filter @chariox\/kernel-client/)
+  assert.match(script, /scripts\/ci\/delegated\.sh node --test apps\/setup\/enrollment-drill\.test\.mjs/)
+  return script
+}
+
+test("row 2200: CI runs apps/setup/enrollment-drill.test.mjs against the built chariox-kernel binary", async t => {
+  const script = assertSetupEnrollmentDrillGate(workflow)
+
+  for (const [label, target, replacement] of [
+    ["removed drill step", "      - name: Setup enrollment drill\n", "      - name: Skipped\n"],
+    ["removed pnpm setup", "      - name: Set up pnpm for Setup enrollment drill\n", "      - name: Skipped\n"],
+    ["masked failure", "apps/setup/enrollment-drill.test.mjs", "apps/setup/enrollment-drill.test.mjs || true"],
+    [
+      "continue-on-error added",
+      "      - name: Setup enrollment drill\n",
+      "      - name: Setup enrollment drill\n        continue-on-error: true\n",
+    ],
+  ]) {
+    const mutated = workflow.replace(target, replacement)
+    assert.notEqual(mutated, workflow, `mutation ${label} must change workflow`)
+    assert.throws(() => assertSetupEnrollmentDrillGate(mutated), label)
+  }
+
+  const root = await mkdtemp(join(tmpdir(), "setup-enrollment-ci-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const tools = join(root, "tools")
+  const defaultBinDir = join(root, "target/debug")
+  const customTarget = join(root, "custom-target")
+  const customBinDir = join(customTarget, "debug")
+  const program = async (path, text, mode = 0o755) => writeFile(path, `#!/bin/bash\n${text}\n`, { mode })
+  await Promise.all([
+    mkdir(tools, { recursive: true }),
+    mkdir(defaultBinDir, { recursive: true }),
+    mkdir(customBinDir, { recursive: true }),
+    mkdir(join(root, "scripts/ci"), { recursive: true }),
+  ])
+  await Promise.all([
+    copyFile(new URL("ci/delegated.sh", import.meta.url), join(root, "scripts/ci/delegated.sh")),
+    program(join(tools, "pnpm"), 'echo "pnpm:$*"'),
+    program(join(tools, "node"), 'echo "node:$*:kernel=$CHARIOX_BYOM_DRILL_KERNEL"'),
+    program(join(tools, "sudo"), `exec env -i PATH="${tools}:/usr/bin:/bin" "$@"`),
+    program(
+      join(tools, "systemd-run"),
+      'keep=(); while [ "$1" != -- ]; do case "$1" in --setenv=*) keep+=("${1#--setenv=}");; esac; shift; done; shift; exec env -i "${keep[@]}" "$@"',
+    ),
+    program(join(defaultBinDir, "chariox-kernel"), "exit 0"),
+    program(join(customBinDir, "chariox-kernel"), "exit 0"),
+  ])
+
+  const baseEnv = { PATH: `${tools}:/usr/bin:/bin`, HOME: root }
+  const defaultRun = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: baseEnv,
+  })
+  assert.equal(defaultRun.status, 0, defaultRun.stderr)
+  assert.equal(
+    defaultRun.stdout,
+    [
+      "pnpm:install --frozen-lockfile --ignore-scripts --filter @chariox/kernel-client",
+      `node:--test apps/setup/enrollment-drill.test.mjs:kernel=${join(defaultBinDir, "chariox-kernel")}`,
+      "",
+    ].join("\n"),
+  )
+
+  const customRun = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...baseEnv, CARGO_TARGET_DIR: customTarget },
+  })
+  assert.equal(customRun.status, 0, customRun.stderr)
+  assert.equal(
+    customRun.stdout,
+    [
+      "pnpm:install --frozen-lockfile --ignore-scripts --filter @chariox/kernel-client",
+      `node:--test apps/setup/enrollment-drill.test.mjs:kernel=${join(customBinDir, "chariox-kernel")}`,
+      "",
+    ].join("\n"),
+  )
+
+  await rm(join(customBinDir, "chariox-kernel"))
+  const missingRun = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...baseEnv, CARGO_TARGET_DIR: customTarget },
+  })
+  assert.notEqual(missingRun.status, 0, "missing debug/chariox-kernel must fail closed")
+
+  await program(join(customBinDir, "chariox-kernel"), "exit 0", 0o644)
+  const nonExecRun = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...baseEnv, CARGO_TARGET_DIR: customTarget },
+  })
+  assert.notEqual(nonExecRun.status, 0, "non-executable debug/chariox-kernel must fail closed")
+})
+
+function assertKernelLibBinsDownloadContract(source) {
+  const jobsStart = source.indexOf("\njobs:\n")
+  assert.ok(jobsStart >= 0, "workflow must declare jobs:")
+  const jobsText = source.slice(jobsStart + "\njobs:\n".length)
+  const jobNames = [...jobsText.matchAll(/^ {2}([a-z][a-z0-9_-]*):\s*$/gm)].map(m => m[1])
+  const consumers = []
+  for (const jobName of jobNames) {
+    const block = yamlJobBlock(source, jobName)
+    const downloadsKernelBins =
+      /uses:\s*actions\/download-artifact@v4[\s\S]*?name:\s*kernel-lib-bins\b/.test(block) ||
+      /kernel-lib-bins/.test(block) && !/uses:\s*actions\/upload-artifact@v4[\s\S]*?name:\s*kernel-lib-bins\b/.test(block)
+    if (!downloadsKernelBins) continue
+    consumers.push(jobName)
+
+    const stepsStart = block.indexOf("\n    steps:\n")
+    assert.ok(stepsStart >= 0, `job "${jobName}" must declare steps`)
+    const stepsText = block.slice(stepsStart + "\n    steps:\n".length)
+    const steps = stepsText.split(/\n(?= {6}- )/)
+
+    const findIdx = name => steps.findIndex(s => s.includes(`- name: ${name}\n`) || s.trimStart().startsWith(`- name: ${name}\n`))
+    const dl1Idx = findIdx("Download kernel library test binaries")
+    const verify1Idx = findIdx("Verify kernel library test binaries (attempt 1)")
+    const dl2Idx = findIdx("Retry download of kernel library test binaries")
+    const verifyFinalIdx = findIdx("Verify kernel library test binaries")
+    const firstConsumerIdx = steps.findIndex(
+      (s, i) =>
+        i > dl1Idx &&
+        i !== verify1Idx &&
+        i !== dl2Idx &&
+        i !== verifyFinalIdx &&
+        s.includes("kernel-lib-bins"),
+    )
+
+    assert.ok(dl1Idx >= 0, `job "${jobName}" missing initial kernel-lib-bins download step`)
+    assert.ok(verify1Idx > dl1Idx, `job "${jobName}" must verify kernel-lib-bins immediately after attempt 1`)
+    assert.ok(dl2Idx > verify1Idx, `job "${jobName}" must retry kernel-lib-bins download when attempt 1 is incomplete`)
+    assert.ok(verifyFinalIdx > dl2Idx, `job "${jobName}" must verify kernel-lib-bins after retry`)
+    assert.ok(
+      firstConsumerIdx > verifyFinalIdx,
+      `job "${jobName}" must complete final kernel-lib-bins verification before any step uses kernel-lib-bins`,
+    )
+
+    for (const [label, step] of [
+      ["initial download", steps[dl1Idx]],
+      ["retry download", steps[dl2Idx]],
+    ]) {
+      assert.match(step, /uses:\s*actions\/download-artifact@v4/, `${jobName} ${label} must use download-artifact@v4`)
+      const timeoutMatch = step.match(/^\s+timeout-minutes:\s*(\d+)\s*$/m)
+      assert.ok(timeoutMatch && Number(timeoutMatch[1]) >= 25, `${jobName} ${label} must declare timeout-minutes >= 25 for ~847 MB Azure-throttled transfers`)
+      assert.match(step, /^\s+name:\s*kernel-lib-bins\s*$/m, `${jobName} ${label} must download kernel-lib-bins`)
+    }
+
+    const v1 = steps[verify1Idx]
+    assert.match(v1, /scripts\/ci\/run-rust-tests\.py verify-prebuilt-bins/, `${jobName} attempt 1 verify must run verify-prebuilt-bins`)
+    assert.match(v1, /--expected-commit "\$GITHUB_SHA"/, `${jobName} attempt 1 verify must check $GITHUB_SHA`)
+    assert.match(v1, /rm -rf "\$RUNNER_TEMP\/kernel-lib-bins"/, `${jobName} attempt 1 verify must clear partial download before retry`)
+    assert.match(steps[dl2Idx], /if:\s*steps\.verify-kernel-lib-bins-1\.outputs\.complete != 'true'/, `${jobName} retry must gate on attempt 1 verify`)
+
+    const vFinal = steps[verifyFinalIdx]
+    assert.match(vFinal, /scripts\/ci\/run-rust-tests\.py verify-prebuilt-bins/, `${jobName} final verify must run verify-prebuilt-bins`)
+    assert.match(vFinal, /--expected-commit "\$GITHUB_SHA"/, `${jobName} final verify must check $GITHUB_SHA`)
+    assert.doesNotMatch(vFinal, /^\s*continue-on-error:/m, `${jobName} final verify must not ignore failures`)
+    assert.doesNotMatch(vFinal, /^\s*if:/m, `${jobName} final verify must run unconditionally`)
+    assert.doesNotMatch(vFinal, /\|\||set \+e|;\s*true\b/, `${jobName} final verify must not mask failures`)
+  }
+  assert.deepEqual(consumers, ["rust-kernel"], "every kernel-lib-bins consumer job must be covered")
+}
+
+test("row 2551: every kernel-lib-bins consumer checks manifest.json + binaries, retries with timeout, and fails closed", () => {
+  assertKernelLibBinsDownloadContract(workflow)
+
+  const mutations = [
+    ["drop attempt 1 timeout-minutes", workflow.replace("        timeout-minutes: 30\n        continue-on-error: true", "        continue-on-error: true")],
+    ["shrink attempt 1 timeout-minutes below throttled transfer time", workflow.replace("        timeout-minutes: 30\n        continue-on-error: true", "        timeout-minutes: 5\n        continue-on-error: true")],
+    ["drop retry download step", workflow.replace("      - name: Retry download of kernel library test binaries\n", "      - name: Removed retry\n")],
+    ["drop partial cleanup rm -rf", workflow.replace('rm -rf "$RUNNER_TEMP/kernel-lib-bins"', "# no cleanup")],
+    ["mask final verify with continue-on-error", workflow.replace("      - name: Verify kernel library test binaries\n        run:", "      - name: Verify kernel library test binaries\n        continue-on-error: true\n        run:")],
+    ["drop final verify-prebuilt-bins step", workflow.replace("      - name: Verify kernel library test binaries\n", "      - name: Skipped final verify\n")],
+  ]
+  for (const [label, mutated] of mutations) {
+    assert.notEqual(mutated, workflow, `mutation ${label} must change workflow`)
+    assert.throws(() => assertKernelLibBinsDownloadContract(mutated), label)
+  }
+})
+
+test("row 2551: workflow verify steps clear cut-off downloads on attempt 1 and fail closed on final verify", async t => {
+  const kernelJob = yamlJobBlock(workflow, "rust-kernel")
+  const v1Start = kernelJob.indexOf("      - name: Verify kernel library test binaries (attempt 1)\n")
+  const v1End = kernelJob.indexOf("\n      - name:", v1Start + 1)
+  const v1Script = kernelJob
+    .slice(v1Start, v1End)
+    .split("        run: |\n")[1]
+    .split("\n")
+    .map(line => line.slice(10))
+    .join("\n")
+
+  const vFinalStart = kernelJob.indexOf("      - name: Verify kernel library test binaries\n")
+  const vFinalEnd = kernelJob.indexOf("\n      - name:", vFinalStart + 1)
+  const vFinalCmd = kernelJob
+    .slice(vFinalStart, vFinalEnd)
+    .split("        run: >-\n")[1]
+    .split("\n")
+    .map(line => line.trim())
+    .filter(Boolean)
+    .join(" ")
+
+  const root = await mkdtemp(join(tmpdir(), "row2551-ci-verify-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const runnerTemp = join(root, "runner-temp")
+  const binsDir = join(runnerTemp, "kernel-lib-bins")
+  const githubOutput = join(root, "github-output")
+  await mkdir(binsDir, { recursive: true })
+  await writeFile(join(binsDir, "partial.tmp"), "cut-off")
+  await writeFile(githubOutput, "")
+
+  const repoRoot = new URL("..", import.meta.url).pathname
+  const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).stdout.trim()
+
+  // Attempt 1 with a cut-off download (no manifest.json) must output complete=false and remove the partial dir.
+  const attempt1 = spawnSync("bash", ["-e", "-o", "pipefail", "-c", v1Script], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    env: { ...process.env, RUNNER_TEMP: runnerTemp, GITHUB_SHA: head, GITHUB_OUTPUT: githubOutput },
+  })
+  assert.equal(attempt1.status, 0, attempt1.stderr)
+  assert.match(await readFile(githubOutput, "utf8"), /^complete=false$/m)
+  assert.match(attempt1.stderr, /retrying/)
+  const leftover = spawnSync("test", ["-e", binsDir])
+  assert.notEqual(leftover.status, 0, "attempt 1 verify must remove partial kernel-lib-bins directory before retry")
+
+  // Final verify on a still-incomplete download must fail closed in that step with a clear sentence.
+  await mkdir(binsDir, { recursive: true })
+  const finalRed = spawnSync("bash", ["-e", "-o", "pipefail", "-c", vFinalCmd], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    env: { ...process.env, RUNNER_TEMP: runnerTemp, GITHUB_SHA: head },
+  })
+  assert.notEqual(finalRed.status, 0, "final verify must fail closed when download is still incomplete")
+  assert.match(finalRed.stderr, /Download of kernel-lib-bins is incomplete or corrupted: missing manifest\.json/)
+  assert.doesNotMatch(finalRed.stderr, /Traceback/)
 })

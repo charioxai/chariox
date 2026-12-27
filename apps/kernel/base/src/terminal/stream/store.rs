@@ -369,15 +369,35 @@ impl TerminalStreamStore {
         recipient_attachment_ids: Vec<String>,
         message: impl Into<String>,
     ) -> RuntimeNoticeRecord {
+        self.record_notice_with_kind(
+            session_id,
+            provider_run_id,
+            agent_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Status,
+            message,
+        )
+    }
+
+    pub fn record_notice_with_kind(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        agent_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        notice_kind: crate::history::RuntimeNoticeKind,
+        message: impl Into<String>,
+    ) -> RuntimeNoticeRecord {
         let record = self
             .shard(session_id)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_notice(
+            .record_notice_with_kind(
                 session_id,
                 provider_run_id,
                 agent_id,
                 recipient_attachment_ids,
+                notice_kind,
                 message,
             );
         self.record_change_for_notice(&record);

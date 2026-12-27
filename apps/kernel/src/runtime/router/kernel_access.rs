@@ -17,6 +17,25 @@ fn denied(message: &str) -> DaemonError {
 }
 
 impl CommandRouter {
+    pub(crate) fn assistant_frontend_request(
+        &self,
+        command: &KernelCommand,
+        request: &LocalDaemonRequest,
+    ) -> bool {
+        use LocalDaemonRequest as R;
+        (crate::runtime::state::assistant_app_view_request(request)
+            || crate::runtime::state::kernel_access::policy::is_messages_set_rules(request)
+            || matches!(
+                request,
+                R::Notes(_)
+                    | R::Dictation(_)
+                    | R::Voice(_)
+                    | R::VoiceConversation(_)
+                    | R::AnswerUserDomainInteraction(_)
+            ))
+            && self.runtime_state.is_owner_assistant(command)
+    }
+
     pub(super) fn authorize_external_request(
         &self,
         command: &KernelCommand,
@@ -30,11 +49,8 @@ impl CommandRouter {
             && !(matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
                 && command.caller.connection_class == Some(KernelConnectionClass::ExternalAgent))
             && is_human_frontend_request(request)
-            && !(crate::runtime::state::assistant_app_view_request(request)
-                && self.runtime_state.assistant_caller(command).is_some())
-            // Rows 1142–1143: only the owner's own agent (`dispatch_as_owner_agent`) changes the
-            // person's non-secret voice settings; every other caller stays refused, and audio,
-            // transcription, speech and App bindings stay person-only.
+            && !self.assistant_frontend_request(command, request)
+            // Ordinary owner agents can change only non-secret voice settings.
             && !(voice_settings_open_to_agents(request) && self.is_owner_agent_reach(command))
         {
             return Err(DaemonError::UserDomainRefused {
@@ -43,11 +59,11 @@ impl CommandRouter {
         }
         if self.runtime_state.room_agent_tools_enabled()
             && !command.is_terminal_caller()
-            && ((matches!(
+            && self.runtime_state.assistant_caller(command).is_none()
+            && (matches!(
                 request,
                 LocalDaemonRequest::FocusAgent(_) | LocalDaemonRequest::CycleAgentFocus(_)
-            ) && self.runtime_state.assistant_caller(command).is_none())
-                || matches!(request, LocalDaemonRequest::GrantAgentExtension(grant) if grant.kind == crate::local::ExtensionKind::App))
+            ) || matches!(request, LocalDaemonRequest::GrantAgentExtension(grant) if grant.kind == crate::local::ExtensionKind::App))
         {
             return Err(crate::runtime::room_tool_admission::denied(
                 "owner focus and App acquisition require a terminal decision; agents use approved resource tools",
@@ -500,17 +516,20 @@ impl CommandRouter {
         let guard = state.machine_state_guard();
         let request = request.clone();
         // Hashing and copying a large file must not stall the request loop.
-        let outcome = tokio::task::spawn_blocking(move || {
-            let _operation = operation;
-            match &request {
-                LocalDaemonRequest::StatKernelFile(r) => files::stat(r, &guard),
-                LocalDaemonRequest::ListKernelDirectory(r) => files::list(r, &guard),
-                LocalDaemonRequest::ReadKernelFile(r) => files::read(r, &guard),
-                LocalDaemonRequest::WriteKernelFile(r) => files::write(r, &guard),
-                LocalDaemonRequest::TrashKernelFiles(r) => trash::trash(r, &guard),
-                LocalDaemonRequest::RestoreKernelTrash(r) => trash::restore(r, &guard),
-                _ => unreachable!("filtered above"),
+        let outcome = tokio::task::spawn_blocking(move || match &request {
+            LocalDaemonRequest::StatKernelFile(r) => files::stat(r, &guard),
+            LocalDaemonRequest::ListKernelDirectory(r) => files::list(r, &guard),
+            LocalDaemonRequest::ReadKernelFile(r) => files::read(r, &guard),
+            LocalDaemonRequest::WriteKernelFile(r) => {
+                let result = files::write(r, &guard)?;
+                if let LocalDaemonResponse::KernelFileWritten { complete, .. } = &result {
+                    operation.record_upload(r.upload_id, *complete);
+                }
+                Ok(result)
             }
+            LocalDaemonRequest::TrashKernelFiles(r) => trash::trash(r, &guard),
+            LocalDaemonRequest::RestoreKernelTrash(r) => trash::restore(r, &guard),
+            _ => unreachable!("filtered above"),
         })
         .await;
         outcome.unwrap_or_else(|join| Err(error(format!("kernel file task failed: {join}"))))
@@ -563,7 +582,9 @@ impl CommandRouter {
             }
             LocalDaemonRequest::ListOwnerInteractions(_) => {
                 LocalDaemonResponse::OwnerInteractionsListed {
-                    interactions: self.runtime_state.list_owner_interactions(&owner),
+                    interactions: self
+                        .runtime_state
+                        .list_owner_interactions_for(&owner, command),
                 }
             }
             LocalDaemonRequest::RevokeKernelAccessGrant(request) => {
@@ -931,12 +952,29 @@ mod voice_settings_admission_tests {
             voice(VoiceCommand::SetLanguage {
                 language: Some("es".into()),
             }),
+            voice(VoiceCommand::SetLiveVoice {
+                live_voice: crate::voice_capabilities::LiveVoiceSettings {
+                    mode: crate::voice_capabilities::LiveVoiceMode::Off,
+                    provider: None,
+                    voice: None,
+                },
+            }),
+            voice(VoiceCommand::SetTalkLiveVoice {
+                live_voice: crate::voice_capabilities::LiveVoiceSettings {
+                    mode: crate::voice_capabilities::LiveVoiceMode::Off,
+                    provider: None,
+                    voice: None,
+                },
+            }),
         ];
         let person_only = [
             dictation(DictationCommand::AppendAudio {
                 upload_id: "u".into(),
                 offset: 0,
                 pcm_base64: String::new(),
+            }),
+            dictation(DictationCommand::DiscardAudio {
+                upload_id: "u".into(),
             }),
             dictation(DictationCommand::TranscribePartial {
                 upload_id: "u".into(),

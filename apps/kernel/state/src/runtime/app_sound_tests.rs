@@ -394,8 +394,8 @@ fn a_list_is_checked_before_it_plays() {
 #[test]
 fn a_sound_is_heard_on_the_screen_it_was_pressed_on_and_moves_with_the_next_press() {
     let sounds = AppSounds::default();
-    let laptop = sounds.listens(on("laptop"));
-    let tablet = sounds.listens(on("tablet"));
+    let laptop = sounds.listens(on("laptop"), None);
+    let tablet = sounds.listens(on("tablet"), None);
     let run = sounds
         .play(ME, APP, on("laptop"), list(vec![song("a")]))
         .unwrap();
@@ -406,7 +406,7 @@ fn a_sound_is_heard_on_the_screen_it_was_pressed_on_and_moves_with_the_next_pres
     assert_eq!(sounds.hears(tablet), None);
 
     // A second window of the laptop: one of the two plays, and the other takes over when it closes.
-    let second = sounds.listens(on("laptop"));
+    let second = sounds.listens(on("laptop"), None);
     assert_eq!(
         (sounds.hears(laptop), sounds.hears(second).as_deref()),
         (None, Some(ME))
@@ -426,7 +426,7 @@ fn a_sound_is_heard_on_the_screen_it_was_pressed_on_and_moves_with_the_next_pres
 #[test]
 fn a_screen_that_closed_pauses_its_sound_and_one_that_is_not_open_gets_none() {
     let sounds = AppSounds::default();
-    let first = sounds.listens(on("laptop"));
+    let first = sounds.listens(on("laptop"), None);
     let run = sounds
         .play(ME, APP, on("laptop"), list(vec![song("a"), song("b")]))
         .unwrap();
@@ -437,7 +437,7 @@ fn a_screen_that_closed_pauses_its_sound_and_one_that_is_not_open_gets_none() {
     let run = next_song(&sounds, run, host(SoundState::Ended, 0));
     assert!(sounds.begin(ME, run).is_some());
     playing(&sounds, run);
-    let again = sounds.listens(on("laptop"));
+    let again = sounds.listens(on("laptop"), None);
     assert_eq!(sounds.gone(first), []);
     assert_eq!(sounds.hears(again).as_deref(), Some(ME));
 
@@ -459,7 +459,7 @@ fn a_screen_that_closed_pauses_its_sound_and_one_that_is_not_open_gets_none() {
 fn the_press_that_starts_a_sound_says_where_not_the_pages_that_only_wait() {
     let sounds = AppSounds::default();
     let asks = |operation: &str| json!({ "kind": "human", "id": ME, "operation_id": operation });
-    sounds.listens(on("laptop"));
+    sounds.listens(on("laptop"), None);
     sounds.used(here());
     let press = sounds.pressed("press", on("laptop"));
     sounds.asked_by(&[asks("a page that waits")]);
@@ -482,7 +482,7 @@ fn a_client_that_cannot_play_does_not_take_the_sound() {
     let sounds = AppSounds::default();
     sounds.used(on("terminal"));
     assert_eq!(sounds.place(ME), here());
-    let laptop = sounds.listens(on("laptop"));
+    let laptop = sounds.listens(on("laptop"), None);
     sounds.used(on("laptop"));
     sounds.used(on("terminal"));
     assert_eq!(sounds.place(ME), on("laptop"), "where it was before");
@@ -494,12 +494,15 @@ fn a_client_that_cannot_play_does_not_take_the_sound() {
 #[test]
 fn a_screen_closed_for_good_is_not_asked_for_again() {
     let sounds = AppSounds::default();
-    let laptop = sounds.listens(on("laptop"));
-    let tablet = sounds.listens(on("tablet"));
-    sounds.listens(Place {
-        person: "someone else".into(),
-        ..on("their screen")
-    });
+    let laptop = sounds.listens(on("laptop"), None);
+    let tablet = sounds.listens(on("tablet"), None);
+    sounds.listens(
+        Place {
+            person: "someone else".into(),
+            ..on("their screen")
+        },
+        None,
+    );
     sounds.used(on("laptop"));
     let run = sounds
         .play(ME, APP, sounds.place(ME), list(vec![song("a")]))
@@ -518,15 +521,15 @@ fn a_screen_closed_for_good_is_not_asked_for_again() {
     let run = sounds.resume(ME, APP, sounds.place(ME)).unwrap().unwrap();
     assert!(!sounds.begin(ME, run).unwrap().listener);
 
-    sounds.listens(on("laptop"));
+    sounds.listens(on("laptop"), None);
     assert_eq!(sounds.place(ME), on("laptop"), "it is open again");
 }
 
 #[test]
 fn a_screen_that_only_opens_takes_no_sound_from_where_it_is() {
     let sounds = AppSounds::default();
-    let laptop = sounds.listens(on("laptop"));
-    let tablet = sounds.listens(on("tablet"));
+    let laptop = sounds.listens(on("laptop"), None);
+    let tablet = sounds.listens(on("tablet"), None);
     sounds.used(on("laptop"));
     sounds.leaves(laptop);
     sounds.gone(laptop);
@@ -536,7 +539,7 @@ fn a_screen_that_only_opens_takes_no_sound_from_where_it_is() {
     assert_eq!(sounds.hears(tablet).as_deref(), Some(ME));
 
     // The phone only opens, then the agent says Next, Pause and Play.
-    let phone = sounds.listens(on("phone"));
+    let phone = sounds.listens(on("phone"), None);
     assert_eq!(sounds.place(ME), on("tablet"), "nobody used the phone");
     let run = sounds
         .step(ME, APP, sounds.place(ME), Direction::Next)
@@ -562,7 +565,7 @@ fn a_screen_that_only_opens_takes_no_sound_from_where_it_is() {
     sounds.gone(phone);
     let run = sounds.resume(ME, APP, sounds.place(ME)).unwrap().unwrap();
     playing(&sounds, run);
-    sounds.listens(on("phone"));
+    sounds.listens(on("phone"), None);
     assert_eq!(sounds.place(ME), here(), "nobody used the phone");
     sounds.used(on("phone"));
     assert_eq!(sounds.place(ME), on("phone"));
@@ -627,4 +630,241 @@ fn a_locked_screen_says_that_a_sound_failed_and_offers_play() {
     let run = sounds.resume(ME, APP, here()).unwrap().unwrap();
     playing(&sounds, run);
     assert_eq!(shown(Duration::ZERO), Some((true, usual)));
+}
+
+#[test]
+fn row_2121_a_reloaded_tab_with_a_new_connection_id_keeps_its_sound_past_grace() {
+    let sounds = AppSounds::default();
+    let first = sounds.listens(on("cloud-1"), Some("tab-a".into()));
+    let other_tab = sounds.listens(on("cloud-other"), Some("tab-b".into()));
+    sounds.used(on("cloud-1"));
+    let run = sounds
+        .play(ME, APP, sounds.place(ME), list(vec![song("a"), song("b")]))
+        .unwrap();
+    playing(&sounds, run);
+    assert_eq!(sounds.hears(first).as_deref(), Some(ME));
+    assert_eq!(sounds.hears(other_tab), None);
+
+    // Reload: old socket closes first, then new Cloud key connects with the same tab id.
+    sounds.leaves(first);
+    let second = sounds.listens(on("cloud-2"), Some("tab-a".into()));
+    assert_eq!(sounds.gone(first), [], "reloaded tab must not pause");
+    assert_eq!(sounds.status(ME, APP)["state"], "playing");
+    assert_eq!(sounds.hears(second).as_deref(), Some(ME));
+    assert_eq!(sounds.hears(other_tab), None);
+    assert_eq!(sounds.place(ME), on("cloud-2"));
+
+    // Duplicated tab sending the same tab id while tab-a is still open must NOT steal playback,
+    // move last-used place, or pause tab-a when the duplicate closes.
+    let duplicate = sounds.listens(on("cloud-dup"), Some("tab-a".into()));
+    assert_eq!(
+        sounds.hears(duplicate),
+        None,
+        "duplicate tab must not steal open playback"
+    );
+    assert_eq!(
+        sounds.hears(second).as_deref(),
+        Some(ME),
+        "original open tab keeps playback"
+    );
+    assert_eq!(
+        sounds.place(ME),
+        on("cloud-2"),
+        "duplicate tab must not overwrite last-used place"
+    );
+    sounds.leaves(duplicate);
+    assert_eq!(
+        sounds.gone(duplicate),
+        [],
+        "closing duplicate tab must not pause original tab"
+    );
+    assert_eq!(sounds.status(ME, APP)["state"], "playing");
+    assert_eq!(sounds.hears(second).as_deref(), Some(ME));
+
+    // Reloading tab-a genuinely after the duplicate closed still transfers cleanly to tab-a's reload.
+    sounds.leaves(second);
+    let third = sounds.listens(on("cloud-3"), Some("tab-a".into()));
+    assert_eq!(sounds.gone(second), []);
+    assert_eq!(sounds.hears(third).as_deref(), Some(ME));
+    assert_eq!(sounds.place(ME), on("cloud-3"));
+
+    // Reloading tab-a where the replacement watch arrives BEFORE the old relay feed finishes closing:
+    // does not steal while third is still open, then hands playback over as soon as third closes.
+    let fourth = sounds.listens(on("cloud-4"), Some("tab-a".into()));
+    assert_eq!(
+        sounds.hears(fourth),
+        None,
+        "replacement waits until old feed closes"
+    );
+    assert_eq!(sounds.hears(third).as_deref(), Some(ME));
+    assert_eq!(sounds.place(ME), on("cloud-3"));
+    sounds.leaves(third);
+    assert_eq!(
+        sounds.hears(fourth).as_deref(),
+        Some(ME),
+        "closing old feed transfers playback to waiting reload"
+    );
+    assert_eq!(sounds.place(ME), on("cloud-4"));
+    assert_eq!(
+        sounds.gone(third),
+        [],
+        "old feed grace timer must not pause the replacement page"
+    );
+    assert_eq!(sounds.status(ME, APP)["state"], "playing");
+
+    // Another person with the same tab id cannot move ME's sound.
+    let stranger = sounds.listens(
+        Place {
+            person: "someone-else".into(),
+            screen: Some("stranger-screen".into()),
+        },
+        Some("tab-a".into()),
+    );
+    assert_eq!(sounds.hears(stranger), None);
+    assert_eq!(sounds.hears(fourth).as_deref(), Some(ME));
+
+    // Reloading a different idle tab does not steal the sound from tab-a.
+    sounds.leaves(other_tab);
+    let other_reloaded = sounds.listens(on("cloud-other-2"), Some("tab-b".into()));
+    assert_eq!(sounds.gone(other_tab), []);
+    assert_eq!(sounds.hears(other_reloaded), None);
+    assert_eq!(sounds.hears(fourth).as_deref(), Some(ME));
+    assert_eq!(sounds.place(ME), on("cloud-4"));
+
+    // Closing tab-a for good still pauses after grace.
+    sounds.leaves(fourth);
+    let paused = sounds.gone(fourth);
+    assert!(matches!(&paused[..], [(user, later)] if user == ME && *later > run));
+    assert_eq!(sounds.status(ME, APP)["state"], "paused");
+    assert_eq!(sounds.status(ME, APP)["reason"], "no_screen");
+}
+
+fn song_from(folder: &str, name: &str) -> SoundItem {
+    SoundItem {
+        source: SoundSource::Song {
+            grant_id: folder.into(),
+            path: format!("{name}.mp3"),
+        },
+        ..song(name)
+    }
+}
+
+#[test]
+fn row_2098_revoking_another_folder_keeps_playing_other_folder_and_prunes_revoked_items() {
+    let sounds = AppSounds::default();
+    let run = sounds
+        .play(
+            ME,
+            APP,
+            here(),
+            SoundList {
+                items: vec![
+                    song_from("folder-a", "a1"),
+                    song_from("folder-b", "b1"),
+                    song_from("folder-a", "a2"),
+                    song_from("folder-b", "b2"),
+                ],
+                index: 1,
+                position_ms: 0,
+                volume: None,
+            },
+        )
+        .unwrap();
+    playing(&sounds, run);
+    let rev = sounds.revision();
+
+    // Taking folder-a back must NOT stop b1 (from folder-b); it removes a1 and a2 and shifts index 1 -> 0.
+    assert_eq!(sounds.drop_folder(ME, APP, "folder-a"), None);
+    assert!(sounds.revision() > rev);
+    let status = sounds.status(ME, APP);
+    assert_eq!(status["state"], "playing");
+    assert_eq!(status["item"]["id"], "b1");
+    assert_eq!(status["index"], 0);
+    assert_eq!(status["count"], 2);
+
+    // Revoking an unrelated folder changes nothing.
+    let rev2 = sounds.revision();
+    assert_eq!(sounds.drop_folder(ME, APP, "folder-c"), None);
+    assert_eq!(sounds.revision(), rev2);
+
+    // Ending b1 advances directly to b2 (skipping removed a2), then ends cleanly.
+    let next = next_song(&sounds, run, host(SoundState::Ended, 0));
+    playing(&sounds, next);
+    assert_eq!(at(&sounds), ("playing".into(), "b2".into()));
+    assert_eq!(
+        sounds.told(ME, next, host(SoundState::Ended, 0)),
+        Next::Finished
+    );
+    assert_eq!(at(&sounds), ("ended".into(), "b2".into()));
+}
+
+#[test]
+fn row_2098_revoking_folder_keeps_station_in_mixed_list_playing() {
+    let sounds = AppSounds::default();
+    let run = sounds
+        .play(
+            ME,
+            APP,
+            here(),
+            SoundList {
+                items: vec![song_from("folder-a", "a1"), station("radio")],
+                index: 1,
+                position_ms: 0,
+                volume: None,
+            },
+        )
+        .unwrap();
+    playing(&sounds, run);
+
+    assert_eq!(sounds.drop_folder(ME, APP, "folder-a"), None);
+    let status = sounds.status(ME, APP);
+    assert_eq!(status["state"], "playing");
+    assert_eq!(status["item"]["id"], "radio");
+    assert_eq!(status["item"]["kind"], "station");
+    assert_eq!(status["index"], 0);
+    assert_eq!(status["count"], 1);
+}
+
+#[test]
+fn row_2098_revoking_current_song_folder_stops_playback_whether_playing_or_paused() {
+    let sounds = AppSounds::default();
+    let run = sounds
+        .play(
+            ME,
+            APP,
+            here(),
+            list(vec![
+                song_from("folder-a", "a1"),
+                song_from("folder-b", "b1"),
+            ]),
+        )
+        .unwrap();
+    playing(&sounds, run);
+
+    // Another app's folder revocation does not touch this session.
+    assert_eq!(sounds.drop_folder(ME, "other", "folder-a"), None);
+    assert_eq!(at(&sounds), ("playing".into(), "a1".into()));
+
+    // Revoking folder-a while playing a1 stops the session immediately.
+    let stopped = sounds.drop_folder(ME, APP, "folder-a").unwrap();
+    assert!(stopped > run);
+    assert_eq!(sounds.status(ME, APP)["state"], "stopped");
+
+    // Also stops when the current song from folder-a is paused.
+    let run2 = sounds
+        .play(
+            ME,
+            APP,
+            here(),
+            list(vec![
+                song_from("folder-a", "a1"),
+                song_from("folder-b", "b1"),
+            ]),
+        )
+        .unwrap();
+    playing(&sounds, run2);
+    let paused = sounds.pause(ME, APP).unwrap().unwrap();
+    let stopped2 = sounds.drop_folder(ME, APP, "folder-a").unwrap();
+    assert!(stopped2 > paused);
+    assert_eq!(sounds.status(ME, APP)["state"], "stopped");
 }

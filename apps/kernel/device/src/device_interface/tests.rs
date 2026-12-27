@@ -11,7 +11,7 @@ use crate::calls::{
     CallAudioBridge, CallAudioUse, CallPolicy, CallService, CallTelephony, InboundCallMode,
     IncomingCallOutcome, MachineCallParts, ModemBackend, ModemCallState,
 };
-use crate::messages::sms_backend::SmsSignal;
+use crate::messages::sms_backend::{SmsSendHandover, SmsSignal};
 use std::time::Duration;
 
 /// Fields drop in order: the servers stop before their socket directory goes.
@@ -402,8 +402,14 @@ fn sms_over_the_socket_sends_lists_deletes_and_delivers_new_texts() {
             let backend = crate::messages::sms_backend::sms_backend_for(&pack.registry());
             assert!(backend.sms_capable_hint());
             assert!(backend.status().await.unwrap().sms_capable);
-            let handle = backend.send_sms("+15550004444", "hello").await.unwrap();
-            assert_eq!(handle, "out/1");
+            let outcome = backend
+                .send_sms("+15550004444", "hello", Some(Box::new(|_| {})))
+                .await
+                .unwrap();
+            let SmsSendHandover::Sent { modem_sms_path } = outcome else {
+                panic!("expected SmsSendHandover::Sent, got Uncertain");
+            };
+            assert_eq!(modem_sms_path, "out/1");
             let mut incoming = backend.subscribe().await.unwrap().unwrap();
             pack.fake().receive_sms("+15550005555", "hi there");
             let received = tokio::time::timeout(Duration::from_secs(5), incoming.recv())

@@ -157,3 +157,63 @@ test('the fonts a loading document has finished are asked for ahead, and a read 
  c.forgetFonts(w);await c.read(w,at('a'));assert.deepEqual(asked,['a','evicted','evicted','a'],'the bytes are not kept once the page is shown');
  for(let i=0;i<40;i++)finish(`f${i}`);asked.length=0;c.askFonts(w);assert.equal(asked.length,16,'at most 16 at a time');
 });
+
+test('isPending tracks in-flight GET responses per document and settled increments on completion or failure',()=>{
+ const c=new BrowserResponseBodies(),obs=(method,params,sessionId='S')=>c.observe({method,sessionId,params});
+ const w=world({},'S','F','D1'),otherDoc=world({},'S','F','D2');
+ const photo='https://www.debian.org/Pics/debconf26_group_photo.jpg';
+ assert.equal(c.isPending(w,photo),false);
+ const settled0=c.settled;
+ obs('Network.requestWillBeSent',{requestId:'r1',frameId:'F',loaderId:'D1',type:'Image',request:{url:photo,method:'GET'}});
+ obs('Network.responseReceived',{requestId:'r1',frameId:'F',loaderId:'D1',type:'Image',response:{url:photo,status:200}});
+ assert.equal(c.isPending(w,photo),true,'in-flight image request is pending for its document');
+ assert.equal(c.isPending(otherDoc,photo),false,'in-flight request is isolated to its document');
+ const headUrl='https://www.debian.org/head.jpg';
+ obs('Network.requestWillBeSent',{requestId:'rhead',frameId:'F',loaderId:'D1',request:{url:headUrl,method:'HEAD'}});
+ assert.equal(c.isPending(w,headUrl),false,'HEAD request must not mark resource pending');
+ const rangeUrl='https://www.debian.org/stream.mp4';
+ obs('Network.requestWillBeSent',{requestId:'r206',frameId:'F',loaderId:'D1',request:{url:rangeUrl,method:'GET'}});
+ obs('Network.responseReceived',{requestId:'r206',frameId:'F',loaderId:'D1',response:{url:rangeUrl,status:206}});
+ assert.equal(c.isPending(w,rangeUrl),false,'206 partial-content stream must not mark resource pending');
+ obs('Page.frameNavigated',{frame:{id:'F',loaderId:'D1',url:'https://www.debian.org/',securityOrigin:'https://www.debian.org'}});
+ obs('Page.frameAttached',{frameId:'C1',parentFrameId:'F'});
+ obs('Page.frameNavigated',{frame:{id:'C1',parentId:'F',loaderId:'DC1',url:'https://www.debian.org/frame',securityOrigin:'https://www.debian.org'}});
+ const childPhoto='https://www.debian.org/Pics/child.jpg';
+ obs('Network.requestWillBeSent',{requestId:'rc1',frameId:'C1',loaderId:'DC1',type:'Image',request:{url:childPhoto,method:'GET'}});
+ assert.equal(c.isPending(w,childPhoto),true,'in-flight image in same-origin child frame is pending');
+ obs('Network.loadingFinished',{requestId:'rc1'});
+ assert.equal(c.isPending(w,childPhoto),false);
+ obs('Network.loadingFinished',{requestId:'r1'});
+ assert.equal(c.isPending(w,photo),false,'loadingFinished clears pending state');
+ assert.ok(c.settled>settled0,'loadingFinished advances settled counter');
+ const settled1=c.settled;
+ obs('Network.requestWillBeSent',{requestId:'r2',frameId:'F',loaderId:'D1',type:'Image',request:{url:photo,method:'GET'}});
+ assert.equal(c.isPending(w,photo),true);
+ obs('Network.loadingFailed',{requestId:'r2'});
+ assert.equal(c.isPending(w,photo),false,'loadingFailed clears pending state');
+ assert.ok(c.settled>settled1,'loadingFailed advances settled counter');
+
+ // Endless multipart/x-mixed-replace stream (e.g. MJPEG webcam) never fires loadingFinished:
+ // responseReceived must clear pending state immediately and bump settled.
+ const webcam='https://www.debian.org/webcam.mjpeg';
+ obs('Network.requestWillBeSent',{requestId:'rcam',frameId:'F',loaderId:'D1',type:'Image',request:{url:webcam,method:'GET'}});
+ assert.equal(c.isPending(w,webcam),true);
+ const settledBeforeStream=c.settled;
+ obs('Network.responseReceived',{requestId:'rcam',frameId:'F',loaderId:'D1',type:'Image',response:{url:webcam,status:200,mimeType:'multipart/x-mixed-replace',headers:{'Content-Type':'multipart/x-mixed-replace; boundary=frame'}}});
+ assert.equal(c.isPending(w,webcam),false,'multipart/x-mixed-replace stream must not stay pending');
+ assert.ok(c.settled>settledBeforeStream,'stream classification advances settled counter');
+
+ // Stalled/hung download stops being pending once the bounded fallback wait elapses,
+ // while hasInFlight stays true until loadingFinished so provisional bytes are replaced when it finishes.
+ const hung='https://www.debian.org/hung.jpg';
+ obs('Network.requestWillBeSent',{requestId:'rhung',frameId:'F',loaderId:'D1',type:'Image',request:{url:hung,method:'GET'}});
+ obs('Network.responseReceived',{requestId:'rhung',frameId:'F',loaderId:'D1',type:'Image',response:{url:hung,status:200,mimeType:'image/jpeg'}});
+ const until=c.pendingUntil(w,hung);
+ assert.ok(until>Date.now(),'hung request returns future pendingUntil timestamp');
+ assert.equal(c.isPending(w,hung,until-1),true,'still pending before bounded wait expires');
+ assert.equal(c.isPending(w,hung,until),false,'pending expires once bounded wait elapses');
+ assert.equal(c.pendingUntil(w,hung,until),0);
+ assert.equal(c.hasInFlight(w,hung),true,'hasInFlight stays true after bounded wait until loadingFinished');
+ obs('Network.loadingFinished',{requestId:'rhung'});
+ assert.equal(c.hasInFlight(w,hung),false,'hasInFlight clears on loadingFinished');
+});

@@ -64,8 +64,10 @@ pub struct VoiceStatus {
     pub voice: Option<String>,
     pub language: Option<String>,
     pub local_supported: bool,
-    /// The person's live voice choice for calls and conversations.
+    /// The person's live voice choice for phone calls.
     pub live_voice: LiveVoiceSettings,
+    /// The person's live voice choice for Talk conversations.
+    pub talk_live_voice: LiveVoiceSettings,
     /// The person's own voice on calls from their number; `None` on a machine that cannot check it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_voice: Option<OwnerVoiceStatus>,

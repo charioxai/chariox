@@ -95,13 +95,11 @@ pub fn claim(tx: &Transaction<'_>, now: u64) -> Result<Option<Claim>> {
             terminal(tx, &mut s, Disposition::Failed, Some(e.to_string()))?;
             continue;
         }
-        let component: Vec<u8> = tx
-            .query_row(
-                "SELECT component FROM workflow_gate_modules WHERE owner_id=?1 AND digest=?2",
-                params![s.admission.owner, s.admission.definition.module_sha256],
-                |r| r.get(0),
-            )
-            .map_err(sql)?;
+        let module = load_module(
+            tx,
+            &s.admission.owner,
+            &s.admission.definition.module_sha256,
+        )?;
         if s.batch.is_some() {
             tx.execute(
                 "UPDATE workflow_gate_batches SET closed=1 WHERE entry_id=?1",
@@ -121,7 +119,7 @@ pub fn claim(tx: &Transaction<'_>, now: u64) -> Result<Option<Claim>> {
             stored: s,
             token,
             evaluation,
-            component,
+            module,
         }));
     }
     Ok(None)
@@ -157,7 +155,7 @@ pub fn complete(
     if revision != s.claimed_revision {
         return Err(error("gate state revision conflict"));
     }
-    if report.profile != gate::PROFILE || report.fuel_consumed > gate::FUEL {
+    if report.profile != s.admission.definition.profile() || report.fuel_consumed > gate::FUEL {
         report.outcome = Err(gate::Failure::GateInvalidOutput);
     }
     if let Ok(output) = &report.outcome {

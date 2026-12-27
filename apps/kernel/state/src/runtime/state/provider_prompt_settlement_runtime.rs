@@ -798,19 +798,14 @@ impl KernelRuntimeState {
                 Err(error) => {
                     if let Some(workflow_run_id) = settling_workflow_run_id.as_deref() {
                         owned
-                            .session_store
-                            .write()
-                            .clear_workflow_run_settling(session_id, workflow_run_id)?;
+                            .clear_workflow_run_settling_and_archive(session_id, workflow_run_id)?;
                     }
                     return Err(error);
                 }
             };
             let Some((reserved_prompt, queued_prompts)) = reservation else {
                 if let Some(workflow_run_id) = settling_workflow_run_id.as_deref() {
-                    owned
-                        .session_store
-                        .write()
-                        .clear_workflow_run_settling(session_id, workflow_run_id)?;
+                    owned.clear_workflow_run_settling_and_archive(session_id, workflow_run_id)?;
                 }
                 return Ok(crate::app::ProviderRunExitSessionSummary {
                     had_active_prompt: true,
@@ -854,9 +849,7 @@ impl KernelRuntimeState {
                 Err(error) => {
                     if let Some(workflow_run_id) = settling_workflow_run_id.as_deref() {
                         owned
-                            .session_store
-                            .write()
-                            .clear_workflow_run_settling(session_id, workflow_run_id)?;
+                            .clear_workflow_run_settling_and_archive(session_id, workflow_run_id)?;
                     }
                     if crate::durable_state::is_retryable_durable_write_error(&error) {
                         if let Some(delay_ms) = owned.active_turns.mark_completion_retry(
@@ -875,10 +868,7 @@ impl KernelRuntimeState {
                 }
             };
             if let Some(workflow_run_id) = settling_workflow_run_id.as_deref() {
-                owned
-                    .session_store
-                    .write()
-                    .clear_workflow_run_settling(session_id, workflow_run_id)?;
+                owned.clear_workflow_run_settling_and_archive(session_id, workflow_run_id)?;
             }
             let completion = owned.finalize_reserved_local_workflow_prompt_completion(
                 session_id,
@@ -912,19 +902,14 @@ impl KernelRuntimeState {
                 Err(error) => {
                     if let Some(workflow_run_id) = settling_workflow_run_id.as_deref() {
                         owned
-                            .session_store
-                            .write()
-                            .clear_workflow_run_settling(session_id, workflow_run_id)?;
+                            .clear_workflow_run_settling_and_archive(session_id, workflow_run_id)?;
                     }
                     return Err(error);
                 }
             };
             let Some(completion) = completion else {
                 if let Some(workflow_run_id) = settling_workflow_run_id.as_deref() {
-                    owned
-                        .session_store
-                        .write()
-                        .clear_workflow_run_settling(session_id, workflow_run_id)?;
+                    owned.clear_workflow_run_settling_and_archive(session_id, workflow_run_id)?;
                 }
                 crate::logging::debug_with_fields(
                     "daemon.provider",
@@ -1073,10 +1058,7 @@ impl KernelRuntimeState {
                 }
             }
         } else if let Some(workflow_run_id) = settling_workflow_run_id.as_deref() {
-            owned
-                .session_store
-                .write()
-                .clear_workflow_run_settling(session_id, workflow_run_id)?;
+            owned.clear_workflow_run_settling_and_archive(session_id, workflow_run_id)?;
         }
         if provider_run.turn_substitute().is_some() && !started_next_on_run {
             // The substitute served only this turn; the next starts on the agent's profile.

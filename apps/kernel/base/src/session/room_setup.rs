@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// What the person asked a new Room to do before work starts, in this order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoomSetupRequest {
     #[serde(default)]
     pub git_init: bool,

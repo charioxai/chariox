@@ -383,6 +383,7 @@ impl KernelRuntimeState {
             let Some(removed) = removed else {
                 continue;
             };
+            self.owned.pending_mcp_continuations.note_changed();
             let used_newly_added_tool = removed.added_runtime_tools.contains(&key);
             if used_newly_added_tool {
                 match removed.reload_reason {
@@ -516,6 +517,7 @@ impl KernelRuntimeState {
             );
         }
         drop(pending);
+        self.owned.pending_mcp_continuations.note_changed();
         self.ensure_pending_mcp_continuation_poller(session_id, agent_id);
     }
 
@@ -584,13 +586,15 @@ impl KernelRuntimeState {
         &self,
         session_id: &str,
         agent_id: &str,
-    ) -> Option<PendingMcpContinuation> {
-        let mut pending = self.owned.pending_mcp_continuations.write();
-        let continuation = pending.get(agent_id)?;
-        if continuation.session_id != session_id {
-            return None;
-        }
-        pending.remove(agent_id)
+    ) -> Option<(
+        PendingMcpContinuation,
+        crate::runtime::state::pending_runtime_state::InFlightMcpContinuationGuard,
+    )> {
+        self.owned.pending_mcp_continuations.take_into_in_flight(
+            session_id,
+            agent_id,
+            crate::session::unix_epoch_ms(),
+        )
     }
 
     pub async fn run_pending_mcp_continuation_after_completion(
@@ -598,12 +602,26 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
     ) -> Result<(), DaemonError> {
-        let Some(continuation) = self
+        let Some((continuation, in_flight_guard)) = self
             .take_pending_mcp_continuation_after_completion(session_id, agent_id)
             .await
         else {
             return Ok(());
         };
+        // Keep subscribed clients updated while the provider reloads and when
+        // the reload settles (even if skipped or errored without a new turn).
+        self.owned.runtime_projection_changes.record_change();
+        let outcome = self.run_taken_mcp_continuation(continuation).await;
+        drop(in_flight_guard);
+        self.owned.runtime_projection_changes.record_change();
+        outcome
+    }
+
+    async fn run_taken_mcp_continuation(
+        &self,
+        continuation: PendingMcpContinuation,
+    ) -> Result<(), DaemonError> {
+        let agent_id = continuation.agent_id.as_str();
         // Accepted catalog work belongs to the kernel's continuation. Replacing
         // its source provider must not invalidate that continuation's caller epoch.
         // Keep external grants and peer authority scoped through the replacement.
@@ -784,6 +802,7 @@ impl KernelRuntimeState {
                 queued.insert(continuation.agent_id.clone(), continuation.clone());
             }
             drop(queued);
+            self.owned.pending_mcp_continuations.note_changed();
             // Usually the existing poller still owns the original budget. A
             // prompt-completion callback may restart previously expired work,
             // but a Deferred poll attempt never spawns a replacement task.

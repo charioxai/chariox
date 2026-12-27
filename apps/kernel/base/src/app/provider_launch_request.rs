@@ -131,7 +131,10 @@ impl DaemonApp {
         } else {
             request = request.with_owner_user_id(session.owner_user_id().to_string());
         }
-        if session.assistant().is_some() {
+        if agent
+            .as_ref()
+            .is_some_and(|agent| session.is_assistant_agent(agent))
+        {
             request = request.with_assistant();
         }
         if crate::provider::canonical_provider_family(&request.provider).is_some() {

@@ -36,13 +36,29 @@ impl KernelRuntimeState {
         session_ref: &str,
         workspace_id: Option<&str>,
     ) -> Result<String, DaemonError> {
-        Ok(self
+        match self
             .owned
             .session_store
             .read()
-            .resolve_session_ref_for_delete(session_ref, workspace_id)?
-            .id()
-            .to_string())
+            .resolve_session_ref_for_delete(session_ref, workspace_id)
+        {
+            Ok(session) => Ok(session.id().to_string()),
+            Err(error @ DaemonError::SessionNotFound { .. }) if workspace_id.is_none() => {
+                // Row 2594: allow deleting an already-deleted conversation AGAIN by ID only when
+                // positive proof (a durable `session.deleted` mark) exists. Unknown IDs or Rooms
+                // that failed to load without a `session.deleted` mark stay refused.
+                if let Some((tombstone, _)) = self
+                    .owned
+                    .durable_state_store
+                    .deleted_session_tombstone(session_ref)?
+                {
+                    Ok(tombstone.id().to_string())
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn attachment_session_id(&self, attachment_id: &str) -> Result<String, DaemonError> {
@@ -170,7 +186,17 @@ impl KernelRuntimeState {
             .collect()
     }
 
-    fn stored_session_for_read(
+    /// Apply the same status as ListAgents to a read copy. The shared projection can
+    /// outlive a turn and must stay independent of the caller's visibility.
+    pub(crate) fn with_live_agent_activity(
+        &self,
+        mut session: crate::session::RuntimeSession,
+    ) -> crate::session::RuntimeSession {
+        session.apply_projected_agent_activity(&self.agent_activity_status_for_session(&session));
+        session
+    }
+
+    pub(super) fn stored_session_for_read(
         &self,
         mut session: crate::session::RuntimeSession,
     ) -> crate::session::RuntimeSession {

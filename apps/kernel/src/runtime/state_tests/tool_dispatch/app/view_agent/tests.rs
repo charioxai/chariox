@@ -244,10 +244,15 @@ impl Rig {
             key_id: "state-key".into(),
             public_key: key.verifying_key(),
         };
-        // The view's own tools, and the function of each action.
+        // The view's own tools, each action's function, and any confirmationView previews.
         let tools: Vec<Value> = ["view_actions", "view_state"]
             .into_iter()
             .chain(actions.iter().map(|action| action.name.as_str()))
+            .chain(
+                actions
+                    .iter()
+                    .filter_map(|action| action.confirmation_view.as_deref()),
+            )
             .map(|name| {
                 let schema = actions.iter().find(|action| action.name == name).map_or(
                     json!({"type": "object", "additionalProperties": false}),
@@ -773,4 +778,534 @@ async fn remote_view_batches_keep_the_local_result_and_deadline_contract() {
     backend.name = APP.into();
     backend.tool_name = "app_installed_read".into();
     assert!(super::super::super::home_extension_execution_policy::enforce_home_app_runtime_result_limit(&backend, result).is_err(), "backend App tools keep their existing result limit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2528_assistant_user_app_view_discovers_method_schemas_and_keeps_lease() {
+    use crate::local::{
+        AppAgentRuleChange, InspectAppViewRequest, KernelConnectionClass, LocalDaemonRequest,
+        LocalDaemonResponse, OnBehalfOf, OpenUserAppViewRequest, SetAppAgentRuleRequest,
+    };
+    use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+    use crate::runtime::user_app_views::CLIENT_LEASE;
+
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        relay_url: "wss://cloud-relay".into(),
+        user_id: "alice".into(),
+        realm_id: "test".into(),
+        ..Default::default()
+    });
+    let rig = rig_from(false, false, config);
+
+    // Promote rig.session into an assistant Room.
+    {
+        let mut sessions = rig.runtime.owned.session_store.write();
+        let mut room = sessions.get_session(&rig.session).unwrap();
+        room.set_assistant(Some(crate::session::SessionAssistant::new(
+            "Assistant".into(),
+        )));
+        sessions.restore_session(room);
+    }
+    let assistant_token = rig
+        .run
+        .runtime_mcp_auth_token()
+        .expect("assistant run has runtime MCP token")
+        .to_owned();
+
+    // Install a signed v2 App with two groups: one allowed, one switched Off by the person.
+    let actions = vec![
+        UiActionDeclaration {
+            name: "calendar_list".into(),
+            description: "List calendar events".into(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "from": { "type": "string" } },
+                "required": ["from"]
+            }),
+            output_schema: None,
+            confirmation_view: None,
+        },
+        UiActionDeclaration {
+            name: "calendar_wipe".into(),
+            description: "Delete all calendar events".into(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "confirm": { "type": "boolean" } },
+                "required": ["confirm"]
+            }),
+            output_schema: None,
+            confirmation_view: None,
+        },
+    ];
+    let agent_groups: Vec<AgentActionGroup> = vec![
+        serde_json::from_value(json!({
+            "id": "calendar",
+            "name": "Calendar",
+            "does": "read",
+            "actions": ["calendar_list"]
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "id": "danger",
+            "name": "Danger",
+            "does": "change",
+            "actions": ["calendar_wipe"]
+        }))
+        .unwrap(),
+    ];
+    rig.install_signed_v2_app_with_groups(
+        "com.example.calendar",
+        "1.0.0",
+        &actions,
+        agent_groups,
+        json!({}),
+        false,
+    );
+    rig.runtime
+        .app_agent_rule_request(
+            "alice".into(),
+            APP.into(),
+            false,
+            false,
+            LocalDaemonRequest::SetAppAgentRule(SetAppAgentRuleRequest {
+                installation_id: APP.into(),
+                change: AppAgentRuleChange::Switch {
+                    group: "danger".into(),
+                    value: AgentSwitch::Off,
+                },
+            }),
+        )
+        .await
+        .unwrap();
+
+    let asst_req = |request: Value| {
+        let router = rig.router.clone();
+        let token = assistant_token.clone();
+        async move {
+            let res = router
+                .dispatch_authenticated_runtime_tool_call(
+                    &token,
+                    "chariox_kernel_request",
+                    json!({ "request": request }),
+                )
+                .await
+                .unwrap();
+            assert!(res.ok, "assistant request failed: {}", res.payload);
+            res.payload
+        }
+    };
+
+    // 1. Local assistant opens a UserAppView: lease must exceed CLIENT_LEASE (60 s).
+    let opened = asst_req(json!({ "OpenUserAppView": { "installation_id": APP } })).await;
+    let view_id = opened["UserAppViewOpened"]["view"]["view_id"]
+        .as_str()
+        .expect("view_id")
+        .to_owned();
+    let lease_resp = asst_req(json!({
+        "CallUserAppView": { "view_id": view_id, "method": "chariox.lease", "input": {} }
+    }))
+    .await;
+    let lease_ms = lease_resp["UserAppViewCallResult"]["result"]["lease_ms"]
+        .as_u64()
+        .expect("assistant chariox.lease returns lease_ms");
+    assert!(
+        lease_ms > CLIENT_LEASE.as_millis() as u64,
+        "assistant lease must exceed 60s client lease, got {lease_ms}ms"
+    );
+
+    // 2. CallUserAppView("chariox.methods") returns signed method schemas (respecting Off switches).
+    let methods_resp = asst_req(json!({
+        "CallUserAppView": { "view_id": view_id, "method": "chariox.methods", "input": {} }
+    }))
+    .await;
+    let methods_result = &methods_resp["UserAppViewCallResult"]["result"];
+    assert_eq!(methods_result["installation_id"], APP, "{methods_resp}");
+    let methods = methods_result["methods"].as_array().expect("methods array");
+    assert_eq!(methods.len(), 1, "Off group must be hidden: {methods_resp}");
+    assert_eq!(methods[0]["name"], "calendar_list");
+    assert_eq!(methods[0]["inputSchema"]["required"], json!(["from"]));
+    let groups_val = methods_result["groups"].as_array().expect("groups array");
+    assert_eq!(groups_val.len(), 2, "{methods_resp}");
+
+    // 3. InspectAppView with empty session_id works for assistant too.
+    let inspected = asst_req(json!({
+        "InspectAppView": { "session_id": "", "target_id": view_id }
+    }))
+    .await;
+    assert_eq!(
+        inspected["AppViewInspected"]["installation_id"], APP,
+        "{inspected}"
+    );
+    assert!(
+        inspected["AppViewInspected"]["catalog_json"]
+            .as_str()
+            .is_some_and(|c| c.contains("calendar_list")),
+        "{inspected}"
+    );
+
+    // 4. Unknown method points caller to chariox.methods; invalid input includes expected inputSchema.
+    let unknown = asst_req(json!({
+        "CallUserAppView": { "view_id": view_id, "method": "bogus", "input": {} }
+    }))
+    .await;
+    assert_eq!(
+        unknown["UserAppViewCallResult"]["error"]["code"],
+        "unknown_action"
+    );
+    let unknown_msg = unknown["UserAppViewCallResult"]["error"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        unknown_msg.contains("calendar_list") && unknown_msg.contains("chariox.methods"),
+        "{unknown_msg}"
+    );
+
+    let bad_input = asst_req(json!({
+        "CallUserAppView": { "view_id": view_id, "method": "calendar_list", "input": {} }
+    }))
+    .await;
+    assert_eq!(
+        bad_input["UserAppViewCallResult"]["error"]["code"],
+        "invalid_input"
+    );
+    let bad_msg = bad_input["UserAppViewCallResult"]["error"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        bad_msg.contains("expected inputSchema:") && bad_msg.contains("\"required\":[\"from\"]"),
+        "{bad_msg}"
+    );
+
+    // 5. Remote assistant path gets assistant lease, chariox.methods, and InspectAppView.
+    let on_behalf = OnBehalfOf {
+        origin_kernel: "remote-k".into(),
+        origin_name: Some("laptop".into()),
+        grant_id: "reach:remote-run".into(),
+        harness: "codex".into(),
+        assistant: true,
+        person_asked: false,
+    };
+    let remote_cmd = |req: &LocalDaemonRequest| {
+        let caller = KernelCaller {
+            user_id: Some("alice".into()),
+            connection_class: Some(KernelConnectionClass::ExternalAgent),
+            ..Default::default()
+        };
+        KernelCommand::from_local_request_with_caller(
+            "remote-row2528",
+            KernelCommandSource::RelayClient,
+            caller,
+            None,
+            None,
+            req,
+        )
+    };
+    let open_req = LocalDaemonRequest::OpenUserAppView(OpenUserAppViewRequest {
+        installation_id: APP.into(),
+        host: None,
+    });
+    let LocalDaemonResponse::UserAppViewOpened {
+        view: remote_view, ..
+    } = rig
+        .runtime
+        .remote_assistant_app_view_request(&remote_cmd(&open_req), &open_req, &on_behalf)
+        .await
+        .unwrap()
+    else {
+        panic!("remote assistant opened view");
+    };
+    let remote_methods_req =
+        LocalDaemonRequest::CallUserAppView(crate::local::CallUserAppViewRequest {
+            view_id: remote_view.view_id.clone(),
+            method: "chariox.methods".into(),
+            input: json!({}),
+            operation_id: None,
+            scope_id: None,
+            prepare_save: None,
+            expected_state_revision: None,
+            draft_ref: None,
+        });
+    let LocalDaemonResponse::UserAppViewCallResult {
+        result: Some(remote_methods),
+        error: None,
+    } = rig
+        .runtime
+        .remote_assistant_app_view_request(
+            &remote_cmd(&remote_methods_req),
+            &remote_methods_req,
+            &on_behalf,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("remote assistant chariox.methods failed");
+    };
+    assert_eq!(remote_methods["methods"].as_array().unwrap().len(), 1);
+    assert_eq!(remote_methods["methods"][0]["name"], "calendar_list");
+
+    let remote_inspect_req = LocalDaemonRequest::InspectAppView(InspectAppViewRequest {
+        session_id: String::new(),
+        target_id: Some(remote_view.view_id.clone()),
+    });
+    let LocalDaemonResponse::AppViewInspected {
+        installation_id,
+        catalog_json,
+        ..
+    } = rig
+        .runtime
+        .remote_assistant_app_view_request(
+            &remote_cmd(&remote_inspect_req),
+            &remote_inspect_req,
+            &on_behalf,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("remote assistant InspectAppView failed");
+    };
+    assert_eq!(installation_id, APP);
+    assert!(catalog_json.contains("calendar_list"), "{catalog_json}");
+    let remote_lease_req =
+        LocalDaemonRequest::CallUserAppView(crate::local::CallUserAppViewRequest {
+            view_id: remote_view.view_id.clone(),
+            method: "chariox.lease".into(),
+            input: json!({}),
+            operation_id: None,
+            scope_id: None,
+            prepare_save: None,
+            expected_state_revision: None,
+            draft_ref: None,
+        });
+    let LocalDaemonResponse::UserAppViewCallResult {
+        result: Some(remote_lease),
+        error: None,
+    } = rig
+        .runtime
+        .remote_assistant_app_view_request(
+            &remote_cmd(&remote_lease_req),
+            &remote_lease_req,
+            &on_behalf,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("remote assistant chariox.lease failed");
+    };
+    assert!(
+        remote_lease["lease_ms"].as_u64().unwrap() > CLIENT_LEASE.as_millis() as u64,
+        "{remote_lease}"
+    );
+
+    // Non-assistant non-terminal caller is still refused empty-session InspectAppView.
+    let non_assistant_caller = KernelCaller {
+        user_id: Some("alice".into()),
+        metaagent_id: Some("ordinary-agent".into()),
+        ..Default::default()
+    };
+    let non_assistant_cmd = KernelCommand::from_local_request_with_caller(
+        "ordinary-inspect",
+        KernelCommandSource::LocalIpc,
+        non_assistant_caller,
+        None,
+        None,
+        &remote_inspect_req,
+    );
+    let refused = rig
+        .runtime
+        .execute_app_view_request(&non_assistant_cmd, &remote_inspect_req)
+        .await
+        .expect("InspectAppView handled");
+    assert!(
+        matches!(
+            refused,
+            Err(crate::error::DaemonError::UserDomainRefused {
+                reason: crate::error::UserDomainRefusalReason::NotGranted
+            })
+        ),
+        "ordinary agent must still be refused empty-session InspectAppView: {refused:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_2528_assistant_opened_user_app_view_survives_between_turns_and_renews_on_call() {
+    use crate::local::{LocalDaemonRequest, LocalDaemonResponse, OpenUserAppViewRequest};
+    use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+    use crate::runtime::user_app_views::CLIENT_LEASE;
+
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        relay_url: "wss://cloud-relay".into(),
+        user_id: "alice".into(),
+        realm_id: "test".into(),
+        ..Default::default()
+    });
+    let rig = rig_from(false, false, config);
+    {
+        let mut sessions = rig.runtime.owned.session_store.write();
+        let mut room = sessions.get_session(&rig.session).unwrap();
+        room.set_assistant(Some(crate::session::SessionAssistant::new(
+            "Assistant".into(),
+        )));
+        sessions.restore_session(room);
+    }
+    let actions = vec![UiActionDeclaration {
+        name: "calendar_list".into(),
+        description: "List calendar events".into(),
+        input_schema: json!({"type": "object", "additionalProperties": false}),
+        output_schema: None,
+        confirmation_view: None,
+    }];
+    rig.install_signed_v2_actions("1.0.0", &actions, false);
+
+    // Open one view as a terminal client (60 s lease) and one as the assistant (long lease).
+    let open_req = LocalDaemonRequest::OpenUserAppView(OpenUserAppViewRequest {
+        installation_id: APP.into(),
+        host: None,
+    });
+    let term_caller = KernelCaller {
+        user_id: Some("alice".into()),
+        connection_class: Some(crate::local::KernelConnectionClass::Terminal),
+        ..Default::default()
+    };
+    let term_cmd = KernelCommand::from_local_request_with_caller(
+        "term-open",
+        KernelCommandSource::LocalIpc,
+        term_caller,
+        None,
+        None,
+        &open_req,
+    );
+    let LocalDaemonResponse::UserAppViewOpened {
+        view: client_view, ..
+    } = rig
+        .runtime
+        .execute_user_app_view_request(&term_cmd, &open_req)
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("terminal open");
+    };
+
+    let assistant_token = rig.run.runtime_mcp_auth_token().unwrap().to_owned();
+    let opened = rig
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            &assistant_token,
+            "chariox_kernel_request",
+            json!({ "request": { "OpenUserAppView": { "installation_id": APP } } }),
+        )
+        .await
+        .unwrap();
+    assert!(opened.ok, "{}", opened.payload);
+    let assistant_view_id = opened.payload["UserAppViewOpened"]["view"]["view_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Advance virtual time well past CLIENT_LEASE (simulating idle gap between turns).
+    tokio::time::advance(CLIENT_LEASE * 2).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+
+    let views = rig.runtime.app_control().user_views();
+    assert!(
+        views.get("alice", &client_view.view_id).is_none(),
+        "client-opened view must still expire after CLIENT_LEASE without renewal"
+    );
+    assert!(
+        views.get("alice", &assistant_view_id).is_some(),
+        "assistant-opened view must remain alive across turns past CLIENT_LEASE"
+    );
+
+    // Calling CallUserAppView renews the assistant view's lease deadline.
+    let before = views.lease_deadline(&assistant_view_id).unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    let call_res = rig
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            &assistant_token,
+            "chariox_kernel_request",
+            json!({
+                "request": {
+                    "CallUserAppView": {
+                        "view_id": assistant_view_id,
+                        "method": "chariox.methods",
+                        "input": {}
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(call_res.ok, "{}", call_res.payload);
+    assert!(
+        call_res.payload["UserAppViewCallResult"]["error"].is_null(),
+        "{}",
+        call_res.payload
+    );
+    let after = views.lease_deadline(&assistant_view_id).unwrap();
+    assert!(
+        after > before,
+        "assistant CallUserAppView must renew the view lease"
+    );
+
+    // Owner terminal CallUserAppView("chariox.methods") returns full declared methods too.
+    let owner_methods_req =
+        LocalDaemonRequest::CallUserAppView(crate::local::CallUserAppViewRequest {
+            view_id: assistant_view_id.clone(),
+            method: "chariox.methods".into(),
+            input: json!({}),
+            operation_id: None,
+            scope_id: None,
+            prepare_save: None,
+            expected_state_revision: None,
+            draft_ref: None,
+        });
+    let owner_caller = KernelCaller {
+        user_id: Some("alice".into()),
+        connection_class: Some(crate::local::KernelConnectionClass::Terminal),
+        ..Default::default()
+    };
+    let owner_cmd = KernelCommand::from_local_request_with_caller(
+        "owner-methods",
+        KernelCommandSource::LocalIpc,
+        owner_caller,
+        None,
+        None,
+        &owner_methods_req,
+    );
+    let LocalDaemonResponse::UserAppViewCallResult {
+        result: Some(owner_methods),
+        error: None,
+    } = rig
+        .runtime
+        .execute_user_app_view_request(&owner_cmd, &owner_methods_req)
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("owner terminal chariox.methods failed");
+    };
+    assert_eq!(owner_methods["methods"].as_array().unwrap().len(), 1);
+    assert_eq!(owner_methods["methods"][0]["name"], "calendar_list");
+
+    // Once an assistant stops using a view for the full ASSISTANT_LEASE, it is still reaped cleanly.
+    tokio::time::advance(
+        crate::runtime::user_app_views::ASSISTANT_LEASE + std::time::Duration::from_secs(1),
+    )
+    .await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        views.get("alice", &assistant_view_id).is_none(),
+        "abandoned assistant view must still expire after ASSISTANT_LEASE"
+    );
 }

@@ -302,7 +302,7 @@ fn an_agent_of_another_kernel_takes_a_workflow_through_its_own_kernel() {
         };
         let request =
             |responsible| crate::transport::relay_peer::RelayPeerRequest::SetWorkflowResponsible {
-                protocol_version: crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: crate::transport::relay_peer::PEER_AGENT_PROTOCOL_VERSION,
                 sender: sender.clone(),
                 room: drill.source.session.clone(),
                 workflow_ref: drill.workflow.clone(),
@@ -350,7 +350,7 @@ fn an_agent_of_another_kernel_takes_a_workflow_through_its_own_kernel() {
                 "local",
                 &source_kernel,
                 crate::transport::relay_peer::RelayPeerRequest::SetWorkflowResponsible {
-                    protocol_version: crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                    protocol_version: crate::transport::relay_peer::PEER_AGENT_PROTOCOL_VERSION,
                     sender: stranger,
                     room: drill.source.session.clone(),
                     workflow_ref: drill.workflow.clone(),

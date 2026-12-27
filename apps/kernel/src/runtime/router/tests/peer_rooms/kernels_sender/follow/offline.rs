@@ -469,13 +469,17 @@ fn follows_of_peers_on_other_kernels_are_lost_when_this_kernel_leaves_their_owne
     });
 }
 
-/// Cloud's kernel directory as A reads it with its kernel credential, listing `kernel` with the
-/// status `status` holds.
-async fn kernel_directory(kernel: &Kernel, status: Arc<std::sync::Mutex<&'static str>>) -> String {
+/// Cloud lists a stopped peer as offline and omits a removed peer altogether.
+async fn kernel_directory(
+    local: &Kernel,
+    peer: &Kernel,
+    linked: Arc<std::sync::atomic::AtomicBool>,
+) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let id = kernel.id.clone();
+    let here = local.id.clone();
+    let id = peer.id.clone();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut request = Vec::new();
@@ -487,9 +491,13 @@ async fn kernel_directory(kernel: &Kernel, status: Arc<std::sync::Mutex<&'static
                 }
             }
             assert!(request.starts_with(b"GET /relay/targets?"));
-            let status = *status.lock().unwrap();
-            let body =
-                serde_json::json!({"targets": [{"daemonId": id, "status": status}]}).to_string();
+            let mut targets =
+                vec![serde_json::json!({"daemonId":here,"machineId":"m-a","status":"ONLINE"})];
+            if linked.load(std::sync::atomic::Ordering::SeqCst) {
+                targets
+                    .push(serde_json::json!({"daemonId":id,"machineId":"m-b","status":"OFFLINE"}));
+            }
+            let body = serde_json::json!({"targets":targets}).to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -504,8 +512,8 @@ async fn kernel_directory(kernel: &Kernel, status: Arc<std::sync::Mutex<&'static
 fn follows_of_a_kernel_its_owner_unlinked_are_lost_and_of_a_stopped_one_kept() {
     run_peer_test("peer-offline-revoked", || async {
         let (a, b, _task, follow) = followed("peer-offline-revoked").await;
-        let status = Arc::new(std::sync::Mutex::new("OFFLINE"));
-        let api_url = kernel_directory(&b, status.clone()).await;
+        let linked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let api_url = kernel_directory(&a, &b, linked.clone()).await;
         let state = &a.router.runtime_state;
         crate::runtime::cloud_relay_profile_store::persist_cloud_profile(
             state,
@@ -528,9 +536,18 @@ fn follows_of_a_kernel_its_owner_unlinked_are_lost_and_of_a_stopped_one_kept() {
             "a stopped kernel keeps its followers"
         );
         // B was unlinked from the owner while A stays signed in.
-        *status.lock().unwrap() = "REVOKED";
+        linked.store(false, std::sync::atomic::Ordering::SeqCst);
         state
             .sweep_agent_lifecycle_at_for_test(now + 60_000)
+            .await
+            .unwrap();
+        state.unpaired_peer_follow_settlements_settled().await;
+        assert!(
+            a.peer_events().await.is_empty(),
+            "a single omission cannot retire a follow"
+        );
+        state
+            .sweep_agent_lifecycle_at_for_test(now + 120_000)
             .await
             .unwrap();
         state.unpaired_peer_follow_settlements_settled().await;
@@ -548,7 +565,7 @@ fn follows_of_a_kernel_its_owner_unlinked_are_lost_and_of_a_stopped_one_kept() {
             .unwrap();
         assert!(!held.live, "{held:?}");
         state
-            .sweep_agent_lifecycle_at_for_test(now + 120_000)
+            .sweep_agent_lifecycle_at_for_test(now + 180_000)
             .await
             .unwrap();
         state.unpaired_peer_follow_settlements_settled().await;
@@ -775,8 +792,8 @@ fn a_spawn_follow_whose_answer_was_lost_is_dropped_when_no_retry_comes_in_ten_mi
 
 /// One request of every kind the peer link carries, from `a` to `b`'s worker, each worded as an
 /// answer to the card the worker holds.
-fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest> {
-    let v = RELAY_PEER_PROTOCOL_VERSION;
+pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest> {
+    let v = PEER_AGENT_PROTOCOL_VERSION;
     let sender = PeerAgentStamp {
         kernel_id: a.id.clone(),
         room_id: a.room.clone(),

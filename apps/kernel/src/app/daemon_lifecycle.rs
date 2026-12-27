@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #[cfg(test)]
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -101,9 +104,11 @@ async fn run_inner(
     // process on the spot, and a relay it had already joined would never hear why it left.
     #[cfg(unix)]
     let stop_signals = stop.is_none().then(StopSignals::register);
-    // Row 497: once per kernel process, off every controller's start path.
+    // Row 497 & Row 1572: once per kernel process, off every controller's start path.
     #[cfg(all(feature = "native-display", target_os = "linux"))]
-    crate::runtime::browser_controller_process::native_codec::start_native_codec_probe();
+    crate::runtime::browser_controller_process::native_codec::start_native_codec_probe(
+        app.config().user_config.browser.h264,
+    );
     let startup_probe = app
         .managed_kernel_registration()
         .map(|registration| (app.config().clone(), registration));

@@ -104,8 +104,8 @@ pub const COMMANDS: &[MetaCommandDoc] = &[
     MetaCommandDoc {
         name: "room agents",
         aliases: &[],
-        usage: "room agents <room-id>",
-        examples: &["room agents room-2"],
+        usage: "room agents [<room-id> | --after <cursor>]",
+        examples: &["room agents", "room agents room-2"],
         tags: &["room", "inspect"],
         intents: &["inspect another room's agents"],
         scope: "session",
@@ -113,7 +113,7 @@ pub const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "the owner's rooms on this kernel",
         routed: true,
-        description: "List the public agents and their current turn state in a room of your owner on this kernel. Pass the exact id from `room list`. No sudo is needed. Guests cannot inspect other rooms.",
+        description: "List your owner’s agents and sub-agents across Rooms with their parent and current activity. Continue with `--after` and `next_after`. Pass a Room id from `room list` for the public agents and their work in that Room.",
     },
     MetaCommandDoc {
         name: "room cards",

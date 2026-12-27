@@ -4,6 +4,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { DownloadAnnouncement } from "./download-announcement.js"
 import { ActionControl } from "./action-control.js"
+import type { ShellUiActionName } from "./ui-actions/shell-ui-catalogue.js"
 import { Icon } from "./icon.js"
 import { useMessagePlace } from "./message-place.js"
 
@@ -20,7 +21,13 @@ function inSight(message: HTMLElement | null): boolean {
   return on !== null && message.contains(on)
 }
 
-export const Toast = memo(function Toast({ message, onDismiss, download }: { readonly message: string | null; readonly onDismiss?: () => void; readonly download?: DownloadAnnouncement | undefined }) {
+export interface ToastAction {
+  readonly label: string
+  readonly onClick: () => void
+  readonly actionId?: ShellUiActionName
+}
+
+export const Toast = memo(function Toast({ message, onDismiss, download, action, persistent = false }: { readonly message: string | null; readonly onDismiss?: () => void; readonly download?: DownloadAnnouncement | undefined; readonly action?: ToastAction | undefined; readonly persistent?: boolean | undefined }) {
   const [dismissed, setDismissed] = useState<string | null>(null)
   const toastRef = useRef<HTMLDivElement>(null)
   const visible = Boolean(message && dismissed !== message)
@@ -39,17 +46,18 @@ export const Toast = memo(function Toast({ message, onDismiss, download }: { rea
   const dismiss = useRef(() => {})
   dismiss.current = () => { setDismissed(message); onDismiss?.() }
   useEffect(() => {
-    if (!visible || held || !message) return
+    if (!visible || held || !message || persistent) return
     let left = readingTime(message)
     const timer = setInterval(() => {
       if (!inSight(toastRef.current) || (left -= COUNT_MS) > 0) return
       clearInterval(timer); dismiss.current()
     }, COUNT_MS)
     return () => clearInterval(timer)
-  }, [visible, held, message])
+  }, [visible, held, message, persistent])
   if (!visible) return null
   return <div ref={toastRef} className={download ? "toast toast-download" : "toast"} role="status" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)} onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>
     <span>{message}</span>
+    {action ? <ActionControl action={action.actionId ?? "shell.reload"}><button type="button" className="window-tab-action" data-action={action.actionId ?? "shell.reload"} onClick={action.onClick}>{action.label}</button></ActionControl> : null}
     {download ? <ActionControl action="notice.download"><button type="button" className="window-tab-action" aria-label="Show in folder" title="Show in folder" onClick={download.reveal}><Icon name="folder" /></button></ActionControl> : null}
     {download?.open ? <ActionControl action="notice.download"><button type="button" className="window-tab-action toast-open" onClick={download.open}>Open</button></ActionControl> : null}
     <ActionControl action="notice.dismiss"><button type="button" className="window-tab-action" aria-label="Dismiss notification" onClick={() => dismiss.current()}><Icon name="close" /></button></ActionControl>

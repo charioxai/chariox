@@ -108,7 +108,6 @@ async fn a_wake_of_the_app_event_pump_rouses_an_idle_transport_pump() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_kernel_shows_an_apps_request_and_the_next_in_line_at_once() {
     use crate::durable_state::app_file_grants::{FileGrantCommand, FilePick, PickState};
-    use crate::durable_state::app_host_actions::{HostActionCommand, HostOffer};
     let session_id = format!("app-requests-{:016x}", rand::random::<u64>());
     let mut store = None;
     let IdleKernel {
@@ -137,17 +136,18 @@ async fn an_idle_kernel_shows_an_apps_request_and_the_next_in_line_at_once() {
     .await;
     let store = store.unwrap();
     let expires_ms = crate::session::unix_epoch_ms() + 300_000;
-    let offer = |id: &str| {
+    let pick = |id: &str| {
         store
-            .app_host_action(HostActionCommand::Create(HostOffer {
+            .app_file_grant(FileGrantCommand::Create(FilePick {
                 operation_id: id.into(),
                 owner: "alice".into(),
                 installation: "docs".into(),
                 generation: 3,
-                action: crate::local::AppHostAction::OpenLink {
-                    url: "https://example.org/a".into(),
-                },
+                accept: vec![],
+                multiple: false,
+                state: PickState::Pending,
                 expires_ms,
+                grants: vec![],
             }))
             .unwrap();
     };
@@ -177,34 +177,25 @@ async fn an_idle_kernel_shows_an_apps_request_and_the_next_in_line_at_once() {
         }
     };
 
-    offer("first");
-    shown("app_host_first").await;
-    // One link of an App is asked at a time; the answer to it brings the next.
-    offer("second");
+    // Only the oldest pending file pick of an installation is shown.
     just_after_an_idle_tick(&state).await;
+    pick("file-pick-1");
+    shown("app_file_pick_file-pick-1").await;
+    pick("file-pick-next");
+    just_after_an_idle_tick(&state).await;
+    assert!(!state
+        .session_with_agents(&session_id)
+        .unwrap()
+        .active_interactions()
+        .iter()
+        .any(|interaction| interaction.id() == "app_file_pick_file-pick-next"));
     store
-        .app_host_action(HostActionCommand::Decline {
-            owner: "alice".into(),
-            operation_id: "first".into(),
+        .app_file_grant(FileGrantCommand::Decline {
+            operation_id: "file-pick-1".into(),
             now_ms: crate::session::unix_epoch_ms(),
         })
         .unwrap();
-    shown("app_host_second").await;
-    just_after_an_idle_tick(&state).await;
-    store
-        .app_file_grant(FileGrantCommand::Create(FilePick {
-            operation_id: "file-pick-now".into(),
-            owner: "alice".into(),
-            installation: "docs".into(),
-            generation: 3,
-            accept: vec![],
-            multiple: false,
-            state: PickState::Pending,
-            expires_ms,
-            grants: vec![],
-        }))
-        .unwrap();
-    shown("app_file_pick_file-pick-now").await;
+    shown("app_file_pick_file-pick-next").await;
     let _ = shutdown.send(());
     let _ = server.await;
 }

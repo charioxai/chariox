@@ -11,6 +11,14 @@ import { createCliRelayIdentityStore } from "./cli-relay-identity-store.js"
 import { CloudClient, cloudDirectoryProjection, issueCloudPairingBootstrapToken } from "./cloud-client.js"
 import { CloudClientCredentialStore } from "./cloud-client-credential-store.js"
 import { CloudClientAuthError } from "./cloud-client-http.js"
+import { LocalIpcClient } from "./ipc.js"
+
+// Keep stand-in relay renewal tests on the relay carrier even when a chariox-kernel binary is available on the host.
+class RelayOnlyIpcClient extends LocalIpcClient {
+  protected override remoteDirectEligible(): boolean {
+    return false
+  }
+}
 
 type Family = { clientId: string; key: string; access: string; refresh: string; revoked: boolean }
 const ACCESS_LIFETIME_MS = 2_800
@@ -145,7 +153,7 @@ async function fixture(options: { accessLifetimeMs?: number; grantLifetimeMs?: n
 function profile(root: string) {
   const identity = createCliRelayIdentityStore(join(root, "relay", "identity.json"))
   const store = new CloudClientCredentialStore(join(root, "relay", "cloud-client.json"))
-  return { store, client: new CloudClient(store, () => identity.getOrCreate()) }
+  return { store, client: new CloudClient(store, () => identity.getOrCreate(), (relayUrl, options) => new RelayOnlyIpcClient(relayUrl, options)) }
 }
 const authCode = (code: string) => (error: unknown) => error instanceof CloudClientAuthError && error.code === code
 
@@ -173,8 +181,8 @@ test("detached client-only login survives process resume and several access/gran
     let events = 0
     target.onKernelEvent(event => { if (event.event === "runtime_notices") events++ })
     await target.subscribeToKernelEvents("session-fixture", "attachment-fixture")
-    const deadline = Date.now()+48_000
-    while (Date.now() < deadline) {
+    const ceiling = Date.now() + 90_000
+    while (Date.now() < ceiling && (cloud.metrics.grants < 7 || cloud.metrics.refreshes < 7 || events <= 200)) {
       assert.deepEqual(await target.send({ GetDaemonHealth: null }), { accepted: true })
       await new Promise(resolve => setTimeout(resolve, 35))
     }

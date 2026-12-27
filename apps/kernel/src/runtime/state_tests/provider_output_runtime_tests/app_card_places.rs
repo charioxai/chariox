@@ -2,7 +2,6 @@
 //! shows the next, after the place is free; else an idle machine shows it seconds later.
 use super::file_pick_revocation::seed_active_app_installation;
 use super::*;
-use crate::durable_state::app_host_actions::{HostActionCommand, HostOffer};
 use crate::runtime::app_file_grant_broker::AppFolderGrantBroker;
 use chariox_app_runtime::worker_peer::{BrokerCancellation, BrokerRequest};
 use std::time::Duration;
@@ -78,8 +77,6 @@ impl Room {
     }
 
     async fn pass(&self) {
-        let now_ms = crate::session::unix_epoch_ms();
-        self.runtime.app_host_action_pass(now_ms).await;
         self.runtime.app_folder_request_pass().await;
     }
 
@@ -120,7 +117,6 @@ impl Room {
 }
 
 const FOLDER: &str = "app_folder_request_";
-const LINK: &str = "app_host_";
 
 #[tokio::test]
 async fn an_answered_folder_card_makes_room_for_the_fifth_at_once() {
@@ -158,37 +154,6 @@ async fn a_folder_question_the_app_takes_back_closes_at_once() {
     .expect("taking the question back calls the pass");
     room.pass().await;
     assert!(room.cards(FOLDER).is_empty());
-}
-
-#[tokio::test]
-async fn an_answered_link_card_makes_room_for_the_fifth_at_once() {
-    let apps = ["one", "two", "three", "four", "five"];
-    let room = Room::new("card-places-link", &apps).await;
-    for app in apps {
-        room.store
-            .app_host_action(HostActionCommand::Create(HostOffer {
-                operation_id: format!("link-{app}"),
-                owner: room.owner.clone(),
-                installation: app.into(),
-                generation: 1,
-                action: crate::local::AppHostAction::OpenLink {
-                    url: "https://example.org/a".into(),
-                },
-                expires_ms: crate::session::unix_epoch_ms() + 300_000,
-            }))
-            .unwrap();
-    }
-    room.runtime.wait_for_app_request().await;
-    room.pass().await;
-    let shown = room.cards(LINK);
-    assert_eq!(shown.len(), 4, "four cards at a time");
-    let fifth = apps
-        .iter()
-        .map(|app| format!("link-{app}"))
-        .find(|id| !shown.contains(id))
-        .unwrap();
-    room.decline(&format!("{LINK}{}", shown[0]));
-    room.shows_when_called(LINK, &fifth).await;
 }
 
 /// A person who has an App open is asked outside any Room. The folder question is the one card with

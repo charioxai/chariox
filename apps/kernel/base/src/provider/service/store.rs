@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::runtime::checked_lock::{CheckedMutex, CheckedMutexGuard};
 use std::sync::Arc;
 
@@ -34,11 +36,86 @@ impl ProviderStartCancellation {
     }
 
     pub async fn cancelled(&self) {
-        let notified = self.notify.notified();
+        let mut notified = std::pin::pin!(self.notify.notified());
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
         notified.await;
+    }
+}
+
+static NEXT_PREPARING_PROMPT_START_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone)]
+struct PreparingPromptStartEntry {
+    id: u64,
+    cancellation: ProviderStartCancellation,
+    stopped_by:
+        Arc<std::sync::Mutex<Option<crate::durable_state::agent_lifecycle::CancelInitiator>>>,
+}
+
+/// Active pre-start preparation for an idle agent's prompt (account/model resolution before a
+/// `Starting` provider run exists). Dropping the guard clears the registration if it still owns it.
+pub struct PreparingPromptStartGuard {
+    store: ProviderProcessServiceStore,
+    key: (String, String),
+    entry: PreparingPromptStartEntry,
+    finished: bool,
+}
+
+impl PreparingPromptStartGuard {
+    pub fn cancellation(&self) -> &ProviderStartCancellation {
+        &self.entry.cancellation
+    }
+
+    pub fn stopped_by(&self) -> Option<crate::durable_state::agent_lifecycle::CancelInitiator> {
+        *self
+            .entry
+            .stopped_by
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Atomically removes this preparation registration (if still active) and returns who stopped
+    /// it if Stop arrived before handoff.
+    pub fn finish_and_take_stopped_by(
+        &mut self,
+    ) -> Option<crate::durable_state::agent_lifecycle::CancelInitiator> {
+        if !self.finished {
+            self.finished = true;
+            let mut map = self
+                .store
+                .preparing_prompt_starts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.get(&self.key).is_some_and(|e| e.id == self.entry.id) {
+                map.remove(&self.key);
+            }
+            return *self
+                .entry
+                .stopped_by
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        self.stopped_by()
+    }
+}
+
+impl Drop for PreparingPromptStartGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut map = self
+            .store
+            .preparing_prompt_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(&self.key).is_some_and(|e| e.id == self.entry.id) {
+            map.remove(&self.key);
+        }
     }
 }
 
@@ -48,6 +125,9 @@ pub struct ProviderProcessServiceStore {
     spawn_lanes: ProviderRunOperationLanes,
     start_cancellations:
         Arc<std::sync::Mutex<std::collections::HashMap<String, ProviderStartCancellation>>>,
+    preparing_prompt_starts: Arc<
+        std::sync::Mutex<std::collections::HashMap<(String, String), PreparingPromptStartEntry>>,
+    >,
     agent_move_admission: Arc<CheckedMutex<Option<crate::agent_move::AgentMoveStore>>>,
     skill_prompt_bridge:
         Arc<CheckedMutex<Option<Arc<dyn crate::provider::skill_delivery::SkillPromptBridge>>>>,
@@ -81,6 +161,9 @@ impl ProviderProcessServiceStore {
             inner: Arc::new(CheckedMutex::new("provider_service", service)),
             spawn_lanes: Default::default(),
             start_cancellations: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            preparing_prompt_starts: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             agent_move_admission: Arc::new(CheckedMutex::new("provider_move_admission", None)),
             skill_prompt_bridge: Arc::new(CheckedMutex::new("provider_skill_prompt_bridge", None)),
             managed_admission_gate: Arc::new(CheckedMutex::new("provider_managed_admission", None)),
@@ -124,14 +207,87 @@ impl ProviderProcessServiceStore {
             .remove(run_id);
     }
 
+    pub fn begin_preparing_prompt_start(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> PreparingPromptStartGuard {
+        let id = NEXT_PREPARING_PROMPT_START_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entry = PreparingPromptStartEntry {
+            id,
+            cancellation: ProviderStartCancellation::default(),
+            stopped_by: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let key = (session_id.to_string(), agent_id.to_string());
+        self.preparing_prompt_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), entry.clone());
+        PreparingPromptStartGuard {
+            store: self.clone(),
+            key,
+            entry,
+            finished: false,
+        }
+    }
+
+    pub fn preparing_prompt_start_id(&self, session_id: &str, agent_id: &str) -> Option<u64> {
+        let map = self
+            .preparing_prompt_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.get(&(session_id.to_string(), agent_id.to_string()))?;
+        (!entry.cancellation.is_cancelled()).then_some(entry.id)
+    }
+
+    pub fn stop_preparing_prompt_start(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        expected_id: u64,
+        stopped_by: crate::durable_state::agent_lifecycle::CancelInitiator,
+    ) -> bool {
+        let entry = {
+            let mut map = self
+                .preparing_prompt_starts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = (session_id.to_string(), agent_id.to_string());
+            let matches = map.get(&key).is_some_and(|e| e.id == expected_id);
+            if !matches {
+                return false;
+            }
+            let entry = map.remove(&key).expect("entry checked above");
+            {
+                let mut slot = entry
+                    .stopped_by
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(stopped_by);
+                }
+            }
+            entry
+        };
+        entry.cancellation.cancel();
+        true
+    }
+
     fn cancel_all_starts(&self) {
-        let tokens: Vec<_> = self
+        let mut tokens: Vec<_> = self
             .start_cancellations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .cloned()
             .collect();
+        tokens.extend(
+            self.preparing_prompt_starts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .map(|entry| entry.cancellation.clone()),
+        );
         for token in tokens {
             token.cancel();
         }
@@ -258,6 +414,22 @@ impl ProviderProcessServiceStore {
     /// each with whether it ended before it took any turn.
     pub fn claude_runs_exited_while_idle(&self, only: Option<&str>) -> Vec<(String, bool)> {
         self.read().claude_runs_exited_while_idle(only)
+    }
+
+    /// Antigravity runs (all, or `only` that one) whose ACP child exited while idle.
+    pub fn antigravity_runs_exited_while_idle(&self, only: Option<&str>) -> Vec<String> {
+        self.read().antigravity_runs_exited_while_idle(only)
+    }
+
+    /// Whether `run_id`'s managed provider child process has already exited while idle.
+    pub fn provider_child_exited_while_idle(&self, run_id: &str) -> bool {
+        let service = self.read();
+        !service
+            .claude_runs_exited_while_idle(Some(run_id))
+            .is_empty()
+            || !service
+                .antigravity_runs_exited_while_idle(Some(run_id))
+                .is_empty()
     }
 
     pub fn run_actor_mailbox(&self) -> crate::provider::ProviderRunActorMailbox {

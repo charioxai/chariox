@@ -110,10 +110,19 @@ impl KernelRuntimeState {
         }
         let store = self.owned.durable_state_store.clone();
         let (owner, app) = (agent.owner_user_id().to_owned(), installation.to_owned());
-        let Ok(Ok(catalog)) =
-            tokio::task::spawn_blocking(move || store.active_app_event_catalog(&owner, &app)).await
-        else {
-            return Ok(None);
+        let catalog = match tokio::task::spawn_blocking(move || {
+            store.active_app_event_catalog(&owner, &app)
+        })
+        .await
+        {
+            Ok(Ok(catalog)) => catalog,
+            Ok(Err(
+                crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract,
+            )) => {
+                let (code, message) = crate::runtime::app_call_errors::needs_update();
+                return Err(failure(&code, message));
+            }
+            _ => return Ok(None),
         };
         let authority = AppViewAuthority::new(
             self.owned.agent_store.clone(),

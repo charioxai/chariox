@@ -164,12 +164,23 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       const cache = browser.navigationHistoryByTarget;
       const revisions = (browser.historyRevisionByTarget ??= new Map());
       const RETRY_HISTORY_READ = Symbol("retry_history_read");
-      const readLive = async () => {
+      const readLive = async attempt => {
         const liveBefore = liveCommittedDocumentId(browser, tab.target_id);
         if (liveBefore && liveBefore !== tab.document_id) {
           throw new BrowserActionError("stale_document_reference", "browser document changed before reading history");
         }
-        const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+        let history;
+        try {
+          history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+        } catch (error) {
+          // A committed page may still be attaching. Recheck the document and
+          // revision on the next attempt, before any navigation has been sent.
+          if (attempt === 3 || error.code !== "browser_cdp_command_failed"
+            || error.message !== "Page.getNavigationHistory: Not attached to an active page") throw error;
+          await new Promise(resolve => setTimeout(resolve, 25 * 2 ** attempt));
+          assertNotCancelled(signal);
+          return RETRY_HISTORY_READ;
+        }
         const liveAfter = liveCommittedDocumentId(browser, tab.target_id);
         if (liveAfter && liveAfter !== tab.document_id) {
           throw new BrowserActionError("stale_document_reference", "browser document changed while reading history");
@@ -193,8 +204,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         revisions.set(tab.target_id, claimedRevision);
         const rawHistory = hit
           ? { currentIndex: cached.currentIndex, entries: cached.entries }
-          : await readLive();
-        if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
+          : await readLive(attempt);
+        if (rawHistory === RETRY_HISTORY_READ || (revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
           allowCache = false;
           continue;
         }
@@ -288,9 +299,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         if(resolved.perform) {
           if(!resolved.fenced)await check();
           if (["scroll_to", "blur", "set", "text", "selection"].includes(input.action?.kind)) clearLastClick();
-          await resolved.perform(sendInput,onDispatch);
+          const performed = await resolved.perform(sendInput,onDispatch);
           await check();
-          return;
+          return performed;
         }
         input=resolved.input;
         // Row 1448: the page names the point now, and the press follows without another question unless a further guard waits in between.
@@ -397,12 +408,22 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         // Protocol 530: right button without mirror resolution belongs to Chrome's band only; B4: a mirror's
         // resolved right click is the page's; Row 661: middle-click reaches the page (opens links in background tabs).
         if (input.kind === "click" && input.button !== undefined && input.button !== "middle" && !(resolved && input.button === "right")) throw new Error("MD-2: unsupported input");
-        if (input.kind === "move" && resolved) {
-          // B3: the page hovers where the viewer's pointer is (mouseenter/over/move, :hover); no button, no focus.
+        if (input.kind === "move") {
+          // B3 / Row 2488: the page hovers where the pointer is (mouseenter/over/move, :hover); no button, no focus.
+          if (!resolved) await check();
           await mirrorGuard?.();
           const prev = lastClicks.get(tab.target_id);
           if (prev && Math.hypot(input.x - prev.x, input.y - prev.y) > MULTI_CLICK_MAX_PX) clearLastClick();
           onDispatch?.();
+          if (input.nudge) {
+            // Row 2564: Blink deduplicates mouseMoved at identical viewport coordinates after a scroll;
+            // a 1-CSS-px step and return forces :hover / pointerover / mouseenter / mouseleave to re-evaluate.
+            const nx = input.x + 1 < viewport.css_width ? input.x + 1 : input.x > 0 ? input.x - 1 : input.x;
+            const ny = nx === input.x && input.y + 1 < viewport.css_height ? input.y + 1 : nx === input.x && input.y > 0 ? input.y - 1 : input.y;
+            if (nx !== input.x || ny !== input.y) {
+              await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: nx * viewScale, y: ny * viewScale, button: "none", buttons: 0, ...stamp }, sessionId);
+            }
+          }
           await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: input.x * viewScale, y: input.y * viewScale, button: "none", buttons: 0, ...stamp }, sessionId);
           assertNotCancelled(signal); return;
         }

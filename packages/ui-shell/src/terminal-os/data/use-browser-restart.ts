@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { browserRestartRequest, type KernelId } from "@chariox/terminal-domain"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { useKeyedAction } from "./use-action.js"
 
-export type BrowserRestartProgress = "restarting" | "restarted"
+export type BrowserRestartMode = "start" | "restart"
+export type BrowserRestartProgress = "starting" | "started" | "restarting" | "restarted"
 
-/** Restart a machine's browser (row 548): the kernel answers once Chrome and its display are up again. The link to the kernel is held for that one request. */
+/** Start or restart a machine's browser (row 548, row 2586): the kernel answers once Chrome and its display are up. The link to the kernel is held for that one request. */
 export function useBrowserRestart(host: RoomBrowserHost | undefined) {
   const [progress, setProgress] = useState<ReadonlyMap<KernelId, BrowserRestartProgress>>(new Map())
   const mountedRef = useRef(true)
@@ -23,7 +24,7 @@ export function useBrowserRestart(host: RoomBrowserHost | undefined) {
     }
   }, [])
 
-  const mark = (id: KernelId, value: BrowserRestartProgress | null) => {
+  const mark = useCallback((id: KernelId, value: BrowserRestartProgress | null) => {
     if (!mountedRef.current) return
     setProgress(previous => {
       const next = new Map(previous)
@@ -31,17 +32,18 @@ export function useBrowserRestart(host: RoomBrowserHost | undefined) {
       else next.delete(id)
       return next
     })
-  }
-  const action = useKeyedAction("apps.browser-restart", (id: KernelId) => id, async (id: KernelId) => {
+  }, [])
+  const clear = useCallback((id: KernelId) => mark(id, null), [mark])
+  const action = useKeyedAction("apps.browser-restart", (id: KernelId, _mode?: BrowserRestartMode) => id, async (id: KernelId, mode: BrowserRestartMode = "restart") => {
     if (!host || !mountedRef.current) return
-    mark(id, "restarting")
+    mark(id, mode === "start" ? "starting" : "restarting")
     const link = host.open(id)
     openLinksRef.current.add(link)
     try {
       const client = await link.client
       if (!mountedRef.current) return
       await client.send(browserRestartRequest, { timeoutMs: 90_000, retryOnTimeout: false })
-      mark(id, "restarted")
+      mark(id, mode === "start" ? "started" : "restarted")
     } catch (error) {
       mark(id, null)
       throw error
@@ -51,5 +53,5 @@ export function useBrowserRestart(host: RoomBrowserHost | undefined) {
       }
     }
   })
-  return { progress, restart: action.run }
+  return { progress, restart: action.run, clear }
 }

@@ -110,6 +110,7 @@ fn locked_start_names_the_phone_and_keeps_the_existing_unlock_action() {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             },
         ))
         .unwrap();

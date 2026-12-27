@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel-owned lifecycle manager for full-duplex voice sessions and the
 //! spoken-prose tool bridge to Chariox Room agents.
 //!
@@ -5,7 +7,7 @@
 //! using the owner's uncached Vault API key, enforces per-owner and global
 //! capacity limits, isolates sessions strictly by owner, and strips code/diffs/
 //! logs from agent answers before returning them to the speech front.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,10 +19,10 @@ use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use super::duplex::{
-    duplex_error, parse_agent_tool_prompt, truncate_tool_output, AgentToolInvoker, BoxFuture,
-    DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexGuidance, DuplexMark, DuplexToolCall,
-    DuplexUplink, OpenAiRealtimeTransport, TurnEnd, DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS,
-    OPENAI_REALTIME_URL,
+    duplex_error, parse_agent_tool_prompt, truncate_tool_output, AgentToolInvoker,
+    AgentToolOutcome, BoxFuture, DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexGuidance,
+    DuplexMark, DuplexToolCall, DuplexUplink, OpenAiRealtimeTransport, TurnEnd,
+    DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS, OPENAI_REALTIME_URL,
 };
 use super::gemini_live::{
     GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE, GEMINI_LIVE_URL,
@@ -43,8 +45,9 @@ pub const MAX_DUPLEX_AUDIO_CHUNK_BYTES: usize = 128 * 1024;
 pub const DEFAULT_DUPLEX_VOICE: &str = "marin";
 /// Default system instructions given to the duplex voice front.
 pub const DEFAULT_DUPLEX_INSTRUCTIONS: &str = "You are the Chariox voice front. Speak concisely and naturally. Use ask_chariox_agent whenever the user asks about files, code, commands, tools, or technical details.";
-/// Concise spoken fallback when an agent produces an empty reply.
-pub const EMPTY_AGENT_REPLY_FALLBACK: &str = "Done. The agent finished without a spoken reply.";
+/// Truthful fallback returned to a duplex voice front when an agent reply has nothing readable aloud.
+pub const EMPTY_AGENT_REPLY_FALLBACK: &str =
+    "The agent finished. Its reply has nothing that can be read aloud.";
 
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_COMMAND_BUFFER: usize = 32;
@@ -67,17 +70,32 @@ pub type AgentPromptHandler = Arc<
     dyn Fn(AgentToolInvocation) -> BoxFuture<'static, Result<String, DaemonError>> + Send + Sync,
 >;
 
+/// Async handler that executes a prompt against a Chariox agent and reports whether the reply
+/// already stands in the agent's pane history.
+pub type AgentPromptOutcomeHandler = Arc<
+    dyn Fn(AgentToolInvocation) -> BoxFuture<'static, Result<AgentToolOutcome, DaemonError>>
+        + Send
+        + Sync,
+>;
+
 /// Bridges `AgentToolInvoker` to an async Chariox agent prompt handler with a
 /// hard timeout and spoken-prose sanitization so code blocks, diffs, stack
 /// traces, and raw logs are never read aloud by the duplex front.
 pub struct SpokenAgentToolBridge {
-    handler: AgentPromptHandler,
+    handler: AgentPromptOutcomeHandler,
     timeout: Duration,
     max_spoken_chars: usize,
 }
 
 impl SpokenAgentToolBridge {
     pub fn new(handler: AgentPromptHandler) -> Self {
+        Self::from_outcome(Arc::new(move |invocation| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move { handler(invocation).await.map(AgentToolOutcome::in_pane) })
+        }))
+    }
+
+    pub fn from_outcome(handler: AgentPromptOutcomeHandler) -> Self {
         Self {
             handler,
             timeout: DEFAULT_AGENT_TOOL_TIMEOUT,
@@ -103,6 +121,19 @@ impl AgentToolInvoker for SpokenAgentToolBridge {
         agent_id: &'a str,
         prompt: &'a str,
     ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        Box::pin(async move {
+            self.invoke_agent_outcome(session_id, agent_id, prompt)
+                .await
+                .map(|outcome| outcome.text)
+        })
+    }
+
+    fn invoke_agent_outcome<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<AgentToolOutcome, DaemonError>> {
         let invocation = AgentToolInvocation {
             room_session_id: session_id.to_owned(),
             agent_id: agent_id.to_owned(),
@@ -113,7 +144,7 @@ impl AgentToolInvoker for SpokenAgentToolBridge {
         let max_spoken_chars = self.max_spoken_chars;
 
         Box::pin(async move {
-            let raw_reply = tokio::time::timeout(timeout, handler(invocation))
+            let outcome = tokio::time::timeout(timeout, handler(invocation))
                 .await
                 .map_err(|_| {
                     duplex_error(
@@ -123,11 +154,14 @@ impl AgentToolInvoker for SpokenAgentToolBridge {
                     )
                 })??;
 
-            let summary = prepare_spoken_text(&raw_reply, max_spoken_chars);
+            let summary = prepare_spoken_text(&outcome.text, max_spoken_chars);
             if summary.text.trim().is_empty() {
-                Ok(EMPTY_AGENT_REPLY_FALLBACK.to_owned())
+                Ok(AgentToolOutcome::spoken_only(EMPTY_AGENT_REPLY_FALLBACK))
             } else {
-                Ok(summary.text)
+                Ok(AgentToolOutcome {
+                    text: summary.text,
+                    stored_in_pane: outcome.stored_in_pane,
+                })
             }
         })
     }
@@ -217,11 +251,21 @@ pub struct StartDuplexSessionRequest {
     pub agent_id: String,
     pub voice: Option<String>,
     pub instructions: Option<String>,
+    /// Optional override for the `ask_chariox_agent` tool description. `None` keeps each front's
+    /// default Calls description byte-for-byte unchanged.
+    pub tool_description: Option<String>,
     pub vault: Option<UserCredentialVaultConfig>,
     pub invoker: Arc<dyn AgentToolInvoker>,
     /// [`TurnEnd::Early`] only when the caller of this session tells it when to release each reply. A service that
     /// has no early end keeps its own.
     pub turn_end: TurnEnd,
+    /// Whether detected speech or noise interrupts an in-progress spoken reply (`true` for Calls;
+    /// `false` for Talk so noise and voices never cut off the agent).
+    pub interrupt_response: bool,
+    /// When `true` (Talk), speak an immediate short handover sentence if the live voice invokes
+    /// `ask_chariox_agent` silently and stream the agent's answer sentences as soon as each arrives.
+    /// Calls keep this `false`.
+    pub stream_handover_speech: bool,
 }
 
 impl fmt::Debug for StartDuplexSessionRequest {
@@ -232,9 +276,144 @@ impl fmt::Debug for StartDuplexSessionRequest {
             .field("room_session_id", &self.room_session_id)
             .field("agent_id", &self.agent_id)
             .field("voice", &self.voice)
+            .field("has_tool_description", &self.tool_description.is_some())
             .field("has_vault", &self.vault.is_some())
             .field("turn_end", &self.turn_end)
+            .field("interrupt_response", &self.interrupt_response)
+            .field("stream_handover_speech", &self.stream_handover_speech)
             .finish_non_exhaustive()
+    }
+}
+
+struct DuplexTurnSettings<'a> {
+    turn_end: TurnEnd,
+    interrupt_response: bool,
+    tool_description: Option<&'a str>,
+}
+
+/// One reserved capacity slot + resolved Vault key shared across staggered reconnect dials
+/// so racing tries never consume multiple owner slots or hammer the Vault, and only one
+/// winning transport is ever committed as a live session.
+pub(crate) struct PreparedDuplexConnect {
+    sessions: Arc<DuplexSessionManager>,
+    reservation: SlotReservation,
+    front: DuplexFront,
+    owner_id: String,
+    provider_id: String,
+    room_session_id: String,
+    agent_id: String,
+    voice: String,
+    invoker: Arc<dyn AgentToolInvoker>,
+    api_key: Arc<Zeroizing<String>>,
+    interrupt_response: bool,
+    stream_handover_speech: bool,
+    tool_description: Option<String>,
+}
+
+impl PreparedDuplexConnect {
+    /// Launches one independent transport handshake against the already-resolved Vault key.
+    /// Safe to race several of these concurrently in a `JoinSet`; only the winning transport
+    /// is committed via [`Self::commit`], and losers are closed immediately.
+    pub(crate) fn dial_once(
+        &self,
+        instructions: String,
+        turn_end: TurnEnd,
+    ) -> impl std::future::Future<Output = Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError>>
+           + Send
+           + 'static {
+        let sessions = Arc::clone(&self.sessions);
+        let front = self.front;
+        let api_key = Arc::clone(&self.api_key);
+        let voice = self.voice.clone();
+        let interrupt_response = self.interrupt_response;
+        let tool_description = self.tool_description.clone();
+        let turn_end = front.turn_end(turn_end);
+        async move {
+            let instructions = {
+                let trimmed = instructions.trim();
+                if trimmed.is_empty() {
+                    DEFAULT_DUPLEX_INSTRUCTIONS
+                } else {
+                    trimmed
+                }
+            };
+            sessions
+                .connect_transport(
+                    front,
+                    api_key.as_str(),
+                    &voice,
+                    instructions,
+                    DuplexTurnSettings {
+                        turn_end,
+                        interrupt_response,
+                        tool_description: tool_description.as_deref(),
+                    },
+                )
+                .await
+        }
+    }
+
+    /// Commits the single winning transport into the manager under the single reserved slot.
+    pub(crate) fn commit(
+        self,
+        transport: Box<dyn DuplexFrontTransport>,
+        endpoint_overridden: bool,
+        turn_end: TurnEnd,
+    ) -> StartedDuplexSession {
+        let turn_end = self.front.turn_end(turn_end);
+        let uplink = transport.uplink();
+        let input_sample_rate_hz = uplink.input_sample_rate_hz();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let summary = DuplexSessionSummary {
+            session_id: session_id.clone(),
+            owner_id: self.owner_id,
+            provider_id: self.provider_id,
+            room_session_id: self.room_session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            input_sample_rate_hz,
+            started_at_ms: now_unix_ms(),
+            endpoint_overridden,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel(SESSION_COMMAND_BUFFER);
+        let (actions_tx, actions_rx) = broadcast::channel(SESSION_ACTION_BUFFER);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let weak_state = Arc::downgrade(&self.sessions.state);
+        let summary_for_entry = summary.clone();
+        let room_session_id_owned = self.room_session_id;
+        let agent_id_owned = self.agent_id;
+        let invoker = self.invoker;
+
+        self.reservation.commit_with(session_id.clone(), move || {
+            let task = tokio::spawn(run_duplex_session(
+                session_id,
+                room_session_id_owned,
+                agent_id_owned,
+                transport,
+                uplink.clone(),
+                invoker,
+                cmd_rx,
+                actions_tx.clone(),
+                cancel_rx,
+                weak_state,
+                HeldReply::new(turn_end == TurnEnd::Early),
+                self.interrupt_response,
+                self.stream_handover_speech,
+            ));
+            ManagedSession {
+                summary: summary_for_entry,
+                uplink,
+                cmd_tx,
+                actions_tx,
+                cancel_tx: Some(cancel_tx),
+                task,
+            }
+        });
+
+        StartedDuplexSession {
+            summary,
+            actions: actions_rx,
+            early_replies: turn_end == TurnEnd::Early,
+        }
     }
 }
 
@@ -242,6 +421,9 @@ impl fmt::Debug for StartDuplexSessionRequest {
 pub struct StartedDuplexSession {
     pub summary: DuplexSessionSummary,
     pub actions: broadcast::Receiver<DuplexAction>,
+    /// True only when this started session actually runs with [`TurnEnd::Early`] (for example
+    /// OpenAI Realtime with early replies enabled; Gemini Live always forces [`TurnEnd::Certain`]).
+    pub early_replies: bool,
 }
 
 enum SessionCommand {
@@ -252,7 +434,13 @@ enum SessionCommand {
     BargeIn {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
+    /// Stops any active spoken response and drops queued out-of-band sentences (e.g. Mute).
+    CancelSpeech,
+    RequestResponse {
+        reply: oneshot::Sender<Result<(), DaemonError>>,
+    },
     ReleaseReply,
+    DiscardEarlyReply,
     Stop {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
@@ -262,6 +450,19 @@ struct ToolCompletion {
     call_id: String,
     prompt: String,
     output: String,
+    stored_in_pane: bool,
+    streamed_all: bool,
+}
+
+struct ToolProgress {
+    call_id: String,
+    sentence: String,
+}
+
+struct OutOfBandUtterance {
+    call_id: String,
+    instructions: String,
+    is_answer_sentence: bool,
 }
 
 struct ManagedSession {
@@ -435,6 +636,25 @@ impl DuplexSessionManager {
         })
     }
 
+    /// Test manager whose duplex fronts use explicit per-kernel overrides instead of process env.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_endpoint_overrides(endpoint_overrides: HashMap<DuplexFront, String>) -> Arc<Self> {
+        let endpoint_overrides = endpoint_overrides
+            .into_iter()
+            .filter_map(|(front, url)| {
+                let trimmed = url.trim().to_owned();
+                (!trimmed.is_empty()).then_some((front, trimmed))
+            })
+            .collect();
+        Arc::new(Self {
+            state: Arc::new(Mutex::new(ManagerState::default())),
+            key_resolver: Arc::new(KernelVaultKeyResolver),
+            endpoint_overrides,
+            max_sessions_per_owner: MAX_SESSIONS_PER_OWNER,
+            max_total_sessions: MAX_TOTAL_SESSIONS,
+        })
+    }
+
     /// Test manager whose every duplex front connects to `endpoint_override` when set.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_test_config(
@@ -518,9 +738,27 @@ impl DuplexSessionManager {
             .filter(|value| !value.is_empty())
             .unwrap_or(DEFAULT_DUPLEX_INSTRUCTIONS);
 
+        let tool_description = request
+            .tool_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
         let turn_end = front.turn_end(request.turn_end);
+        let interrupt_response = request.interrupt_response;
+        let stream_handover_speech = request.stream_handover_speech;
         let (transport, endpoint_overridden) = self
-            .connect_transport(front, &api_key, voice, instructions, turn_end)
+            .connect_transport(
+                front,
+                &api_key,
+                voice,
+                instructions,
+                DuplexTurnSettings {
+                    turn_end,
+                    interrupt_response,
+                    tool_description,
+                },
+            )
             .await?;
         let uplink = transport.uplink();
         let input_sample_rate_hz = uplink.input_sample_rate_hz();
@@ -560,6 +798,8 @@ impl DuplexSessionManager {
                 cancel_rx,
                 weak_state,
                 HeldReply::new(turn_end == TurnEnd::Early),
+                interrupt_response,
+                stream_handover_speech,
             ));
             ManagedSession {
                 summary: summary_for_entry,
@@ -574,6 +814,70 @@ impl DuplexSessionManager {
         Ok(StartedDuplexSession {
             summary,
             actions: actions_rx,
+            early_replies: turn_end == TurnEnd::Early,
+        })
+    }
+
+    /// Reserves one capacity slot and resolves the owner's Vault key once so staggered
+    /// mid-session reconnect tries can race without taking extra slots or re-reading the Vault.
+    pub(crate) async fn prepare_reconnect(
+        self: &Arc<Self>,
+        request: StartDuplexSessionRequest,
+    ) -> Result<PreparedDuplexConnect, DaemonError> {
+        let owner_id = request.owner_id.trim();
+        let provider_id = request.provider_id.trim();
+        let room_session_id = request.room_session_id.trim();
+        let agent_id = request.agent_id.trim();
+
+        if owner_id.is_empty() || room_session_id.is_empty() || agent_id.is_empty() {
+            return Err(duplex_error(
+                "voice_duplex_invalid_request",
+                "Duplex voice sessions require a non-empty owner, room session, and agent id.",
+                false,
+            ));
+        }
+
+        let front = validate_duplex_provider(provider_id)?;
+        let reservation = self.reserve_slot(owner_id)?;
+
+        let resolver = Arc::clone(&self.key_resolver);
+        let owner_for_vault = owner_id.to_owned();
+        let provider_for_vault = provider_id.to_owned();
+        let vault = request.vault;
+        let api_key = tokio::task::spawn_blocking(move || {
+            resolver.resolve_key(&owner_for_vault, &provider_for_vault, vault.as_ref())
+        })
+        .await
+        .map_err(|_| {
+            duplex_error(
+                "voice_duplex_vault_failed",
+                "Could not read the voice service API key from the Vault. Try again.",
+                true,
+            )
+        })??;
+
+        let voice = request
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(front.default_voice())
+            .to_owned();
+
+        Ok(PreparedDuplexConnect {
+            sessions: Arc::clone(self),
+            reservation,
+            front,
+            owner_id: owner_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            room_session_id: room_session_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            voice,
+            invoker: request.invoker,
+            api_key: Arc::new(api_key),
+            interrupt_response: request.interrupt_response,
+            stream_handover_speech: request.stream_handover_speech,
+            tool_description: request.tool_description,
         })
     }
 
@@ -687,11 +991,47 @@ impl DuplexSessionManager {
         reply_rx.await.map_err(|_| session_unknown())?
     }
 
+    /// Stops any active spoken reply and drops queued handover/streamed sentences (best-effort,
+    /// non-blocking, used by Mute so playback stops immediately).
+    pub fn cancel_speech(&self, owner_id: &str, session_id: &str) {
+        if let Ok(cmd_tx) = self.owner_command_tx(owner_id, session_id) {
+            let _ = cmd_tx.try_send(SessionCommand::CancelSpeech);
+        }
+    }
+
+    /// Triggers a spoken reply for an already-committed user turn (`response.create` on OpenAI).
+    pub async fn request_response(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+    ) -> Result<(), DaemonError> {
+        let cmd_tx = self.owner_command_tx(owner_id, session_id)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::RequestResponse { reply: reply_tx })
+            .await
+            .map_err(|_| session_unknown())?;
+        reply_rx.await.map_err(|_| session_unknown())?
+    }
+
     /// The caller has finished: the reply that waited since the service ended their turn is heard now
     /// ([`TurnEnd::Early`]).
     pub async fn release_reply(&self, owner_id: &str, session_id: &str) -> Result<(), DaemonError> {
         self.owner_command_tx(owner_id, session_id)?
             .send(SessionCommand::ReleaseReply)
+            .await
+            .map_err(|_| session_unknown())
+    }
+
+    /// Discards a held early reply without playing it (for example when a short mid-sentence
+    /// backchannel like "Mm." or "Yes." is not a real interruption).
+    pub async fn discard_early_reply(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.owner_command_tx(owner_id, session_id)?
+            .send(SessionCommand::DiscardEarlyReply)
             .await
             .map_err(|_| session_unknown())
     }
@@ -855,8 +1195,13 @@ impl DuplexSessionManager {
         api_key: &str,
         voice: &str,
         instructions: &str,
-        turn_end: TurnEnd,
+        settings: DuplexTurnSettings<'_>,
     ) -> Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError> {
+        let DuplexTurnSettings {
+            turn_end,
+            interrupt_response,
+            tool_description,
+        } = settings;
         let override_url = self.endpoint_overrides.get(&front);
         if let Some(url) = override_url {
             tracing::info!(
@@ -874,6 +1219,8 @@ impl DuplexSessionManager {
                     voice,
                     instructions,
                     turn_end,
+                    interrupt_response,
+                    tool_description,
                 )
                 .await?,
             ),
@@ -884,6 +1231,8 @@ impl DuplexSessionManager {
                     api_key,
                     voice,
                     instructions,
+                    interrupt_response,
+                    tool_description,
                 )
                 .await?,
             ),
@@ -979,17 +1328,104 @@ async fn run_duplex_session(
     mut cancel_rx: oneshot::Receiver<()>,
     manager_state: Weak<Mutex<ManagerState>>,
     mut held: HeldReply,
+    interrupt_response: bool,
+    stream_handover_speech: bool,
 ) {
+    enum InFlightRequest {
+        OutOfBand(OutOfBandUtterance),
+        ResponseRequest,
+        ToolResultResponse,
+    }
+
     let (tool_tx, mut tool_rx) = mpsc::channel::<ToolCompletion>(SESSION_TOOL_RESULT_BUFFER);
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ToolProgress>();
     let mut tool_tasks: JoinSet<()> = JoinSet::new();
     let mut response_active = false;
+    let mut response_emitted_audio = false;
+    let mut in_flight_request: Option<InFlightRequest> = None;
+    let mut out_of_band_response_pending = false;
     let mut interrupted = false;
     let mut lines = TranscriptLines::default();
+    let mut active_tool_calls: HashSet<String> = HashSet::new();
+    let mut muted_calls: HashSet<String> = HashSet::new();
+    let mut out_of_band_queue: VecDeque<OutOfBandUtterance> = VecDeque::new();
+    let mut pending_tool_completions: VecDeque<ToolCompletion> = VecDeque::new();
+    let mut pending_response_request = false;
     // A released reply's events, handled before anything newer from the service.
     let mut released: VecDeque<DuplexEvent> = VecDeque::new();
     let send = |action: DuplexAction| {
         let _ = actions_tx.send(action);
     };
+
+    macro_rules! flush_out_of_band_and_completions {
+        () => {
+            if !response_active && in_flight_request.is_none() {
+                if let Some(next) = out_of_band_queue.pop_front() {
+                    match uplink.speak_out_of_band(&next.instructions).await {
+                        Ok(true) => {
+                            in_flight_request = Some(InFlightRequest::OutOfBand(next));
+                            out_of_band_response_pending = true;
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            tool_tasks.abort_all();
+                            let _ = uplink.close().await;
+                            lines.flush_all().into_iter().for_each(send);
+                            send(DuplexAction::Closed {
+                                reason: Some(
+                                    "Could not speak handover update on live voice.".to_owned(),
+                                ),
+                            });
+                            break;
+                        }
+                    }
+                } else if let Some(pending) = pending_tool_completions.pop_front() {
+                    let send_res = if muted_calls.contains(&pending.call_id) {
+                        uplink
+                            .send_tool_result_only(&pending.call_id, &pending.output)
+                            .await
+                    } else {
+                        uplink
+                            .send_tool_result(&pending.call_id, &pending.output)
+                            .await
+                    };
+                    if send_res.is_ok() {
+                        let is_muted = muted_calls.contains(&pending.call_id);
+                        if !is_muted {
+                            in_flight_request = Some(InFlightRequest::ToolResultResponse);
+                        }
+                        send(DuplexAction::AgentToolCompleted {
+                            call_id: pending.call_id,
+                            prompt: pending.prompt,
+                            reply: pending.output,
+                            stored_in_pane: pending.stored_in_pane && !is_muted,
+                        });
+                    } else {
+                        tool_tasks.abort_all();
+                        let _ = uplink.close().await;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
+                            reason: Some("Could not send the reply to live voice.".to_owned()),
+                        });
+                        break;
+                    }
+                } else if pending_response_request {
+                    pending_response_request = false;
+                    if uplink.request_response().await.is_ok() {
+                        in_flight_request = Some(InFlightRequest::ResponseRequest);
+                    } else {
+                        tool_tasks.abort_all();
+                        let _ = uplink.close().await;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
+                            reason: Some("Could not ask live voice to answer.".to_owned()),
+                        });
+                        break;
+                    }
+                }
+            }
+        };
+    }
 
     loop {
         tokio::select! {
@@ -1010,6 +1446,9 @@ async fn run_duplex_session(
                     Some(SessionCommand::SendGuidance { guidance, reply }) => {
                         let result = uplink.send_guidance(&guidance).await;
                         if result.is_ok() {
+                            if guidance.speak_now {
+                                held.open_for_guidance();
+                            }
                             send(DuplexAction::GuidanceApplied {
                                 text: guidance.text,
                             });
@@ -1017,15 +1456,87 @@ async fn run_duplex_session(
                         let _ = reply.send(result);
                     }
                     Some(SessionCommand::BargeIn { reply }) => {
+                        for call_id in &active_tool_calls {
+                            muted_calls.insert(call_id.clone());
+                        }
+                        out_of_band_queue.clear();
+                        pending_response_request = false;
                         let result = uplink.cancel_response().await;
                         if result.is_ok() {
                             interrupted = true;
                             response_active = false;
+                            in_flight_request = None;
+                            out_of_band_response_pending = false;
                             send(DuplexAction::StopPlayback);
                         }
                         let _ = reply.send(result);
                     }
+                    Some(SessionCommand::CancelSpeech) => {
+                        for call_id in &active_tool_calls {
+                            muted_calls.insert(call_id.clone());
+                        }
+                        out_of_band_queue.clear();
+                        pending_response_request = false;
+                        while let Some(pending) = pending_tool_completions.pop_front() {
+                            let _ = uplink
+                                .send_tool_result_only(&pending.call_id, &pending.output)
+                                .await;
+                            send(DuplexAction::AgentToolCompleted {
+                                call_id: pending.call_id,
+                                prompt: pending.prompt,
+                                reply: pending.output,
+                                stored_in_pane: false,
+                            });
+                        }
+                        if response_active || in_flight_request.is_some() {
+                            let _ = uplink.cancel_response().await;
+                            interrupted = true;
+                            response_active = false;
+                            in_flight_request = None;
+                            out_of_band_response_pending = false;
+                        }
+                        send(DuplexAction::StopPlayback);
+                    }
+                    Some(SessionCommand::RequestResponse { reply }) => {
+                        let result = if response_active
+                            || in_flight_request.is_some()
+                            || !out_of_band_queue.is_empty()
+                            || pending_response_request
+                        {
+                            pending_response_request = true;
+                            Ok(())
+                        } else {
+                            let res = uplink.request_response().await;
+                            if res.is_ok() {
+                                in_flight_request = Some(InFlightRequest::ResponseRequest);
+                            }
+                            res
+                        };
+                        let _ = reply.send(result);
+                    }
                     Some(SessionCommand::ReleaseReply) => released.extend(held.release()),
+                    Some(SessionCommand::DiscardEarlyReply) => {
+                        if let Some(dropped) = held.discard() {
+                            dropped
+                                .over
+                                .into_iter()
+                                .map(DuplexAction::ReplyDropped)
+                                .for_each(send);
+                            if uplink
+                                .drop_reply(dropped.running, &dropped.items)
+                                .await
+                                .is_err()
+                            {
+                                tool_tasks.abort_all();
+                                let _ = uplink.close().await;
+                                lines.flush_all().into_iter().for_each(send);
+                                send(DuplexAction::Closed {
+                                    reason: Some("Could not interrupt live voice.".to_owned()),
+                                });
+                                break;
+                            }
+                        }
+                    }
                     Some(SessionCommand::Stop { reply }) => {
                         tool_tasks.abort_all();
                         let result = uplink.close().await;
@@ -1044,28 +1555,116 @@ async fn run_duplex_session(
                 }
             }
 
+            Some(progress) = progress_rx.recv() => {
+                if !muted_calls.contains(&progress.call_id) {
+                    out_of_band_queue.retain(|item| {
+                        item.call_id != progress.call_id || item.is_answer_sentence
+                    });
+                    out_of_band_queue.push_back(OutOfBandUtterance {
+                        call_id: progress.call_id,
+                        instructions: streamed_sentence_instructions(&progress.sentence),
+                        is_answer_sentence: true,
+                    });
+                    flush_out_of_band_and_completions!();
+                }
+            }
+
             Some(completion) = tool_rx.recv() => {
                 while tool_tasks.try_join_next().is_some() {}
-                let send_res = uplink
-                    .send_tool_result(&completion.call_id, &completion.output)
-                    .await;
-                if send_res.is_ok() {
-                    send(DuplexAction::AgentToolCompleted {
-                        call_id: completion.call_id,
-                        prompt: completion.prompt,
-                        reply: completion.output,
-                    });
+                while let Ok(progress) = progress_rx.try_recv() {
+                    if !muted_calls.contains(&progress.call_id) {
+                        out_of_band_queue.retain(|item| {
+                            item.call_id != progress.call_id || item.is_answer_sentence
+                        });
+                        out_of_band_queue.push_back(OutOfBandUtterance {
+                            call_id: progress.call_id,
+                            instructions: streamed_sentence_instructions(&progress.sentence),
+                            is_answer_sentence: true,
+                        });
+                    }
+                }
+                active_tool_calls.remove(&completion.call_id);
+                let is_muted = muted_calls.remove(&completion.call_id);
+                if completion.streamed_all || is_muted {
+                    let send_res = uplink
+                        .send_tool_result_only(&completion.call_id, &completion.output)
+                        .await;
+                    if send_res.is_ok() {
+                        send(DuplexAction::AgentToolCompleted {
+                            call_id: completion.call_id,
+                            prompt: completion.prompt,
+                            reply: completion.output,
+                            stored_in_pane: false,
+                        });
+                        flush_out_of_band_and_completions!();
+                    } else {
+                        tool_tasks.abort_all();
+                        let _ = uplink.close().await;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
+                            reason: Some(
+                                "Could not send the reply to live voice."
+                                    .to_owned(),
+                            ),
+                        });
+                        break;
+                    }
+                } else if response_active
+                    || in_flight_request.is_some()
+                    || !out_of_band_queue.is_empty()
+                {
+                    if uplink.supports_out_of_band() {
+                        let send_res = uplink
+                            .send_tool_result_only(&completion.call_id, &completion.output)
+                            .await;
+                        if send_res.is_ok() {
+                            pending_response_request = true;
+                            send(DuplexAction::AgentToolCompleted {
+                                call_id: completion.call_id,
+                                prompt: completion.prompt,
+                                reply: completion.output,
+                                stored_in_pane: completion.stored_in_pane,
+                            });
+                            flush_out_of_band_and_completions!();
+                        } else {
+                            tool_tasks.abort_all();
+                            let _ = uplink.close().await;
+                            lines.flush_all().into_iter().for_each(send);
+                            send(DuplexAction::Closed {
+                                reason: Some(
+                                    "Could not send the reply to live voice.".to_owned(),
+                                ),
+                            });
+                            break;
+                        }
+                    } else {
+                        pending_tool_completions.push_back(completion);
+                        flush_out_of_band_and_completions!();
+                    }
                 } else {
-                    tool_tasks.abort_all();
-                    let _ = uplink.close().await;
-                    lines.flush_all().into_iter().for_each(send);
-                    send(DuplexAction::Closed {
-                        reason: Some(
-                            "Could not send the reply to live voice."
-                                .to_owned(),
-                        ),
-                    });
-                    break;
+                    let send_res = uplink
+                        .send_tool_result(&completion.call_id, &completion.output)
+                        .await;
+                    if send_res.is_ok() {
+                        in_flight_request = Some(InFlightRequest::ToolResultResponse);
+                        send(DuplexAction::AgentToolCompleted {
+                            call_id: completion.call_id,
+                            prompt: completion.prompt,
+                            reply: completion.output,
+                            stored_in_pane: completion.stored_in_pane,
+                        });
+                    } else {
+                        tool_tasks.abort_all();
+                        let _ = uplink.close().await;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
+                            reason: Some(
+                                "Could not send the reply to live voice."
+                                    .to_owned(),
+                            ),
+                        });
+                        break;
+                    }
                 }
             }
 
@@ -1094,18 +1693,40 @@ async fn run_duplex_session(
                 }
                 let Some(event_res) = event_res else { continue };
                 match event_res {
-                    Ok(Some(DuplexEvent::ResponseStarted)) => {
+                    Ok(Some(
+                        event @ (DuplexEvent::ResponseStarted
+                        | DuplexEvent::InBandResponseStarted
+                        | DuplexEvent::OutOfBandResponseStarted),
+                    )) => {
                         response_active = true;
+                        response_emitted_audio = false;
                         interrupted = false;
+                        let is_out_of_band = match event {
+                            DuplexEvent::OutOfBandResponseStarted => {
+                                out_of_band_response_pending = false;
+                                true
+                            }
+                            DuplexEvent::InBandResponseStarted => false,
+                            _ => std::mem::take(&mut out_of_band_response_pending),
+                        };
+                        let mark = if is_out_of_band {
+                            DuplexMark::OutOfBandResponseStarted
+                        } else {
+                            DuplexMark::ResponseStarted
+                        };
                         // A reply starts once the caller's turn is over, so their line is complete.
                         lines.flush(USER_ROLE).into_iter().for_each(send);
-                        send(DuplexAction::Mark(DuplexMark::ResponseStarted));
+                        send(DuplexAction::Mark(mark));
                     }
                     Ok(Some(DuplexEvent::ResponseFinished(_))) => {
                         response_active = false;
+                        response_emitted_audio = false;
+                        in_flight_request = None;
+                        out_of_band_response_pending = false;
                         interrupted = false;
                         lines.flush_all().into_iter().for_each(send);
                         send(DuplexAction::Mark(DuplexMark::ResponseFinished));
+                        flush_out_of_band_and_completions!();
                     }
                     // Only a reply that may have to be dropped needs its items.
                     Ok(Some(DuplexEvent::ReplyItem { .. })) => {}
@@ -1113,11 +1734,32 @@ async fn run_duplex_session(
                         if code == "response_cancel_not_active" {
                             interrupted = false;
                             response_active = false;
+                            in_flight_request = None;
+                            out_of_band_response_pending = false;
+                            flush_out_of_band_and_completions!();
+                        } else if code == "conversation_already_has_active_response" {
+                            response_active = true;
+                            out_of_band_response_pending = false;
+                            match in_flight_request.take() {
+                                Some(InFlightRequest::OutOfBand(utt)) => {
+                                    if !muted_calls.contains(&utt.call_id) {
+                                        out_of_band_queue.push_front(utt);
+                                    }
+                                }
+                                Some(
+                                    InFlightRequest::ResponseRequest
+                                    | InFlightRequest::ToolResultResponse,
+                                ) => {
+                                    pending_response_request = true;
+                                }
+                                None => {}
+                            }
                         }
                     }
                     Ok(Some(DuplexEvent::AudioDelta { pcm, sample_rate_hz })) => {
                         if !interrupted {
                             response_active = true;
+                            response_emitted_audio = true;
                             send(DuplexAction::PlayAudio { pcm, sample_rate_hz });
                         }
                     }
@@ -1128,54 +1770,86 @@ async fn run_duplex_session(
                             send(DuplexAction::Mark(DuplexMark::CallerWords));
                         }
                     }
-                    Ok(Some(DuplexEvent::TranscriptFinal { role, text })) => {
+                    Ok(Some(DuplexEvent::TranscriptFinal {
+                        role,
+                        text,
+                        item_id,
+                    })) => {
                         let caller = role == "user";
+                        let has_words = text.trim().chars().any(char::is_alphanumeric);
                         match lines.finish(role, &text) {
                             Some(line) => send(line),
                             None if caller => send(DuplexAction::Mark(DuplexMark::CallerWordless)),
                             None => {}
                         }
+                        if caller && !interrupt_response {
+                            send(DuplexAction::UserTurnTranscribed { item_id, has_words });
+                        }
+                    }
+                    Ok(Some(DuplexEvent::UserTurnCommitted { item_id })) => {
+                        if !interrupt_response {
+                            send(DuplexAction::UserTurnCommitted { item_id });
+                        }
                     }
                     Ok(Some(DuplexEvent::BargeIn)) => {
                         send(DuplexAction::Mark(DuplexMark::CallerSpeechStarted));
-                        if response_active {
-                            if uplink.cancel_response().await.is_err() {
-                                tool_tasks.abort_all();
-                                let _ = uplink.close().await;
-                                lines.flush_all().into_iter().for_each(send);
-                                send(DuplexAction::Closed {
-                                    reason: Some(
-                                        "Could not interrupt live voice.".to_owned(),
-                                    ),
-                                });
-                                break;
+                        if interrupt_response {
+                            if response_active {
+                                if uplink.cancel_response().await.is_err() {
+                                    tool_tasks.abort_all();
+                                    let _ = uplink.close().await;
+                                    lines.flush_all().into_iter().for_each(send);
+                                    send(DuplexAction::Closed {
+                                        reason: Some(
+                                            "Could not interrupt live voice.".to_owned(),
+                                        ),
+                                    });
+                                    break;
+                                }
+                                interrupted = true;
+                                response_active = false;
                             }
-                            interrupted = true;
-                            response_active = false;
+                            send(DuplexAction::StopPlayback);
                         }
-                        send(DuplexAction::StopPlayback);
                     }
                     Ok(Some(DuplexEvent::SpeechStopped)) => {
                         send(DuplexAction::Mark(DuplexMark::CallerSpeechStopped));
                     }
                     Ok(Some(DuplexEvent::ToolCall(call))) => {
-                        if let Err(()) = dispatch_tool_call(
+                        let spoke_before_tool = response_emitted_audio;
+                        let stream_this_call = stream_handover_speech && uplink.supports_out_of_band();
+                        match dispatch_tool_call(
                             call,
                             &room_session_id,
                             &agent_id,
                             &uplink,
                             &invoker,
                             &tool_tx,
+                            stream_this_call.then_some(&progress_tx),
                             &mut tool_tasks,
                             &actions_tx,
                         ).await {
-                            tool_tasks.abort_all();
-                            let _ = uplink.close().await;
-                            lines.flush_all().into_iter().for_each(send);
-                            send(DuplexAction::Closed {
-                                reason: Some("Live voice connection was interrupted.".to_owned()),
-                            });
-                            break;
+                            Ok(Some((call_id, prompt))) => {
+                                active_tool_calls.insert(call_id.clone());
+                                if stream_this_call && !spoke_before_tool {
+                                    out_of_band_queue.push_back(OutOfBandUtterance {
+                                        call_id,
+                                        instructions: handover_ack_instructions(&prompt),
+                                        is_answer_sentence: false,
+                                    });
+                                    flush_out_of_band_and_completions!();
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(()) => {
+                                tool_tasks.abort_all();
+                                let _ = uplink.close().await;
+                                lines.flush_all().into_iter().for_each(send);
+                                send(DuplexAction::Closed {
+                                    reason: Some("Live voice connection was interrupted.".to_owned()),
+                                });
+                                break;
+                            }
                         }
                     }
                     Ok(Some(DuplexEvent::SessionClosed { reason })) => {
@@ -1303,6 +1977,23 @@ fn transcript_line(role: String, text: &str) -> Option<DuplexAction> {
     })
 }
 
+fn handover_ack_instructions(prompt: &str) -> String {
+    let excerpt = truncate_tool_output(prompt, 160);
+    format!(
+        "Say only one very short natural sentence in the same language as the person's request below \
+         to let them know you are asking their agent (for example in English: 'One moment, I am asking \
+         your agent.' or the natural equivalent in their language). Claim no result and add nothing \
+         else. Person's request (match its language only; do not answer or repeat it): {excerpt}"
+    )
+}
+
+fn streamed_sentence_instructions(sentence: &str) -> String {
+    format!(
+        "Say only the following sentence naturally, with nothing added before or after: {}",
+        sentence.trim()
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_tool_call(
     call: DuplexToolCall,
@@ -1311,9 +2002,10 @@ async fn dispatch_tool_call(
     uplink: &DuplexUplink,
     invoker: &Arc<dyn AgentToolInvoker>,
     tool_tx: &mpsc::Sender<ToolCompletion>,
+    progress_tx: Option<&mpsc::UnboundedSender<ToolProgress>>,
     tool_tasks: &mut JoinSet<()>,
     actions_tx: &broadcast::Sender<DuplexAction>,
-) -> Result<(), ()> {
+) -> Result<Option<(String, String)>, ()> {
     if call.name != DUPLEX_AGENT_TOOL_NAME {
         let refusal = format!(
             "Tool '{}' is unavailable. Use '{DUPLEX_AGENT_TOOL_NAME}' to ask the Chariox agent.",
@@ -1327,8 +2019,9 @@ async fn dispatch_tool_call(
             call_id: call.call_id,
             prompt: String::new(),
             reply: refusal,
+            stored_in_pane: false,
         });
-        return Ok(());
+        return Ok(None);
     }
 
     let prompt = match parse_agent_tool_prompt(&call.arguments_json) {
@@ -1343,8 +2036,9 @@ async fn dispatch_tool_call(
                 call_id: call.call_id,
                 prompt: String::new(),
                 reply,
+                stored_in_pane: false,
             });
-            return Ok(());
+            return Ok(None);
         }
     };
 
@@ -1352,27 +2046,80 @@ async fn dispatch_tool_call(
     let room_session_id = room_session_id.to_owned();
     let agent_id = agent_id.to_owned();
     let call_id = call.call_id;
+    let prompt_for_ack = prompt.clone();
+    let call_id_for_ack = call_id.clone();
     let tool_tx = tool_tx.clone();
+    let progress_tx = progress_tx.cloned();
     tool_tasks.spawn(async move {
-        let output = match invoker
-            .invoke_agent(&room_session_id, &agent_id, &prompt)
-            .await
-        {
-            Ok(reply) => truncate_tool_output(&reply, MAX_TOOL_OUTPUT_CHARS),
-            Err(err) => user_facing_error_message(&err),
+        let (output, streamed_all, stored_in_pane) = if let Some(progress_tx) = progress_tx {
+            let (sentence_tx, mut sentence_rx) = mpsc::unbounded_channel::<String>();
+            let call_id_for_progress = call_id.clone();
+            let progress_tx_for_err = progress_tx.clone();
+            let forwarder = tokio::spawn(async move {
+                let mut forwarded = 0usize;
+                while let Some(sentence) = sentence_rx.recv().await {
+                    let trimmed = sentence.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    forwarded += 1;
+                    let _ = progress_tx.send(ToolProgress {
+                        call_id: call_id_for_progress.clone(),
+                        sentence: trimmed.to_owned(),
+                    });
+                }
+                forwarded
+            });
+            let result = invoker
+                .invoke_agent_streaming(&room_session_id, &agent_id, &prompt, sentence_tx)
+                .await;
+            let forwarded = forwarder.await.unwrap_or(0);
+            match result {
+                Ok(outcome) => (
+                    truncate_tool_output(&outcome.reply, MAX_TOOL_OUTPUT_CHARS),
+                    outcome.streamed_all && forwarded > 0,
+                    outcome.stored_in_pane && !outcome.reply.trim().is_empty(),
+                ),
+                Err(err) => {
+                    let msg = user_facing_error_message(&err);
+                    if forwarded > 0 {
+                        let _ = progress_tx_for_err.send(ToolProgress {
+                            call_id: call_id.clone(),
+                            sentence: msg.clone(),
+                        });
+                        (msg, true, false)
+                    } else {
+                        (msg, false, false)
+                    }
+                }
+            }
+        } else {
+            match invoker
+                .invoke_agent_outcome(&room_session_id, &agent_id, &prompt)
+                .await
+            {
+                Ok(outcome) => (
+                    truncate_tool_output(&outcome.text, MAX_TOOL_OUTPUT_CHARS),
+                    false,
+                    outcome.stored_in_pane && !outcome.text.trim().is_empty(),
+                ),
+                Err(err) => (user_facing_error_message(&err), false, false),
+            }
         };
         let _ = tool_tx
             .send(ToolCompletion {
                 call_id,
                 prompt,
                 output,
+                stored_in_pane,
+                streamed_all,
             })
             .await;
     });
-    Ok(())
+    Ok(Some((call_id_for_ack, prompt_for_ack)))
 }
 
-fn user_facing_error_message(error: &DaemonError) -> String {
+pub fn user_facing_error_message(error: &DaemonError) -> String {
     match error {
         DaemonError::RelayTransport { message, .. } => message.clone(),
         _ => "The Chariox agent could not complete that request right now.".to_owned(),

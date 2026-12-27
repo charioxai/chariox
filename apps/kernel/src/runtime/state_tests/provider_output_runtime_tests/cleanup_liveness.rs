@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[tokio::test]
@@ -514,7 +516,16 @@ async fn unexpected_owned_provider_exit_promotes_queued_prompt_once_on_replaceme
         .active_prompt_for_agent(agent.id())
         .expect("queued prompt should be active on the replacement run");
     assert_eq!(active_prompt.prompt(), "queued prompt\n");
-    assert_eq!(
+    assert_ne!(
+        runtime
+            .owned
+            .agent_store
+            .get_agent(agent.id())
+            .expect("replacement agent should remain available")
+            .state(),
+        crate::agent::AgentState::Error,
+    );
+    assert_ne!(
         runtime
             .owned
             .agent_store
@@ -522,6 +533,29 @@ async fn unexpected_owned_provider_exit_promotes_queued_prompt_once_on_replaceme
             .expect("replacement agent should remain available")
             .state(),
         crate::agent::AgentState::Working,
+        "promoted turn must not persist stored Working in agent_store",
+    );
+    let projected_list = crate::runtime::session_read_control::execute_list_sessions_request(
+        &runtime,
+        crate::local::ListSessionsRequest,
+    )
+    .await
+    .expect("ListSessions should succeed");
+    let crate::local::LocalDaemonResponse::SessionsListed { sessions } = projected_list else {
+        panic!("expected SessionsListed");
+    };
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|item| item.id() == session.id())
+            .expect("session should be listed")
+            .agents()
+            .iter()
+            .find(|item| item.id() == agent.id())
+            .expect("agent should be listed")
+            .state(),
+        crate::agent::AgentState::Working,
+        "ListSessions must project Working while the promoted turn runs",
     );
     let active_prompt_id = active_prompt.id().to_string();
     assert!(session_state
@@ -542,14 +576,36 @@ async fn unexpected_owned_provider_exit_promotes_queued_prompt_once_on_replaceme
         Some(active_prompt_id.as_str()),
         "MP-08/MP-10 stale provider failure must preserve the promoted turn",
     );
-    assert_eq!(
+    assert_ne!(
         runtime
             .owned
             .agent_store
             .get_agent(agent.id())
             .unwrap()
             .state(),
-        crate::agent::AgentState::Working
+        crate::agent::AgentState::Error
+    );
+    let after_late_list = crate::runtime::session_read_control::execute_list_sessions_request(
+        &runtime,
+        crate::local::ListSessionsRequest,
+    )
+    .await
+    .expect("ListSessions should succeed after late old-run failure");
+    let crate::local::LocalDaemonResponse::SessionsListed { sessions } = after_late_list else {
+        panic!("expected SessionsListed");
+    };
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|item| item.id() == session.id())
+            .expect("session should be listed")
+            .agents()
+            .iter()
+            .find(|item| item.id() == agent.id())
+            .expect("agent should be listed")
+            .state(),
+        crate::agent::AgentState::Working,
+        "promoted turn remains Working in ListSessions after ignored late old-run failure",
     );
 
     let repeated = runtime
@@ -672,6 +728,7 @@ async fn owned_end_session_clears_stale_prompt_runtime_state_for_already_ended_s
                 settlement_requested: true,
                 active_tools: Default::default(),
                 active_tool_started_at_ms: Default::default(),
+                active_tool_output: Default::default(),
                 active_background_tools: Default::default(),
             },
         );
@@ -1632,6 +1689,7 @@ async fn owned_destroy_agent_clears_stale_prompt_runtime_state_for_ended_provide
             settlement_requested: true,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         },
     );
@@ -3034,5 +3092,214 @@ async fn a_killed_provider_ends_its_turn_and_is_reaped() {
             .state(),
         crate::agent::AgentState::Working,
         "the agent of a killed provider is no longer working"
+    );
+}
+
+#[tokio::test]
+async fn row_2195_promoted_turn_completion_and_restart_clear_working_state() {
+    let worktree = crate::test_support::TestWorktree::new("row2195-restart-clear-working");
+    let config = crate::DaemonConfig::for_tests();
+    let mut app = crate::test_support::bootstrap_authenticated_app(config.clone())
+        .expect("daemon should boot");
+    let (session, focused_agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let unfocused_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_alias("unfocused-worker"),
+        )
+        .expect("second agent should spawn");
+    app.focus_agent(session.id(), focused_agent.id())
+        .expect("first agent should regain focus");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-row2195",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(focused_agent.id()),
+        )
+        .expect("provider should launch");
+    app.submit_prompt(
+        session.id(),
+        attachment.id(),
+        Some(focused_agent.id()),
+        "first prompt\n",
+        Vec::new(),
+    )
+    .expect("first prompt should start");
+    app.submit_prompt(
+        session.id(),
+        attachment.id(),
+        Some(focused_agent.id()),
+        "second prompt\n",
+        Vec::new(),
+    )
+    .expect("second prompt should queue");
+    let ended = app
+        .providers_mut()
+        .mark_run_ended_provider_only(session.id(), run.id())
+        .expect("provider run should end")
+        .into_run();
+    app.update_provider_run_projection(ended);
+
+    let session_id = session.id().to_string();
+    let focused_id = focused_agent.id().to_string();
+    let unfocused_id = unfocused_agent.id().to_string();
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let outcome = runtime
+        .settle_unexpected_provider_run_exit(
+            &session_id,
+            run.id(),
+            &focused_id,
+            crate::provider::ProviderRunTermination::process_exit(1, 43),
+        )
+        .await
+        .expect("unexpected exit should promote queued prompt");
+    assert!(outcome.started_next_prompt);
+
+    // Finish the promoted turn through real prompt completion and confirm neither
+    // agent_store nor ListSessions stays Working.
+    let replacement_run_id = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&session_id, &focused_id)
+        .expect("replacement provider run should exist")
+        .id()
+        .to_string();
+    runtime
+        .owned
+        .complete_local_prompt_without_advance_if_matches(
+            &session_id,
+            &focused_id,
+            Some(&replacement_run_id),
+            None,
+        )
+        .expect("promoted prompt should complete")
+        .expect("promoted prompt completion should settle");
+    assert_ne!(
+        runtime
+            .owned
+            .agent_store
+            .get_agent(&focused_id)
+            .unwrap()
+            .state(),
+        crate::agent::AgentState::Working,
+        "completed promoted turn must not leave Working in agent_store"
+    );
+    let crate::local::LocalDaemonResponse::SessionsListed { sessions } =
+        crate::runtime::session_read_control::execute_list_sessions_request(
+            &runtime,
+            crate::local::ListSessionsRequest,
+        )
+        .await
+        .expect("ListSessions should succeed")
+    else {
+        panic!("expected SessionsListed");
+    };
+    let listed_focused = sessions
+        .iter()
+        .find(|item| item.id() == session_id)
+        .unwrap()
+        .agents()
+        .iter()
+        .find(|item| item.id() == focused_id)
+        .unwrap();
+    assert_ne!(
+        listed_focused.state(),
+        crate::agent::AgentState::Working,
+        "ListSessions must not show Working after the promoted turn ends"
+    );
+    assert!(!listed_focused.is_processing());
+
+    // Simulate legacy durable state on disk where both agents were persisted as Working.
+    for id in [&focused_id, &unfocused_id] {
+        runtime
+            .owned
+            .agent_store
+            .set_agent_state(id, crate::agent::AgentState::Working)
+            .expect("legacy Working should set");
+        runtime
+            .owned
+            .agent_store
+            .set_agent_processing(id, true)
+            .expect("legacy processing should set");
+    }
+    app.lock()
+        .await
+        .save_durable_state_snapshot()
+        .expect("snapshot with legacy Working should persist");
+    drop(runtime);
+    drop(app);
+
+    // Restart from the persisted durable state and verify Working/processing are cleared.
+    let restarted =
+        crate::DaemonApp::bootstrap(config).expect("daemon should restart cleanly from snapshot");
+    let restored_focused = restarted
+        .agents()
+        .get_agent(&focused_id)
+        .expect("focused agent should restore");
+    let restored_unfocused = restarted
+        .agents()
+        .get_agent(&unfocused_id)
+        .expect("unfocused agent should restore");
+    assert_eq!(
+        restored_focused.state(),
+        crate::agent::AgentState::Focused,
+        "restart must restore focused agent to Focused, not stale Working"
+    );
+    assert!(!restored_focused.is_processing());
+    assert_eq!(
+        restored_unfocused.state(),
+        crate::agent::AgentState::Idle,
+        "restart must restore unfocused agent to Idle, not stale Working"
+    );
+    assert!(!restored_unfocused.is_processing());
+
+    let restarted = Arc::new(Mutex::new(restarted));
+    let restarted_runtime = owned_runtime_state(&restarted).await;
+    let crate::local::LocalDaemonResponse::SessionsListed { sessions } =
+        crate::runtime::session_read_control::projected_list_sessions_response(
+            &restarted_runtime,
+            &restarted_runtime.owned.session_projection,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        )
+        .await
+        .expect("ListSessions after restart should succeed")
+    else {
+        panic!("expected SessionsListed");
+    };
+    let room = sessions
+        .iter()
+        .find(|item| item.id() == session_id)
+        .expect("room should be listed after restart");
+    assert_eq!(
+        room.agents()
+            .iter()
+            .find(|item| item.id() == focused_id)
+            .unwrap()
+            .state(),
+        crate::agent::AgentState::Focused
+    );
+    assert_eq!(
+        room.agents()
+            .iter()
+            .find(|item| item.id() == unfocused_id)
+            .unwrap()
+            .state(),
+        crate::agent::AgentState::Idle
     );
 }

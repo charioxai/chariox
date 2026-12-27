@@ -1,76 +1,126 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { ActionButton } from "../../design-system/ActionButton.js"
-import { memo, useEffect, useRef, useState } from "react"
-import { pendingKernelRemovalsResource, type Navigator, type PendingKernelRemoval } from "@chariox/terminal-domain"
-import { kernelUndoUntilText } from "../../ui/kernel-removal-copy.js"
-import { ActionControl } from "../action-control.js"
+import { memo, useEffect, useRef, useState, type RefObject } from "react"
+import { createPortal } from "react-dom"
+import { deleteUndoMs, pendingKernelRemovalsResource, type Navigator, type PendingKernelRemoval } from "@chariox/terminal-domain"
 import { useKeyedAction } from "../data/use-action.js"
 import { useResource } from "../data/use-resource.js"
-import { Overlay } from "../overlay.js"
-import { useCompact } from "../use-compact.js"
-import { attachMachinePending, failMachineEnvelope, mergeMachineDetail, useMachineCommands } from "./machine-commands.js"
+import { FloatingUndoToast } from "../floating-undo-toast.js"
 
-/** Row 500: kernels removed from the Machines window wait here for their Undo (the same 24 hours and the same list as Settings > Machines & kernels). */
-export const RemovedKernels = memo(function RemovedKernels({navigator, notify}: {readonly navigator: Navigator; readonly notify: (message: string) => void}) {
-  const {watchKernelRemovals, undoKernelRemoval} = navigator
-  const compact = useCompact()
-  const rootRef = useRef<HTMLDivElement>(null)
-  const [open, setOpen] = useState(false)
-  useEffect(() => watchKernelRemovals?.call(navigator), [navigator, watchKernelRemovals])
+/**
+ * Row 2388: shows a brief floating Undo toast (the same FloatingUndoToast used for agent deletes) when a machine is
+ * removed while Machines is open. Disappears after deleteUndoMs or when Machines closes, keeping the list height intact;
+ * the 24-hour recovery list lives in Settings > Machines & kernels and remains reachable via `kernel.undo_remove`.
+ */
+export const RemovedKernels = memo(function RemovedKernels({
+  navigator,
+  notify,
+  active = true,
+  containerRef,
+  undoWindowMs = deleteUndoMs,
+}: {
+  readonly navigator: Navigator
+  readonly notify: (message: string) => void
+  readonly active?: boolean
+  readonly containerRef?: RefObject<HTMLElement | null>
+  readonly undoWindowMs?: number
+}) {
+  const { watchKernelRemovals, listPendingKernelRemovals, undoKernelRemoval } = navigator
+  const knownIds = useRef<Set<string> | null>(null)
+  const awaitingBaseline = useRef(Boolean(listPendingKernelRemovals))
+  const [toastEntry, setToastEntry] = useState<PendingKernelRemoval | null>(null)
+  const [held, setHeld] = useState(false)
+
+  useEffect(() => (active ? watchKernelRemovals?.call(navigator) : undefined), [active, navigator, watchKernelRemovals])
   const removed = useResource(pendingKernelRemovalsResource, null, undefined)
-  const count = removed.state === "data" ? removed.data.length : 0
-  useEffect(() => { if (count < 2 && open) setOpen(false) }, [count, open])
+
+  // Seed knownIds from a fresh read each time Machines becomes active so stale DataStore entries from an earlier open
+  // never trigger a false toast when the server's 24-hour removal list arrives.
+  useEffect(() => {
+    if (!active) {
+      knownIds.current = null
+      awaitingBaseline.current = Boolean(listPendingKernelRemovals)
+      setHeld(false)
+      setToastEntry(null)
+      return
+    }
+    if (!listPendingKernelRemovals) {
+      awaitingBaseline.current = false
+      return
+    }
+    let cancelled = false
+    knownIds.current = null
+    awaitingBaseline.current = true
+    void listPendingKernelRemovals.call(navigator).then(
+      entries => {
+        if (cancelled) return
+        knownIds.current = new Set(entries.map(entry => entry.targetId))
+        awaitingBaseline.current = false
+      },
+      () => {
+        if (cancelled) return
+        awaitingBaseline.current = false
+      },
+    )
+    return () => { cancelled = true }
+  }, [active, navigator, listPendingKernelRemovals])
+
+  useEffect(() => {
+    if (!active || awaitingBaseline.current || removed.state !== "data") return
+    const currentIds = new Set(removed.data.map(entry => entry.targetId))
+    if (knownIds.current === null) {
+      knownIds.current = currentIds
+      return
+    }
+    const added = removed.data.filter(entry => !knownIds.current!.has(entry.targetId))
+    knownIds.current = currentIds
+    if (added.length > 0) {
+      setHeld(false)
+      setToastEntry(added.at(-1)!)
+    } else {
+      setToastEntry(current => (current && !currentIds.has(current.targetId) ? null : current))
+    }
+  }, [removed, active])
+
+  useEffect(() => {
+    if (!toastEntry || held) return
+    const timer = setTimeout(() => { setToastEntry(null) }, undoWindowMs)
+    return () => clearTimeout(timer)
+  }, [toastEntry, held, undoWindowMs])
+
   const undo = useKeyedAction("kernel.undo-remove", (entry: PendingKernelRemoval) => entry.targetId, async entry => {
     try { await undoKernelRemoval!.call(navigator, entry) }
     catch (error) { notify(`Could not undo removal of ${entry.kernelName}. Try again.`); throw error }
   })
-  useMachineCommands(rootRef, envelope => {
-    if (envelope.command.kind !== "undoKernelRemoval") return
-    if (!undoKernelRemoval || removed.state !== "data" || removed.data.length === 0) {
-      return failMachineEnvelope(envelope, "no_removed_kernel", "No recently removed kernels are waiting for Undo.")
-    }
-    const wanted = envelope.command.machine
-    const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase()
-    const matches = wanted === undefined
-      ? removed.data
-      : (() => {
-          const byId = removed.data.filter(entry => entry.targetId === wanted)
-          return byId.length > 0 ? byId : removed.data.filter(entry => same(entry.kernelName, wanted))
-        })()
-    if (matches.length === 0) return failMachineEnvelope(envelope, "kernel_not_found", `No removed kernel "${wanted}".`)
-    if (matches.length > 1) return failMachineEnvelope(envelope, "ambiguous_kernel", `Several removed kernels can be restored: ${matches.map(entry => `"${entry.kernelName}"`).join(", ")}. Name one.`)
-    const target = matches[0]!
-    envelope.handled = true
-    mergeMachineDetail(envelope, { undone: target.kernelName, target_id: target.targetId })
-    attachMachinePending(envelope, undo.run(target).then(() => undefined))
-  })
-  if (!undoKernelRemoval || removed.state !== "data" || removed.data.length === 0) return null
-  if (removed.data.length === 1) {
-    const entry = removed.data[0]!
-    return <div ref={rootRef} className="machines-removed" data-removed-kernels role="status">
-      <div className="machines-removed-row" data-removed-kernel={entry.targetId}>
-        <span className="machines-removed-label"><span>Removed {entry.kernelName}</span><small>{kernelUndoUntilText(entry.undoUntil)}</small></span>
-        <ActionControl action="kernel.undo_remove"><ActionButton kind="secondary" aria-label={`Undo Remove ${entry.kernelName}`} onClick={() => { void undo.run(entry) }}>Undo</ActionButton></ActionControl>
-      </div>
-    </div>
-  }
-  return <div ref={rootRef} className="machines-removed" data-removed-kernels role="status">
-    <div className="machines-removed-row machines-removed-summary" data-removed-kernels-summary>
-      <span>{removed.data.length} machines removed</span>
-      <ActionButton kind="secondary" data-action="show-removed-kernels" aria-expanded={open} onClick={() => setOpen(true)}>Show</ActionButton>
-    </div>
-    {open && (
-      <Overlay label="Removed machines" className="app-popup machines-removed-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setOpen(false)}>
-        <div className="app-popup-body">
-          <div className="machines-removed-list">
-            {removed.data.map((entry, index) => <div key={entry.targetId} className="machines-removed-row" data-removed-kernel={entry.targetId}>
-              <span className="machines-removed-label"><span>{entry.kernelName}</span><small>{kernelUndoUntilText(entry.undoUntil)}</small></span>
-              <ActionControl action="kernel.undo_remove"><ActionButton kind="secondary" data-autofocus={index === 0 ? "" : undefined} aria-label={`Undo Remove ${entry.kernelName}`} onClick={() => { void undo.run(entry) }}>Undo</ActionButton></ActionControl>
-            </div>)}
-          </div>
-        </div>
-      </Overlay>
-    )}
-  </div>
+
+  if (!undoKernelRemoval || !active || !toastEntry) return null
+  const host = containerRef?.current?.closest<HTMLElement>(".terminal-os")
+    ?? containerRef?.current?.ownerDocument.body
+    ?? (typeof document !== "undefined" ? (document.querySelector<HTMLElement>(".terminal-os") ?? document.body) : null)
+  if (!host) return null
+
+  return createPortal(
+    <FloatingUndoToast
+      host={host}
+      toastKey={`${toastEntry.targetId}:${toastEntry.removedAt}`}
+      undoId={toastEntry.targetId}
+      message={`Removed ${toastEntry.kernelName}`}
+      action="kernel.undo_remove"
+      buttonAction="undo-remove-kernel"
+      buttonAriaLabel={`Undo Remove ${toastEntry.kernelName}`}
+      onPointerEnter={() => setHeld(true)}
+      onPointerLeave={() => setHeld(false)}
+      onFocus={() => setHeld(true)}
+      onBlur={event => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setHeld(false)
+      }}
+      onUndo={() => {
+        const entry = toastEntry
+        setHeld(false)
+        setToastEntry(null)
+        void undo.run(entry)
+      }}
+    />,
+    host,
+  )
 })

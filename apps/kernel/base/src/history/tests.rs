@@ -1,4 +1,5 @@
 mod legacy_import;
+mod v012_rollback;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
@@ -1354,7 +1355,7 @@ fn operational_history_store_appends_and_loads_events_idempotently() {
 }
 
 #[test]
-fn operational_history_amortizes_size_budget_checks_for_small_appends() {
+fn operational_history_amortizes_wal_checks_for_small_appends() {
     let path = std::env::temp_dir().join(format!(
         "chariox-operational-history-amortized-{}-{}.db",
         std::process::id(),
@@ -1364,12 +1365,8 @@ fn operational_history_amortizes_size_budget_checks_for_small_appends() {
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
 
-    let store = OperationalHistoryStore::open_with_read_delay_and_max_size(
-        path.clone(),
-        0,
-        16 * 1024 * 1024,
-    )
-    .expect("operational history store should open");
+    let store =
+        OperationalHistoryStore::open(path.clone()).expect("operational history store should open");
     let entry = SessionHistoryEntry::provider_output(
         "session-amortized",
         "provider-run-amortized",
@@ -1381,20 +1378,15 @@ fn operational_history_amortizes_size_budget_checks_for_small_appends() {
     let event = HistoryEvent::transcript(1, &entry, HistoryEventTurnContext::default());
     store.append(&event).expect("event should append");
     assert!(
-        store
-            .appended_bytes_since_size_check
-            .load(Ordering::Acquire)
-            > 0,
-        "small appends should defer retention work until the byte threshold is reached"
+        store.appended_bytes_since_wal_check.load(Ordering::Acquire) > 0,
+        "small appends should defer the WAL check until the byte threshold is reached"
     );
 
     store
-        .enforce_size_budget()
-        .expect("explicit retention check should succeed");
+        .checkpoint_large_wal()
+        .expect("explicit WAL check should succeed");
     assert_eq!(
-        store
-            .appended_bytes_since_size_check
-            .load(Ordering::Acquire),
+        store.appended_bytes_since_wal_check.load(Ordering::Acquire),
         0
     );
 
@@ -1449,58 +1441,6 @@ fn operational_history_writer_groups_concurrent_acknowledged_appends() {
     );
 
     drop(store);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("db-wal"));
-    let _ = std::fs::remove_file(path.with_extension("db-shm"));
-}
-
-#[test]
-fn operational_history_enforces_size_budget_for_temp_stores() {
-    let path = std::env::temp_dir().join(format!(
-        "chariox-operational-history-cap-{}-{}.db",
-        std::process::id(),
-        super::unix_epoch_ms()
-    ));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("db-wal"));
-    let _ = std::fs::remove_file(path.with_extension("db-shm"));
-
-    let max_size_bytes = 1024 * 1024;
-    let store =
-        OperationalHistoryStore::open_with_read_delay_and_max_size(path.clone(), 0, max_size_bytes)
-            .expect("operational history store should open");
-    for index in 0..80 {
-        let entry = SessionHistoryEntry::provider_output(
-            "session-cap",
-            "provider-run-cap",
-            Some("agent-cap"),
-            TerminalOutputKind::ProviderOutput,
-            Some(format!("chunk-{index}")),
-            "x".repeat(64 * 1024),
-        );
-        let event = HistoryEvent::transcript(index + 1, &entry, HistoryEventTurnContext::default());
-        store.append(&event).expect("event should append");
-    }
-
-    let size = std::fs::metadata(&path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0)
-        + std::fs::metadata(path.with_extension("db-wal"))
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
-    assert!(
-        size <= max_size_bytes,
-        "operational history should stay under the configured hard cap: {size}"
-    );
-    assert!(
-        store
-            .load_session_events("session-cap", None)
-            .expect("events should load")
-            .len()
-            < 80,
-        "oldest events should be pruned once the size cap is exceeded"
-    );
-
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
@@ -1646,4 +1586,158 @@ fn delivered_pdf_attachment_history_keeps_its_size() {
         value.pointer("/attachments/0/contents_base64").is_none(),
         "history should not retain the PDF body"
     );
+}
+
+#[test]
+fn test_clock_pins_history_timestamps_and_restores_on_drop() {
+    const START_MS: u64 = 1_700_000_000_000;
+    const OUTPUT_MS: u64 = 1_700_000_004_000;
+    const NESTED_MS: u64 = 1_700_000_007_000;
+
+    let clock = crate::session::test_clock::pin(START_MS);
+    let prompt = SessionHistoryEntry::user_prompt("session", "client", "agent", "hello");
+    assert_eq!(prompt.timestamp_ms, START_MS);
+
+    clock.set(OUTPUT_MS);
+    let output = SessionHistoryEntry::provider_output(
+        "session",
+        "run-1",
+        Some("agent"),
+        TerminalOutputKind::ProviderOutput,
+        None,
+        "world",
+    );
+    assert_eq!(output.timestamp_ms, OUTPUT_MS);
+
+    {
+        let _nested = crate::session::test_clock::pin(NESTED_MS);
+        assert_eq!(super::unix_epoch_ms(), NESTED_MS);
+    }
+    assert_eq!(super::unix_epoch_ms(), OUTPUT_MS);
+
+    drop(clock);
+    assert!(super::unix_epoch_ms() > NESTED_MS);
+}
+
+#[test]
+fn append_prompt_settlement_for_workflow_follow_up_also_settles_source_prompt() {
+    let dir = crate::test_support::TestTempDir::new("workflow-follow-up-settlement");
+    let store = OperationalHistoryStore::open(dir.join("history.db")).expect("history should open");
+    let follow_up_id = format!(
+        "{}prompt-42",
+        crate::session::WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX
+    );
+
+    let write = store
+        .append_prompt_settlement(
+            false,
+            "session-1",
+            "agent-1",
+            &follow_up_id,
+            Some("run-1"),
+            12_345,
+            "completed",
+            None,
+        )
+        .expect("follow-up settlement should append");
+    assert_eq!(write, super::PromptSettlementWrite::Written);
+
+    let follow_up = store
+        .prompt_ending("session-1", "agent-1", &follow_up_id)
+        .expect("follow-up ending should load")
+        .expect("follow-up prompt must be settled");
+    let source = store
+        .prompt_ending("session-1", "agent-1", "prompt-42")
+        .expect("source ending should load")
+        .expect("source workflow prompt must also be settled");
+    assert_eq!(follow_up.ended_at_ms, 12_345);
+    assert_eq!(source.ended_at_ms, 12_345);
+    assert_eq!(source.status, follow_up.status);
+    assert_eq!(source.outcome, follow_up.outcome);
+    let source_event = store
+        .load_prompt_settlement_event("session-1", "agent-1", "prompt-42")
+        .expect("source settlement event should load")
+        .expect("source settlement event must exist");
+    let follow_up_event = store
+        .load_prompt_settlement_event("session-1", "agent-1", &follow_up_id)
+        .expect("follow-up settlement event should load")
+        .expect("follow-up settlement event must exist");
+    assert!(
+        source_event.sequence < follow_up_event.sequence,
+        "follow-up settlement must keep the higher sequence ({} < {})",
+        source_event.sequence,
+        follow_up_event.sequence
+    );
+
+    // Bare prefix with no source prompt id must not synthesize an empty prompt id settlement.
+    store
+        .append_prompt_settlement(
+            false,
+            "session-1",
+            "agent-1",
+            crate::session::WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX,
+            Some("run-1"),
+            12_346,
+            "completed",
+            None,
+        )
+        .expect("bare prefix settlement should append");
+    assert!(
+        store
+            .load_prompt_settlement_event("session-1", "agent-1", "")
+            .expect("empty prompt settlement query should succeed")
+            .is_none(),
+        "empty source prompt id must not be recorded"
+    );
+}
+
+#[test]
+fn row2615_operational_history_keeps_event_one_after_growth_and_reopen() {
+    let config = DaemonConfig::for_tests();
+    let path = config.operational_history_path();
+    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+    for sequence in 1..=24 {
+        let entry = SessionHistoryEntry::user_prompt(
+            "room",
+            "attachment",
+            "agent",
+            format!("message {sequence} {}", "x".repeat(64 * 1024)),
+        );
+        store
+            .append(&HistoryEvent::transcript(
+                sequence,
+                &entry,
+                HistoryEventTurnContext::default(),
+            ))
+            .unwrap();
+    }
+    drop(store);
+    let reopened = OperationalHistoryStore::open(path).unwrap();
+    let events = reopened.load_session_events("room", None).unwrap();
+    assert_eq!(events.first().map(|event| event.sequence), Some(1));
+    assert_eq!(events.len(), 24);
+}
+
+#[test]
+fn row2615_room_history_keeps_first_message_after_growth_and_reopen() {
+    let config = DaemonConfig::for_tests();
+    let mut sessions = SessionService::new(&config);
+    let session = sessions
+        .create_session(CreateSessionRequest::new("workspace", "worktree"))
+        .unwrap();
+    let store = SessionHistoryStore::new(config.session_history_root()).unwrap();
+    for sequence in 1..=24 {
+        let entry = SessionHistoryEntry::user_prompt(
+            session.id(),
+            "attachment",
+            "agent",
+            format!("message {sequence} {}", "x".repeat(64 * 1024)),
+        );
+        store.append(&session, &entry).unwrap();
+    }
+    drop(store);
+    let reopened = SessionHistoryStore::new(config.session_history_root()).unwrap();
+    let entries = reopened.load(&session).unwrap();
+    assert!(entries.first().unwrap().text.starts_with("message 1 "));
+    assert_eq!(entries.len(), 24);
 }

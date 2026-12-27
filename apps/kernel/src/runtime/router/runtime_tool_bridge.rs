@@ -182,6 +182,11 @@ impl CommandRouter {
                 })?;
                 return self.dispatch_action_card(run, arguments).await;
             }
+            if crate::transport::runtime_tools::cloud_account::is_tool_name(tool_name) {
+                return self
+                    .dispatch_cloud_account_tool(auth_token, arguments)
+                    .await;
+            }
             // Validate before leased forwarding. The home kernel still checks the live reach.
             let (tool_name, arguments) = match tool_name {
                 crate::transport::runtime_tools::wifi::NAME
@@ -256,7 +261,9 @@ impl CommandRouter {
         arguments: serde_json::Value,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
         let reach = self.runtime_state.reach_caller_for_run(run_id)?;
-        let request = parse_kernel_request(&arguments)?;
+        let mut request = parse_kernel_request(&arguments)?;
+        let paging = super::kernel_request_paging::parse_kernel_paging(&arguments)?;
+        super::kernel_request_paging::validate_and_apply_request_paging(&mut request, &paging)?;
         let target = parse_kernel_target(&arguments)?;
         self.hold_owner_agent_request(&reach, &request).await?;
         let response = match target {
@@ -292,12 +299,15 @@ impl CommandRouter {
                         })?,
                 }
             }
-            None => self.dispatch_as_owner_agent(&reach, request).await?,
+            None => {
+                self.dispatch_as_owner_agent(&reach, request.clone())
+                    .await?
+            }
         };
-        Ok(crate::transport::runtime_tools::RuntimeToolResult {
-            ok: true,
-            payload: response,
-        })
+        let payload = super::kernel_request_paging::shape_kernel_request_response(
+            &request, response, &paging,
+        )?;
+        Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
     }
 
     /// The request on every kernel the owner's agent named, this one included; each answer is
@@ -398,8 +408,10 @@ impl CommandRouter {
     async fn dispatch_sudo_request(
         &self,
         turn: crate::local::KernelSudoTurn,
-        request: crate::local::LocalDaemonRequest,
+        mut request: crate::local::LocalDaemonRequest,
+        paging: super::kernel_request_paging::KernelRequestPaging,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
+        super::kernel_request_paging::validate_and_apply_request_paging(&mut request, &paging)?;
         self.runtime_state
             .authorize_sudo_request(&turn.entry_id, &request)?;
         let mut command = crate::runtime::command::KernelCommand::from_local_request(
@@ -420,13 +432,16 @@ impl CommandRouter {
         {
             command.caller.metaagent_id = Some(turn.agent_id.clone());
         }
-        let response = Box::pin(self.dispatch(command, request)).await?;
-        Ok(crate::transport::runtime_tools::RuntimeToolResult {
-            ok: true,
-            payload: serde_json::to_value(response).map_err(|_| {
-                crate::runtime::kernel_access::error("kernel response serialization failed")
-            })?,
-        })
+        let response = Box::pin(self.dispatch(command, request.clone())).await?;
+        let raw_payload = serde_json::to_value(response).map_err(|_| {
+            crate::runtime::kernel_access::error("kernel response serialization failed")
+        })?;
+        let payload = super::kernel_request_paging::shape_kernel_request_response(
+            &request,
+            raw_payload,
+            &paging,
+        )?;
+        Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
     }
 
     pub(crate) fn runtime_tool_specs_for_auth_token(
@@ -610,7 +625,8 @@ impl CommandRouter {
             }
             let turn = self.runtime_state.sudo_for_leased_context(context)?;
             let request = parse_kernel_request(&arguments)?;
-            return self.dispatch_sudo_request(turn, request).await;
+            let paging = super::kernel_request_paging::parse_kernel_paging(&arguments)?;
+            return self.dispatch_sudo_request(turn, request, paging).await;
         }
         let run = crate::provider::projected_leased_provider_run_id(
             &context.leased_agent_id,
@@ -751,10 +767,17 @@ impl CommandRouter {
 fn parse_kernel_request(
     arguments: &serde_json::Value,
 ) -> Result<crate::local::LocalDaemonRequest, DaemonError> {
-    serde_json::from_value(arguments.get("request").cloned().ok_or_else(|| {
-        crate::runtime::kernel_access::error("kernel_request needs request")
-    })?)
-    .map_err(|error| {
+    let mut request = arguments
+        .get("request")
+        .cloned()
+        .ok_or_else(|| crate::runtime::kernel_access::error("kernel_request needs request"))?;
+    // The tool may express no arguments as an empty object. Keep the daemon's unit shape.
+    if let Some(args) = request.get_mut("ListRemoteMachines") {
+        if args.as_object().is_some_and(|fields| fields.is_empty()) {
+            *args = serde_json::Value::Null;
+        }
+    }
+    serde_json::from_value(request).map_err(|error| {
         crate::runtime::kernel_access::error(format!(
             "invalid kernel request ({}): use externally tagged JSON in request, for example {{\"AliasSession\":{{\"session_id\":\"SESSION_ID\",\"alias\":\"new-name\"}}}}; do not use method/params or type fields",
             request_shape_problem(&error)
@@ -834,6 +857,24 @@ fn parse_kernel_target(
 #[cfg(test)]
 mod tests {
     use super::parse_kernel_request;
+
+    #[test]
+    fn row_2417_list_remote_machines_accepts_empty_arguments_and_rejects_fields() {
+        for args in [serde_json::json!({}), serde_json::Value::Null] {
+            let request = parse_kernel_request(&serde_json::json!({
+                "request": {"ListRemoteMachines": args}
+            }))
+            .expect("list machines takes no arguments");
+            assert_eq!(
+                serde_json::to_value(request).unwrap(),
+                serde_json::json!({"ListRemoteMachines":null})
+            );
+        }
+        assert!(parse_kernel_request(&serde_json::json!({
+            "request": {"ListRemoteMachines": {"typo":1}}
+        }))
+        .is_err());
+    }
 
     #[test]
     fn a_misshapen_kernel_request_says_what_is_wrong_with_it() {

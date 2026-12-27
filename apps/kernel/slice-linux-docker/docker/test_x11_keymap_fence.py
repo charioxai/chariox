@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """MP-08/MP-10/MP-11: client and row scoped native keymap acknowledgements."""
 import importlib.util
 from pathlib import Path
@@ -153,6 +155,40 @@ class Replies(unittest.TestCase):
         self.assertFalse(fence.keymap_contains(xkb({8:[0]}),'<',(False,0,0),8,0))
         self.assertFalse(fence.keymap_contains(xkb({8:[0x01004e16]}),'<',(False,0,0),True,0x01004e16))
         self.assertFalse(fence.keymap_contains('not-bytes','<',(False,0,0),8,0x01004e16))
+
+    def test_row_2315_bundled_python_xlib_loads_res_over_ubuntu_22_04_xlib_0_29_standin(self):
+        import subprocess, sys, tempfile
+        docker = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            old_site = Path(tmp) / 'site'
+            for rel in ['Xlib/__init__.py', 'Xlib/X.py', 'Xlib/display.py', 'Xlib/threaded.py',
+                        'Xlib/protocol/__init__.py', 'Xlib/protocol/event.py',
+                        'Xlib/ext/__init__.py', 'Xlib/ext/record.py', 'Xlib/ext/xtest.py']:
+                p = old_site / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('', encoding='utf-8')
+            # Confirm the stand-in lacks Xlib.ext.res (Ubuntu 22.04 / Debian 11 python3-xlib 0.29).
+            before = subprocess.run(
+                [sys.executable, '-I', '-S', '-B', '-c',
+                 'import sys; sys.path.insert(0, sys.argv[1]); from Xlib.ext import res',
+                 str(old_site)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(before.returncode, 0)
+            # Loading x11-keymap-fence.py prepends the private python-xlib.zip and imports Xlib.ext.res.
+            after = subprocess.run(
+                [sys.executable, '-I', '-S', '-B', '-c',
+                 'import importlib.util, sys; from pathlib import Path\n'
+                 'sys.path.insert(0, sys.argv[1])\n'
+                 'spec = importlib.util.spec_from_file_location("kf", Path(sys.argv[2]) / "x11-keymap-fence.py")\n'
+                 'mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n'
+                 'import Xlib, Xlib.ext.res\n'
+                 'assert "python-xlib.zip" in Xlib.__file__, Xlib.__file__\n'
+                 'assert mod.res.LocalClientPIDMask == 2\n',
+                 str(old_site), str(docker)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(after.returncode, 0, after.stderr)
 
 
 if __name__=='__main__':unittest.main()

@@ -230,7 +230,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
                   services.refreshUsageKernel?.(kernel.id)
                 }
               : undefined
-        return <AccountMenu trigger={menu.trigger} name={menu.account.identity.label} chosen={menu.account.chosen} usable={menu.account.authState === "authenticated" || menu.account.authState === "unknown"} alert={alert} alertUnit={alertUnit} copyTargets={copyTargets} onChoose={choice => choose(menu.account, choice)} onCopyTo={targetId => { const account = menu.account; setMenu(null); void copyAccountTo(account, targetId) }} onClose={() => setMenu(null)}
+        return <AccountMenu trigger={menu.trigger} name={menu.account.identity.label} chosen={menu.account.chosen} usable={menu.account.authState === "authenticated" || (menu.account.chosen && menu.account.authState === "unknown")} alert={alert} alertUnit={alertUnit} copyTargets={copyTargets} onChoose={choice => choose(menu.account, choice)} onCopyTo={targetId => { const account = menu.account; setMenu(null); void copyAccountTo(account, targetId) }} onClose={() => setMenu(null)}
           onSetAlert={saveAccountAlert}
           onRename={label => { const account = menu.account; setMenu(null); void model.rename(account.identity, label).catch(error => reportUiError("accounts.rename", error)) }} />
       })() : null}
@@ -273,7 +273,7 @@ const AccountRow = memo(function AccountRow({ account, connected, summary, fresh
   const usageReading = accountUsageReadingView(summary, freshness, now)
   const alertLine = usageAlertLabel(alert)
   const topAgents = accountTopAgentsView(summary)
-  const needsSignIn = account.authState === "not_configured" || account.authState === "expired" || account.authState === "error"
+  const needsSignIn = account.authState !== "authenticated"
   return (
     <div className="nav-row-action settings-account" data-settings-account={account.identity.profile_id} data-chosen={account.chosen}>
       <div className="settings-account-head">

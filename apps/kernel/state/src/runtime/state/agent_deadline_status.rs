@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! One recovery decision per expired agent limit, independent of the delivery it refused.
 use super::*;
 use crate::local::{AgentDeadline, AgentDeadlineState, SetAgentDeadlineRequest};
@@ -16,6 +18,12 @@ pub fn deadline_card_agent(interaction_id: &str) -> Option<&str> {
 
 pub fn is_deadline_status(id: &str) -> bool {
     id.starts_with(PREFIX)
+}
+
+/// Only the kernel's own expired-limit status matches, never a spoofed non-kernel interaction.
+pub fn is_deadline_status_decision(interaction: &RuntimeInteraction) -> bool {
+    is_deadline_status(interaction.id())
+        && interaction.kernel_operation_id() == Some(interaction.id())
 }
 
 fn status_id(deadline: &AgentDeadline) -> String {

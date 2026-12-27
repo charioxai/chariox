@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -1213,13 +1216,14 @@ pub fn adopt_vault_unlocks(body: &[u8]) -> Result<usize, DaemonError> {
     Ok(count)
 }
 
-pub fn clear_all_chariox_encrypted_vault_unlocks() -> Result<(), DaemonError> {
+pub fn clear_chariox_encrypted_vault_unlock(path: impl AsRef<Path>) -> Result<(), DaemonError> {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
     let mut unlocked = unlocked_vaults()
         .lock()
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
-    unlocked.clear();
+    unlocked.remove(&path);
     if let Ok(mut reasons) = vault_lock_reasons().lock() {
-        reasons.clear();
+        reasons.remove(&path);
     }
     Ok(())
 }
@@ -2235,7 +2239,7 @@ fn cleanup_private_staging(path: &Path, target_kernel_id: &str) -> Result<(), Da
         Err(error) => {
             return Err(secret_error(format!(
                 "failed to inspect transferred Vault staging: {error}"
-            )))
+            )));
         }
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -2533,7 +2537,7 @@ fn has_transferred_vault_key_envelope(path: &Path) -> Result<bool, DaemonError> 
         Err(error) => {
             return Err(secret_error(format!(
                 "failed to inspect the Chariox vault directory: {error}"
-            )))
+            )));
         }
     };
     for entry in entries {
@@ -3142,6 +3146,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn handed_over_unlock_opens_the_vault_with_its_lease() {
+        crate::test_support::isolated_env_test!();
         let (_dir_path, path) =
             unlocked_test_vault("handover-ttl", VaultUnlockLease::TtlMinutes(30));
         let store = CharioxEncryptedCredentialVaultStore::new(&path);
@@ -3164,12 +3169,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn handed_over_unlock_keeps_single_use_and_no_expiry() {
+        crate::test_support::isolated_env_test!();
         let (_dir_single, single) =
             unlocked_test_vault("handover-single", VaultUnlockLease::SingleUse);
         let (_dir_shutdown, shutdown) =
             unlocked_test_vault("handover-shutdown", VaultUnlockLease::KernelShutdown);
         let body = hand_over_vault_unlocks().unwrap();
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&single).unwrap();
+        clear_chariox_encrypted_vault_unlock(&shutdown).unwrap();
         adopt_vault_unlocks(&body).unwrap();
         assert!(chariox_vault_single_use_unlocked(&single).unwrap());
         let status = chariox_encrypted_vault_status(&shutdown).unwrap();
@@ -3206,6 +3213,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn expired_unlock_is_not_handed_over() {
+        crate::test_support::isolated_env_test!();
         let (_dir_path, path) =
             unlocked_test_vault("handover-expired", VaultUnlockLease::TtlMinutes(30));
         expire_chariox_encrypted_vault_for_test(&path);
@@ -3218,6 +3226,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn malformed_handed_over_unlocks_restore_nothing() {
+        crate::test_support::isolated_env_test!();
         let (_dir_path, path) =
             unlocked_test_vault("handover-malformed", VaultUnlockLease::TtlMinutes(30));
         let body = hand_over_vault_unlocks().unwrap();

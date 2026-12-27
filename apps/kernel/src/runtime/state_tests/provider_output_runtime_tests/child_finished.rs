@@ -487,6 +487,15 @@ async fn a_provider_that_died_after_an_earlier_restart_reports_the_crash() {
 /// outcome commits. The restarted kernel's publisher still tells the parent of the task, once.
 #[tokio::test]
 async fn a_kernel_stop_right_after_a_task_outcome_is_recorded_still_tells_the_parent() {
+    recover_task_after_lost_ack("completion", true).await;
+}
+
+#[tokio::test]
+async fn a_kernel_stop_after_the_peer_turn_still_publishes_the_task_once() {
+    recover_task_after_lost_ack("peer_turn_ended", false).await;
+}
+
+async fn recover_task_after_lost_ack(kind: &str, recorded_before_stop: bool) {
     use crate::durable_state::agent_lifecycle::faults::TestFaultDir;
     let faults = std::env::temp_dir().join(format!(
         "chariox-stop-after-outcome-{:016x}",
@@ -497,7 +506,8 @@ async fn a_kernel_stop_right_after_a_task_outcome_is_recorded_still_tells_the_pa
     let team = team("child-finished-stop-after-outcome", false, false).await;
     drop(guard);
     let store = &team.runtime.owned.durable_state_store;
-    // The child began another task, so the task's own outcome is the first completion it writes.
+    // Another task is open. Followers hear about this turn before the separate
+    // transaction that records the task outcome and its publication claim.
     store
         .agent_lifecycle(Operation::Begin {
             owner: "local".into(),
@@ -509,13 +519,16 @@ async fn a_kernel_stop_right_after_a_task_outcome_is_recorded_still_tells_the_pa
         })
         .unwrap();
     // That write commits and its caller hears it failed, as when the kernel stops right after it.
-    std::fs::write(faults.join("drop-ack"), "completion").unwrap();
+    std::fs::write(faults.join("drop-ack"), kind).unwrap();
     assert!(team
         .runtime
         .publish_agent_task_completion(&team.task, None, None)
         .await
         .is_err());
-    assert!(store.agent_task_terminal_recorded(&team.task).unwrap());
+    assert_eq!(
+        store.agent_task_terminal_recorded(&team.task).unwrap(),
+        recorded_before_stop
+    );
     assert!(child_finished(&team).is_empty());
 
     let publisher = {
@@ -535,6 +548,7 @@ async fn a_kernel_stop_right_after_a_task_outcome_is_recorded_still_tells_the_pa
         told.is_ok(),
         "the parent is told of a task whose outcome was recorded"
     );
+    assert!(store.agent_task_terminal_recorded(&team.task).unwrap());
     assert_eq!(child_finished(&team).len(), 1);
 }
 

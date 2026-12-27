@@ -1436,10 +1436,14 @@ ensure_container() {
       start_status=$?
     fi
     if [[ "$start_status" -ne 0 ]]; then
-      if wait_for_container_running 24 5; then
-        log "docker start returned $start_status but container is running; continuing"
+      if [[ "$start_status" -eq 124 ]]; then
+        if wait_for_container_running 24 5; then
+          log "docker start timed out ($start_status) but container is running; continuing"
+        else
+          log "docker start returned $start_status and container did not report running yet; continuing to verify with setup commands"
+        fi
       else
-        log "docker start returned $start_status and container did not report running yet; continuing to verify with setup commands"
+        fail "failed to start container $SLICE_NAME (exit status $start_status)"
       fi
     fi
   fi
@@ -1505,8 +1509,14 @@ recover_existing_container() {
   if ! container_running; then
     log "restarting existing container $SLICE_NAME after failed state save"
     reconcile_stopped_browser_lifetimes
-    if ! run_with_timeout 60 docker start "$SLICE_NAME" >/dev/null \
-      && ! wait_for_container_running 24 5; then
+    local restart_status=0
+    if run_with_timeout 60 docker start "$SLICE_NAME" >/dev/null; then
+      restart_status=0
+    else
+      restart_status=$?
+    fi
+    if [[ "$restart_status" -ne 0 ]] \
+      && { [[ "$restart_status" -ne 124 ]] || ! wait_for_container_running 24 5; }; then
       fail "failed to restart existing container $SLICE_NAME after failed state save"
     fi
   fi

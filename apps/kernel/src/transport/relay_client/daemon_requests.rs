@@ -1195,10 +1195,7 @@ async fn dispatch_on_behalf_of(
     }
     // Row 1176: the person's App views for an assistant of the owner, as its kernel vouched.
     // A change among them (open, close, call) runs in the receipt ledger like any other.
-    let for_assistant = on_behalf_of.assistant
-        && on_behalf_of
-            .grant_id
-            .starts_with(crate::runtime::state::reach::REACH_PREFIX)
+    let for_assistant = on_behalf_of.is_owner_assistant()
         && crate::runtime::state::assistant_app_view_request(&request);
     // The origin telling this kernel its grant ended or still lives is idempotent and
     // only removes or keeps authority this kernel already gave, so it needs neither a
@@ -1231,7 +1228,7 @@ async fn dispatch_on_behalf_of(
         );
         return remote_assistant_outcome(router, &command, &request, on_behalf_of).await;
     }
-    let forwarded_assistant_origin = on_behalf_of.assistant.then(|| {
+    let forwarded_assistant_origin = on_behalf_of.is_owner_assistant().then(|| {
         let origin_label = on_behalf_of
             .origin_name
             .as_deref()
@@ -1356,9 +1353,16 @@ async fn approved_agent_text_outcome(
         unreachable!("the caller matched a Messages send");
     };
     let owner = crate::runtime::command::command_caller_user_id(command);
+    let forwarded_person_asked = matches!(
+        command.forwarded_for_agent,
+        Some(crate::runtime::command::ForwardedAgent::InChariox {
+            person_asked: true,
+            ..
+        })
+    );
     match router
         .runtime_state()
-        .messages_for_approved_agent(&owner, grant_id, request.command)
+        .messages_for_approved_agent(&owner, grant_id, request.command, forwarded_person_asked)
         .await
     {
         Ok(result) => RelayDispatchOutcome::Response(
@@ -1496,6 +1500,7 @@ async fn dispatch_forwarded_request(
             | LocalDaemonRequest::RespondToHandoff(_)
     ) || matches!(&request, LocalDaemonRequest::Call(call) if !call.open_to_agents()))
         && !command.is_terminal_caller()
+        && !router.assistant_frontend_request(&command, &request)
     {
         return RelayDispatchOutcome::RelayError(relay_error(
             "unauthorized",

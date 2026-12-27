@@ -127,10 +127,12 @@ impl RemoteWorkerRoute {
                 Err(_) => {}
             }
         }
+        let mut grants = crate::runtime::cloud_api_client::SearchGrants::default();
+        let mut renewed = None;
         let mut last_error = None;
         for attempt in 0..REMOTE_KERNEL_REF_DISCOVERY_ATTEMPTS {
             match relay_discovery::get_live_kernel(
-                relay_config,
+                renewed.as_ref().unwrap_or(relay_config),
                 expected_slice_worker.as_deref().unwrap_or(kernel_ref),
             )
             .await
@@ -153,6 +155,12 @@ impl RemoteWorkerRoute {
                             REMOTE_KERNEL_REF_DISCOVERY_RETRY_DELAY_MS,
                         ))
                         .await;
+                        if expected_slice_worker.is_none() {
+                            renewed = self
+                                .renewed_discovery(&mut grants, kernel_ref, relay_config)
+                                .await
+                                .or(renewed);
+                        }
                     }
                 }
             }
@@ -169,6 +177,24 @@ impl RemoteWorkerRoute {
                 .unwrap_or_default()
         };
         Err(self.kernel_ref_not_available(kernel_ref, provider, &error, machines))
+    }
+
+    /// A Cloud grant names the kernels online when it was made. A kernel that connects during
+    /// the search is only found with a newer grant.
+    async fn renewed_discovery(
+        &self,
+        grants: &mut crate::runtime::cloud_api_client::SearchGrants,
+        kernel_ref: &str,
+        relay_config: &DaemonConfig,
+    ) -> Option<DaemonConfig> {
+        if relay_config.cloud_relay.is_some()
+            || self.config.cloud_relay.is_none()
+            || relay_config.relay_url != self.config.relay_url
+            || self.hosted_shared_slice_uses_connected_relay(kernel_ref)
+        {
+            return None;
+        }
+        grants.renew(&self.config, kernel_ref).await
     }
 
     pub fn kernel_ref_not_available(
@@ -268,8 +294,12 @@ impl RemoteWorkerRoute {
             {
                 return Ok(config);
             }
-            return crate::runtime::cloud_api_client::relay_metadata_discovery_config(&config)
-                .await;
+            return crate::runtime::cloud_api_client::relay_metadata_discovery_config_to_find(
+                &config,
+                kernel_ref,
+                Duration::ZERO,
+            )
+            .await;
         }
         let profile = config
             .cloud_relay

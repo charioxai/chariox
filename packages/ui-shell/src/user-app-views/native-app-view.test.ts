@@ -6,7 +6,7 @@ import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { base64, unbase64 } from "@chariox/app-view-host/bundle.mjs"
 import { KernelRefusal, type KernelId, type KernelLinkStatus } from "@chariox/terminal-domain"
-import { openNativeAppView } from "./native-app-view.js"
+import { AppViewAppUpdateRequiredError, openNativeAppView } from "./native-app-view.js"
 
 const LEASE_MS = 60_000
 const packModule = "@chariox/app-view-host/pack.mjs"
@@ -115,4 +115,29 @@ test("row 1436: a view the kernel still holds after a short outage is leased aga
   await settle()
   assert.equal(endedAt(), null)
   assert.deepEqual(kernel.calls, ["list", "lease"], "checked, then leased again at once")
+})
+
+test("row 2350: openNativeAppView raises AppViewAppUpdateRequiredError on app_update_required refusal", async () => {
+  const structuredLink = {
+    async send() {
+      throw Object.assign(new KernelRefusal("This App needs an update to open on this version of Chariox."), {
+        code: "app_update_required",
+        retryable: false,
+      })
+    },
+  }
+  await assert.rejects(
+    openNativeAppView(structuredLink, "k1" as KernelId, "installed"),
+    error => error instanceof AppViewAppUpdateRequiredError && error.code === "APP_UPDATE_REQUIRED",
+  )
+
+  const wrappedMessageLink = {
+    async send() {
+      throw new KernelRefusal("Open failed (code=app_update_required retryable=false)")
+    },
+  }
+  await assert.rejects(
+    openNativeAppView(wrappedMessageLink, "k1" as KernelId, "installed"),
+    error => error instanceof AppViewAppUpdateRequiredError,
+  )
 })

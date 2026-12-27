@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 export * from "./arrangement-glyph.js"
-export * from "./desk-arrangement.js"
+export type { Arrangement, ArrangementPreset } from "./desk-arrangement.js"
 export * from "./desk-overview.js"
 export * from "./desk-shortcuts.js"
 export * from "./dock.js"
@@ -13,7 +13,7 @@ export * from "./keyboard-routing.js"
 export * from "./machine-windows.js"
 export * from "./prompt-composer-layout.js"
 export * from "./responsive-layout.js"
-export * from "./room-canvas-wheel.js"
+export type { ScrollNode, WheelGesture, WheelGesturePhase, WheelSample, WheelStep } from "./room-canvas-wheel.js"
 export * from "./room-canvas.js"
 export * from "./pane-strip.js"
 export * from "./room-layout-storage.js"

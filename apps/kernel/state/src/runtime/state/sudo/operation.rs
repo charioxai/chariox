@@ -3,6 +3,24 @@ use super::*;
 use crate::provider::{ProviderNativeInteractionResolution, RuntimeProviderRun};
 use crate::session::{NativeInteractionOrigin, RuntimeInteractionKind};
 
+pub(crate) fn is_native_permission(interaction: &RuntimeInteraction) -> bool {
+    interaction.kind() == RuntimeInteractionKind::Permission
+        && [
+            "codex-command-approval-",
+            "codex-file-change-approval-",
+            "codex-exec-command-approval-",
+            "codex-apply-patch-approval-",
+            "opencode-permission-",
+            "antigravity-permission-",
+            "claude-permission-",
+            "claude-native-permission-",
+            "claude-rendered-permission-",
+            "watched-process-",
+        ]
+        .iter()
+        .any(|prefix| interaction.id().starts_with(prefix))
+}
+
 impl KernelRuntimeState {
     /// Local admission uses the current run. Workers prove the exact leased
     /// prompt to the home on every use; a cached worker fence is not authority.
@@ -71,22 +89,7 @@ impl KernelRuntimeState {
             ),
             None => origin.provider_run_id().to_string(),
         };
-        if interaction.kind() != RuntimeInteractionKind::Permission
-            || ![
-                "codex-command-approval-",
-                "codex-file-change-approval-",
-                "codex-exec-command-approval-",
-                "codex-apply-patch-approval-",
-                "opencode-permission-",
-                "antigravity-permission-",
-                "claude-permission-",
-                "claude-native-permission-",
-                "claude-rendered-permission-",
-                "watched-process-",
-            ]
-            .iter()
-            .any(|prefix| interaction.id().starts_with(prefix))
-        {
+        if !is_native_permission(interaction) {
             return None;
         }
         let origin = interaction.native_origin()?;
@@ -115,6 +118,7 @@ impl KernelRuntimeState {
             choice_id: Some("allow_once".into()),
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         })
     }
 }

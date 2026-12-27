@@ -199,6 +199,7 @@ impl DaemonApp {
         let Some(order) = self.durable_state.latest_join()? else {
             return Ok(());
         };
+        let _pause_folder_revocation = self.app_control.pause_folder_grant_revocation();
         if order.state == JoinState::Ordered {
             let moved = if self.signed_in_person() == Some(order.target.as_str()) {
                 self.refuse_two_people(&order.target, &order.accounts)
@@ -249,11 +250,13 @@ impl DaemonApp {
 
     /// The files beside the durable state. Each step may run again.
     fn follow_joined_accounts(&self, order: &JoinOrder) -> Result<(), DaemonError> {
-        self.history_follows_owners(&order.accounts, &order.target)?;
+        // Move App folder grants, schedules, and workers before searchable history so a
+        // retryable history error cannot leave grants stranded for the periodic reconciler.
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         for account in &order.accounts {
             self.app_control.enroll_owner(account, &order.target)?;
         }
+        self.history_follows_owners(&order.accounts, &order.target)?;
         Ok(())
     }
 

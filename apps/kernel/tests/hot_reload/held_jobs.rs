@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::local_jobs::{job_tool, job_wake, open_job_room, ready_codex};
 use super::*;
 use chariox_relay::{auth::RelayAuthVerifier, config::RelayConfig, server::RelayServer};
@@ -11,22 +13,11 @@ impl Drop for Cloud {
     }
 }
 
-struct HeldDirectory(PathBuf);
-
-impl Drop for HeldDirectory {
-    fn drop(&mut self) {
-        if std::env::var_os("CHARIOX_HOT_RELOAD_KEEP").is_none() {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
-
 #[tokio::test]
 async fn a_held_job_resumes_its_acknowledged_output_after_home_reload() {
-    let suite =
-        HeldDirectory(std::env::temp_dir().join(format!("hr-held-{:x}", rand::random::<u64>())));
-    let worker_root = suite.0.join("worker");
-    let home_root = suite.0.join("home");
+    let suite = TestTempDir::new("hr-held");
+    let worker_root = suite.join("worker");
+    let home_root = suite.join("home");
     let worker_home = worker_root.join("home");
     std::fs::create_dir_all(&worker_home).unwrap();
     let relay_port = free_port();

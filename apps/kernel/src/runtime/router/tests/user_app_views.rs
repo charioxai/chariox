@@ -538,6 +538,7 @@ async fn user_app_view_detached_decision_uses_the_sessionless_reply_contract() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     assert!(request(&router, "bob", reply.clone()).await.is_err());
     let mut host = remote_command_for_request(&reply, Some("alice"));
@@ -1321,6 +1322,289 @@ fn dropped_in_flight_keyed_view_call_settles_pending_receipt_via_drop_guard() {
                 outcome
             });
             drop(worker);
+            if let Err(payload) = outcome {
+                std::panic::resume_unwind(payload);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents() {
+    use futures_util::FutureExt;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    std::thread::Builder::new()
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let scratch = crate::test_temp_dir::TestTempDir::new("row-2350-old-contract");
+            let root = scratch.path().canonicalize().unwrap();
+            let mut config =
+                DaemonConfig::for_tests().with_session_history_root(root.join("history"));
+            config.user_config_path = root.join("config.toml");
+            config.local_socket_path = root.join("kernel.sock");
+            let db_path = root.join("state.db");
+            config.user_config.state.path = Some(db_path.display().to_string());
+            config.user_config.history.operational.path =
+                Some(root.join("events.db").display().to_string());
+            config.user_config.artifacts.operational.root =
+                Some(root.join("artifacts").display().to_string());
+            let mut app = DaemonApp::bootstrap(config).unwrap();
+            let store = app.durable_state_store();
+            crate::durable_state::app_state::fixture_staged_inbox_installation(&store, "alice");
+
+            // Swap the staged archive to a signed contract-2 package from the same trusted publisher.
+            let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+            let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(serde_json::json!({
+                "schema": chariox_app_package::v2::APP_SCHEMA_V2,
+                "appId": "com.example.docs",
+                "version": "1.0.0",
+                "publisher": { "id": "com.example", "keyId": "state-key", "name": "Example" },
+                "appContractVersion": 2,
+                "resourcePolicy": "chariox.app.resources.v1",
+                "brokerContract": "1.0.0",
+                "requiredFeatures": ["node-v8"],
+                "runtime": { "engine": "node", "entry": "runtime/index.mjs" },
+                "build": { "language": "javascript", "toolchain": "node-lts@22", "sdkVersion": "0.1.0" },
+                "ui": { "entry": "ui/index.html" },
+                "capabilities": {}
+            }))
+            .unwrap();
+            manifest.required_features = manifest.derive_features();
+            let files = std::collections::BTreeMap::from([
+                (
+                    "runtime/index.mjs".into(),
+                    b"export default { register() {} };\n".to_vec(),
+                ),
+                ("ui/index.html".into(), b"<!doctype html><p>old</p>".to_vec()),
+            ]);
+            let old_contract_bytes = chariox_app_package::v2::pack(
+                &manifest,
+                &files,
+                &key,
+                &[],
+                &chariox_app_package::Limits::default(),
+            )
+            .unwrap();
+            let old_digest = store
+                .active_app_release("alice", "installed")
+                .unwrap()
+                .binding()
+                .package_digest()
+                .to_owned();
+            let new_hex = format!("{:x}", Sha256::digest(&old_contract_bytes));
+            let new_digest = format!("sha256:{new_hex}");
+            let releases_root = root.join(format!(
+                "app-releases-{:x}",
+                Sha256::digest(db_path.file_name().unwrap().as_encoded_bytes())
+            ));
+            let dir = releases_root.join(&new_hex);
+            let archive_path = dir.join("envelope.cxapp");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(&archive_path, &old_contract_bytes).unwrap();
+            std::fs::set_permissions(&archive_path, std::fs::Permissions::from_mode(0o400))
+                .unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE app_installations SET active_json = replace(active_json, ?1, ?2) WHERE installation_id = 'installed'",
+                rusqlite::params![&old_digest, &new_digest],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE app_installation_updates SET record_json = replace(record_json, ?1, ?2) WHERE installation_id = 'installed'",
+                rusqlite::params![&old_digest, &new_digest],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE app_installation_stage_trust SET package_digest = ?1 WHERE installation_id = 'installed'",
+                rusqlite::params![&new_digest],
+            )
+            .unwrap();
+            drop(conn);
+
+            let session = app
+                .sessions_mut()
+                .create_session(
+                    crate::session::CreateSessionRequest::new(
+                        root.to_string_lossy(),
+                        root.to_string_lossy(),
+                    )
+                    .with_owner_user_id("alice"),
+                )
+                .unwrap();
+            let agent = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                        .with_owner_user_id("alice")
+                        .with_permission_level_override(crate::provider::AgentPermissionLevel::Yolo),
+                )
+                .unwrap();
+            let agent = app
+                .agents_mut()
+                .grant_extension(
+                    agent.id(),
+                    crate::extension::ExtensionGrant::app("installed"),
+                )
+                .unwrap();
+            let run = launch_test_provider(
+                &mut app,
+                session.id(),
+                agent.id(),
+                "dev-stub",
+                "dev-stub",
+                "row2350-model",
+            );
+            let auth = run.runtime_mcp_auth_token().unwrap().to_string();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+
+            let outcome = runtime.block_on(async {
+                let result = std::panic::AssertUnwindSafe(async {
+                    // 1. Opening the App view returns a typed `app_update_required` refusal.
+                    let open_err = request(
+                        &router,
+                        "alice",
+                        LocalDaemonRequest::OpenUserAppView(OpenUserAppViewRequest {
+                            installation_id: "installed".into(),
+                            host: Some(UserAppViewHost::ClientNative),
+                        }),
+                    )
+                    .await
+                    .expect_err("contract-2 App view open must fail with app_update_required");
+                    let mapped_open =
+                        crate::transport::kernel_protocol::map_kernel_error(&open_err);
+                    assert_eq!(mapped_open.code, "app_update_required");
+                    assert!(!mapped_open.retryable);
+                    assert!(
+                        mapped_open.message.contains("needs an update"),
+                        "expected plain update message on local WS wire, got: {}",
+                        mapped_open.message
+                    );
+                    match open_err {
+                        DaemonError::RelayTransport {
+                            code,
+                            message,
+                            retryable,
+                            ..
+                        } => {
+                            assert_eq!(code, "app_update_required");
+                            assert!(!retryable);
+                            assert!(
+                                message.contains("needs an update"),
+                                "expected plain update message, got: {message}"
+                            );
+                        }
+                        other => panic!("expected RelayTransport app_update_required, got {other:?}"),
+                    }
+
+                    // 2. An agent granted this App sees plain "needs an update" messages across
+                    //    chariox.app_view_catalog, chariox.app_view_state, direct bound tool call,
+                    //    and on-demand lease.
+                    let catalog_reply = router
+                        .runtime_state
+                        .try_app_view_tool(&auth, "chariox.app_view_catalog", serde_json::json!({}))
+                        .await
+                        .expect("app_view_catalog must be handled")
+                        .expect("app_view_catalog must return a result");
+                    assert!(catalog_reply.ok);
+                    let views = catalog_reply.payload["views"]
+                        .as_array()
+                        .expect("views array");
+                    assert_eq!(views.len(), 1);
+                    assert_eq!(views[0]["unavailable"]["code"], "APP_UPDATE_REQUIRED");
+                    let catalog_msg = views[0]["unavailable"]["message"].as_str().unwrap_or("");
+                    assert!(
+                        catalog_msg.contains("needs an update")
+                            && catalog_msg.contains("Update it from the Store")
+                            && !catalog_msg.contains("Ask the person"),
+                        "expected actionable non-barrier update message in catalog, got: {catalog_msg}"
+                    );
+
+                    let state_reply = router
+                        .runtime_state
+                        .try_app_view_tool(
+                            &auth,
+                            "chariox.app_view_state",
+                            serde_json::json!({ "view": "installed" }),
+                        )
+                        .await
+                        .expect("app_view_state must be handled")
+                        .expect("app_view_state must return a structured error");
+                    assert!(!state_reply.ok);
+                    assert_eq!(state_reply.payload["code"], "APP_UPDATE_REQUIRED");
+                    let state_msg = state_reply.payload["message"].as_str().unwrap_or("");
+                    assert!(
+                        state_msg.contains("needs an update")
+                            && state_msg.contains("Update it from the Store")
+                            && !state_msg.contains("Ask the person"),
+                        "expected actionable non-barrier update message in state, got: {state_msg}"
+                    );
+
+                    let mut tool_hash = Sha256::new();
+                    tool_hash.update(b"chariox.app-tool-name.v1\0");
+                    for part in [b"installed".as_slice(), b"list".as_slice()] {
+                        tool_hash.update((part.len() as u64).to_be_bytes());
+                        tool_hash.update(part);
+                    }
+                    let tool_digest = format!("{:x}", tool_hash.finalize());
+                    let tool_name = format!("app_list_{}", &tool_digest[..32]);
+                    assert!(
+                        chariox_app_runtime::app_catalog::is_installation_tool_name(
+                            &tool_name,
+                            "installed"
+                        )
+                    );
+                    let direct_err = router
+                        .runtime_state
+                        .try_dispatch_app_runtime_tool_call(
+                            &run,
+                            &auth,
+                            &tool_name,
+                            serde_json::json!({}),
+                        )
+                        .await
+                        .expect_err("direct bound App tool must fail with APP_UPDATE_REQUIRED");
+                    assert!(
+                        direct_err.to_string().contains("APP_UPDATE_REQUIRED")
+                            && direct_err.to_string().contains("needs an update")
+                            && direct_err.to_string().contains("Update it from the Store")
+                            && !direct_err.to_string().contains("Ask the person"),
+                        "unexpected direct App tool error: {direct_err}"
+                    );
+
+                    let lease_err = router
+                        .runtime_state
+                        .app_lease_on_demand("alice", "installed")
+                        .await
+                        .err()
+                        .expect("on-demand lease must fail with app_update_required");
+                    match lease_err {
+                        DaemonError::RelayTransport { code, message, .. } => {
+                            assert_eq!(code, "app_update_required");
+                            assert!(
+                                message.contains("needs an update")
+                                    && message.contains("Update it from the Store")
+                                    && !message.contains("Ask the person"),
+                                "unexpected lease error message: {message}"
+                            );
+                        }
+                        other => panic!("expected RelayTransport app_update_required, got {other:?}"),
+                    }
+                })
+                .catch_unwind()
+                .await;
+                let _ = router.runtime_state.shutdown_cleanup().await;
+                result
+            });
             if let Err(payload) = outcome {
                 std::panic::resume_unwind(payload);
             }

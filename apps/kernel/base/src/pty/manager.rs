@@ -90,20 +90,54 @@ impl PtyOutputSource {
             if !gate.checkpoint() {
                 return None;
             }
-            let mut poll = libc::pollfd {
-                fd: self.0.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            match unsafe { libc::poll(&mut poll, 1, PTY_READER_POLL_MS) } {
-                0 => continue,
-                ready if ready < 0 => {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                        continue;
+            if let Some(wake_fd) = gate.wake_fd() {
+                let mut fds = [
+                    libc::pollfd {
+                        fd: self.0.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                match unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } {
+                    0 => continue,
+                    ready if ready < 0 => {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        return None;
                     }
-                    return None;
+                    _ => {}
                 }
-                _ => {}
+                if fds[1].revents != 0 {
+                    gate.drain_wake();
+                    continue;
+                }
+                if fds[0].revents == 0 {
+                    continue;
+                }
+            } else {
+                let mut poll = libc::pollfd {
+                    fd: self.0.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                match unsafe { libc::poll(&mut poll, 1, PTY_READER_POLL_MS) } {
+                    0 => continue,
+                    ready if ready < 0 => {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        return None;
+                    }
+                    _ => {}
+                }
             }
             match self.0.read(buffer) {
                 Ok(0) => return None,
@@ -542,8 +576,6 @@ struct PtyProcess {
     resources: crate::runtime::process_resources::ProcessDomain,
     agent: Option<PtyAgent>,
     discovery_config: Option<crate::provider::OpenCodeDiscoveryConfigDirectory>,
-    /// Outlives the child: the fields of a process drop after it ended.
-    opencode_notes: Option<crate::provider::SettingsFolderNotes>,
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
     input_writer: PtyInputWriter,
@@ -884,12 +916,6 @@ impl PtyManager {
         #[cfg(unix)]
         if let Some(handover) = crate::hot_reload::adopting_pty(run.id()) {
             self.adopt(process_key.clone(), &handover)?;
-            if let Some(process) = self.processes.get_mut(&process_key) {
-                process.opencode_notes = crate::provider::hold_opencode_settings_folders(
-                    run,
-                    &run.process_environment(),
-                );
-            }
             return Ok(());
         }
 
@@ -953,11 +979,9 @@ impl PtyManager {
             }),
         };
 
-        let opencode_notes = crate::provider::hold_opencode_settings_folders(run, &request.env);
         self.spawn_with_credentials(request, credentials, false)?;
         if let Some(process) = self.processes.get_mut(&process_key) {
             process.discovery_config = discovery_config;
-            process.opencode_notes = opencode_notes;
         }
         Ok(())
     }
@@ -1241,7 +1265,6 @@ impl PtyManager {
             process_key.clone(),
             PtyProcess {
                 discovery_config: None,
-                opencode_notes: None,
                 child,
                 resources,
                 agent,
@@ -2205,6 +2228,8 @@ impl PtyOutputSignal {
             return;
         }
         let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.sequence() != sequence {
             return;
         }
@@ -3220,6 +3245,24 @@ mod tests {
         manager
             .remove_process(provider_run_id)
             .expect("provider process cleanup should succeed");
+    }
+
+    #[tokio::test]
+    async fn row_2374_pty_output_signal_registers_waiter_before_recheck() {
+        use std::future::Future as _;
+        let signal = PtyOutputSignal::default();
+        let seq = signal.sequence();
+        let fut = signal.wait_for_change_after(seq);
+        tokio::pin!(fut);
+        // First poll registers the waiter via enable() and returns Pending.
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(noop_waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        // A concurrent record_output using notify_waiters() must wake the registered future.
+        signal.record_output("row-2374-key");
+        tokio::time::timeout(Duration::from_secs(1), fut)
+            .await
+            .expect("wait_for_change_after must wake without lost notification");
     }
 
     #[test]

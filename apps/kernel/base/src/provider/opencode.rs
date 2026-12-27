@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -15,7 +18,6 @@ mod discovery;
 mod mcp_config;
 mod ports;
 pub mod server_access;
-mod settings_folder;
 mod sign_ins;
 pub mod window;
 
@@ -33,11 +35,6 @@ pub use catalog_endpoint::{
 pub use discovery::{
     apply_opencode_discovery_environment, isolate_opencode_discovery_configuration,
     OpenCodeDiscoveryConfigDirectory,
-};
-pub use settings_folder::take_back_left_opencode_notes;
-pub use settings_folder::{
-    hold_opencode_settings_folders, opencode_install_pending, opencode_install_running,
-    opencode_tools_name_their_missing_package, SettingsFolderNotes,
 };
 pub use sign_ins::{
     add_opencode_key, hand_over_opencode_sign_ins, names_no_sign_in as opencode_names_no_sign_in,
@@ -87,6 +84,13 @@ pub fn installed_opencode_version(executable: &Path) -> Option<String> {
     .ok()
 }
 
+pub fn is_opencode_older_than_2(executable: &Path) -> bool {
+    let Some(version) = installed_opencode_version(executable) else {
+        return false;
+    };
+    version.split('.').next() == Some("1") || version.starts_with("0.")
+}
+
 /// Says how to update an OpenCode this kernel cannot talk to, before an agent waits for it.
 fn require_opencode_2(executable: &Path) -> Result<(), DaemonError> {
     let Some(version) = installed_opencode_version(executable) else {
@@ -118,10 +122,11 @@ fn opencode_version_number(printed: &str) -> Option<&str> {
 pub fn peek_opencode_executable() -> Option<PathBuf> {
     #[cfg(any(test, feature = "test-support"))]
     let _guard = crate::env_lock::lock();
-    if let Some(path) = env::var_os(OPENCODE_ENV_OVERRIDE).map(PathBuf::from) {
-        return resolve_candidate(path, true);
-    }
-    resolve_candidate(PathBuf::from("opencode"), false).or_else(resolve_standard_install_candidate)
+    peek_opencode_executable_unlocked()
+}
+
+pub fn peek_opencode_executable_unlocked() -> Option<PathBuf> {
+    resolve_default_opencode_candidate()
 }
 
 /// A command waiting for room still counts against the bash tool's own
@@ -129,32 +134,84 @@ pub fn peek_opencode_executable() -> Option<PathBuf> {
 const BASH_TIMEOUT: (&str, &str) = ("OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS", "1800000");
 const OPENCODE_DISABLE_AUTOUPDATE: (&str, &str) = ("OPENCODE_DISABLE_AUTOUPDATE", "true");
 
-fn resolve_opencode_executable_unlocked() -> Result<PathBuf, DaemonError> {
+fn chariox_managed_opencode_path() -> Option<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from)?;
+    let executable = format!("opencode{}", env::consts::EXE_SUFFIX);
+    Some(
+        home.join(".local")
+            .join("share")
+            .join("chariox")
+            .join("providers")
+            .join("opencode")
+            .join("package")
+            .join("bin")
+            .join(executable),
+    )
+}
+
+fn resolve_default_opencode_candidate() -> Option<PathBuf> {
     if let Some(path) = env::var_os(OPENCODE_ENV_OVERRIDE).map(PathBuf::from) {
-        return OPENCODE_EXECUTABLE_RESOLUTION
-            .resolve(|| resolve_candidate(path.clone(), true))
-            .ok_or_else(|| DaemonError::ProviderExecutableNotFound {
-                adapter_key: "opencode".to_string(),
-                executable: env::var(OPENCODE_ENV_OVERRIDE)
-                    .unwrap_or_else(|_| "opencode".to_string()),
-            });
+        let resolved = resolve_candidate(path, true)?;
+        // Row 2344: a kernel self-updated from an install whose service unit pinned OpenCode 1.x
+        // keeps that CHARIOX_OPENCODE_BIN until service restart; prefer Chariox's own managed
+        // OpenCode 2 whenever it is present alongside an older binary.
+        if let Some(managed) = chariox_managed_opencode_path()
+            .filter(|managed| managed != &resolved && is_executable_file(managed))
+        {
+            if is_opencode_older_than_2(&resolved) && !is_opencode_older_than_2(&managed) {
+                return Some(managed);
+            }
+        }
+        return Some(resolved);
     }
 
+    let mut candidates = Vec::new();
+    let name = format!("opencode{}", env::consts::EXE_SUFFIX);
+    if let Some(path_var) = env::var_os("PATH") {
+        for directory in env::split_paths(&path_var) {
+            let candidate = directory.join(&name);
+            if is_executable_file(&candidate) && !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    if let Some(standard) = resolve_standard_install_candidate() {
+        if !candidates.contains(&standard) {
+            candidates.push(standard);
+        }
+    }
+    if let Some(managed) =
+        chariox_managed_opencode_path().filter(|candidate| is_executable_file(candidate))
+    {
+        if !candidates.contains(&managed) {
+            candidates.push(managed);
+        }
+    }
+
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next();
+    }
+    candidates
+        .iter()
+        .find(|candidate| !is_opencode_older_than_2(candidate))
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+fn resolve_opencode_executable_unlocked() -> Result<PathBuf, DaemonError> {
+    let fallback_name = env::var(OPENCODE_ENV_OVERRIDE).unwrap_or_else(|_| "opencode".to_string());
     OPENCODE_EXECUTABLE_RESOLUTION
-        .resolve(|| {
-            resolve_candidate(PathBuf::from("opencode"), false)
-                .or_else(resolve_standard_install_candidate)
-        })
+        .resolve(resolve_default_opencode_candidate)
         .ok_or_else(|| DaemonError::ProviderExecutableNotFound {
             adapter_key: "opencode".to_string(),
-            executable: "opencode".to_string(),
+            executable: fallback_name,
         })
 }
 
 fn resolve_standard_install_candidate() -> Option<PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from)?;
-    let executable = format!("opencode{}", env::consts::EXE_SUFFIX);
-    resolve_candidate(home.join(".opencode").join("bin").join(executable), true)
+    super::executable_resolution::standard_install_candidates("opencode")
+        .into_iter()
+        .find_map(|candidate| resolve_candidate(candidate, true))
 }
 
 fn resolve_opencode_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -217,11 +274,7 @@ pub fn plan_opencode_catalog_launch_unlocked(
     request: &LaunchProviderRequest,
 ) -> Result<ProviderLaunchResult, DaemonError> {
     let port = resolve_opencode_port_range_override()?.unwrap_or(0);
-    let mut launch = plan_opencode_request_with_port(request, port)?;
-    if settings_folder::install_pending(&request.provider_account_env, None) {
-        settings_folder::list_without_installing(&mut launch.pty_env);
-    }
-    Ok(launch)
+    plan_opencode_request_with_port(request, port)
 }
 
 fn plan_opencode_request_with_port(
@@ -483,6 +536,39 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
 
         assert_eq!(resolved, executable);
+    }
+
+    #[test]
+    fn row_2113_resolves_and_peeks_opencode_in_npm_global_and_standard_dirs_when_path_omits_them() {
+        crate::test_support::isolated_env_test!();
+        let _guard = env_guard();
+        let executable_name = format!("opencode{}", std::env::consts::EXE_SUFFIX);
+
+        for relative_dir in [".npm-global/bin", ".local/bin", ".bun/bin", ".opencode/bin"] {
+            let root = crate::test_support::TestTempDir::new("opencode-standard-dirs");
+            let executable = root.path().join(relative_dir).join(&executable_name);
+            let empty_path = root.path().join("empty-path");
+            fs::create_dir_all(executable.parent().expect("executable should have parent"))
+                .expect("standard install directory should exist");
+            fs::create_dir_all(&empty_path).expect("empty PATH directory should exist");
+            fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("fixture should exist");
+
+            std::env::set_var("HOME", root.path());
+            std::env::set_var("PATH", &empty_path);
+            std::env::remove_var("CHARIOX_OPENCODE_BIN");
+
+            assert_eq!(
+                super::peek_opencode_executable(),
+                Some(executable.clone()),
+                "peek_opencode_executable should find opencode in ~/{relative_dir}"
+            );
+            assert_eq!(
+                resolve_opencode_executable()
+                    .expect("resolve_opencode_executable should find opencode"),
+                executable,
+                "resolve_opencode_executable should find opencode in ~/{relative_dir}"
+            );
+        }
     }
 
     #[test]
@@ -951,5 +1037,54 @@ mod tests {
             Some(val) => std::env::set_var("CHARIOX_OPENCODE_BIN", val),
             None => std::env::remove_var("CHARIOX_OPENCODE_BIN"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row_2344_prefers_chariox_managed_opencode_2_over_older_1x_in_env_or_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // The sandbox caches tool paths for the life of its process. These belong to this fixture.
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestTempDir::new("opencode-row2344-managed-fallback");
+        let home = root.path().join("home");
+        let user_bin = home.join(".opencode/bin");
+        let sys_bin = root.path().join("sysbin");
+        let managed_bin = home.join(".local/share/chariox/providers/opencode/package/bin");
+        for dir in [&user_bin, &sys_bin, &managed_bin] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        crate::test_support::link_provider_sandbox_tools(&sys_bin);
+        let user_v1 = user_bin.join("opencode");
+        let sys_v1 = sys_bin.join("opencode");
+        let managed_v2 = managed_bin.join("opencode");
+        fs::write(&user_v1, "#!/bin/sh\nprintf '1.19.5\\n'\n").unwrap();
+        fs::write(&sys_v1, "#!/bin/sh\nprintf '1.19.6\\n'\n").unwrap();
+        fs::write(&managed_v2, "#!/bin/sh\nprintf 'opencode v2.6.7\\n'\n").unwrap();
+        for bin in [&user_v1, &sys_v1, &managed_v2] {
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 1. Inherited CHARIOX_OPENCODE_BIN pointing to 1.19.5 prefers managed 2.6.7.
+        std::env::set_var("HOME", &home);
+        std::env::set_var("PATH", &sys_bin);
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &user_v1);
+        assert_eq!(
+            super::resolve_opencode_executable_unlocked().unwrap(),
+            managed_v2
+        );
+
+        // 2. Unset CHARIOX_OPENCODE_BIN with 1.19.6 in PATH and 1.19.5 in ~/.opencode/bin prefers managed 2.6.7.
+        std::env::remove_var("CHARIOX_OPENCODE_BIN");
+        assert_eq!(
+            super::resolve_opencode_executable_unlocked().unwrap(),
+            managed_v2
+        );
+
+        // 3. Without managed 2.6.7, still resolves 1.19.6 so require_opencode_2 gives the clear refusal.
+        fs::remove_file(&managed_v2).unwrap();
+        let resolved_old = super::resolve_opencode_executable_unlocked().unwrap();
+        assert_eq!(resolved_old, sys_v1);
+        assert!(super::require_opencode_2(&resolved_old).is_err());
     }
 }

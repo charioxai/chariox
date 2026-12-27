@@ -8,7 +8,8 @@ import { reportUiError } from "./ui-error.js"
 import { useActionFailureNotice } from "./data/data-context.js"
 import { formatRollbackReason, useAction } from "./data/use-action.js"
 import { MachineContributionsContext } from "./machine-contributions.js"
-import { createStore, formatSentAt, type AgentRef, type Navigator, type RoomBanner, type RoomSudoWindow, type VisitorPermission } from "@chariox/terminal-domain"
+import { createStore, type AgentRef, type Navigator, type RoomBanner, type RoomSudoWindow, type VisitorPermission } from "@chariox/terminal-domain"
+import { formatSentAt } from "@chariox/terminal-domain/dist/transcript/turn-line.js"
 import { useSessionProcessActions } from "./data/use-remote-jobs.js"
 import { useAgentTriggers } from "./data/use-agent-triggers.js"
 
@@ -224,7 +225,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
   }, [phone, selected])
   const address = !phone && !readOnly && visitorsOf ? current.find(banner => banner.triggerId === visitorsOf.triggerId && banner.visitorAccess) : undefined
   useEffect(() => { if (visitorsOf && !address) setVisitorsOf(null) }, [visitorsOf, address])
-  const visitors = (banner: RoomBanner) => ({ agent, ask: (request: Record<string, unknown>) => navigator.requestKernel(agent.kernelId, request), access: banner.visitorAccess!, allow: (permission: VisitorPermission, on: boolean) => { void triggers.allow(banner.triggerId!, permission, on) } })
+  const visitors = (banner: RoomBanner) => ({ agent, ask: triggers.ask, access: banner.visitorAccess!, allow: (permission: VisitorPermission, on: boolean) => { void triggers.allow(banner.triggerId!, permission, on) } })
   const isUnfinishedGoal = (goal: RoomBanner["goal"]) => goal !== undefined && goal.state !== "completed" && goal.state !== "cancelled"
   const workActions = (banner: RoomBanner) => {
     const queued = banner.queuedPromptId

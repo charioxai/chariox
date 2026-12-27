@@ -948,10 +948,15 @@ done
             .as_str()
             .is_some_and(|action_id| action_id.starts_with("action-")));
     }
-    router
-        .runtime_state()
-        .transition_room_environment(&session_id, crate::session::EnvironmentLifecycle::Ready)
-        .expect("Computer input requires the Room Environment to be ready");
+    assert_eq!(
+        router
+            .runtime_state()
+            .room_environment_snapshot(&session_id)
+            .expect("browser actions leave the Room Environment available")
+            .lifecycle,
+        crate::session::EnvironmentLifecycle::Ready,
+        "browser startup must finish before Computer input"
+    );
     let computer_secret_router = router.clone();
     let computer_secret_auth = auth_token.clone();
     let computer_secret_call = tokio::spawn(async move {

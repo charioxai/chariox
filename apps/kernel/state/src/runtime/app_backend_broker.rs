@@ -243,6 +243,7 @@ fn build(
             admission.clone(),
             data.clone(),
             package,
+            routing_host.clone(),
         ),
         folder_grants: super::app_file_grant_broker::AppFolderGrantBroker::new(
             store.clone(),

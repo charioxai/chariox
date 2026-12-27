@@ -43,6 +43,7 @@ fn track_activity(turn: &FailingTurn) {
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         });
 }
@@ -271,6 +272,7 @@ async fn a_tool_call_that_is_still_running_is_never_ended() {
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         })
         .active_tools
@@ -936,7 +938,7 @@ async fn change_model_at_turn_end(
         ),
     )
     .await
-    .expect("an at-turn-end change answers at once")
+    .expect("the change finishes after discovery")
 }
 
 async fn assert_applied_at_turn_end(turn: &FailingTurn, model: &str) {
@@ -1002,11 +1004,22 @@ fn default_account_catalog_key(turn: &FailingTurn, provider: &str) -> String {
 /// A model of the offline Claude list discovery answers with when Claude lists no models.
 const OFFLINE_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
 
-/// Row 814: discovering an account's model list can take many seconds. A change that waits for
-/// the turn end never waits for it: with no list held yet it is refused at once, the discovery it
-/// started publishes the list, and the same change is then recorded and applied at turn end.
+async fn assert_waiting_for_catalog(turn: &FailingTurn, change: impl std::future::Future) {
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), change)
+            .await
+            .is_err(),
+        "the original request must wait for the account's model list"
+    );
+    let _app = turn
+        .runtime
+        .app
+        .try_lock()
+        .expect("the Room remains available");
+}
+
 #[tokio::test]
-async fn an_at_turn_end_model_change_never_waits_for_model_discovery() {
+async fn row_2404_a_single_change_waits_for_discovery_and_applies_at_turn_end() {
     crate::test_support::isolated_env_test!();
     // A Claude that returns no model metadata: discovery answers with the offline list.
     let _claude = crate::test_support::TestClaudeExecutable::new();
@@ -1016,13 +1029,9 @@ async fn an_at_turn_end_model_change_never_waits_for_model_discovery() {
     // Discovery of this account cannot finish until the test releases it.
     let discovering = projection.lock_load(&key).await;
 
-    let refusal = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
-        .await
-        .expect_err("no model list is held yet");
-    assert!(
-        refusal.to_string().contains("is still loading"),
-        "{refusal}"
-    );
+    let change = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL);
+    tokio::pin!(change);
+    assert_waiting_for_catalog(&turn, change.as_mut()).await;
     let agent = turn
         .runtime
         .owned
@@ -1033,27 +1042,40 @@ async fn an_at_turn_end_model_change_never_waits_for_model_discovery() {
     assert!(agent.pending_profile().is_none());
 
     drop(discovering);
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let seen = projection.change_sequence();
-            if projection.cached_scoped(&key).is_some() {
-                break;
-            }
-            projection.wait_for_change_after(seen).await;
-        }
-    })
-    .await
-    .expect("the discovery the refused change started publishes the list");
-
-    let (agent, applies) = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
-        .await
-        .expect("the change is recorded");
+    let (agent, applies) = change.await.expect("the first request is recorded");
+    assert!(projection.cached_scoped(&key).is_some());
     assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
     assert_eq!(
         agent.pending_profile().unwrap().model.as_deref(),
         Some(OFFLINE_CLAUDE_MODEL)
     );
     assert_applied_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL).await;
+}
+
+#[tokio::test]
+async fn row_2404_a_turn_that_ends_during_discovery_leaves_no_pending_change() {
+    crate::test_support::isolated_env_test!();
+    let turn = running(failing_turn_on("claude").await).await;
+    let key = default_account_catalog_key(&turn, "claude");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+    let discovering = projection.lock_load(&key).await;
+
+    let change = change_model_at_turn_end(&turn, NEXT_MODEL);
+    tokio::pin!(change);
+    assert_waiting_for_catalog(&turn, change.as_mut()).await;
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("settlement can finish while the list loads");
+    seed_claude_models(&turn, &["primary-model", NEXT_MODEL]);
+    drop(discovering);
+
+    let (agent, applies) = change
+        .await
+        .expect("the first request applies to the idle agent");
+    assert_eq!(applies, crate::local::SettingsApplies::Now);
+    assert_eq!(agent.model(), Some(NEXT_MODEL));
+    assert!(agent.pending_profile().is_none());
 }
 
 /// Row 814: a leased agent's turn runs on its worker, so a change for its turn end is refused at
@@ -1096,10 +1118,8 @@ async fn an_at_turn_end_change_of_a_leased_agent_is_refused_with_what_to_do() {
     assert!(agent.pending_profile().is_none());
 }
 
-/// Row 814 review: discovery that fails ends; a change for the turn end retried after that is
-/// told why, not to wait for a list that is not coming.
 #[tokio::test]
-async fn an_at_turn_end_change_shows_why_model_discovery_failed() {
+async fn row_2404_the_first_request_reports_the_discovery_failure() {
     crate::test_support::isolated_env_test!();
     // No Codex is installed, so every discovery of the Codex list fails.
     std::env::set_var(
@@ -1107,32 +1127,12 @@ async fn an_at_turn_end_change_shows_why_model_discovery_failed() {
         std::env::temp_dir().join("chariox-no-codex-814"),
     );
     let turn = running(failing_turn_on("codex").await).await;
-    let key = default_account_catalog_key(&turn, "codex");
-    let projection = turn.runtime.owned.provider_catalog_projection.clone();
-
-    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
-        .await
-        .expect_err("no model list is held yet");
-    assert!(
-        refusal.to_string().contains("is still loading"),
-        "{refusal}"
-    );
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        while projection.load_failure(&key).is_none() {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the discovery the refused change started ends");
-
     let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
         .await
         .expect_err("the Codex list cannot be read");
     let message = refusal.to_string();
     assert!(!message.contains("is still loading"), "{message}");
     assert!(message.contains("could not be read"), "{message}");
-    let failure = projection.load_failure(&key).expect("the failure is kept");
-    assert!(message.contains(&failure), "{message} lacks {failure}");
     let agent = turn
         .runtime
         .owned
@@ -1164,12 +1164,10 @@ async fn clear_effort_at_turn_end(
         ),
     )
     .await
-    .expect("an at-turn-end change answers at once")
+    .expect("the change finishes after discovery")
 }
 
-// Row 814 review: clearing a running Codex agent's effort for the turn end gives it the variant
-// its model's list prefers. With no list held yet the change is refused until there is one, not
-// recorded without that variant: what the clear settles on never depends on the list being held.
+// Clearing effort must choose the preferred variant even if discovery is in flight.
 #[tokio::test]
 async fn clearing_effort_at_turn_end_resolves_the_same_with_a_cold_or_a_held_model_list() {
     crate::test_support::isolated_env_test!();
@@ -1208,13 +1206,9 @@ async fn clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(
     let projection = turn.runtime.owned.provider_catalog_projection.clone();
     let discovering = projection.lock_load(&key).await;
 
-    let refusal = clear_effort_at_turn_end(&turn, effort.clone())
-        .await
-        .expect_err("with no model list held, the variant cannot be chosen yet");
-    assert!(
-        refusal.to_string().contains("run the command again"),
-        "{refusal}"
-    );
+    let change = clear_effort_at_turn_end(&turn, effort);
+    tokio::pin!(change);
+    assert_waiting_for_catalog(&turn, change.as_mut()).await;
     let agent = turn
         .runtime
         .owned
@@ -1248,9 +1242,10 @@ async fn clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(
     }
     projection.update_scoped(&key, catalog);
 
-    let (agent, applies) = clear_effort_at_turn_end(&turn, effort)
+    drop(discovering);
+    let (agent, applies) = change
         .await
-        .expect("with the list held, the change is recorded");
+        .expect("the change uses the discovered variants");
     assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
     assert_eq!(
         agent.pending_profile().unwrap().effort.as_deref(),
@@ -1267,7 +1262,6 @@ async fn clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(
         .get_agent(&turn.agent_id)
         .unwrap();
     assert_eq!(agent.effort(), Some("high"));
-    drop(discovering);
 }
 
 async fn submit_next_prompt(
@@ -2260,10 +2254,8 @@ async fn an_idle_agent_profile_change_applies_while_the_app_lock_is_held() {
     }
 }
 
-/// Row 814: `--at-turn-end` must remain cheap even when the target agent happens to be idle,
-/// refusing immediately while model discovery is still running instead of blocking on it.
 #[tokio::test]
-async fn an_idle_agent_at_turn_end_change_never_waits_for_model_discovery() {
+async fn row_2404_an_idle_agent_applies_the_original_request_after_discovery() {
     crate::test_support::isolated_env_test!();
     let _claude = crate::test_support::TestClaudeExecutable::new();
     let turn = idle_turn_on("claude").await;
@@ -2271,34 +2263,11 @@ async fn an_idle_agent_at_turn_end_change_never_waits_for_model_discovery() {
     let projection = turn.runtime.owned.provider_catalog_projection.clone();
     let discovering = projection.lock_load(&key).await;
 
-    let refusal = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL),
-    )
-    .await
-    .expect("idle --at-turn-end must not block on model discovery")
-    .expect_err("no model list is held yet");
-    assert!(
-        refusal.to_string().contains("is still loading"),
-        "{refusal}"
-    );
+    let change = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL);
+    tokio::pin!(change);
+    assert_waiting_for_catalog(&turn, change.as_mut()).await;
     drop(discovering);
-
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let seen = projection.change_sequence();
-            if projection.cached_scoped(&key).is_some() {
-                break;
-            }
-            projection.wait_for_change_after(seen).await;
-        }
-    })
-    .await
-    .expect("background discovery publishes the held model list");
-
-    let (agent, applies) = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
-        .await
-        .expect("with the list held, idle --at-turn-end applies immediately");
+    let (agent, applies) = change.await.expect("the idle agent changes immediately");
     assert_eq!(applies, crate::local::SettingsApplies::Now);
     assert_eq!(agent.model(), Some(OFFLINE_CLAUDE_MODEL));
 }

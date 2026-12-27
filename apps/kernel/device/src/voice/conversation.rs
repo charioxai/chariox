@@ -6,28 +6,45 @@
 //! talks with the person and passes each request to the agent through `ask_chariox_agent`, which the caller's invoker
 //! turns into a normal prompt in the agent's pane. This module keeps the open conversations, carries the client's
 //! microphone frames up and the model's state, captions and audio down the `voice_conversation` feed.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::voice_capabilities::duplex::BoxFuture;
+use crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS;
 use base64::Engine as _;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 use crate::config::UserCredentialVaultConfig;
+use crate::dictation::streaming::{pcm16_rms_dbfs, DEFAULT_SPEECH_THRESHOLD_DBFS};
 use crate::error::DaemonError;
 use crate::local::{
     VoiceCaptionSpeaker, VoiceConversationEngine, VoiceConversationFeedEvent,
     VoiceConversationState, VoiceConversationTarget, VoiceConversationView,
     VOICE_CONVERSATION_INPUT_RATE_HZ, VOICE_CONVERSATION_MAX_FRAME_BYTES,
 };
-use crate::voice_capabilities::duplex::{AgentToolInvoker, DuplexAction};
+use crate::voice_capabilities::duplex::{
+    AgentToolInvoker, AgentToolOutcome, BoxFuture, DuplexAction, DuplexGuidance,
+    ToolInvocationOutcome,
+};
+use crate::voice_capabilities::reconnect::{
+    self, DropDecision, ReconnectParams, ReconnectPolicy, ReconnectPump, ReconnectResult,
+    ResumePrompt, TranscriptTurn, TurnReplyTracker,
+};
 use crate::voice_capabilities::{
     DuplexMark, DuplexSessionManager, StartDuplexSessionRequest, TurnEnd,
 };
 
 const FEED_BUFFER: usize = 512;
+/// Quiet beat after a reply finishes before asking OpenAI Realtime to answer a real user turn
+/// spoken during that reply, cancelled if the provider auto-starts the next response.
+const POST_REPLY_USER_TURN_QUIET: Duration = Duration::from_millis(350);
+const LIVE_FRAME_BACKLOG: usize = 256;
+/// Keep up to ~6 s of 16 kHz mono 16-bit audio while reconnecting so words spoken during a drop are heard.
+const MAX_UNCOMMITTED_AUDIO_BYTES: usize = VOICE_CONVERSATION_INPUT_RATE_HZ as usize * 2 * 6;
+/// Keep ~0.4 s of pre-speech audio before voice onset.
+const MAX_UNVOICED_AUDIO_BYTES: usize = VOICE_CONVERSATION_INPUT_RATE_HZ as usize * 2 * 2 / 5;
+const MAX_CONVERSATION_HISTORY_TURNS: usize = 32;
 /// A conversation nobody watches ends after this long, so a closed tab never leaves a paid live session open.
 pub fn unwatched_grace() -> Duration {
     #[cfg(any(test, feature = "test-support"))]
@@ -37,14 +54,29 @@ pub fn unwatched_grace() -> Duration {
     Duration::from_secs(15)
 }
 
+/// Matches `JITTER_LEAD_SECS = 0.04` in `browser-live-audio.ts` when an empty playout queue starts.
+const PLAYOUT_JITTER_LEAD: Duration = Duration::from_millis(40);
+
+/// Talk-specific `ask_chariox_agent` tool description (separate from Calls so Calls stay untouched).
+pub const TALK_AGENT_TOOL_DESCRIPTION: &str =
+    "Ask the person's Chariox agent to do work. Call ONLY when the request needs the person's own \
+     files, data, or account context, work or status in the Room, running commands or tools, or \
+     taking an action (including placing a phone call). Do NOT call for general questions, \
+     explanations, math, or conversation you can answer yourself.";
+
 /// What the live model is told before the person says anything.
 pub fn conversation_instructions(agent_name: &str) -> String {
     format!(
         "You are the voice of {agent_name}, the person's Chariox agent, in a live spoken conversation with the \
-         person you work for. Keep replies short and natural and stop when the person talks. You do not do the work \
-         yourself: whenever the person asks for anything, or asks about files, code, commands, tools, plans or \
-         facts, say in a few words that you are on it and call ask_chariox_agent with their request in their own \
-         words. Then tell them the answer briefly. Never read code, diffs, logs or long lists aloud: summarize them."
+         person you work for. Keep replies short and natural, in the language the person is speaking. \
+         Answer simple questions directly yourself without calling any tool: general knowledge, explanations, \
+         math, ideas, follow-ups, and normal conversation do not need a tool. Call ask_chariox_agent ONLY when \
+         the person asks about their own files, code, data, or account context, asks for work or status in the \
+         Room, or asks to run commands, use tools, or take an action (including placing a phone call). Pass \
+         their request in their own words, right away without asking to confirm first, and tell them in a few \
+         words in the person's language that you asked {agent_name} without claiming any result before the reply \
+         arrives. Then tell them the answer briefly and naturally in the same language. Never read code, diffs, \
+         logs or long lists aloud: summarize them."
     )
 }
 
@@ -62,7 +94,57 @@ pub struct VoiceConversations {
     sessions: Arc<DuplexSessionManager>,
     device: Arc<crate::device::DeviceServices>,
     open: Mutex<HashMap<String, Arc<Conversation>>>,
+    read_aloud_pauses: Mutex<HashMap<String, usize>>,
     me: Weak<VoiceConversations>,
+    reconnect_backoffs: Vec<Duration>,
+}
+
+/// RAII guard that pauses an owner's open read-aloud stream while press-to-talk or Hey phone runs,
+/// keeping the person's speaker setting on and preventing double-speaking.
+pub struct ReadAloudPause {
+    conversations: Arc<VoiceConversations>,
+    owner_id: String,
+}
+
+impl Drop for ReadAloudPause {
+    fn drop(&mut self) {
+        let resumed = {
+            let mut pauses = self
+                .conversations
+                .read_aloud_pauses
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match pauses.get_mut(&self.owner_id) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    pauses.remove(&self.owner_id);
+                    true
+                }
+                None => false,
+            }
+        };
+        if resumed {
+            let open = self.conversations.open();
+            for conversation in open.values() {
+                if conversation.owner_id == self.owner_id
+                    && matches!(conversation.engine, Engine::ReadAloud { .. })
+                {
+                    conversation
+                        .shared
+                        .read_aloud_drain_gen
+                        .fetch_add(1, Ordering::SeqCst);
+                    conversation
+                        .shared
+                        .read_aloud_paused
+                        .store(false, Ordering::SeqCst);
+                    conversation.shared.read_aloud_pause_changed.notify_one();
+                }
+            }
+        }
+    }
 }
 
 /// One open conversation.
@@ -76,6 +158,12 @@ pub struct Conversation {
 
 impl Drop for Conversation {
     fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.shared.abort_agent_tasks();
+        if let Engine::Live { stop, task, .. } = &self.engine {
+            let _ = stop.send(true);
+            task.abort();
+        }
         if let Some(handle) = self
             .lock_guard
             .lock()
@@ -89,10 +177,11 @@ impl Drop for Conversation {
 
 /// What produces a conversation's voice.
 enum Engine {
-    /// The live session the person talks with.
+    /// The live session the person talks with, with shared mid-session reconnect.
     Live {
-        session_id: String,
-        input_rate_hz: u32,
+        frames: mpsc::Sender<Vec<u8>>,
+        stop: watch::Sender<bool>,
+        task: tokio::task::AbortHandle,
     },
     /// Reads the agent's replies aloud as they stream; it does not listen. A cloud speech service keeps the Vault
     /// open for it while it runs.
@@ -107,14 +196,79 @@ enum Engine {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveResponse {
+    /// Direct voice reply, handover sentence, or spoken failure reason: mirror into pane history.
+    Mirror,
+    /// Reading aloud an answer that already stands in pane history: suppress pane mirroring for
+    /// this entire response (including any transcript flushed when the provider cancels).
+    Readback,
+}
+
+/// Tracks whether the live voice's current spoken reply is reading aloud an answer that already
+/// stands in the agent's pane history, so pane history keeps each answer once by origin rather
+/// than by comparing text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AgentReadbackState {
+    /// True once a pane-stored agent answer has been handed to the live voice and its readback
+    /// response has not yet started.
+    pending_readback: bool,
+    /// Mirror decision bound to the response currently in flight, if any.
+    active_response: Option<ActiveResponse>,
+}
+
+impl AgentReadbackState {
+    fn expect_readback(&mut self) {
+        self.pending_readback = true;
+    }
+
+    fn on_response_started(&mut self) {
+        self.active_response = Some(if std::mem::take(&mut self.pending_readback) {
+            ActiveResponse::Readback
+        } else {
+            ActiveResponse::Mirror
+        });
+    }
+
+    fn on_out_of_band_response_started(&mut self) {
+        self.active_response = Some(ActiveResponse::Readback);
+    }
+
+    fn on_response_finished(&mut self) {
+        self.active_response = None;
+    }
+
+    fn should_mirror_voice(&mut self) -> bool {
+        let active = self.active_response.get_or_insert_with(|| {
+            if std::mem::take(&mut self.pending_readback) {
+                ActiveResponse::Readback
+            } else {
+                ActiveResponse::Mirror
+            }
+        });
+        matches!(active, ActiveResponse::Mirror)
+    }
+}
+
 /// What the feed, the invoker and the action pump share.
 pub struct Shared {
     view: Mutex<VoiceConversationView>,
     pub feed: broadcast::Sender<VoiceConversationFeedEvent>,
+    history_mirror: broadcast::Sender<VoiceConversationFeedEvent>,
     speaker: AtomicBool,
+    speaker_changed: tokio::sync::Notify,
     audio_seq: AtomicU64,
     last_pushed_seq: Mutex<Option<u64>>,
     watchers: AtomicUsize,
+    read_aloud_paused: AtomicBool,
+    read_aloud_pause_changed: tokio::sync::Notify,
+    read_aloud_drain_gen: AtomicU64,
+    active_session_id: Mutex<Option<String>>,
+    in_flight_agent_work: AtomicUsize,
+    pending_agent_answers: Mutex<VecDeque<AgentToolOutcome>>,
+    agent_answer_ready: Notify,
+    agent_tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    closed: AtomicBool,
 }
 
 impl Shared {
@@ -135,11 +289,70 @@ impl Shared {
                 started_at_unix_ms: crate::session::unix_epoch_ms(),
             }),
             feed: broadcast::channel(FEED_BUFFER).0,
+            history_mirror: broadcast::channel(FEED_BUFFER).0,
             speaker: AtomicBool::new(true),
+            speaker_changed: tokio::sync::Notify::new(),
             audio_seq: AtomicU64::new(0),
             last_pushed_seq: Mutex::new(None),
             watchers: AtomicUsize::new(0),
+            read_aloud_paused: AtomicBool::new(false),
+            read_aloud_pause_changed: tokio::sync::Notify::new(),
+            read_aloud_drain_gen: AtomicU64::new(0),
+            active_session_id: Mutex::new(None),
+            in_flight_agent_work: AtomicUsize::new(0),
+            pending_agent_answers: Mutex::new(VecDeque::new()),
+            agent_answer_ready: Notify::new(),
+            agent_tasks: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
         })
+    }
+
+    fn set_active_session_id(&self, session_id: Option<String>) {
+        *self
+            .active_session_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = session_id;
+    }
+
+    fn active_session_id(&self) -> Option<String> {
+        self.active_session_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn abort_agent_tasks(&self) {
+        let handles = std::mem::take(
+            &mut *self
+                .agent_tasks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    fn has_pending_agent_answers(&self) -> bool {
+        !self
+            .pending_agent_answers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    }
+
+    fn pop_pending_agent_answer(&self) -> Option<AgentToolOutcome> {
+        self.pending_agent_answers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pop_front()
+    }
+
+    fn requeue_pending_agent_answer(&self, answer: AgentToolOutcome) {
+        self.pending_agent_answers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push_front(answer);
     }
 
     fn view(&self) -> MutexGuard<'_, VoiceConversationView> {
@@ -154,8 +367,76 @@ impl Shared {
             changed
         };
         if changed {
-            let _ = self.feed.send(VoiceConversationFeedEvent::State { state });
+            let event = VoiceConversationFeedEvent::State { state };
+            let _ = self.history_mirror.send(event.clone());
+            let _ = self.feed.send(event);
         }
+    }
+
+    /// Enters `Speaking` unless the agent is currently `Thinking` (or already `Speaking`).
+    pub fn enter_speaking(&self) {
+        let changed = {
+            let mut view = self.view();
+            if view.state != VoiceConversationState::Thinking
+                && view.state != VoiceConversationState::Speaking
+            {
+                view.state = VoiceConversationState::Speaking;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = self.feed.send(VoiceConversationFeedEvent::State {
+                state: VoiceConversationState::Speaking,
+            });
+        }
+    }
+
+    /// Leaves `Speaking` for `Listening` when a reply finishes cleanly, without disturbing `Thinking`.
+    pub fn leave_speaking(&self) -> bool {
+        let changed = {
+            let mut view = self.view();
+            if view.state == VoiceConversationState::Speaking {
+                view.state = VoiceConversationState::Listening;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = self.feed.send(VoiceConversationFeedEvent::State {
+                state: VoiceConversationState::Listening,
+            });
+        }
+        changed
+    }
+
+    /// Stops playback and leaves `Speaking` when a reply is cut short by a drop, error, cancellation,
+    /// or conversation end, without disturbing `Thinking`.
+    pub fn stop_speaking(&self) -> bool {
+        let was_speaking = {
+            let mut view = self.view();
+            if view.state == VoiceConversationState::Speaking {
+                view.state = VoiceConversationState::Listening;
+                true
+            } else {
+                false
+            }
+        };
+        if was_speaking {
+            let _ = self.feed.send(VoiceConversationFeedEvent::StopPlayback);
+            let _ = self.feed.send(VoiceConversationFeedEvent::State {
+                state: VoiceConversationState::Listening,
+            });
+        }
+        was_speaking
+    }
+
+    fn send_ended(&self, reason: String) {
+        let event = VoiceConversationFeedEvent::Ended { reason };
+        let _ = self.history_mirror.send(event.clone());
+        let _ = self.feed.send(event);
     }
 }
 
@@ -188,11 +469,25 @@ impl VoiceConversations {
         sessions: Arc<DuplexSessionManager>,
         device: Arc<crate::device::DeviceServices>,
     ) -> Arc<Self> {
+        Self::with_reconnect_backoffs(
+            sessions,
+            device,
+            reconnect::default_mid_session_retry_backoffs(),
+        )
+    }
+
+    pub fn with_reconnect_backoffs(
+        sessions: Arc<DuplexSessionManager>,
+        device: Arc<crate::device::DeviceServices>,
+        reconnect_backoffs: Vec<Duration>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             sessions,
             device,
             open: Mutex::new(HashMap::new()),
+            read_aloud_pauses: Mutex::new(HashMap::new()),
             me: me.clone(),
+            reconnect_backoffs,
         })
     }
 
@@ -260,6 +555,51 @@ impl VoiceConversations {
         views
     }
 
+    /// True when the owner has an active Talk conversation (`Live` or `StepByStep`), ignoring
+    /// read-aloud-only streams.
+    pub fn has_live_conversation(&self, owner_id: &str) -> bool {
+        self.open().values().any(|conversation| {
+            conversation.owner_id == owner_id
+                && !matches!(conversation.engine, Engine::ReadAloud { .. })
+        })
+    }
+
+    /// Pauses any open read-aloud stream for `owner_id`, halting playback immediately and
+    /// discarding replies emitted until dropped, without ending the stream or changing speaker state.
+    pub fn suspend_read_aloud(self: &Arc<Self>, owner_id: &str) -> ReadAloudPause {
+        let first = {
+            let mut pauses = self
+                .read_aloud_pauses
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let count = pauses.entry(owner_id.to_owned()).or_insert(0);
+            *count += 1;
+            *count == 1
+        };
+        if first {
+            let open = self.open();
+            for conversation in open.values() {
+                if conversation.owner_id == owner_id
+                    && matches!(conversation.engine, Engine::ReadAloud { .. })
+                {
+                    conversation
+                        .shared
+                        .read_aloud_paused
+                        .store(true, Ordering::SeqCst);
+                    conversation.shared.read_aloud_pause_changed.notify_one();
+                    let _ = conversation
+                        .shared
+                        .feed
+                        .send(VoiceConversationFeedEvent::StopPlayback);
+                }
+            }
+        }
+        ReadAloudPause {
+            conversations: Arc::clone(self),
+            owner_id: owner_id.to_owned(),
+        }
+    }
+
     fn owned(
         &self,
         owner_id: &str,
@@ -289,6 +629,11 @@ impl VoiceConversations {
                 stand_in: false,
             },
         );
+        let base_instructions = conversation_instructions(&new.agent_name);
+        let invoker: Arc<dyn AgentToolInvoker> = Arc::new(ThinkingInvoker {
+            inner: new.invoker,
+            shared: Arc::clone(&shared),
+        });
         let started = self
             .sessions
             .start_session(StartDuplexSessionRequest {
@@ -296,14 +641,14 @@ impl VoiceConversations {
                 provider_id: new.provider_id.clone(),
                 room_session_id: new.target.session_id.clone(),
                 agent_id: new.target.agent_id.clone(),
-                voice: new.voice,
-                instructions: Some(conversation_instructions(&new.agent_name)),
-                vault: new.vault,
-                invoker: Arc::new(ThinkingInvoker {
-                    inner: new.invoker,
-                    shared: Arc::clone(&shared),
-                }),
+                voice: new.voice.clone(),
+                instructions: Some(base_instructions.clone()),
+                tool_description: Some(TALK_AGENT_TOOL_DESCRIPTION.to_owned()),
+                vault: new.vault.clone(),
+                invoker: Arc::clone(&invoker),
                 turn_end: TurnEnd::Certain,
+                interrupt_response: false,
+                stream_handover_speech: true,
             })
             .await?;
         if started.summary.endpoint_overridden {
@@ -318,23 +663,42 @@ impl VoiceConversations {
                 .await;
             return Err(self.device_locked_error());
         }
+        shared.set_active_session_id(Some(started.summary.session_id.clone()));
+        let (frames_tx, frames_rx) = mpsc::channel(LIVE_FRAME_BACKLOG);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let live_plan = LiveConversationPlan {
+            sessions: Arc::clone(&self.sessions),
+            owner_id: new.owner_id.clone(),
+            provider_id: new.provider_id,
+            room_session_id: new.target.session_id,
+            agent_id: new.target.agent_id,
+            voice: new.voice,
+            base_instructions,
+            vault: new.vault,
+            invoker,
+            retry_backoffs: self.reconnect_backoffs.clone(),
+        };
+        let task = tokio::spawn(run_live_conversation(
+            self.me.clone(),
+            conversation_id.clone(),
+            live_plan,
+            started,
+            frames_rx,
+            stop_rx,
+            Arc::clone(&shared),
+        ));
         let conversation = Arc::new(Conversation {
             owner_id: new.owner_id,
             from_device_screen: new.from_device_screen,
             lock_guard: Mutex::new(None),
             engine: Engine::Live {
-                session_id: started.summary.session_id,
-                input_rate_hz: started.summary.input_sample_rate_hz,
+                frames: frames_tx,
+                stop: stop_tx,
+                task: task.abort_handle(),
             },
             shared: Arc::clone(&shared),
         });
-        self.keep(conversation_id.clone(), Arc::clone(&conversation));
-        tokio::spawn(pump_actions(
-            self.me.clone(),
-            conversation_id,
-            started.actions,
-            shared,
-        ));
+        self.keep(conversation_id, Arc::clone(&conversation));
         let view = conversation.shared.view().clone();
         Ok(view)
     }
@@ -375,6 +739,7 @@ impl VoiceConversations {
         let (id, follower) = (conversation_id.clone(), Arc::clone(&shared));
         let task = tokio::spawn(async move {
             let reason = super::step_by_step::run(parts, received, Arc::clone(&follower)).await;
+            follower.stop_speaking();
             if let Some(conversations) = conversations.upgrade() {
                 if conversations.open().remove(&id).is_some() {
                     let _ = follower
@@ -481,6 +846,17 @@ impl VoiceConversations {
                 service: voice.selected_service().id().to_owned(),
             },
         );
+        if self
+            .read_aloud_pauses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&owner_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            shared.read_aloud_paused.store(true, Ordering::SeqCst);
+        }
         let replies = voice.replies().listen(&target.session_id, &target.agent_id);
         let task = tokio::spawn(read_aloud(
             self.me.clone(),
@@ -549,21 +925,7 @@ impl VoiceConversations {
             *last = Some(seq);
         }
         match &conversation.engine {
-            Engine::Live {
-                session_id,
-                input_rate_hz,
-            } => {
-                let pcm = crate::calls::resample_pcm16_linear(
-                    &pcm,
-                    VOICE_CONVERSATION_INPUT_RATE_HZ,
-                    *input_rate_hz,
-                );
-                self.sessions
-                    .send_audio_pcm16(owner_id, session_id, &pcm)
-                    .await
-            }
-            // A full backlog drops this frame: the endpointer hears a short gap, the kernel holds no more audio.
-            Engine::StepByStep { frames, .. } => {
+            Engine::Live { frames, .. } | Engine::StepByStep { frames, .. } => {
                 let _ = frames.try_send(pcm);
                 Ok(())
             }
@@ -581,6 +943,10 @@ impl VoiceConversations {
         let conversation = self.owned(owner_id, conversation_id)?;
         conversation.shared.speaker.store(speaker, Ordering::SeqCst);
         if !speaker {
+            conversation.shared.speaker_changed.notify_one();
+            if let Some(session_id) = conversation.shared.active_session_id() {
+                self.sessions.cancel_speech(owner_id, &session_id);
+            }
             let _ = conversation
                 .shared
                 .feed
@@ -599,23 +965,33 @@ impl VoiceConversations {
     ) -> Result<(), DaemonError> {
         let conversation = self.owned(owner_id, conversation_id)?;
         self.open().remove(conversation_id);
+        conversation.shared.closed.store(true, Ordering::SeqCst);
+        conversation.shared.abort_agent_tasks();
         let stopped = match &conversation.engine {
-            Engine::Live { session_id, .. } => self
-                .sessions
-                .stop_session(owner_id, session_id)
-                .await
-                .map(|_| ()),
+            Engine::Live { stop, task, .. } => {
+                let _ = stop.send(true);
+                task.abort();
+                if let Some(session_id) = conversation.shared.active_session_id() {
+                    match self.sessions.stop_session(owner_id, &session_id).await {
+                        Ok(_) => Ok(()),
+                        Err(DaemonError::RelayTransport { ref code, .. })
+                            if code == "voice_duplex_session_unknown" =>
+                        {
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
             Engine::StepByStep { task, .. } | Engine::ReadAloud { task, .. } => {
                 task.abort();
                 Ok(())
             }
         };
-        let _ = conversation
-            .shared
-            .feed
-            .send(VoiceConversationFeedEvent::Ended {
-                reason: reason.to_owned(),
-            });
+        conversation.shared.stop_speaking();
+        conversation.shared.send_ended(reason.to_owned());
         stopped
     }
 
@@ -648,6 +1024,18 @@ impl VoiceConversations {
         self.owned(owner_id, conversation_id)
             .ok()
             .map(|conversation| conversation.shared.feed.subscribe())
+    }
+
+    /// Passive subscription for mirroring live voice captions into the focused agent's pane
+    /// history: omits voice readbacks of answers already stored in the agent's pane.
+    pub fn subscribe_history_mirror(
+        &self,
+        owner_id: &str,
+        conversation_id: &str,
+    ) -> Option<broadcast::Receiver<VoiceConversationFeedEvent>> {
+        self.owned(owner_id, conversation_id)
+            .ok()
+            .map(|conversation| conversation.shared.history_mirror.subscribe())
     }
 }
 
@@ -725,7 +1113,63 @@ fn end_when_device_locks(
     Some(handle.abort_handle())
 }
 
-/// Shows "thinking" while the agent works on a request the live model passed to it.
+/// Delay before the first soft waiting chime while the agent is still thinking with no sentence yet.
+const WAITING_CHIME_FIRST_DELAY: Duration = Duration::from_millis(4500);
+/// Interval between subsequent soft waiting chimes until the first sentence arrives.
+const WAITING_CHIME_INTERVAL: Duration = Duration::from_secs(5);
+const WAITING_CHIME_RATE_HZ: u32 = 24_000;
+
+/// Synthesizes a quiet, short warm tone (120 ms, 24 kHz PCM16LE) so the person hears a gentle
+/// sound of life during a long handover wait without colliding with spoken replies.
+fn waiting_chime_pcm_base64() -> String {
+    let samples = (WAITING_CHIME_RATE_HZ as usize * 120) / 1000;
+    let mut pcm = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        let t = i as f32 / WAITING_CHIME_RATE_HZ as f32;
+        let progress = i as f32 / samples as f32;
+        let envelope = (std::f32::consts::PI * progress).sin();
+        let wave = (2.0 * std::f32::consts::PI * 523.25 * t).sin() * 0.65
+            + (2.0 * std::f32::consts::PI * 659.25 * t).sin() * 0.35;
+        let sample = (wave * envelope * 1600.0).clamp(-32767.0, 32767.0) as i16;
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(pcm)
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_waiting_chime(shared: Arc<Shared>) -> Option<AbortOnDrop> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    let handle = runtime.spawn(async move {
+        let chime = waiting_chime_pcm_base64();
+        tokio::time::sleep(WAITING_CHIME_FIRST_DELAY).await;
+        loop {
+            if shared.speaker.load(Ordering::SeqCst)
+                && shared.view().state == VoiceConversationState::Thinking
+            {
+                let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
+                let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
+                    seq,
+                    sample_rate_hz: WAITING_CHIME_RATE_HZ,
+                    pcm_base64: chime.clone(),
+                });
+            }
+            tokio::time::sleep(WAITING_CHIME_INTERVAL).await;
+        }
+    });
+    Some(AbortOnDrop(handle.abort_handle()))
+}
+
+/// Shows "thinking" while the agent works on a request the live model passed to it, plays a gentle
+/// sound-of-life chime during long waits before the first answer sentence streams, and keeps
+/// in-flight pane-agent work alive across a mid-conversation live-voice WebSocket drop so the
+/// finished answer is still spoken on the reconnected session.
 struct ThinkingInvoker {
     inner: Arc<dyn AgentToolInvoker>,
     shared: Arc<Shared>,
@@ -739,38 +1183,387 @@ impl AgentToolInvoker for ThinkingInvoker {
         prompt: &'a str,
     ) -> BoxFuture<'a, Result<String, DaemonError>> {
         Box::pin(async move {
-            self.shared.set_state(VoiceConversationState::Thinking);
-            let answer = self.inner.invoke_agent(session_id, agent_id, prompt).await;
-            self.shared.set_state(VoiceConversationState::Listening);
-            answer
+            self.invoke_agent_outcome(session_id, agent_id, prompt)
+                .await
+                .map(|outcome| outcome.text)
+        })
+    }
+
+    fn invoke_agent_outcome<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<AgentToolOutcome, DaemonError>> {
+        let inner = Arc::clone(&self.inner);
+        let shared = Arc::clone(&self.shared);
+        let session_id = session_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let prompt = prompt.to_owned();
+        Box::pin(async move {
+            shared.in_flight_agent_work.fetch_add(1, Ordering::SeqCst);
+            shared.set_state(VoiceConversationState::Thinking);
+            let _chime = spawn_waiting_chime(Arc::clone(&shared));
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let shared_task = Arc::clone(&shared);
+            let handle = tokio::spawn(async move {
+                let result = inner
+                    .invoke_agent_outcome(&session_id, &agent_id, &prompt)
+                    .await;
+                let remaining = shared_task
+                    .in_flight_agent_work
+                    .fetch_sub(1, Ordering::SeqCst)
+                    .saturating_sub(1);
+                if shared_task.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                match reply_tx.send(result) {
+                    Ok(()) => {
+                        if remaining == 0
+                            && !shared_task.has_pending_agent_answers()
+                            && shared_task.view().state == VoiceConversationState::Thinking
+                        {
+                            shared_task.set_state(VoiceConversationState::Listening);
+                        }
+                    }
+                    Err(detached_result) => {
+                        let stored_in_pane = detached_result.as_ref().is_ok_and(|answer| {
+                            answer.stored_in_pane && !answer.text.trim().is_empty()
+                        });
+                        let spoken = match detached_result {
+                            Ok(answer) if !answer.text.trim().is_empty() => format!(
+                                "The agent finished working on the person's request and replied:\n{}\n\
+                                 Tell the person this answer briefly and naturally.",
+                                answer.text.trim()
+                            ),
+                            Ok(_) => "The agent finished working on the person's request. \
+                                      Let the person know briefly."
+                                .to_owned(),
+                            Err(error) => format!(
+                                "The agent could not finish the request: {}. Tell the person briefly.",
+                                reconnect::daemon_error_reason(&error)
+                            ),
+                        };
+                        shared_task
+                            .pending_agent_answers
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .push_back(AgentToolOutcome {
+                                text: spoken,
+                                stored_in_pane,
+                            });
+                        shared_task.agent_answer_ready.notify_one();
+                        if remaining == 0
+                            && !shared_task.has_pending_agent_answers()
+                            && shared_task.view().state == VoiceConversationState::Thinking
+                        {
+                            shared_task.set_state(VoiceConversationState::Listening);
+                        }
+                    }
+                }
+            });
+            {
+                let mut tasks = shared
+                    .agent_tasks
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                tasks.retain(|existing| !existing.is_finished());
+                tasks.push(handle.abort_handle());
+            }
+            match reply_rx.await {
+                Ok(result) => result,
+                Err(_) => Err(conversation_error(
+                    "voice_conversation_ended",
+                    "The voice conversation ended before the agent finished.",
+                )),
+            }
+        })
+    }
+
+    fn invoke_agent_streaming<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+        on_sentence: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<'a, Result<ToolInvocationOutcome, DaemonError>> {
+        let inner = Arc::clone(&self.inner);
+        let shared = Arc::clone(&self.shared);
+        let session_id = session_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let prompt = prompt.to_owned();
+        Box::pin(async move {
+            shared.in_flight_agent_work.fetch_add(1, Ordering::SeqCst);
+            shared.set_state(VoiceConversationState::Thinking);
+            let chime = Arc::new(Mutex::new(spawn_waiting_chime(Arc::clone(&shared))));
+            let (inner_tx, mut inner_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let chime_for_forwarder = Arc::clone(&chime);
+            let shared_for_forwarder = Arc::clone(&shared);
+            let forwarder = tokio::spawn(async move {
+                while let Some(sentence) = inner_rx.recv().await {
+                    // Stop the waiting chime as soon as the first real answer sentence arrives.
+                    let _ = chime_for_forwarder
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if shared_for_forwarder.view().state == VoiceConversationState::Thinking {
+                        shared_for_forwarder.set_state(VoiceConversationState::Speaking);
+                    }
+                    if on_sentence.send(sentence).is_err() {
+                        break;
+                    }
+                }
+            });
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let shared_task = Arc::clone(&shared);
+            let chime_for_task = Arc::clone(&chime);
+            let handle = tokio::spawn(async move {
+                let result = inner
+                    .invoke_agent_streaming(&session_id, &agent_id, &prompt, inner_tx)
+                    .await;
+                let _ = forwarder.await;
+                let _ = chime_for_task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let remaining = shared_task
+                    .in_flight_agent_work
+                    .fetch_sub(1, Ordering::SeqCst)
+                    .saturating_sub(1);
+                if shared_task.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                match reply_tx.send(result) {
+                    Ok(()) => {
+                        if remaining == 0
+                            && !shared_task.has_pending_agent_answers()
+                            && shared_task.view().state == VoiceConversationState::Thinking
+                        {
+                            shared_task.set_state(VoiceConversationState::Listening);
+                        }
+                    }
+                    Err(detached_result) => {
+                        let stored_in_pane = detached_result.as_ref().is_ok_and(|answer| {
+                            answer.stored_in_pane && !answer.reply.trim().is_empty()
+                        });
+                        let spoken = match detached_result {
+                            Ok(answer) if !answer.reply.trim().is_empty() => format!(
+                                "The agent finished working on the person's request and replied:\n{}\n\
+                                 Tell the person this answer briefly and naturally.",
+                                answer.reply.trim()
+                            ),
+                            Ok(_) => "The agent finished working on the person's request. \
+                                      Let the person know briefly."
+                                .to_owned(),
+                            Err(error) => format!(
+                                "The agent could not finish the request: {}. Tell the person briefly.",
+                                reconnect::daemon_error_reason(&error)
+                            ),
+                        };
+                        shared_task
+                            .pending_agent_answers
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .push_back(AgentToolOutcome {
+                                text: spoken,
+                                stored_in_pane,
+                            });
+                        shared_task.agent_answer_ready.notify_one();
+                        if remaining == 0
+                            && !shared_task.has_pending_agent_answers()
+                            && shared_task.view().state == VoiceConversationState::Thinking
+                        {
+                            shared_task.set_state(VoiceConversationState::Listening);
+                        }
+                    }
+                }
+            });
+            {
+                let mut tasks = shared
+                    .agent_tasks
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                tasks.retain(|existing| !existing.is_finished());
+                tasks.push(handle.abort_handle());
+            }
+            match reply_rx.await {
+                Ok(result) => result,
+                Err(_) => Err(conversation_error(
+                    "voice_conversation_ended",
+                    "The voice conversation ended before the agent finished.",
+                )),
+            }
         })
     }
 }
 
-async fn pump_actions(
-    conversations: Weak<VoiceConversations>,
-    conversation_id: String,
-    mut actions: broadcast::Receiver<DuplexAction>,
-    shared: Arc<Shared>,
-) {
-    let mut captions = Captions::default();
-    let reason = loop {
-        let action = match actions.recv().await {
-            Ok(action) => action,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => {
-                break "The voice service closed the conversation.".to_owned()
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Tracks committed user turns against responses so late input transcriptions for an already-answered
+/// turn (or an automatically started follow-up) never trigger an unsolicited `response.create`.
+#[derive(Default)]
+struct PendingFollowUpTurns {
+    /// Committed user `item_id`s not yet covered by a `ResponseStarted`.
+    unserved_items: std::collections::BTreeSet<String>,
+    /// Committed user `item_id`s already covered by a `ResponseStarted` (bounded FIFO).
+    served_items: std::collections::VecDeque<String>,
+    /// Speech bursts during an active response without a committed `item_id` (fallback for frames
+    /// or transports that omit `input_audio_buffer.committed`).
+    unserved_unidentified_speech: usize,
+    /// Whether the current speech burst was already counted against the active response.
+    speech_counted_during_reply: bool,
+    /// True once a genuinely unserved user turn has a final transcript with words.
+    has_unanswered_words: bool,
+}
+
+impl PendingFollowUpTurns {
+    const MAX_SERVED_ITEMS: usize = 64;
+
+    fn on_speech_started(&mut self, response_active: bool) {
+        self.speech_counted_during_reply = response_active;
+        if response_active {
+            self.unserved_unidentified_speech += 1;
+        }
+    }
+
+    fn on_speech_stopped(&mut self, response_active: bool) {
+        if response_active && !self.speech_counted_during_reply {
+            self.unserved_unidentified_speech += 1;
+        }
+        self.speech_counted_during_reply = false;
+    }
+
+    fn on_turn_committed(&mut self, item_id: String) {
+        self.unserved_unidentified_speech = self.unserved_unidentified_speech.saturating_sub(1);
+        if !self.served_items.iter().any(|seen| seen == &item_id) {
+            self.unserved_items.insert(item_id);
+        }
+    }
+
+    fn on_response_started(&mut self) {
+        for item_id in std::mem::take(&mut self.unserved_items) {
+            if !self.served_items.iter().any(|seen| seen == &item_id) {
+                self.served_items.push_back(item_id);
+                if self.served_items.len() > Self::MAX_SERVED_ITEMS {
+                    self.served_items.pop_front();
+                }
             }
-        };
+        }
+        self.unserved_unidentified_speech = 0;
+        self.speech_counted_during_reply = false;
+        self.has_unanswered_words = false;
+    }
+
+    fn on_user_transcribed(&mut self, item_id: Option<&str>, has_words: bool) -> bool {
+        match item_id {
+            Some(id) => {
+                if self.served_items.iter().any(|seen| seen == id) {
+                    return self.has_unanswered_words;
+                }
+                if self.unserved_items.contains(id) {
+                    if has_words {
+                        self.has_unanswered_words = true;
+                    } else {
+                        self.unserved_items.remove(id);
+                    }
+                } else if self.unserved_unidentified_speech > 0 {
+                    self.unserved_unidentified_speech -= 1;
+                    if has_words {
+                        self.has_unanswered_words = true;
+                    }
+                }
+            }
+            None => {
+                if self.unserved_unidentified_speech > 0 {
+                    self.unserved_unidentified_speech -= 1;
+                    if has_words {
+                        self.has_unanswered_words = true;
+                    }
+                } else if !self.unserved_items.is_empty() && has_words {
+                    self.has_unanswered_words = true;
+                }
+            }
+        }
+        self.has_unanswered_words
+    }
+
+    fn has_unanswered_words(&self) -> bool {
+        self.has_unanswered_words
+    }
+}
+
+fn advance_playout_clock(
+    playout_ends_at: &mut Option<tokio::time::Instant>,
+    pcm_bytes: usize,
+    sample_rate_hz: u32,
+) {
+    let samples = pcm_bytes / 2;
+    if samples == 0 || sample_rate_hz == 0 {
+        return;
+    }
+    let duration = Duration::from_secs_f64(samples as f64 / f64::from(sample_rate_hz));
+    let now = tokio::time::Instant::now();
+    let start = playout_ends_at
+        .filter(|&end| end > now)
+        .unwrap_or(now + PLAYOUT_JITTER_LEAD);
+    *playout_ends_at = Some(start + duration);
+}
+
+fn voice_still_sounding(shared: &Shared, playout_ends_at: Option<tokio::time::Instant>) -> bool {
+    shared.speaker.load(Ordering::SeqCst)
+        && playout_ends_at.is_some_and(|end| end > tokio::time::Instant::now())
+}
+
+#[derive(Default)]
+struct TalkReplies {
+    playout_ends_at: Option<tokio::time::Instant>,
+    captions: Captions,
+    response_active: bool,
+    person_speaking: bool,
+    pending_turns: PendingFollowUpTurns,
+    deferred_user_reply: Option<tokio::time::Instant>,
+    readback: AgentReadbackState,
+}
+
+impl TalkReplies {
+    fn finish_playout(&mut self, shared: &Shared) {
+        self.playout_ends_at = None;
+        if self.response_active {
+            return;
+        }
+        if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0 {
+            shared.leave_speaking();
+        }
+        if self.pending_turns.has_unanswered_words()
+            && !self.person_speaking
+            && self.deferred_user_reply.is_none()
+        {
+            self.deferred_user_reply =
+                Some(tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET);
+        }
+    }
+
+    fn end_playback(&mut self, shared: &Shared) {
+        self.playout_ends_at = None;
+        self.captions.close_line();
+        shared.stop_speaking();
+    }
+
+    fn apply(&mut self, shared: &Shared, action: DuplexAction) {
         match action {
             DuplexAction::PlayAudio {
                 pcm,
                 sample_rate_hz,
             } => {
-                if shared.view().state != VoiceConversationState::Thinking {
-                    shared.set_state(VoiceConversationState::Speaking);
-                }
+                self.response_active = true;
+                shared.enter_speaking();
                 if shared.speaker.load(Ordering::SeqCst) {
+                    advance_playout_clock(&mut self.playout_ends_at, pcm.len(), sample_rate_hz);
                     let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
                     let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
                         seq,
@@ -780,40 +1573,606 @@ async fn pump_actions(
                 }
             }
             DuplexAction::Transcript { role, text } => {
-                let speaker = if role == "user" {
+                let is_user = role.eq_ignore_ascii_case("user");
+                let speaker = if is_user {
                     VoiceCaptionSpeaker::Person
                 } else {
                     VoiceCaptionSpeaker::Voice
                 };
-                if let Some(caption) = captions.add(speaker, &text) {
+                let mirror_caption = is_user || self.readback.should_mirror_voice();
+                if let Some(caption) = self.captions.add(speaker, &text) {
+                    if mirror_caption {
+                        let _ = shared.history_mirror.send(caption.clone());
+                    }
                     let _ = shared.feed.send(caption);
                 }
             }
-            DuplexAction::StopPlayback => {
-                captions.close_line();
-                let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
-                shared.set_state(VoiceConversationState::Listening);
+            DuplexAction::AgentToolCompleted { stored_in_pane, .. } => {
+                if stored_in_pane {
+                    self.readback.expect_readback();
+                }
             }
-            DuplexAction::Mark(DuplexMark::ResponseFinished) => {
-                captions.close_line();
-                if shared.view().state == VoiceConversationState::Speaking {
+            DuplexAction::UserTurnCommitted { item_id } => {
+                self.pending_turns.on_turn_committed(item_id);
+            }
+            DuplexAction::UserTurnTranscribed { item_id, has_words } => {
+                if self
+                    .pending_turns
+                    .on_user_transcribed(item_id.as_deref(), has_words)
+                    && !self.response_active
+                    && !self.person_speaking
+                    && self.deferred_user_reply.is_none()
+                {
+                    self.deferred_user_reply =
+                        Some(tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET);
+                }
+            }
+            DuplexAction::ReplyDropped(_) => {
+                self.response_active = false;
+                self.readback.on_response_finished();
+                self.end_playback(shared);
+                if self.pending_turns.has_unanswered_words() && !self.person_speaking {
+                    self.deferred_user_reply =
+                        Some(tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET);
+                }
+            }
+            DuplexAction::StopPlayback => {
+                self.playout_ends_at = None;
+                self.response_active = false;
+                self.captions.close_line();
+                let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
+                if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0 {
                     shared.set_state(VoiceConversationState::Listening);
                 }
             }
-            DuplexAction::Closed { reason } => {
-                break reason
-                    .unwrap_or_else(|| "The voice service closed the conversation.".to_owned());
-            }
+            DuplexAction::Mark(mark) => match mark {
+                DuplexMark::CallerSpeechStarted => {
+                    self.person_speaking = true;
+                    self.deferred_user_reply = None;
+                    self.pending_turns.on_speech_started(self.response_active);
+                }
+                DuplexMark::CallerSpeechStopped => {
+                    self.person_speaking = false;
+                    self.pending_turns.on_speech_stopped(self.response_active);
+                    if !self.response_active && self.pending_turns.has_unanswered_words() {
+                        self.deferred_user_reply =
+                            Some(tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET);
+                    }
+                }
+                DuplexMark::CallerWordless => {}
+                DuplexMark::ResponseStarted => {
+                    self.readback.on_response_started();
+                    self.response_active = true;
+                    self.deferred_user_reply = None;
+                    self.pending_turns.on_response_started();
+                }
+                DuplexMark::OutOfBandResponseStarted => {
+                    // Out-of-band speech (handover ack or streamed answer sentence) reads back
+                    // pane-owned handover progress without consuming pending readback or serving
+                    // pending caller follow-ups.
+                    self.readback.on_out_of_band_response_started();
+                    self.response_active = true;
+                    self.deferred_user_reply = None;
+                }
+                DuplexMark::ResponseFinished => {
+                    self.readback.on_response_finished();
+                    self.response_active = false;
+                    self.captions.close_line();
+                    if !voice_still_sounding(shared, self.playout_ends_at) {
+                        self.finish_playout(shared);
+                    }
+                }
+                DuplexMark::CallerWords => {}
+            },
             _ => {}
         }
+    }
+}
+
+struct LiveConversationPlan {
+    sessions: Arc<DuplexSessionManager>,
+    owner_id: String,
+    provider_id: String,
+    room_session_id: String,
+    agent_id: String,
+    voice: Option<String>,
+    base_instructions: String,
+    vault: Option<UserCredentialVaultConfig>,
+    invoker: Arc<dyn AgentToolInvoker>,
+    retry_backoffs: Vec<Duration>,
+}
+
+#[derive(Default)]
+struct UncommittedUserAudio {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+    voiced: bool,
+}
+
+impl UncommittedUserAudio {
+    fn push(&mut self, pcm: Vec<u8>, voiced: bool) {
+        self.voiced |= voiced;
+        self.bytes = self.bytes.saturating_add(pcm.len());
+        self.chunks.push_back(pcm);
+        let limit = if self.voiced {
+            MAX_UNCOMMITTED_AUDIO_BYTES
+        } else {
+            MAX_UNVOICED_AUDIO_BYTES
+        };
+        while self.bytes > limit {
+            if let Some(dropped) = self.chunks.pop_front() {
+                self.bytes = self.bytes.saturating_sub(dropped.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    async fn next_frame(
+        &mut self,
+        frames: &mut mpsc::Receiver<Vec<u8>>,
+        holding: bool,
+    ) -> Option<Vec<u8>> {
+        if !holding {
+            if let Some(frame) = self.chunks.pop_front() {
+                self.bytes -= frame.len();
+                if self.chunks.is_empty() {
+                    self.voiced = false;
+                }
+                return Some(frame);
+            }
+        }
+        frames.recv().await
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.bytes = 0;
+        self.voiced = false;
+    }
+}
+
+fn clear_thinking_if_idle(shared: &Shared) {
+    if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0
+        && !shared.has_pending_agent_answers()
+        && shared.view().state == VoiceConversationState::Thinking
+    {
+        shared.set_state(VoiceConversationState::Listening);
+    }
+}
+
+struct ConversationReconnectPump<'a> {
+    frames_rx: &'a mut mpsc::Receiver<Vec<u8>>,
+    stop_rx: &'a mut watch::Receiver<bool>,
+    shared: &'a Arc<Shared>,
+    uncommitted: &'a mut UncommittedUserAudio,
+}
+
+impl ReconnectPump for ConversationReconnectPump<'_> {
+    fn is_ended(&self) -> bool {
+        self.shared.closed.load(Ordering::SeqCst) || *self.stop_rx.borrow()
+    }
+
+    fn run_until_ended(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            loop {
+                if self.is_ended() {
+                    return;
+                }
+                tokio::select! {
+                    changed = self.stop_rx.changed() => {
+                        if changed.is_err() || *self.stop_rx.borrow() {
+                            return;
+                        }
+                    }
+                    frame = self.frames_rx.recv() => {
+                        let Some(frame) = frame else { return };
+                        let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
+                        self.uncommitted.push(frame, voiced);
+                    }
+                }
+            }
+        })
+    }
+}
+
+async fn run_live_conversation(
+    conversations: Weak<VoiceConversations>,
+    conversation_id: String,
+    plan: LiveConversationPlan,
+    mut current: crate::voice_capabilities::StartedDuplexSession,
+    mut frames_rx: mpsc::Receiver<Vec<u8>>,
+    mut stop_rx: watch::Receiver<bool>,
+    shared: Arc<Shared>,
+) {
+    let mut replies = TalkReplies::default();
+    let mut history: Vec<TranscriptTurn> = Vec::new();
+    let mut uncommitted = UncommittedUserAudio::default();
+    let mut turn_tracker = TurnReplyTracker::default();
+    let mut pending_resume: Option<ResumePrompt> = None;
+    let mut policy = ReconnectPolicy::new(TurnEnd::Certain);
+
+    let end_reason: Option<String> = 'session: loop {
+        let session_started_at = Instant::now();
+        let mut session_healthy = false;
+        let session_id = current.summary.session_id.clone();
+        let input_rate_hz = current.summary.input_sample_rate_hz;
+        shared.set_active_session_id(Some(session_id.clone()));
+        if shared.closed.load(Ordering::SeqCst) || *stop_rx.borrow() {
+            let _ = plan
+                .sessions
+                .stop_session(&plan.owner_id, &session_id)
+                .await;
+            shared.set_active_session_id(None);
+            break 'session None;
+        }
+
+        // Replay uncommitted user speech buffered before/during reconnect without discarding it
+        // until the new session commits it, so an immediate setting refusal never drops words.
+        let mut initial_failure: Option<String> = None;
+        for chunk in &uncommitted.chunks {
+            let pcm = crate::calls::resample_pcm16_linear(
+                chunk,
+                VOICE_CONVERSATION_INPUT_RATE_HZ,
+                input_rate_hz,
+            );
+            if !pcm.is_empty() {
+                if let Err(error) = plan
+                    .sessions
+                    .send_audio_pcm16(&plan.owner_id, &session_id, &pcm)
+                    .await
+                {
+                    initial_failure = Some(reconnect::daemon_error_reason(&error));
+                    break;
+                }
+            }
+        }
+
+        if initial_failure.is_none() {
+            while let Some(answer) = shared.pop_pending_agent_answer() {
+                let guidance = DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
+                match plan
+                    .sessions
+                    .send_guidance(&plan.owner_id, &session_id, guidance)
+                    .await
+                {
+                    Ok(()) => {
+                        if answer.stored_in_pane {
+                            replies.readback.expect_readback();
+                        }
+                        pending_resume = None;
+                        turn_tracker.mark_resume_sent();
+                        clear_thinking_if_idle(&shared);
+                    }
+                    Err(error) => {
+                        shared.requeue_pending_agent_answer(answer);
+                        initial_failure = Some(reconnect::daemon_error_reason(&error));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if initial_failure.is_none() && shared.in_flight_agent_work.load(Ordering::SeqCst) == 0 {
+            if let Some(resume) = pending_resume {
+                let prompt_text = match resume {
+                    ResumePrompt::UnansweredUser => {
+                        "Answer the person's last message briefly and naturally."
+                    }
+                    ResumePrompt::InterruptedReply => {
+                        "Your previous reply was interrupted mid-sentence by a brief connection drop. \
+                         Briefly finish your answer naturally."
+                    }
+                };
+                let guidance = DuplexGuidance::new(prompt_text).with_speak_now(true);
+                match plan
+                    .sessions
+                    .send_guidance(&plan.owner_id, &session_id, guidance)
+                    .await
+                {
+                    Ok(()) => {
+                        pending_resume = None;
+                        turn_tracker.mark_resume_sent();
+                        clear_thinking_if_idle(&shared);
+                    }
+                    Err(error) => {
+                        initial_failure = Some(reconnect::daemon_error_reason(&error));
+                    }
+                }
+            }
+        }
+
+        let mut held_audio = UncommittedUserAudio::default();
+        let drop_reason: Option<String> = if let Some(reason) = initial_failure {
+            Some(reason)
+        } else {
+            loop {
+                if shared.closed.load(Ordering::SeqCst) || *stop_rx.borrow() {
+                    break None;
+                }
+                // Minimal setup omits turn_detection when the service rejects it. Its default
+                // VAD may interrupt a reply, so defer microphone audio until that reply finishes.
+                let sounding = voice_still_sounding(&shared, replies.playout_ends_at);
+                let holding = policy.minimal_setup() && (replies.response_active || sounding);
+                tokio::select! {
+                    () = shared.speaker_changed.notified() => replies.finish_playout(&shared),
+                    () = sleep_until_optional(replies.playout_ends_at), if !replies.response_active && replies.playout_ends_at.is_some() => {
+                        replies.finish_playout(&shared);
+                    }
+                    () = sleep_until_optional(replies.deferred_user_reply), if replies.deferred_user_reply.is_some() => {
+                        replies.deferred_user_reply = None;
+                        if !voice_still_sounding(&shared, replies.playout_ends_at)
+                            && !replies.person_speaking && !replies.response_active && replies.pending_turns.has_unanswered_words() {
+                            if let Err(error) = plan.sessions.request_response(&plan.owner_id, &session_id).await {
+                                break Some(reconnect::daemon_error_reason(&error));
+                            }
+                            replies.pending_turns.has_unanswered_words = false;
+                        }
+                    }
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break None;
+                        }
+                    }
+                    frame = held_audio.next_frame(&mut frames_rx, holding) => {
+                        let Some(frame) = frame else { break None };
+                        let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
+                        if holding {
+                            held_audio.push(frame, voiced);
+                            continue;
+                        }
+                        if voiced && !uncommitted.voiced {
+                            turn_tracker.on_user_speech_activity();
+                        }
+                        let pcm = crate::calls::resample_pcm16_linear(
+                            &frame,
+                            VOICE_CONVERSATION_INPUT_RATE_HZ,
+                            input_rate_hz,
+                        );
+                        uncommitted.push(frame, voiced);
+                        if !pcm.is_empty() {
+                            if let Err(error) = plan
+                                .sessions
+                                .send_audio_pcm16(&plan.owner_id, &session_id, &pcm)
+                                .await
+                            {
+                                break Some(reconnect::daemon_error_reason(&error));
+                            }
+                        }
+                    }
+                    () = shared.agent_answer_ready.notified() => {
+                        let mut send_err = None;
+                        while let Some(answer) = shared.pop_pending_agent_answer() {
+                            let guidance = DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
+                            match plan
+                                .sessions
+                                .send_guidance(&plan.owner_id, &session_id, guidance)
+                                .await
+                            {
+                                Ok(()) => {
+                                    if answer.stored_in_pane {
+                                        replies.readback.expect_readback();
+                                    }
+                                    turn_tracker.mark_resume_sent();
+                                    clear_thinking_if_idle(&shared);
+                                }
+                                Err(error) => {
+                                    shared.requeue_pending_agent_answer(answer);
+                                    send_err = Some(reconnect::daemon_error_reason(&error));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(reason) = send_err {
+                            break Some(reason);
+                        }
+                    }
+                    action = current.actions.recv() => {
+                        let action = match action {
+                            Ok(action) => action,
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => {
+                                break Some("The voice service closed the conversation.".to_owned());
+                            }
+                        };
+                        match &action {
+                            DuplexAction::PlayAudio { .. } => {
+                                session_healthy = true;
+                                turn_tracker.on_audio_played(false);
+                            }
+                            DuplexAction::Transcript { role, text } => {
+                                session_healthy = true;
+                                let is_user = role.eq_ignore_ascii_case("user");
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() {
+                                    history.push(TranscriptTurn {
+                                        role: if is_user { "Person" } else { "Assistant" },
+                                        text: trimmed.to_owned(),
+                                    });
+                                    if history.len() > MAX_CONVERSATION_HISTORY_TURNS {
+                                        let drop_n = history.len() - MAX_CONVERSATION_HISTORY_TURNS;
+                                        history.drain(..drop_n);
+                                    }
+                                }
+                                if is_user {
+                                    uncommitted.clear();
+                                    turn_tracker.on_user_transcript_committed(false);
+                                }
+                            }
+                            DuplexAction::UserTurnCommitted { .. } => uncommitted.clear(),
+                            DuplexAction::StopPlayback => turn_tracker.on_stop_playback(),
+                            DuplexAction::Mark(DuplexMark::CallerSpeechStarted | DuplexMark::CallerWords) => turn_tracker.on_user_speech_activity(),
+                            DuplexAction::Mark(DuplexMark::ResponseStarted) => {
+                                uncommitted.clear();
+                                turn_tracker.on_response_started(false);
+                            }
+                            DuplexAction::Mark(DuplexMark::ResponseFinished) => turn_tracker.on_response_finished(false),
+                            DuplexAction::Closed { reason } => break Some(reason.clone().unwrap_or_else(|| "The voice service closed the conversation.".to_owned())),
+                            _ => {}
+                        }
+                        replies.apply(&shared, action);
+                    }
+                }
+            }
+        };
+
+        replies.end_playback(&shared);
+        for frame in held_audio.chunks {
+            let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
+            uncommitted.push(frame, voiced);
+        }
+        let was_mid_reply = replies.response_active
+            || turn_tracker.response_active()
+            || matches!(pending_resume, Some(ResumePrompt::InterruptedReply));
+        let drop_reason = match drop_reason {
+            Some(reason) => {
+                Some(reconnect::resolve_drop_reason(reason, &mut current.actions).await)
+            }
+            None => None,
+        };
+        let _ = plan
+            .sessions
+            .stop_session(&plan.owner_id, &session_id)
+            .await;
+        shared.set_active_session_id(None);
+
+        let Some(drop_reason) = drop_reason else {
+            break 'session None;
+        };
+        if shared.closed.load(Ordering::SeqCst) || *stop_rx.borrow() {
+            break 'session None;
+        }
+
+        let (turn_end, allow_setting_retry, minimal_setup) = match policy.on_drop(
+            &drop_reason,
+            session_healthy,
+            session_started_at.elapsed(),
+            "voice.conversation",
+            &conversation_id,
+        ) {
+            DropDecision::Retry {
+                turn_end,
+                allow_setting_retry,
+                minimal_setup,
+            } => (turn_end, allow_setting_retry, minimal_setup),
+            DropDecision::Stop(final_reason) => break 'session Some(final_reason),
+        };
+
+        shared.set_state(VoiceConversationState::Reconnecting);
+        let mut pump = ConversationReconnectPump {
+            frames_rx: &mut frames_rx,
+            stop_rx: &mut stop_rx,
+            shared: &shared,
+            uncommitted: &mut uncommitted,
+        };
+        let params = ReconnectParams {
+            sessions: &plan.sessions,
+            retry_backoffs: &plan.retry_backoffs,
+            budget: Some(reconnect::TALK_NO_NETWORK_TIMEOUT),
+            stagger: reconnect::MID_SESSION_RECONNECT_STAGGER,
+            outer_deadline: None,
+            initial_reason: &drop_reason,
+            timeout_reason: Some(reconnect::TALK_NO_NETWORK_END_REASON),
+            allow_setting_retry,
+            minimal_setup,
+            log_component: "voice.conversation",
+            scope_id: &conversation_id,
+        };
+        let outcome = reconnect::reconnect_duplex_session(
+            params,
+            || {
+                let working_note = (shared.in_flight_agent_work.load(Ordering::SeqCst) > 0).then_some(
+                    "The agent is currently working on the person's previous request; wait for its \
+                     answer and do not call ask_chariox_agent again for the same request unless the \
+                     person asks something new.",
+                );
+                let instructions = reconnect::build_reconnect_instructions(
+                    &plan.base_instructions,
+                    "conversation",
+                    &history,
+                    working_note,
+                );
+                StartDuplexSessionRequest {
+                    owner_id: plan.owner_id.clone(),
+                    provider_id: plan.provider_id.clone(),
+                    room_session_id: plan.room_session_id.clone(),
+                    agent_id: plan.agent_id.clone(),
+                    voice: plan.voice.clone(),
+                    instructions: Some(instructions),
+                    tool_description: Some(TALK_AGENT_TOOL_DESCRIPTION.to_owned()),
+                    vault: plan.vault.clone(),
+                    invoker: Arc::clone(&plan.invoker),
+                    turn_end,
+                    interrupt_response: false,
+                    stream_handover_speech: true,
+                }
+            },
+            &mut pump,
+        )
+        .await;
+
+        match outcome {
+            ReconnectResult::Reconnected(next_session) => {
+                if shared.closed.load(Ordering::SeqCst) || *stop_rx.borrow() {
+                    let _ = plan
+                        .sessions
+                        .stop_session(&plan.owner_id, &next_session.summary.session_id)
+                        .await;
+                    break 'session None;
+                }
+                current = next_session;
+                let has_agent_work = shared.in_flight_agent_work.load(Ordering::SeqCst) > 0
+                    || shared.has_pending_agent_answers();
+                shared.set_state(if has_agent_work {
+                    VoiceConversationState::Thinking
+                } else {
+                    VoiceConversationState::Listening
+                });
+                // A committed follow-up can arrive during an earlier reply. The tracker sees
+                // that reply finish, but the follow-up still needs an answer on the new session.
+                pending_resume = if has_agent_work {
+                    turn_tracker.set_response_active(false);
+                    None
+                } else {
+                    let resume = turn_tracker.plan_resume(uncommitted.voiced, was_mid_reply);
+                    if !uncommitted.voiced && replies.pending_turns.has_unanswered_words() {
+                        Some(ResumePrompt::UnansweredUser)
+                    } else {
+                        resume
+                    }
+                };
+                // Provider item IDs and the quiet timer belong to the disconnected session.
+                replies.pending_turns = PendingFollowUpTurns::default();
+                replies.deferred_user_reply = None;
+                replies.person_speaking = false;
+                replies.response_active = false;
+                replies.captions.close_line();
+                if matches!(pending_resume, Some(ResumePrompt::InterruptedReply))
+                    && replies.readback.active_response == Some(ActiveResponse::Readback)
+                {
+                    replies.readback.expect_readback();
+                }
+                replies.readback.on_response_finished();
+                continue 'session;
+            }
+            ReconnectResult::Failed(final_reason) => break 'session Some(final_reason),
+            ReconnectResult::Ended => break 'session None,
+        }
     };
+
+    let Some(reason) = end_reason else {
+        return;
+    };
+    if shared.closed.load(Ordering::SeqCst) {
+        return;
+    }
+    shared.closed.store(true, Ordering::SeqCst);
+    shared.abort_agent_tasks();
     let Some(conversations) = conversations.upgrade() else {
         return;
     };
     if conversations.open().remove(&conversation_id).is_some() {
-        let _ = shared
-            .feed
-            .send(VoiceConversationFeedEvent::Ended { reason });
+        shared.send_ended(reason);
     }
 }
 
@@ -834,11 +2193,44 @@ async fn read_aloud(
     let mut captions = Captions::default();
     let mut pending = std::collections::VecDeque::new();
     let mut unsaid = false;
+    let mut seen_drain_gen = shared.read_aloud_drain_gen.load(Ordering::SeqCst);
     let reason = loop {
+        if shared.read_aloud_paused.load(Ordering::SeqCst) {
+            unsaid = false;
+            splitter.clear_unsaid();
+            pending.clear();
+            voice.cancel_speak(&owner_id, None);
+            let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
+            captions.close_line();
+            shared.set_state(VoiceConversationState::Listening);
+            while shared.read_aloud_paused.load(Ordering::SeqCst) {
+                tokio::select! {
+                    biased;
+                    () = shared.read_aloud_pause_changed.notified() => {}
+                    piece = replies.recv() => match piece {
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
+            seen_drain_gen = shared.read_aloud_drain_gen.load(Ordering::SeqCst);
+            while replies.try_recv().is_ok() {}
+            continue;
+        }
+        let drain_gen = shared.read_aloud_drain_gen.load(Ordering::SeqCst);
+        if drain_gen != seen_drain_gen {
+            seen_drain_gen = drain_gen;
+            unsaid = false;
+            splitter.clear_unsaid();
+            pending.clear();
+            while replies.try_recv().is_ok() {}
+        }
         let piece = if let Some(queued) = pending.pop_front() {
             Some(queued)
         } else {
             tokio::select! {
+                biased;
+                () = shared.read_aloud_pause_changed.notified() => continue,
                 piece = replies.recv() => match piece {
                     Ok(piece) => Some(piece),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -847,11 +2239,11 @@ async fn read_aloud(
                 () = tokio::time::sleep(READ_ALOUD_QUIET), if unsaid => None,
             }
         };
-        let sentences = match piece {
+        let pieces = match piece {
             Some(piece) => match piece.signal {
                 ReplySignal::Chunk => {
                     unsaid = true;
-                    splitter.push(&piece)
+                    splitter.pieces(&piece)
                 }
                 ReplySignal::TurnComplete => {
                     unsaid = false;
@@ -870,12 +2262,16 @@ async fn read_aloud(
             },
             None => {
                 unsaid = false;
-                splitter.flush()
+                splitter.last_pieces()
             }
         };
         let mut failed = None;
         let mut cancelled = false;
-        for sentence in sentences {
+        for piece in pieces {
+            if shared.read_aloud_paused.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
             while let Ok(incoming) = replies.try_recv() {
                 if incoming.signal == ReplySignal::TurnCancelled {
                     cancelled = true;
@@ -886,22 +2282,25 @@ async fn read_aloud(
             if cancelled {
                 break;
             }
-            let prose = crate::voice::spoken::prepare_spoken_prose(
-                &sentence,
-                crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS,
-            );
-            if prose.text.is_empty() {
+            let words = piece.words(DEFAULT_MAX_SPOKEN_CHARS);
+            if words.is_empty() {
                 continue;
             }
-            if let Some(caption) =
-                captions.add(VoiceCaptionSpeaker::Voice, &format!("{} ", prose.text))
+            if let Some(caption) = captions.add(VoiceCaptionSpeaker::Voice, &format!("{} ", words))
             {
                 let _ = shared.feed.send(caption);
             }
-            let say_fut = say_raw(&voice, &owner_id, &prose.text, vault.clone(), &shared);
+            let say_fut = say(&voice, &owner_id, &words, vault.clone(), &shared);
             tokio::pin!(say_fut);
             loop {
                 tokio::select! {
+                    biased;
+                    () = shared.read_aloud_pause_changed.notified() => {
+                        if shared.read_aloud_paused.load(Ordering::SeqCst) {
+                            cancelled = true;
+                            break;
+                        }
+                    }
                     result = &mut say_fut => {
                         if let Err(error) = result {
                             failed = Some(error.to_string());
@@ -944,6 +2343,8 @@ async fn read_aloud(
             shared.set_state(VoiceConversationState::Listening);
         }
     };
+    captions.close_line();
+    shared.stop_speaking();
     let Some(conversations) = conversations.upgrade() else {
         return;
     };
@@ -954,36 +2355,16 @@ async fn read_aloud(
     }
 }
 
-/// Synthesizes one sentence with the person's speech output service and sends its audio down the feed.
+/// Synthesizes `words`, already without Markdown and code, with the person's speech output service and sends the audio
+/// down the feed.
 pub async fn say(
     voice: &Arc<crate::voice::VoiceService>,
     owner_id: &str,
-    sentence: &str,
+    words: &str,
     vault: Option<UserCredentialVaultConfig>,
     shared: &Shared,
 ) -> Result<(), DaemonError> {
-    say_with_mode(voice, owner_id, sentence, false, vault, shared).await
-}
-
-async fn say_raw(
-    voice: &Arc<crate::voice::VoiceService>,
-    owner_id: &str,
-    sentence: &str,
-    vault: Option<UserCredentialVaultConfig>,
-    shared: &Shared,
-) -> Result<(), DaemonError> {
-    say_with_mode(voice, owner_id, sentence, true, vault, shared).await
-}
-
-async fn say_with_mode(
-    voice: &Arc<crate::voice::VoiceService>,
-    owner_id: &str,
-    sentence: &str,
-    raw: bool,
-    vault: Option<UserCredentialVaultConfig>,
-    shared: &Shared,
-) -> Result<(), DaemonError> {
-    let utterance = voice.speak_text(owner_id, sentence, raw, vault).await?;
+    let utterance = voice.speak_text(owner_id, words, true, vault).await?;
     shared.set_state(VoiceConversationState::Speaking);
     let mut offset = 0;
     loop {

@@ -2071,3 +2071,302 @@ test("Row 1097: top-level Page.frameNavigated fails in-flight Page.captureScreen
   assert.deepEqual(await shotB, { data: "cG5n" });
   await connection.close();
 });
+
+test("Row 2408: configurePageTargetSession waits for Emulation.setScrollbarsHidden before sending Page.navigate", async () => {
+  let releaseScrollbars;
+  let scrollbarsSent = false;
+  let scrollbarsResolved = false;
+  let navigatedBeforeScrollbars = false;
+  const calls = [];
+  const connection = new FakeConnection();
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId, options) => {
+    calls.push(method);
+    if (method === "Emulation.setScrollbarsHidden") {
+      scrollbarsSent = true;
+      await new Promise(resolve => { releaseScrollbars = resolve; });
+      scrollbarsResolved = true;
+      return {};
+    }
+    if (method === "Page.navigate" && !scrollbarsResolved) {
+      navigatedBeforeScrollbars = true;
+    }
+    return origSend(method, params, sessionId, options);
+  };
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    const attach = browser.ensureTargetSession(connection, "target-a", { navigateUrl: "https://example.test/skinned" });
+    for (let i = 0; i < 20 && !scrollbarsSent; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(scrollbarsSent, true, "Emulation.setScrollbarsHidden must be sent during setup");
+    assert.equal(calls.includes("Page.navigate"), false, "Page.navigate must not be sent before Emulation.setScrollbarsHidden resolves");
+    releaseScrollbars();
+    await attach;
+    assert.equal(navigatedBeforeScrollbars, false);
+    assert.equal(calls.includes("Page.navigate"), true, "Page.navigate must run after Emulation.setScrollbarsHidden resolves");
+    assert.ok(calls.indexOf("Emulation.setScrollbarsHidden") < calls.indexOf("Page.navigate"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Row 2408: configurePageTargetSession skips Page.navigate when Emulation.setScrollbarsHidden fails", async () => {
+  const calls = [];
+  const connection = new FakeConnection();
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId, options) => {
+    calls.push(method);
+    if (method === "Emulation.setScrollbarsHidden") throw new Error("renderer detached");
+    return origSend(method, params, sessionId, options);
+  };
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    await assert.rejects(
+      browser.ensureTargetSession(connection, "target-a", { navigateUrl: "https://example.test/skinned" }),
+      /renderer detached/,
+    );
+    assert.equal(calls.includes("Page.navigate"), false, "Page.navigate must not fire after setScrollbarsHidden fails");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Row 2408: another setup command rejecting while Emulation.setScrollbarsHidden is pending does not emit unhandledRejection", async () => {
+  let releaseScrollbars;
+  let rejectPageEnable;
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  const connection = new FakeConnection();
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId, options) => {
+    if (method === "Page.enable") {
+      return await new Promise((_resolve, reject) => { rejectPageEnable = reject; });
+    }
+    if (method === "Emulation.setScrollbarsHidden") {
+      await new Promise(resolve => { releaseScrollbars = resolve; });
+      return {};
+    }
+    return origSend(method, params, sessionId, options);
+  };
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    const attach = browser.ensureTargetSession(connection, "target-a", { navigateUrl: "https://example.test/skinned" });
+    for (let i = 0; i < 20 && (!releaseScrollbars || !rejectPageEnable); i++) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.ok(releaseScrollbars && rejectPageEnable);
+    rejectPageEnable(new Error("Page.enable timed out"));
+    // Cross multiple event-loop turns while scrollbarsCall is still pending so any unobserved rejection would surface.
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.deepEqual(unhandled, [], "early setup rejection must already be observed before awaiting setScrollbarsHidden");
+    releaseScrollbars();
+    await assert.rejects(attach, /Page\.enable timed out/);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    await browser.close();
+  }
+});
+
+test("Row 2408: deferred navigation waits for Emulation.setScrollbarsHidden before sending Page.navigate", { timeout: 5_000 }, async () => {
+  const connection = new FakeConnection();
+  const scrollbarsStarted = Promise.withResolvers();
+  const releaseScrollbars = Promise.withResolvers();
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Emulation.setScrollbarsHidden") {
+      connection.calls.push({ method, params, sessionId });
+      scrollbarsStarted.resolve();
+      await releaseScrollbars.promise;
+      return {};
+    }
+    return origSend(method, params, sessionId);
+  };
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    const sessionPromise = browser.ensureTargetSession(connection, "target-a", {
+      navigateUrl: "https://skinned.example/page",
+      awaitNavigation: true,
+    });
+    sessionPromise.catch(() => {});
+    await scrollbarsStarted.promise;
+    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.enable").length,
+      1,
+      "independent setup commands still run concurrently with Emulation.setScrollbarsHidden",
+    );
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.navigate").length,
+      0,
+      "Page.navigate must not be dispatched before Emulation.setScrollbarsHidden resolves",
+    );
+    releaseScrollbars.resolve();
+    await sessionPromise;
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.navigate").length,
+      1,
+      "Page.navigate runs once Emulation.setScrollbarsHidden completes",
+    );
+    assert.equal(browser.deferredOpenOptionsByTarget.has("target-a"), false);
+  } finally {
+    releaseScrollbars.resolve();
+    await browser.close();
+  }
+});
+
+test("Row 2408: failed Emulation.setScrollbarsHidden skips Page.navigate, preserves deferred open options, and permits clean retry", { timeout: 5_000 }, async () => {
+  const connection = new FakeConnection();
+  let scrollbarAttempts = 0;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Emulation.setScrollbarsHidden") {
+      connection.calls.push({ method, params, sessionId });
+      scrollbarAttempts += 1;
+      if (scrollbarAttempts === 1) throw new Error("renderer detached during scrollbar hide");
+      return {};
+    }
+    if (method === "Runtime.enable" && scrollbarAttempts === 1) {
+      connection.calls.push({ method, params, sessionId });
+      throw new Error("concurrent setup failure");
+    }
+    return origSend(method, params, sessionId);
+  };
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    await assert.rejects(
+      browser.ensureTargetSession(connection, "target-a", {
+        navigateUrl: "https://skinned.example/retry",
+        awaitNavigation: true,
+      }),
+      /renderer detached during scrollbar hide|concurrent setup failure/,
+    );
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.navigate").length,
+      0,
+      "Page.navigate must not be sent after Emulation.setScrollbarsHidden fails",
+    );
+    assert.equal(
+      browser.deferredOpenOptionsByTarget.get("target-a")?.navigateUrl,
+      "https://skinned.example/retry",
+      "deferred open options remain available for retry when Page.navigate was not sent",
+    );
+    await browser.ensureTargetSession(connection, "target-a");
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.navigate" && call.params.url === "https://skinned.example/retry").length,
+      1,
+      "retry dispatches the deferred Page.navigate once Emulation.setScrollbarsHidden succeeds",
+    );
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Row 2408: canonical display skips Emulation.setScrollbarsHidden and still dispatches Page.navigate", { timeout: 5_000 }, async () => {
+  const connection = new FakeConnection();
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  browser.applyCanonicalDisplay = true;
+  try {
+    await browser.ensureConnection();
+    await browser.ensureTargetSession(connection, "target-a", {
+      navigateUrl: "https://canonical.example/page",
+      awaitNavigation: true,
+    });
+    assert.equal(connection.calls.filter((call) => call.method === "Emulation.setScrollbarsHidden").length, 0);
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.navigate" && call.params.url === "https://canonical.example/page").length,
+      1,
+    );
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Row 2285 v6: hasActiveUpload tracks in-flight POST/PUT/PATCH bodies, ignores Ping beacons, and clears on completion or detach", async () => {
+  const browser = new BrowserCdpClient({ connectionFactory: async () => ({ send: async () => ({}), subscribe: () => () => {}, close: async () => {}, isOpen: () => true }) });
+  browser.sessionsByTarget.set("target-u", "session-u");
+  browser.targetsBySession.set("session-u", "target-u");
+
+  // Ping beacon with POST body must not block idle freeze.
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "session-u",
+    params: { requestId: "ping-1", type: "Ping", request: { method: "POST", hasPostData: true } },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), false, "Ping beacon is not treated as an active upload");
+
+  // GET request must not count as an upload.
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "session-u",
+    params: { requestId: "get-1", type: "Fetch", request: { method: "GET", hasPostData: false } },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), false);
+
+  // Real POST upload with body marks target as actively uploading until loadingFinished.
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "session-u",
+    params: { requestId: "ul-1", type: "Fetch", request: { method: "POST", hasPostData: true } },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), true, "in-flight POST with body is tracked as active upload");
+
+  browser.recordConnectionEvent({
+    method: "Network.loadingFinished",
+    sessionId: "session-u",
+    params: { requestId: "ul-1" },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), false, "loadingFinished clears active upload");
+
+  // Child OOPIF session upload is also detected via frameSessions.sessionsForTarget.
+  const childConn = { send: async () => ({}), close: async () => {} };
+  browser.connection = childConn;
+  browser.frameSessions.sessions.set("child-u", { targetId: "target-u", frameId: "f1", parentSessionId: "session-u", connection: childConn });
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "child-u",
+    params: { requestId: "ul-child", type: "XHR", request: { method: "PUT", hasPostData: true } },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), true, "child OOPIF upload is tracked");
+  browser.recordConnectionEvent({
+    method: "Network.loadingFailed",
+    sessionId: "child-u",
+    params: { requestId: "ul-child" },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), false, "loadingFailed clears child upload");
+
+  // Detaching a child OOPIF session (handled by frameSessions.observe) clears uploadRequestsBySession without leaking.
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "child-u",
+    params: { requestId: "ul-child-2", type: "XHR", request: { method: "POST", hasPostData: true } },
+  });
+  assert.equal(browser.uploadRequestsBySession.has("child-u"), true);
+  browser.recordConnectionEvent({
+    method: "Target.detachedFromTarget",
+    params: { sessionId: "child-u", targetId: "child-target" },
+  });
+  assert.equal(browser.uploadRequestsBySession.has("child-u"), false, "child OOPIF detach clears uploadRequestsBySession");
+  assert.equal(browser.hasActiveUpload("target-u"), false);
+  await browser.close();
+});
+
+test("downloads before the first navigation commits belong to the seeded page frame", async () => {
+  const connection = new FakeConnection();
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    const session = await browser.ensureTargetSession(connection, "target-a", {
+      seedFrame: true, navigateUrl: "https://example.test/attachment",
+    });
+    assert.equal(browser.targetsByFrame.get("frame-a"), "target-a");
+    browser.seedPageFrame("target-a", connection, session, { id: "stale", loaderId: "old" });
+    assert.equal(browser.targetsByFrame.get("stale"), undefined);
+  } finally {
+    await browser.close();
+  }
+});

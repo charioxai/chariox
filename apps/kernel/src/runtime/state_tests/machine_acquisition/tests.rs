@@ -105,6 +105,7 @@ async fn offload_automatic_setting_off_awaits_one_human_decision_before_returnin
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     assert!(
         !state.interaction_person_only(&answer),

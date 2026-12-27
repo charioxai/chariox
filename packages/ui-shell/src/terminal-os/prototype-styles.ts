@@ -246,7 +246,8 @@ export const prototypeStyles = `
 .terminal-os .pane-transcript-progress[data-link-down] { margin: 0; padding: var(--density-pad-block) calc(var(--density-pad-inline) + var(--density-pad-block) / 2); border-bottom: var(--rule); background: color-mix(in srgb, var(--status-waiting) 9%, var(--panel)); color: color-mix(in srgb, var(--status-waiting) 32%, var(--ink)); }
 .terminal-os .new-room-popup .machine-setup-error { margin: 0; padding: 0 var(--size-8); color: var(--danger); }
 .terminal-os .new-room-popup .new-room-status { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); margin: 0; padding: 0 var(--density-gap); color: var(--muted); }
-.terminal-os .new-room-popup .new-room-retry { padding: 0; border: 0; background: transparent; color: var(--accent); font-weight: 600; cursor: var(--cursor-pointer); }
+.terminal-os .new-room-popup .new-room-status > span { flex: 1 1 auto; min-width: 0; }
+.terminal-os .new-room-popup .new-room-retry { flex: 0 0 auto; padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; font-weight: 600; white-space: nowrap; cursor: var(--cursor-pointer); }
 .terminal-os .app-kernel-footer { display: flex; min-width: 0; min-height: var(--app-footer-height, var(--size-26)); align-items: center; gap: var(--density-gap); padding: 0 var(--density-pad-inline); border-top: var(--rule); background: var(--chrome); color: var(--muted); }
 .terminal-os .app-kernel-footer .kernel-status-dot { flex-shrink: 0; }
 /* As high as with its pane overview, which comes and goes with the agents shown: the Room above it keeps its size. */
@@ -579,7 +580,8 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
   .files-sync-peer,
   .files-sync-note,
   .files-sync-field,
-  .slices-sub
+  .slices-sub,
+  .center-card-command-approval .ap-code pre
 ) {
   font-size: var(--ui-text-small) !important;
   line-height: 1.33;
@@ -631,6 +633,7 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
 .terminal-os .workflow-extension-copy { display: grid; min-width: 0; gap: var(--size-2); }
 .terminal-os .workflow-extension-copy > span { overflow: hidden; color: var(--ink); text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .workflow-extensions-loading { display: flex; align-items: center; gap: var(--size-7); margin: var(--size-12) 0; color: var(--muted); }
+.terminal-os .workflow-extensions-settings .workflow-settings-notice { white-space: normal; overflow-wrap: anywhere; }
 .terminal-os .workflow-extensions-settings [hidden] { display: none !important; }
 .terminal-os .workflow-inspector-text { display: grid; gap: var(--size-5); margin: var(--size-8) 0; color: var(--muted); }
 .terminal-os .workflow-inspector-check { display: flex; min-height: var(--size-28); align-items: center; gap: var(--size-6); color: var(--ink); }

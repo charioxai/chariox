@@ -126,7 +126,12 @@ pub fn command(tokens: &[String]) -> Result<(), DaemonError> {
                 && tokens.get(2).is_some_and(|v| {
                     matches!(
                         v.as_str(),
-                        "copy-offers" | "copy-targets" | "copy-from" | "copy-to"
+                        "list"
+                            | "remove"
+                            | "copy-offers"
+                            | "copy-targets"
+                            | "copy-from"
+                            | "copy-to"
                     )
                 }) =>
         {

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: provider/interaction wiring for the ledger.
 use super::agent_goal_runtime::CheckExpiry;
 use super::*;
@@ -358,6 +360,7 @@ impl KernelRuntimeOwnedState {
                 None
             }
         }?;
+        self.pending_mcp_continuations.note_changed();
         let mut reloads = self.pending_provider_reloads.write();
         let reason = reloads.get(agent).map_or_else(
             || removed.reload_reason.clone(),
@@ -1249,14 +1252,20 @@ impl KernelRuntimeState {
             }
             return Err(error);
         }
-        // Refuse here, while the sender can still react: a message the peer's account cannot
-        // start would otherwise stay durable and pending behind the sender's goal.
+        // Refuse here, while the sender can still react: a message the peer's account or model
+        // cannot start would otherwise stay durable and pending behind the sender's goal.
         let waiting_for_usage = target.usage_limit_wait().is_some();
         if let Err(error) = if waiting_for_usage {
             Ok(())
         } else {
-            self.owned
-                .require_agent_account_authenticated(target, None, "send agent message")
+            match self
+                .owned
+                .admit_agent_account(target, None, "send agent message")
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => self.validate_unstarted_agent_model(target).await,
+                Err(error) => Err(error),
+            }
         } {
             // The refusal is definite: a delegate that cannot start never completes, so nothing
             // may keep the sender's turn waiting on it.
@@ -1333,7 +1342,7 @@ impl KernelRuntimeState {
                 serde_json::json!({"session_id": session.id(), "error": error.to_string()}),
             );
         }
-        self.owned.record_notice_for_agent(
+        self.owned.record_internal_notice_for_agent(
             target_room,
             None,
             Some(target.id()),
@@ -1463,7 +1472,7 @@ impl KernelRuntimeState {
                 Err(error) => {
                     let redacted =
                         crate::secret_redaction::redact_secrets(&error.to_string()).into_owned();
-                    state.owned.record_notice_for_agent(
+                    state.owned.record_internal_notice_for_agent(
                         &room,
                         None,
                         Some(&agent),
@@ -1891,7 +1900,7 @@ impl KernelRuntimeState {
                         .map(|(_, reason)| format!("{name} stopped: {reason}"))
                 })
                 .unwrap_or_else(|| super::agent_task_projection::task_status_notice(&task, &name));
-            self.owned.record_notice_for_agent(
+            self.owned.record_internal_notice_for_agent(
                 &task.room_id,
                 None,
                 Some(&task.agent_id),
@@ -2036,6 +2045,12 @@ impl KernelRuntimeState {
                     }
                 }
             }
+        } else if turn_ended {
+            // A correction only ends the turn when its dispatch failed.
+            let success = !correction
+                && task.state != ExecutionState::Cancelled
+                && failure.is_none_or(|outcome| !outcome.is_error());
+            self.report_peer_turn_end(&task, success, public_answer)?;
         }
         // A turn that leaves armed work is waiting. Ending that wait later must not resurrect
         // its output as a completion; a subsequent turn will record its own unread output.
@@ -2076,6 +2091,7 @@ impl KernelRuntimeState {
         &self,
         tasks: impl IntoIterator<Item = AgentTaskExecution>,
     ) {
+        let mut refresh_rooms = BTreeSet::new();
         for task in tasks {
             let notice = match task.state {
                 ExecutionState::Blocked => self
@@ -2093,6 +2109,19 @@ impl KernelRuntimeState {
                     "{}: Stopped. Its provider turn ended without an answer.",
                     self.agent_notice_name(&task.agent_id)
                 ),
+                ExecutionState::Done => {
+                    if matches!(
+                        task.reason.as_str(),
+                        ledger::EXPIRED_WAIT_DEADLINE_REASON
+                            | ledger::EXPIRED_WAIT_DEADLINE_AND_WATCH_GONE_REASON
+                    ) {
+                        self.owned.record_wait_ended(&task, "deadline_reached");
+                    } else if task.reason == ledger::EXPIRED_WAIT_WATCH_GONE_REASON {
+                        self.owned.record_wait_ended(&task, "source_lost");
+                    }
+                    refresh_rooms.insert(task.room_id);
+                    continue;
+                }
                 _ => {
                     self.owned
                         .terminal_stream
@@ -2100,7 +2129,7 @@ impl KernelRuntimeState {
                     continue;
                 }
             };
-            self.owned.record_notice_for_agent(
+            self.owned.record_internal_notice_for_agent(
                 &task.room_id,
                 None,
                 Some(&task.agent_id),
@@ -2109,6 +2138,12 @@ impl KernelRuntimeState {
                     .list_session_attachment_ids(&task.room_id),
                 notice,
             );
+        }
+        for room in refresh_rooms {
+            let _ = self.owned.session_snapshot(&room);
+            self.owned
+                .terminal_stream
+                .notify_terminal_projection_change(&room);
         }
     }
     pub fn schedule_agent_lifecycle_sweep(&self) {
@@ -3027,9 +3062,11 @@ impl KernelRuntimeState {
                         "error": crate::secret_redaction::redact_secrets(&error.to_string())}),
                 ),
             }
-            if let Some(ended) = ledger::end_failed_turn(
+            let failed_prompt = task.pending_prompt_id.as_deref().unwrap_or(&task.prompt_id);
+            if let Some(ended) = ledger::end_failed_prompt_turn(
                 &self.owned.durable_state_store,
                 &task,
+                failed_prompt,
                 "Interrupted before it finished. Resume it to continue where it stopped, or cancel it.".into(),
             )? {
                 // The sweep found no live executor for a Working turn and no answer to settle it with.

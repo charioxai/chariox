@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -447,4 +450,96 @@ async fn a_stalled_peer_leaves_only_a_few_frames_unsent_in_the_socket() {
         unbounded > 4 * bounded,
         "the bound changes nothing: {bounded} vs {unbounded}"
     );
+}
+
+#[test]
+fn agent_builder_for_url_routes_remote_requests_through_configured_proxy() {
+    let _env = crate::env_lock::lock();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let proxy_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 2048];
+        let read = stream.read(&mut request).unwrap();
+        let text = String::from_utf8_lossy(&request[..read]).into_owned();
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\nproxied");
+        text
+    });
+
+    let vars = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+    let saved: Vec<_> = vars
+        .iter()
+        .map(|name| (*name, std::env::var_os(name)))
+        .collect();
+    for name in vars {
+        std::env::remove_var(name);
+    }
+    let proxy_url = format!("http://{proxy_addr}");
+    std::env::set_var("HTTP_PROXY", &proxy_url);
+    std::env::set_var("HTTPS_PROXY", &proxy_url);
+    std::env::set_var("NO_PROXY", "bypass.example");
+
+    let https_proxy = configured_proxy_for_url("https://opencode.ai/zen/go/v1/usage").unwrap();
+    let bypassed_proxy = configured_proxy_for_url("https://bypass.example/v1/usage").unwrap();
+    let loopback_proxy = configured_proxy_for_url("http://127.0.0.1:43118/health").unwrap();
+    let body = agent_builder_for_url("http://proxy-target.invalid/zen/go/v1/usage")
+        .timeout(Duration::from_secs(5))
+        .build()
+        .get("http://proxy-target.invalid/zen/go/v1/usage")
+        .call()
+        .unwrap()
+        .into_string()
+        .unwrap();
+
+    for (name, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+
+    assert!(https_proxy.is_some());
+    assert!(bypassed_proxy.is_none());
+    assert!(loopback_proxy.is_none());
+    assert_eq!(body, "proxied");
+    let captured = proxy_thread.join().unwrap();
+    assert!(
+        captured.starts_with("GET http://proxy-target.invalid/zen/go/v1/usage HTTP/1.1"),
+        "unexpected proxy request: {captured}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn row2432_duplex_tcp_user_timeout_is_applied_on_linux() {
+    const TCP_USER_TIMEOUT: libc::c_int = 18;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    set_tcp_user_timeout(&client, Duration::from_secs(5)).unwrap();
+    let mut configured: libc::c_uint = 0;
+    let mut len = std::mem::size_of::<libc::c_uint>() as libc::socklen_t;
+    // SAFETY: live TCP socket descriptor with matching out-parameter and length.
+    let rc = unsafe {
+        libc::getsockopt(
+            client.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_USER_TIMEOUT,
+            std::ptr::addr_of_mut!(configured).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(configured, 5_000);
 }

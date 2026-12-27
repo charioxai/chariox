@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// A file the person saves from a Chariox-signed App goes where files saved from the Files program go. The App names it
+// A file the person saves from an App goes where files saved from the Files program go. The App names it
 // while the person's click still counts and gets a number back; the content follows in pieces, however long it takes.
 import { coded } from "../../user-app-views/native-app-view.js"
 

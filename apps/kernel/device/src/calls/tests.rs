@@ -1250,3 +1250,284 @@ fn row_2214_stored_policy_ignores_removed_outbound_fields_and_does_not_serialize
     assert!(raw.get("outbound_allowed_numbers").is_none(), "{raw}");
     assert_eq!(saved.blocked_numbers, vec!["+14155550199".to_string()]);
 }
+
+#[test]
+fn row_1273_call_agent_usage_limit_persists_across_service_restart_until_reset_or_clear() {
+    let dir = TestTempDir::new("calls-usage-limit-persist");
+    let now = crate::session::unix_epoch_ms();
+    let future_limit = CallAgentUsageLimit {
+        provider: "claude".into(),
+        account_profile: "default".into(),
+        stopped_at_ms: now,
+        reset_at_ms: Some(now + 3_600_000),
+    };
+    let make_service = || {
+        CallService::with_parts(
+            dir.path().to_path_buf(),
+            Arc::new(MockModemBackend::new()),
+            Arc::new(LoopbackCallBridge::new()),
+        )
+    };
+
+    let service = make_service();
+    let bound = CallAgentRef {
+        session_id: "sess-phone".into(),
+        agent_id: "agent-phone".into(),
+    };
+    let choice = CallAgentChoice {
+        provider: "claude".into(),
+        model: "claude-sonnet-5-5".into(),
+        account_id: Some("default".into()),
+        system_prompt_additions: None,
+    };
+    service
+        .update_policy_and_call_agent(
+            CallPolicy {
+                call_agent: Some(choice.clone()),
+                ..CallPolicy::default()
+            },
+            Some(bound.clone()),
+        )
+        .unwrap();
+    service.record_call_agent_usage_limit(future_limit.clone());
+
+    // A non-runtime policy tweak (prompt additions) keeps the persisted usage limit.
+    service
+        .update_policy_and_call_agent(
+            CallPolicy {
+                call_agent: Some(CallAgentChoice {
+                    system_prompt_additions: Some("Be brief.".into()),
+                    ..choice.clone()
+                }),
+                ..CallPolicy::default()
+            },
+            Some(bound.clone()),
+        )
+        .unwrap();
+
+    // Restarting CallService on the same state directory restores the active usage limit.
+    let restarted = make_service();
+    assert_eq!(restarted.call_agent_usage_limit(), Some(future_limit));
+
+    // Switching the call agent runtime target clears the persisted limit across restarts.
+    restarted
+        .update_policy_and_call_agent(
+            CallPolicy {
+                call_agent: Some(CallAgentChoice {
+                    account_id: Some("backup".into()),
+                    ..choice
+                }),
+                ..CallPolicy::default()
+            },
+            Some(bound),
+        )
+        .unwrap();
+    assert_eq!(restarted.call_agent_usage_limit(), None);
+    let after_switch = make_service();
+    assert_eq!(after_switch.call_agent_usage_limit(), None);
+
+    // Explicit clear removes a persisted limit with a named end.
+    let second_limit = CallAgentUsageLimit {
+        provider: "claude".into(),
+        account_profile: "backup".into(),
+        stopped_at_ms: now,
+        reset_at_ms: Some(now + 1_800_000),
+    };
+    after_switch.record_call_agent_usage_limit(second_limit.clone());
+    assert_eq!(make_service().call_agent_usage_limit(), Some(second_limit));
+    after_switch.clear_call_agent_usage_limit();
+    assert_eq!(make_service().call_agent_usage_limit(), None);
+}
+
+#[test]
+fn row_1273_usage_limit_without_named_end_is_not_persisted_across_restart() {
+    let dir = TestTempDir::new("calls-usage-limit-unnamed-end");
+    let now = crate::session::unix_epoch_ms();
+    let make_service = || {
+        CallService::with_parts(
+            dir.path().to_path_buf(),
+            Arc::new(MockModemBackend::new()),
+            Arc::new(LoopbackCallBridge::new()),
+        )
+    };
+
+    // Seed a persisted limit with a named end, then record one without a named end.
+    let service = make_service();
+    service.record_call_agent_usage_limit(CallAgentUsageLimit {
+        provider: "claude".into(),
+        account_profile: "default".into(),
+        stopped_at_ms: now,
+        reset_at_ms: Some(now + 3_600_000),
+    });
+    assert!(dir.path().join("call_agent_usage_limit.json").exists());
+
+    let unnamed = CallAgentUsageLimit {
+        provider: "claude".into(),
+        account_profile: "default".into(),
+        stopped_at_ms: now,
+        reset_at_ms: None,
+    };
+    service.record_call_agent_usage_limit(unnamed.clone());
+    assert_eq!(service.call_agent_usage_limit(), Some(unnamed));
+    assert!(
+        !dir.path().join("call_agent_usage_limit.json").exists(),
+        "unnamed-end limit must not leave a persisted file on disk"
+    );
+    assert_eq!(
+        make_service().call_agent_usage_limit(),
+        None,
+        "restart frees a call agent whose limit had no named end"
+    );
+
+    // An on-disk file lacking reset_at_ms is also ignored and removed on load.
+    std::fs::write(
+        dir.path().join("call_agent_usage_limit.json"),
+        serde_json::json!({
+            "provider": "claude",
+            "account_profile": "default",
+            "stopped_at_ms": now,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(make_service().call_agent_usage_limit(), None);
+    assert!(
+        !dir.path().join("call_agent_usage_limit.json").exists(),
+        "unnamed-end usage limit file should be removed on load"
+    );
+}
+
+#[test]
+fn row_1273_expired_or_corrupt_call_agent_usage_limit_is_ignored_on_restart() {
+    let dir = TestTempDir::new("calls-usage-limit-expired");
+    let now = crate::session::unix_epoch_ms();
+    let expired = CallAgentUsageLimit {
+        provider: "claude".into(),
+        account_profile: "default".into(),
+        stopped_at_ms: now.saturating_sub(120_000),
+        reset_at_ms: Some(now.saturating_sub(1_000)),
+    };
+    policy::save_call_agent_usage_limit(dir.path(), Some(&expired)).unwrap();
+
+    let service = CallService::with_parts(
+        dir.path().to_path_buf(),
+        Arc::new(MockModemBackend::new()),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    assert_eq!(service.call_agent_usage_limit(), None);
+    assert!(
+        !dir.path().join("call_agent_usage_limit.json").exists(),
+        "expired usage limit file should be removed on load"
+    );
+
+    std::fs::write(dir.path().join("call_agent_usage_limit.json"), b"{bad json").unwrap();
+    let corrupt_service = CallService::with_parts(
+        dir.path().to_path_buf(),
+        Arc::new(MockModemBackend::new()),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    assert_eq!(corrupt_service.call_agent_usage_limit(), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn row_2464_mmcli_roaming_reads_sim_home_mcc_and_qualifies_local_contact_number() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("calls-row2464-mmcli");
+    let script = dir.path().join("mmcli");
+    let log = dir.path().join("dial.log");
+    let state = dir.path().join("state.txt");
+    std::fs::write(&state, "roaming-fi").unwrap();
+
+    let body = format!(
+        r#"#!/bin/sh
+STATE=$(cat '{state}')
+case "$*" in
+  "-J -L")
+    echo '{{"modem-list":["/org/freedesktop/ModemManager1/Modem/0"]}}' ;;
+  "-J -m 0")
+    if [ "$STATE" = "roaming-fi" ]; then
+      echo '{{"modem":{{"dbus-path":"/org/freedesktop/ModemManager1/Modem/0","generic":{{"state":"registered","own-numbers":[],"sim":"/org/freedesktop/ModemManager1/SIM/0"}},"3gpp":{{"operator-code":"26201","registration-state":"roaming"}},"voice":{{"emergency-only":"no"}}}}}}'
+    else
+      echo '{{"modem":{{"dbus-path":"/org/freedesktop/ModemManager1/Modem/0","generic":{{"state":"registered","own-numbers":[],"sim":"--"}},"3gpp":{{"operator-code":"26201","registration-state":"roaming"}},"voice":{{"emergency-only":"no"}}}}}}'
+    fi ;;
+  "-J -i 0")
+    echo '{{"sim":{{"dbus-path":"/org/freedesktop/ModemManager1/SIM/0","properties":{{"operator-code":"24405","imsi":"244050000000001"}}}}}}' ;;
+  "-J -m 0 --voice-list-calls")
+    echo '{{"modem.voice.call":[]}}' ;;
+  "-m 0 --voice-create-call=number="*)
+    NUM=${{3#--voice-create-call=number=}}
+    echo "$NUM" >> '{log}'
+    CID=$(wc -l < '{log}' | tr -d ' ')
+    echo "Successfully created new call: /org/freedesktop/ModemManager1/Call/$CID" ;;
+  "-m 0 -o "*" --start")
+    echo "started" ;;
+  "-J -m 0 -o "*)
+    CID=$5
+    NUM=$(sed -n "${{CID}}p" '{log}')
+    echo "{{\"call\":{{\"dbus-path\":\"/org/freedesktop/ModemManager1/Call/$CID\",\"properties\":{{\"number\":\"$NUM\",\"direction\":\"outgoing\",\"state\":\"dialing\"}}}}}}" ;;
+  "-m 0 -o "*" --hangup")
+    echo "hungup" ;;
+  *) exit 1 ;;
+esac
+"#,
+        state = state.display(),
+        log = log.display(),
+    );
+    std::fs::write(&script, body).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let backend = Arc::new(MmcliModemBackend::with_binary(
+        script.display().to_string(),
+        std::time::Duration::from_secs(5),
+    ));
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service = CallService::with_parts(dir.path().to_path_buf(), backend, bridge);
+    service.watch_modem().await;
+    let owner = || crate::local::CallActor::Person {
+        client: "phone".into(),
+    };
+
+    let placed = service
+        .place_with_source(
+            "040 555 0101",
+            super::dial_country::DialSource::SavedContactWithoutCountryCode,
+            owner(),
+        )
+        .await
+        .expect("roaming saved contact dial succeeds");
+    assert_eq!(placed.number.as_deref(), Some("+358405550101"));
+
+    // A local number typed on the keypad while roaming (not from a saved contact) is dialled verbatim.
+    let placed_direct = service
+        .place_with_source(
+            "030 5550123",
+            super::dial_country::DialSource::Direct,
+            owner(),
+        )
+        .await
+        .expect("roaming direct local dial succeeds");
+    assert_eq!(placed_direct.number.as_deref(), Some("0305550123"));
+
+    // When nothing reliable identifies the home country while roaming, dial as saved.
+    std::fs::write(&state, "roaming-unknown").unwrap();
+    let placed_unknown = service
+        .place_with_source(
+            "600 555 019",
+            super::dial_country::DialSource::SavedContactWithoutCountryCode,
+            owner(),
+        )
+        .await
+        .expect("unknown-home roaming dial succeeds");
+    assert_eq!(placed_unknown.number.as_deref(), Some("600555019"));
+
+    let dialled: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(dialled, vec!["+358405550101", "0305550123", "600555019"]);
+}

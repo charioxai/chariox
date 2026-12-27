@@ -28,6 +28,11 @@ async fn quiet(watch: &mut PanelWatch) {
     assert!(heard.is_err(), "a change was said that no panel shows");
 }
 
+/// Lets any coalesced notifications still in flight finish before the next check.
+async fn settle(watch: &mut PanelWatch) {
+    while tokio::time::timeout(SETTLED, watch.changed()).await.is_ok() {}
+}
+
 /// Says `change` until the watch hears of it: a follower asks its bus for signals a moment
 /// after it is started, and a signal sent before that reaches nobody. Then lets what was said
 /// together with it pass, so the next thing said is told apart.
@@ -46,11 +51,7 @@ async fn heard_after<F: Future<Output = ()>>(watch: &mut PanelWatch, change: imp
             "the change was never heard"
         );
     }
-    tokio::time::sleep(SETTLED).await;
-    while tokio::time::timeout(Duration::from_millis(50), watch.changed())
-        .await
-        .is_ok()
-    {}
+    settle(watch).await;
 }
 
 /// The count part of a mark.
@@ -560,6 +561,36 @@ async fn the_list_of_areas_hears_a_service_start_and_stop() {
     assert!(hears(&mut watch).await, "BlueZ stopped");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_of_areas_hears_a_battery_presence_change() {
+    let phone = phone().await;
+    let upower = UPowerWorld::charging_at(60.0);
+    let service = upower.serve(&phone.bus).await;
+    let mut watch = phone.services.follow(Followed::Areas);
+    heard_after(&mut watch, || async {
+        properties_changed(
+            &service,
+            DISPLAY_DEVICE,
+            UPOWER_DEVICE,
+            vec![("IsPresent", Value::from(false))],
+        )
+        .await;
+    })
+    .await;
+
+    properties_changed(
+        &service,
+        DISPLAY_DEVICE,
+        UPOWER_DEVICE,
+        vec![
+            ("IsPresent", Value::from(true)),
+            ("Type", Value::from(2u32)),
+        ],
+    )
+    .await;
+    assert!(hears(&mut watch).await, "battery present change heard");
+}
+
 /// `pw-dump --monitor` as a stand-in: it notes that it runs and prints whatever is appended to
 /// the file `changes`, as the real one prints each change of PipeWire's objects.
 const PW_DUMP: &str = r#"#!/bin/sh
@@ -791,6 +822,7 @@ async fn the_display_panel_hears_the_backlight_change_whoever_set_it() {
     let mut file = std::fs::File::create(panel.join("brightness")).unwrap();
     assert!(hears(&mut watch).await);
     std::io::Write::write_all(&mut file, b"900\n").unwrap();
+    drop(file);
     assert!(hears(&mut watch).await);
     // Whoever reads the area after the last change sees what was written.
     let DeviceResult::Display { display } = services
@@ -802,8 +834,42 @@ async fn the_display_panel_hears_the_backlight_change_whoever_set_it() {
     };
     assert_eq!(display.brightness_percent, 88);
 
+    // Drain any coalesced follow-up from the create+write burst before asserting reads stay quiet.
+    settle(&mut watch).await;
     // Reading the file, as every status does, is no change.
     let _ = std::fs::read_to_string(panel.join("brightness")).unwrap();
+    quiet(&mut watch).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heard_after_drains_delayed_coalesced_changes_before_returning() {
+    let panels = Panels::new();
+    let (starts, running) = (Arc::default(), Arc::default());
+    let (source, handed) = source(&starts, &running);
+    let mut watch = panels.follow(Followed::Area(DeviceArea::Display), source);
+    let tell = handed.await.unwrap();
+
+    let triggered = Arc::new(AtomicU32::new(0));
+    heard_after(&mut watch, || {
+        let tell = tell.clone();
+        let triggered = Arc::clone(&triggered);
+        async move {
+            if triggered.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Immediate change (t=0), a first follow-up coalesced at ~500 ms, and a second
+                // follow-up arriving just after that window (~550 ms) coalesced at ~1000 ms.
+                tell.changed();
+                let follow = tell.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    follow.changed();
+                    tokio::time::sleep(Duration::from_millis(540)).await;
+                    follow.changed();
+                });
+            }
+        }
+    })
+    .await;
+
     quiet(&mut watch).await;
 }
 

@@ -925,11 +925,10 @@ pub enum Operation {
     ReleaseCreatedPeer {
         peer: super::created_peers::CreatedPeer,
     },
-    /// Another attempt later; outcomes past their age are dropped with it.
+    /// Another attempt after a failed delivery.
     PeerOutboxRetry {
         delivery: String,
         at: u64,
-        now: u64,
     },
     /// An event without a sender turn on this kernel, such as a message from a peer on
     /// another kernel; de-duplicated on (room, agent, source, occurrence).
@@ -1038,6 +1037,7 @@ pub enum Operation {
         room: String,
         agent: String,
         sequence: u64,
+        detail: Option<String>,
         now: u64,
     },
     /// The agent could not start for this delivery: it is pending again, with the attempt, the
@@ -1137,6 +1137,17 @@ pub enum Operation {
         public_answer: Option<serde_json::Value>,
         room: String,
         source: String,
+        occurrence: String,
+        success: bool,
+        now: u64,
+    },
+    /// A followed agent's turn ended while it still holds other unfinished tasks,
+    /// left background work running, or parked in a wait/block. Reports only to
+    /// live peer followers without settling non-peer delegate obligations.
+    PeerTurnEnded {
+        public_answer: Option<serde_json::Value>,
+        room: String,
+        agent: String,
         occurrence: String,
         success: bool,
         now: u64,
@@ -1440,6 +1451,8 @@ pub enum ReplyOutcome {
     DelegateGone {
         delegate_id: String,
         reason: DelegateGoneReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     NoAnswer {
         agent_id: String,
@@ -1462,12 +1475,18 @@ pub enum DelegateGoneReason {
     FailedStart,
     AgentDeadlineReached,
     SourceLost,
+    InterruptedByRestart,
 }
 impl DelegateGoneReason {
     pub fn answer(self, delegate: &str) -> serde_json::Value {
+        self.answer_with_detail(delegate, None)
+    }
+
+    pub fn answer_with_detail(self, delegate: &str, detail: Option<&str>) -> serde_json::Value {
         serde_json::to_value(ReplyOutcome::DelegateGone {
             delegate_id: delegate.into(),
             reason: self,
+            detail: detail.map(str::to_owned),
         })
         .expect("reply outcome is serializable")
     }

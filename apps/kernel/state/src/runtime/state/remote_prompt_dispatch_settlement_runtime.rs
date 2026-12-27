@@ -107,11 +107,11 @@ impl KernelRuntimeState {
                 outcome => break outcome?,
             }
         };
-        let (settled_prompt, remote_provider_run_id) = match (settlement, result) {
+        let settled_prompt = match (settlement, result) {
             (RemotePromptDispatchSettlement::Settled(prompt), Ok(run)) => {
                 self.bind_leased_agent_task(&dispatch, &run);
                 self.record_leased_event_receipt(&dispatch, Some(&run), "accepted");
-                (prompt, run)
+                prompt
             }
             (RemotePromptDispatchSettlement::Rejected(settlement), result) => {
                 self.owned.provider_process_projection.invalidate();
@@ -152,29 +152,6 @@ impl KernelRuntimeState {
         let owned = &self.owned;
         owned.provider_process_projection.invalidate();
         let _ = owned.session_snapshot(&dispatch.session_id)?;
-        if settled_prompt.durable_initially_queued() == Some(true) {
-            let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(
-                &dispatch.leased_agent_id,
-                &remote_provider_run_id,
-            );
-            owned.echo_promoted_queued_prompt_to_attachments(
-                &dispatch.session_id,
-                &projected_provider_run_id,
-                &dispatch.prompt_id,
-                &dispatch.source_attachment_id,
-                &dispatch.prompt,
-                &dispatch.attachments,
-            );
-        } else {
-            owned.echo_prompt_to_other_attachments(
-                &dispatch.session_id,
-                &remote_provider_run_id,
-                &dispatch.prompt_id,
-                &dispatch.source_attachment_id,
-                &dispatch.prompt,
-                &dispatch.attachments,
-            );
-        }
         owned.update_metaagent_event_prompt_delivery_for_prompt(
             &dispatch.prompt_id,
             crate::runtime::metaagent_event::MetaagentEventPromptDeliveryStatus::Delivered,
@@ -329,6 +306,17 @@ impl KernelRuntimeState {
     }
 }
 
+/// The search for the worker found no such machine; nothing was sent.
+fn worker_was_not_found(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::NoRemoteKernelAvailable { message, .. } => {
+            message.starts_with(crate::app::remote_kernel_selection::NO_LIVE_KERNEL_FOUND)
+        }
+        DaemonError::LocalTransport { operation, .. } => *operation == "get_live_kernel",
+        _ => false,
+    }
+}
+
 /// Why a remote prompt could not start, in words for the person looking at the
 /// agent: the card and the turn carry this instead of a bare Error.
 pub fn remote_dispatch_failure_outcome(
@@ -362,6 +350,30 @@ pub fn remote_dispatch_failure_outcome(
                 == super::remote_prompt_stop_runtime::EARLIER_RUN_NOT_STOPPED_OPERATION =>
         {
             return crate::provider::TurnOutcome::new(TurnOutcomeKind::Network, true, message);
+        }
+        DaemonError::CloudDiscoveryLimited { seconds } => {
+            return crate::provider::TurnOutcome::new(
+                TurnOutcomeKind::Other,
+                true,
+                &format!("Chariox Cloud asked this machine to wait before it looks for other machines again, so the message was not sent. Wait {seconds} seconds."),
+            );
+        }
+        DaemonError::LocalTransport { operation, .. }
+            if *operation == "connect relay metadata socket" =>
+        {
+            return crate::provider::TurnOutcome::new(
+                TurnOutcomeKind::Other,
+                true,
+                "This machine cannot reach the relay right now, so the message was not sent. Check this machine's internet connection.",
+            );
+        }
+        // Kind `Other`: `Network` would add "Check the connection to the provider".
+        error if worker_was_not_found(error) => {
+            return crate::provider::TurnOutcome::new(
+                TurnOutcomeKind::Other,
+                true,
+                &format!("The other machine (worker kernel {worker_kernel_id}) cannot be reached right now, so the message was not sent. It connects again by itself once Chariox is running there and the machine is online."),
+            );
         }
         DaemonError::RemotePromptRejected { reason } => *reason,
         DaemonError::RelayTransport { code, .. } => match code.as_str() {

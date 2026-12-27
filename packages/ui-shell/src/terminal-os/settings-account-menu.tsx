@@ -69,7 +69,7 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
   const host = trigger.closest<HTMLElement>(".shell") ?? trigger.ownerDocument.body
   return createPortal(
     <div ref={menu} className="session-flyout-panel room-window-settings-menu" role="menu" aria-label={`${name} options`} data-account-menu>
-      <PhoneSheet back={shown !== "main" ? () => setSubview("main") : onClose} opener={trigger} deferFocus={compact} />
+      <PhoneSheet back={shown !== "main" ? () => setSubview("main") : onClose} onHome={onClose} opener={trigger} deferFocus={compact} />
       {shown === "rename" ? (
         <form className="room-name-form" onSubmit={event => { event.preventDefault(); const label = (event.currentTarget.elements.namedItem("label") as HTMLInputElement).value.trim(); if (label) onRename(label) }}>
           <input onKeyDown={event => cancelPhoneField(event, () => setSubview("main"))} name="label" defaultValue={name} aria-label="Account name" data-cancel-field-on-escape maxLength={80} autoComplete="off" autoFocus />

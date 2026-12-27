@@ -362,7 +362,7 @@ async fn public_history_protected_room_scrubs_fragmented_answers() {
     append("canary suffix");
     let read = room
         .runtime
-        .read_room_history(&session, &actor, first.event_id, None)
+        .read_room_history(&session, &actor, first.event_id, None, 0)
         .await
         .unwrap();
     assert!(read.ok);
@@ -474,7 +474,7 @@ async fn public_history_agent_vault_credential_keeps_room_output_visible() {
     assert_eq!(events[1].content.as_deref(), Some("echo [redacted]"));
     let read = room
         .runtime
-        .read_room_history(&session, &actor, later.event_id, None)
+        .read_room_history(&session, &actor, later.event_id, None, 0)
         .await
         .unwrap();
     assert!(read.ok);
@@ -505,7 +505,7 @@ async fn public_history_agent_vault_credential_keeps_room_output_visible() {
     split("generated_value suffix");
     let read = room
         .runtime
-        .read_room_history(&session, &actor, first.event_id, None)
+        .read_room_history(&session, &actor, first.event_id, None, 0)
         .await
         .unwrap();
     assert_eq!(read.payload["event"]["text"], "prefix [redacted] suffix");
@@ -613,6 +613,7 @@ fn typed(
         choice_id: Some("secret".into()),
         reply: Some(value.into()),
         withdrawn: false,
+        files: Vec::new(),
     })
     .unwrap();
     receive

@@ -211,56 +211,117 @@ fn another_installations_pick_is_not_visible() {
 }
 
 #[test]
-fn an_export_offers_a_copy_of_one_private_file_for_the_owner_to_save_once() {
+fn an_export_saves_straight_to_downloads_for_person_or_agent_and_refuses_unsolicited() {
+    use chariox_app_runtime::worker_peer::BrokerCancellation;
+
     let fixture = Fixture::new(Mode::Ready);
+    let downloads = crate::test_support::TestTempDir::new("chariox-r2248-export-downloads");
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+    let _downloads_env = EnvVarGuard {
+        key: "CHARIOX_DOWNLOADS_DIR",
+        previous: std::env::var_os("CHARIOX_DOWNLOADS_DIR"),
+    };
+    std::env::set_var("CHARIOX_DOWNLOADS_DIR", downloads.path());
     fixture.runtime.block_on(async {
         let mut peer = TestPeer::start(fixture.service());
         peer.replace("write", b"# Plan").await;
         peer.response().await.1.unwrap();
         peer.close().await;
 
-        let mut peer = TestPeer::start_with(broker(&fixture, true));
+        let service = AppFileGrantBroker::fixture(
+            fixture.store.clone(),
+            "alice".into(),
+            fixture.catalog.clone(),
+            fixture.admission.clone(),
+            fixture.data(),
+            true,
+        );
+        let call = |path: &str, callers: Vec<serde_json::Value>| {
+            let service = service.clone();
+            let path = path.to_owned();
+            async move {
+                let (_signal, cancellation) = BrokerCancellation::fixture();
+                service
+                    .dispatch(BrokerRequest {
+                        id: "export".into(),
+                        method: "files.export".into(),
+                        params: serde_json::json!({"path": path}),
+                        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+                        cancellation,
+                        callers,
+                        open_calls: Vec::new(),
+                    })
+                    .await
+            }
+        };
+
+        // Unsolicited / background calls are refused without creating a card or writing a file.
+        for callers in [
+            Vec::new(),
+            vec![serde_json::json!({"kind": "background", "id": "schedule"})],
+        ] {
+            let err = call("fixture-file", callers).await.unwrap_err();
+            assert_eq!(err.code, "APPROVAL_REQUIRED");
+        }
+        assert!(!downloads.path().join("fixture-file").exists());
+
+        // Bad paths still fail with INVALID_ARGUMENT for authorized callers.
+        let person = vec![serde_json::json!({"kind": "human", "id": "alice"})];
         for path in ["../fixture-file", "missing"] {
-            peer.send("bad", "files.export", serde_json::json!({"path": path}))
-                .await;
             assert_eq!(
-                peer.response().await.1.unwrap_err().code,
+                call(path, person.clone()).await.unwrap_err().code,
                 "INVALID_ARGUMENT"
             );
         }
-        peer.send(
-            "export",
-            "files.export",
-            serde_json::json!({"path": "fixture-file"}),
-        )
-        .await;
-        let operation = peer.response().await.1.unwrap()["operationId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        peer.close().await;
 
-        let store = fixture.store.clone();
-        let saved = tokio::task::spawn_blocking(move || {
-            store.app_file_export(
-                crate::durable_state::app_file_exports::FileExportCommand::Save {
-                    owner: "alice".into(),
-                    operation_id: operation,
-                    now_ms: crate::session::unix_epoch_ms(),
-                },
-            )
-        })
-        .await
-        .unwrap();
-        let Ok(crate::durable_state::app_file_exports::FileExportReply::Saved { name, contents }) =
-            saved
-        else {
-            panic!("the owner saves the offered copy");
-        };
+        // Person click saves straight into Downloads and raises an ordinary notice, no card.
+        let first = call("fixture-file", person).await.unwrap();
+        assert_eq!(first["state"], "saved");
+        assert_eq!(first["name"], "fixture-file");
         assert_eq!(
-            (name.as_str(), contents.as_slice()),
-            ("fixture-file", b"# Plan".as_slice())
+            std::fs::read(downloads.path().join("fixture-file")).unwrap(),
+            b"# Plan"
         );
+
+        // Agent request never overwrites the existing file; it appends a number behind the name.
+        let agent = vec![serde_json::json!({"kind": "agent", "id": "assistant-1"})];
+        let second = call("fixture-file", agent).await.unwrap();
+        assert_eq!(second["state"], "saved");
+        assert_eq!(second["name"], "fixture-file (2)");
+        assert_eq!(
+            std::fs::read(downloads.path().join("fixture-file (2)")).unwrap(),
+            b"# Plan"
+        );
+
+        let pending = fixture.store.pending_app_file_exports(16).unwrap();
+        assert!(pending.is_empty(), "export must not create pending cards");
+        let inbox = fixture
+            .store
+            .person_inbox_state("alice", crate::session::unix_epoch_ms())
+            .unwrap();
+        let saved_notices: Vec<_> = inbox
+            .notices
+            .iter()
+            .filter(|notice| notice.title == "Saved to Downloads")
+            .collect();
+        assert_eq!(saved_notices.len(), 2);
+        assert!(saved_notices
+            .iter()
+            .any(|notice| notice.body.as_deref() == Some("fixture-file")));
+        assert!(saved_notices
+            .iter()
+            .any(|notice| notice.body.as_deref() == Some("fixture-file (2)")));
     });
 }
 

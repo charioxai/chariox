@@ -150,3 +150,20 @@ test("row 1135: defaultAssistantOf picks the newest default_since_ms across mach
 test("an assistant without the default mark is never taken for the person's default: the machine is asked for one", () => {
   assert.equal(defaultAssistantOf([row({ id: "a1", is_default: false, default_since_ms: null })]), null)
 })
+
+test("row 2392: creating the first assistant never makes it default by itself", () => {
+  const controller = createMemoryAssistantsController()
+  const created = controller.create({ kernelId: "k-b3" as KernelId, machineName: "b3", name: "Helper" })
+  assert.equal(created.is_default, false)
+  assert.equal(created.default_since_ms, null)
+  assert.equal(defaultAssistantOf(controller.rows.get()), null)
+
+  const second = controller.create({ kernelId: "k-b3" as KernelId, machineName: "b3", name: "Ops" })
+  assert.equal(second.is_default, false)
+  assert.equal(second.default_since_ms, null)
+
+  // Removing a non-default assistant never spontaneously makes another assistant default.
+  controller.remove(assistantKey(second))
+  assert.equal(defaultAssistantOf(controller.rows.get()), null)
+  assert.equal(controller.rows.get()[0]?.is_default, false)
+})

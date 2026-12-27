@@ -400,6 +400,7 @@ async fn f4_legacy_decisions_inner() {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             });
         let mut command = terminal_command(&answer, Some(user));
         command.command_id = interaction_id.clone();

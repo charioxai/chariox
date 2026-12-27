@@ -161,7 +161,8 @@ pub enum KernelPresenceSeen {
 /// wedge watchdog reports from its own thread while the runtime may be what stopped.
 #[derive(Clone, Default)]
 pub struct KernelPresenceFeed {
-    pending: std::sync::Arc<std::sync::Mutex<Vec<KernelPresenceSeen>>>,
+    pending: std::sync::Arc<std::sync::Mutex<Vec<(u64, KernelPresenceSeen)>>>,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     reported: std::sync::Arc<tokio::sync::Notify>,
 }
 
@@ -177,14 +178,57 @@ impl KernelPresenceFeed {
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.extend(seen);
+            let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+            pending.extend(seen.into_iter().map(|item| (generation, item)));
             let over = pending.len().saturating_sub(MAX_PENDING);
             pending.drain(..over);
         }
         self.reported.notify_one();
     }
 
+    /// Retires any queued machine-list presence from a signed-out Cloud directory, keeping only
+    /// local kernel health (`Degraded`), advances the generation fence so an entry already taken
+    /// by the follower cannot repopulate the cleared ledger, and wakes the reader.
+    pub fn retire_cloud_directory(&self) -> u64 {
+        let next_generation = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next = self
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            pending.retain_mut(|(generation, item)| {
+                if matches!(item, KernelPresenceSeen::Degraded { .. }) {
+                    *generation = next;
+                    true
+                } else {
+                    false
+                }
+            });
+            next
+        };
+        self.reported.notify_one();
+        next_generation
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn generation_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.generation.clone()
+    }
+
     pub fn take(&self) -> Vec<KernelPresenceSeen> {
+        self.take_tagged()
+            .into_iter()
+            .map(|(_, seen)| seen)
+            .collect()
+    }
+
+    pub fn take_tagged(&self) -> Vec<(u64, KernelPresenceSeen)> {
         std::mem::take(
             &mut *self
                 .pending
@@ -259,5 +303,38 @@ mod tests {
         let kept = feed.take();
         assert_eq!(kept.len(), MAX_PENDING);
         assert_eq!(kept[0], seen(3));
+    }
+
+    #[test]
+    fn row_2078_retire_cloud_directory_drops_machine_lists_keeps_degraded_and_advances_generation()
+    {
+        let feed = KernelPresenceFeed::default();
+        assert_eq!(feed.generation(), 0);
+        let degraded = KernelPresenceSeen::Degraded {
+            degraded: true,
+            since_ms: 10,
+            at_ms: 10,
+        };
+        feed.report([
+            KernelPresenceSeen::List {
+                kernels: vec![ListedKernel {
+                    kernel_id: "kernel-b".into(),
+                    machine_id: "machine-b".into(),
+                    name: Some("Alice Work Mac".into()),
+                    started_at_ms: None,
+                }],
+                at_ms: 5,
+                over_own_link: true,
+            },
+            KernelPresenceSeen::Remembered,
+            degraded.clone(),
+            KernelPresenceSeen::MachineRemoved {
+                machine_id: "machine-b".into(),
+            },
+        ]);
+        let next_gen = feed.retire_cloud_directory();
+        assert_eq!(next_gen, 1);
+        assert_eq!(feed.generation(), 1);
+        assert_eq!(feed.take_tagged(), vec![(1, degraded)]);
     }
 }

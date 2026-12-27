@@ -120,6 +120,7 @@ test('Row 1449: KernelBrowserHost.stopNow() closes spareRegionEncoder and region
     spareRegionEncoder: { encoder: { async close() { spareClosed++; } }, timer: spareTimer },
     tabs: new Map(),
     scales: new Map(),
+    pausedMedia: new Map(),
     sampleLanes: new Map(),
     busyInputs: { retireAll() {} },
     desktopDisplay: { async close() {} },

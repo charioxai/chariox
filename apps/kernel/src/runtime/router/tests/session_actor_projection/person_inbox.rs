@@ -164,6 +164,7 @@ async fn the_inbox_lists_the_owners_cards_from_every_room_newest_first_and_drops
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
     let mut command = KernelCommand::from_local_request("answer", None, None, &request);
     command.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
@@ -518,10 +519,70 @@ async fn a_machine_event_from_the_connected_service_is_one_card_that_stays_one_a
 }
 
 /// A Cloud that answers every machine list with one failed copy, on a real socket.
-fn cloud_with_a_failed_copy() -> String {
-    use std::io::{Read, Write};
+struct MockFailedCopyCloud {
+    api_url: String,
+    addr: std::net::SocketAddr,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockFailedCopyCloud {
+    fn api_url(&self) -> String {
+        self.api_url.clone()
+    }
+}
+
+impl Drop for MockFailedCopyCloud {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn read_http_request_with_body(stream: &mut std::net::TcpStream) -> bool {
+    use std::io::Read;
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return false,
+            Ok(read) => request.extend_from_slice(&buffer[..read]),
+        }
+    };
+    let content_length = std::str::from_utf8(&request[..header_end])
+        .ok()
+        .and_then(|headers| {
+            headers.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+        })
+        .unwrap_or(0);
+    let total_len = header_end.saturating_add(content_length);
+    while request.len() < total_len {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return false,
+            Ok(read) => request.extend_from_slice(&buffer[..read]),
+        }
+    }
+    true
+}
+
+fn cloud_with_a_failed_copy() -> MockFailedCopyCloud {
+    use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let api_url = format!("http://{addr}");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
     let body = serde_json::json!({
         "kind": "machines",
         "machines": [{
@@ -532,32 +593,37 @@ fn cloud_with_a_failed_copy() -> String {
         "saved_states": []
     })
     .to_string();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                match stream.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => request.extend_from_slice(&buffer[..read]),
-                }
+            if thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
             }
+            let Ok(mut stream) = stream else { return };
             // The body follows the headers: read what the length says so the client is not reset.
+            if !read_http_request_with_body(&mut stream) {
+                continue;
+            }
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         }
     });
-    api_url
+    MockFailedCopyCloud {
+        api_url,
+        addr,
+        stop,
+        handle: Some(handle),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn linking_cloud_after_the_kernel_started_raises_its_machine_events_without_a_machine_request(
 ) {
-    let api_url = cloud_with_a_failed_copy();
+    let cloud = cloud_with_a_failed_copy();
     let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
     let router = Arc::new(CommandRouter::with_interactive_capacity(
         Arc::new(Mutex::new(app)),
@@ -574,7 +640,7 @@ async fn linking_cloud_after_the_kernel_started_raises_its_machine_events_withou
     router
         .runtime_state
         .persist_cloud_relay_profile(Some(crate::config::PersistedCloudRelayProfile {
-            api_url,
+            api_url: cloud.api_url(),
             account_id: "account-1".into(),
             kernel_credential: Some("synthetic-kernel-credential".into()),
             ..Default::default()
@@ -595,6 +661,65 @@ async fn linking_cloud_after_the_kernel_started_raises_its_machine_events_withou
         cards.len(),
         1,
         "linking an account with a failed copy raises its card within 5 s, with no machine request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linking_cloud_wakes_only_its_own_kernel_with_sibling_watchers_in_process() {
+    let cloud = cloud_with_a_failed_copy();
+    let mut sibling_tasks = Vec::new();
+    let mut sibling_routers = Vec::new();
+    for _ in 0..4 {
+        let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+        let sibling = Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            1,
+        ));
+        let watcher = sibling.runtime_state.clone();
+        sibling_tasks.push(tokio::spawn(async move {
+            watcher.run_cloud_machine_notices().await
+        }));
+        sibling_routers.push(sibling);
+    }
+    // Let all sibling watchers enter their idle wait before the target kernel starts.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        1,
+    ));
+    let watcher = router.runtime_state.clone();
+    let task = tokio::spawn(async move { watcher.run_cloud_machine_notices().await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    router
+        .runtime_state
+        .persist_cloud_relay_profile(Some(crate::config::PersistedCloudRelayProfile {
+            api_url: cloud.api_url(),
+            account_id: "account-1".into(),
+            kernel_credential: Some("synthetic-kernel-credential".into()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+    let mut cards = Vec::new();
+    for _ in 0..50 {
+        cards = inbox(&router).await;
+        if !cards.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    task.abort();
+    for sibling in sibling_tasks {
+        sibling.abort();
+    }
+    assert_eq!(
+        cards.len(),
+        1,
+        "linking one kernel must wake its own watcher rather than a sibling kernel in the same process"
     );
 }
 
@@ -729,6 +854,7 @@ async fn kernel_access_request_lands_in_person_inbox_and_pushes_over_feed() {
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
     let mut deny_cmd = KernelCommand::from_local_request("deny-ka", None, None, &deny);
     deny_cmd.caller.connection_class = Some(crate::local::KernelConnectionClass::Terminal);
@@ -1267,6 +1393,7 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
         },
         agent_unavailable: None,
         text_locked: None,
+        end_cause: None,
     };
     router.runtime_state.publish_calls(vec![missed]).await;
 

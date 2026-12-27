@@ -13,9 +13,6 @@ use crate::error::DaemonError;
 use crate::session::{PromptOrigin, RuntimeSession};
 use crate::terminal::TerminalOutputKind;
 
-const SESSION_HISTORY_HARD_MAX_BYTES: u64 = 500 * 1024 * 1024;
-const SESSION_HISTORY_PRUNE_TARGET_BYTES: u64 = 450 * 1024 * 1024;
-
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionHistoryEntryKind {
@@ -30,10 +27,36 @@ pub enum SessionHistoryEntryKind {
     Notice,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeNoticeKind {
+    /// Shown to the person in the agent pane as a calm status line.
+    #[default]
+    Status,
+    /// Shown to the person in the agent pane as an error/alert.
+    Error,
+    /// Internal kernel, attachment, or task-transition telemetry; kept in history and logs
+    /// rather than drawn in the agent conversation pane.
+    Internal,
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionHistoryNoticeReason {
     AgentDeadlineReached,
+    SteerUnconfirmed,
+    PromptUnconfirmed,
+}
+
+impl SessionHistoryNoticeReason {
+    /// Whether v0.1.2 can read this value from a Room's history file. It refuses the whole file
+    /// at a value it does not know, so a newer one is stored in `later_notice_reason` instead.
+    fn readable_by_v012(self) -> bool {
+        match self {
+            Self::AgentDeadlineReached => true,
+            Self::SteerUnconfirmed | Self::PromptUnconfirmed => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +71,8 @@ pub struct SessionHistoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_author: Option<String>,
     pub kind: SessionHistoryEntryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_kind: Option<RuntimeNoticeKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_reason: Option<SessionHistoryNoticeReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -482,6 +507,7 @@ impl SessionHistoryEntry {
             prompt_origin: Some(PromptOrigin::Chariox),
             prompt_author: None,
             kind: SessionHistoryEntryKind::UserPrompt,
+            notice_kind: None,
             notice_reason: None,
             merge_key: None,
             source: None,
@@ -526,6 +552,7 @@ impl SessionHistoryEntry {
                 TerminalOutputKind::ContextCompacted => SessionHistoryEntryKind::ContextCompacted,
                 TerminalOutputKind::PromptEcho => SessionHistoryEntryKind::UserPrompt,
             },
+            notice_kind: None,
             notice_reason: None,
             merge_key,
             source: None,
@@ -554,6 +581,7 @@ impl SessionHistoryEntry {
             prompt_origin: None,
             prompt_author: None,
             kind: SessionHistoryEntryKind::Notice,
+            notice_kind: Some(RuntimeNoticeKind::Status),
             notice_reason: None,
             merge_key: None,
             source: None,
@@ -566,6 +594,16 @@ impl SessionHistoryEntry {
             text: text.into(),
             timestamp_ms: super::unix_epoch_ms(),
         }
+    }
+
+    pub fn with_notice_kind(mut self, notice_kind: RuntimeNoticeKind) -> Self {
+        self.notice_kind = Some(notice_kind);
+        self
+    }
+
+    pub fn with_notice_reason(mut self, notice_reason: SessionHistoryNoticeReason) -> Self {
+        self.notice_reason = Some(notice_reason);
+        self
     }
 
     #[allow(
@@ -632,6 +670,7 @@ impl SessionHistoryEntry {
             prompt_origin: Some(PromptOrigin::External),
             prompt_author: None,
             kind,
+            notice_kind: None,
             notice_reason: None,
             merge_key,
             source: Some(SessionHistoryEntrySource::ExternalProviderObserved),
@@ -698,6 +737,45 @@ pub struct SessionHistoryStore {
     indexed_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
+/// One line of a Room's history file, readable by v0.1.2 as well: an unknown field is ignored
+/// there, an unknown value is not.
+fn encode_history_line(entry: &SessionHistoryEntry) -> serde_json::Result<String> {
+    #[derive(Serialize)]
+    struct Line<'a> {
+        #[serde(flatten)]
+        entry: &'a SessionHistoryEntry,
+        later_notice_reason: SessionHistoryNoticeReason,
+    }
+    match entry.notice_reason {
+        Some(reason) if !reason.readable_by_v012() => {
+            let mut entry = entry.clone();
+            entry.notice_reason = None;
+            serde_json::to_string(&Line {
+                entry: &entry,
+                later_notice_reason: reason,
+            })
+        }
+        _ => serde_json::to_string(entry),
+    }
+}
+
+/// Reads a line of this or an earlier version. A later reason this kernel does not know is left
+/// out; the notice keeps its text.
+fn decode_history_line(line: &str) -> serde_json::Result<SessionHistoryEntry> {
+    #[derive(Deserialize)]
+    struct Later {
+        #[serde(default)]
+        later_notice_reason: Option<serde_json::Value>,
+    }
+    let mut entry = serde_json::from_str::<SessionHistoryEntry>(line)?;
+    if entry.notice_reason.is_none() && line.contains("\"later_notice_reason\"") {
+        entry.notice_reason = serde_json::from_str::<Later>(line)?
+            .later_notice_reason
+            .and_then(|reason| serde_json::from_value(reason).ok());
+    }
+    Ok(entry)
+}
+
 impl SessionHistoryStore {
     pub fn new(root: PathBuf) -> Result<Self, DaemonError> {
         Self::new_with_read_delay(root, 0)
@@ -745,13 +823,12 @@ impl SessionHistoryStore {
             if line.trim().is_empty() {
                 continue;
             }
-            let entry = serde_json::from_str::<SessionHistoryEntry>(&line).map_err(|error| {
-                DaemonError::SessionHistoryFailed {
+            let entry =
+                decode_history_line(&line).map_err(|error| DaemonError::SessionHistoryFailed {
                     session_id: Some(session.id().to_string()),
                     operation: "decode session history",
                     message: error.to_string(),
-                }
-            })?;
+                })?;
             if let Some(merge_key) = entry.merge_key.clone() {
                 merge_keys.insert(merge_key.clone());
                 if let Some(position) = merge_key_positions.get(&merge_key).copied() {
@@ -826,13 +903,12 @@ impl SessionHistoryStore {
                 message: error.to_string(),
             })?;
         for entry in entries {
-            let encoded = serde_json::to_string(entry).map_err(|error| {
-                DaemonError::SessionHistoryFailed {
+            let encoded =
+                encode_history_line(entry).map_err(|error| DaemonError::SessionHistoryFailed {
                     session_id: Some(session.id().to_string()),
                     operation: "encode session history",
                     message: error.to_string(),
-                }
-            })?;
+                })?;
             file.write_all(encoded.as_bytes())
                 .and_then(|_| file.write_all(b"\n"))
                 .map_err(|error| DaemonError::SessionHistoryFailed {
@@ -856,7 +932,7 @@ impl SessionHistoryStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(path.clone());
         }
-        self.enforce_size_budget(session, &path)
+        Ok(())
     }
 }
 
@@ -938,7 +1014,7 @@ impl SessionHistoryStore {
                 operation: "read legacy session history merge-key index",
                 message: error.to_string(),
             })?;
-            if let Some(merge_key) = serde_json::from_str::<SessionHistoryEntry>(&line)
+            if let Some(merge_key) = decode_history_line(&line)
                 .map_err(|error| DaemonError::SessionHistoryFailed {
                     session_id: Some(session.id().to_string()),
                     operation: "decode legacy session history merge-key index",
@@ -968,87 +1044,56 @@ impl SessionHistoryStore {
         &self.root
     }
 
-    fn enforce_size_budget(
-        &self,
-        session: &RuntimeSession,
-        path: &Path,
-    ) -> Result<(), DaemonError> {
-        let Ok(metadata) = fs::metadata(path) else {
-            return Ok(());
-        };
-        if metadata.len() <= SESSION_HISTORY_HARD_MAX_BYTES {
-            return Ok(());
+    /// Deletes any legacy `<session_id>-*.jsonl` / `<session_id>.jsonl` transcript files
+    /// on disk for a deleted conversation.
+    pub fn delete_session_files(&self, session_id: &str) -> Result<usize, DaemonError> {
+        if !self.root.exists() {
+            return Ok(0);
         }
-        let bytes_to_skip = metadata
-            .len()
-            .saturating_sub(SESSION_HISTORY_PRUNE_TARGET_BYTES);
-        let temp_path = path.with_extension("jsonl.prune");
-        let input = fs::File::open(path).map_err(|error| DaemonError::SessionHistoryFailed {
-            session_id: Some(session.id().to_string()),
-            operation: "open session history for prune",
-            message: error.to_string(),
-        })?;
-        let mut output =
-            fs::File::create(&temp_path).map_err(|error| DaemonError::SessionHistoryFailed {
-                session_id: Some(session.id().to_string()),
-                operation: "create pruned session history",
+        let entries =
+            fs::read_dir(&self.root).map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "read legacy session history directory",
                 message: error.to_string(),
             })?;
-        let mut skipped = 0_u64;
-        let mut deleted_lines = 0_u64;
-        for line in BufReader::new(input).split(b'\n') {
-            let mut line = line.map_err(|error| DaemonError::SessionHistoryFailed {
-                session_id: Some(session.id().to_string()),
-                operation: "read session history for prune",
-                message: error.to_string(),
-            })?;
-            line.push(b'\n');
-            if skipped < bytes_to_skip {
-                skipped = skipped.saturating_add(line.len() as u64);
-                deleted_lines = deleted_lines.saturating_add(1);
+        let prefix = format!("{session_id}-");
+        let exact = format!("{session_id}.jsonl");
+        let mut removed = 0usize;
+        let mut failures = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
                 continue;
+            };
+            if name_str == exact || (name_str.starts_with(&prefix) && name_str.ends_with(".jsonl"))
+            {
+                let path = entry.path();
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        removed += 1;
+                        self.merge_keys
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&path);
+                        self.indexed_paths
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => failures.push(format!("{}: {error}", path.display())),
+                }
             }
-            output
-                .write_all(&line)
-                .map_err(|error| DaemonError::SessionHistoryFailed {
-                    session_id: Some(session.id().to_string()),
-                    operation: "write pruned session history",
-                    message: error.to_string(),
-                })?;
         }
-        output
-            .flush()
-            .map_err(|error| DaemonError::SessionHistoryFailed {
-                session_id: Some(session.id().to_string()),
-                operation: "flush pruned session history",
-                message: error.to_string(),
-            })?;
-        fs::rename(&temp_path, path).map_err(|error| DaemonError::SessionHistoryFailed {
-            session_id: Some(session.id().to_string()),
-            operation: "replace pruned session history",
-            message: error.to_string(),
-        })?;
-        self.merge_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(path);
-        self.indexed_paths
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(path);
-        crate::logging::warn_with_fields(
-            "daemon.history",
-            "pruned session history to enforce hard size budget",
-            serde_json::json!({
-                "session_id": session.id(),
-                "path": path.display().to_string(),
-                "deleted_lines": deleted_lines,
-                "previous_size_bytes": metadata.len(),
-                "max_size_bytes": SESSION_HISTORY_HARD_MAX_BYTES,
-                "target_size_bytes": SESSION_HISTORY_PRUNE_TARGET_BYTES,
-            }),
-        );
-        Ok(())
+        if !failures.is_empty() {
+            return Err(DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "delete legacy session transcript files",
+                message: failures.join("; "),
+            });
+        }
+        Ok(removed)
     }
 }
 

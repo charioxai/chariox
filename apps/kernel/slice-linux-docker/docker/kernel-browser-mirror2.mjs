@@ -14,6 +14,7 @@ import {captureDocumentOwner} from './browser-controller-frames.mjs';
 import { assertCurrentDocument, assertNotCancelled, BrowserActionError } from './browser-controller-actions.mjs';
 import { captureRegionMasks } from './kernel-browser-region-protection.mjs';
 import { FOCUS_WORLD, worldContext } from './browser-focus-world.mjs';
+import { scriptFontsLossySlot } from './browser-page-fonts.mjs';
 const MIRROR_PUSH_BINDING = '__charioxMirror2Push';
 // VAUDIT S3 / AU-03: the owner's own view shows Vault fills and captures as the page does. Only the
 // mask inputs change; staleness still follows the live protection policy's identity.
@@ -22,6 +23,8 @@ export const maskPolicy = (stream, policy) => stream.audience === 'owner' ? OWNE
 import { decodePng, encodePng, halvePixels, maskPixels, regionPixels, withoutLayers } from './kernel-browser-pixels.mjs';
 // YM-C1: one transparent pixel, stretched over a canvas whose own pixels read clear.
 const CLEAR_STILL = encodePng(1, 1, Buffer.alloc(4));
+// Row 2564: wait for scrolling to settle before nudging the stationary kernel pointer once.
+const POST_SCROLL_REHOVER_MS = 80;
 import { MirrorFrames, slotOf, localId, rebaseId } from './kernel-browser-mirror2-frames.mjs';
 import { MirrorCssEvents } from './kernel-browser-mirror2-css.mjs';
 import { askClosedCandidates, discoverClosedHosts, releaseClosedCandidates } from './kernel-browser-mirror2-closed.mjs';
@@ -42,7 +45,7 @@ import { FontSubsets, needsFontGlyphs } from './kernel-browser-font-subset.mjs';
 
 const NON_GLYPH_ATTRS = new Set([
   'aria-valuenow', 'aria-valuetext', 'aria-valuemin', 'aria-valuemax',
-  'chariox-density', 'chariox-intrinsic', 'chariox-wheel',
+  'chariox-density', 'chariox-intrinsic', 'chariox-wheel', 'chariox-password',
 ]);
 const STYLE_GLYPH_PATTERN = /(?:^|[;\s])(?:content\s*:|--)/i;
 export function opsMayNeedFontGlyphs(ops) {
@@ -677,12 +680,18 @@ export class Mirror2 {
     if (Number.isInteger(stream.world.contextId) && Number.isInteger(message.params.executionContextId) && message.params.executionContextId !== stream.world.contextId) return;
     const tab = this.host.tabs?.get(stream.tab_id);
     const liveDoc = tab && this.host.browser?.documentIdsByTarget?.get(tab.target_id);
-    if (liveDoc && stream.document_id && liveDoc !== stream.document_id) return;
+    // During a navigation the observer already belongs to the new document, but
+    // document_id still identifies the last packet sent to the viewer.
+    const observed = stream.world.frame?.loaderId ?? stream.document_id;
+    if (liveDoc && observed && liveDoc !== observed) return;
     const copy = Number.isInteger(parsed.copy) ? parsed.copy : null;
     if (copy !== null && Number.isInteger(stream.snapshotCopy) && copy < stream.snapshotCopy) return;
     const markResync = () => {
       stream.pushedDeltas = [];
-      if (tab && this.isLeaving(tab, stream.world)) stream.leavingNeedsResync = true;
+      // A snapshot kept from a credit that gave up predates what was dropped here: the next credit takes a new one.
+      stream.world.snapshotPending = null;
+      // A reset already in progress will consume resetAt when it is issued.
+      if (stream.resetAt > stream.issued || (tab && this.isLeaving(tab, stream.world))) stream.leavingNeedsResync = true;
       else stream.resetAt = Math.max(stream.resetAt ?? 0, (stream.issued ?? 0) + 1);
       const wake = stream.pushWake; stream.pushWake = null; wake?.();
     };
@@ -692,7 +701,8 @@ export class Mirror2 {
     this.recordLeavingGeometry(stream, false, delta);
     const list = stream.pushedDeltas ??= [];
     if (list.length >= 64) { markResync(); return; }
-    list.push({ copy, delta });
+    if (stream.document_id && observed && stream.document_id !== observed) this.lateChange(stream, 'new_document');
+    list.push({ copy, delta, document: observed });
     const wake = stream.pushWake; stream.pushWake = null; wake?.();
   }
   isLeaving(tab, world) {
@@ -785,6 +795,45 @@ export class Mirror2 {
     }
     if ('focused' in source) stream.lastFocused = source.focused ?? null;
   }
+  // A change the page handed over is in an issued packet, still held here, or the next credit takes the page's state again.
+  // One line for every change that needed this: `new_document` (pushed while the previous document was the last one issued),
+  // `kept_snapshot` (pushed after a snapshot its credit gave up on), `failed_credit`, `order` (pushed before a later read).
+  lateChange(stream, kind) {
+    this.host.timing?.(`mirror2_late_change ${kind}`, timestamp());
+    const seen = stream.lateChanges ??= new Set();
+    if (!seen.has(kind)) { seen.add(kind); process.stderr.write(`CHARIOX-LOG mirror2_late_change ${kind}\n`); }
+  }
+  // A new snapshot supersedes everything pushed so far. One kept from an earlier credit was read before some of it: those
+  // changes stay, and the snapshot's copy number tells them from older ones.
+  pushedSince(world, stream, documentId) {
+    return world.snapshotPending ? (stream.pushedDeltas ?? []).filter(entry => entry.document === documentId) : [];
+  }
+  carriesChange(delta) { return ['ops', 'sheets', 'childSheets', 'changed', 'resources', 'lossy_roots'].some(name => delta?.[name]?.length > 0); }
+  // The page's answer to a read, after what it pushed before that answer (`turn` counts its reads and pushes in order).
+  // `known`: how many pushed changes were already here when the read was asked.
+  received(stream, delta, known, handed) {
+    const list = stream.pushedDeltas ?? [];
+    if (!delta?.resync && list.length) {
+      const later = list.filter(entry => entry.delta.turn > delta.turn), before = list.filter(entry => !later.includes(entry));
+      stream.pushedDeltas = before;
+      if (this.carriesChange(delta)) for (let i = known; i < before.length; i++) this.lateChange(stream, 'order');
+      const pushed = this.takePushedDeltas(stream);
+      stream.pushedDeltas = later;
+      if (pushed) delta = this.merge(pushed, delta);
+    }
+    stream.handed = handed || this.carriesChange(delta);
+    return delta;
+  }
+  // A credit that failed after the page handed over changes issued none of them: the next one takes the page's state again.
+  creditFailed(stream) {
+    const handed = stream.handed; stream.handed = false;
+    if (!handed || stream.disposed || stream.resetAt > stream.issued) return;
+    const tab = this.host.tabs?.get(stream.tab_id), live = this.host.browser?.documentIdsByTarget?.get(tab?.target_id);
+    if (live && live !== stream.document_id) return; // the new document starts with a snapshot anyway
+    if (tab && this.isLeaving(tab, stream.world)) stream.leavingNeedsResync = true; // a page that is leaving is not read
+    else stream.resetAt = stream.issued + 1;
+    this.lateChange(stream, 'failed_credit');
+  }
   takePushedDeltas(stream) {
     if (!stream.pushedDeltas?.length) return null;
     const minCopy = Number.isInteger(stream.snapshotCopy) ? stream.snapshotCopy : null;
@@ -795,6 +844,7 @@ export class Mirror2 {
     return merged;
   }
   adoptLeavingPushed(stream, pushed) {
+    stream.handed = true;
     if (typeof pushed.title === 'string') {
       if (stream.title !== undefined && pushed.title !== stream.title) this.host.stateSignal?.notify();
       stream.title = pushed.title;
@@ -807,6 +857,7 @@ export class Mirror2 {
         stream.pageScroll = scrollKey;
         const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
         if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+          stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           stream.movedAt = Date.now();
           if (stream.hasOpaque) stream.scrollTilesPending = true;
           this.regions?.endDirectLeases?.(stream);
@@ -820,6 +871,7 @@ export class Mirror2 {
         stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
         this.regions?.endDirectLeases?.(stream, op.id);
         if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue;
+        stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
         if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
       }
       if (op.op === 'children' && op.nodes?.some?.(r => r.foreign)) needsResyncAfterLeave = true;
@@ -928,9 +980,82 @@ export class Mirror2 {
   // once per change; the observer adds them to the document as its last adopted sheet.
   async syncScriptFonts(world, tab) {
     const fonts = this.host.browser.pageFonts?.of(tab.target_id);
-    if (!fonts || fonts.serial <= (world.scriptFontsSerial ?? 0)) return;
-    await this.evaluate(world, `globalThis.__charioxMirror2.scriptFonts(${fonts.serial},${JSON.stringify(fonts.css)})`);
+    if (!fonts || fonts.serial <= (world.scriptFontsSerial ?? 0)) return false;
+    await this.evaluate(world, `globalThis.__charioxMirror2.scriptFonts(${fonts.serial},${JSON.stringify(fonts.css)},${fonts.lossyVersion ?? 0})`);
     world.scriptFontsSerial = fonts.serial;
+    return true;
+  }
+  // Row 2553: resolve lossy constructed adoptedStyleSheets by per-sheet identity via the main-world recorder
+  // WeakMap on each root's adoptedStyleSheets, avoiding key collisions across sheets with identical lossy text.
+  async resolveLossyAdopted(world, source) {
+    const pending = source?.lossy_roots;
+    if (!Array.isArray(pending) || !pending.length) return;
+    delete source.lossy_roots;
+    const send = (method, params) => world.connection.send(method, params, world.sessionId, { timeoutMs: world.patience?.() });
+    const slot = JSON.stringify(scriptFontsLossySlot);
+    const allOps = [], allResources = [];
+    for (let offset = 0; offset < pending.length && offset < 2048; offset += 256) {
+      const batch = pending.slice(offset, offset + 256);
+      const objectGroup = `chariox-mirror2-lossy:${randomUUID()}`;
+      try {
+        const array = await send('Runtime.evaluate', {
+          expression: `${world.ref}.lossyRootNodes(${JSON.stringify(batch)})`,
+          ...worldContext(world),
+          objectGroup,
+          serializationOptions: { serialization: 'deep', maxDepth: 1, additionalParameters: { maxNodeDepth: 0, includeShadowTree: 'none' } },
+        });
+        const items = array.result?.deepSerializedValue?.value;
+        if (array.exceptionDetails || !Array.isArray(items) || items.length !== batch.length) continue;
+        const resolved = await Promise.all(batch.map(async ([id, isDoc], index) => {
+          const backendNodeId = items[index]?.value?.backendNodeId;
+          if (!Number.isSafeInteger(backendNodeId) || backendNodeId <= 0) return [id, null];
+          try {
+            const { object } = await send('DOM.resolveNode', { backendNodeId, objectGroup });
+            if (!object?.objectId) return [id, null];
+            const reply = await send('Runtime.callFunctionOn', {
+              objectId: object.objectId,
+              functionDeclaration: `function(isDoc){const r=isDoc?this.ownerDocument:this.shadowRoot;const w=this.ownerDocument?.defaultView??globalThis;const f=w?.[Symbol.for(${slot})]??globalThis[Symbol.for(${slot})];return typeof f==='function'?f(r):null}`,
+              arguments: [{ value: Boolean(isDoc) }],
+              returnByValue: true,
+            });
+            return [id, reply?.exceptionDetails ? null : (reply?.result?.value ?? null)];
+          } catch { return [id, null]; }
+        }));
+        const applied = await this.evaluate(world, `${world.ref}.applyConstructedSources(${JSON.stringify(resolved)})`, false, undefined, true);
+        if (applied?.ops?.length) allOps.push(...applied.ops);
+        if (applied?.resources?.length) allResources.push(...applied.resources);
+      } finally {
+        send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {});
+      }
+    }
+    if (!allOps.length && !allResources.length) return;
+    const byId = new Map(allOps.map(op => [op.id, op]));
+    const patchNodes = list => {
+      for (const record of list ?? []) {
+        const replacement = byId.get(record.id);
+        if (replacement && (record.kind === 'document' || record.kind === 'shadow')) {
+          if (replacement.sheets.length) record.adopted = replacement.sheets;
+          else delete record.adopted;
+          byId.delete(record.id);
+        }
+      }
+    };
+    if (source.nodes) patchNodes(source.nodes);
+    if (source.ops) {
+      for (let i = source.ops.length - 1; i >= 0; i--) {
+        const op = source.ops[i];
+        if (op.op === 'adopted' && byId.has(op.id)) {
+          op.sheets = byId.get(op.id).sheets;
+          byId.delete(op.id);
+        } else if (op.op === 'children') {
+          patchNodes(op.nodes);
+        }
+      }
+      if (byId.size) source.ops.push(...byId.values());
+    } else if (byId.size) {
+      source.ops = [...byId.values()];
+    }
+    if (allResources.length) source.resources = [...(source.resources ?? []), ...allResources];
   }
   async watchCss(world, frameId, streamId, patience, precheckedLarge) {
     const large = typeof precheckedLarge === 'boolean' ? precheckedLarge : await this.evaluate(world, "document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000", false, patience?.());
@@ -1015,8 +1140,45 @@ export class Mirror2 {
   // Row 486: the page or one of its attached child frames plays a video or audio element (muted or not).
   mediaPlaying(stream, source) { return source?.media_playing === true || [...(stream.frames?.values() ?? [])].some(entry => entry.playing === true); }
   invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); }
+  cancelPostScrollRehover(stream) {
+    if (stream?.hoverRefreshTimer) {
+      clearTimeout(stream.hoverRefreshTimer);
+      stream.hoverRefreshTimer = null;
+    }
+  }
+  schedulePostScrollRehover(stream, tab, world) {
+    this.cancelPostScrollRehover(stream);
+    const pt = stream?.lastPointer;
+    if (!pt || pt.document_id !== tab.document_id || typeof world?.connection?.send !== 'function') return;
+    const { width, height } = this.host.pageSize(tab.tab_id);
+    if (!(pt.x >= 0 && pt.y >= 0 && pt.x < width && pt.y < height)) return;
+    const expectedDoc = tab.document_id;
+    const timer = setTimeout(() => {
+      if (stream.hoverRefreshTimer !== timer) return;
+      stream.hoverRefreshTimer = null;
+      if (stream.disposed || (stream.id !== undefined && this.service?.streams?.get(stream.id) !== stream)) return;
+      if (tab.document_id !== expectedDoc || stream.world !== world || stream.lastPointer !== pt) return;
+      const epoch = stream.hoverScrollEpoch ?? 0;
+      if (pt.scrollEpoch === epoch || world.connection?.isOpen?.() === false) return;
+      const size = this.host.pageSize(tab.tab_id);
+      if (!(pt.x >= 0 && pt.y >= 0 && pt.x < size.width && pt.y < size.height)) return;
+      // Row 2564: Blink deduplicates Input.dispatchMouseEvent(mouseMoved) at identical viewport coordinates;
+      // a 1-CSS-px step and return once scrolling settles forces :hover / pointerover / mouseenter / mouseleave to re-evaluate.
+      const nx = pt.x + 1 < size.width ? pt.x + 1 : pt.x > 0 ? pt.x - 1 : pt.x;
+      const ny = nx === pt.x && pt.y + 1 < size.height ? pt.y + 1 : nx === pt.x && pt.y > 0 ? pt.y - 1 : pt.y;
+      const sendMove = (x, y) => world.connection.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0, pointerType: 'mouse' }, world.sessionId);
+      const steps = nx !== pt.x || ny !== pt.y ? [sendMove(nx, ny), sendMove(pt.x, pt.y)] : [sendMove(pt.x, pt.y)];
+      void Promise.all(steps).then(() => {
+        if (stream.lastPointer === pt) pt.scrollEpoch = epoch;
+      }, () => {});
+    }, POST_SCROLL_REHOVER_MS);
+    timer.unref?.();
+    stream.hoverRefreshTimer = timer;
+  }
   dispose(stream) {
     stream.disposed = true;
+    this.cancelPostScrollRehover(stream);
+    if (stream.disposeAbort) { stream.disposeAbort.abort(); stream.disposeAbort = null; }
     stream.staleFallbackWake?.(); stream.staleFallbackWake = null;
     stream.frozenWake?.(); stream.frozenWake = null;
     stream.pushWake?.(); stream.pushWake = null; stream.pushedDeltas = null;
@@ -1132,6 +1294,17 @@ export class Mirror2 {
       this.hurry(stream);
     }
     const resend = command.resend === true && command.after_sequence > 0;
+    // Row 2285: on protocol 1117+, phone kiosk viewers send left:false on visible polls and dark-screen flushes
+    // and left:true on Home/lit-lock flushes; computers omit left on visible polls and flushes. Non-flush warm
+    // polls carry left:true from both to keep hiddenAt, so only record viewer kind on flushes and non-warm polls.
+    if (!command._early && (command.flush || command.left !== true)) {
+      const isPhone = typeof command.left === 'boolean';
+      stream.phone = isPhone;
+      this.host.noteMirrorViewer?.(stream.tab_id, isPhone);
+    }
+    // A page that is seen again may ask for a reset or a resend first, again and again while its Tab is slow to answer: that
+    // ends the hide like an ordinary question. A page that is still hidden marks its question with `left`.
+    if ((resend || command.after_sequence === 0) && !command._early && !command.flush && command.left !== true && stream.hiddenAt !== undefined) this.noteAsked(stream);
     const lost = this.lost(stream, command, scope, resend);
     if (lost) return lost;
     // MP-11: a packet built before a protection change never reaches the viewer.
@@ -1152,7 +1325,7 @@ export class Mirror2 {
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
-    if (command.flush) { this.endQueued(stream); this.noteHidden(stream); }
+    if (command.flush) { this.endQueued(stream); this.noteHidden(stream, { left: command.left === true }); }
     const hurry = stream.hurry;
     // The credit's own clock starts here: waiting behind an earlier credit of the subscription spends it too.
     const hard = arrival + Math.min(wait + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), KERNEL_CONTROLLER_DEADLINE_MS - 1000);
@@ -1183,9 +1356,11 @@ export class Mirror2 {
     let run = answered;
     if (plain) {
       const queue = stream.queued ??= new Set(); queue.add(place);
-      const settled = this.noteAsked(stream, place);
+      // A warm poll keeps the last flush's visibility. A slow viewer may
+      // have only one request in flight even when the page is visible.
+      if (command.left !== true) this.noteAsked(stream);
       const own = { wire: 2, sequence: command.after_sequence }; // the packet this viewer already has: nothing new, and no sequence spent
-      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => { queue.delete(place); settled(); });
+      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => { queue.delete(place); });
     }
     if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); if (stream.replies.size > 8) stream.replies.delete(stream.replies.keys().next().value); }
     return run;
@@ -1206,31 +1381,27 @@ export class Mirror2 {
       for (const place of before) if (place.queued && stream.queued.has(place)) place.end();
     }, QUEUED_CREDIT_MS).unref?.();
   }
-  // Row 1905: which copies a person sees, for the choice of the one that gives its place up. A viewer sends a flush when it
-  // hides a page and then keeps to one question; a page that is seen has several open, also after any other flush. So a flush
-  // counts as a hide until two questions that came after it are open together.
-  noteHidden(stream) {
+  // Row 1905 / 1826 / 2285: which copies a person sees. A plain flush (dark screen, lock+dark, or synchronize)
+  // marks hiddenAt for credit fairness while keeping activeTarget watched (Row 1826, music goes on); a flush with
+  // left:true (Home or lock with lit screen) immediately retires region leases and marks the stream left so even
+  // activeTarget stops capture and silent tabs rest after 5 s.
+  noteHidden(stream, { left = false } = {}) {
     stream.hiddenAt = this.hides = (this.hides ?? 0) + 1;
-    stream.asked = new Set();
-    this.host.noteMirrorHidden?.(stream.tab_id);
-  }
-  noteAsked(stream, place) {
-    const asked = stream.asked ??= new Set(); asked.add(place);
-    if (asked.size > 1) {
-      const wasHidden = stream.hiddenAt !== undefined;
-      stream.seen = true; stream.hiddenAt = undefined;
-      if (wasHidden) {
-        stream.frozenWake?.();
-        void this.service.ensureRenderHold?.(stream);
-        const tab = this.host.tabs?.get(stream.tab_id);
-        if (tab?.target_id) {
-          // Row 665: a hidden background pane woken via 2-credit mirror2.wake() without show_tab must restore its background hold.
-          if (this.host.activeTarget && tab.target_id !== this.host.activeTarget) void this.host.holdBackground?.(tab).catch(() => {});
-          if (this.host.frozenTargets?.has(tab.target_id) || this.host.freezingTargets?.has(tab.target_id)) void this.host.wakeTarget?.(tab.target_id).catch(() => {});
-        }
-      }
+    if (left) stream.left = true;
+    const tab = this.host.tabs?.get(stream.tab_id);
+    if (left || !tab || tab.target_id !== this.host.activeTarget) {
+      this.regions.retireStream(stream, 'stream_hidden');
     }
-    return () => { asked.delete(place); };
+    this.host.noteMirrorHidden?.(stream.tab_id, stream);
+  }
+  noteAsked(stream) {
+    stream.seen = true;
+    if (stream.hiddenAt === undefined) return;
+    stream.hiddenAt = undefined;
+    stream.left = false;
+    stream.frozenWake?.();
+    void this.service.ensureRenderHold?.(stream);
+    this.host.onMirrorStreamShown?.(stream.tab_id);
   }
   // Credits that arrived before this point stop waiting (their hurry count is older).
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; return this.wake(stream); }
@@ -1330,14 +1501,21 @@ export class Mirror2 {
   // A credit that outlasts its deadline ends as a busy renderer; the abandoned build stops at its next checkpoint
   // (it may still hold a renderer call) and issues nothing, so the next credit rebuilds once it has settled.
   async withinDeadline(stream, signal, end, run) {
+    if (stream.disposed) throw new Error('MP-11: stale or foreign mirror');
     const limit = new AbortController(), ms = Math.max(0, end - Date.now());
-    let timer;
+    const disposeCtrl = stream.disposeAbort ??= new AbortController();
+    let timer, onDisposed;
+    const disposed = new Promise((_, reject) => {
+      onDisposed = () => { limit.abort(); reject(new Error('MP-11: stale or foreign mirror')); };
+      if (disposeCtrl.signal.aborted || stream.disposed) onDisposed();
+      else disposeCtrl.signal.addEventListener('abort', onDisposed, { once: true });
+    });
     const expired = new Promise((_, reject) => { timer = setTimeout(() => { limit.abort(); reject(Object.assign(new Error(`browser CDP method credit timed out after ${ms}ms`), { code: 'browser_cdp_timeout' })); }, ms); });
-    const running = run(signal ? AbortSignal.any([signal, limit.signal]) : limit.signal);
+    const running = run(signal ? AbortSignal.any([signal, limit.signal, disposeCtrl.signal]) : AbortSignal.any([limit.signal, disposeCtrl.signal]));
     running.catch(() => {});
-    try { return await Promise.race([running, expired]); }
+    try { return await Promise.race([running, expired, disposed]); }
     catch (error) {
-      if (limit.signal.aborted && !signal?.aborted) {
+      if (limit.signal.aborted && !signal?.aborted && !stream.disposed) {
         stream.resetAt = Math.max(stream.resetAt ?? 0, stream.issued + 1);
         // The abandoned build may still commit an awaited read to the stream: the next credit builds after it settled.
         const settled = running.then(() => {}, () => {}).then(() => { if (stream.abandoned === settled) stream.abandoned = null; });
@@ -1345,7 +1523,7 @@ export class Mirror2 {
       }
       throw error;
     }
-    finally { clearTimeout(timer); }
+    finally { clearTimeout(timer); if (onDisposed) disposeCtrl.signal.removeEventListener('abort', onDisposed); }
   }
   async build(stream, command, scope, signal, deadline = Date.now(), hurry = stream.hurry) {
     this.service.require(command.subscription_id, scope, command.generation);
@@ -1363,7 +1541,8 @@ export class Mirror2 {
         }
       }
       if (isFrozenOrFreezing()) {
-        await this.host.wakeTarget?.(storedTab.target_id);
+        const wake = stream.hiddenAt === undefined ? (this.host.wakeForViewer ?? this.host.wakeTarget) : this.host.wakeTarget;
+        await wake?.call(this.host, storedTab.target_id);
         assertNotCancelled(signal);
       }
     }
@@ -1372,6 +1551,9 @@ export class Mirror2 {
     stream.cdpInFlight = cdpDone;
     try {
       return await this.buildLive(stream, command, scope, signal, deadline, hurry);
+    } catch (error) {
+      if (error !== MIRROR_YIELD) this.creditFailed(stream);
+      throw error;
     } finally {
       if (stream.cdpInFlight === cdpDone) stream.cdpInFlight = null;
       finishCdp();
@@ -1382,6 +1564,9 @@ export class Mirror2 {
     const mark = name => { this.host.timing?.(`mirror2_${name}`, stage); stage = timestamp(); };
     const busyMs = this.busyMs ?? BUSY_RENDERER_MS, patience = () => Math.max(Math.min(1000, busyMs), busyMs - (timestamp() - started));
     const delta = () => Math.max(1000, Math.min(busyMs, CREDIT_PATIENCE_MS) - (timestamp() - started));
+    const assertLiveStream = () => {
+      if (stream.disposed || this.service.streams.get(command.subscription_id) !== stream) throw new Error('MP-11: stale or foreign mirror');
+    };
     if (stream.hiddenAt === undefined && !stream.releaseRender) {
       await this.service.ensureRenderHold?.(stream);
       assertNotCancelled(signal);
@@ -1422,7 +1607,8 @@ export class Mirror2 {
     // The viewer's credits name what it applied: resource completion counts only once acknowledged.
     if (after > 0 && after <= stream.issued) stream.acked = Math.max(stream.acked ?? 0, after);
     // Bytes the viewer acknowledged are kept by it for the document's lifetime: the kernel drops its copy.
-    if (stream.acked > (stream.prunedAt ?? 0)) { stream.prunedAt = stream.acked; for (const entry of stream.resources.values()) if (entry.sent && entry.sentAt <= stream.acked && entry.resource) { entry.resource = entry.preview = null; entry.url = ''; } }
+    // A provisional resource keeps its URL until its final response settles so it can replace the preview.
+    if (stream.acked > (stream.prunedAt ?? 0)) { stream.prunedAt = stream.acked; for (const entry of stream.resources.values()) if (entry.sent && entry.sentAt <= stream.acked && entry.resource) { entry.resource = entry.preview = null; if (!entry.provisional) entry.url = ''; } }
     // A viewer whose base predates the newest reset has that reset on its way (a large one crossing a slow link
     // while small credits are answered): a second reset only queues behind it (r47: a 420 KB reset storm).
     // `behind` counts only packets issued before this credit arrived: the ones issued while it queued (up to seconds on a quiet
@@ -1457,11 +1643,14 @@ export class Mirror2 {
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
     if (stream.document_id !== tab.document_id) {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
+      this.cancelPostScrollRehover(stream);
+      // Observer copy numbers start at a random value in each document.
+      stream.snapshotCopy = undefined;
       stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
-      stream.pushedDeltas = []; stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null;
+      stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
@@ -1481,11 +1670,22 @@ export class Mirror2 {
     };
     const drain = () => {
       const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-      const delta = this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true);
+      const args = command.flush ? `${holdContinuation},true` : holdContinuation ? 'true' : '';
+      const known = stream.pushedDeltas?.length ?? 0, handed = stream.handed === true;
+      stream.handed = true; // until the answer says that nothing was taken
+      const delta = this.evaluate(world, `${world.ref}.drain(${args})`, false, undefined, true);
       this.askBehindRead(stream, world);
-      return delta;
+      return delta.then(answer => this.received(stream, answer, known, handed));
     };
-    const read = async () => {
+    const waitDrain = async (moveWatch, args) => {
+      const handed = stream.handed === true; stream.handed = true;
+      const polled = this.evaluate(world, `${world.ref}.waitDrain(${args})`, true);
+      const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
+      // The old document's poll may answer late (its page outlives the commit): the commit ends this credit now.
+      if (drained === MOVED) { polled.catch(() => {}); assertDocument(); return drained; }
+      return this.received(stream, drained, 0, handed);
+    };
+    const read = async (moveWatch = null) => {
       assertDocument();
       await this.syncScriptFonts(world, tab);
       if (reset) {
@@ -1494,20 +1694,58 @@ export class Mirror2 {
         // before touching the observer, including resyncs found during drain.
         // If cancelled, resetAt > issued forces the next credit to rebuild.
         stream.resetAt = stream.issued + 1;
-        stream.pushedDeltas = []; stream.leavingNeedsResync = false;
+        stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false;
+        const keptPushes = new Set(stream.pushedDeltas);
         stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0; stream.pageScroll = undefined;
         for (const [key, entry] of stream.resources) if (entry.slot) stream.resources.delete(key); else if (!entry.sent || entry.sentAt > (stream.acked ?? 0)) { entry.sent = false; entry.offset = 0; }
         if (world.snapshotPending?.policy !== policy) await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
         // Row 342 F3: the document's loaded stylesheets start reading now, alongside the snapshot that names them.
         this.prefetchSheets(world);
         const snapshotAt = timestamp();
-        const snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
+        let snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
         this.host.timing?.('mirror2_snapshot', snapshotAt);
         if (snap.resync) return snap;
+        // Wait briefly (at most once per document) when render-blocking <link rel="stylesheet"> elements have not
+        // loaded yet so the viewer never paints unstyled DOM and triggers a FOUC layout shift once CSS arrives.
+        if (snap.blocking_sheets && !command.flush && stream.waitedBlockingSheetsFor !== tab.document_id) {
+          stream.waitedBlockingSheetsFor = tab.document_id;
+          const waitMs = Math.min(1500, Math.max(0, Math.floor(patience() - 500)));
+          if (waitMs > 0) {
+            const waited = this.evaluate(world, `${world.ref}.waitBlockingSheets(${waitMs})`, true, waitMs + 1000).catch(() => false);
+            const ready = moveWatch ? await Promise.race([waited, moveWatch.promise.then(() => MOVED)]) : await waited;
+            if (ready === MOVED) { waited.catch(() => {}); assertDocument(); }
+            assertNotCancelled(signal);
+            assertDocument();
+            // Always re-snapshot after waiting (both on load and on budget expiry) so we never ship a stale
+            // pre-wait snapshot or stale snapshot_viewport_complete:false once BLOCKING_SHEET_HOLD_MS has elapsed.
+            world.sheetReads = null;
+            this.prefetchSheets(world);
+            snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
+            if (snap.resync) return snap;
+          }
+        }
+        // Wait briefly (at most once per document) when a loaded stylesheet still has pending @import
+        // sub-sheets so the viewer does not paint unstyled layout and shift once imported CSS arrives.
+        if (snap.pending_imports && !command.flush && stream.waitedPendingImportsFor !== tab.document_id) {
+          stream.waitedPendingImportsFor = tab.document_id;
+          const waitMs = Math.min(1500, Math.max(0, Math.floor(patience() - 500)));
+          if (waitMs > 0) {
+            const waited = this.evaluate(world, `${world.ref}.waitPendingImports(${waitMs})`, true, waitMs + 1000).catch(() => false);
+            const ready = moveWatch ? await Promise.race([waited, moveWatch.promise.then(() => MOVED)]) : await waited;
+            if (ready === MOVED) { waited.catch(() => {}); assertDocument(); }
+            assertNotCancelled(signal);
+            assertDocument();
+            world.sheetReads = null;
+            this.prefetchSheets(world);
+            snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
+            if (snap.resync) return snap;
+          }
+        }
         this.recordLeavingGeometry(stream, true, snap);
         stream.snapshotCopy = snap.copy;
         if (stream.pushedDeltas?.length) {
           stream.pushedDeltas = stream.pushedDeltas.filter(entry => !Number.isInteger(entry.copy) || entry.copy >= snap.copy);
+          for (const entry of stream.pushedDeltas) if (keptPushes.has(entry)) this.lateChange(stream, 'kept_snapshot');
         }
         // Who takes the wheel is asked now and reaches the viewer with this copy or right after it: the copy does not wait for it.
         this.askWheelBackground(stream, world, true);
@@ -1518,6 +1756,7 @@ export class Mirror2 {
         const sheetsDone = this.sheetOps(world, snap.sheets, true, true, stream.deliveredSheets).then(ops => { this.host.timing?.('mirror2_sheets', sheetsAt); return ops; });
         const framesDone = (async () => {
           await this.markClosedHosts(world, snap);
+          await this.resolveLossyAdopted(world, snap);
           const framesAt = timestamp();
           // Cross-origin frames: child DOM under the owner, or an opaque region.
           const frames = await this.frames.attach(world, stream, snap.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
@@ -1539,10 +1778,7 @@ export class Mirror2 {
         return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? []), ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
       }
       if (stream.leavingNeedsResync) { stream.leavingNeedsResync = false; stream.pushedDeltas = []; return { resync: 'leaving_resync' }; }
-      const pushed = this.takePushedDeltas(stream);
-      const liveDelta = await drain();
-      if (liveDelta?.resync) return processDelta(liveDelta);
-      return processDelta(pushed ? this.merge(pushed, liveDelta) : liveDelta);
+      return processDelta(await drain());
     };
     const processDelta = async delta => {
       assertDocument();
@@ -1556,6 +1792,12 @@ export class Mirror2 {
         await this.keepFullSheets(stream, world, more);
         delta = this.merge(delta, more);
       }
+      if (await this.syncScriptFonts(world, tab)) {
+        const more = await drain();
+        await this.keepFullSheets(stream, world, more);
+        delta = this.merge(delta, more);
+      }
+      if (delta.lossy_roots?.length) await this.resolveLossyAdopted(world, delta);
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
@@ -1568,6 +1810,7 @@ export class Mirror2 {
         stream.pageScroll = scrollKey;
         const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
         if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+          stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           stream.movedAt = Date.now();
           if (stream.hasOpaque) stream.scrollTilesPending = true;
           this.regions?.endDirectLeases?.(stream);
@@ -1577,6 +1820,7 @@ export class Mirror2 {
         if (op.op === 'scroll') {
           stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
           if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
+          stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
         }
         if (op.op === 'children') {
@@ -1587,7 +1831,9 @@ export class Mirror2 {
           resources.push(...(frames.resources ?? []));
         } else ops.push(op);
       }
+      const handed = stream.handed === true; stream.handed = true;
       const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
+      stream.handed = handed || this.carriesChange(children) || children.sheetOps?.length > 0;
       const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
       return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed], ...(children.opaqueGrew ? { childOpaqueGrew: true } : {}) });
     };
@@ -1646,9 +1892,9 @@ export class Mirror2 {
         }
       }
       if (!leavingSource) {
-      source = await read();
+      source = await read(moveWatch);
       assertDocument();
-      if (source.resync) { reset = true; source = await read(); }
+      if (source.resync) { reset = true; source = await read(moveWatch); }
       this.register(stream, source);
       const holdPressed = async () => {
         const holdDeadline = Date.now() + 120;
@@ -1656,13 +1902,11 @@ export class Mirror2 {
           const remaining = Math.min(source.pressed, holdDeadline - Date.now());
           if (remaining <= 0) break;
           const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-          const polled = this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${remaining},true)` : `${world.ref}.waitDrain(${remaining})`, true);
-          const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
-          if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
+          const drained = await waitDrain(moveWatch, holdContinuation ? `${remaining},true` : `${remaining}`);
           this.askBehindRead(stream, world);
           const more = await processDelta(drained);
           assertNotCancelled(signal);
-          if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
+          if (more.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
           this.register(stream, more); source = this.merge(source, more);
         }
       };
@@ -1708,20 +1952,20 @@ export class Mirror2 {
         }
         const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
         const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-        const polled = this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${waitMs},true)` : `${world.ref}.waitDrain(${waitMs})`, true);
-        const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
-        // The old document's poll may answer late (its page outlives the commit): the commit ends this credit now.
-        if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
+        const drained = await waitDrain(moveWatch, holdContinuation ? `${waitMs},true` : `${waitMs}`);
+        assertLiveStream();
         this.askBehindRead(stream, world);
         const more = await processDelta(drained);
+        assertLiveStream();
         assertNotCancelled(signal);
-        if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
+        if (more.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
+          assertLiveStream();
           resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
         }
-        if (this.empty(stream, source)) await this.askWheel(stream, world);
+        if (this.empty(stream, source)) { assertLiveStream(); await this.askWheel(stream, world); }
       }
       if (!leavingSource && this.isLeaving(tab, world)) {
         leavingSource = true;
@@ -1734,6 +1978,7 @@ export class Mirror2 {
         && (leavingSource ? this.emptyDom(stream, source) : (this.empty(stream, source) && !this.sheetsDue(stream)))
         && Date.now() < deadline && stream.hurry === hurry && !moved();
     } catch (error) {
+      assertLiveStream();
       assertNotCancelled(signal);
       assertDocument();
       // A renderer that does not answer is busy, not an observer verdict: no video fallback and no further renderer fence.
@@ -1750,6 +1995,7 @@ export class Mirror2 {
     if (yielded && !fallback) throw MIRROR_YIELD;
     if (fallback) resources = [];
     mark('observe_resources');
+    assertLiveStream();
     assertDocument();
     if (source?.ops?.some(op => !op.continued)) stream.wheelDirty = true;
     if (!fallback && !leavingSource) {
@@ -1757,6 +2003,7 @@ export class Mirror2 {
     }
     let sheets = [];
     if (!leavingSource) try {
+      assertLiveStream();
       // Prune large delta-loaded external stylesheets to currently matched rules (reading fresh
       // responses, never stale sheetSources) so multi-chunk SSR/Next.js bundles ship together
       // in one packet instead of splitting across RTTs via sheetsWithinBudget.
@@ -1804,6 +2051,7 @@ export class Mirror2 {
       fallback = error.mirrorReason; source = null; reset = true; resources = []; sheets = []; stream.deliveredSheets = new Map();
       this.host.timing?.(`mirror2_fallback_${fallback}`, timestamp());
     }
+    if (sheets.length || resources.length) stream.handed = true; // taken from the held sheets and resources
     let tiles = [];
     // Protocol 1015: a page size the viewer has not been told yet travels in this packet; region stills were taken at the
     // old size, so they are taken again now. The packet names the size (and layout key) the stills are taken at: a resize
@@ -1839,6 +2087,7 @@ export class Mirror2 {
     const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
     const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
+    assertLiveStream();
     if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
@@ -1913,6 +2162,8 @@ export class Mirror2 {
     if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...(stream.childSplice === true ? shortenChildList(stream.childLists ??= new Map(), op) : op), nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
     // Row 1448: what changed here is missing in the viewer's parked video copy too.
     if (packetChangesPage(packet)) for (const display of this.host.displays?.values?.() ?? []) if (display.tab_id === tab.tab_id) display.requestStandby?.();
+    // The sequence is spent from here on: until the encoded packet is kept for a resend, a failure leaves the viewer a gap.
+    stream.handed = true;
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
     // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
     if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
@@ -1929,6 +2180,7 @@ export class Mirror2 {
     }
     if (!follows) this.layoutMoved(stream, tab, layoutKey);
     const wireBytes = this.remember(stream, sequence, wire, reset);
+    stream.handed = false;
     if (wireBytes >= BULK_PACKET_BYTES) stream.bulkSeq = sequence;
     if (!reset && packetAffectsRegionLayout(packet.ops)) this.regions.revalidateStreamLeases?.(stream);
     mark('serialize'); this.host.timing?.('mirror2_total', started);
@@ -2167,7 +2419,7 @@ export class Mirror2 {
   // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
   inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
-  merge(a, b) { return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}) }; }
+  merge(a, b) { const lossy = [...(a.lossy_roots ?? []), ...(b.lossy_roots ?? [])]; return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(lossy.length ? { lossy_roots: [...new Map(lossy).entries()] } : {}), ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}) }; }
   // Unattached foreign frames are opaque regions (masked captures only).
   opaque(records, ids) {
     for (const record of records) if (record.foreign) { delete record.foreign; if (ids.includes(record.id)) { record.kind = 'tile'; record.reason = 'cross_origin_frame'; } }
@@ -2244,7 +2496,8 @@ export class Mirror2 {
   // busy page's next task before the long poll re-arms.
   async materialize(main, stream, kind, drained, shownOnly = false) {
     const worlds = new Map([[0, main], ...[...stream.frameSlots].map(([slot, entry]) => [slot, entry.child])]);
-    let counts = 0; for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
+    let counts = this.host.browser?.responseBodies?.settled ?? 0;
+    for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
     // A waiting resource is retried once per load count, counted when it is actually attempted: a font-only credit, or a
     // packet budget a font filled, leaves images their retry.
     stream.loadedCount = counts;
@@ -2253,7 +2506,10 @@ export class Mirror2 {
     // so unused italic/weight preloads never stall required fonts or visible above-the-fold images.
     // A jumbo font (over two quiet packets even after subsetting, e.g. Google Symbols) follows the images too.
     const activeFontsBySlot = new Map();
-    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts;
+    const settled = this.host.browser?.responseBodies?.settled ?? 0;
+    const now = Date.now();
+    const isProvisionalDue = entry => entry.provisional === true && entry.provisionalSettled !== settled;
+    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && (entry.triedAt !== counts || (entry.pendingUntil > 0 && now >= entry.pendingUntil)) || isProvisionalDue(entry);
     if (!kind || kind === 'font') {
       for (const [slot, world] of worlds) {
         const fontKeys = new Set();
@@ -2337,6 +2593,16 @@ export class Mirror2 {
   async resourceBody(world, url, maxBytes = RESOURCE_BYTES) {
     return this.host.browser?.responseBodies?.read(world, url, maxBytes) ?? null;
   }
+  resourcePendingUntil(world, url) {
+    const rb = this.host.browser?.responseBodies;
+    if (typeof rb?.pendingUntil === 'function') return rb.pendingUntil(world, url);
+    return rb?.isPending?.(world, url) === true ? Date.now() + 4_000 : 0;
+  }
+  resourceInFlight(world, url) {
+    const rb = this.host.browser?.responseBodies;
+    if (typeof rb?.hasInFlight === 'function') return rb.hasInFlight(world, url);
+    return rb?.isPending?.(world, url) === true;
+  }
   async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false } = {}) {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
@@ -2348,7 +2614,8 @@ export class Mirror2 {
       // The view is re-measured only after a root/container scroll, a packet or a page load:
       // an idle long poll does not walk the page's images twice a second.
       const margin = viewportOnly ? 0 : NEAR_PX;
-      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}`;
+      const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && Date.now() >= entry.pendingUntil);
+      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}`;
       if (stamp === stream[stampKey]) return [];
       const view = await this.evaluate(world, `${world.ref}.nearImages(${margin})`);
       const elements = new Set(view.all), sized = list => list.map(([key, width, height]) => [key, [width, height]]);
@@ -2394,10 +2661,29 @@ export class Mirror2 {
         if (liveChild && liveChild !== expectedOopifDoc) { stale = true; break; }
       }
       entry.triedAt = stream?.loadedCount;
-      if (entry.state !== 'ok') {
+      const settledNow = this.host.browser?.responseBodies?.settled ?? 0;
+      const provisionalRefresh = entry.state === 'ok' && (
+        (entry.provisional === true && entry.provisionalSettled !== settledNow)
+        || entry.reading?.provisionalRefresh === true
+      );
+      if (entry.state !== 'ok' || provisionalRefresh) {
         for (const next of due.slice(at, at + READS_AT_ONCE)) this.startReading(page, next);
-        let body = await this.readSource(page, entry);
-        if (body === undefined) { entry.state = 'waiting'; continue; }
+        const priorResourceId = provisionalRefresh ? (entry.resource?.resource_id ?? entry.provisionalResourceId ?? null) : null;
+        const read = await this.readSource(page, entry);
+        let body = read?.body;
+        const pendingUntil = read?.pendingUntil ?? 0;
+        const provisional = read?.provisional === true;
+        const provisionalSettled = provisional ? (read?.provisionalSettled ?? 0) : 0;
+        if (body === undefined) {
+          if (provisionalRefresh) {
+            if (pendingUntil > 0) entry.pendingUntil = pendingUntil;
+            entry.provisionalSettled = settledNow;
+            continue;
+          }
+          entry.pendingUntil = pendingUntil;
+          entry.state = 'waiting';
+          continue;
+        }
         if (body && entry.kind === 'font') { const whole = body; body = await this.subsetFont(world, whole, textCodePoints); if (body !== whole) Object.assign(entry, { whole, shown: body }); }
         let mime_type = body && body.length <= RESOURCE_BYTES ? mirrorResourceType(body, entry.kind === 'sprite' ? 'image' : entry.kind) : null;
         if (!mime_type && entry.kind === 'image' && body && body.length <= RESOURCE_BYTES) {
@@ -2413,7 +2699,7 @@ export class Mirror2 {
         // Fallback for decoded same-origin/CORS <img> elements whose response body was evicted
         // and whose uncacheable/no-store fallback fetch failed; cross-origin tainted images return null.
         // Accept only wire-safe raster image/webp from canvas readback (never raw SVG).
-        if (!mime_type && entry.kind === 'image') {
+        if (!mime_type && entry.kind === 'image' && !provisionalRefresh) {
           const localKey = slot ? `r${Number(entry.key.slice(1)) - slot * 1e6}` : entry.key;
           const encoded = await this.evaluate(world, `${world.ref}.imagePixels(${JSON.stringify(localKey)},${JSON.stringify(entry.url)})`, true).catch(() => null);
           if (typeof encoded === 'string' && encoded.length && encoded.length <= Math.ceil(RESOURCE_BYTES / 3) * 4) {
@@ -2425,9 +2711,35 @@ export class Mirror2 {
         }
         // Protocol 501: a sprite travels as its sanitized symbols (the viewer validates them again).
         if (entry.kind === 'sprite') { const clean = mime_type === 'image/svg+xml' ? await this.evaluate(world, `${world.ref}.sprite(${JSON.stringify(body.toString('utf8'))})`).catch(() => null) : null; body = typeof clean === 'string' ? Buffer.from(clean, 'utf8') : null; if (!body) mime_type = null; }
-        if (!mime_type) { entry.tries++; entry.state = entry.tries >= 3 ? 'failed' : 'waiting'; continue; }
+        if (!mime_type) {
+          if (provisionalRefresh) {
+            if (provisional) entry.provisionalSettled = provisionalSettled;
+            else {
+              entry.provisional = false; entry.provisionalSettled = 0; entry.provisionalResourceId = null;
+              if (entry.sent && !entry.resource) entry.url = '';
+            }
+            continue;
+          }
+          entry.pendingUntil = 0; entry.provisional = false; entry.provisionalSettled = 0; entry.provisionalResourceId = null;
+          entry.tries++; entry.state = entry.tries >= 3 ? 'failed' : 'waiting'; continue;
+        }
         if (entry.kind === 'image' && mime_type === 'image/svg+xml') { const hash = new URL(entry.url).hash.slice(1); if (hash) { const text = body.toString('utf8'), pinned = svgTargetPinned(text, hash); if (pinned !== text) body = Buffer.from(pinned, 'utf8'); } }
-        entry.state = 'ok'; entry.resource = { key: entry.key, resource_id: createHash('sha256').update(body).digest('hex'), mime_type, data_base64: body.toString('base64') };
+        const nextResource = { key: entry.key, resource_id: createHash('sha256').update(body).digest('hex'), mime_type, data_base64: body.toString('base64') };
+        entry.pendingUntil = pendingUntil;
+        entry.provisional = provisional;
+        entry.provisionalSettled = provisionalSettled;
+        entry.provisionalResourceId = provisional ? nextResource.resource_id : null;
+        if (provisionalRefresh) {
+          if (nextResource.resource_id === priorResourceId) {
+            if (entry.sent) {
+              if (!provisional && !entry.resource) entry.url = '';
+              continue;
+            }
+          } else {
+            entry.sent = false; entry.offset = 0; entry.previewed = false; entry.preview = null;
+          }
+        }
+        entry.state = 'ok'; entry.resource = nextResource;
       }
       const size = near?.get(entry.key);
       if (size && moving && entry.resource.data_base64.length > PREVIEW_MIN_BASE64 && PREVIEW_TYPES.has(entry.resource.mime_type)) {
@@ -2477,35 +2789,53 @@ export class Mirror2 {
     };
   }
   startReading(page, entry) {
-    if (entry.state === 'ok' || entry.reading?.page.world === page.world) return;
-    const body = this.sourceBody(page, entry);
-    body.catch(() => {}); // reported where it is awaited
-    entry.reading = { page, body };
+    const settledNow = this.host.browser?.responseBodies?.settled ?? 0;
+    const provisionalRefresh = entry.state === 'ok' && entry.provisional === true && entry.provisionalSettled !== settledNow;
+    if ((entry.state === 'ok' && !provisionalRefresh) || (entry.reading?.page.world === page.world && (!provisionalRefresh || entry.reading.settled === settledNow))) return;
+    const result = this.sourceBody(page, entry);
+    result.catch(() => {}); // reported where it is awaited
+    entry.reading = { page, result, provisionalRefresh, settled: settledNow };
   }
-  // The source's bytes, null when they cannot be read, undefined while the page has not loaded it.
+  // The source's bytes plus provisional/pending metadata, or body=undefined while the page has not loaded it.
   async readSource(page, entry) {
     const { reading } = entry;
     entry.reading = null;
-    if (reading.page === page) return reading.body;
-    // Read ahead for an earlier packet: its bytes hold, its miss may be over.
-    return await reading.body.catch(() => null) ?? this.sourceBody(page, entry);
+    if (reading?.page === page) return reading.result;
+    // Read ahead for an earlier packet: its completed bytes hold, its miss or provisional fallback may be over.
+    const prior = await reading?.result?.catch?.(() => null);
+    if (prior?.body && !prior.provisional) return prior;
+    return this.sourceBody(page, entry);
   }
   async sourceBody(page, entry) {
-    if (entry.url.startsWith('data:')) return dataUrlBytes(entry.url);
+    if (entry.url.startsWith('data:')) return { body: dataUrlBytes(entry.url), pendingUntil: 0, provisional: false, provisionalSettled: 0 };
     const { world } = page, unhashedUrl = entry.url.includes('#') ? entry.url.slice(0, entry.url.indexOf('#')) : entry.url;
     // A completed response already proves the exact frame/document fetched
     // its bytes. Ask the renderer only on the existing fallback cache miss.
     let body = await this.resourceBody(world, entry.url) ?? (unhashedUrl !== entry.url ? await this.resourceBody(world, unhashedUrl) : null);
-    if (body) return body;
+    if (body) return { body, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+    // Do not fall back to Page.getResourceContent while the frame still has an in-flight
+    // response for this URL (bounded to INFLIGHT_FALLBACK_WAIT_MS and excluding endless
+    // multipart/x-mixed-replace streams): Chromium returns partial bytes (e.g. a truncated
+    // progressive JPEG) that would pass magic-byte sniffing and stay cached permanently.
+    const pendingUntil = Math.max(
+      this.resourcePendingUntil(world, entry.url),
+      unhashedUrl !== entry.url ? this.resourcePendingUntil(world, unhashedUrl) : 0,
+    );
+    if (pendingUntil > 0) return { body: undefined, pendingUntil, provisional: false, provisionalSettled: 0 };
+    const settledNow = this.host.browser?.responseBodies?.settled ?? 0;
+    const stillInFlight = this.resourceInFlight(world, entry.url) || (unhashedUrl !== entry.url && this.resourceInFlight(world, unhashedUrl));
     // The response index itself proves this exact frame/document fetched
     // the URL. A cache miss retains the existing Resource Timing/tree gate.
     const loadedKeys = await page.loaded(), frameMap = loadedKeys.has(entry.key) ? null : await page.frames();
-    if (!loadedKeys.has(entry.key) && !frameMap.has(entry.url) && !frameMap.has(unhashedUrl)) return undefined;
+    if (!loadedKeys.has(entry.key) && !frameMap.has(entry.url) && !frameMap.has(unhashedUrl)) {
+      return { body: undefined, pendingUntil: 0, provisional: stillInFlight, provisionalSettled: stillInFlight ? settledNow : 0 };
+    }
     const resolvedFrames = frameMap ?? await page.frames();
     const frameUrl = resolvedFrames.has(entry.url) ? entry.url : unhashedUrl;
     const frameId = resolvedFrames.get(frameUrl);
     if (frameId) try { const reply = await world.connection.send('Page.getResourceContent', { frameId, url: frameUrl }, world.sessionId); body = reply.base64Encoded ? Buffer.from(reply.content, 'base64') : Buffer.from(reply.content, 'utf8'); } catch { body = null; }
-    return body ?? await this.cached(world, entry.url).catch(() => null);
+    const out = body ?? await this.cached(world, entry.url).catch(() => null);
+    return { body: out, pendingUntil: 0, provisional: stillInFlight, provisionalSettled: stillInFlight ? settledNow : 0 };
   }
   // MP-10 first-visit bytes: a large face travels as the glyphs the page can show. A face the subsetter does not read
   // (WOFF 1, a collection) travels whole, and the timing event says so.
@@ -2995,14 +3325,42 @@ export class Mirror2 {
     const hosts = entry => { const chain = []; for (let at = entry; at;) { chain.unshift(at); if (!at.hostSlot) break; at = stream.frameSlots.get(at.hostSlot); if (!at) throw new Error('MP-11: changed mirror input target'); } return chain; };
     const onHost = (entry, expression) => entry.hostSlot ? inFrame(stream.frameSlots.get(entry.hostSlot), expression) : call(expression);
     const ownerOf = entry => entry.hostSlot ? localId(entry.owner) : entry.owner;
+    const readFocused = async () => {
+      try {
+        let cur = await call(`${m}.focusedNode()`);
+        if (!cur) return null;
+        for (let depth = 0; depth < 16; depth++) {
+          let nextEntry = null;
+          for (const childEntry of stream.frameSlots.values()) {
+            if (childEntry.owner === cur) { nextEntry = childEntry; break; }
+          }
+          if (!nextEntry) break;
+          const inner = await inFrame(nextEntry, `${m}.focusedNode()`).catch(() => null);
+          if (!inner) break;
+          cur = rebaseId(inner, nextEntry.slot);
+        }
+        return cur;
+      } catch { return undefined; }
+    };
+    const focusAfter = async () => {
+      const focused = await readFocused();
+      return focused !== undefined ? { mirror_focused: focused } : undefined;
+    };
     if (action.kind === 'selection' && slotOf(action.anchor_id) !== slotOf(action.focus_id)) throw new Error('MP-11: invalid mirror selection');
     // A viewer scrolled ahead of the native page (smooth scrolling still animating): the point comes into range within a moment.
     const retryOffscreen = async resolve => { for (let attempt = 0; ; attempt++) { try { return await resolve(); } catch (error) { if (error?.mirrorReason !== 'offscreen_node' || attempt >= 3) throw error; assertNotCancelled(signal); await new Promise(done => setTimeout(done, 150)); } } };
-    if (action.kind === 'leave') return { input: { kind: 'leave' }, guard: async () => { assertEpoch(); assertNotCancelled(signal); } };
+    if (action.kind === 'leave') {
+      this.cancelPostScrollRehover(stream);
+      return {
+        input: { kind: 'leave' },
+        guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); stream.lastPointer = null; },
+      };
+    }
     // B3: a hover move aims like a click but never scrolls the page (or a frame) to its node and has no hit fence. A node off
     // the kernel's viewport, a frame no longer mirrored, or a node changed since the viewer's view drops the move: it has no
     // outcome to report. A node inside a mirrored cross-origin frame is placed through the frame chain, as a click is.
     if (action.kind === 'move') {
+      this.cancelPostScrollRehover(stream);
       const skip = { perform: async () => {}, fenced: true };
       // Row 1106: benign hover attribute churn (style/class/aria-*) must not drop continuous hover moves;
       // drop only when the target's identity changed (morphed node / type / editability).
@@ -3020,9 +3378,25 @@ export class Mirror2 {
       const { width, height } = this.host.pageSize(tab.tab_id);
       if (!(at.x >= 0 && at.y >= 0 && at.x < width && at.y < height)) return skip;
       const visible = !entry && at.visible === true;
-      return { input: { kind: 'move', x: Math.floor(at.x), y: Math.floor(at.y) }, fenced: true, ...(visible ? { visible: true } : {}), resumeFocus: false, guard: async () => { assertEpoch(); assertNotCancelled(signal); } };
+      const pt = { x: Math.floor(at.x), y: Math.floor(at.y) };
+      const prev = stream.lastPointer;
+      const currentEpoch = stream.hoverScrollEpoch ?? 0;
+      const needsNudge = Boolean(prev && prev.document_id === tab.document_id && prev.x === pt.x && prev.y === pt.y && prev.scrollEpoch !== currentEpoch);
+      return {
+        input: { kind: 'move', ...pt, ...(needsNudge ? { nudge: true } : {}) },
+        fenced: true,
+        ...(visible ? { visible: true } : {}),
+        resumeFocus: false,
+        guard: async () => {
+          assertEpoch();
+          assertNotCancelled(signal);
+          this.cancelPostScrollRehover(stream);
+          stream.lastPointer = { document_id: tab.document_id, x: pt.x, y: pt.y, scrollEpoch: stream.hoverScrollEpoch ?? 0 };
+        },
+      };
     }
     if (action.kind === 'click' || action.kind === 'scroll') {
+      this.cancelPostScrollRehover(stream);
       const entry = frameOf(action.node_id);
       const askPage = async () => {
         const pointAt = () => call(`${m}.point(${JSON.stringify({ node_id: action.node_id, x: action.x, y: action.y, ...(action.kind === 'scroll' ? { wheel: true } : {}) })})`);
@@ -3040,8 +3414,9 @@ export class Mirror2 {
         let pt, recheck = true;
         return {
           input: { kind: 'click' }, fenced: true,
-          aim: async again => { assertEpoch(); assertNotCancelled(signal); const at = await askPage(); recheck = again; return pt = { x: at.x, y: at.y }; },
-          guard: async () => { assertEpoch(); assertNotCancelled(signal); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; },
+          aim: async again => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); const at = await askPage(); recheck = again; return pt = { x: at.x, y: at.y }; },
+          guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; },
+          after: focusAfter,
         };
       }
       let at, local = null;
@@ -3084,7 +3459,7 @@ export class Mirror2 {
       // MP-11: re-validated after focus emulation, immediately before the first
       // physical event; release stays paired even if the page reacts.
       const guard = async () => {
-        assertEpoch(); assertNotCancelled(signal); if (checked) return;
+        assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); if (checked) return;
         if (entry) { for (const [depth, level] of chain.entries()) await onHost(level, `${m}.hitCheck(${JSON.stringify(depth ? hostPoints[depth] : pt)},${JSON.stringify(ownerOf(level))})`); await inFrame(entry, `${m}.hitCheck(${JSON.stringify(local)},${JSON.stringify(localId(action.node_id))})`); }
         else await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`);
         checked = true;
@@ -3106,27 +3481,38 @@ export class Mirror2 {
           }
         },
       };
-      if (action.kind === 'click') return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, ...(visible ? { visible: true } : {}), guard };
+      if (action.kind === 'click') return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, ...(visible ? { visible: true } : {}), guard, after: focusAfter };
       if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
       return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), guard };
     }
     if (action.kind === 'scroll_to') {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');
+      this.cancelPostScrollRehover(stream);
       const entry = frameOf(action.node_id);
       return { fenced: true, visible: true, resumeFocus: false, perform: async () => {
+        this.cancelPostScrollRehover(stream);
         // Row 1106: below-the-fold opaque tiles are captured once this scroll settles; wake the long poll for them.
         if (stream.hasOpaque) { stream.movedAt = Math.max(stream.movedAt ?? 0, Date.now()); stream.scrollTilesPending = true; }
         const wakeTiles = () => { if (stream.hasOpaque && stream.world) void this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {}); };
         if (entry) {
           stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, action.node_id ?? null);
+          const prevChildPos = stream.ownScrolls.get(action.node_id);
           // A viewer-owned child iframe scroll echoes back as a child scroll op: remember it so it is suppressed.
           const framed = await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
-          stream.ownScrolls.set(action.node_id, JSON.stringify(Array.isArray(framed) ? framed : framed?.pos));
+          const childPosKey = JSON.stringify(Array.isArray(framed) ? framed : framed?.pos);
+          stream.ownScrolls.set(action.node_id, childPosKey);
+          if (prevChildPos !== childPosKey) {
+            stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
+            this.schedulePostScrollRehover(stream, tab, world);
+          } else if (stream.lastPointer && stream.lastPointer.document_id === tab.document_id && stream.lastPointer.scrollEpoch !== (stream.hoverScrollEpoch ?? 0)) {
+            this.schedulePostScrollRehover(stream, tab, world);
+          }
           wakeTiles();
           return;
         }
         // An element the rebuilt copy has not reached yet has no regions in it.
         const watch = action.node_id && !shownId ? [] : this.regions?.prepareScroll?.(stream, shownId) ?? [];
+        const prevPosKey = stream.ownScrolls.get(action.node_id ?? null) ?? (!action.node_id ? stream.pageScroll : undefined);
         const payload = { node_id: action.node_id ?? null, x: action.x, y: action.y, ...(earlier ? { copy: earlier.copy } : {}), ...(watch.length ? { watch } : {}) };
         stream.scrollToInFlight = (stream.scrollToInFlight ?? 0) + 1;
         let out;
@@ -3150,6 +3536,12 @@ export class Mirror2 {
           if (recent.size > 16) recent.delete(recent.keys().next().value);
         }
         if (watch.length) this.regions?.reconcileScroll?.(stream, Array.isArray(out?.regions) ? out.regions : [], movedAt, shownId);
+        if (prevPosKey !== posKey) {
+          stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
+          this.schedulePostScrollRehover(stream, tab, world);
+        } else if (stream.lastPointer && stream.lastPointer.document_id === tab.document_id && stream.lastPointer.scrollEpoch !== (stream.hoverScrollEpoch ?? 0)) {
+          this.schedulePostScrollRehover(stream, tab, world);
+        }
         wakeTiles();
       } };
     }
@@ -3159,9 +3551,10 @@ export class Mirror2 {
         // Protocol 492: a committed control state names a control the viewer saw, inside a document it saw.
         if (action.kind === 'set' && !earlier) { if (entry) { seen((await inFrame(entry, `${m}.ancestry(${JSON.stringify(request.node_id)})`)).map(id => rebaseId(id, entry.slot))); for (const level of hosts(entry)) seen((await onHost(level, `${m}.ancestry(${JSON.stringify(ownerOf(level))})`)).map(id => rebaseId(id, level.hostSlot))); } else seen(await call(`${m}.ancestry(${JSON.stringify(action.node_id)})`)); }
         await (entry ? inFrame(entry, expression) : call(expression));
+        if (action.kind === 'focus') return await focusAfter();
       } };
     }
-    if (action.kind === 'selection') { const entry = frameOf(action.anchor_id); return { perform: async () => { if (entry) await inFrame(entry, `${m}.select(${JSON.stringify({ ...action, anchor_id: localId(action.anchor_id), focus_id: localId(action.focus_id) })})`); else await call(`${m}.select(${JSON.stringify(action)})`); } }; }
+    if (action.kind === 'selection') { const entry = frameOf(action.anchor_id); return { perform: async () => { if (entry) await inFrame(entry, `${m}.select(${JSON.stringify({ ...action, anchor_id: localId(action.anchor_id), focus_id: localId(action.focus_id) })})`); else await call(`${m}.select(${JSON.stringify(action)})`); return await focusAfter(); } }; }
     // MP-08/MP-10/MP-11: user input follows Chromium's live focus. A canvas
     // editor may focus a new field before its mirror packet reaches the viewer.
     // Observation protection stays on model-bound output; input is not a leak.

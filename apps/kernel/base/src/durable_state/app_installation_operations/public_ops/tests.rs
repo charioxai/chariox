@@ -66,6 +66,7 @@ fn input() -> InstallInput {
         upload_handle: format!("upload_{}", "a".repeat(64)),
         update: None,
         deployment: None,
+        owner_turn_consent: None,
     }
 }
 
@@ -738,6 +739,7 @@ mod deployment_consent {
                         consent: interaction.into(),
                         deployment_id: deployment.into(),
                     }),
+                    owner_turn_consent: None,
                 },
                 &candidate.release_metadata().package_digest.clone(),
                 budget(),
@@ -935,6 +937,7 @@ mod deployment_consent {
                         consent: "app_deploy_1".into(),
                         deployment_id: "deployment".into(),
                     }),
+                    owner_turn_consent: None,
                 },
                 &f.candidate().release_metadata().package_digest.clone(),
                 budget(),
@@ -1077,5 +1080,194 @@ fn registering_different_bytes_at_the_active_release_version_requires_a_new_vers
     assert_eq!(
         f.store.get_app_installation("alice", "installed").unwrap(),
         before
+    );
+}
+
+#[test]
+fn row_2571_owner_agent_turn_consent_approves_without_prompt_and_records_agent_and_turn() {
+    let f = Fixture::new();
+    let candidate = f.candidate();
+    let digest = candidate.release_metadata().package_digest.clone();
+    let mut consented_input = input();
+    consented_input.owner_turn_consent = Some(OwnerTurnConsent {
+        agent_id: "agent-assistant-1".into(),
+        agent_name: "Assistant".into(),
+        session_id: "session-1".into(),
+        turn_id: "prompt-42".into(),
+    });
+    f.store
+        .reserve_app_install(
+            "alice",
+            "owner-agent-req",
+            consented_input,
+            &digest,
+            budget(),
+        )
+        .unwrap();
+    f.store
+        .complete_app_install_preparation("alice", "owner-agent-req", candidate, budget())
+        .unwrap();
+    let disposition = f
+        .store
+        .arm_app_install_review("alice", "owner-agent-req", "app_install_unused", budget())
+        .unwrap();
+    assert!(
+        matches!(disposition, InstallReviewDisposition::Approved),
+        "owner's own agent in a person-started turn must install without a prompt box"
+    );
+    let op = f
+        .store
+        .first_app_install_status("alice", "owner-agent-req")
+        .unwrap();
+    assert!(op.approved);
+    assert!(op.interaction_id.is_none());
+    let approval = f
+        .store
+        .app_installation_journal("alice", &op.token.installation_id)
+        .unwrap()
+        .into_iter()
+        .find(|u| u.token.generation == op.token.generation)
+        .expect("staged update record");
+    match approval.decision {
+        CapabilityDecision::Approved { approval } => {
+            assert_eq!(approval.decision_id, "owner-agent-req");
+            assert_eq!(
+                approval.authority_ref,
+                "owner_agent_turn:agent-assistant-1:prompt-42"
+            );
+        }
+        other => panic!("expected Approved decision, got {other:?}"),
+    }
+
+    // Without owner_turn_consent (outside agent / autonomous turn), the prompt box stays.
+    let outside_candidate = f.candidate();
+    f.store
+        .reserve_app_install("alice", "outside-req", input(), &digest, budget())
+        .unwrap();
+    f.store
+        .complete_app_install_preparation("alice", "outside-req", outside_candidate, budget())
+        .unwrap();
+    let outside_disposition = f
+        .store
+        .arm_app_install_review("alice", "outside-req", "app_install_outside", budget())
+        .unwrap();
+    assert!(
+        matches!(outside_disposition, InstallReviewDisposition::Prompt(_)),
+        "outside or unconsented installs must still raise the owner approval box"
+    );
+}
+
+#[test]
+fn row_2425_signed_store_install_approves_directly_without_prompt_while_local_and_deployment_still_prompt(
+) {
+    use chariox_app_runtime::installation::channel::AcquisitionSource;
+
+    let f = Fixture::new();
+
+    // 1. First Store install (`Library`, roomless, no deployment) approves directly.
+    let candidate = f.candidate();
+    let digest = candidate.release_metadata().package_digest.clone();
+    let mut store_input = input();
+    store_input.source = AcquisitionSource::Library;
+    store_input.session_id.clear();
+    f.store
+        .reserve_app_install("alice", "store-get", store_input, &digest, budget())
+        .unwrap();
+    f.store
+        .complete_app_install_preparation("alice", "store-get", candidate, budget())
+        .unwrap();
+    let disposition = f
+        .store
+        .arm_app_install_review("alice", "store-get", "store-prompt", budget())
+        .unwrap();
+    assert!(
+        matches!(disposition, InstallReviewDisposition::Approved),
+        "signed Store install must approve without prompting"
+    );
+    let op = f
+        .store
+        .first_app_install_status("alice", "store-get")
+        .unwrap();
+    assert!(op.approved);
+    assert!(op.interaction_id.is_none());
+    let journal = f
+        .store
+        .app_installation_journal("alice", &op.token.installation_id)
+        .unwrap();
+    assert!(matches!(
+        &journal.last().unwrap().decision,
+        CapabilityDecision::Approved { approval }
+            if approval.authority_ref == "kernel_store_install"
+    ));
+
+    // 2. Store update with changed capabilities (`with_network = true`) also approves directly.
+    let next = release("1.2.0", 0, true, &f.store);
+    let next_digest = next.release_metadata().package_digest.clone();
+    let mut store_update = update_input(1);
+    store_update.source = AcquisitionSource::Library;
+    store_update.session_id.clear();
+    f.store
+        .reserve_app_install(
+            "alice",
+            "store-update",
+            store_update,
+            &next_digest,
+            budget(),
+        )
+        .unwrap();
+    f.store
+        .complete_app_install_preparation("alice", "store-update", next, budget())
+        .unwrap();
+    assert!(
+        matches!(
+            f.store
+                .arm_app_install_review("alice", "store-update", "store-update-prompt", budget())
+                .unwrap(),
+            InstallReviewDisposition::Approved
+        ),
+        "signed Store update must approve without prompting"
+    );
+
+    // 3. Deployment copy without approved consent still asks the owner even with Library source.
+    let copy_candidate = f.candidate();
+    let copy_digest = copy_candidate.release_metadata().package_digest.clone();
+    let copy_input = InstallInput {
+        source: AcquisitionSource::Library,
+        expected_upload_digest: None,
+        owner_turn_consent: None,
+        session_id: "session".into(),
+        upload_handle: String::new(),
+        update: None,
+        deployment: Some(DeploymentInstall {
+            consent: "missing-consent".into(),
+            deployment_id: "deployment".into(),
+        }),
+    };
+    f.store
+        .reserve_app_install("alice", "deploy-copy", copy_input, &copy_digest, budget())
+        .unwrap();
+    f.store
+        .complete_app_install_preparation("alice", "deploy-copy", copy_candidate, budget())
+        .unwrap();
+    assert!(
+        matches!(
+            f.store
+                .arm_app_install_review("alice", "deploy-copy", "deploy-prompt", budget())
+                .unwrap(),
+            InstallReviewDisposition::Prompt(_)
+        ),
+        "deployment copy without consent must still prompt"
+    );
+
+    // 4. Local file install still asks the owner.
+    f.stage("local-file");
+    assert!(
+        matches!(
+            f.store
+                .arm_app_install_review("alice", "local-file", "local-prompt", budget())
+                .unwrap(),
+            InstallReviewDisposition::Prompt(_)
+        ),
+        "local file install must still prompt"
     );
 }

@@ -281,6 +281,16 @@ pub enum NotificationOperation {
         owner: String,
         seen: crate::runtime::kernel_presence::KernelPresenceSeen,
         source_ids: Vec<String>,
+        /// Optional generation fence from `KernelPresenceFeed`: when a Cloud directory is retired
+        /// while an entry is in flight, non-local entries from an older generation are ignored
+        /// inside the serialized writer transaction.
+        fence: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+    },
+    /// Row 2078: clears the stored kernel presence ledger after a Cloud sign-out / directory
+    /// retirement (when `only_if_owner_differs_from` is `None`) or on startup when the stored
+    /// ledger belongs to a different owner (or cannot be parsed).
+    ClearKernelPresence {
+        only_if_owner_differs_from: Option<String>,
     },
     Attach {
         subscription: WorkflowNotificationSubscription,
@@ -775,8 +785,17 @@ fn apply(
             owner,
             seen,
             source_ids,
+            fence,
         } => {
-            use crate::runtime::kernel_presence::KernelPresenceLedger;
+            use crate::runtime::kernel_presence::{KernelPresenceLedger, KernelPresenceSeen};
+            if let Some((entry_generation, current_generation)) = fence {
+                if !matches!(seen, KernelPresenceSeen::Degraded { .. })
+                    && entry_generation
+                        < current_generation.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Ok(NotificationOutcome::Swept);
+                }
+            }
             let stored: Option<String> = tx
                 .query_row(
                     "SELECT ledger_json FROM workflow_notification_kernel_presence",
@@ -812,6 +831,33 @@ fn apply(
                 [ledger.stored()],
             )
             .map_err(sql)?;
+            Ok(NotificationOutcome::Swept)
+        }
+        NotificationOperation::ClearKernelPresence {
+            only_if_owner_differs_from,
+        } => {
+            let should_clear = match only_if_owner_differs_from {
+                None => true,
+                Some(expected_owner) => {
+                    let stored: Option<String> = tx
+                        .query_row(
+                            "SELECT ledger_json FROM workflow_notification_kernel_presence",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(sql)?;
+                    stored.is_some_and(|raw| {
+                        crate::runtime::kernel_presence::KernelPresenceLedger::stored_owner(&raw)
+                            .as_deref()
+                            != Some(expected_owner.as_str())
+                    })
+                }
+            };
+            if should_clear {
+                tx.execute("DELETE FROM workflow_notification_kernel_presence", [])
+                    .map_err(sql)?;
+            }
             Ok(NotificationOutcome::Swept)
         }
         NotificationOperation::Register(admission) => {

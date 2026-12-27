@@ -74,6 +74,8 @@ async function native(markup, operation, instrument = true, mirror = false) {
 
 const field = '<input id="field" type="text" style="height:30px">';
 test("MP-08/MP-10/MP-11: retained native keys, editing and activations match focused dispatch on every handler path", () => native(`<div id="root">${field}<textarea id="area"></textarea><div id="edit" contenteditable>text</div><button style="width:140px;height:30px" id="pay" onclick="window.effects++">Approve payment</button><input id="input-button" type="button" value="Pay" onclick="window.effects++"><button style="width:60px;height:30px" id="icon" onclick="window.effects++"></button><div id="handler" style="width:50px;height:30px" onclick="window.effects++">Pay</div></div><div style="height:3000px"></div>`, async ({host,bound,input,events,evaluate}) => {
+  // The keyboard comparison outlives the idle timeout of an unwatched tab.
+  await host.request({op:'mirror_subscribe',...bound,wire:2,device_scale_factor:1,observed_by:'terminal:test'});
   const keys=['Tab','Shift+Tab','Enter','Space','Delete','Backspace','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','Escape','a'];
   let pairs=0;
   for(const id of ['field','area','edit','pay']) for(const location of ['element','document','window','react-root']) {
@@ -108,7 +110,7 @@ test("MP-08/MP-10/MP-11: retained native keys, editing and activations match foc
   assert((await evaluate('window.scrollY'))>0); assert.deepEqual(events.map(e=>e.type),['mouseWheel']);
   await host.request({op:'snapshot',...bound});
   console.log(`MP-08/MP-10/MP-11: ${pairs} retained/focused native keyboard pairs plus activation and text parity`);
-},false));
+},false,true));
 
 test("MP-08/MP-10/MP-11: retained native clicks activate the same controls as focus", () => native(`${field}<button style="width:140px;height:30px" id="pay" onclick="window.effects++">Approve payment</button><input id="input-button" type="button" value="Pay" onclick="window.effects++"><button style="width:60px;height:30px" id="icon" onclick="window.effects++"></button><div id="handler" style="width:50px;height:30px" onclick="window.effects++">Pay</div>`, async ({input,events,evaluate}) => {
   for(const id of ['pay','input-button','icon','handler']) {

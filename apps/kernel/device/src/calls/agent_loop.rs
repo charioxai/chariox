@@ -1246,6 +1246,14 @@ impl CallAgentSession {
         self.pending_outbound_sentences.pop_front()
     }
 
+    pub fn requeue_pending_sentence_front(&mut self, sentence: String) {
+        self.pending_outbound_sentences.push_front(sentence);
+    }
+
+    pub fn clear_pending_sentences(&mut self) {
+        self.pending_outbound_sentences.clear();
+    }
+
     pub fn update_speaking(&mut self, synthesizing: bool) {
         // A caller can interrupt even in the gap between two sentences.
         self.agent_speaking =
@@ -1257,6 +1265,10 @@ impl CallAgentSession {
 
     pub fn mark_opening_greeting_pending(&mut self) {
         self.opening_greeting_pending = true;
+    }
+
+    pub fn clear_opening_greeting_pending(&mut self) {
+        self.opening_greeting_pending = false;
     }
 
     pub fn caller_speaking(&self) -> bool {
@@ -1390,6 +1402,9 @@ pub trait DuplexConversation: Send {
     fn on_caller_sound(&mut self, _frame: &[u8], _voiced: bool) {}
     /// A step of a reply's response time, as the loop reaches it (row 1334).
     fn on_stage(&mut self, _stage: LoopStage) {}
+    /// One sentence of the agent's reply could not be synthesized (timed out, exceeded max audio
+    /// length, or produced empty audio) and was skipped while keeping the call open.
+    fn on_sentence_not_said(&mut self, _sentence: &str, _reason: &str) {}
     /// Optional wakeup signaled when new agent speech is queued so the cascade loop starts TTS
     /// immediately instead of waiting for the next 20 ms playback tick (row 1245).
     fn speech_notify(&self) -> Option<Arc<tokio::sync::Notify>> {

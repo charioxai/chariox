@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 struct TestMetaRuntimeEnv {
@@ -211,6 +213,7 @@ async fn runtime_mcp_advertises_meta_tools_only_to_metaagent_provider_runs() {
         .runtime_tool_specs_for_auth_token(&meta_auth_token);
     let shared_actions = [
         "chariox.device.wifi",
+        "chariox.cloud_account",
         "chariox.store.list",
         "chariox.store.get",
         "chariox.store.install",
@@ -442,6 +445,7 @@ mod reach_lists;
 mod remote_spawn_deadline;
 mod room_admission;
 mod room_create;
+mod room_goal_edit;
 mod room_list_waiting;
 mod room_prompt_dispatch;
 mod room_workflow_archive;

@@ -81,11 +81,84 @@ export interface CallSnapshot {
   readonly answered_at_ms?: number
   readonly ended_at_ms?: number
   readonly end_reason?: string
+  /** Protocol 1114 (row 2542): closed list of why an outgoing call ended before answer. */
+  readonly end_cause?: CallEndCause
   readonly summary?: string
   readonly system_prompt_version?: string
   readonly missed: boolean
   /** Protocol 1081: the call has a text that is not in this answer: the Vault is closed, or it is another Vault's. */
   readonly text_locked?: CallTextLock
+}
+
+export type CallEndCause =
+  | "busy"
+  | "declined"
+  | "busy_or_refused"
+  | "no_answer"
+  | "credit_or_barred"
+  | "network"
+
+export interface CallEndCauseCopy {
+  readonly listLabel: string
+  readonly detail: string
+  readonly banner: string | null
+}
+
+/** Single source of truth for outgoing pre-answer call end sentences across banner, list, detail, and in-call. */
+const CALL_END_CAUSE_COPY: Readonly<Record<CallEndCause, CallEndCauseCopy>> = {
+  busy: {
+    listLabel: "Line busy",
+    detail: "The line is busy.",
+    banner: "The line is busy.",
+  },
+  declined: {
+    listLabel: "Declined",
+    detail: "The call was declined.",
+    banner: "The call was declined.",
+  },
+  busy_or_refused: {
+    listLabel: "Busy or refused",
+    detail: "The call did not go through. The line was busy or the call was refused.",
+    banner: "The call did not go through. The line was busy or the call was refused.",
+  },
+  no_answer: {
+    listLabel: "No answer",
+    detail: "Nobody answered.",
+    banner: null,
+  },
+  credit_or_barred: {
+    listLabel: "Ended by operator",
+    detail: "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+    banner: "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+  },
+  network: {
+    listLabel: "Call failed",
+    detail: "The call did not go through. Check mobile service or the number and try again.",
+    banner: "The call did not go through. Check mobile service or the number and try again.",
+  },
+}
+
+export function callEndCauseOf(value: unknown): CallEndCause | undefined {
+  return typeof value === "string" && value in CALL_END_CAUSE_COPY
+    ? (value as CallEndCause)
+    : undefined
+}
+
+/** Resolves the single plain-words explanation for an unanswered outbound ended call. */
+export function describeCallEndCause(call: CallSnapshot | undefined): CallEndCauseCopy | null {
+  if (!call || call.state !== "ended" || call.direction !== "outbound" || call.answered_at_ms !== undefined) {
+    return null
+  }
+  if (call.end_cause) {
+    return CALL_END_CAUSE_COPY[call.end_cause]
+  }
+  if (call.end_reason === "declined") {
+    return CALL_END_CAUSE_COPY.declined
+  }
+  if (call.end_reason === "dropped") {
+    return CALL_END_CAUSE_COPY.network
+  }
+  return null
 }
 
 export type CallTextLock = "vault" | "other_vault"
@@ -263,6 +336,7 @@ export const callSnapshotOf: Read<CallSnapshot> = value => {
   const muted = rawMuted === undefined ? false : flag(rawMuted) ? rawMuted : undefined
   const speaker = rawSpeaker === undefined ? false : flag(rawSpeaker) ? rawSpeaker : undefined
   const endReason = value.end_reason ?? parsedState.reason
+  const endCause = callEndCauseOf(value.end_cause)
   const audioOwner = value.audio_owner == null ? undefined : callAudioOwnerOf(value.audio_owner)
   if (value.audio_owner != null && !audioOwner) return undefined
   const missed = value.missed === undefined
@@ -287,6 +361,7 @@ export const callSnapshotOf: Read<CallSnapshot> = value => {
     ...given("answered_at_ms", answeredAt),
     ...given("ended_at_ms", endedAt),
     ...given("end_reason", endReason),
+    ...given("end_cause", endCause),
     ...given("summary", audit.summary),
     ...given("system_prompt_version", audit.system_prompt_version),
     missed,

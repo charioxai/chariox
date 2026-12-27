@@ -5,6 +5,39 @@ use crate::history::{HistoryEvent, HistoryEventKind};
 use crate::session::SessionStatus;
 use crate::transport::runtime_tools::{HistorySearchArgs, RuntimeToolResult};
 
+// MCP replaces oversized results with a preview. Count the whole encoded
+// reply, including escapes and metadata, but advance the cursor in characters.
+fn public_history_page(
+    mut document: PublicHistoryDocument,
+    offset: usize,
+) -> Result<serde_json::Value, DaemonError> {
+    let mut next_offset = document.take_page(offset);
+    loop {
+        let payload = serde_json::json!({"event":document, "next_offset": next_offset});
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|_| history_failed("could not encode public history"))?
+            .len();
+        if bytes <= mcp_tool_content::RESULT_TEXT_BYTES {
+            return Ok(payload);
+        }
+        let excess = bytes - mcp_tool_content::RESULT_TEXT_BYTES;
+        let len = document.text.len();
+        // Escaping can cost more bytes than the text itself. Keep at least
+        // half for the next measurement when the excess is that large.
+        let end = document
+            .text
+            .floor_char_boundary(len.saturating_sub(excess).max(len / 2));
+        if end == 0 {
+            return Err(history_failed(
+                "history metadata exceeds the MCP result limit",
+            ));
+        }
+        document.text.truncate(end);
+        document.truncated = true;
+        next_offset = Some(offset + document.text.chars().count());
+    }
+}
+
 pub fn is_public_history_event(event: &HistoryEvent) -> bool {
     !crate::history::public_history::is_internal_protocol_event(event)
         && ![
@@ -82,8 +115,8 @@ impl room_secret_observation::RoomSecretObservations {
             agent_id: event.agent_id.clone()?,
             kind: event.kind,
             turn_id: event.prompt_id.clone().or_else(|| event.turn_id.clone()),
-            truncated: text.chars().count() > 64 * 1024,
-            text: text.chars().take(64 * 1024).collect(),
+            truncated: false,
+            text,
         };
         // Canonical scope/reference fields are internal authority, never rewritten
         // into another identity. A secret collision excludes the entire document.
@@ -498,6 +531,7 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         event_ref: String,
         requested: Option<String>,
+        offset: usize,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let state = self.clone();
         let session = session.clone();
@@ -520,7 +554,7 @@ impl KernelRuntimeState {
             let document = state
                 .owned
                 .operational_history_store
-                .read_public_history_locked(room.owner_user_id(), room.id(), &event_ref)?;
+                .read_public_message_locked(room.owner_user_id(), room.id(), &event_ref)?;
             drop(_guard);
             let _guard = state.finish_public_history_snapshot(
                 &session,
@@ -539,7 +573,7 @@ impl KernelRuntimeState {
                             .owned
                             .room_secret_observations
                             .scrub_text_or_withhold(room.id(), &document.text);
-                        serde_json::json!({"event":document})
+                        public_history_page(document, offset)?
                     }
                     None => serde_json::json!({"error":"Public history reference is unavailable"}),
                 },

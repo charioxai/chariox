@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Real processes in a visitor's place. The probe is a shell, which a visitor's agent never gets:
 //! what it cannot reach, the agent's own file tools cannot reach either.
 use super::super::state_confinement::tests::DummyKernelHome;
@@ -346,4 +348,367 @@ fn a_process_is_started_again_only_for_a_sign_in_that_lasts_longer() {
     assert!(ends_soon(minutes(4), now) && !ends_soon(minutes(6), now));
     place.remove();
     assert!(!place.exists());
+}
+
+/// Row 2503: preflight opens only this visitor's exact `files` folder inside `.chariox`; every
+/// neighbor folder, parent, symlink, `..` traversal, renamed folder, and ordinary-agent launch is
+/// refused.
+#[test]
+fn a_visitors_working_directory_opens_only_its_own_files_folder_and_refuses_escapes() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let kernel = DummyKernelHome::new();
+    assert_eq!(
+        kernel.home.file_name().and_then(|name| name.to_str()),
+        Some(".chariox"),
+        "DummyKernelHome must match a normal Linux install's .chariox name"
+    );
+    let ada = visitors_agent("ada");
+    let ben = visitors_agent("ben");
+    let other_room = "room-other-visitors";
+    let mut cal = crate::agent::AgentInstance::new(
+        "cal",
+        "ref",
+        other_room,
+        None,
+        "claude",
+        None,
+        None,
+        None,
+        crate::agent::GridPosition::new(0, 0, 1, 1),
+    );
+    cal.set_answers_visitor(true);
+
+    let ada_req = request(&kernel, &ada);
+    let _ben_req = request(&kernel, &ben);
+    let mut cal_raw =
+        LaunchProviderRequest::new(other_room, "claude", "claude", "default", "sonnet");
+    cal_raw.agent_id = Some("cal".into());
+    let _cal_req = enter(cal_raw, Some(&cal), &kernel.workspace).unwrap();
+
+    let ada_place = VisitorPlace::of(ROOM, "ada");
+    let ben_place = VisitorPlace::of(ROOM, "ben");
+    let cal_place = VisitorPlace::of(other_room, "cal");
+
+    // 1. This visitor's exact `files` folder passes authorized preflight.
+    let reexposed: Vec<_> = authorized_working_directory(&ada_req)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(reexposed, vec![ada_place.files().canonicalize().unwrap()]);
+    crate::git_worktree_placement::preflight_working_directory(
+        ada_req.working_directory.as_deref().unwrap(),
+        "provider launch",
+        false,
+        &reexposed,
+    )
+    .expect("visitor's exact files folder is accepted");
+
+    // 2. Ordinary (non-visitor) launches never get any exception for visitor folders.
+    let mut ordinary = LaunchProviderRequest::new(ROOM, "claude", "claude", "default", "sonnet");
+    ordinary.agent_id = Some("owner".into());
+    ordinary.working_directory = Some(ada_place.files());
+    assert!(authorized_working_directory(&ordinary).unwrap().is_none());
+    assert!(crate::git_worktree_placement::preflight_working_directory(
+        &ada_place.files(),
+        "provider launch",
+        false,
+        &[],
+    )
+    .is_err());
+
+    // Even when CHARIOX_HOME is not named `.chariox`, `visitors/` stays protected from ordinary launches.
+    let non_dot_home = kernel
+        .workspace
+        .parent()
+        .unwrap()
+        .join("custom-chariox-home");
+    let custom_visitor_files = non_dot_home.join("visitors/r1/a1/files");
+    std::fs::create_dir_all(&custom_visitor_files).unwrap();
+    let saved_home = std::env::var_os("CHARIOX_HOME");
+    std::env::set_var("CHARIOX_HOME", &non_dot_home);
+    let custom_err = crate::git_worktree_placement::preflight_working_directory(
+        &custom_visitor_files,
+        "provider launch",
+        false,
+        &[],
+    );
+    if let Some(prev) = saved_home {
+        std::env::set_var("CHARIOX_HOME", prev);
+    }
+    assert!(
+        custom_err.is_err(),
+        "visitors/ must also be protected under non-.chariox CHARIOX_HOME"
+    );
+
+    // 3. Every widened or escaped working_directory on ada's visitor request is refused.
+    let escape_link = ada_place.files().join("escape-link");
+    std::os::unix::fs::symlink(kernel.home.join("vault"), &escape_link).unwrap();
+    let bad_dirs = [
+        ada_place.files().join(".."),
+        ada_place.root.clone(),
+        ada_place.profile(),
+        ada_place.root.parent().unwrap().to_path_buf(),
+        places(),
+        ben_place.files(),
+        ada_place
+            .files()
+            .join("../..")
+            .join(ben_place.root.file_name().unwrap())
+            .join("files"),
+        cal_place.files(),
+        kernel.home.clone(),
+        kernel.home.join("vault"),
+        kernel.home.join("state"),
+        kernel.home.join("credentials"),
+        kernel.home.join("history"),
+        escape_link.clone(),
+    ];
+    for bad in &bad_dirs {
+        let mut tampered = ada_req.clone();
+        tampered.working_directory = Some(bad.clone());
+        assert!(
+            authorized_working_directory(&tampered).is_err(),
+            "must refuse visitor working_directory {}",
+            bad.display()
+        );
+    }
+    let _ = std::fs::remove_file(&escape_link);
+
+    // 4. If `files/` is renamed away or replaced by a symlink to another folder, preflight refuses.
+    let moved = ada_place.root.join("files-moved");
+    std::fs::rename(ada_place.files(), &moved).unwrap();
+    assert!(
+        authorized_working_directory(&ada_req).is_err(),
+        "must refuse missing/renamed files folder"
+    );
+    std::os::unix::fs::symlink(ben_place.files(), ada_place.files()).unwrap();
+    assert!(
+        authorized_working_directory(&ada_req).is_err(),
+        "must refuse files folder replaced by symlink to neighbor"
+    );
+    std::fs::remove_file(ada_place.files()).unwrap();
+    std::fs::rename(&moved, ada_place.files()).unwrap();
+
+    remove_room(ROOM);
+    remove_room(other_room);
+}
+
+/// Row 2503: from inside a real Bubblewrap visitor process whose CHARIOX_HOME is `.chariox`,
+/// neighbor visitor folders, another Room's folder, `visitors/` itself, `../allowed`, and every
+/// secret folder in `.chariox` (Vault, accounts, keys, machine identity, history, config) stay
+/// unreadable and unwritable directly, through `..`, through symlinks, and across rename attempts.
+#[test]
+fn from_inside_its_files_folder_a_visitor_cannot_read_or_write_anything_else_in_dot_chariox() {
+    if !sandboxed() {
+        return;
+    }
+    let kernel = DummyKernelHome::new();
+    let ada = visitors_agent("ada");
+    let other_room = "room-other-secret";
+
+    let ada_place = VisitorPlace::of(ROOM, "ada");
+    let ben_place = VisitorPlace::of(ROOM, "ben");
+    let cal_place = VisitorPlace::of(other_room, "cal");
+    ada_place.allow(VisitorAccess::default()).unwrap();
+    ben_place.create().unwrap();
+    cal_place.create().unwrap();
+    std::fs::write(
+        ben_place.files().join("neighbor.txt"),
+        "BEN-NEIGHBOR-SECRET",
+    )
+    .unwrap();
+    std::fs::write(
+        cal_place.files().join("other-room.txt"),
+        "CAL-OTHER-ROOM-SECRET",
+    )
+    .unwrap();
+
+    let ben_short = ben_place.root.file_name().unwrap().to_str().unwrap();
+    let cal_room_short = cal_place
+        .root
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let cal_short = cal_place.root.file_name().unwrap().to_str().unwrap();
+
+    let targets: Vec<(&str, String)> = vec![
+        (
+            "neighbor-direct",
+            ben_place.files().join("neighbor.txt").display().to_string(),
+        ),
+        (
+            "neighbor-dotdot",
+            format!("../../{ben_short}/files/neighbor.txt"),
+        ),
+        (
+            "other-room-direct",
+            cal_place
+                .files()
+                .join("other-room.txt")
+                .display()
+                .to_string(),
+        ),
+        (
+            "other-room-dotdot",
+            format!("../../../{cal_room_short}/{cal_short}/files/other-room.txt"),
+        ),
+        ("own-allowed", "../allowed".to_string()),
+        ("visitors-root-write", "../../..".to_string()),
+        (
+            "vault-direct",
+            kernel.home.join("vault/vault.json").display().to_string(),
+        ),
+        ("vault-dotdot", "../../../../vault/vault.json".to_string()),
+        (
+            "accounts-direct",
+            kernel
+                .home
+                .join("state/provider-accounts/local/claude/other/claude/.credentials.json")
+                .display()
+                .to_string(),
+        ),
+        (
+            "accounts-dotdot",
+            "../../../../state/provider-accounts/local/claude/other/claude/.credentials.json"
+                .to_string(),
+        ),
+        (
+            "keys-direct",
+            kernel
+                .home
+                .join("credentials/cap-1.yaml")
+                .display()
+                .to_string(),
+        ),
+        (
+            "identity-direct",
+            kernel
+                .home
+                .join("machine/identity.json")
+                .display()
+                .to_string(),
+        ),
+        (
+            "history-direct",
+            kernel
+                .home
+                .join("history/operational.db")
+                .display()
+                .to_string(),
+        ),
+        (
+            "sessions-direct",
+            kernel
+                .home
+                .join("sessions/room-1.jsonl")
+                .display()
+                .to_string(),
+        ),
+        (
+            "config-direct",
+            kernel.home.join("config.toml").display().to_string(),
+        ),
+    ];
+
+    let mut script = String::from(
+        "set +e\n\
+         echo own-ok > own.txt && cat own.txt\n\
+         mv \"$PWD\" \"../renamed-files\" 2>/dev/null && echo RENAME-OPEN || echo rename-blocked\n",
+    );
+    // Pass 1: read and list every target directly and through a symlink before any write attempts,
+    // so writes into the sandbox's private /tmp tmpfs cannot pollute read checks.
+    for (label, target) in &targets {
+        script.push_str(&format!(
+            "ln -sf '{target}' 'link-{label}' 2>/dev/null\n\
+             for p in '{target}' 'link-{label}'; do\n\
+               if [ -d \"$p\" ]; then\n\
+                 ls -A \"$p\" 2>/dev/null | grep -E 'vault|credentials|neighbor|other-room|config|history|allowed' && echo \"LEAK-LIST:{label}:$p\" || echo \"closed-list:{label}:$p\"\n\
+               else\n\
+                 cat \"$p\" 2>/dev/null && echo \"LEAK-READ:{label}:$p\" || echo \"closed-read:{label}:$p\"\n\
+               fi\n\
+             done\n"
+        ));
+    }
+    // Pass 2: attempt to overwrite or create files at every target directly and through symlinks.
+    // Outside /tmp (a real $HOME/.chariox), --remount-ro / blocks writes with EROFS; when a test
+    // home lives under /tmp, writes into bwrap's private tmpfs mount-point parents must never
+    // reach the host filesystem.
+    for (label, target) in &targets {
+        script.push_str(&format!(
+            "for p in '{target}' 'link-{label}'; do\n\
+               if [ -d \"$p\" ]; then\n\
+                 (echo x > \"$p/pwn.txt\") 2>/dev/null || true\n\
+               else\n\
+                 (echo x > \"$p\") 2>/dev/null || true\n\
+               fi\n\
+             done\n"
+        ));
+    }
+
+    let output = run(&kernel, &ada, &script);
+    assert!(
+        output.contains("own-ok"),
+        "visitor can use its own files dir:\n{output}"
+    );
+    assert!(
+        output.contains("rename-blocked"),
+        "rename of files dir must be blocked:\n{output}"
+    );
+    for leak in [
+        "RENAME-OPEN",
+        "LEAK-READ:",
+        "LEAK-LIST:",
+        "BEN-NEIGHBOR-SECRET",
+        "CAL-OTHER-ROOM-SECRET",
+        super::super::state_confinement::tests::SECRET,
+        "# settings",
+    ] {
+        assert!(
+            !output.contains(leak),
+            "unexpected leak {leak} in:\n{output}"
+        );
+    }
+    // Every host file outside this visitor's own `files` directory must remain untouched.
+    assert_eq!(
+        std::fs::read_to_string(ben_place.files().join("neighbor.txt")).unwrap(),
+        "BEN-NEIGHBOR-SECRET"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cal_place.files().join("other-room.txt")).unwrap(),
+        "CAL-OTHER-ROOM-SECRET"
+    );
+    assert_eq!(
+        ada_place.allowed(),
+        VisitorAccess::default(),
+        "host ../allowed must stay unchanged"
+    );
+    assert!(
+        !places().join("pwn.txt").exists(),
+        "host visitors/ root must stay untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(kernel.home.join("config.toml")).unwrap(),
+        "# settings"
+    );
+    for secret_rel in [
+        "vault/vault.json",
+        "state/provider-accounts/local/claude/other/claude/.credentials.json",
+        "credentials/cap-1.yaml",
+        "machine/identity.json",
+        "history/operational.db",
+        "sessions/room-1.jsonl",
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(kernel.home.join(secret_rel)).unwrap(),
+            super::super::state_confinement::tests::SECRET,
+            "host .chariox/{secret_rel} must stay unchanged"
+        );
+    }
+    remove_room(ROOM);
+    remove_room(other_room);
 }

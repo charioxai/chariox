@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
@@ -489,27 +493,46 @@ impl CompletedGitTurnSnapshot {
 
 #[derive(Debug, Clone, Default)]
 pub struct GitTurnSnapshotStore {
-    inner: Arc<Mutex<BTreeMap<String, GitTurnSnapshot>>>,
-    ended: Arc<Mutex<Vec<Weak<EndedTurn>>>>,
+    inner: Arc<Mutex<GitTurnSnapshotState>>,
+}
+
+#[derive(Debug, Default)]
+struct GitTurnSnapshotState {
+    entries: BTreeMap<String, StoredGitTurnSnapshot>,
+    ended: Vec<Weak<EndedTurn>>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredGitTurnSnapshot {
+    snapshot: GitTurnSnapshot,
+    /// Kept only after an ended tracked turn observed no changes, until a later look or the next
+    /// turn starts.
+    retained_after_no_change: bool,
 }
 
 /// A turn that ended while its changes are still looked up. The first picture taken for a later
 /// turn in the same worktree shows the files as the ended turn left them.
 #[derive(Debug)]
 pub struct EndedTurn {
+    provider_run_id: String,
     repo_root: String,
     worktree_path: String,
     next_turn: OnceLock<GitTurnSnapshot>,
+    superseded: AtomicBool,
 }
 
 impl EndedTurn {
     pub fn next_turn(&self) -> Option<&GitTurnSnapshot> {
         self.next_turn.get()
     }
+
+    fn is_superseded(&self) -> bool {
+        self.superseded.load(Ordering::Acquire) || self.next_turn.get().is_some()
+    }
 }
 
 impl GitTurnSnapshotStore {
-    fn read(&self) -> MutexGuard<'_, BTreeMap<String, GitTurnSnapshot>> {
+    fn lock_state(&self) -> MutexGuard<'_, GitTurnSnapshotState> {
         self.inner.lock().expect("git turn snapshot mutex poisoned")
     }
 
@@ -517,112 +540,35 @@ impl GitTurnSnapshotStore {
         format!("{provider_run_id}:{prompt_id}")
     }
 
-    /// Keeps the picture of a turn that starts now.
-    pub fn insert(&self, snapshot: GitTurnSnapshot) {
-        self.ended
-            .lock()
-            .expect("ended git turn mutex poisoned")
-            .retain(|ended| {
-                let Some(ended) = ended.upgrade() else {
-                    return false;
-                };
-                if ended.repo_root == snapshot.repo_root
-                    && ended.worktree_path == snapshot.worktree_path
-                {
-                    let _ = ended.next_turn.set(snapshot.clone());
-                }
-                true
-            });
-        self.put_back(snapshot);
-    }
-
-    /// Remembers which turn starts next in the worktree of a turn that ended, for as long as the
-    /// result is held.
-    pub fn turn_ended(&self, before: &GitTurnSnapshot) -> Arc<EndedTurn> {
-        let ended = Arc::new(EndedTurn {
-            repo_root: before.repo_root.clone(),
-            worktree_path: before.worktree_path.clone(),
-            next_turn: OnceLock::new(),
+    fn mark_next_turn(ended_turns: &mut Vec<Weak<EndedTurn>>, snapshot: &GitTurnSnapshot) {
+        ended_turns.retain(|ended| {
+            let Some(ended) = ended.upgrade() else {
+                return false;
+            };
+            let same_worktree = ended.repo_root == snapshot.repo_root
+                && ended.worktree_path == snapshot.worktree_path;
+            if same_worktree {
+                let _ = ended.next_turn.set(snapshot.clone());
+                ended.superseded.store(true, Ordering::Release);
+            } else if ended.provider_run_id == snapshot.provider_run_id {
+                ended.superseded.store(true, Ordering::Release);
+            }
+            true
         });
-        self.ended
-            .lock()
-            .expect("ended git turn mutex poisoned")
-            .push(Arc::downgrade(&ended));
-        ended
     }
 
-    /// Keeps the picture of an ended turn for a later look; no turn starts with it.
-    pub fn put_back(&self, snapshot: GitTurnSnapshot) {
-        let mut guard = self.inner.lock().expect("git turn snapshot mutex poisoned");
-        guard.insert(
-            Self::key(&snapshot.provider_run_id, &snapshot.prompt_id),
-            snapshot,
-        );
-    }
-
-    pub fn remove(&self, provider_run_id: &str, prompt_id: &str) -> Option<GitTurnSnapshot> {
-        self.inner
-            .lock()
-            .expect("git turn snapshot mutex poisoned")
-            .remove(&Self::key(provider_run_id, prompt_id))
-    }
-
-    pub fn get(&self, provider_run_id: &str, prompt_id: &str) -> Option<GitTurnSnapshot> {
-        self.inner
-            .lock()
-            .expect("git turn snapshot mutex poisoned")
-            .get(&Self::key(provider_run_id, prompt_id))
-            .cloned()
-    }
-
-    pub fn remove_for_provider_run(&self, provider_run_id: &str) -> Option<GitTurnSnapshot> {
-        let mut guard = self.inner.lock().expect("git turn snapshot mutex poisoned");
-        let key = guard
-            .keys()
-            .find(|key| key.starts_with(&format!("{provider_run_id}:")))
-            .cloned()?;
-        guard.remove(&key)
-    }
-
-    pub fn get_for_provider_run(&self, provider_run_id: &str) -> Option<GitTurnSnapshot> {
-        let guard = self.inner.lock().expect("git turn snapshot mutex poisoned");
-        let key = guard
-            .keys()
-            .find(|key| key.starts_with(&format!("{provider_run_id}:")))?;
-        guard.get(key).cloned()
-    }
-
-    pub fn get_for_session_agent_prompt(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        prompt_id: &str,
-    ) -> Option<GitTurnSnapshot> {
-        self.inner
-            .lock()
-            .expect("git turn snapshot mutex poisoned")
-            .values()
-            .find(|snapshot| {
-                snapshot.session_id == session_id
-                    && snapshot.agent_id == agent_id
-                    && snapshot.prompt_id == prompt_id
-            })
-            .cloned()
-    }
-
-    pub fn provider_run_ids_for_session(&self, session_id: &str) -> BTreeSet<String> {
-        self.read()
-            .values()
-            .filter(|snapshot| snapshot.session_id == session_id)
-            .map(|snapshot| snapshot.provider_run_id.clone())
-            .collect()
-    }
-
-    pub fn candidates_for(&self, snapshot: &GitTurnSnapshot) -> GitAttributionCandidates {
+    fn candidates_in(
+        entries: &BTreeMap<String, StoredGitTurnSnapshot>,
+        snapshot: &GitTurnSnapshot,
+    ) -> GitAttributionCandidates {
         let mut agent_ids = BTreeSet::new();
         let mut prompt_ids = BTreeSet::new();
         let mut turn_ids = BTreeSet::new();
-        for candidate in self.read().values() {
+        for entry in entries.values() {
+            if entry.retained_after_no_change {
+                continue;
+            }
+            let candidate = &entry.snapshot;
             if candidate.repo_root == snapshot.repo_root
                 && candidate.worktree_path == snapshot.worktree_path
                 && candidate.head_sha == snapshot.head_sha
@@ -640,6 +586,151 @@ impl GitTurnSnapshotStore {
             prompt_ids: prompt_ids.into_iter().collect(),
             turn_ids: turn_ids.into_iter().collect(),
         }
+    }
+
+    /// Keeps the picture of a turn that starts now, evicting any earlier ended no-change picture
+    /// for the same provider run or worktree while preserving active snapshots keyed by prompt id.
+    pub fn insert(&self, snapshot: GitTurnSnapshot) {
+        let mut state = self.lock_state();
+        Self::mark_next_turn(&mut state.ended, &snapshot);
+        state.entries.retain(|_, entry| {
+            !entry.retained_after_no_change
+                || (entry.snapshot.provider_run_id != snapshot.provider_run_id
+                    && !(entry.snapshot.repo_root == snapshot.repo_root
+                        && entry.snapshot.worktree_path == snapshot.worktree_path))
+        });
+        state.entries.insert(
+            Self::key(&snapshot.provider_run_id, &snapshot.prompt_id),
+            StoredGitTurnSnapshot {
+                snapshot,
+                retained_after_no_change: false,
+            },
+        );
+    }
+
+    /// Keeps the picture of a leased turn that starts now, replacing any stale picture still
+    /// stored for the same provider run and any ended no-change picture in the same worktree.
+    pub fn replace_for_provider_run(&self, snapshot: GitTurnSnapshot) {
+        let mut state = self.lock_state();
+        Self::mark_next_turn(&mut state.ended, &snapshot);
+        state.entries.retain(|_, entry| {
+            entry.snapshot.provider_run_id != snapshot.provider_run_id
+                && !(entry.retained_after_no_change
+                    && entry.snapshot.repo_root == snapshot.repo_root
+                    && entry.snapshot.worktree_path == snapshot.worktree_path)
+        });
+        state.entries.insert(
+            Self::key(&snapshot.provider_run_id, &snapshot.prompt_id),
+            StoredGitTurnSnapshot {
+                snapshot,
+                retained_after_no_change: false,
+            },
+        );
+    }
+
+    /// Atomically removes the pending picture of `provider_run_id`, collects concurrent
+    /// attribution candidates, and registers an `EndedTurn` watch before releasing the lock.
+    pub fn take_for_provider_run_to_observe(
+        &self,
+        provider_run_id: &str,
+    ) -> Option<(GitTurnSnapshot, GitAttributionCandidates, Arc<EndedTurn>)> {
+        let mut state = self.lock_state();
+        let prefix = format!("{provider_run_id}:");
+        let key = state
+            .entries
+            .keys()
+            .find(|key| key.starts_with(&prefix))
+            .cloned()?;
+        let before = state.entries.remove(&key)?.snapshot;
+        let candidates = Self::candidates_in(&state.entries, &before);
+        let ended = Arc::new(EndedTurn {
+            provider_run_id: before.provider_run_id.clone(),
+            repo_root: before.repo_root.clone(),
+            worktree_path: before.worktree_path.clone(),
+            next_turn: OnceLock::new(),
+            superseded: AtomicBool::new(false),
+        });
+        state.ended.push(Arc::downgrade(&ended));
+        Some((before, candidates, ended))
+    }
+
+    /// Keeps the picture of an ended turn for a later look only if no later turn has started for
+    /// this worktree or provider run since `ended` was registered.
+    pub fn put_back_if_no_next_turn(&self, snapshot: GitTurnSnapshot, ended: &EndedTurn) {
+        let mut state = self.lock_state();
+        if ended.is_superseded() {
+            return;
+        }
+        state.entries.insert(
+            Self::key(&snapshot.provider_run_id, &snapshot.prompt_id),
+            StoredGitTurnSnapshot {
+                snapshot,
+                retained_after_no_change: true,
+            },
+        );
+    }
+
+    pub fn remove(&self, provider_run_id: &str, prompt_id: &str) -> Option<GitTurnSnapshot> {
+        self.lock_state()
+            .entries
+            .remove(&Self::key(provider_run_id, prompt_id))
+            .map(|entry| entry.snapshot)
+    }
+
+    pub fn get(&self, provider_run_id: &str, prompt_id: &str) -> Option<GitTurnSnapshot> {
+        self.lock_state()
+            .entries
+            .get(&Self::key(provider_run_id, prompt_id))
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    pub fn remove_for_provider_run(&self, provider_run_id: &str) -> Option<GitTurnSnapshot> {
+        let mut state = self.lock_state();
+        let prefix = format!("{provider_run_id}:");
+        let key = state
+            .entries
+            .keys()
+            .find(|key| key.starts_with(&prefix))
+            .cloned()?;
+        state.entries.remove(&key).map(|entry| entry.snapshot)
+    }
+
+    pub fn get_for_provider_run(&self, provider_run_id: &str) -> Option<GitTurnSnapshot> {
+        let state = self.lock_state();
+        let prefix = format!("{provider_run_id}:");
+        let key = state.entries.keys().find(|key| key.starts_with(&prefix))?;
+        state.entries.get(key).map(|entry| entry.snapshot.clone())
+    }
+
+    pub fn get_for_session_agent_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<GitTurnSnapshot> {
+        self.lock_state()
+            .entries
+            .values()
+            .find(|entry| {
+                entry.snapshot.session_id == session_id
+                    && entry.snapshot.agent_id == agent_id
+                    && entry.snapshot.prompt_id == prompt_id
+            })
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    pub fn provider_run_ids_for_session(&self, session_id: &str) -> BTreeSet<String> {
+        self.lock_state()
+            .entries
+            .values()
+            .filter(|entry| entry.snapshot.session_id == session_id)
+            .map(|entry| entry.snapshot.provider_run_id.clone())
+            .collect()
+    }
+
+    pub fn candidates_for(&self, snapshot: &GitTurnSnapshot) -> GitAttributionCandidates {
+        let state = self.lock_state();
+        Self::candidates_in(&state.entries, snapshot)
     }
 }
 
@@ -720,8 +811,11 @@ pub fn capture_turn_snapshot(context: GitTurnContext) -> Option<GitTurnSnapshot>
 fn capture_turn_snapshot_blocking(context: GitTurnContext) -> Option<GitTurnSnapshot> {
     let repo_root = git_output(&context.worktree_path, &["rev-parse", "--show-toplevel"])?;
     let repo_root = normalize_path(repo_root.trim());
-    let status_output =
-        git_output(&context.worktree_path, &["status", "--porcelain=v1"]).unwrap_or_default();
+    let status_output = git_output(
+        &context.worktree_path,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )
+    .unwrap_or_default();
     let status_fingerprint = status_output
         .lines()
         .map(str::trim_end)

@@ -1,8 +1,12 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use base64::Engine as _;
 
 use super::super::{
-    capture_turn_snapshot, tracked_workspace_live_sync_change_after_turn, GitTurnContext,
-    WorkspaceLiveSyncFileChangeKind,
+    apply_workspace_live_sync_change_to_target, capture_turn_snapshot,
+    tracked_workspace_live_sync_change_after_turn,
+    tracked_workspace_live_sync_change_until_next_turn, GitTurnContext,
+    WorkspaceLiveSyncApplyStatus, WorkspaceLiveSyncFileChangeKind,
 };
 use super::support::{run_git, test_context, tracked_snapshot};
 
@@ -308,4 +312,129 @@ fn tracked_workspace_live_sync_change_skips_already_synced_status_lines() {
     assert_eq!(change.changed_paths, vec!["outputs/new.txt"]);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clean_turn_creating_new_folder_lists_files_with_content_not_folder() {
+    let folder = crate::test_support::TestWorktree::new("tracked-sync-new-folder-clean");
+    let root = folder.path().join("source");
+    let target = folder.path().join("target");
+    std::fs::create_dir_all(&root).unwrap();
+    run_git(&root, &["init"]);
+    run_git(&root, &["config", "user.email", "agent@example.com"]);
+    run_git(&root, &["config", "user.name", "Agent"]);
+    std::fs::write(root.join("README.md"), "seed\n").unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-m", "seed commit"]);
+    run_git(
+        folder.path(),
+        &["clone", root.to_str().unwrap(), target.to_str().unwrap()],
+    );
+
+    let before = capture_turn_snapshot(GitTurnContext {
+        workspace_live_sync_tracked: true,
+        ..test_context(&root, "prompt-1")
+    })
+    .expect("clean pre-turn snapshot should capture");
+    assert!(!before.is_dirty);
+
+    std::fs::create_dir_all(root.join("new/nested")).unwrap();
+    std::fs::write(root.join("new/a.txt"), "alpha\n").unwrap();
+    std::fs::write(root.join("new/nested/b.txt"), "beta\n").unwrap();
+    // An untracked nested git repository still appears as `?? subrepo/` even under
+    // `--untracked-files=all` and must never be emitted as a content-less added file.
+    let nested_repo = root.join("subrepo");
+    std::fs::create_dir_all(&nested_repo).unwrap();
+    run_git(&nested_repo, &["init"]);
+    std::fs::write(nested_repo.join("inside.txt"), "nested\n").unwrap();
+
+    let after = capture_turn_snapshot(GitTurnContext {
+        workspace_live_sync_tracked: true,
+        ..test_context(&root, "prompt-1")
+    })
+    .expect("post-turn snapshot should capture");
+
+    for change in [
+        tracked_workspace_live_sync_change_after_turn(&before, &after)
+            .expect("clean turn creating a folder should report its files from worktree"),
+        tracked_workspace_live_sync_change_until_next_turn(&before, &after)
+            .expect("clean turn creating a folder should report its files from picture"),
+    ] {
+        assert_eq!(change.changed_paths, vec!["new/a.txt", "new/nested/b.txt"]);
+        assert_eq!(change.file_changes.len(), 2);
+        for (path, expected) in [
+            ("new/a.txt", b"alpha\n".as_slice()),
+            ("new/nested/b.txt", b"beta\n".as_slice()),
+        ] {
+            let entry = change
+                .file_changes
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap_or_else(|| {
+                    panic!("missing file change for {path}: {:?}", change.file_changes)
+                });
+            assert_eq!(entry.kind, WorkspaceLiveSyncFileChangeKind::Added);
+            assert_eq!(entry.before_content_base64, None);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(
+                    entry
+                        .after_content_base64
+                        .as_deref()
+                        .unwrap_or_else(|| panic!("missing content for {path}")),
+                )
+                .unwrap();
+            assert_eq!(decoded, expected);
+        }
+    }
+
+    let change = tracked_workspace_live_sync_change_after_turn(&before, &after).unwrap();
+    let results = apply_workspace_live_sync_change_to_target(&change, &target);
+    assert_eq!(results.len(), 2);
+    assert!(results
+        .iter()
+        .all(|result| result.status == WorkspaceLiveSyncApplyStatus::Applied));
+    assert_eq!(
+        std::fs::read_to_string(target.join("new/a.txt")).unwrap(),
+        "alpha\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("new/nested/b.txt")).unwrap(),
+        "beta\n"
+    );
+}
+
+#[test]
+fn dirty_turn_creating_new_folder_lists_files_with_content_not_folder() {
+    let folder = crate::test_support::TestWorktree::new("tracked-sync-new-folder-dirty");
+    let root = folder.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    run_git(&root, &["init"]);
+    run_git(&root, &["config", "user.email", "agent@example.com"]);
+    run_git(&root, &["config", "user.name", "Agent"]);
+    std::fs::write(root.join("README.md"), "seed\n").unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-m", "seed commit"]);
+    std::fs::write(root.join("README.md"), "dirty\n").unwrap();
+
+    let before = capture_turn_snapshot(GitTurnContext {
+        workspace_live_sync_tracked: true,
+        ..test_context(&root, "prompt-1")
+    })
+    .expect("dirty pre-turn snapshot should capture");
+    assert!(before.is_dirty);
+
+    std::fs::create_dir_all(root.join("new/nested")).unwrap();
+    std::fs::write(root.join("new/a.txt"), "alpha\n").unwrap();
+    std::fs::write(root.join("new/nested/b.txt"), "beta\n").unwrap();
+
+    let after = capture_turn_snapshot(GitTurnContext {
+        workspace_live_sync_tracked: true,
+        ..test_context(&root, "prompt-1")
+    })
+    .expect("post-turn snapshot should capture");
+
+    let change = tracked_workspace_live_sync_change_after_turn(&before, &after)
+        .expect("dirty turn creating a folder should report its files");
+    assert_eq!(change.changed_paths, vec!["new/a.txt", "new/nested/b.txt"]);
+    assert_eq!(change.file_changes.len(), 2);
 }

@@ -8,7 +8,7 @@ import { join } from "node:path"
 import { prepareHost, withdrawHost } from "./machine/host.mjs"
 import { runMachine, command, regular, tree, validateRequest, requireUserManager } from "./machine/remote.mjs"
 import { download, publicUrl } from "./download.mjs"
-import { prepareProviders } from "./providers.mjs"
+import { prepareProviders, upgradeProviderEnvironment } from "./providers.mjs"
 import { prepareNode, removeNode, restoreNode } from "./node.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { publicKeyFromHex, verifyBundle } from "../../scripts/release-bundle.mjs"
@@ -44,6 +44,7 @@ export function bundleAdapter({ version, platform, extractorSource }) {
       // Execute permissions come from the verified inventory, not unsigned tar modes.
       const manifest = JSON.parse(await readFile(join(image, "manifest.json")))
       for (const name of ["chariox", "chariox-kernel", "chariox-setup"]) if (!manifest.files.some(file => file.path === `bin/${name}`)) fail("chosen release does not carry CLI, kernel and Setup together")
+      if (!manifest.files.some(file => file.path === "share/chariox/agent-trigger-gateway/agent-trigger-main.mjs")) fail("chosen release does not carry the local HTTP trigger server")
       const { chmod } = await import("node:fs/promises")
       for (const entry of manifest.files) {
         if (!/^(0[4567][0-7]{2})$/.test(entry.mode)) fail("invalid signed release mode")
@@ -78,7 +79,7 @@ export async function deviceEnroll(binary, input, env, openBrowser, notice) {
   }
   child.stdin.on("error", () => {})
   child.stdin.end(JSON.stringify(input))
-  let buffer = "", identity, failure, total = 0
+  let buffer = "", identity, failure, total = 0, sawCode = false
   let pending = Promise.resolve()
   child.stdout.on("data", chunk => {
     total += chunk.length
@@ -92,20 +93,35 @@ export async function deviceEnroll(binary, input, env, openBrowser, notice) {
         if (value.verificationUrl) {
           const url = new URL(value.verificationUrl), api = new URL(input.apiUrl)
           if (url.origin !== api.origin || url.username || url.password || typeof value.userCode !== "string") fail("invalid device approval URL")
+          sawCode = true
           notice(`Approve this machine: ${value.verificationUrl}\nCode: ${value.userCode}`)
           await openBrowser(value.verificationUrl)
+        } else if (value.error === "code_expired") {
+          failure = new Error("the sign-in code expired; run Setup again for a new one")
+          stop()
+        } else if (value.error === "access_denied") {
+          failure = new Error("the sign-in request was declined; run Setup again to try again")
+          stop()
         } else if (value.kernelId && value.machineId && value.userId && value.publicKeyThumbprint) identity = value
         else fail("invalid enrollment output")
       }).catch(() => { failure = new Error("device enrollment failed"); stop() })
     }
   })
-  const timer = setTimeout(() => { failure = new Error("device enrollment timed out"); stop() }, 660_000)
+  const timer = setTimeout(() => {
+    failure = new Error(sawCode ? "the sign-in code expired; run Setup again for a new one" : "device enrollment timed out")
+    stop()
+  }, 660_000)
   // The person may stop here, or lose the connection. End the wait, so that Setup puts everything back in order.
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"]
   const stopped = () => { failure = new Error("Setup was stopped before this machine was approved. Start it again at any time."); stop() }
   for (const signal of signals) process.once(signal, stopped)
   try {
-    await new Promise((yes, no) => { child.once("error", () => no(new Error("kernel could not start enrollment"))); child.once("close", code => code === 0 ? yes() : no(failure ?? new Error("kernel enrollment refused"))) })
+    await new Promise((yes, no) => {
+      child.once("error", () => no(new Error("kernel could not start enrollment")))
+      child.once("close", code => {
+        void pending.then(() => code === 0 ? yes() : no(failure ?? new Error("kernel enrollment refused")))
+      })
+    })
     await pending
     if (failure || !identity || buffer.trim()) throw failure ?? new Error("kernel enrollment incomplete")
     return identity
@@ -175,14 +191,14 @@ async function cliLink(home, root, id, remove = false) {
   }
 }
 export async function installLocal(options) {
-  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port = 55139, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, browser = { files: options.browserFiles, platform: targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1]) }, hostPreparation = () => prepareHost({ notice, browser }), hostWithdrawal = () => withdrawHost(home, { notice, browser }), kernelCommand } = options
+  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port: requestedPort, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, browser = { files: options.browserFiles, platform: targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1]) }, hostPreparation = () => prepareHost({ notice, browser }), hostWithdrawal = () => withdrawHost(home, { notice, browser }), kernelCommand } = options
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) fail("a pinned release version is required")
   const platform = targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1])
 
   if (!apiUrl) fail("a control plane URL is required (build Setup with one or pass --api-url)")
   publicUrl(apiUrl)
   const normalizedStoreUrl = storeUrl ? publicUrl(storeUrl) : null
-  validateRequest({ action, installId, port, releaseDigest: `sha256:${"a".repeat(64)}` })
+  validateRequest({ action, installId, port: requestedPort ?? 55139, releaseDigest: `sha256:${"a".repeat(64)}` })
   if (!home || !home.startsWith("/") || home === "/" || await realpath(home) !== home) fail("user HOME must be canonical and absolute")
   // Linux services run in the user's systemd manager: prove it exists before creating or downloading anything.
   // An injected service manager is a test seam and brings its own answer.
@@ -202,17 +218,39 @@ export async function installLocal(options) {
       const path = join(bin, link), old = await lstat(path).catch(e => e.code === "ENOENT" ? null : Promise.reject(e))
       if (old && (!old.isSymbolicLink() || await readlink(path) !== `${root}/current/bin/${name}`)) fail("CLI path belongs to another install")
     }
-    let digest
+    let digest, port = requestedPort ?? 55139
     if (["remove", "repair", "start"].includes(action)) {
       const marker = JSON.parse(await regular(join(root, "install.json")))
       digest = marker.releaseDigest
-    } else digest = await prepareRelease({ stage, version, platform, releaseBase, publicKeyHex })
+      if (requestedPort === undefined) port = marker.port
+    } else {
+      if (action === "upgrade" && requestedPort === undefined) {
+        try {
+          const marker = JSON.parse(await regular(join(root, "install.json")))
+          port = marker.port
+        } catch (error) {
+          if (error?.code !== "ENOENT") throw error
+        }
+      }
+      digest = await prepareRelease({ stage, version, platform, releaseBase, publicKeyHex })
+    }
     const request = { action: action === "start" ? "repair" : action, installId, port, releaseDigest: digest }
     const adapter = bundleAdapter({ version, platform, extractorSource })
     const deps = { home, stage, releaseAdapter: adapter, ...(platform.startsWith("darwin") ? { serviceDefinition: launchdDefinition(installId), serviceManager: serviceManager ?? launchdManager(home, installId) } : serviceManager ? { serviceManager } : {}), hostPreparation, ...(kernelCommand ? { kernelCommand } : {}), ...(options.control ? { control: options.control } : {}) }
-    if (platform === "linux-x64" && options.providerArtifacts && action === "install") {
+    if (options.providerArtifacts && action === "install") {
       deps.prepareServiceEnvironment = () => prepareProviders({
         home, artifacts: options.providerArtifacts, env: options.providerEnv ?? process.env, systemBins: options.providerSystemBins, notice,
+      })
+    }
+    if (options.providerArtifacts && action === "upgrade") {
+      deps.upgradeServiceUnit = marker => upgradeProviderEnvironment({
+        home,
+        unitContent: marker.unitContent,
+        service: marker.service,
+        artifacts: options.providerArtifacts,
+        env: options.providerEnv ?? process.env,
+        systemBins: options.providerSystemBins,
+        notice,
       })
     }
     if (platform.startsWith("linux") && options.nodeArtifact && action !== "remove") {

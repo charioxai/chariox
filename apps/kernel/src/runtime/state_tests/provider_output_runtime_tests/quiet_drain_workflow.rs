@@ -1022,6 +1022,24 @@ async fn assert_workflow_output_follow_up(
         run.provider_session_id().map(str::to_string),
     )
     .expect("workflow prompt should be delivered before provider completion");
+    app.operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::user_prompt(
+                session.id(),
+                prompt.source_attachment_id(),
+                agent.id(),
+                prompt.prompt(),
+            ),
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(session.id().to_string()),
+                agent_id: Some(agent.id().to_string()),
+                turn_id: Some(prompt.id().to_string()),
+                prompt_id: Some(prompt.id().to_string()),
+                provider_run_id: Some(run.id().to_string()),
+                ..crate::history::HistoryEventTurnContext::default()
+            },
+        )
+        .expect("workflow prompt history entry should record");
     crate::transport::flow_control::note_prompt_started(&mut app, run.id());
 
     let app = Arc::new(Mutex::new(app));
@@ -1346,6 +1364,44 @@ async fn assert_workflow_output_follow_up(
                     == "provider completed workflow turn without a validated workflow output"
         }),
         !valid_first && !valid_follow_up
+    );
+    assert!(
+        runtime
+            .owned
+            .operational_history_store
+            .load_prompt_settlement_event(session.id(), agent.id(), prompt.id())
+            .expect("original workflow prompt settlement should query")
+            .is_some(),
+        "original workflow prompt {} must be settled when the workflow turn ends",
+        prompt.id()
+    );
+    let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
+        crate::runtime::history_requests::execute_session_history_outline_request(
+            runtime.owned.operational_history_store.clone(),
+            crate::local::GetSessionHistoryOutlineRequest {
+                session_id: session.id().to_string(),
+                agent_ids: Some(vec![agent.id().to_string()]),
+                latest_prompt_count: Some(4),
+                after_sequence: None,
+                include_prefetched_content: false,
+                cursor: None,
+            },
+        )
+        .await
+        .expect("workflow session outline should load")
+    else {
+        panic!("expected session history outline");
+    };
+    let turn = agents[0]
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == prompt.id())
+        .expect("original workflow prompt must appear in the outline");
+    assert_eq!(
+        turn.lifecycle,
+        crate::local::SessionHistoryOutlineTurnLifecycle::Completed,
+        "ended workflow turn {} must not remain open (Writing) in the outline",
+        prompt.id()
     );
 }
 

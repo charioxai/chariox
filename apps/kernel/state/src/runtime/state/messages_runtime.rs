@@ -8,7 +8,7 @@ use super::*;
 use crate::local::{MessagesCommand, MessagesResult, SmsSenderKind, SmsThreadSummary};
 #[cfg(any(test, feature = "test-support"))]
 use crate::messages::sms_backend::SmsBackend;
-use crate::messages::sms_backend::{ModemSmsItem, SmsSignal, SMS_TIME_UNKNOWN};
+use crate::messages::sms_backend::{ModemOutboundSms, ModemSmsItem, SmsSignal, SMS_TIME_UNKNOWN};
 use crate::messages::{modem_was_silent, IncomingSmsEvent, MessagesService, ModemAnswer};
 
 /// A modem that hung up or did not answer is asked again after this pause.
@@ -95,6 +95,7 @@ impl KernelRuntimeState {
         mut signals: tokio::sync::mpsc::Receiver<SmsSignal>,
         answers: &mut tokio::sync::watch::Receiver<ModemAnswer>,
     ) {
+        let mut revisions = service.subscribe_changes();
         let mut ask = true;
         loop {
             let mut unanswered = false;
@@ -103,7 +104,11 @@ impl KernelRuntimeState {
                 // Before the texts: reading those can take long.
                 self.pass_on_modem_answer(answers);
                 unanswered = match modem {
-                    Ok(modem) if modem.sms_capable => !self.take_in_waiting_texts(service).await,
+                    Ok(modem) if modem.sms_capable => {
+                        let received_ok = self.take_in_waiting_texts(service).await;
+                        let outbound_ok = self.reconcile_unconfirmed_texts(service).await;
+                        !(received_ok && outbound_ok)
+                    }
                     Ok(_) => false,
                     Err(_) => true,
                 };
@@ -115,9 +120,17 @@ impl KernelRuntimeState {
                         self.take_in_text(service, item).await;
                         ask = unanswered;
                     }
+                    Some(SmsSignal::Outbound(item)) => {
+                        self.handle_outbound_sms_signal(service, item).await;
+                        ask = unanswered;
+                    }
                     Some(SmsSignal::Modem) => ask = true,
                     None => break,
                 },
+                // Late outbound delivery transitions (e.g. Uncertain -> Sent/Failed) update revision.
+                Ok(()) = revisions.changed() => {
+                    self.notify_messages_changed();
+                }
                 // Another reader of the modem was the first to see it change.
                 Ok(()) = answers.changed() => {
                     if !answers.borrow().silent {
@@ -153,6 +166,35 @@ impl KernelRuntimeState {
         }
     }
 
+    async fn reconcile_unconfirmed_texts(&self, service: &MessagesService) -> bool {
+        let owner = self.kernel_owner_user_id();
+        match service.reconcile_unconfirmed_outbound(&owner).await {
+            Ok(updated) => {
+                if updated > 0 {
+                    self.notify_messages_changed();
+                }
+                true
+            }
+            Err(error) => !modem_was_silent(&error),
+        }
+    }
+
+    async fn handle_outbound_sms_signal(&self, service: &MessagesService, item: ModemOutboundSms) {
+        let owner = self.kernel_owner_user_id();
+        match service.apply_outbound_modem_state(&owner, item).await {
+            Ok(true) => self.notify_messages_changed(),
+            Ok(false) => {}
+            Err(error) => {
+                let code = crate::transport::kernel_protocol::map_kernel_error(&error).code;
+                crate::logging::warn_with_fields(
+                    "daemon.messages",
+                    "failed to apply outbound SMS modem state",
+                    serde_json::json!({ "error": code }),
+                );
+            }
+        }
+    }
+
     async fn take_in_text(&self, service: &MessagesService, item: ModemSmsItem) {
         let owner = self.kernel_owner_user_id();
         match service.ingest_modem_sms(&owner, item).await {
@@ -179,6 +221,14 @@ impl KernelRuntimeState {
             return self
                 .messages_request(&user, command, SmsSenderKind::Person, None, None)
                 .await;
+        }
+        if let MessagesCommand::SetRules { rules } = &command {
+            if self.is_owner_assistant(caller) {
+                self.check_agent_text_rules(&user, rules, true)?;
+                return self
+                    .messages_request(&user, command, SmsSenderKind::Agent, None, None)
+                    .await;
+            }
         }
         if let Some(grant_id) = caller.external_grant_id() {
             return self
@@ -229,7 +279,7 @@ impl KernelRuntimeState {
         }
         let MessagesCommand::Send { to, body } = &command else {
             return self
-                .messages_for_approved_agent(user, grant_id, command)
+                .messages_for_approved_agent(user, grant_id, command, false)
                 .await;
         };
         let send =
@@ -240,7 +290,7 @@ impl KernelRuntimeState {
             return Ok(result.clone());
         }
         let result = self
-            .messages_for_approved_agent(user, grant_id, command)
+            .messages_for_approved_agent(user, grant_id, command, false)
             .await?;
         *sent = Some(result.clone());
         Ok(result)
@@ -256,6 +306,7 @@ impl KernelRuntimeState {
         user: &str,
         grant_id: &str,
         command: MessagesCommand,
+        forwarded_person_asked: bool,
     ) -> Result<MessagesResult, DaemonError> {
         // The phone and its texts are the kernel owner's.
         if !self.is_gateway_owner(user) {
@@ -270,6 +321,7 @@ impl KernelRuntimeState {
             let said = SaidBefore {
                 sudo: grant_id.starts_with("sudo:"),
                 standing: self.messages_service().standing_send(user, &target)?,
+                person_asked: forwarded_person_asked,
                 ..Default::default()
             };
             if self.agent_text(&target, said)? == Text::Ask {
@@ -340,6 +392,7 @@ impl KernelRuntimeState {
                     sudo,
                     ask_me,
                     standing: service.standing_send(owner, &target)?,
+                    person_asked: self.person_asked_in_turn(session, agent.id()),
                 };
                 let unlocked_by_voice = self.turn_has_owner_voice_rights(session, agent.id());
                 if self.agent_text_for_turn(&target, said, unlocked_by_voice)? == Text::Ask {
@@ -356,18 +409,7 @@ impl KernelRuntimeState {
                     .await;
             }
             MessagesCommand::SetRules { rules } => {
-                let service = self.messages_service();
-                let next = crate::messages::validate_rules(rules.clone())?;
-                let granted =
-                    crate::messages::new_standing_sends(&service.get_rules(owner)?, &next);
-                if !granted.is_empty() {
-                    let who = granted.join(", ");
-                    return Err(crate::messages::refuse(
-                        "messages_standing_send_person_only",
-                        format!("Only the person can let agents text {who} without confirming each text. Ask the person to set auto_reply for {who} in Messages rules; until then chariox.messages.send shows them each text on a Send/Cancel card."),
-                        false,
-                    ));
-                }
+                self.check_agent_text_rules(owner, rules, self.is_assistant_for_owner(agent))?;
             }
             // The person taps a text they see; an agent names one, so a wrong id must not
             // read as "deleted".
@@ -387,6 +429,34 @@ impl KernelRuntimeState {
         }
         self.messages_request(owner, command, SmsSenderKind::Agent, agent_id, session_id)
             .await
+    }
+
+    fn check_agent_text_rules(
+        &self,
+        owner: &str,
+        rules: &crate::local::MessagesRules,
+        assistant: bool,
+    ) -> Result<(), DaemonError> {
+        let next = crate::messages::validate_rules(rules.clone())?;
+        let current = self.messages_service().get_rules(owner)?;
+        let mut granted = crate::messages::new_standing_sends(&current, &next);
+        if assistant {
+            // A contact exception overrides the paid-number check at send time.
+            // A general rule still leaves that check in place.
+            granted.retain(|peer| {
+                next.contact_rules.iter().any(|rule| rule.peer == *peer)
+                    && crate::messages::paid::costs_extra(peer)
+            });
+        }
+        if granted.is_empty() {
+            return Ok(());
+        }
+        let who = granted.join(", ");
+        Err(crate::messages::refuse(
+            "messages_standing_send_person_only",
+            format!("Only the person can let agents text {who} without confirming each text. Ask the person to set auto_reply for {who} in Messages rules; until then chariox.messages.send shows them each text on a Send/Cancel card."),
+            false,
+        ))
     }
 
     async fn messages_request(
@@ -750,6 +820,13 @@ impl KernelRuntimeState {
                         .await;
                     state.notify_messages_changed();
                     match sent {
+                        Ok((message, _))
+                            if message.state == crate::local::SmsDeliveryState::Uncertain =>
+                        {
+                            SmsSendOutcome::Uncertain(message.error_message.unwrap_or_else(|| {
+                                crate::messages::UNCERTAIN_SMS_MESSAGE.to_string()
+                            }))
+                        }
                         Ok(_) => SmsSendOutcome::Sent,
                         Err(error) => {
                             let code =
@@ -796,6 +873,10 @@ impl KernelRuntimeState {
             SmsSendOutcome::Sent => (
                 "sent",
                 format!("The person tapped Send on card {card_id}: your text was sent."),
+            ),
+            SmsSendOutcome::Uncertain(note) => (
+                "uncertain",
+                format!("The person tapped Send on card {card_id}. {note}"),
             ),
             SmsSendOutcome::Cancelled => (
                 "cancelled",
@@ -867,6 +948,7 @@ impl KernelRuntimeState {
 /// How a send-preview card ended, as the agent that asked is told.
 enum SmsSendOutcome {
     Sent,
+    Uncertain(String),
     Cancelled,
     Closed,
     Failed(String),

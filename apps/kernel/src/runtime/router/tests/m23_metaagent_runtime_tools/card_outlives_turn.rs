@@ -112,6 +112,7 @@ async fn person_answers(
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         },
     );
     let command = KernelCommand::from_local_request_with_caller(

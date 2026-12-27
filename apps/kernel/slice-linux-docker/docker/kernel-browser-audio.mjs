@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1347: per-tab remote browser audio hub (Opus frames captured via the
 // kernel's pinned tab-groups component extension, ref-counted per target).
 import { randomUUID } from "node:crypto";
@@ -43,15 +45,16 @@ function validAudioFrame(event) {
 }
 
 export class BrowserAudioHub {
-  constructor({ startCapture, stopCapture, idleTimeoutMs = AUDIO_SUBSCRIPTION_IDLE_MS, now = () => Date.now() } = {}) {
+  constructor({ startCapture, stopCapture, setCaptureSpeaker = null, idleTimeoutMs = AUDIO_SUBSCRIPTION_IDLE_MS, now = () => Date.now() } = {}) {
     this.startCapture = startCapture;
     this.stopCapture = stopCapture;
+    this.setCaptureSpeaker = typeof setCaptureSpeaker === "function" ? setCaptureSpeaker : null;
     this.idleTimeoutMs = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0
       ? Number(idleTimeoutMs)
       : AUDIO_SUBSCRIPTION_IDLE_MS;
     this.now = typeof now === "function" ? now : () => Date.now();
     this.subscriptions = new Map(); // subscription_id -> entry
-    this.byTarget = new Map(); // target_id -> { ids: Set<string>, starting: Promise|null, meta: object|null }
+    this.byTarget = new Map(); // target_id -> { ids: Set<string>, starting: Promise|null, started: boolean, speaker: boolean, appliedSpeaker: boolean|null, meta: object|null }
   }
 
   get size() {
@@ -78,10 +81,20 @@ export class BrowserAudioHub {
     }
 
     const subscription_id = `host-audio-${randomUUID()}`;
+    const wantSpeaker = speaker !== false;
     let group = this.byTarget.get(target_id);
     const createdGroup = !group;
     if (!group) {
-      group = { ids: new Set(), starting: null, started: false, meta: null };
+      group = {
+        ids: new Set(),
+        starting: null,
+        started: false,
+        speaker: wantSpeaker,
+        startedSpeaker: wantSpeaker,
+        appliedSpeaker: null,
+        syncingSpeaker: null,
+        meta: null,
+      };
       this.byTarget.set(target_id, group);
     }
 
@@ -103,7 +116,8 @@ export class BrowserAudioHub {
 
     try {
       if (createdGroup) {
-        group.starting = Promise.resolve().then(() => this.startCapture(target_id, { speaker }));
+        const startedSpeaker = group.startedSpeaker;
+        group.starting = Promise.resolve().then(() => this.startCapture(target_id, { speaker: startedSpeaker }));
       }
       const starting = group.starting;
       let meta = group.meta;
@@ -111,6 +125,7 @@ export class BrowserAudioHub {
         try {
           meta = await starting;
           group.started = true;
+          if (group.appliedSpeaker === null) group.appliedSpeaker = group.startedSpeaker;
         } finally {
           if (group.starting === starting) group.starting = null;
         }
@@ -118,6 +133,9 @@ export class BrowserAudioHub {
       // Guard against retirement/unsubscribe while startCapture was awaiting.
       if (!this.subscriptions.has(subscription_id) || entry.ended) {
         throw new UserDomainRefusal("stale_reference", "audio_subscription_closed");
+      }
+      if (group.started && group.appliedSpeaker !== group.speaker) {
+        await this.syncSpeaker(target_id, group).catch(() => {});
       }
       group.meta = meta && typeof meta === "object" ? meta : {
         codec: AUDIO_CODEC,
@@ -149,6 +167,40 @@ export class BrowserAudioHub {
       }
       throw error;
     }
+  }
+
+  async syncSpeaker(target_id, group) {
+    if (group.syncingSpeaker) return group.syncingSpeaker;
+    const run = (async () => {
+      while (this.byTarget.get(target_id) === group && group.ids.size > 0 && group.started) {
+        const desired = group.speaker;
+        if (group.appliedSpeaker === desired) break;
+        if (this.setCaptureSpeaker) {
+          await Promise.resolve(this.setCaptureSpeaker(target_id, desired));
+        }
+        if (this.byTarget.get(target_id) !== group) break;
+        group.appliedSpeaker = desired;
+      }
+    })().finally(() => {
+      if (group.syncingSpeaker === run) group.syncingSpeaker = null;
+    });
+    group.syncingSpeaker = run;
+    return run;
+  }
+
+  /** Row 2272: switch host loudspeaker playback on/off for an active capture without interrupting remote Opus frames. */
+  async setSpeaker(target_id, speaker) {
+    if (typeof target_id !== "string" || !target_id) return false;
+    const group = this.byTarget.get(target_id);
+    if (!group || group.ids.size === 0) return false;
+    group.speaker = speaker !== false;
+    if (group.starting) {
+      try { await group.starting; } catch { return false; }
+      if (this.byTarget.get(target_id) !== group || group.ids.size === 0) return false;
+    }
+    if (!group.started) return false;
+    await this.syncSpeaker(target_id, group);
+    return this.byTarget.get(target_id) === group && group.ids.size > 0;
   }
 
   onCaptureEvent(event) {

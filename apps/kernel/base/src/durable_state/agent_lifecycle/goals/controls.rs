@@ -65,14 +65,26 @@ pub fn control(
             let objective = value
                 .filter(|v| !v.trim().is_empty() && v.len() <= RESULT_LIMIT)
                 .ok_or_else(|| error("goal edit requires a bounded objective"))?;
+            let running = matches!(t.state, ExecutionState::Working | ExecutionState::Waiting)
+                && !t.goal.as_ref().unwrap().paused;
             let g = t.goal.as_mut().unwrap();
             g.objective = crate::secret_redaction::redact_secrets(&objective).into_owned();
             g.objective_revision += 1;
-            g.paused = true;
-            blocked(
-                &mut t,
-                "Owner edited objective; explicitly resume this revision",
-            );
+            if running {
+                t.state = ExecutionState::Working;
+                t.owner_action = None;
+                t.last_progress_at_ms = now;
+                continue_work(
+                    &mut t,
+                    "Owner edited objective; continuing with the updated objective",
+                );
+            } else {
+                t.blocked_revision = t.revision + 1;
+                t.pending_prompt_id = None;
+                if let Some(g) = &mut t.goal {
+                    g.next_check_in_ms = None;
+                }
+            }
         }
         _ => return Err(error("unknown goal control")),
     }

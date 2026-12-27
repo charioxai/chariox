@@ -44,6 +44,14 @@ pub struct KernelBrowserHost {
 /// and no active browser/desktop viewer.
 pub const IDLE_BROWSER_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[derive(Default, Debug)]
+pub struct AudioTabAudience {
+    pub local_watchers: usize,
+    pub remote_watchers: usize,
+    pub applied_speaker: Option<bool>,
+    pub syncing: bool,
+}
+
 #[derive(Default)]
 pub struct HostState {
     pub browsers: BTreeMap<String, Arc<Mutex<BrowserControllerProcessStdioBackend>>>,
@@ -70,6 +78,8 @@ pub struct HostState {
     pub last_activity: BTreeMap<String, std::time::Instant>,
     /// Active browser/mirror display subscriptions per user: subscription_id -> (actor_id, expiry).
     pub display_subscriptions: BTreeMap<String, BTreeMap<String, (String, std::time::Instant)>>,
+    /// Row 2272: local vs remote `browser_audio` audience per `(user, tab_id, generation)`.
+    pub audio_audience: BTreeMap<(String, String, u64), AudioTabAudience>,
     pub idle_reap_in_flight: bool,
 }
 impl HostState {
@@ -794,6 +804,7 @@ impl KernelBrowserHost {
                             | "mirror_next"
                             | "mirror_close"
                             | "audio_subscribe"
+                            | "audio_set_speaker"
                             | "audio_next"
                             | "audio_unsubscribe"
                     )
@@ -1137,7 +1148,13 @@ impl KernelBrowserHost {
         let mirror_credit = method == "host.browser"
             && matches!(
                 params["op"].as_str(),
-                Some("mirror_next" | "audio_subscribe" | "audio_next" | "audio_unsubscribe")
+                Some(
+                    "mirror_next"
+                        | "audio_subscribe"
+                        | "audio_set_speaker"
+                        | "audio_next"
+                        | "audio_unsubscribe"
+                )
             );
         // MP-08/MP-10/MP-11: native admission may wait for its first frame.
         // Keep the same response/cancellation identity while input resolves
@@ -1469,18 +1486,22 @@ impl KernelBrowserHost {
         })?;
         Ok(reply["signal"].as_u64())
     }
-    /// Row 1347: subscribe a remote viewer to a tab's Opus audio stream without implicitly starting a stopped browser.
+    /// Row 1347 / Row 2272: subscribe a remote viewer to a tab's Opus audio stream without implicitly
+    /// starting a stopped browser. `speaker` controls whether the host machine also plays the tab
+    /// on its own loudspeakers (true only when a same-computer viewer watches the same tab).
     pub fn audio_subscribe(
         &self,
         user: &str,
         tab_id: &str,
         generation: u64,
+        speaker: bool,
     ) -> Result<Value, String> {
         let browser = self.backend(user)?;
         let params = serde_json::json!({
             "op": "audio_subscribe",
             "tab_id": tab_id,
             "generation": generation,
+            "speaker": speaker,
         });
         let signal = Arc::new(BrowserCancellation::default());
         let pending = {
@@ -1500,6 +1521,220 @@ impl KernelBrowserHost {
                 .into_host_result("host.browser")
                 .map_err(|error| error.to_string())
         })
+    }
+    /// Row 2272: toggle host loudspeaker playback for an active remote audio capture without
+    /// interrupting the remote Opus stream.
+    pub fn audio_set_speaker(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+        speaker: bool,
+    ) -> Result<(), String> {
+        let browser = self.backend(user)?;
+        let params = serde_json::json!({
+            "op": "audio_set_speaker",
+            "tab_id": tab_id,
+            "generation": generation,
+            "speaker": speaker,
+        });
+        let signal = Arc::new(BrowserCancellation::default());
+        let pending = {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if !backend.host_is_live()? {
+                return Ok(());
+            }
+            backend.begin_cancellable_mutation("host.browser", &params, &signal)?
+        };
+        pending.wait(&signal).and_then(|response| {
+            response
+                .into_host_result("host.browser")
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+    }
+    /// Row 2272: record a same-computer `browser_audio` watcher; returns true if an active remote
+    /// capture now needs its host speaker state synced.
+    pub fn register_local_audio_watcher(&self, user: &str, tab_id: &str, generation: u64) -> bool {
+        let Ok(mut state) = self.inner.lock() else {
+            return false;
+        };
+        let entry = state
+            .audio_audience
+            .entry((user.to_owned(), tab_id.to_owned(), generation))
+            .or_default();
+        entry.local_watchers = entry.local_watchers.saturating_add(1);
+        if entry.remote_watchers > 0
+            && entry.applied_speaker.is_some()
+            && entry.applied_speaker != Some(true)
+            && !entry.syncing
+        {
+            entry.syncing = true;
+            return true;
+        }
+        false
+    }
+    /// Row 2272: remove a same-computer `browser_audio` watcher; returns true if an active remote
+    /// capture now needs its host speaker state synced.
+    pub fn unregister_local_audio_watcher(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+    ) -> bool {
+        let Ok(mut state) = self.inner.lock() else {
+            return false;
+        };
+        let key = (user.to_owned(), tab_id.to_owned(), generation);
+        let Some(entry) = state.audio_audience.get_mut(&key) else {
+            return false;
+        };
+        entry.local_watchers = entry.local_watchers.saturating_sub(1);
+        if entry.local_watchers == 0 && entry.remote_watchers == 0 {
+            state.audio_audience.remove(&key);
+            return false;
+        }
+        let desired = entry.local_watchers > 0;
+        if entry.remote_watchers > 0
+            && entry.applied_speaker.is_some()
+            && entry.applied_speaker != Some(desired)
+            && !entry.syncing
+        {
+            entry.syncing = true;
+            return true;
+        }
+        false
+    }
+    /// Row 2272: reserve a remote `browser_audio` watcher slot before `audio_subscribe` and return
+    /// whether host speakers should play initially (true only when a same-computer viewer is open).
+    pub fn begin_remote_audio_watcher(&self, user: &str, tab_id: &str, generation: u64) -> bool {
+        let Ok(mut state) = self.inner.lock() else {
+            return false;
+        };
+        let entry = state
+            .audio_audience
+            .entry((user.to_owned(), tab_id.to_owned(), generation))
+            .or_default();
+        entry.remote_watchers = entry.remote_watchers.saturating_add(1);
+        entry.local_watchers > 0
+    }
+    /// Row 2272: record the host speaker state applied by `audio_subscribe`; returns true if a local
+    /// viewer joined or left while `audio_subscribe` was in flight and a sync is now needed.
+    pub fn finish_remote_audio_subscribe(
+        &self,
+        user: &str,
+        tab_id: &str,
+        generation: u64,
+        initial_speaker: bool,
+    ) -> bool {
+        let Ok(mut state) = self.inner.lock() else {
+            return false;
+        };
+        let key = (user.to_owned(), tab_id.to_owned(), generation);
+        let Some(entry) = state.audio_audience.get_mut(&key) else {
+            return false;
+        };
+        if entry.applied_speaker.is_none() {
+            entry.applied_speaker = Some(initial_speaker);
+        }
+        let desired = entry.local_watchers > 0;
+        if entry.remote_watchers > 0 && entry.applied_speaker != Some(desired) && !entry.syncing {
+            entry.syncing = true;
+            return true;
+        }
+        false
+    }
+    /// Row 2272: release a remote `browser_audio` watcher slot.
+    pub fn unregister_remote_audio_watcher(&self, user: &str, tab_id: &str, generation: u64) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        let key = (user.to_owned(), tab_id.to_owned(), generation);
+        let Some(entry) = state.audio_audience.get_mut(&key) else {
+            return;
+        };
+        entry.remote_watchers = entry.remote_watchers.saturating_sub(1);
+        if entry.remote_watchers == 0 {
+            entry.applied_speaker = None;
+            if entry.local_watchers == 0 && !entry.syncing {
+                state.audio_audience.remove(&key);
+            }
+        }
+    }
+    /// Row 2272: cancel a reserved speaker sync when no async runtime is available to run it.
+    pub fn cancel_audio_speaker_sync(&self, user: &str, tab_id: &str, generation: u64) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        let key = (user.to_owned(), tab_id.to_owned(), generation);
+        if let Some(entry) = state.audio_audience.get_mut(&key) {
+            entry.syncing = false;
+            if entry.local_watchers == 0 && entry.remote_watchers == 0 {
+                state.audio_audience.remove(&key);
+            }
+        }
+    }
+    /// Row 2272: serialize host speaker toggles for `(user, tab_id, generation)` until the browser
+    /// host matches the current local-viewer presence (or no remote watchers remain).
+    pub fn sync_audio_speaker(&self, user: &str, tab_id: &str, generation: u64) {
+        struct SyncGuard<'a> {
+            host: &'a KernelBrowserHost,
+            key: (String, String, u64),
+        }
+        impl Drop for SyncGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut state) = self.host.inner.lock() {
+                    if let Some(entry) = state.audio_audience.get_mut(&self.key) {
+                        entry.syncing = false;
+                        if entry.local_watchers == 0 && entry.remote_watchers == 0 {
+                            state.audio_audience.remove(&self.key);
+                        }
+                    }
+                }
+            }
+        }
+        let key = (user.to_owned(), tab_id.to_owned(), generation);
+        let _guard = SyncGuard {
+            host: self,
+            key: key.clone(),
+        };
+        loop {
+            let desired = {
+                let Ok(state) = self.inner.lock() else {
+                    return;
+                };
+                let Some(entry) = state.audio_audience.get(&key) else {
+                    return;
+                };
+                if entry.remote_watchers == 0 {
+                    return;
+                }
+                let desired = entry.local_watchers > 0;
+                if entry.applied_speaker == Some(desired) {
+                    return;
+                }
+                desired
+            };
+            if self
+                .audio_set_speaker(user, tab_id, generation, desired)
+                .is_err()
+            {
+                return;
+            }
+            let Ok(mut state) = self.inner.lock() else {
+                return;
+            };
+            let Some(entry) = state.audio_audience.get_mut(&key) else {
+                return;
+            };
+            if entry.remote_watchers == 0 {
+                entry.applied_speaker = None;
+                return;
+            }
+            entry.applied_speaker = Some(desired);
+        }
     }
     /// Row 1347: wait for the next batch of encoded Opus audio frames for `subscription_id` without holding
     /// the controller mutex or Vault protection barrier.

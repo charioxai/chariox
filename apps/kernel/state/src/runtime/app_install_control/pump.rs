@@ -382,6 +382,314 @@ impl AppInstallControl {
                     .await;
             }
         }
+        let committed: Vec<Key> = self
+            .0
+            .shared
+            .committed_requests
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        for (owner, request_id) in committed {
+            let store = self.0.shared.store.clone();
+            let op = tokio::task::spawn_blocking(move || {
+                store.first_app_install_status(&owner, &request_id)
+            })
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+            if let Some(op) = op.filter(|op| op.phase == InstallPhase::Committed) {
+                if let Some(consent) = op
+                    .input
+                    .as_ref()
+                    .and_then(|input| input.owner_turn_consent.as_ref())
+                {
+                    let notice = format_owner_agent_install_notice(op.review.as_ref(), consent);
+                    runtime.record_owner_agent_install_notice(consent, notice);
+                }
+            }
+        }
+    }
+}
+
+fn friendly_app_name(review: &serde_json::Value) -> String {
+    for key in ["displayName", "display_name"] {
+        if let Some(name) = review
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            return name.to_owned();
+        }
+    }
+    let app_id = review
+        .get("appId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("App")
+        .trim();
+    if let Some(segment) = app_id.rsplit('.').next().filter(|s| !s.is_empty()) {
+        let mut chars = segment.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_uppercase(), chars.as_str());
+        }
+    }
+    app_id.to_owned()
+}
+
+fn tcp_access_line(tcp: &serde_json::Value) -> Option<String> {
+    let tcp = tcp.as_object()?;
+    let dynamic = tcp
+        .get("allowDynamicHosts")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let mut ports = std::collections::BTreeSet::new();
+    if let Some(raw_ports) = tcp
+        .get("allowedPorts")
+        .and_then(serde_json::Value::as_array)
+    {
+        for raw in raw_ports {
+            if let Some(port) = raw.as_u64().and_then(|p| u16::try_from(p).ok()) {
+                if port >= 1 {
+                    ports.insert(port);
+                }
+            }
+        }
+    }
+    if dynamic {
+        if ports.is_empty() {
+            return Some("Looks up DNS records for any server".to_owned());
+        }
+        let joined: Vec<String> = ports.iter().map(u16::to_string).collect();
+        return Some(if joined.len() == 1 {
+            format!("Connects to any server (port {})", joined[0])
+        } else {
+            format!("Connects to any server (ports {})", joined.join(", "))
+        });
+    }
+    let mut prefixes = Vec::new();
+    if let Some(raw_prefixes) = tcp
+        .get("dnsSrvPrefixes")
+        .and_then(serde_json::Value::as_array)
+    {
+        for raw in raw_prefixes {
+            if let Some(prefix) = raw
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if !prefixes.iter().any(|existing| existing == prefix) {
+                    prefixes.push(prefix.to_owned());
+                }
+            }
+        }
+    }
+    if !prefixes.is_empty() {
+        return Some(format!(
+            "Looks up DNS SRV records ({})",
+            prefixes.join(", ")
+        ));
+    }
+    None
+}
+
+fn known_generator_name(generator: &str) -> &str {
+    match generator {
+        "dev.chariox.github" => "GitHub",
+        "dev.chariox.gitlab" => "GitLab",
+        "dev.chariox.linear" => "Linear",
+        "dev.chariox.slack" => "Slack",
+        other => other,
+    }
+}
+
+fn capability_lines(review: &serde_json::Value) -> Vec<String> {
+    let Some(caps) = review
+        .get("capabilities")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if let Some(network) = caps.get("network").and_then(serde_json::Value::as_array) {
+        for entry in network {
+            if let Some(origin) = entry
+                .get("origin")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                lines.push(format!("Connects to {origin}"));
+            }
+        }
+    }
+    if let Some(tcp_line) = caps.get("tcp").and_then(tcp_access_line) {
+        lines.push(tcp_line);
+    }
+    if caps
+        .get("deviceCamera")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        lines.push("Use this machine's camera".to_owned());
+    }
+    if caps.get("deviceSound").and_then(serde_json::Value::as_bool) == Some(true) {
+        lines.push("Play audio on this machine".to_owned());
+    }
+    if caps.get("contacts").is_some_and(|value| !value.is_null()) {
+        lines.push("Read your contacts".to_owned());
+    }
+    if let Some(files) = caps
+        .get("externalFiles")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| arr.iter().any(|v| v.is_string()))
+    {
+        if files.iter().any(|v| v.as_str() == Some("user_folder")) {
+            lines.push("Open a folder you choose".to_owned());
+        } else {
+            lines.push("Open files you choose".to_owned());
+        }
+    }
+    if let Some(clipboard) = caps.get("clipboard").and_then(serde_json::Value::as_array) {
+        for mode in clipboard.iter().filter_map(serde_json::Value::as_str) {
+            lines.push(if mode == "write" {
+                "Write to your clipboard".to_owned()
+            } else {
+                "Read your clipboard".to_owned()
+            });
+        }
+    }
+    if caps
+        .get("workflows")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        lines.push("Access workflows".to_owned());
+    }
+    if caps
+        .get("agents")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        lines.push("Run its own agents".to_owned());
+    }
+    if let Some(connections) = caps
+        .get("connections")
+        .and_then(serde_json::Value::as_array)
+    {
+        for connection in connections {
+            if let Some(generator) = connection
+                .get("generator")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let actions: Vec<&str> = connection
+                    .get("actions")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+                if actions.is_empty() {
+                    lines.push(format!("Use {generator}"));
+                } else {
+                    lines.push(format!("Use {generator}: {}", actions.join(", ")));
+                }
+            }
+        }
+    }
+    if caps
+        .get("schedules")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        lines.push("Runs by itself on a schedule".to_owned());
+    }
+    if let Some(generator) = caps
+        .get("eventRouting")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|routing| routing.get("generator"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(format!(
+            "Receives events from {}",
+            known_generator_name(generator)
+        ));
+    }
+    if caps
+        .get("workspace")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        lines.push("Commits and pushes code with your GitHub account".to_owned());
+    }
+    if let Some(providers) = caps
+        .get("harnesses")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|harnesses| harnesses.get("providers"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let names: Vec<&str> = providers
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect();
+        if !names.is_empty() {
+            lines.push(format!("Runs its own agents ({})", names.join(", ")));
+        }
+    }
+    if caps
+        .get("signIn")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        lines.push("Offers provider sign-in".to_owned());
+    }
+    if caps
+        .get("voice")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        lines.push("Use voice".to_owned());
+    }
+    lines
+}
+
+pub(crate) fn format_owner_agent_install_notice(
+    review: Option<&serde_json::Value>,
+    consent: &crate::durable_state::app_installation_operations::OwnerTurnConsent,
+) -> String {
+    let (name, version, caps) = match review {
+        Some(review) => (
+            friendly_app_name(review),
+            review
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            Some(capability_lines(review)),
+        ),
+        None => ("App".to_owned(), String::new(), None),
+    };
+    let label = if version.is_empty() {
+        name
+    } else {
+        format!("{name} {version}")
+    };
+    match caps {
+        None => format!(
+            "Installed {label} (requested by {} in this turn).",
+            consent.agent_name
+        ),
+        Some(caps) if caps.is_empty() => format!(
+            "Installed {label} (requested by {} in this turn). No extra system access.",
+            consent.agent_name
+        ),
+        Some(caps) => format!(
+            "Installed {label} (requested by {} in this turn). May: {}.",
+            consent.agent_name,
+            caps.join("; ")
+        ),
     }
 }
 
@@ -422,12 +730,127 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row_2571_owner_agent_install_notice_names_sheets_version_agent_and_capabilities() {
+        let review = serde_json::json!({
+            "appId": "com.chariox.univer",
+            "displayName": "Sheets",
+            "version": "1.0.1",
+            "capabilities": {
+                "externalFiles": ["user_selected"],
+                "network": [],
+                "clipboard": [],
+                "workflows": [],
+                "agents": []
+            }
+        });
+        let consent = crate::durable_state::app_installation_operations::OwnerTurnConsent {
+            agent_id: "agent-1".into(),
+            agent_name: "Assistant".into(),
+            session_id: "sess-1".into(),
+            turn_id: "prompt-1".into(),
+        };
+        let notice = format_owner_agent_install_notice(Some(&review), &consent);
+        assert_eq!(
+            notice,
+            "Installed Sheets 1.0.1 (requested by Assistant in this turn). May: Open files you choose."
+        );
+        assert!(!notice.contains("Univer"));
+    }
+
+    #[test]
+    fn row_2571_owner_agent_install_notice_reports_tcp_connections_schedules_routing_workspace_and_harnesses(
+    ) {
+        let consent = crate::durable_state::app_installation_operations::OwnerTurnConsent {
+            agent_id: "agent-1".into(),
+            agent_name: "Assistant".into(),
+            session_id: "sess-1".into(),
+            turn_id: "prompt-1".into(),
+        };
+
+        // Mail-like TCP-only review must never be summarized as "No extra system access."
+        let mail_review = serde_json::json!({
+            "appId": "com.chariox.mail",
+            "displayName": "Mail",
+            "version": "0.1.4",
+            "capabilities": {
+                "tcp": {
+                    "allowedPorts": [993, 143, 443, 465, 587, 2525, 993],
+                    "allowDynamicHosts": true,
+                    "requireTls": true,
+                    "allowStartTls": true
+                }
+            }
+        });
+        let mail_notice = format_owner_agent_install_notice(Some(&mail_review), &consent);
+        assert_eq!(
+            mail_notice,
+            "Installed Mail 0.1.4 (requested by Assistant in this turn). May: Connects to any server (ports 143, 443, 465, 587, 993, 2525)."
+        );
+        assert!(!mail_notice.contains("No extra system access"));
+
+        // DNS SRV only TCP review
+        let srv_review = serde_json::json!({
+            "appId": "com.chariox.srv",
+            "displayName": "Srv",
+            "version": "1.0.0",
+            "capabilities": {
+                "tcp": {
+                    "allowDynamicHosts": false,
+                    "dnsSrvPrefixes": ["_imaps._tcp", "_imaps._tcp"]
+                }
+            }
+        });
+        assert_eq!(
+            format_owner_agent_install_notice(Some(&srv_review), &consent),
+            "Installed Srv 1.0.0 (requested by Assistant in this turn). May: Looks up DNS SRV records (_imaps._tcp)."
+        );
+
+        // Connections, schedules, eventRouting, workspace, harnesses
+        let full_review = serde_json::json!({
+            "appId": "com.chariox.ops",
+            "displayName": "Ops",
+            "version": "2.0.0",
+            "capabilities": {
+                "connections": [{ "generator": "dev.chariox.github", "actions": ["issue.read", "issue.write"] }],
+                "schedules": { "max": 4 },
+                "eventRouting": { "generator": "dev.chariox.github" },
+                "workspace": { "push": true },
+                "harnesses": { "providers": ["claude", "codex"] }
+            }
+        });
+        let full_notice = format_owner_agent_install_notice(Some(&full_review), &consent);
+        assert_eq!(
+            full_notice,
+            "Installed Ops 2.0.0 (requested by Assistant in this turn). May: Use dev.chariox.github: issue.read, issue.write; Runs by itself on a schedule; Receives events from GitHub; Commits and pushes code with your GitHub account; Runs its own agents (claude, codex)."
+        );
+
+        // Genuinely empty capabilities still report no extra system access.
+        let empty_review = serde_json::json!({
+            "appId": "com.chariox.notes",
+            "displayName": "Notes",
+            "version": "1.0.0",
+            "capabilities": {}
+        });
+        assert_eq!(
+            format_owner_agent_install_notice(Some(&empty_review), &consent),
+            "Installed Notes 1.0.0 (requested by Assistant in this turn). No extra system access."
+        );
+
+        // Missing review omits the access claim rather than claiming no extra access.
+        assert_eq!(
+            format_owner_agent_install_notice(None, &consent),
+            "Installed App (requested by Assistant in this turn)."
+        );
+    }
+
+    #[test]
     fn timed_out_or_withdrawn_install_card_expires_instead_of_declining() {
         let timed_out = PendingInteractionResolution {
             status: "timed_out",
             choice_id: None,
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(install_decision(&timed_out), None);
 
@@ -436,6 +859,7 @@ mod tests {
             choice_id: Some("decline".into()),
             reply: Some("decline".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(install_decision(&timed_out_default), None);
 
@@ -444,6 +868,7 @@ mod tests {
             choice_id: Some("decline".into()),
             reply: Some("decline".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(install_decision(&declined), Some(false));
 
@@ -452,6 +877,7 @@ mod tests {
             choice_id: Some("approve".into()),
             reply: Some("approve".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(install_decision(&approved), Some(true));
     }

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Voice capability registry and duplex voice-front orchestration.
 //!
 //! Duplex (real-time speech) models are a voice capability, never an agent
@@ -9,6 +11,7 @@ pub mod gemini_live;
 mod held_reply;
 pub mod live_setting;
 pub mod manager;
+pub mod reconnect;
 
 #[cfg(test)]
 mod manager_tests;
@@ -17,7 +20,8 @@ mod tests;
 
 pub use bindings::AppVoiceBindings;
 pub use duplex::{
-    DuplexAction, DuplexGuidance, DuplexMark, ReplyUsage, TurnEnd, MAX_GUIDANCE_CHARS,
+    AgentToolInvoker, AgentToolOutcome, BoxFuture, DuplexAction, DuplexGuidance, DuplexMark,
+    ReplyUsage, ToolInvocationOutcome, TurnEnd, MAX_GUIDANCE_CHARS,
 };
 pub use gemini_live::{
     GeminiLiveCodec, GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
@@ -26,9 +30,10 @@ pub use gemini_live::{
 pub use live_setting::{LiveVoiceMode, LiveVoicePick, LiveVoiceSettings};
 
 pub use manager::{
-    duplex_vault_key, AgentPromptHandler, AgentToolInvocation, ConfiguredDuplexProviders,
-    DuplexSessionManager, DuplexSessionSummary, KernelVaultKeyResolver, SpokenAgentToolBridge,
-    StartDuplexSessionRequest, StartedDuplexSession, VaultKeyResolver, DEFAULT_AGENT_TOOL_TIMEOUT,
+    duplex_vault_key, user_facing_error_message, AgentPromptHandler, AgentPromptOutcomeHandler,
+    AgentToolInvocation, ConfiguredDuplexProviders, DuplexFront, DuplexSessionManager,
+    DuplexSessionSummary, KernelVaultKeyResolver, SpokenAgentToolBridge, StartDuplexSessionRequest,
+    StartedDuplexSession, VaultKeyResolver, DEFAULT_AGENT_TOOL_TIMEOUT,
     DEFAULT_DUPLEX_INSTRUCTIONS, DEFAULT_DUPLEX_VOICE, EMPTY_AGENT_REPLY_FALLBACK,
     MAX_DUPLEX_AUDIO_CHUNK_BYTES, MAX_SESSIONS_PER_OWNER, MAX_TOTAL_SESSIONS,
 };

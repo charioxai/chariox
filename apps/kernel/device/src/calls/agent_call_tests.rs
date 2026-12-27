@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::agent_call::{
-    AgentConversation, ConversationEnd, Heard, DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING,
+    AgentConversation, ConversationEnd, Farewell, Heard, DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING,
 };
 use super::voice_fixture::{write_wav, ScriptedVoiceKit, SENTENCE_BYTES};
 use super::*;
@@ -588,6 +588,288 @@ async fn cell_12_a_dropped_call_ends_the_agent_and_the_summary_still_lands() {
     ));
 }
 
+/// Row 2269 on the phone's own voice: a goodbye answers the words the agent has heard; words it has not heard bring the
+/// hang-up back once.
+#[tokio::test]
+async fn row_2269_the_phones_own_voice_hangs_up_only_after_what_the_caller_says() {
+    let phone = Phone::new("calls-agent-goodbye").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    phone.voice.caller_says("And one more thing.");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !phone
+        .service
+        .lines(&call_id, 0)
+        .iter()
+        .any(|line| line.text == "And one more thing.")
+    {
+        assert!(Instant::now() < deadline, "never recognized");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let goodbye = Some("Thank you, goodbye.");
+    let back = phone.service.agent_says_goodbye(&call_id, goodbye).await;
+    assert!(
+        back.as_deref()
+            .is_some_and(|words| words.contains("And one more thing.")),
+        "{back:?}"
+    );
+    assert!(!phone
+        .voice
+        .spoken()
+        .iter()
+        .any(|said| said.contains("goodbye")));
+    assert_eq!(
+        phone.service.agent_says_goodbye(&call_id, goodbye).await,
+        None
+    );
+    phone.until_spoken("Thank you, goodbye.").await;
+
+    let phone = Phone::new("calls-agent-goodbye-heard").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    assert_eq!(
+        phone.service.agent_says_goodbye(&call_id, goodbye).await,
+        None,
+        "the goodbye is the answer to the words the agent has heard"
+    );
+    phone.until_spoken("Thank you, goodbye.").await;
+}
+
+/// The caller talks over the agent's sentence while the goodbye waits behind it: the goodbye does not play over them.
+#[tokio::test]
+async fn row_2269_the_phones_own_voice_drops_a_goodbye_the_caller_comes_before() {
+    let phone = Phone::new("calls-agent-goodbye-behind").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    conversation
+        .speak("They are back tomorrow. Please call again then.", false)
+        .await;
+    let first = {
+        let (service, call_id) = (Arc::clone(&phone.service), call_id.clone());
+        tokio::spawn(async move {
+            service
+                .agent_says_goodbye(&call_id, Some("Thank you, goodbye."))
+                .await
+        })
+    };
+    phone.until_spoken("back tomorrow").await;
+    phone.voice.caller_interrupts("Wait, at what time?", 20);
+    assert_eq!(first.await.unwrap().as_deref(), Some("Wait, at what time?"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let spoken = phone.voice.spoken();
+    assert!(
+        !spoken.iter().any(|said| said.contains("goodbye")),
+        "{spoken:?}"
+    );
+    assert_eq!(conversation.ended(), None);
+}
+
+/// The agent's hang-up is stopped while its goodbye waits behind its sentence, and the caller says nothing: the goodbye is
+/// not said, and the agent's next words are, without waiting for the caller.
+#[tokio::test]
+async fn row_2269_the_phones_own_voice_never_says_the_goodbye_of_a_stopped_hang_up() {
+    let phone = Phone::new("calls-agent-goodbye-stopped").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    conversation
+        .speak("They are back tomorrow. Please call again then.", false)
+        .await;
+    let first = {
+        let (service, call_id) = (Arc::clone(&phone.service), call_id.clone());
+        tokio::spawn(async move {
+            service
+                .agent_says_goodbye(&call_id, Some("Thank you, goodbye."))
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !conversation.farewell_queued() {
+        assert!(Instant::now() < deadline, "the goodbye never began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    conversation
+        .speak("The address is Lindenstrasse 5.", false)
+        .await;
+    phone.until_spoken("Lindenstrasse").await;
+    let spoken = phone.voice.spoken();
+    assert!(
+        !spoken.iter().any(|said| said.contains("goodbye")),
+        "{spoken:?}"
+    );
+    assert!(!conversation.farewell_queued());
+    assert_eq!(conversation.ended(), None);
+}
+
+/// The same when the caller says something first: the agent hears it, and answers.
+#[tokio::test]
+async fn row_2269_after_a_stopped_hang_up_the_agent_still_hears_the_caller_first() {
+    let phone = Phone::new("calls-agent-goodbye-answered").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    conversation
+        .speak("They are back tomorrow. Please call again then.", false)
+        .await;
+    let first = {
+        let (service, call_id) = (Arc::clone(&phone.service), call_id.clone());
+        tokio::spawn(async move {
+            service
+                .agent_says_goodbye(&call_id, Some("Thank you, goodbye."))
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !conversation.farewell_queued() {
+        assert!(Instant::now() < deadline, "the goodbye never began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    phone.until_spoken("call again then").await;
+    phone.voice.caller_says("Where are you?");
+    assert!(matches!(
+        conversation.speak("", true).await.0,
+        Heard::Reply(_) | Heard::Interrupted(_)
+    ));
+    conversation
+        .speak("The address is Lindenstrasse 5.", false)
+        .await;
+    phone.until_spoken("Lindenstrasse").await;
+    let spoken = phone.voice.spoken();
+    assert!(
+        !spoken.iter().any(|said| said.contains("goodbye")),
+        "{spoken:?}"
+    );
+    assert!(!conversation.farewell_queued());
+    assert_eq!(conversation.ended(), None);
+}
+
+/// The same while the agent is muted: none of its words began to play, so its next ones wait for no end.
+#[tokio::test]
+async fn row_2269_after_a_stopped_hang_up_on_a_muted_call_the_agent_can_speak_again() {
+    let phone = Phone::new("calls-agent-goodbye-muted").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    conversation.set_muted(true);
+    conversation.speak("They are back tomorrow.", false).await;
+    let first = {
+        let (service, call_id) = (Arc::clone(&phone.service), call_id.clone());
+        tokio::spawn(async move {
+            service
+                .agent_says_goodbye(&call_id, Some("Thank you, goodbye."))
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !conversation.farewell_queued() {
+        assert!(Instant::now() < deadline, "the goodbye never began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    conversation.set_muted(false);
+    let (_, taken) = conversation
+        .speak("The address is Lindenstrasse 5.", false)
+        .await;
+    assert!(taken > 0, "the words were refused");
+    phone.until_spoken("Lindenstrasse").await;
+    let spoken = phone.voice.spoken();
+    assert!(
+        !spoken.iter().any(|said| said.contains("goodbye")),
+        "{spoken:?}"
+    );
+}
+
+/// Row 2630: cancelling a hang-up that had its own goodbye before the voice has taken the
+/// sentence queued ahead of it drops only the goodbye; the earlier sentence is still spoken.
+#[tokio::test]
+async fn row_2269_cancelled_hang_up_keeps_queued_sentence_before_voice_takes_it() {
+    let phone = Phone::new("calls-agent-goodbye-cancel-keeps-queued").await;
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    // Hold the voice from taking the first sentence until after the hang-up is cancelled.
+    conversation.set_muted(true);
+    conversation
+        .speak("They are back tomorrow. Please call again then.", false)
+        .await;
+    let first = {
+        let (service, call_id) = (Arc::clone(&phone.service), call_id.clone());
+        tokio::spawn(async move {
+            service
+                .agent_says_goodbye(&call_id, Some("Thank you, goodbye."))
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !conversation.farewell_queued() {
+        assert!(Instant::now() < deadline, "the goodbye never began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    conversation.set_muted(false);
+    phone.until_spoken("call again then").await;
+    let spoken = phone.voice.spoken();
+    assert!(
+        !spoken.iter().any(|said| said.contains("goodbye")),
+        "{spoken:?}"
+    );
+    assert!(!conversation.farewell_queued());
+    assert_eq!(conversation.ended(), None);
+}
+
+/// Row 2630: multiple sentences queued ahead of a cancelled hang-up stay in exact order while the
+/// hang-up's own goodbye is removed.
+#[tokio::test]
+async fn row_2269_cancelled_hang_up_keeps_multiple_queued_sentences_in_order() {
+    let conversation = Arc::new(AgentConversation::new(
+        "call-cancel-order".into(),
+        "room-1".into(),
+        "agent-1".into(),
+        "Take a message.".into(),
+        Box::new(|| {}),
+    ));
+    conversation.set_live(true);
+    conversation.speak("First sentence.", false).await;
+    conversation.speak("Second sentence.", false).await;
+    let first = {
+        let conversation = Arc::clone(&conversation);
+        tokio::spawn(async move { conversation.say_goodbye(Some("Thank you, goodbye.")).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !conversation.farewell_queued() {
+        assert!(Instant::now() < deadline, "the goodbye never began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert!(!conversation.farewell_queued());
+    assert_eq!(
+        conversation.take_speech().as_deref(),
+        Some("First sentence.")
+    );
+    assert_eq!(
+        conversation.take_speech().as_deref(),
+        Some("Second sentence.")
+    );
+    assert_eq!(conversation.take_speech(), None);
+}
+
 #[tokio::test]
 async fn one_agent_call_at_a_time_and_no_voice_means_no_answer() {
     let phone = Phone::new("calls-agent-one").await;
@@ -621,11 +903,20 @@ async fn one_agent_call_at_a_time_and_no_voice_means_no_answer() {
         .await
         .err()
         .expect("no call voice");
-    assert!(error.to_string().contains("no call voice"), "{error}");
+    assert!(
+        matches!(&error, DaemonError::RelayTransport { code, .. } if code == "call_no_voice_ready"),
+        "{error}"
+    );
+    assert_eq!(
+        modem.get_call("0", &incoming.id).unwrap().state,
+        ModemCallState::RingingIn,
+        "voice refusal leaves the call ringing for the person"
+    );
+    service.decline(&ringing.call_id, person()).await.unwrap();
     assert_eq!(
         modem.get_call("0", &incoming.id).unwrap().state,
         ModemCallState::Terminated,
-        "the caller does not wait in silence"
+        "the person can still hang up after the agent fails to answer"
     );
 }
 
@@ -749,18 +1040,197 @@ async fn a_broken_voice_ends_the_agents_call() {
         .agent_answers("+491701234567", "Take a message.", None)
         .await;
     phone.caller_starts(&conversation).await;
+
+    let wait_failed_count = |expected: usize| {
+        let tts = phone.voice.tts.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while tts.failed_calls.lock().unwrap().len() < expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {expected} failed TTS attempts, saw {:?}",
+                    tts.failed_calls.lock().unwrap()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+
+    // 1. Transient TTS outage mid-reply: Sentence 1 plays, then TTS breaks before Sentence 2.
+    //    The call stays up across multiple retries, Sentences 2 & 3 are kept in order and spoken
+    //    once voice recovers, and Sentence 1 is never spoken twice.
+    let hold_first = phone.voice.tts.hold("First sentence before outage.");
+    let multi_turn = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move {
+            conversation
+                .speak(
+                    "First sentence before outage. Second sentence kept during outage. Third sentence after recovery.",
+                    true,
+                )
+                .await
+        })
+    };
+    let wait_first_started = Instant::now() + Duration::from_secs(5);
+    while !phone
+        .voice
+        .tts
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s == "First sentence before outage.")
+    {
+        assert!(
+            Instant::now() < wait_first_started,
+            "first sentence did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Break TTS transiently before releasing sentence 1 so sentence 2 fails synthesis.
     phone
         .voice
         .tts
         .broken
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(hold_first);
 
+    // Wait through 3+ failed retry attempts on sentence 2 (proving no arbitrary 3-clip hangup).
+    wait_failed_count(3).await;
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::Active,
+        "transient TTS outage must keep the active call open across retries"
+    );
+
+    // Restore voice: sentence 2 and sentence 3 must be spoken in order without repeating sentence 1.
+    phone
+        .voice
+        .tts
+        .broken
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    phone.until_spoken("Third sentence after recovery.").await;
+    phone.until_quiet(&conversation).await;
+    let spoken = phone.voice.tts.calls.lock().unwrap().clone();
+    let s1_count = spoken
+        .iter()
+        .filter(|s| s.as_str() == "First sentence before outage.")
+        .count();
+    let s2_count = spoken
+        .iter()
+        .filter(|s| s.as_str() == "Second sentence kept during outage.")
+        .count();
+    let s3_count = spoken
+        .iter()
+        .filter(|s| s.as_str() == "Third sentence after recovery.")
+        .count();
+    assert_eq!(s1_count, 1, "sentence 1 must never be repeated: {spoken:?}");
+    assert_eq!(
+        s2_count, 1,
+        "sentence 2 must be kept and spoken once: {spoken:?}"
+    );
+    assert_eq!(
+        s3_count, 1,
+        "sentence 3 must be kept and spoken once: {spoken:?}"
+    );
+    phone.voice.caller_says("Got all three sentences.");
+    assert_eq!(
+        multi_turn.await.unwrap().0,
+        Heard::Reply("Got all three sentences.".into())
+    );
+
+    // 2. A caller who speaks during a transient TTS outage interrupts the waiting sentences and
+    //    their speech still reaches the agent.
+    phone
+        .voice
+        .tts
+        .broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed_before_barge = phone.voice.tts.failed_calls.lock().unwrap().len();
+    let barge_turn = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move {
+            conversation
+                .speak("Waiting sentence that caller interrupts.", true)
+                .await
+        })
+    };
+    wait_failed_count(failed_before_barge + 1).await;
+    phone.voice.caller_says("Hold on, I can hear you now.");
+    assert_eq!(
+        barge_turn.await.unwrap().0,
+        Heard::Interrupted("Hold on, I can hear you now.".into()),
+        "caller speech during transient TTS outage must interrupt and reach the agent"
+    );
+    phone
+        .voice
+        .tts
+        .broken
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 3. An unrecoverable voice error (no voice can come back, retryable=false) ends the call
+    //    immediately with a clear reason.
+    phone
+        .voice
+        .tts
+        .permanent_broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let pcm_before_broken = phone.voice.sink.pcm_bytes().len();
     let (heard, _) = conversation.speak("Can I take a message?", true).await;
-
     assert_eq!(heard, Heard::Ended(ConversationEnd::CallEnded));
+    assert_eq!(
+        phone.voice.sink.pcm_bytes().len(),
+        pcm_before_broken,
+        "no broken audio played before ending the call"
+    );
     phone
         .assert_voice_stopped(&call_id, &modem_call, &conversation)
         .await;
+}
+
+#[tokio::test]
+async fn hangup_works_immediately_while_cascade_voice_is_retrying() {
+    let phone = Phone::new("calls-agent-hangup-during-retry").await;
+    let (call_id, modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+
+    phone
+        .voice
+        .tts
+        .broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let waiting = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("First. Second.", true).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while phone.voice.tts.failed_calls.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "expected retry attempts");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let hangup_at = Instant::now();
+    let ended = phone.service.hangup(&call_id, person()).await.unwrap();
+    assert_eq!(
+        waiting.await.unwrap().0,
+        Heard::Ended(ConversationEnd::CallEnded)
+    );
+    assert!(
+        hangup_at.elapsed() < Duration::from_secs(1),
+        "Hang up during fallback voice retry took {:?}",
+        hangup_at.elapsed()
+    );
+    assert_eq!(
+        ended.state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp
+        }
+    );
+    assert!(phone.service.open_call(&call_id).is_none());
+    assert!(!phone.bridge.is_bridged(&modem_call));
+    assert!(conversation.ended().is_some());
 }
 
 #[tokio::test]
@@ -1452,29 +1922,34 @@ async fn row_1245_cascade_wakes_immediately_on_speak_and_flushes_first_audio_wit
     assert_eq!(timing.replies, 5, "{timing:?}");
     assert_eq!(timing.interrupted, 0, "{timing:?}");
 
-    let stage_p95 = |from: CallVoiceStage, to: CallVoiceStage| {
-        timing
+    // Row 2184: judge the middle value (`p50_ms`) across the 5 staggered turns rather than
+    // `p95_ms` (which for 5 samples is the maximum and flakes on a single busy-host scheduling
+    // stall); clock-free proof of immediate notify wake + flush lives in
+    // `row1037_tests::row_2184_cascade_wakes_and_flushes_first_audio_without_playback_tick`.
+    let stage_p50 = |from: CallVoiceStage, to: CallVoiceStage| {
+        let stage = timing
             .stages
             .iter()
             .find(|stage| stage.from == from && stage.to == to)
-            .and_then(|stage| stage.p95_ms)
-            .unwrap_or(u64::MAX)
+            .unwrap_or_else(|| panic!("missing stage {from:?} -> {to:?}: {timing:?}"));
+        assert_eq!(stage.count, 5, "stage {from:?} -> {to:?}: {timing:?}");
+        stage.p50_ms.unwrap_or(u64::MAX)
     };
-    let model_to_synth = stage_p95(
+    let model_to_synth = stage_p50(
         CallVoiceStage::ModelFirstToken,
         CallVoiceStage::SynthFirstAudio,
     );
-    let synth_to_out = stage_p95(
+    let synth_to_out = stage_p50(
         CallVoiceStage::SynthFirstAudio,
         CallVoiceStage::FirstAudioOut,
     );
     assert!(
         model_to_synth <= 8,
-        "call.speak() must wake TTS without waiting for a 20 ms tick: p95={model_to_synth}ms ({timing:?})"
+        "call.speak() must wake TTS without waiting for a 20 ms tick: p50={model_to_synth}ms ({timing:?})"
     );
     assert!(
         synth_to_out <= 8,
-        "first synthesized cascade audio must flush without waiting for a 20 ms tick: p95={synth_to_out}ms ({timing:?})"
+        "first synthesized cascade audio must flush without waiting for a 20 ms tick: p50={synth_to_out}ms ({timing:?})"
     );
 }
 
@@ -1520,4 +1995,654 @@ async fn row_1981_a_caller_waits_for_the_agent_only_while_no_answer_is_on_its_wa
         !conversation.caller_waits_for_the_agent(),
         "nobody waits for the answer any more"
     );
+}
+
+#[tokio::test]
+async fn row_2265_agent_hang_up_busy_keeps_conversation_open_and_retry_ends_call() {
+    let phone = Phone::new("calls-agent-2265-busy").await;
+    let (call_id, _modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.until_quiet(&conversation).await;
+
+    // Simulate Mute, Speaker, or another in-flight call action holding the call busy.
+    phone
+        .service
+        .begin_action(&call_id, |_| Ok(()))
+        .expect("concurrent call action holds busy");
+
+    let error = phone
+        .service
+        .agent_hang_up(&call_id, Some("Goodbye for now."), "Nobody took the call.")
+        .await
+        .err()
+        .expect("hang-up while another action runs must fail with call_busy");
+    assert!(
+        matches!(
+            &error,
+            DaemonError::RelayTransport {
+                code,
+                retryable: true,
+                ..
+            } if code == "call_busy"
+        ),
+        "expected retryable call_busy, got {error:?}"
+    );
+    assert_eq!(
+        conversation.ended(),
+        None,
+        "a busy hang-up refusal must not prematurely end the conversation"
+    );
+    assert!(
+        phone.service.open_call(&call_id).is_some(),
+        "call is still open while busy action runs"
+    );
+
+    // Concurrent action finishes; retrying hang-up without repeating farewell closes the call.
+    phone.service.finish_action(&call_id, None);
+    let outcome = phone
+        .service
+        .agent_hang_up(&call_id, None, "Nobody took the call.")
+        .await
+        .expect("retry after busy clears must hang up the call");
+    match outcome {
+        AgentHangUp::Ended(snapshot) => {
+            assert!(matches!(snapshot.state, CallState::Ended { .. }));
+            assert_eq!(
+                snapshot.audit.summary.as_deref(),
+                Some("Nobody took the call.")
+            );
+        }
+        AgentHangUp::AlreadyEnded => {
+            panic!("retry must hang up the still-open call, not claim AlreadyEnded")
+        }
+    }
+    assert!(
+        phone.service.open_call(&call_id).is_none(),
+        "call must no longer be open after busy retry"
+    );
+    assert_eq!(
+        phone
+            .voice
+            .spoken()
+            .iter()
+            .filter(|line| line.contains("Goodbye for now."))
+            .count(),
+        1,
+        "farewell must be spoken exactly once"
+    );
+}
+
+#[test]
+fn row_2269_provider_failure_wins_the_race_to_queue_a_farewell() {
+    let conversation = AgentConversation::new(
+        "call-2269-handover".into(),
+        "session-2269".into(),
+        "agent-1".into(),
+        "Take a message.".into(),
+        Box::new(|| {}),
+    );
+    // The provider can fail after say_goodbye checked the call but before it
+    // acquires the speech queue. Only the handover line belongs in the queue.
+    assert!(conversation.agent_failed("The call agent stopped responding."));
+    conversation.queue_farewell(Farewell::Agent("Thanks, goodbye."));
+    assert_eq!(
+        conversation.take_speech_after_caller(false).as_deref(),
+        Some("One moment, please.")
+    );
+    assert_eq!(conversation.take_speech_after_caller(false), None);
+    assert!(!conversation.farewell_queued());
+    assert!(conversation.ended().is_none());
+}
+
+#[tokio::test]
+async fn row_2269_provider_failure_during_say_goodbye_never_queues_farewell() {
+    let phone = Phone::new("calls-agent-2269-failed-during-goodbye").await;
+    let (_call_id, _modem_call, conversation) = phone
+        .agent_answers("+12025550199", "Take a message.", None)
+        .await;
+    phone.until_quiet(&conversation).await;
+
+    // Caller starts speaking so `say_goodbye` enters `caller_goes_on` wait.
+    conversation.hold_caller_turn_for_test();
+    let goodbye_task = {
+        let conversation = Arc::clone(&conversation);
+        tokio::spawn(async move { conversation.say_goodbye(Some("Thanks, goodbye!")).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !conversation.waiting_for_caller_at_hangup() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("hang_up waiting for the caller");
+
+    // Provider fails mid-wait: kernel takes over with "One moment, please." for handover.
+    assert!(conversation.agent_failed("The call agent stopped responding."));
+    assert_eq!(goodbye_task.await.unwrap(), None);
+
+    phone.until_spoken("One moment, please.").await;
+    phone.until_quiet(&conversation).await;
+    let spoken = phone.voice.spoken();
+    assert!(
+        !spoken.iter().any(|line| line.contains("Thanks, goodbye")),
+        "provider failure during say_goodbye must never queue the agent's farewell behind handover: {spoken:?}"
+    );
+    assert!(conversation.has_agent_failed());
+    assert!(
+        conversation.ended().is_none(),
+        "provider failure during say_goodbye must keep the call open for handover"
+    );
+
+    // Case B: provider fails while say_goodbye is already inside its playback wait loop.
+    let phone_b = Phone::new("calls-agent-2269-failed-during-goodbye-wait").await;
+    let (_call_id_b, _modem_call_b, conv_b) = phone_b
+        .agent_answers("+12025550198", "Take a message.", None)
+        .await;
+    phone_b.until_quiet(&conv_b).await;
+    let release = phone_b.voice.tts.hold("See you later.");
+    let goodbye_b = {
+        let conv_b = Arc::clone(&conv_b);
+        tokio::spawn(async move { conv_b.say_goodbye(Some("See you later.")).await })
+    };
+    phone_b.until_spoken("See you later.").await;
+    assert!(conv_b.agent_failed("The call agent stopped responding."));
+    let _ = release.send(());
+    assert_eq!(goodbye_b.await.unwrap(), None);
+    phone_b.until_spoken("One moment, please.").await;
+    assert!(conv_b.has_agent_failed());
+    assert!(
+        conv_b.ended().is_none(),
+        "provider failure during goodbye playback wait must keep the call open for handover"
+    );
+}
+
+#[test]
+fn row2498_sentence_not_said_records_transcript_note_and_delivers_once_to_agent() {
+    let conversation = AgentConversation::new(
+        "call-2498-unsaid".into(),
+        "session-2498".into(),
+        "agent-1".into(),
+        "Answer the call.".into(),
+        Box::new(|| {}),
+    );
+    conversation.sentence_not_said("Timed out first.");
+    conversation.sentence_not_said("   ");
+    conversation.sentence_not_said("Empty second.");
+
+    let unsaid = conversation.take_unsaid_sentences();
+    assert_eq!(
+        unsaid,
+        vec!["Timed out first.".to_string(), "Empty second.".to_string()]
+    );
+    assert!(
+        conversation.take_unsaid_sentences().is_empty(),
+        "unsaid sentences are delivered once per speak result"
+    );
+    let notes: Vec<String> = conversation
+        .live_lines()
+        .into_iter()
+        .filter(|line| line.speaker == crate::local::CallTranscriptSpeaker::Note)
+        .map(|line| line.text)
+        .collect();
+    assert_eq!(
+        notes,
+        vec![
+            "Could not speak sentence: Timed out first.".to_string(),
+            "Could not speak sentence: Empty second.".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn row_2259_hangup_preempts_take_over_and_leaves_no_audio_open() {
+    use super::modem::ModemBackend as _;
+
+    let phone = Phone::new("calls-2259-hangup-take-over").await;
+    let (call_id, modem_call_id, _conversation) = phone
+        .agent_answers("+15550199", "Take a message.", Some("Hello there."))
+        .await;
+    let (entered_rx, release_tx) = phone.bridge.pause_next_hand_over();
+
+    let take_over_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move { service.take_over(&id, person()).await })
+    };
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("take_over should reach bridge.hand_over")
+    })
+    .await
+    .unwrap();
+
+    // Hang up MUST succeed immediately while take_over is still blocked on the slow audio bridge.
+    let started = Instant::now();
+    let ended = tokio::time::timeout(
+        Duration::from_secs(2),
+        phone.service.hangup(&call_id, person()),
+    )
+    .await
+    .expect("hangup must not wait on slow take_over audio")
+    .expect("hangup must preempt take_over instead of returning call_busy");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "hangup took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            ended.state,
+            CallState::Ended {
+                reason: CallEndReason::HungUp,
+                ..
+            }
+        ),
+        "expected HungUp ended state, got {:?}",
+        ended.state
+    );
+    assert_eq!(ended.audit.ended_by, Some(person()));
+    assert!(
+        phone.service.open_call(&call_id).is_none(),
+        "call must no longer be open after hangup"
+    );
+    let modem_calls = phone.modem.list_calls("0").await.unwrap();
+    assert!(
+        modem_calls.iter().all(|c| {
+            c.id != modem_call_id || c.state == super::modem::ModemCallState::Terminated
+        }),
+        "modem call must be terminated immediately: {modem_calls:?}"
+    );
+
+    // Release slow take_over: nothing comes back and no sound path stays open.
+    let _ = release_tx.send(());
+    let take_over_res = take_over_task.await.unwrap();
+    assert!(
+        take_over_res.is_err(),
+        "preempted take_over must fail cleanly after hangup, got {take_over_res:?}"
+    );
+    phone.service.audio_settled().await;
+    assert!(
+        !phone.bridge.is_bridged(&modem_call_id),
+        "no sound path may stay open after preempted take_over settles"
+    );
+    assert!(
+        phone.service.open_call(&call_id).is_none(),
+        "ended call must never come back after preempted take_over settles"
+    );
+}
+
+#[tokio::test]
+async fn row_2259_hangup_preempts_hand_to_agent_during_audio_cut_and_closes_voice() {
+    use super::modem::ModemBackend as _;
+
+    let phone = Phone::new("calls-2259-hangup-hand-to-agent-cut").await;
+    let (ringing, modem_call_id) = phone.ring("+15550198").await;
+    let call_id = ringing.call_id;
+    let answered = phone.service.answer(&call_id, person()).await.unwrap();
+    phone.service.audio_settled().await;
+    assert_eq!(answered.state, CallState::Active);
+
+    let (entered_rx, release_tx) = phone.bridge.pause_next_hand_over();
+    let hand_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move {
+            service
+                .hand_to_agent(
+                    &id,
+                    binding("Handle the call.", Some("I am taking over now.")),
+                    person(),
+                )
+                .await
+        })
+    };
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("hand_to_agent should reach bridge.hand_over audio cut")
+    })
+    .await
+    .unwrap();
+
+    // Hang up MUST succeed immediately while hand_to_agent is blocked in bridge.hand_over.
+    let ended = tokio::time::timeout(
+        Duration::from_secs(2),
+        phone.service.hangup(&call_id, person()),
+    )
+    .await
+    .expect("hangup must not wait on slow hand_to_agent audio cut")
+    .expect("hangup must preempt hand_to_agent instead of returning call_busy");
+    assert!(matches!(
+        ended.state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp,
+            ..
+        }
+    ));
+    assert_eq!(ended.audit.ended_by, Some(person()));
+    let modem_calls = phone.modem.list_calls("0").await.unwrap();
+    assert!(
+        modem_calls.iter().all(|c| {
+            c.id != modem_call_id || c.state == super::modem::ModemCallState::Terminated
+        }),
+        "modem call must be terminated immediately: {modem_calls:?}"
+    );
+
+    // Release slow hand_to_agent: voice must never open, nothing spoken, no bridge left open.
+    let _ = release_tx.send(());
+    let hand_res = hand_task.await.unwrap();
+    assert!(
+        hand_res.is_err(),
+        "preempted hand_to_agent must fail cleanly after hangup"
+    );
+    phone.service.audio_settled().await;
+    assert!(
+        !phone.bridge.is_bridged(&modem_call_id),
+        "no sound path may stay open after preempted hand_to_agent"
+    );
+    assert!(
+        phone.voice.spoken().is_empty(),
+        "preempted hand_to_agent must not open voice or speak: {:?}",
+        phone.voice.spoken()
+    );
+    assert!(phone.service.open_call(&call_id).is_none());
+}
+
+#[tokio::test]
+async fn row_2259_double_hangup_only_ends_call_once() {
+    let phone = Phone::new("calls-2259-double-hangup").await;
+    let (ringing, modem_call_id) = phone.ring("+15550197").await;
+    let call_id = ringing.call_id;
+    let _ = phone.service.answer(&call_id, person()).await.unwrap();
+    phone.service.audio_settled().await;
+
+    let (first, second) = tokio::join!(
+        phone.service.hangup(&call_id, person()),
+        phone.service.hangup(&call_id, person()),
+    );
+    let (ok, err) = match (first, second) {
+        (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => (ok, err),
+        other => panic!("expected exactly one hangup success and one refusal, got {other:?}"),
+    };
+    assert!(matches!(
+        ok.state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp,
+            ..
+        }
+    ));
+    assert_eq!(ok.audit.ended_by, Some(person()));
+    assert!(
+        matches!(err, crate::DaemonError::RelayTransport { ref code, .. } if code == "call_busy" || code == "call_not_found"),
+        "expected call_busy or call_not_found on duplicate hangup, got {err:?}"
+    );
+    phone.service.audio_settled().await;
+    assert!(!phone.bridge.is_bridged(&modem_call_id));
+}
+
+#[tokio::test]
+async fn row_2259_agent_hang_up_farewell_does_not_preempt_take_over() {
+    let phone = Phone::new("calls-2259-agent-hangup-vs-takeover").await;
+    let (call_id, modem_call_id, conversation) = phone
+        .agent_answers("+15550196", "Take a message.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+
+    // Hold the agent's farewell in TTS so agent_hang_up waits in finish_speaking.
+    let farewell = "Goodbye for now.";
+    let release_tts = phone.voice.tts.hold(farewell);
+    let agent_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move {
+            service
+                .agent_hang_up(&id, Some(farewell), "Agent tried to wrap up.")
+                .await
+        })
+    };
+    phone.until_spoken(farewell).await;
+
+    // Pause take_over in bridge.hand_over so take_over holds CallAction::Preemptable across the
+    // moment agent_hang_up wakes from finish_speaking.
+    let (entered_rx, release_hand_over) = phone.bridge.pause_next_hand_over();
+    let take_over_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move { service.take_over(&id, person()).await })
+    };
+
+    // Wait for take_over to mark PersonTookOver, then unblock TTS so join_voice reaches hand_over.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while conversation.ended() != Some(ConversationEnd::PersonTookOver) {
+        assert!(
+            Instant::now() < deadline,
+            "take_over should mark PersonTookOver"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(release_tts);
+
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("take_over should reach bridge.hand_over")
+    })
+    .await
+    .unwrap();
+
+    // Agent's hang-up must fail with call_person_on_call and leave the call alive for the person.
+    let agent_res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+        .await
+        .expect("agent_hang_up should finish promptly once taken over")
+        .unwrap();
+    match agent_res {
+        Err(crate::DaemonError::RelayTransport { ref code, .. })
+            if code == "call_person_on_call" => {}
+        Err(other) => panic!(
+            "expected call_person_on_call when person takes over during farewell, got {other:?}"
+        ),
+        Ok(_) => panic!("agent_hang_up must not succeed when the person took over during farewell"),
+    }
+    assert!(
+        phone.service.open_call(&call_id).is_some(),
+        "call must remain open while take_over is still running"
+    );
+
+    // Release bridge.hand_over: take_over succeeds and the call becomes the person's.
+    let _ = release_hand_over.send(());
+    let taken = take_over_task
+        .await
+        .unwrap()
+        .expect("person take_over must succeed");
+    assert_eq!(taken.state, CallState::Active);
+    assert_eq!(taken.handler, CallHandler::Person);
+    assert_eq!(taken.audio_owner, Some(CallAudioOwner::Phone));
+    assert_eq!(
+        phone.bridge.audio_use(&modem_call_id),
+        Some(CallAudioUse::Person)
+    );
+    let modem_call = phone.modem.get_call("0", &modem_call_id).unwrap();
+    assert_ne!(
+        modem_call.state,
+        super::modem::ModemCallState::Terminated,
+        "modem call must stay active for the person"
+    );
+
+    // Clean up: person can still hang up normally afterwards.
+    phone.service.hangup(&call_id, person()).await.unwrap();
+}
+
+#[tokio::test]
+async fn row_2259_person_hangup_during_agent_farewell_keeps_transcript_and_allows_summary_retry() {
+    let phone = Phone::new("calls-2259-person-hangup-during-farewell").await;
+    let (call_id, _modem_call_id, conversation) = phone
+        .agent_answers("+15550195", "Take a message.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+
+    // Hold the agent's farewell in TTS so agent_hang_up waits in finish_speaking.
+    let farewell = "Thanks for calling, goodbye.";
+    let release_tts = phone.voice.tts.hold(farewell);
+    let agent_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move {
+            service
+                .agent_hang_up(&id, Some(farewell), "Caller left a message.")
+                .await
+        })
+    };
+    phone.until_spoken(farewell).await;
+
+    // Hold the person's hang-up on the modem so end_tracked sets CallEnded on the conversation
+    // while the final ended record has not finished publishing yet.
+    let (entered_rx, release_hangup) = phone.modem.pause_next_hangup();
+    let person_hangup_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move { service.hangup(&id, person()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("person hangup should reach modem hangup_call")
+        .unwrap();
+    drop(release_tts);
+
+    // While person's hang-up is still on the modem, agent_hang_up MUST refuse with call_busy
+    // (retryable) instead of returning AlreadyEnded and dropping the transcript from agent_calls.
+    let first_agent_res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+        .await
+        .expect("agent_hang_up should wake promptly once voice stops")
+        .unwrap();
+    match first_agent_res {
+        Err(crate::DaemonError::RelayTransport {
+            ref code,
+            retryable,
+            ..
+        }) if code == "call_busy" && retryable => {}
+        Err(other) => panic!("expected retryable call_busy during person hangup, got {other:?}"),
+        Ok(_) => panic!(
+            "agent_hang_up must not return AlreadyEnded and drop agent_calls while person hangup is still on the modem"
+        ),
+    }
+    let lines_before_store = phone.service.lines(&call_id, 0);
+    assert!(
+        lines_before_store
+            .iter()
+            .any(|line| line.text.contains(DISCLOSURE_INCOMING)),
+        "transcript lines must stay available for publish_calls while hangup finishes: {lines_before_store:?}"
+    );
+
+    // Release person's hang-up: final ended record finishes with transcript lines still intact.
+    let _ = release_hangup.send(());
+    let ended = person_hangup_task
+        .await
+        .unwrap()
+        .expect("person hangup must succeed");
+    assert!(matches!(
+        ended.state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp
+        }
+    ));
+    assert_eq!(ended.audit.ended_by, Some(person()));
+    let lines_at_publish = phone.service.lines(&call_id, 0);
+    assert!(
+        lines_at_publish
+            .iter()
+            .any(|line| line.text.contains(DISCLOSURE_INCOMING)),
+        "publish_calls must still see full transcript lines after person hangup: {lines_at_publish:?}"
+    );
+
+    // Agent retries after the ended record is stored: returns AlreadyEnded so end_agent_call
+    // attaches the summary to the stored ended call and drops agent_calls.
+    let retry = phone
+        .service
+        .agent_hang_up(&call_id, None, "Caller left a message.")
+        .await
+        .expect("retry after end should succeed with AlreadyEnded");
+    assert!(
+        matches!(retry, AgentHangUp::AlreadyEnded),
+        "expected AlreadyEnded on retry after person hangup"
+    );
+    assert!(phone.service.conversation(&call_id).is_none());
+}
+
+#[tokio::test]
+async fn row_2259_caller_hangup_during_agent_farewell_keeps_transcript_until_stored() {
+    let phone = Phone::new("calls-2259-caller-hangup-during-farewell").await;
+    let (call_id, modem_call_id, conversation) = phone
+        .agent_answers("+15550194", "Take a message.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+
+    // Hold the agent's farewell in TTS so agent_hang_up waits in finish_speaking.
+    let farewell = "Goodbye from the agent.";
+    let release_tts = phone.voice.tts.hold(farewell);
+    let agent_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move {
+            service
+                .agent_hang_up(&id, Some(farewell), "Caller hung up mid-goodbye.")
+                .await
+        })
+    };
+    phone.until_spoken(farewell).await;
+
+    // Caller hangs up on the modem and reconcile marks the call RemoteEnded + stops agent voice,
+    // before publish_calls stores the ended record and transcript lines.
+    phone.modem.remote_hangup("0", &modem_call_id).unwrap();
+    let changed = phone.service.reconcile(12 * 60).await.unwrap();
+    assert!(
+        changed.iter().any(|call| {
+            call.call_id == call_id
+                && matches!(
+                    call.state,
+                    CallState::Ended {
+                        reason: CallEndReason::RemoteEnded
+                    }
+                )
+        }),
+        "reconcile must emit RemoteEnded for caller hangup: {changed:?}"
+    );
+    drop(release_tts);
+
+    // agent_hang_up waking during the store window MUST fail instead of removing agent_calls
+    // before publish_calls reads calls.lines(call_id, 0).
+    let first_agent_res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+        .await
+        .expect("agent_hang_up should wake promptly once caller hangs up")
+        .unwrap();
+    match first_agent_res {
+        Err(crate::DaemonError::RelayTransport { ref code, .. }) if code == "call_not_found" => {}
+        Err(other) => panic!("expected call_not_found after caller hangup, got {other:?}"),
+        Ok(_) => panic!(
+            "agent_hang_up must not return AlreadyEnded and drop agent_calls before publish_calls stores the transcript"
+        ),
+    }
+    let lines_at_publish = phone.service.lines(&call_id, 0);
+    assert!(
+        lines_at_publish
+            .iter()
+            .any(|line| line.text.contains(DISCLOSURE_INCOMING)),
+        "publish_calls must still see full transcript lines after caller hangup: {lines_at_publish:?}"
+    );
+
+    // Once publish_calls has stored the ended call and transcript, the agent's retry attaches the summary.
+    let retry = phone
+        .service
+        .agent_hang_up(&call_id, None, "Caller hung up mid-goodbye.")
+        .await
+        .expect("retry after caller hangup should return AlreadyEnded");
+    assert!(
+        matches!(retry, AgentHangUp::AlreadyEnded),
+        "expected AlreadyEnded on retry after caller hangup"
+    );
+    assert!(phone.service.conversation(&call_id).is_none());
 }

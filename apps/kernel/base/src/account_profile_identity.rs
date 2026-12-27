@@ -92,11 +92,46 @@ impl StoredProviderAccountProfile {
     }
 
     fn name_priority(&self) -> u8 {
+        if crate::account_profile::account_copy::is_generated_copy_label(
+            &self.public.label,
+            &self.public.profile_id,
+        ) {
+            return u8::from(self.public.is_default);
+        }
         match (self.label_source, self.public.is_default) {
-            (Some(ProviderAccountLabelSource::Explicit), true) => 3,
-            (Some(ProviderAccountLabelSource::Explicit), false) => 2,
-            (_, true) => 1,
-            _ => 0,
+            (Some(ProviderAccountLabelSource::Explicit), true) => 4,
+            (Some(ProviderAccountLabelSource::Explicit), false) => 3,
+            (_, true) => 2,
+            _ => 1,
+        }
+    }
+
+    fn matches_account_identity(&self, other: &Self) -> bool {
+        if self.public.owner_user_id != other.public.owner_user_id
+            || self.public.provider != other.public.provider
+        {
+            return false;
+        }
+        if self.public.provider == "claude" {
+            return self.provider_account_id.is_some()
+                && self.provider_account_id == other.provider_account_id;
+        }
+        if self.public.provider == "antigravity" {
+            if let (Some(a), Some(b)) = (
+                self.resolved_antigravity_account_id(),
+                other.resolved_antigravity_account_id(),
+            ) {
+                if a.eq_ignore_ascii_case(&b) {
+                    return true;
+                }
+            }
+        }
+        match (
+            normalized_account_identity(self.public.identity_summary.as_deref()),
+            normalized_account_identity(other.public.identity_summary.as_deref()),
+        ) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
         }
     }
 }
@@ -108,6 +143,28 @@ impl RegistryDocument {
         account_id: &str,
     ) -> Option<&StoredProviderAccountProfile> {
         self.claude_bindings(owner, account_id)
+            .fold(None, |preferred, candidate| match preferred {
+                Some(existing) if existing.name_priority() >= candidate.name_priority() => {
+                    Some(existing)
+                }
+                _ => Some(candidate),
+            })
+    }
+
+    pub fn antigravity_account(
+        &self,
+        owner: &str,
+        account_id: &str,
+    ) -> Option<&StoredProviderAccountProfile> {
+        self.profiles
+            .iter()
+            .filter(|stored| {
+                stored.public.owner_user_id == owner
+                    && stored.public.provider == "antigravity"
+                    && stored
+                        .resolved_antigravity_account_id()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(account_id))
+            })
             .fold(None, |preferred, candidate| match preferred {
                 Some(existing) if existing.name_priority() >= candidate.name_priority() => {
                     Some(existing)
@@ -128,6 +185,68 @@ impl RegistryDocument {
         })
     }
 
+    /// All stored profiles belonging to the same real account as `seed` (connected component over
+    /// provider account IDs and normalized account identities, e.g. email or Antigravity project ID).
+    fn account_group<'a>(
+        &'a self,
+        seed: &'a StoredProviderAccountProfile,
+    ) -> Vec<&'a StoredProviderAccountProfile> {
+        let mut group = vec![seed];
+        loop {
+            let before = group.len();
+            for candidate in &self.profiles {
+                if group
+                    .iter()
+                    .any(|existing| std::ptr::eq(*existing, candidate))
+                {
+                    continue;
+                }
+                if group
+                    .iter()
+                    .any(|member| member.matches_account_identity(candidate))
+                {
+                    group.push(candidate);
+                }
+            }
+            if group.len() == before {
+                break;
+            }
+        }
+        // Preserve registry order so tie-breaking is deterministic regardless of seed.
+        self.profiles
+            .iter()
+            .filter(|stored| group.iter().any(|member| std::ptr::eq(*member, *stored)))
+            .collect()
+    }
+
+    /// The binding a group presents: a usable sign-in beats an unusable one, then the
+    /// better-named binding. The display name is chosen separately by `account_name_holder`.
+    fn group_representative<'a>(
+        group: &[&'a StoredProviderAccountProfile],
+    ) -> Option<&'a StoredProviderAccountProfile> {
+        group
+            .iter()
+            .copied()
+            .fold(None, |preferred, candidate| match preferred {
+                Some(existing) if existing.group_rank() >= candidate.group_rank() => Some(existing),
+                _ => Some(candidate),
+            })
+    }
+
+    fn group_name_holder<'a>(
+        group: &[&'a StoredProviderAccountProfile],
+    ) -> Option<&'a StoredProviderAccountProfile> {
+        group
+            .iter()
+            .copied()
+            .fold(None, |preferred, candidate| match preferred {
+                Some(existing) if existing.name_priority() >= candidate.name_priority() => {
+                    Some(existing)
+                }
+                _ => Some(candidate),
+            })
+    }
+
     /// The binding a group presents: a usable sign-in beats an unusable one, then the
     /// better-named binding. The display name is chosen separately by `claude_account`.
     fn claude_representative(
@@ -146,24 +265,24 @@ impl RegistryDocument {
         &self,
         stored: &StoredProviderAccountProfile,
     ) -> Option<ProviderAccountProfile> {
-        if stored.public.provider != "claude" {
+        let group = self.account_group(stored);
+        if group.len() <= 1 {
             return Some(project_usage_freshness(stored.public.clone()));
         }
-        let Some(account_id) = stored.provider_account_id.as_deref() else {
-            return Some(project_usage_freshness(stored.public.clone()));
-        };
-        let owner = &stored.public.owner_user_id;
-        if !std::ptr::eq(stored, self.claude_representative(owner, account_id)?) {
+        if !std::ptr::eq(stored, Self::group_representative(&group)?) {
             return None;
         }
         let mut public = stored.public.clone();
-        public.label = self.claude_account(owner, account_id)?.public.label.clone();
-        public.is_default = self
-            .claude_bindings(owner, account_id)
-            .any(|binding| binding.public.is_default);
+        public.label = Self::group_name_holder(&group)?.public.label.clone();
+        public.is_default = group.iter().any(|binding| binding.public.is_default);
+        if public.identity_summary.is_none() {
+            public.identity_summary = group
+                .iter()
+                .find_map(|binding| binding.public.identity_summary.clone());
+        }
         // Any binding may be the one agents resume on, so the row shows the newest reading.
-        if let Some(newest) = self
-            .claude_bindings(owner, account_id)
+        if let Some(newest) = group
+            .iter()
             .map(|binding| &binding.public.usage)
             .filter(|usage| usage.observed_at_ms > public.usage.observed_at_ms)
             .max_by_key(|usage| usage.observed_at_ms)
@@ -182,14 +301,11 @@ impl RegistryDocument {
         &'a self,
         stored: &'a StoredProviderAccountProfile,
     ) -> &'a StoredProviderAccountProfile {
-        if stored.public.provider != "claude" {
+        let group = self.account_group(stored);
+        if group.len() <= 1 {
             return stored;
         }
-        stored
-            .provider_account_id
-            .as_deref()
-            .and_then(|id| self.claude_representative(&stored.public.owner_user_id, id))
-            .unwrap_or(stored)
+        Self::group_representative(&group).unwrap_or(stored)
     }
 
     /// The binding whose label is the account's displayed name, so a rename lands where it shows.
@@ -197,14 +313,11 @@ impl RegistryDocument {
         &'a self,
         stored: &'a StoredProviderAccountProfile,
     ) -> &'a StoredProviderAccountProfile {
-        if stored.public.provider != "claude" {
+        let group = self.account_group(stored);
+        if group.len() <= 1 {
             return stored;
         }
-        stored
-            .provider_account_id
-            .as_deref()
-            .and_then(|id| self.claude_account(&stored.public.owner_user_id, id))
-            .unwrap_or(stored)
+        Self::group_name_holder(&group).unwrap_or(stored)
     }
 
     /// The binding to show for a known account, for callers that return one profile.

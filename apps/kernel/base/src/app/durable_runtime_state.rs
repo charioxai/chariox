@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 mod replay;
 pub use replay::check_durable_replay;
 #[cfg(test)]
@@ -275,98 +277,12 @@ impl DaemonApp {
         }
         let options = crate::slice::LocalDockerSliceOptions::from_config(&self.config);
         for transaction in transactions {
-            let slice = self.slices.resolve(&transaction.source_slice_id)?;
-            let recovery = crate::slice::recover_local_docker_snapshot_pause(&slice, &options)
-                .and_then(|()| {
-                    crate::slice::recover_pending_local_docker_slice_backup_restore(
-                        &slice,
-                        &options,
-                        &transaction,
-                    )
-                });
-            let generation = match recovery {
-                Ok(generation) => generation,
-                Err(error) => {
-                    // Keep the durable intent and rollback artifacts. The pending
-                    // transaction blocks this slice's operations, not other Rooms.
-                    let now_ms = crate::session::unix_epoch_ms();
-                    self.slices.set_status(
-                        &slice.id,
-                        crate::slice::SliceStatus::Unhealthy,
-                        now_ms,
-                    )?;
-                    let slice = self.slices.set_operation_diagnostics(
-                        &slice.id,
-                        "slice.backup.restore",
-                        crate::slice::SliceOperationStatus::Failed,
-                        Some(&format!(
-                            "interrupted backup restore rollback is pending; repair the archive or Docker availability, then restart the kernel to retry. Cause: {error}"
-                        )),
-                        now_ms,
-                    )?;
-                    // Durable-store errors remain fatal; only backend recovery
-                    // failures are isolated to their slice.
-                    self.durable_state.append_event(
-                        "slice.updated",
-                        Some(slice.id.clone()),
-                        serde_json::json!({ "slice": &slice }),
-                    )?;
-                    crate::logging::warn_with_fields(
-                        "slice.backup.restore",
-                        "slice rollback remains pending; kernel startup will continue",
-                        serde_json::json!({
-                            "transaction_id": transaction.id,
-                            "slice_id": slice.id,
-                            "error": slice.last_error,
-                        }),
-                    );
-                    continue;
-                }
-            };
-            let state = generation.state.clone();
-            self.durable_state.with_projection_transition_lock(|| {
-                self.slices.resolve_backup_restore_transactionally(
-                    &transaction.id,
-                    &transaction.source_slice_id,
-                    state,
-                    crate::session::unix_epoch_ms(),
-                    crate::slice::SliceBackupRestoreResolution::RolledBack,
-                    Some(
-                        "interrupted backup restore rolled back during kernel startup".to_string(),
-                    ),
-                    |slice, state, acknowledgement| {
-                        self.durable_state
-                            .append_event(
-                                "slice.backup.restore.rolled_back",
-                                Some(transaction.id.clone()),
-                                serde_json::json!({
-                                    "transaction_id": &transaction.id,
-                                    "slice": slice,
-                                    "state": state,
-                                    "acknowledgement": acknowledgement,
-                                }),
-                            )
-                            .map(|_| ())
-                    },
-                )
-            })?;
-            // Startup recovery now references the existing rollback artifacts:
-            // retain them and prior generations rather than deleting live state.
-            // Acknowledgement reconciliation releases an unreferenced rollback.
-            if generation.state.image_ref != transaction.rollback_backup.image_ref
-                || generation.state.home_archive_path
-                    != transaction.rollback_backup.home_archive_path
-            {
-                crate::slice::cleanup_replaced_saved_state_generation(&transaction, &generation);
-            }
-            crate::logging::warn_with_fields(
-                "slice.backup.restore",
-                "rolled back an interrupted slice backup restore during kernel startup",
-                serde_json::json!({
-                    "transaction_id": transaction.id,
-                    "slice_id": transaction.source_slice_id,
-                }),
-            );
+            crate::slice::roll_back_pending_backup_restore(
+                &self.slices,
+                &self.durable_state,
+                &options,
+                &transaction,
+            )?;
         }
         Ok(())
     }
@@ -836,7 +752,36 @@ impl DaemonApp {
             .map(|session| session.id().to_string())
             .collect::<Vec<_>>();
         let mut repaired_session_focus_count = 0usize;
+        let mut reconciled_runtime_state = false;
         for session_id in session_ids {
+            // Live Working status is projected from active turns; clear any stale
+            // stored Working/processing flag restored from disk before focus repair.
+            let focused_agent_id = self
+                .sessions
+                .get_session(&session_id)
+                .ok()
+                .and_then(|session| session.focused_agent_id().map(str::to_string));
+            let mut cleared_working = false;
+            for mut agent in self.agents.get_session_agents(&session_id) {
+                if agent.state() == crate::agent::AgentState::Working || agent.is_processing() {
+                    let next_state = if agent.state() == crate::agent::AgentState::Working {
+                        crate::agent::AgentState::Idle
+                            .with_focus(focused_agent_id.as_deref() == Some(agent.id()))
+                    } else {
+                        agent.state()
+                    };
+                    agent.apply_projected_activity(next_state, false);
+                    self.agents.restore_agent(agent);
+                    cleared_working = true;
+                }
+            }
+            if cleared_working {
+                if let Ok(mut session) = self.sessions.get_session(&session_id) {
+                    session.set_agents(self.agents.get_session_agents(&session_id));
+                    self.update_session_projection(session);
+                }
+                reconciled_runtime_state = true;
+            }
             if self
                 .agents
                 .repair_stale_session_focus(&session_id, &mut self.sessions.write())?
@@ -851,7 +796,6 @@ impl DaemonApp {
         }
 
         let sessions = self.sessions.read().store().list();
-        let mut reconciled_runtime_state = false;
         let settling_runs = self
             .durable_state
             .pending_remote_prompt_settlements()?
@@ -928,6 +872,7 @@ impl DaemonApp {
         if reconciled_runtime_state || repaired_session_focus_count > 0 {
             self.save_durable_state_snapshot()?;
         }
+        self.restore_workflow_workspace_claims_after_restart();
         self.reconcile_restored_slices_after_restart()
     }
 

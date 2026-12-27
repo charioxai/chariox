@@ -247,10 +247,15 @@ impl LocalBrowserDirect {
             .ensure_endpoint()
             .await
             .map_err(|error| error.message)?;
-        let state = Arc::new(local_ui::LocalUiState::new(
+        #[cfg(unix)]
+        let adopted_sessions = crate::hot_reload::take_local_ui_sessions();
+        #[cfg(not(unix))]
+        let adopted_sessions = std::collections::BTreeMap::new();
+        let state = Arc::new(local_ui::LocalUiState::new_with_sessions(
             canonical,
             endpoint.port,
             endpoint.epoch,
+            adopted_sessions,
         ));
         let handle = local_ui::build_handle(self, &state, endpoint_path)?;
         *self.local_ui.lock().expect("local ui state poisoned") = Some(state);
@@ -264,13 +269,15 @@ impl LocalBrowserDirect {
             .clone()
     }
 
-    fn clear_local_ui_if_matching(&self, state_ptr: usize) {
+    fn clear_local_ui_if_matching(&self, state_ptr: usize) -> Option<Arc<local_ui::LocalUiState>> {
         let mut guard = self.local_ui.lock().expect("local ui state poisoned");
         if guard
             .as_ref()
             .is_some_and(|state| Arc::as_ptr(state) as usize == state_ptr)
         {
-            *guard = None;
+            guard.take()
+        } else {
+            None
         }
     }
 

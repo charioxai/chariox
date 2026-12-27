@@ -68,7 +68,8 @@ impl KernelRuntimeOwnedState {
         caller_user_id: Option<&str>,
         owner: &str,
     ) -> bool {
-        caller_user_id.is_some_and(|caller| self.acts_for_owner(session_id, caller, owner))
+        let room_owner = self.session_store.session_owner_user_id(session_id);
+        self.is_decision_owner_in(room_owner.as_deref(), caller_user_id, owner)
     }
 
     /// `is_decision_owner` for a room owner already read; a kernel-wide decision has no room.
@@ -80,6 +81,9 @@ impl KernelRuntimeOwnedState {
     ) -> bool {
         caller_user_id.is_some_and(|caller| {
             caller == owner
+                || (owner == crate::session::DEFAULT_LOCAL_USER_ID
+                    && room_owner == Some(caller)
+                    && self.config_projection.is_the_kernel_owners_login(caller))
                 || room_owner
                     .is_some_and(|room_owner| self.acts_for_owner_in(room_owner, caller, owner))
         })
@@ -258,17 +262,45 @@ impl KernelRuntimeOwnedState {
         connection_class: Option<crate::local::KernelConnectionClass>,
         answerer: Option<&crate::runtime::command::KernelCaller>,
     ) -> Result<crate::local::InteractionOutcome, DaemonError> {
-        self.resolve_runtime_interaction_authorized(
+        self.resolve_attributed_terminal_runtime_interaction_with_files(
             session_id,
             interaction_id,
             choice_id,
             custom_reply,
+            Vec::new(),
+            caller_user_id,
+            passkey_verified,
+            connection_class,
+            answerer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_attributed_terminal_runtime_interaction_with_files(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        choice_id: &str,
+        custom_reply: Option<&str>,
+        delivered_files: Vec<crate::local::InteractionDeliveredFile>,
+        caller_user_id: Option<&str>,
+        passkey_verified: bool,
+        connection_class: Option<crate::local::KernelConnectionClass>,
+        answerer: Option<&crate::runtime::command::KernelCaller>,
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
+        self.resolve_runtime_interaction_routed_with_files(
+            session_id,
+            interaction_id,
+            choice_id,
+            custom_reply,
+            delivered_files,
             caller_user_id,
             passkey_verified,
             None,
             false,
             connection_class == Some(crate::local::KernelConnectionClass::Terminal),
             answerer,
+            None,
         )
     }
 
@@ -361,6 +393,38 @@ impl KernelRuntimeOwnedState {
         interaction_id: &str,
         choice_id: &str,
         custom_reply: Option<&str>,
+        caller_user_id: Option<&str>,
+        passkey_verified: bool,
+        authorizing_terminal: Option<&str>,
+        take_host: bool,
+        terminal_answer: bool,
+        answerer: Option<&crate::runtime::command::KernelCaller>,
+        agent_answer: Option<AgentInteractionAnswer<'_>>,
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
+        self.resolve_runtime_interaction_routed_with_files(
+            session_id,
+            interaction_id,
+            choice_id,
+            custom_reply,
+            Vec::new(),
+            caller_user_id,
+            passkey_verified,
+            authorizing_terminal,
+            take_host,
+            terminal_answer,
+            answerer,
+            agent_answer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_runtime_interaction_routed_with_files(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        choice_id: &str,
+        custom_reply: Option<&str>,
+        delivered_files: Vec<crate::local::InteractionDeliveredFile>,
         caller_user_id: Option<&str>,
         passkey_verified: bool,
         authorizing_terminal: Option<&str>,
@@ -624,8 +688,34 @@ impl KernelRuntimeOwnedState {
         {
             return Err(interaction_error("Enter the Vault passphrase to unlock."));
         }
+        if !delivered_files.is_empty() && interaction.file_request().is_none() {
+            return Err(interaction_error("This card did not ask for files."));
+        }
+        if choice_id == "files"
+            && interaction.file_request().is_some()
+            && delivered_files.is_empty()
+        {
+            return Err(interaction_error(
+                "Choose at least one file to answer this request.",
+            ));
+        }
         let (choice_id, resolved_reply) = if take_host {
             (choice_id, "accept_host_action".to_owned())
+        } else if choice_id == "files" && !delivered_files.is_empty() {
+            let names = delivered_files
+                .iter()
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let noun = if delivered_files.len() == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            (
+                choice_id,
+                format!("Provided {} {noun}: {names}", delivered_files.len()),
+            )
         } else if let Some(choice) = interaction.choice(choice_id) {
             let reply = if let Some(reply) = custom_reply {
                 if interaction
@@ -766,6 +856,7 @@ impl KernelRuntimeOwnedState {
                     choice_id: None,
                     reply: None,
                     withdrawn: true,
+                    files: Vec::new(),
                 });
             }
             drop(_mutation);
@@ -805,6 +896,7 @@ impl KernelRuntimeOwnedState {
                 status: "answered",
                 choice_id: Some(choice_id.into()),
                 reply: Some(resolved_reply.clone()),
+                files: delivered_files.clone(),
                 withdrawn: false,
             },
             caller_user_id,
@@ -902,6 +994,7 @@ impl KernelRuntimeOwnedState {
                 status: "answered",
                 choice_id: Some(choice_id.to_string()),
                 reply: Some(resolved_reply),
+                files: delivered_files,
                 withdrawn: false,
             });
         }
@@ -1273,24 +1366,28 @@ impl Settlement {
                 status: "cancelled",
                 choice_id: None,
                 reply: None,
+                files: Vec::new(),
                 withdrawn: true,
             },
             Self::VaultUnlocked(surface) => super::PendingInteractionResolution {
                 status: "answered",
                 choice_id: Some("unlocked".into()),
                 reply: Some(surface.as_str().into()),
+                files: Vec::new(),
                 withdrawn: false,
             },
             Self::ConditionMet(how) => super::PendingInteractionResolution {
                 status: "answered",
                 choice_id: Some("condition_met".into()),
                 reply: Some(how.clone()),
+                files: Vec::new(),
                 withdrawn: false,
             },
             Self::Unavailable(reason) => super::PendingInteractionResolution {
                 status: "unavailable",
                 choice_id: None,
                 reply: Some(reason.clone()),
+                files: Vec::new(),
                 withdrawn: false,
             },
         }
@@ -1331,6 +1428,7 @@ pub fn timeout_runtime_interaction_resolution(
             status: "timed_out",
             choice_id: None,
             reply: None,
+            files: Vec::new(),
             withdrawn: false,
         };
     }
@@ -1339,6 +1437,7 @@ pub fn timeout_runtime_interaction_resolution(
             status: "timed_out",
             choice_id: None,
             reply: None,
+            files: Vec::new(),
             withdrawn: false,
         };
     };
@@ -1347,6 +1446,7 @@ pub fn timeout_runtime_interaction_resolution(
             status: "timed_out",
             choice_id: None,
             reply: None,
+            files: Vec::new(),
             withdrawn: false,
         };
     };
@@ -1354,6 +1454,7 @@ pub fn timeout_runtime_interaction_resolution(
         status: "timed_out",
         choice_id: Some(choice.id().to_string()),
         reply: Some(choice.reply().to_string()),
+        files: Vec::new(),
         withdrawn: false,
     }
 }
@@ -1530,6 +1631,7 @@ pub mod tests {
             choice_id: Some("deny".to_string()),
             reply: Some("deny".to_string()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(answered.explicit_choice(), Some("deny"));
         assert!(!answered.is_timed_out());
@@ -1539,6 +1641,7 @@ pub mod tests {
             choice_id: Some("deny".to_string()),
             reply: Some("deny".to_string()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(timed_out_with_default.explicit_choice(), None);
         assert!(timed_out_with_default.is_timed_out());
@@ -1548,6 +1651,7 @@ pub mod tests {
             choice_id: Some("deny".to_string()),
             reply: Some("replaced".to_string()),
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(unavailable.explicit_choice(), None);
         assert!(!unavailable.is_timed_out());

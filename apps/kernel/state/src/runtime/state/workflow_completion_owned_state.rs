@@ -79,6 +79,85 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    /// Archives any durably persisted terminal workflow runs whose prompts and post-provider
+    /// settlement have now finished, records one authoritative `workflow_run_updated` per archived
+    /// run before waking subscribers, and publishes the updated hot session projection.
+    pub fn archive_and_publish_terminal_workflow_runs(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::session::WorkflowRun>, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let candidate_ids: Vec<String> = session
+            .workflow_runs()
+            .iter()
+            .filter(|run| run.status().is_terminal() && !run.attention())
+            .map(|run| run.id().to_string())
+            .collect();
+        if candidate_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let host_daemon_id = session.host_daemon_id().to_string();
+        let mut durable_terminal_ids = std::collections::BTreeSet::new();
+        for run_id in candidate_ids {
+            if self
+                .durable_state_store
+                .resolve_workflow_run(&host_daemon_id, session_id, &run_id)?
+                .is_some_and(|run| run.status().is_terminal())
+            {
+                durable_terminal_ids.insert(run_id);
+            }
+        }
+        if durable_terminal_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (archived, hot_session) = {
+            let mut sessions = self.session_store.write();
+            let archived = sessions.archive_terminal_workflow_runs_if(session_id, |run| {
+                durable_terminal_ids.contains(run.id())
+            })?;
+            if archived.is_empty() {
+                return Ok(archived);
+            }
+            let hot_session = sessions.get_session(session_id).ok();
+            (archived, hot_session)
+        };
+        let recipient_attachment_ids = self
+            .attachment_store
+            .list_session_attachment_ids(session_id);
+        for workflow_run in &archived {
+            self.terminal_stream.record_workflow_run_update(
+                session_id,
+                recipient_attachment_ids.clone(),
+                workflow_run.clone(),
+            );
+        }
+        if let Some(hot_session) = hot_session {
+            self.publish_workflow_session_after_activity_capture(hot_session);
+        }
+        Ok(archived)
+    }
+
+    pub fn clear_workflow_run_settling_and_archive(
+        &self,
+        session_id: &str,
+        workflow_run_id: &str,
+    ) -> Result<(), DaemonError> {
+        let has_terminal_run = {
+            let mut sessions = self.session_store.write();
+            sessions.clear_workflow_run_settling(session_id, workflow_run_id)?;
+            sessions.get_session(session_id).is_ok_and(|session| {
+                session
+                    .workflow_runs()
+                    .iter()
+                    .any(|run| run.status().is_terminal() && !run.attention())
+            })
+        };
+        if has_terminal_run {
+            let _ = self.archive_and_publish_terminal_workflow_runs(session_id)?;
+        }
+        Ok(())
+    }
+
     pub fn persist_workflow_runtime_session(
         &self,
         session_id: &str,
@@ -409,7 +488,7 @@ impl KernelRuntimeOwnedState {
                     workflow_run_id,
                     workflow_node_run_id,
                 );
-                self.record_notice(
+                self.record_error_notice(
                     session_id,
                     provider_run_id,
                     self.attachment_store
@@ -458,6 +537,7 @@ impl KernelRuntimeOwnedState {
             self.workflow_record_failure(session_id, workflow_run_id, &failure);
             completion_notices.push((
                 None,
+                crate::history::RuntimeNoticeKind::Status,
                 format!(
                     "Workflow handoff validation warning on edge `{}`: {}",
                     warning.edge_id, warning.message
@@ -494,6 +574,7 @@ impl KernelRuntimeOwnedState {
             );
             completion_notices.push((
                 provider_run_id.map(str::to_string),
+                crate::history::RuntimeNoticeKind::Error,
                 format!(
                     "Workflow run `{workflow_run_id}` failed handoff validation on edge `{}`: {}",
                     failure.edge_id, failure.message
@@ -513,6 +594,7 @@ impl KernelRuntimeOwnedState {
             );
             completion_notices.push((
                 provider_run_id.map(str::to_string),
+                crate::history::RuntimeNoticeKind::Error,
                 format!(
                     "Workflow run `{workflow_run_id}` failed final output validation: {}",
                     failure.message
@@ -532,6 +614,7 @@ impl KernelRuntimeOwnedState {
             );
             completion_notices.push((
                 provider_run_id.map(str::to_string),
+                crate::history::RuntimeNoticeKind::Error,
                 format!(
                     "Workflow run `{workflow_run_id}` failed because the provider produced no structured output."
                 ),
@@ -573,11 +656,12 @@ impl KernelRuntimeOwnedState {
         let notice_recipient_ids = self
             .attachment_store
             .list_session_attachment_ids(session_id);
-        for (notice_provider_run_id, message) in completion_notices {
-            self.record_notice(
+        for (notice_provider_run_id, notice_kind, message) in completion_notices {
+            self.record_notice_with_kind(
                 session_id,
                 notice_provider_run_id.as_deref(),
                 notice_recipient_ids.clone(),
+                notice_kind,
                 message,
             );
         }
@@ -604,7 +688,7 @@ impl KernelRuntimeOwnedState {
                 |_| update.workflow_run.status_notice_suffix(),
                 |run| run.status_notice_suffix(),
             );
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.attachment_store

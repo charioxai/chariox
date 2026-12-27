@@ -216,6 +216,7 @@ impl Fixture {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             },
         ))
         .await

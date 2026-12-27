@@ -314,7 +314,6 @@ response_policies! {
         AppWorker,
         AppAutomations,
         AppAutomation,
-        AppViewOpened,
         AppViewPanelSet,
         AppLogs,
         AppInboxRoutes,

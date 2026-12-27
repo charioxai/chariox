@@ -105,7 +105,7 @@ export interface RoomDecision {
   readonly custom?: RoomInteractionReply
 }
 /** How the user answers a Room interaction: a fixed choice, or the custom choice with its typed reply. */
-export interface RoomAnswer { readonly choiceId: string; readonly reply?: string; readonly passkey?: string }
+export interface RoomAnswer { readonly choiceId: string; readonly reply?: string; readonly passkey?: string; readonly files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[] }
 export interface AgentSettings {
   readonly effort: string
   readonly serviceTier?: string
@@ -199,6 +199,8 @@ export interface RoomInteraction {
   readonly appConfirmation?: AppConfirmation
   /** An App's request for files: the browser's own file chooser answers it. */
   readonly filePick?: { readonly operationId: string; readonly installationId?: string }
+  /** Protocol 1101 (row 2409): an agent's request for one or more files on a Question card. */
+  readonly fileRequest?: { readonly multiple: boolean; readonly accept: readonly string[] }
   /** An App's request for a kernel-local folder grant: rendered from the kernel's own interaction card. */
   readonly folderPick?: { readonly operationId: string; readonly installationId?: string; readonly requestedMode?: "read_only" | "read_write" }
   /** An App's clipboard or link offer: Accept sends the dedicated request and does the action here. */
@@ -481,8 +483,6 @@ function queuedJobWait(state: Record<string, unknown>): string {
 const gigabytes = (bytes: unknown): string => `${Math.max(1, Math.round((Number(bytes) || 0) / 2 ** 30))} GB`
 const ordinal = (n: number): string => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "th" : ({ 1: "st", 2: "nd", 3: "rd" } as Record<number, string>)[n % 10] ?? "th"}`
 
-/** The kernel's deadline for a wait with none (9999-12-31): an open-ended wait. */
-const OPEN_ENDED_MS = Date.UTC(9999, 0, 1)
 const ROOM_ENDED_OR_AGENT_REMOVED_REASON = "Room ended or agent removed"
 
 function agentBanners(session: Record<string, unknown>, agent: Record<string, unknown>, activity: Record<string, unknown> | null, prompt: Record<string, unknown> | null, heldFor: string): RoomBanner[] {
@@ -559,14 +559,8 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
       }
     }
   }
-  // A wake the agent armed (a timer, a watched process or terminal) shows while it is armed, a timer with its time left.
-  // A wake its waiting task already shows is that row; there is no client request to cancel a wake, so the row has no delete.
-  const waiting = new Set(tasks.filter(task => task.state === "waiting").map(task => text(task.work_id)))
-  for (const wake of records(session.agent_wakes).filter(wake => wake.agent_id === agent.id && wake.kind !== "timer" && ["scheduled", "starting", "running"].includes(text(wake.state)) && !waiting.has(text(wake.work_id)))) {
-    const due = typeof wake.next_due_ms === "number" && wake.next_due_ms < OPEN_ENDED_MS ? { nextRunAtMs: wake.next_due_ms } : {}
-    const label = wake.kind !== "timer" ? "Waiting" : typeof wake.interval_ms === "number" ? "/wait-every" : "/wait-in"
-    banners.push({ id: `wake:${text(wake.id)}`, label, text: text(wake.label) || text(wake.summary), ...due })
-  }
+  // Row 1256: every armed wait/wake (including detached process/terminal/timer wakes) is projected by the kernel into
+  // liveness.waiting_events and shown once in PinnedWaitRow inside the transcript, never duplicated as a RoomWork stripe.
   const placement = record(agent.remote_execution)
   if (placement && placement.kind !== "local") add("placement", "Execution", text(placement.status) || text(placement.kind))
   return banners
@@ -627,7 +621,14 @@ function readInteractionPresentation(raw: Record<string, unknown>): RoomInteract
   const appConfirmation = isAppConfirmationInteraction(id) ? readAppConfirmation(raw.app_confirmation) : undefined
   const appInstall = appInstallFromWire(raw.app_install)
   const sudoRequest = sudoPresentation(raw.sudo_request)
-  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(appInstall ? { appInstall } : {}), ...(sudoRequest ? { sudoRequest } : {}), ...readAppRequest(raw) }
+  const rawFileRequest = record(raw.file_request)
+  const fileRequest = rawFileRequest
+    ? {
+      multiple: rawFileRequest.multiple === true,
+      accept: Array.isArray(rawFileRequest.accept) ? rawFileRequest.accept.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [],
+    }
+    : undefined
+  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(appInstall ? { appInstall } : {}), ...(sudoRequest ? { sudoRequest } : {}), ...(fileRequest ? { fileRequest } : {}), ...readAppRequest(raw) }
 }
 
 /** The live sudo windows of one Room from the kernel's access-grant list; a malformed entry is left out. */

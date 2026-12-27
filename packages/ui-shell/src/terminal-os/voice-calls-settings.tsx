@@ -5,7 +5,7 @@ import { ActionButton } from "../design-system/ActionButton.js"
 import { NavRowButton } from "../design-system/NavRowButton.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
-import { type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { formatQuietHoursClock, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import {
   CallServiceError,
@@ -242,18 +242,20 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         <span className="settings-kernel-name">Quiet hours</span>
         <small className="nav-row-count">
           {policy.quiet_hours
-            ? `${formatTime(policy.quiet_hours.start_hour, policy.quiet_hours.start_minute)}–${formatTime(policy.quiet_hours.end_hour, policy.quiet_hours.end_minute)}`
+            ? `${formatQuietHoursClock(policy.quiet_hours.start_hour, policy.quiet_hours.start_minute)}–${formatQuietHoursClock(policy.quiet_hours.end_hour, policy.quiet_hours.end_minute)}`
             : "Off"}
         </small>
+        <span data-menu-anchor><Icon name="chevron" className="choice-row-chevron" /></span>
       </NavRowButton>
 
       {policy.quiet_hours ? (
         <form onSubmit={onQuietHoursSubmit} data-calls-quiet-hours-form>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--density-gap)" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", alignItems: "end", gap: "var(--density-gap)" }}>
             <label className="work-editor-field">
-              <span>Quiet hours start (HH:MM)</span>
+              <span>Start</span>
               <input
                 type="time"
+                aria-label="Quiet hours start"
                 value={quietStart}
                 disabled={busy}
                 data-calls-quiet-start
@@ -261,9 +263,10 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
               />
             </label>
             <label className="work-editor-field">
-              <span>Quiet hours end (HH:MM)</span>
+              <span>End</span>
               <input
                 type="time"
+                aria-label="Quiet hours end"
                 value={quietEnd}
                 disabled={busy}
                 data-calls-quiet-end

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::HashSet;
 
 use crate::durable_state::DurableKernelStateStore;
@@ -136,14 +139,26 @@ impl AgentService {
                 operation,
             });
         }
-        // Row 1134: an assistant's Room hosts its thread's one agent, made with the Room, and nothing else.
-        if session.assistant().is_some()
-            && (requests.len() > 1 || !self.get_session_agents(session.id()).is_empty())
-        {
-            return Err(crate::room_exec::error(
-                "assistant_refused",
-                "an assistant has no sub-agent of its own; make it in a Room",
-            ));
+        // A thread has one root. Only its own tree may grow inside its hidden Room.
+        if session.assistant().is_some() {
+            let empty = self.get_session_agents(session.id()).is_empty();
+            let allowed = if empty {
+                requests.len() == 1 && first.parent_agent_id.is_none()
+            } else {
+                requests.iter().all(|request| {
+                    request
+                        .parent_agent_id
+                        .as_ref()
+                        .and_then(|edge| self.store.get(edge.agent_id()))
+                        .is_some_and(|parent| parent.session_id() == session.id())
+                })
+            };
+            if !allowed {
+                return Err(crate::room_exec::error(
+                    "assistant_refused",
+                    "an assistant thread has one root; start a helper with chariox.agents.run",
+                ));
+            }
         }
 
         let mut aliases = self.store.session_aliases(session.id());
@@ -442,9 +457,13 @@ impl AgentService {
         }
     }
 
-    pub fn remove_workflow_runtime_agent(&mut self, agent_id: &str) -> Option<AgentInstance> {
+    pub fn remove_workflow_runtime_agent(
+        &mut self,
+        agent_id: &str,
+        is_processing: bool,
+    ) -> Option<AgentInstance> {
         let agent = self.store.get(agent_id)?;
-        if agent.visible_in_freeform() || agent.is_processing() {
+        if agent.visible_in_freeform() || is_processing {
             return None;
         }
         self.store.remove(agent_id)
@@ -453,6 +472,7 @@ impl AgentService {
     pub fn destroy_workflow_runtime_agent(
         &mut self,
         agent_id: &str,
+        is_processing: bool,
         sessions: &mut SessionService,
     ) -> Result<AgentInstance, DaemonError> {
         let agent = self
@@ -461,7 +481,7 @@ impl AgentService {
             .ok_or_else(|| DaemonError::AgentNotFound {
                 agent_id: agent_id.to_string(),
             })?;
-        if agent.visible_in_freeform() || agent.is_processing() {
+        if agent.visible_in_freeform() || is_processing {
             return Err(DaemonError::LocalTransport {
                 operation: "cleanup workflow runtime instance",
                 message: format!("runtime agent `{agent_id}` remained active"),
@@ -1774,7 +1794,7 @@ mod workflow_copy_alias_tests {
             .expect("runtime copy should focus");
 
         service
-            .destroy_workflow_runtime_agent(copy.id(), &mut sessions)
+            .destroy_workflow_runtime_agent(copy.id(), false, &mut sessions)
             .expect("idle runtime copy should be destroyed");
 
         assert_eq!(
@@ -1932,7 +1952,7 @@ mod workflow_copy_alias_tests {
             .expect("runtime agent should focus for the legacy-state fixture");
 
         service
-            .destroy_workflow_runtime_agent(first_hidden.id(), &mut sessions)
+            .destroy_workflow_runtime_agent(first_hidden.id(), false, &mut sessions)
             .expect("focused runtime copy should be destroyed");
 
         assert_eq!(
@@ -1956,6 +1976,45 @@ mod workflow_copy_alias_tests {
                 .state(),
             AgentState::Focused
         );
+    }
+
+    #[test]
+    fn workflow_runtime_agent_removal_and_destruction_respect_live_processing_flag() {
+        let mut service = AgentService::new();
+        let mut sessions = SessionService::new(&DaemonConfig::for_tests());
+        let session = sessions
+            .create_session(CreateSessionRequest::new("workspace", "worktree"))
+            .expect("session should be created");
+        let source = insert_source(&mut service, session.id(), "reviewer");
+        let copy = service.materialize_workflow_runtime_agent(
+            source,
+            session.id(),
+            "runtime-worktree-active",
+        );
+        assert!(
+            !copy.is_processing(),
+            "local workflow copies keep stored is_processing=false"
+        );
+
+        assert!(
+            service
+                .remove_workflow_runtime_agent(copy.id(), true)
+                .is_none(),
+            "active runtime copy must not be removed during rollback"
+        );
+        let err = service
+            .destroy_workflow_runtime_agent(copy.id(), true, &mut sessions)
+            .expect_err("active runtime copy must not be destroyed");
+        assert!(
+            err.to_string().contains("remained active"),
+            "unexpected error: {err}"
+        );
+        assert!(service.get_agent(copy.id()).is_ok());
+
+        service
+            .destroy_workflow_runtime_agent(copy.id(), false, &mut sessions)
+            .expect("idle runtime copy should be destroyed");
+        assert!(service.get_agent(copy.id()).is_err());
     }
 
     #[test]

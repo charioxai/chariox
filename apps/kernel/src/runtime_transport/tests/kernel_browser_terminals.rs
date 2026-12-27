@@ -286,6 +286,7 @@ async fn mdnotes_two_local_connections_child() {
                 resend: None,
                 flush: None,
                 materialize: None,
+                left: None,
             },
         )
         .await;
@@ -311,6 +312,7 @@ async fn mdnotes_two_local_connections_child() {
                     resend: None,
                     flush: None,
                     materialize: None,
+                    left: None,
                 },
             )
             .await,
@@ -342,6 +344,7 @@ async fn mdnotes_two_local_connections_child() {
                     resend: None,
                     flush: None,
                     materialize: None,
+                    left: None,
                 },
             )
             .await,
@@ -412,6 +415,7 @@ async fn mdnotes_two_local_connections_child() {
                     resend: None,
                     flush: None,
                     materialize: None,
+                    left: None,
                 },
             )
             .await,

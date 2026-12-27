@@ -50,7 +50,7 @@ pub fn on_workflow_prompt_started(
         workflow_run_id,
         workflow_node_run_id,
     )?;
-    app.record_notice(
+    app.record_internal_notice(
         session_id,
         app.sessions()
             .get_session(session_id)?
@@ -156,7 +156,7 @@ pub fn on_workflow_prompt_completed(
                     provider_diagnostic.clone(),
                 ),
             );
-            app.record_notice(
+            app.record_error_notice(
                 session_id,
                 provider_run_id,
                 app.attachments().list_session_attachment_ids(session_id),
@@ -247,7 +247,7 @@ pub fn on_workflow_prompt_completed(
                 failure.message.clone(),
             ),
         );
-        app.record_notice(
+        app.record_error_notice(
             session_id,
             provider_run_id,
             app.attachments().list_session_attachment_ids(session_id),
@@ -269,7 +269,7 @@ pub fn on_workflow_prompt_completed(
                 failure.message.clone(),
             ),
         );
-        app.record_notice(
+        app.record_error_notice(
             session_id,
             provider_run_id,
             app.attachments().list_session_attachment_ids(session_id),
@@ -291,7 +291,7 @@ pub fn on_workflow_prompt_completed(
                 failure.message.clone(),
             ),
         );
-        app.record_notice(
+        app.record_error_notice(
             session_id,
             provider_run_id,
             app.attachments().list_session_attachment_ids(session_id),
@@ -335,10 +335,16 @@ pub fn on_workflow_prompt_completed(
         let _ = retry_blocked_workflow_claims(app);
     }
     let state_suffix = workflow_run.status_notice_suffix();
-    app.record_notice(
+    let run_notice_kind = if workflow_run.status() == WorkflowRunStatus::Failed {
+        crate::history::RuntimeNoticeKind::Error
+    } else {
+        crate::history::RuntimeNoticeKind::Internal
+    };
+    app.record_notice_with_kind(
         session_id,
         None,
         app.attachments().list_session_attachment_ids(session_id),
+        run_notice_kind,
         format!("Workflow run `{}` {state_suffix}.", workflow_run.id()),
     );
     if matches!(
@@ -391,7 +397,7 @@ pub fn on_workflow_provider_failure(
         workflow_node_run_id,
         ran_on,
     )?;
-    app.record_notice(
+    app.record_error_notice(
         session_id,
         provider_run_id,
         app.attachments().list_session_attachment_ids(session_id),
@@ -449,7 +455,7 @@ pub fn on_workflow_prompt_cancelled(
             "workflow node run was stopped before validated completion",
         ),
     );
-    app.record_notice(
+    app.record_internal_notice(
         session_id,
         None,
         app.attachments().list_session_attachment_ids(session_id),
@@ -522,7 +528,7 @@ fn maybe_start_next_queued_workflow_prompt(app: &mut DaemonApp, session_id: &str
             workflow,
             endpoint,
         })) => {
-            app.record_notice(
+            app.record_internal_notice(
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),
@@ -540,7 +546,7 @@ fn maybe_start_next_queued_workflow_prompt(app: &mut DaemonApp, session_id: &str
         )) => {}
         Ok(None) => {}
         Err(error) => {
-            app.record_notice(
+            app.record_error_notice(
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),

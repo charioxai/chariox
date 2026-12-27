@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Real host and cgroup memory-pressure detection for App residency management.
 //!
 //! Apps have no fixed count limit; the kernel only suspends LRU background Apps
@@ -9,10 +12,13 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Host low-memory threshold: under pressure when available memory drops below
 /// `max(15% of total, 512 MiB)` (clamped to 20% on very small hosts < 1 GiB).
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const HOST_MIN_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const SMALL_HOST_BYTES: u64 = 1024 * 1024 * 1024;
 /// Cgroup v2 low-memory threshold: under pressure when headroom drops below
 /// `max(20% of limit, 128 MiB)` (clamped to 20% for tight test/container limits).
+#[cfg(any(target_os = "linux", test))]
 const CGROUP_MIN_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -62,6 +68,7 @@ pub fn is_under_memory_pressure() -> bool {
     platform_under_memory_pressure()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn host_under_pressure(total_bytes: u64, available_bytes: u64) -> bool {
     if total_bytes == 0 {
         return false;
@@ -74,6 +81,7 @@ fn host_under_pressure(total_bytes: u64, available_bytes: u64) -> bool {
     available_bytes < reserve
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn cgroup_under_pressure(limit_bytes: u64, current_bytes: u64) -> bool {
     if limit_bytes == 0 {
         return false;
@@ -88,6 +96,7 @@ fn cgroup_under_pressure(limit_bytes: u64, current_bytes: u64) -> bool {
     headroom < reserve
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn any_cgroup_ancestor_under_pressure(ancestors: &[(u64, u64)]) -> bool {
     ancestors
         .iter()
@@ -202,6 +211,8 @@ fn read_macos_memory() -> Option<(u64, u64)> {
     let mut count = (std::mem::size_of::<libc::vm_statistics64>()
         / std::mem::size_of::<libc::natural_t>())
         as libc::mach_msg_type_number_t;
+    // libc deprecates its binding in favor of mach2; the OS API remains supported.
+    #[allow(deprecated)]
     let host = unsafe { libc::mach_host_self() };
     let kr = unsafe {
         libc::host_statistics64(

@@ -109,3 +109,32 @@ test("ticks made for one agent while its list is read do not go to the next one 
   assert.deepEqual(now(), { phase: "ready", agentId: "a", rows: ["search", "mail"], applied: ["mcp:search"], draft: ["mcp:search"] })
   session.close()
 })
+
+test("row 2114: retry reloads after a refused read and preserves ticks made before the refusal", async () => {
+  const then = machine({ a: ["search"], b: ["mail"] }), { session, now } = await reopened(memory(), then)
+  session.toggle("mcp:mail")
+  await then.once()
+  await then.once(true)
+  assert.equal(now().phase, "failed")
+  assert.ok(session.state.get().reason.length > 0)
+  session.retry()
+  assert.equal(now().phase, "loading")
+  // A second retry while already loading is a no-op and does not start a duplicate read.
+  session.retry()
+  await then.answer()
+  assert.deepEqual(now(), { phase: "ready", agentId: "a", rows: ["search", "mail"], applied: ["mcp:search"], draft: ["mcp:search", "mcp:mail"] })
+  session.close()
+})
+
+test("row 2114: choosing another agent while retry snapshot is in flight supersedes the retry snapshot", async () => {
+  const then = machine({ a: ["search"], b: ["mail"] }), { session, now } = await reopened(memory(), then)
+  await then.once()
+  await then.once(true)
+  assert.equal(now().phase, "failed")
+  session.retry()
+  assert.equal(now().phase, "loading")
+  session.chooseAgent("b")
+  await then.answer()
+  assert.deepEqual(now(), { phase: "ready", agentId: "b", rows: ["search", "mail"], applied: ["mcp:mail"], draft: ["mcp:mail"] })
+  session.close()
+})

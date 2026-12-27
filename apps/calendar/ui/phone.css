@@ -10,17 +10,28 @@
   main > footer {
     grid-row: 5;
   }
-  #status {
+  #statusBar {
     grid-row: 4;
+    padding: 8px 16px;
+  }
+  main:has(#retry:not([hidden])) #statusBar {
+    grid-row: 2 / 5;
+    padding: 24px 16px;
+  }
+  main > header {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  main > header nav {
+    order: 2;
+    flex: 1 0 100%;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
   nav button {
     min-width: 0;
-    padding: 5px 10px;
-  }
-  nav [data-mode='year'],
-  nav [data-mode='day'],
-  nav [data-mode='month'] {
-    display: none;
+    padding: 5px 4px;
+    font-size: 13px;
   }
   .dates {
     padding: 4px 12px;

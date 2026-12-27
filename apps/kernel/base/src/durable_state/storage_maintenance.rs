@@ -159,9 +159,8 @@ fn sql_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// A settled task nothing still points at: no live registration on it or naming it as
-/// source, no armed wake, no held turn end or interrupted block, and no reply turn whose
-/// request is not settled yet. Every lookup goes through an index on the task.
+/// Keep tasks referenced by live work or by conversation history. Each reference
+/// lookup uses an index on the task.
 fn settled_unpinned(task: &str) -> String {
     format!(
         "{task}.state IN ('done', 'cancelled')
@@ -188,16 +187,8 @@ fn settled_unpinned(task: &str) -> String {
          )
          AND NOT EXISTS (SELECT 1 FROM agent_held_turn_ends h WHERE h.task_id = {task}.task_id)
          AND NOT EXISTS (SELECT 1 FROM agent_interrupted_blocks b WHERE b.task_id = {task}.task_id)
-         AND NOT EXISTS (
-             SELECT 1 FROM agent_reply_turns rt
-             JOIN agent_inbox i ON i.sequence = rt.sequence
-             WHERE rt.task_id = {task}.task_id
-               AND NOT EXISTS (
-                   SELECT 1 FROM agent_source_occurrences o
-                   WHERE o.room_id = i.room_id
-                     AND o.source_id = 'agent-event-' || i.agent_id || '-' || i.sequence
-               )
-         )"
+         AND NOT EXISTS (SELECT 1 FROM agent_delegation_messages m WHERE m.task_id = {task}.task_id)
+         AND NOT EXISTS (SELECT 1 FROM agent_reply_turns rt WHERE rt.task_id = {task}.task_id)"
     )
 }
 
@@ -314,7 +305,7 @@ static DELETE_CLOSED_REGISTRATION: LazyLock<String> = LazyLock::new(|| {
 
 const DELETE_TASK_REGISTRATIONS: &str = "DELETE FROM agent_registrations WHERE task_id = ?1";
 /// The other rows a pruned task leaves behind, each found through an index on the task.
-const TASK_ROW_DELETES: [(&str, &str); 7] = [
+const TASK_ROW_DELETES: [(&str, &str); 4] = [
     (
         "durable_state.maintenance.delete_wait_takeovers",
         "DELETE FROM agent_wait_takeovers WHERE task_id = ?1",
@@ -330,19 +321,6 @@ const TASK_ROW_DELETES: [(&str, &str); 7] = [
     (
         "durable_state.maintenance.delete_task_workflows",
         "DELETE FROM agent_task_workflows WHERE task_id = ?1",
-    ),
-    (
-        "durable_state.maintenance.delete_delegation_msgs",
-        "DELETE FROM agent_delegation_messages WHERE task_id = ?1",
-    ),
-    (
-        "durable_state.maintenance.delete_reply_outcomes",
-        "DELETE FROM agent_reply_turn_outcomes
-         WHERE sequence IN (SELECT sequence FROM agent_reply_turns WHERE task_id = ?1)",
-    ),
-    (
-        "durable_state.maintenance.delete_reply_turns",
-        "DELETE FROM agent_reply_turns WHERE task_id = ?1",
     ),
 ];
 
@@ -1270,18 +1248,10 @@ mod tests {
         let outcome = store
             .maintain_storage(now_ms, StorageRetentionPolicy::default())
             .unwrap();
-        assert_eq!(
-            outcome.pruned_tasks, 2,
-            "both settled reply tasks must prune"
-        );
-
+        assert_eq!(outcome.pruned_tasks, 0, "reply turns keep their tasks");
         let remaining = store.agent_tasks(Some("room-1"), Some("agent-1")).unwrap();
-        let ids: Vec<&str> = remaining.iter().map(|t| t.task_id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec!["task-unsettled-seen", "newest-running"],
-            "unsettled reply turn with seen=1 must stay until settled in agent_source_occurrences"
-        );
+        assert_eq!(remaining.len(), 4);
+        assert!(remaining.iter().any(|t| t.task_id == "task-unsettled-seen"));
         let db = Connection::open(store.path()).unwrap();
         let outcome_seqs: Vec<i64> = db
             .prepare("SELECT sequence FROM agent_reply_turn_outcomes ORDER BY sequence")
@@ -1290,11 +1260,15 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(
-            outcome_seqs,
-            vec![11],
-            "pruning a settled reply turn must clean up its agent_reply_turn_outcomes row without touching unsettled rows"
-        );
+        assert_eq!(outcome_seqs, vec![11, 12]);
+        let answer: String = db
+            .query_row(
+                "SELECT public_answer FROM agent_reply_turn_outcomes WHERE sequence=12",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(answer, r#""ok""#);
     }
 
     #[test]
@@ -1619,6 +1593,45 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn maintenance_keeps_delegated_words_beyond_the_task_count_limit() {
+        let temp = TestTempDir::new("storage-maintenance-delegation");
+        let store = DurableKernelStateStore::open(temp.path().join("state.sqlite")).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        let now = SETTLED_TASK_RETENTION_MS + 10_000;
+        for index in 0..=RETAINED_SETTLED_TASKS_PER_AGENT {
+            seed_task(
+                &db,
+                &format!("job-{index}"),
+                "done",
+                now,
+                serde_json::json!([]),
+            );
+        }
+        db.execute(
+            "INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(1,'room-1','agent-1','caller','occ-1',?1)",
+            [serde_json::json!({"kind":"message","payload":{"message":"first words"}}).to_string()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO agent_delegation_messages VALUES(1,'job-0','job-0')",
+            [],
+        )
+        .unwrap();
+        store
+            .maintain_storage(now, StorageRetentionPolicy::default())
+            .unwrap();
+        let words: String = db
+            .query_row(
+                "SELECT json_extract(i.payload,'$.payload.message')
+             FROM agent_delegation_messages m JOIN agent_inbox i USING(sequence)
+             JOIN agent_tasks t ON t.task_id=m.task_id WHERE t.task_id='job-0'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read the first delegated message by its task");
+        assert_eq!(words, "first words");
     }
 
     #[test]

@@ -27,7 +27,8 @@ export const phonePromptStyles = `
     transform: translate3d(0, calc(-1 * (max(env(safe-area-inset-bottom), var(--phone-keyboard-inset, 0px)) + var(--density-radius))), 0);
     transition: none;
   }
-  .terminal-os .shell > .prompt-bar[data-phone-typing="true"][data-inapp-keyboard="true"] {
+  .terminal-os .shell > .prompt-bar[data-phone-typing="true"][data-inapp-keyboard="true"],
+  .terminal-os .shell[data-inapp-keyboard="true"] > .prompt-bar[data-unlocked-talk] {
     transform: translate3d(0, calc(-1 * (var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius))), 0);
     transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1);
   }
@@ -39,7 +40,7 @@ export const phonePromptStyles = `
   .terminal-os .phone-folded-voice { display: inline-flex; align-items: center; gap: var(--density-gap); min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: color-mix(in srgb, var(--accent) 16%, var(--panel)); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); box-shadow: var(--window-shadow); cursor: var(--cursor-pointer); white-space: nowrap; }
   .terminal-os .phone-folded-voice .icon { width: var(--size-20); height: var(--size-20); flex: 0 0 auto; }
   .terminal-os .phone-folded-voice-end { font-weight: 600; }
-  .terminal-os .phone-folded-voice[data-voice-state="connecting"] { animation: voice-talk-pulse calc(var(--desk-slide-duration) * 4) ease-in-out infinite; }
+  .terminal-os .phone-folded-voice[data-voice-state="connecting"], .terminal-os .phone-folded-voice[data-voice-state="reconnecting"] { animation: voice-talk-pulse calc(var(--desk-slide-duration) * 4) ease-in-out infinite; }
   .terminal-os .phone-folded-voice[data-voice-state="thinking"] { background: color-mix(in srgb, var(--accent) 20%, var(--panel)); border-color: var(--accent); animation: voice-talk-pulse calc(var(--desk-slide-duration) * 5) ease-in-out infinite; }
   .terminal-os .phone-folded-voice[data-voice-state="speaking"] { background: var(--accent); color: var(--paper); border-color: var(--accent); }
   .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="muted"] { background: color-mix(in srgb, var(--accent) 16%, var(--panel)); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 44%, transparent); }

@@ -311,3 +311,79 @@ async fn kernel_access_artifact_registry_authorizes_all_local_sources() {
         LocalDaemonResponse::WorkflowCodeArtifact { .. }
     ));
 }
+
+#[tokio::test]
+async fn row_2527_workflow_gate_filters_manual_entries_without_a_module_upload() {
+    use crate::durable_state::workflow_gate::Disposition;
+    let _compiler_case = WORKFLOW_COMPILER_CASES.lock().await;
+    let worktree = crate::test_support::TestWorktree::new("inline-gate-source");
+    let root = crate::test_support::TestWorktree::new("inline-gate-state");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.state.path = Some(root.path().join("state.db").display().to_string());
+    let mut daemon = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut daemon)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let app = Arc::new(Mutex::new(daemon));
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(app, 32);
+    let state = router.runtime_state();
+    let runtime = WorkflowRuntime::new(
+        state.clone(),
+        state.owned.session_projection.clone(),
+        state.owned.agent_runtime_projection.clone(),
+    );
+    for (kind, expected) in [
+        ("schedule", Disposition::Dropped),
+        ("manual", Disposition::Queued),
+    ] {
+        let source = r#"
+          workflow.define({alias: 'only-KIND', gate: {when: {kind: 'KIND'}}})
+          const node = workflow.node({handle: 'n', agent: workflow.newAgent({provider: 'dev-stub', model: 'default'}), instructions: 'Finish.', canCompleteWorkflowRun: true})
+          workflow.endpoint(node, {handle: 'entry', alias: 'start'})
+        "#.replace("KIND", kind);
+        let request =
+            LocalDaemonRequest::ApplyWorkflowCode(crate::local::ApplyWorkflowCodeRequest {
+                session_id: session.id().into(),
+                node_path: "node".into(),
+                source,
+                language: None,
+                provider_rebindings: vec![],
+                agent_rebindings: vec![],
+            });
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "apply-inline-gate",
+            None,
+            None,
+            &request,
+        );
+        runtime
+            .dispatch_workflow_command(command, request)
+            .await
+            .expect("apply a declarative gate without put_module");
+        let (response, _) = state
+            .execute_workflow_invoke_endpoint_request(
+                crate::local::InvokeWorkflowEndpointRequest {
+                    session_id: session.id().into(),
+                    workflow_ref: format!("only-{kind}"),
+                    endpoint_ref: "start".into(),
+                    prompt: Some("review the change".into()),
+                    queue_ref: None,
+                    publication_invocation: None,
+                },
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+            )
+            .await;
+        let LocalDaemonResponse::WorkflowEntryAccepted { entry } = response.unwrap() else {
+            panic!("expected gated admission");
+        };
+        state.owned.pump_workflow_gates();
+        let result = state
+            .owned
+            .durable_state_store
+            .gate_entry(session.owner_user_id(), &entry.entry_id)
+            .unwrap();
+        assert_eq!(result.disposition, expected, "{result:?}");
+    }
+}

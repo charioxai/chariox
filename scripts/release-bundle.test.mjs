@@ -10,7 +10,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs';
-import { SLICE_CONTEXT, SLICE_PROVISIONER, assemble, exportSliceBuildContext, parseArgs, signBundle, verifyBundle } from './release-bundle.mjs';
+import { AGENT_TRIGGER_GATEWAY, AGENT_TRIGGER_GATEWAY_ENTRY, SLICE_CONTEXT, SLICE_PROVISIONER, assemble, exportSliceBuildContext, parseArgs, signBundle, verifyBundle } from './release-bundle.mjs';
+import { assertRoomInKernelUpdate, kernelUpdateLimits } from './release-limits.mjs';
 import { writeSliceImageFixture } from './lib/slice-image-fixture.mjs';
 import { SLICE_DOCKERFILE, sliceContextRevision } from './slice-build-context.mjs';
 
@@ -47,11 +48,14 @@ async function bundleInputs(root, target) {
   await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'), '#!/bin/sh\n', 0o755);
   await put(join(sliceBuildContext, SLICE_DOCKERFILE), 'FROM scratch\nCOPY deploy/runtime-release/provider-versions.env /pins/\n');
   await put(join(sliceBuildContext, 'deploy/runtime-release/provider-versions.env'), '# public version pins\n');
+  const agentTriggerGateway = join(root, 'agent-trigger-gateway');
+  await put(join(agentTriggerGateway, AGENT_TRIGGER_GATEWAY_ENTRY), 'export {};\n');
+  await put(join(agentTriggerGateway, 'agent-trigger-assets/viewer.js'), 'export {};\n');
   const releaseKey = generateKeyPairSync('ed25519').privateKey;
   const releaseKeyPath = join(root, 'bundle-release.pem');
   await put(releaseKeyPath, releaseKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);
   const sliceImage = await writeSliceImageFixture(join(root, 'slice-image'), sliceBuildContext, target === 'linux-x64' ? 'amd64' : 'arm64');
-  return { executables, sourceRoot: source, sliceBuildContext, sliceImage, releaseKeyPath, releasePublic: keyHex(releaseKey) };
+  return { executables, sourceRoot: source, sliceBuildContext, sliceImage, agentTriggerGateway, releaseKeyPath, releasePublic: keyHex(releaseKey) };
 }
 
 async function fixture(context, { target = 'linux-x64', runtimeCommit = commit } = {}) {
@@ -60,7 +64,7 @@ async function fixture(context, { target = 'linux-x64', runtimeCommit = commit }
   const inputs = await bundleInputs(root, target);
   const options = {
     platform: target, version: '0.2.0', sourceCommit: commit, executables: inputs.executables, sliceBuildContext: inputs.sliceBuildContext,
-    sliceImage: inputs.sliceImage, releaseBase: 'https://github.com/charioxai/chariox/releases/download', sourceRoot: inputs.sourceRoot, output: join(root, 'out', `chariox-0.2.0-${target}`),
+    sliceImage: inputs.sliceImage, agentTriggerGateway: inputs.agentTriggerGateway, releaseBase: 'https://github.com/charioxai/chariox/releases/download', sourceRoot: inputs.sourceRoot, output: join(root, 'out', `chariox-0.2.0-${target}`),
   };
   return { root, options, releaseKeyPath: inputs.releaseKeyPath, releasePublic: inputs.releasePublic };
 }
@@ -79,6 +83,7 @@ test('a bundle names the slice image of its release and refuses one it cannot us
   assert.equal(named.runtimeSourceRevision, await sliceContextRevision(options.sliceBuildContext));
   const refused = (change, pattern) => assert.rejects(assemble({ ...options, output: join(root, 'refused'), ...change }), pattern);
   await refused({ sliceImage: undefined }, /--slice-image is required/);
+  await refused({ agentTriggerGateway: undefined }, /--agent-trigger-gateway is required/);
   await refused({ releaseBase: 'http://example.test/download' }, /--release-base must be the HTTPS URL/);
   await refused({ sliceImage: await writeSliceImageFixture(join(root, 'amd64'), options.sliceBuildContext, 'amd64') }, /is a amd64 image, this bundle needs arm64/);
   await writeFile(join(options.sliceBuildContext, 'apps/kernel/added.rs'), 'later source\n');
@@ -96,6 +101,8 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.equal(manifest.runtime, undefined);
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-wasm-worker'));
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-node-worker'));
+  assert.ok(manifest.files.some(file => file.path === `${AGENT_TRIGGER_GATEWAY}/${AGENT_TRIGGER_GATEWAY_ENTRY}`));
+  assert.ok(manifest.files.some(file => file.path === `${AGENT_TRIGGER_GATEWAY}/agent-trigger-assets/viewer.js`));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavcodec.so.61'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavutil.so.59'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libva.so.2'));
@@ -116,6 +123,8 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.equal(mode('lib/chariox/display-codecs/COPYING.VAAPI-MIT'), '0644');
   assert.equal(mode('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'), '0644');
   assert.equal(mode('bin/chariox-app-node-worker'), '0555');
+  assert.equal(mode(`${AGENT_TRIGGER_GATEWAY}/${AGENT_TRIGGER_GATEWAY_ENTRY}`), '0644');
+  assert.equal(mode(`${AGENT_TRIGGER_GATEWAY}/agent-trigger-assets/viewer.js`), '0644');
   assert.deepEqual(['bin/chariox', 'install.sh', 'LICENSE', 'THIRD_PARTY_LICENSES.md',
     'share/chariox/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'].map(mode),
     ['0755', '0755', '0644', '0644', '0755']);
@@ -266,11 +275,13 @@ test('the bundle and install.sh put the slice build context where a release kern
   // A release kernel never uses its build checkout: it looks beside its real bin/, then system-wide
   // (installed_slice_script, covered by the kernel's own tests).
   const kernel = await readFile(join(repository, 'apps/kernel/base/src/slice/local_docker.rs'), 'utf8');
-  const constant = name => kernel.match(new RegExp(`const ${name}: &str =\\s*"([^"]+)";`))?.[1];
-  assert.equal(constant('RELEASE_SLICE_BUILD_CONTEXT'), SLICE_CONTEXT);
-  assert.equal(constant('SLICE_DOCKER_PROVISIONER'), SLICE_PROVISIONER);
+  const layout = await readFile(join(repository, 'apps/kernel/base/src/release_layout.rs'), 'utf8');
+  const constant = (text, name) => text.match(new RegExp(`const ${name}: &str =\\s*"([^"]+)";`))?.[1];
+  assert.equal(constant(layout, 'RELEASE_BUNDLE_SLICE_BUILD_CONTEXT'), SLICE_CONTEXT);
+  assert.equal(constant(kernel, 'SLICE_DOCKER_PROVISIONER'), SLICE_PROVISIONER);
+  assert.match(kernel, /const SYSTEM_SLICE_BUILD_CONTEXT: &str = crate::release_layout::SYSTEM_SLICE_BUILD_CONTEXT;/);
   const installer = await readFile(join(repository, 'deploy/release-bundle/install.sh'), 'utf8');
-  assert.equal(installer.match(/^context=(\S+)$/m)?.[1], constant('SYSTEM_SLICE_BUILD_CONTEXT'));
+  assert.equal(installer.match(/^context=(\S+)$/m)?.[1], constant(layout, 'SYSTEM_SLICE_BUILD_CONTEXT'));
 });
 
 // install.sh checks the bundle with python3 and OpenSSL 3 (Ed25519 raw verification), as on a Linux host.
@@ -384,6 +395,8 @@ test('release-bundle workflow isolates package installs and esbuild from release
   assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/mail-bundle"/);
   assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/camera-bundle"/);
   assert.equal((workflow.match(/pack-builtin-camera\.mjs --bundle-only/g) || []).length, 3);
+  assert.equal((workflow.match(/build-agent-trigger-gateway\.mjs --output/g) || []).length, 3);
+  assert.equal((workflow.match(/--agent-trigger-gateway "\$RUNNER_TEMP\/agent-trigger-gateway"/g) || []).length, 3);
   assert.equal((workflow.match(/pack-builtin-camera\.mjs \\\n\s+--from-stage/g) || []).length, 3);
   assert.doesNotMatch(workflow, /--ephemeral-dev-key/);
   assert.match(workflow, /platform:\s*linux-arm64/);
@@ -520,4 +533,30 @@ exit 0
   assert.equal((await stat(join(userHome, '.local/lib/chariox/start-kernel.sh'))).mode & 0o777, 0o755);
   assert.ok(await stat(join(userHome, '.config/systemd/user/chariox-kernel.service')));
   assert.ok(await stat(join(userHome, '.local/lib/chariox/display-codecs/libavcodec.so.61')));
+});
+
+test('Row 2306: a bundle with this repository\'s real slice build context has room in the Update button\'s limits', async (context) => {
+  const { root, options } = await fixture(context);
+  options.sliceBuildContext = join(root, 'real-slice-build-context');
+  await exportSliceBuildContext(repository, execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), options.sliceBuildContext);
+  options.sliceImage = await writeSliceImageFixture(join(root, 'real-slice-image'), options.sliceBuildContext);
+  const { files } = await assemble(options);
+  const manifestBytes = (await lstat(join(options.output, 'manifest.json'))).size;
+  assert.ok(files > 5_700 && manifestBytes > 1_400_000, `the shape of a release: ${files} files, ${manifestBytes} bytes of manifest`);
+});
+
+test('Row 2306: a bundle that passes half of an Update button limit is refused and leaves nothing behind', async (context) => {
+  const limits = await kernelUpdateLimits();
+  assert.deepEqual(Object.keys(limits), ['manifestBytes', 'archiveBytes', 'unpackedBytes', 'files']);
+  for (const [key, limit] of Object.entries(limits)) {
+    await assertRoomInKernelUpdate({ [key]: limit / 2 });
+    await assert.rejects(assertRoomInKernelUpdate({ [key]: limit / 2 + 1 }), new RegExp(`${key} ${limit / 2 + 1}, more than half`));
+  }
+  const { options } = await fixture(context);
+  const directory = join(options.sliceBuildContext, 'many');
+  await mkdir(directory);
+  for (let index = 0; index <= limits.files / 2; index += 500)
+    await Promise.all(Array.from({ length: 500 }, (_, step) => writeFile(join(directory, String(index + step)), '')));
+  await assert.rejects(assemble(options), /files 25\d\d\d, more than half .*Update button/);
+  await assert.rejects(lstat(options.output), /ENOENT/);
 });

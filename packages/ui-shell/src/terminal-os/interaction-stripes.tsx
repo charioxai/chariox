@@ -19,7 +19,7 @@ import { useQuarterMinuteNow } from "./minute-tick.js"
 export type InteractionActions = {
   readonly browser?: InteractionBrowser
   /** Resolves once the kernel confirmed the answer; rejects with the reason it was not accepted. */
-  readonly answer: (interaction: RoomInteraction, choiceId: string, reply?: string) => Promise<void>
+  readonly answer: (interaction: RoomInteraction, choiceId: string, reply?: string, files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[]) => Promise<void>
   /** Hands the files the person chose in the browser's chooser to the App that asked; rejects with the reason the kernel refused them. */
   readonly grantFiles?: (interaction: RoomInteraction, files: readonly { readonly name: string; readonly contentsBase64: string }[]) => Promise<void>
   /** Takes an App's clipboard or link offer and does it in this browser; rejects with the reason the kernel refused it. */

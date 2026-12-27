@@ -844,12 +844,25 @@ impl KernelRuntimeState {
                 message: "provider has no tool-free structured assessment path".into(),
             });
         }
+        let assistant_owner_name = if provider_run.is_assistant()
+            && dispatch.prompt_origin != crate::session::PromptOrigin::CompletionCheck
+        {
+            self.resolve_assistant_owner_display_name().await
+        } else {
+            None
+        };
         let mut hidden_system_context = owned.context_with_agent_release_note(
             &dispatch.agent_id,
             &dispatch.prompt_id,
             dispatch.prompt_origin,
             dispatch.steering,
             owned.delivered_hidden_context(&dispatch.agent_id, &dispatch.hidden_system_context)?,
+        );
+        hidden_system_context = owned.with_assistant_owner_profile_context(
+            &dispatch.agent_id,
+            dispatch.prompt_origin,
+            hidden_system_context,
+            assistant_owner_name,
         );
         if owned.config_projection.snapshot().room_agent_tools
             && !owned
@@ -1732,7 +1745,7 @@ impl KernelRuntimeState {
             let recipients = owned
                 .attachment_store
                 .list_session_attachment_ids(&dispatch.session_id);
-            owned.record_notice(
+            owned.record_error_notice(
                 &dispatch.session_id,
                 Some(&dispatch.provider_run_id),
                 recipients,
@@ -1801,21 +1814,11 @@ impl KernelRuntimeState {
         for dispatch in dispatches.completed_prompt_aborts {
             let state = self.clone();
             tokio::spawn(async move {
-                let mut reported_cleanup_failure = false;
-                loop {
-                    match state.finish_owned_prompt_abort(&dispatch, false).await {
-                        Ok(()) => break,
-                        Err(error) => {
-                            if !reported_cleanup_failure {
-                                state.record_prompt_abort_failure(&dispatch, &error);
-                                reported_cleanup_failure = true;
-                            }
-                            // The acknowledgement does not release a still-owned
-                            // process or a received batch awaiting publication.
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                    }
-                }
+                // The acknowledgement does not release a still-owned
+                // process or a received batch awaiting publication.
+                state
+                    .finish_owned_prompt_abort_until_cleaned(&dispatch, false)
+                    .await;
             });
         }
         for (session_id, agent_id) in dispatches.project_queue_promotions {

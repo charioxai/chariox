@@ -79,6 +79,7 @@ pub mod provider_updates;
 pub mod provider_vault_login;
 pub mod pty;
 pub mod publication_provider_accounts;
+pub mod release_layout;
 pub mod room_exec;
 pub mod room_terminal;
 pub mod runtime;
@@ -117,7 +118,17 @@ pub use error::DaemonError;
 
 /// This kernel's version: the release a release build was stamped with, else the crate's.
 pub fn release_version() -> &'static str {
-    option_env!("CHARIOX_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    release_version_from(
+        option_env!("CHARIOX_RELEASE_VERSION"),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+pub(crate) fn release_version_from<'a>(configured: Option<&'a str>, fallback: &'a str) -> &'a str {
+    configured
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .unwrap_or(fallback)
 }
 
 static IN_TEST_HARNESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

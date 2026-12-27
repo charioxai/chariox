@@ -304,6 +304,7 @@ jobs:
           node scripts/pack-builtin-camera.mjs --bundle-only --stage-out "$RUNNER_TEMP/camera-bundle"
           node scripts/pack-builtin-mail.mjs --app calendar --bundle-only --stage-out "$RUNNER_TEMP/calendar-bundle"
           node scripts/pack-builtin-mail.mjs --app music --bundle-only --stage-out "$RUNNER_TEMP/music-bundle"
+          node scripts/build-agent-trigger-gateway.mjs --output "$RUNNER_TEMP/agent-trigger-gateway"
       - name: Pack and sign built-in Mail, Calendar, Music and Camera
         env:
           BUILTIN_APP_KEY: ${{ secrets.CHARIOX_BUILTIN_APP_KEY }}
@@ -354,6 +355,7 @@ jobs:
             --executables "$RUNNER_TEMP/executables" \
             --slice-build-context "$RUNNER_TEMP/slice-build-context" \
             --slice-image "$RUNNER_TEMP/slice-image" --release-base "https://github.com/$GITHUB_REPOSITORY/releases/download" \
+            --agent-trigger-gateway "$RUNNER_TEMP/agent-trigger-gateway" \
             --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \
             --output "$out/$BUNDLE"
           (umask 077; printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release.pem")
@@ -420,6 +422,7 @@ jobs:
           node scripts/pack-builtin-camera.mjs --bundle-only --stage-out "$RUNNER_TEMP/camera-bundle"
           node scripts/pack-builtin-mail.mjs --app calendar --bundle-only --stage-out "$RUNNER_TEMP/calendar-bundle"
           node scripts/pack-builtin-mail.mjs --app music --bundle-only --stage-out "$RUNNER_TEMP/music-bundle"
+          node scripts/build-agent-trigger-gateway.mjs --output "$RUNNER_TEMP/agent-trigger-gateway"
       - name: Pack and sign built-in Mail, Calendar, Music and Camera
         env:
           BUILTIN_APP_KEY: ${{ secrets.CHARIOX_BUILTIN_APP_KEY }}
@@ -470,6 +473,7 @@ jobs:
             --executables "$RUNNER_TEMP/executables" \
             --slice-build-context "$RUNNER_TEMP/slice-build-context" \
             --slice-image "$RUNNER_TEMP/slice-image" --release-base "https://github.com/$GITHUB_REPOSITORY/releases/download" \
+            --agent-trigger-gateway "$RUNNER_TEMP/agent-trigger-gateway" \
             --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \
             --output "$out/$BUNDLE"
           (umask 077; printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release.pem")
@@ -559,6 +563,7 @@ jobs:
           node scripts/pack-builtin-camera.mjs --bundle-only --stage-out "$RUNNER_TEMP/camera-bundle"
           node scripts/pack-builtin-mail.mjs --app calendar --bundle-only --stage-out "$RUNNER_TEMP/calendar-bundle"
           node scripts/pack-builtin-mail.mjs --app music --bundle-only --stage-out "$RUNNER_TEMP/music-bundle"
+          node scripts/build-agent-trigger-gateway.mjs --output "$RUNNER_TEMP/agent-trigger-gateway"
       - name: Load the Developer ID identity and notary profile into a temporary keychain
         env:
           P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
@@ -631,6 +636,7 @@ jobs:
             --executables "$RUNNER_TEMP/signed" \
             --slice-build-context "$RUNNER_TEMP/slice-build-context" \
             --slice-image "$RUNNER_TEMP/slice-image" --release-base "https://github.com/$GITHUB_REPOSITORY/releases/download" \
+            --agent-trigger-gateway "$RUNNER_TEMP/agent-trigger-gateway" \
             --builtin-apps-dir "$RUNNER_TEMP/builtin-apps" \
             --macos-signing-receipt "$RUNNER_TEMP/macos-signing-receipt.json" \
             --output "$out/$BUNDLE"

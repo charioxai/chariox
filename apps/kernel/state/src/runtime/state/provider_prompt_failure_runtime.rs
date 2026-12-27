@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Provider prompt failure forwarding, local settlement, and substitute reruns.
 
 use super::owned::OwnedPromptCompletion;
@@ -654,6 +656,11 @@ impl KernelRuntimeState {
                         app.start_prompt_provider_run_for_agent(&session, &agent)
                     })
                     .await?;
+                let _starting_guard = started.starting_target().map(|(session_id, agent_id)| {
+                    self.owned
+                        .session_projection
+                        .begin_starting_prompt_run(session_id, agent_id)
+                });
                 if let PromptProviderStart::Stopped(stopped_by) =
                     self.finish_prompt_provider_start(started).await?
                 {
@@ -716,9 +723,6 @@ impl KernelRuntimeState {
             };
             if started_next.is_some() {
                 owned.agent_store.clear_local_prompt_error(&agent_id)?;
-                owned
-                    .agent_store
-                    .set_agent_state(&agent_id, crate::agent::AgentState::Working)?;
                 let _ = owned.session_snapshot(session_id)?;
             } else {
                 // Failing a queued workflow prompt on an exhausted account releases

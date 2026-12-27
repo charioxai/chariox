@@ -7416,12 +7416,12 @@ mod retained_projects_tests;
 mod peer_agent_stamp_tests {
     use super::*;
     use crate::transport::relay_peer::{
-        PeerAgentAddress, PeerAgentStamp, PeerCallerAuthority, RELAY_PEER_PROTOCOL_VERSION,
+        PeerAgentAddress, PeerAgentStamp, PeerCallerAuthority, PEER_AGENT_PROTOCOL_VERSION,
     };
 
     fn message_from(kernel: &str) -> RelayPeerRequest {
         RelayPeerRequest::PeerAgentMessage {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id: "request-1".into(),
             sender: PeerAgentStamp {
                 kernel_id: kernel.into(),
@@ -7445,7 +7445,7 @@ mod peer_agent_stamp_tests {
     #[test]
     fn an_app_stamp_naming_another_kernel_is_refused() {
         let from = |kernel: &str| RelayPeerRequest::PeerAppMessage {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id: "request-1".into(),
             sender: crate::transport::relay_peer::PeerAppStamp {
                 kernel_id: kernel.into(),

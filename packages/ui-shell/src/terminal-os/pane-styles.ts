@@ -38,6 +38,7 @@
 // - An image keeps its own aspect ratio inside the reading column and a viewport-sized height, with nothing drawn around it.
 // - A drawn figure (an svg block, a Mermaid diagram) has text to read: it takes the reading column's width, so its labels grow with it, and a tall one keeps its shape inside the cap.
 export const paneStyles = `
+.shell :is(.ap-code, .ap-code *),
 .shell .agent-pane .ap :is(.ap-code, .ap-code *, code, code *, .ap-mono, a.ap-path) { font-family: "Bitstream Vera Sans Mono", monospace !important; }
 .terminal-os {
 interpolate-size: allow-keywords;
@@ -83,13 +84,12 @@ margin-bottom: var(--ap-gap-small);
 .ap-meta svg { width: var(--ap-icon); height: var(--ap-icon); flex: 0 0 auto; }
 .ap-meta-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ap-meta > .ap-meta-text + .ap-meta-text::before { content: "·"; margin-right: var(--size-7); }
-/* On a phone the line gives its words the whole width: what does not fit goes to a second line, never cut, and Edit takes the clock's place instead of one of its own. */
+/* On a phone the line gives its words the whole width: what does not fit goes to a second line, never cut, and Edit sits before the clock with room between the two icons (rows 1722, 2220). */
 @media (max-width: 700px) {
 .ap-info > .ap-meta { flex-wrap: wrap; row-gap: 0; }
 .ap-info > .ap-meta > .ap-meta-text + .ap-meta-text::before { content: none; }
 .ap-info > .ap-meta > .ap-meta-text:has(+ .ap-meta-text)::after { content: "·"; margin-left: 7px; }
-.ap-info > .ap-meta > .ap-edit { order: -1; margin-left: -4px; margin-right: calc(-11px - var(--ap-icon)); }
-.ap-turn:is(:hover, :focus-within) > .ap-info > .ap-meta:has(> .ap-edit) > svg { visibility: hidden; }
+.ap-info > .ap-meta > .ap-edit { order: -1; }
 }
 .ap .sr-only { position: absolute; width: var(--size-1); height: var(--size-1); margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .ap-clock {

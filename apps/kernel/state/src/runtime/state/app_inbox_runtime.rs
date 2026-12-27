@@ -6,7 +6,7 @@ use super::app_wake_pump_runtime::{
     after_delivery, page_wants_rerun, Settle, DELIVERY_TIMEOUT, PAGE, START_WAIT_MS,
 };
 use super::KernelRuntimeState;
-use crate::durable_state::app_active_release::ActiveReleaseError;
+pub use crate::durable_state::app_inbox::AppInboxClock;
 use crate::durable_state::app_inbox::{AppInboxOperation, AppInboxOutcome};
 use crate::local::{
     AppInboxRouteSummary, AppRequestErrorCode, CreateAppInboxRouteRequest, LocalDaemonRequest,
@@ -18,7 +18,7 @@ use chariox_app_runtime::app_inbox::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 #[cfg(any(test, feature = "test-support"))]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const MAX_PENDING_INBOX_SETTLEMENTS: usize = 256;
@@ -93,8 +93,6 @@ pub struct PendingInboxSettlements {
     pub state: Mutex<PendingSettlementState>,
     #[cfg(any(test, feature = "test-support"))]
     pub fail_next_settlements: AtomicUsize,
-    #[cfg(any(test, feature = "test-support"))]
-    pub still_accepted_delay_ms: AtomicU64,
 }
 
 impl PendingInboxSettlements {
@@ -447,12 +445,16 @@ impl KernelRuntimeState {
         &self,
         now_ms: u64,
     ) -> (bool, super::app_wake_pump_runtime::Installations) {
-        let pass_started = std::time::Instant::now();
-        let current_now_ms = || {
-            now_ms
-                .saturating_add(pass_started.elapsed().as_millis() as u64)
-                .max(crate::session::unix_epoch_ms())
-        };
+        self.app_inbox_pass_with_clock(AppInboxClock::live(now_ms))
+            .await
+    }
+
+    /// One bounded delivery pass using an explicit clock for due selection,
+    /// planning, writer-side claim expiry, dispatch, and settlement timestamps.
+    pub async fn app_inbox_pass_with_clock(
+        &self,
+        clock: AppInboxClock,
+    ) -> (bool, super::app_wake_pump_runtime::Installations) {
         // Retry any previously failed durable settlements first without re-invoking handlers.
         let has_pending_settlements = self.flush_pending_app_inbox_settlements().await;
         // Stop claiming new occurrences while the failed-settlement retry queue is saturated
@@ -461,7 +463,7 @@ impl KernelRuntimeState {
             return (true, Default::default());
         }
         let store = self.owned.durable_state_store.clone();
-        let due_now_ms = current_now_ms();
+        let due_now_ms = clock.now_ms();
         let due = tokio::task::spawn_blocking(move || {
             store.app_inbox(AppInboxOperation::Due {
                 now_ms: due_now_ms,
@@ -477,7 +479,7 @@ impl KernelRuntimeState {
         }
         let page = due.len();
         let mut delivered_count = 0;
-        let plan_now_ms = current_now_ms();
+        let plan_now_ms = clock.now_ms();
         let Ok((deliver, planned, at_live_limit)) = self
             .plan_app_delivery(due, plan_now_ms, |item: &InboxItem| {
                 (item.owner_id.clone(), item.installation_id.clone())
@@ -514,7 +516,7 @@ impl KernelRuntimeState {
             else {
                 let op = AppInboxOperation::Postponed {
                     sequence: item.sequence,
-                    until_ms: current_now_ms().saturating_add(START_WAIT_MS),
+                    until_ms: clock.now_ms().saturating_add(START_WAIT_MS),
                 };
                 let store = self.owned.durable_state_store.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -531,7 +533,7 @@ impl KernelRuntimeState {
                 self.settle_app_inbox_item(
                     item.sequence,
                     PendingInboxSettlement::Undeliverable {
-                        now_ms: current_now_ms(),
+                        now_ms: clock.now_ms(),
                     },
                 )
                 .await;
@@ -547,11 +549,11 @@ impl KernelRuntimeState {
             // immediately before invoking the handler.
             let claim_store = self.owned.durable_state_store.clone();
             let claim_sequence = item.sequence;
+            let claim_clock = clock.clone();
             let claimed = tokio::task::spawn_blocking(move || {
                 claim_store.app_inbox(AppInboxOperation::ClaimDelivery {
                     sequence: claim_sequence,
-                    base_now_ms: now_ms,
-                    base_instant: pass_started,
+                    clock: claim_clock,
                 })
             })
             .await;
@@ -560,7 +562,7 @@ impl KernelRuntimeState {
             };
             // Enforce the occurrence deadline at dispatch AND through the worker peer's queue;
             // once dispatched to the worker, the full DELIVERY_TIMEOUT applies to execution.
-            let dispatch_now_ms = current_now_ms();
+            let dispatch_now_ms = clock.now_ms();
             let Some(remaining_ms) = expires_at_ms
                 .checked_sub(dispatch_now_ms)
                 .filter(|&ms| ms > 0)
@@ -600,7 +602,7 @@ impl KernelRuntimeState {
                 .err()
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            let settle_now_ms = current_now_ms();
+            let settle_now_ms = clock.now_ms();
             let settle = after_delivery(delivered.is_ok(), update_pending, settle_now_ms);
             let settlement = PendingInboxSettlement::from_settle(
                 settle,
@@ -695,17 +697,6 @@ impl KernelRuntimeState {
     }
 
     pub async fn still_accepted(&self, item: &InboxItem) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            let delay_ms = self
-                .owned
-                .pending_app_inbox_settlements
-                .still_accepted_delay_ms
-                .load(Ordering::Acquire);
-            if delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            }
-        }
         let store = self.owned.durable_state_store.clone();
         let (owner, installation) = (item.owner_id.clone(), item.installation_id.clone());
         let Ok(Ok((_, catalog))) = tokio::task::spawn_blocking(move || {
@@ -748,15 +739,7 @@ impl KernelRuntimeState {
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
-        .map_err(|error| match error {
-            ActiveReleaseError::NotActive => AppRequestErrorCode::NotFound,
-            ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => {
-                AppRequestErrorCode::Conflict
-            }
-            ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
-                AppRequestErrorCode::StorageUnavailable
-            }
-        })
+        .map_err(AppRequestErrorCode::from)
     }
 }
 

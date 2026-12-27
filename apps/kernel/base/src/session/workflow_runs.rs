@@ -263,6 +263,10 @@ impl WorkflowRun {
         self.queued_at_ms = queued_at_ms;
     }
 
+    pub fn set_invocation_source(&mut self, invocation_source: WorkflowQueuedPromptSource) {
+        self.invocation_source = invocation_source;
+    }
+
     pub fn set_runtime_instance_context(
         &mut self,
         runtime_instance_id: impl Into<String>,

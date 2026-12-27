@@ -145,6 +145,15 @@ test('row 532: DPR 2 clipped tile, viewer-density scale=2, and scrolled screensh
   const wakeTimer = setInterval(() => { if (!capture.closed) capture.wake(true); }, 8);
   try {
     await capture.start();
+    // Direct CDP screenshots leave the tab unwatched. Keep the viewer present
+    // through all three phases so the host does not put its renderer to sleep.
+    const { subscription_id } = await host.request({
+      op: 'mirror_subscribe', tab_id: tab.tab_id, generation: host.generation, device_scale_factor: 1, wire: 2,
+    });
+    await host.request({
+      op: 'mirror_next', subscription_id, generation: host.generation, after_sequence: 0, drift_nodes: [], wait_ms: 0,
+    });
+    assert.ok(host.isTabWatched(tab.tab_id));
     // Switch page to DPR 2 (as Room Browser does on DPR 2 viewers while headed window stays 1280x800).
     await connection.send('Emulation.setDeviceMetricsOverride', { width: size.width, height: size.height, deviceScaleFactor: 2, mobile: false }, sessionId);
     const dpr = (await connection.send('Runtime.evaluate', { expression: 'window.devicePixelRatio', returnByValue: true }, sessionId)).result.value;

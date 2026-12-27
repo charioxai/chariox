@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: kernel-owned visible-page admission over the shared region
 // pump. No caller geometry, native handles, alternate ledger or input path.
 import {randomUUID} from 'node:crypto';
@@ -31,7 +33,7 @@ export function nativeInputDocumentTarget(host,command,scope,nativeDisplay){
 // lease refusals still propagate: the viewer retries those against the new document.
 const pngFallbackReasons=new Set(['attestation_mismatch','first_frame_timeout']);
 export function pngFallbackCommand(error,command){
- if(!pngFallbackReasons.has(nativeRefusalReason(error)))return null;
+ if(!error?.codecLoading&&!pngFallbackReasons.has(nativeRefusalReason(error)))return null;
  return {...command,codecs:command.codecs.filter(c=>c==='png'||c.startsWith('chariox-'))};
 }
 const LAYOUT_WAIT_MS=400,layouts=new WeakMap(),proofs=new WeakMap();

@@ -1,0 +1,149 @@
+#!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Builds the self-contained local HTTP agent-trigger gateway bundle shipped in
+// Chariox releases under `share/chariox/agent-trigger-gateway/` so release
+// kernels never run `pnpm` or build anything on a person's machine.
+//
+//   node scripts/build-agent-trigger-gateway.mjs --output DIR [--skip-compile]
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmod, copyFile, lstat, mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+export const GATEWAY_ENTRY = 'agent-trigger-main.mjs';
+export const GATEWAY_ASSETS_DIR = 'agent-trigger-assets';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const fail = (message) => {
+  throw new Error(message);
+};
+
+async function loadEsbuild(repoRoot) {
+  const candidates = [
+    join(repoRoot, 'apps/server/package.json'),
+    join(repoRoot, 'packages/agent-trigger-gateway/package.json'),
+    join(repoRoot, 'package.json'),
+  ];
+  for (const pkgJson of candidates) {
+    try {
+      const req = createRequire(pkgJson);
+      const mod = await import(pathToFileURL(req.resolve('esbuild')).href);
+      return mod.default ?? mod;
+    } catch {
+      // try next candidate
+    }
+  }
+  const pnpmDirect = join(repoRoot, 'node_modules/.pnpm/node_modules/esbuild/lib/main.js');
+  if (await lstat(pnpmDirect).then((info) => info.isFile(), () => false)) {
+    const mod = await import(pathToFileURL(pnpmDirect).href);
+    return mod.default ?? mod;
+  }
+  fail('Could not resolve esbuild from apps/server or repository root');
+}
+
+async function copyRegularTree(sourceRoot, targetRoot) {
+  const copied = [];
+  async function walk(directory) {
+    for (const name of (await readdir(directory)).sort()) {
+      const source = join(directory, name);
+      const info = await lstat(source);
+      const rel = relative(sourceRoot, source).split('\\').join('/');
+      if (info.isDirectory()) {
+        await walk(source);
+      } else if (info.isFile()) {
+        const dest = join(targetRoot, rel);
+        await mkdir(dirname(dest), { recursive: true, mode: 0o755 });
+        await copyFile(source, dest);
+        await chmod(dest, 0o644);
+        copied.push(rel);
+      } else {
+        fail(`unexpected symlink or special file in gateway assets: ${rel}`);
+      }
+    }
+  }
+  await walk(sourceRoot);
+  return copied;
+}
+
+export async function buildAgentTriggerGateway({ output, repoRoot = REPO_ROOT, skipCompile = false }) {
+  const root = resolve(repoRoot);
+  const outDir = resolve(output ?? fail('--output is required'));
+  if (!skipCompile) {
+    execFileSync('pnpm', ['--filter', '@chariox/server', 'run', 'build'], {
+      cwd: root,
+      stdio: 'inherit',
+      timeout: 300_000,
+    });
+  }
+  const entrySource = join(root, 'apps/server/dist/agent-trigger-main.js');
+  const assetsSource = join(root, 'packages/agent-trigger-gateway/dist/agent-trigger-assets');
+  if (!(await lstat(entrySource).then((info) => info.isFile(), () => false))) {
+    fail(`missing compiled server entrypoint ${entrySource}; run pnpm --filter @chariox/server run build first`);
+  }
+  if (!(await lstat(join(assetsSource, 'viewer.js')).then((info) => info.isFile(), () => false))) {
+    fail(`missing compiled gateway viewer assets at ${assetsSource}; run pnpm --filter @chariox/agent-trigger-gateway run build first`);
+  }
+
+  await rm(outDir, { recursive: true, force: true });
+  await mkdir(outDir, { recursive: true, mode: 0o755 });
+  const esbuild = await loadEsbuild(root);
+  const entryDest = join(outDir, GATEWAY_ENTRY);
+  await esbuild.build({
+    entryPoints: [entrySource],
+    outfile: entryDest,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node22',
+    minify: true,
+    banner: {
+      js: 'import { createRequire as __charioxCreateRequire } from "node:module"; const require = __charioxCreateRequire(import.meta.url);',
+    },
+  });
+  await chmod(entryDest, 0o644);
+  const assets = await copyRegularTree(assetsSource, join(outDir, GATEWAY_ASSETS_DIR));
+  if (!assets.includes('viewer.js')) {
+    fail('bundled gateway assets are missing viewer.js');
+  }
+  const entryBytes = await readFile(entryDest);
+  return {
+    output: outDir,
+    entry: GATEWAY_ENTRY,
+    assetsDir: GATEWAY_ASSETS_DIR,
+    files: [GATEWAY_ENTRY, ...assets.map((asset) => `${GATEWAY_ASSETS_DIR}/${asset}`)],
+    entrySha256: createHash('sha256').update(entryBytes).digest('hex'),
+  };
+}
+
+export function parseArgs(argv) {
+  const options = { output: undefined, skipCompile: false };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--skip-compile') {
+      options.skipCompile = true;
+    } else if (arg === '--output') {
+      const value = argv[index + 1];
+      if (!value || value.startsWith('--')) fail('--output needs a directory path');
+      if (options.output !== undefined) fail('--output given twice');
+      options.output = value;
+      index += 1;
+    } else {
+      fail(`unknown argument: ${arg}`);
+    }
+  }
+  if (!options.output) fail('usage: build-agent-trigger-gateway.mjs --output DIR [--skip-compile]');
+  return options;
+}
+
+if (typeof Bun === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    const receipt = await buildAgentTriggerGateway(parseArgs(process.argv.slice(2)));
+    process.stdout.write(`${JSON.stringify(receipt, null, 2)}\n`);
+  } catch (error) {
+    process.stderr.write(`build-agent-trigger-gateway: ${error.message}\n`);
+    process.exit(1);
+  }
+}

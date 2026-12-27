@@ -29,9 +29,9 @@ const needsOf = (name, seen = new Set()) => {
 }
 const partWith = mark => screenParts.find(name => [...needsOf(name)].some(part => parts[part].includes(mark)))
 const lockScreen = partWith("data-lock-stage"), simSheet = partWith("data-sim-unlock-mode"), keyboard = partWith("data-kbd-target")
-const callScreen = Object.keys(parts).find(name => parts[name].includes("data-incoming-call-fullscreen"))
+const { callScreen } = JSON.parse(readFileSync(join(import.meta.dirname, "dist-test/device-screens.json"), "utf8"))
 const startNeeds = new Set(laterParts.flatMap(name => [...needsOf(name)]))
-const callScreenNeeds = callScreen ? [...needsOf(callScreen)].filter(name => name !== callScreen && !startNeeds.has(name)) : []
+const callScreenNeeds = screenParts.includes(callScreen) ? [...needsOf(callScreen)].filter(name => name !== callScreen && !startNeeds.has(name)) : []
 
 const session = { kernel_id: "kernel-1", daemon_public_key: "key", endpoint_epoch: "1", ws_url: "ws://127.0.0.1:4173/v1/browser", ws_nonce: "nonce" }
 const devicePage = "/terminal?local_ui=1", phonePage = "/terminal?local_ui=1&kiosk=1&top_inset=32"
@@ -181,6 +181,7 @@ test("a device's own page starts with the parts it needs loaded, and reloads its
 })
 
 test("a device's own page reloads itself when a file its call screen needs did not load", async t => {
+  assert.ok(screenParts.includes(callScreen) && !startNeeds.has(callScreen), "the call screen must stay in its own on-demand chunk")
   assert.ok(callScreenNeeds.length > 0, "the call screen needs files of its own")
   const needed = callScreenNeeds[0]
   const { page, loads, started } = await open(t, (file, load) => file === needed && load === 1 ? "abort" : undefined, devicePage)

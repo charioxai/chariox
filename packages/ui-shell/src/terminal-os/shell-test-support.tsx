@@ -370,7 +370,7 @@ export class FakeKernel implements KernelLink {
   }
   private async respond<T>(request: KernelRequest): Promise<T> {
     this.requests.push(request)
-    if (this.busy) throw new KernelRefusal("local browser request queue is full")
+    if (this.busy) throw new KernelRefusal("This machine is busy. Try again.")
     if ("GrantAppAccount" in request) {
       // The kernel answers a refused grant with a resolved `AppRequestFailed`, and a bound one with the installation's account list.
       if (this.refuseAccount) return { AppRequestFailed: { code: "invalid_request" } } as T
@@ -761,7 +761,7 @@ export class FakeKernel implements KernelLink {
       case "list":
         return { Assistants: { result: { kind: "listed", assistants: [...this.assistants] } } }
       case "create": {
-        const makeDefault = command.make_default === true || this.assistants.length === 0
+        const makeDefault = command.make_default === true
         const created = makeAssistant(command, makeDefault)
         this.assistants = [...(makeDefault ? this.assistants.map(item => ({ ...item, is_default: false })) : this.assistants), created]
         return { Assistants: { result: { kind: "created", assistant: created } } }
@@ -827,6 +827,7 @@ export class FakeKernel implements KernelLink {
       case "use_better_model": better!.inUse = command.on === true; return status()
       case "download_model": if (state.model === "not_downloaded" || state.model === "failed") state.model = "downloading"; return status()
       case "append_audio": state.audioBytes += atob(command.pcm_base64 as string).length; return { Dictation: { result: { event: "audio_accepted", upload_id: command.upload_id, received_bytes: state.audioBytes } } }
+      case "discard_audio": return { Dictation: { result: { event: "audio_discarded", upload_id: command.upload_id } } }
       case "transcribe_partial": {
         if (state.partialFailure) throw new Error(state.partialFailure)
         state.partialCalls += 1

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 mod dev_stub_adapter;
 
 use super::{
@@ -20,11 +22,14 @@ fn preflight_provider_working_directory(
         && request.uses_workspace_live_sync())
     {
         if let Some(working_directory) = request.working_directory.as_deref() {
+            let reexposed: Vec<_> = super::visitor_place::authorized_working_directory(request)?
+                .into_iter()
+                .collect();
             crate::git_worktree_placement::preflight_working_directory(
                 working_directory,
                 "provider launch",
                 false,
-                &[],
+                &reexposed,
             )?;
         }
     }
@@ -719,16 +724,8 @@ mod tests {
         for provider in ["codex", "claude"] {
             write_fake_adapter_executable(&bin.join(provider));
         }
-        // The launch confines the provider with the machine's Bubblewrap, setpriv and env.
         #[cfg(target_os = "linux")]
-        for tool in ["bwrap", "setpriv", "env"] {
-            let installed = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .map(|directory| directory.join(tool))
-                .find(|candidate| candidate.is_file())
-                .unwrap_or_else(|| panic!("this test needs {tool} installed"));
-            std::os::unix::fs::symlink(installed, path.join(tool))
-                .unwrap_or_else(|error| panic!("fixture PATH should reach {tool}: {error}"));
-        }
+        crate::test_support::link_provider_sandbox_tools(&path);
 
         let test_binary = std::env::current_exe().expect("test binary path should resolve");
         let outputs = ["codex", "claude"].map(|provider| {

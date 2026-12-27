@@ -123,7 +123,10 @@ impl AgentRuntime {
         response_mode: PromptSubmitResponseMode,
         skill_selections: Vec<crate::skill::v2::SkillSelection>,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        if !skill_selections.is_empty() && !command.is_terminal_caller() {
+        if !skill_selections.is_empty()
+            && !command.is_terminal_caller()
+            && self.store.state.assistant_caller(command).is_none()
+        {
             return Err(DaemonError::LocalTransport {operation:"skills.v2.submit",
                 message:"explicit skill selections require an authenticated user terminal; agents use Auto discovery and load_skill".into()});
         }
@@ -335,10 +338,23 @@ impl AgentRuntime {
             });
         }
         if request.expected_prompt_id.is_none() {
-            if let Some(starting_run_id) = self
+            enum EarlyStopTarget {
+                StartingRun(String),
+                PreparingStart(u64),
+            }
+            let early_stop_target = self
                 .store
                 .starting_run_id_without_active_prompt(&request.session_id, &agent_id)
-            {
+                .map(EarlyStopTarget::StartingRun)
+                .or_else(|| {
+                    self.store
+                        .preparing_prompt_start_without_active_prompt(
+                            &request.session_id,
+                            &agent_id,
+                        )
+                        .map(EarlyStopTarget::PreparingStart)
+                });
+            if let Some(target) = early_stop_target {
                 let local_request =
                     crate::local::LocalDaemonRequest::CancelActivePrompt(request.clone());
                 let mut prompt_commands = self
@@ -369,21 +385,50 @@ impl AgentRuntime {
                 let cancelled_task = prompt_commands
                     .cancel_parked_agent_task(&request, &agent_id)
                     .await?;
-                if self
-                    .store
-                    .starting_run_id_without_active_prompt(&request.session_id, &agent_id)
-                    .as_deref()
-                    == Some(starting_run_id.as_str())
-                    && self
-                        .store
-                        .end_starting_provider_run_for_stop(
+                let stopped_early = match target {
+                    EarlyStopTarget::StartingRun(starting_run_id) => {
+                        self.store
+                            .starting_run_id_without_active_prompt(&request.session_id, &agent_id)
+                            .as_deref()
+                            == Some(starting_run_id.as_str())
+                            && self
+                                .store
+                                .end_starting_provider_run_for_stop(
+                                    &request.session_id,
+                                    &agent_id,
+                                    &request.attachment_id,
+                                    &starting_run_id,
+                                )
+                                .await?
+                    }
+                    EarlyStopTarget::PreparingStart(preparing_id) => {
+                        if self.store.stop_preparing_prompt_start_for_stop(
                             &request.session_id,
                             &agent_id,
                             &request.attachment_id,
-                            &starting_run_id,
-                        )
-                        .await?
-                {
+                            preparing_id,
+                        )? {
+                            true
+                        } else if let Some(starting_run_id) = self
+                            .store
+                            .starting_run_id_without_active_prompt(&request.session_id, &agent_id)
+                        {
+                            // Preparation handed off to a Starting run while Stop ran: stop that
+                            // run now instead of queuing behind its handshake.
+                            self.store
+                                .end_starting_provider_run_for_stop(
+                                    &request.session_id,
+                                    &agent_id,
+                                    &request.attachment_id,
+                                    &starting_run_id,
+                                )
+                                .await?
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if stopped_early {
                     let session = self.store.session_snapshot(&request.session_id).await?;
                     publish_session_runtime_projection(
                         &self.session_projection,
@@ -743,6 +788,30 @@ impl AgentRuntimeStore {
     ) -> Option<String> {
         self.state
             .starting_run_id_without_active_prompt(session_id, agent_id)
+    }
+
+    fn preparing_prompt_start_without_active_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<u64> {
+        self.state
+            .preparing_prompt_start_without_active_prompt(session_id, agent_id)
+    }
+
+    fn stop_preparing_prompt_start_for_stop(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        expected_id: u64,
+    ) -> Result<bool, DaemonError> {
+        self.state.stop_preparing_prompt_start_for_stop(
+            session_id,
+            agent_id,
+            attachment_id,
+            expected_id,
+        )
     }
 
     async fn end_starting_provider_run_for_stop(

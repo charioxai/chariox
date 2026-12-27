@@ -1,15 +1,45 @@
-//! A command that stands still: none of its processes has run for a while.
+//! A command that stands still: none of its processes has run for a while, or it has produced
+//! no output while doing no real processor or storage work (row 2548).
 //!
 //! A command that only waits (for an input nobody gives it, for an answer that never comes) looks
-//! like a working one: it is alive and its tool call is open. What tells them apart is whether
-//! any of its processes ran at all. A command that polls, keeps a connection open or sleeps in a
-//! loop runs for a moment each time; one that stands still does not run once in ten minutes.
+//! like a working one: it is alive and its tool call is open. Two cases are caught:
+//! - Dead-still (row 1964): none of its processes ran at all for [`STILL_AFTER_MS`] (10 minutes).
+//! - Low-work quiet (row 2548): it wakes on timers or sockets with negligible processor and disk
+//!   activity and produces no output for [`QUIET_AFTER_MS`] (15 minutes).
+//!
+//! A long silent build (row 2252) burns real processor time or writes meaningfully to storage, so
+//! it never triggers a false card.
 use std::collections::BTreeMap;
 
 use super::{observation_for_key, Observation, ProcessSample};
 
 /// How long no process of a command may have run for the person and the parent to hear of it.
 pub const STILL_AFTER_MS: u64 = 10 * 60 * 1000;
+/// How long a command with negligible processor/disk work and no output may run before the
+/// person and the parent hear of it (clears 10-12 min silent remote builds while catching
+/// multi-hour hung page tests and scripts that never exit).
+pub const QUIET_AFTER_MS: u64 = 15 * 60 * 1000;
+/// Sustained CPU work floor (5% of one core, or at least 500 ms over the first 10 s): a real
+/// silent build stays well above this; a hung page test or script ticking on timers stays far
+/// below it.
+const ACTIVE_CPU_RATIO_DENOM: u64 = 20;
+const ACTIVE_CPU_MIN_WINDOW_MS: u64 = 10_000;
+/// A single-interval CPU burst (>= 2 s at >= 10% of one core) immediately marks a woken build
+/// as active without letting short timer/GC ticks reset the quiet clock.
+const ACTIVE_CPU_BURST_MS: u64 = 2_000;
+const ACTIVE_CPU_BURST_RATIO_DENOM: u64 = 10;
+/// Meaningful storage I/O thresholds that distinguish a disk-bound silent build/link/copy from
+/// tiny heartbeats or logs.
+const ACTIVE_DISK_WRITE_BURST_BYTES: u64 = 256 * 1024;
+const ACTIVE_DISK_WRITE_WINDOW_BYTES: u64 = 1024 * 1024;
+const ACTIVE_DISK_IO_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+/// A deliberate `sleep` of at least this many seconds is treated as an intentional timed wait;
+/// short sleeps inside a polling loop (`while :; do sleep 1; done`) do not mask a hung command.
+const DELIBERATE_SLEEP_MIN_SECS: f64 = 60.0;
+/// Maximum bytes read from the tail of a regular stdout/stderr log file to extract the last line.
+#[cfg(target_os = "linux")]
+const OUTPUT_FILE_TAIL_BYTES: u64 = 8 * 1024;
+
 /// How often the processes are looked at: a look reads two small files per process.
 fn look_every_ms() -> u64 {
     #[cfg(any(test, feature = "test-support"))]
@@ -19,21 +49,62 @@ fn look_every_ms() -> u64 {
     15_000
 }
 
-/// What the processor did for a process so far: its time, and how often it was switched to.
-type Ran = (u64, u64);
+#[cfg(target_os = "linux")]
+fn clock_ticks_per_second() -> u64 {
+    static HERTZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HERTZ.get_or_init(|| {
+        // SAFETY: sysconf(_SC_CLK_TCK) is a read-only POSIX query.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        u64::try_from(hz).ok().filter(|v| *v > 0).unwrap_or(100)
+    })
+}
 
-/// When each command, by its top process, last ran.
+#[cfg(not(target_os = "linux"))]
+fn clock_ticks_per_second() -> u64 {
+    100
+}
+
+fn ticks_to_ms(ticks: u64) -> u64 {
+    ticks.saturating_mul(1000) / clock_ticks_per_second()
+}
+
+/// What the processor did for a process so far: its own ticks (`utime + stime`), its reaped
+/// children's ticks (`cutime + cstime`), and how often it was switched to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ran {
+    pub time: u64,
+    pub children_time: u64,
+    pub switches: u64,
+}
+
+impl Ran {
+    pub fn total_time(&self) -> u64 {
+        self.time.saturating_add(self.children_time)
+    }
+}
+
+/// When each command, by its top process, last ran or did real work.
 #[derive(Default)]
 pub struct Watch {
     looked_at_ms: u64,
     commands: BTreeMap<u32, Seen>,
 }
 
-/// What each process of a command did so far, and since when none of them did more.
+/// What each process of a command did so far, since when none of them ran at all, and since when
+/// the command tree has done no real processor or storage work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
     ran: BTreeMap<u32, Ran>,
+    /// Stable start timestamp (unix ms) captured when the command first entered the watch.
+    started_at_ms: u64,
     since_ms: u64,
+    quiet_since_ms: u64,
+    quiet_cpu_ticks: u64,
+    last_cpu_ticks: u64,
+    quiet_written_bytes: u64,
+    last_written_bytes: u64,
+    quiet_io_bytes: u64,
+    last_io_bytes: u64,
 }
 
 impl Watch {
@@ -50,47 +121,159 @@ impl Watch {
         now_ms: u64,
         ran: impl Fn(u32) -> Option<Ran>,
     ) -> BTreeMap<u32, Seen> {
+        let prev_looked_at_ms = self.looked_at_ms;
+        let dt_ms = now_ms.saturating_sub(prev_looked_at_ms);
         self.looked_at_ms = now_ms;
         let mut before = std::mem::take(&mut self.commands);
         for (command, pids) in commands {
-            // A process that cannot be read, or that sleeps for a set time, says nothing.
-            let sleeps = samples
-                .iter()
-                .any(|sample| pids.contains(&sample.pid) && sample.command == "sleep");
+            // A process that cannot be read, or that deliberately sleeps for a set long time,
+            // says nothing. Short sleeps in a polling loop (`while :; do sleep 1; done`) do not
+            // exempt the command from low-work tracking.
+            let sleeps = samples.iter().any(|sample| {
+                pids.contains(&sample.pid)
+                    && sample.command == "sleep"
+                    && is_deliberate_long_sleep(sample.pid)
+            });
             let read = pids
                 .iter()
                 .map(|pid| ran(*pid).map(|ran| (*pid, ran)))
                 .collect::<Option<BTreeMap<_, _>>>()
                 .filter(|_| !sleeps);
             let Some(ran) = read else { continue };
-            let since_ms = before
-                .remove(&command)
+            let cpu_ticks: u64 = ran.values().map(Ran::total_time).sum();
+            let (written_bytes, io_bytes) = pids.iter().fold((0u64, 0u64), |(w, io), pid| {
+                if let Some(sample) = samples.iter().find(|s| s.pid == *pid) {
+                    (
+                        w.saturating_add(sample.disk_written_bytes.unwrap_or(0)),
+                        io.saturating_add(sample.disk_io_bytes.unwrap_or(0)),
+                    )
+                } else {
+                    (w, io)
+                }
+            });
+            let prev = before.remove(&command);
+            let started_at_ms = prev
+                .as_ref()
+                .map(|seen| seen.started_at_ms)
+                .unwrap_or_else(|| {
+                    samples
+                        .iter()
+                        .find(|sample| sample.pid == command && sample.sampled_at_ms > 0)
+                        .map_or(now_ms, |sample| {
+                            sample.sampled_at_ms.saturating_sub(sample.age_ms)
+                        })
+                });
+            let since_ms = prev
+                .as_ref()
                 .filter(|seen| seen.ran == ran)
                 .map_or(now_ms, |seen| seen.since_ms);
-            self.commands.insert(command, Seen { ran, since_ms });
+            let (quiet_since_ms, quiet_cpu_ticks, quiet_written_bytes, quiet_io_bytes) = match prev
+            {
+                None => (now_ms, 0, 0, 0),
+                Some(prev) => {
+                    let delta_ticks = cpu_ticks.saturating_sub(prev.last_cpu_ticks);
+                    let delta_written = written_bytes.saturating_sub(prev.last_written_bytes);
+                    let delta_io = io_bytes.saturating_sub(prev.last_io_bytes);
+                    let next_quiet_ticks = prev.quiet_cpu_ticks.saturating_add(delta_ticks);
+                    let next_quiet_written = prev.quiet_written_bytes.saturating_add(delta_written);
+                    let next_quiet_io = prev.quiet_io_bytes.saturating_add(delta_io);
+                    let delta_cpu_ms = ticks_to_ms(delta_ticks);
+                    let quiet_cpu_ms = ticks_to_ms(next_quiet_ticks);
+                    let elapsed_quiet_ms = now_ms.saturating_sub(prev.quiet_since_ms);
+                    let active_cpu = quiet_cpu_ms.saturating_mul(ACTIVE_CPU_RATIO_DENOM)
+                        >= elapsed_quiet_ms.max(ACTIVE_CPU_MIN_WINDOW_MS)
+                        || (delta_cpu_ms >= ACTIVE_CPU_BURST_MS
+                            && delta_cpu_ms.saturating_mul(ACTIVE_CPU_BURST_RATIO_DENOM) >= dt_ms);
+                    let active_disk = delta_written >= ACTIVE_DISK_WRITE_BURST_BYTES
+                        || next_quiet_written >= ACTIVE_DISK_WRITE_WINDOW_BYTES
+                        || next_quiet_io >= ACTIVE_DISK_IO_WINDOW_BYTES;
+                    if active_cpu || active_disk {
+                        (now_ms, 0, 0, 0)
+                    } else {
+                        (
+                            prev.quiet_since_ms,
+                            next_quiet_ticks,
+                            next_quiet_written,
+                            next_quiet_io,
+                        )
+                    }
+                }
+            };
+            self.commands.insert(
+                command,
+                Seen {
+                    ran,
+                    started_at_ms,
+                    since_ms,
+                    quiet_since_ms,
+                    quiet_cpu_ticks,
+                    last_cpu_ticks: cpu_ticks,
+                    quiet_written_bytes,
+                    last_written_bytes: written_bytes,
+                    quiet_io_bytes,
+                    last_io_bytes: io_bytes,
+                },
+            );
         }
         self.commands.clone()
     }
 }
 
-/// Processor time and switches of `pid` so far; `None` where they cannot be read.
+fn is_deliberate_long_sleep(pid: u32) -> bool {
+    let Some(argv) = super::admission::arguments_of(pid) else {
+        return true;
+    };
+    parse_sleep_duration_secs(&argv).is_none_or(|secs| secs >= DELIBERATE_SLEEP_MIN_SECS)
+}
+
+fn parse_sleep_duration_secs(argv: &[String]) -> Option<f64> {
+    let mut total = 0.0f64;
+    let mut saw_arg = false;
+    for arg in argv.iter().skip(1) {
+        if arg.starts_with('-') {
+            continue;
+        }
+        saw_arg = true;
+        if arg.eq_ignore_ascii_case("inf") || arg.eq_ignore_ascii_case("infinity") {
+            return Some(f64::INFINITY);
+        }
+        let (num, mult) = match arg.as_bytes().last().copied() {
+            Some(b's') => (&arg[..arg.len() - 1], 1.0),
+            Some(b'm') => (&arg[..arg.len() - 1], 60.0),
+            Some(b'h') => (&arg[..arg.len() - 1], 3600.0),
+            Some(b'd') => (&arg[..arg.len() - 1], 86400.0),
+            _ => (arg.as_str(), 1.0),
+        };
+        let value = num.parse::<f64>().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        total += value * mult;
+    }
+    saw_arg.then_some(total)
+}
+
+/// Processor time (own + reaped children) and switches of `pid` so far; `None` where unreadable.
 #[cfg(target_os = "linux")]
 pub fn ran(pid: u32) -> Option<Ran> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command's name may hold spaces and parentheses: the fields start after its last one.
-    let fields = stat.rsplit_once(") ")?.1.split_ascii_whitespace();
-    let time = fields
-        .skip(11)
-        .take(2)
-        .map(|ticks| ticks.parse::<u64>().ok())
-        .sum::<Option<u64>>()?;
+    let mut fields = stat.rsplit_once(") ")?.1.split_ascii_whitespace().skip(11);
+    let utime = fields.next()?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
+    let cutime = fields.next()?.parse::<u64>().ok()?;
+    let cstime = fields.next()?.parse::<u64>().ok()?;
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let switches = status
         .lines()
         .filter(|line| line.contains("ctxt_switches:"))
         .filter_map(|line| line.split_ascii_whitespace().nth(1)?.parse::<u64>().ok())
         .sum();
-    Some((time, switches))
+    Some(Ran {
+        time: utime.saturating_add(stime),
+        children_time: cutime.saturating_add(cstime),
+        switches,
+    })
 }
 
 /// Not told apart here: no command counts as standing still.
@@ -99,13 +282,36 @@ pub fn ran(_pid: u32) -> Option<Ran> {
     None
 }
 
-/// A command nothing of which has run since `since_ms`.
+/// A command that stands still: either none of its processes ran for [`STILL_AFTER_MS`], or it
+/// produced no output with negligible processor/disk work for [`QUIET_AFTER_MS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StillCommand {
     /// What stops this command and nothing else.
     pub process_id: String,
     pub command: String,
+    /// When the command started (unix ms, stable across looks).
+    pub started_at_ms: u64,
     pub since_ms: u64,
+    /// True when the command still used a little processor time without output (row 2548);
+    /// false when none of its processes ran at all (row 1964).
+    pub quiet_without_output: bool,
+    /// Redacted, single-line tail from the command's tool stream or redirected output file.
+    pub last_output_line: Option<String>,
+}
+
+/// Keep the last real tick on the test clock while the stall sweeps advance.
+/// Only a command that has actually woken without resetting its quiet period qualifies.
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub fn hold_ticking_command_at_for_test(key: &str, at: u64) -> Option<std::sync::mpsc::Sender<()>> {
+    let state = observation_for_key(key)?;
+    let resume = super::pause_sampling_for_key(key);
+    let mut observation = state.lock().unwrap();
+    let seen = observation
+        .still
+        .values_mut()
+        .find(|seen| seen.since_ms > seen.quiet_since_ms)?;
+    seen.since_ms = at;
+    Some(resume)
 }
 
 /// The longest standing command of `key` that began at or after `started_after_ms`.
@@ -114,14 +320,35 @@ pub fn still_command_for_key(
     started_after_ms: u64,
     now_ms: u64,
 ) -> Option<StillCommand> {
+    still_command_for_key_with_output(key, started_after_ms, None, None, now_ms)
+}
+
+/// Same as [`still_command_for_key`], incorporating the latest tool-stream output timestamp and
+/// line so commands actively streaming output never trigger false cards and hung commands carry
+/// their last output line.
+pub fn still_command_for_key_with_output(
+    key: &str,
+    started_after_ms: u64,
+    last_output_at_ms: Option<u64>,
+    last_output_line: Option<String>,
+    now_ms: u64,
+) -> Option<StillCommand> {
     let state = observation_for_key(key)?;
     let observation = state.lock().unwrap_or_else(|e| e.into_inner());
-    still_command(&observation, started_after_ms, now_ms)
+    still_command(
+        &observation,
+        started_after_ms,
+        last_output_at_ms,
+        last_output_line.as_deref(),
+        now_ms,
+    )
 }
 
 fn still_command(
     observation: &Observation,
     started_after_ms: u64,
+    tool_last_output_at_ms: Option<u64>,
+    tool_last_output_line: Option<&str>,
     now_ms: u64,
 ) -> Option<StillCommand> {
     let sample_of = |pid: u32| observation.samples.iter().find(|sample| sample.pid == pid);
@@ -130,9 +357,15 @@ fn still_command(
         .iter()
         .filter_map(|(top, seen)| {
             let sample = sample_of(*top).filter(|sample| !sample.outlived)?;
-            if now_ms.saturating_sub(seen.since_ms) < STILL_AFTER_MS
-                || sample.sampled_at_ms.saturating_sub(sample.age_ms) < started_after_ms
-            {
+            if sample.sampled_at_ms.saturating_sub(sample.age_ms) < started_after_ms {
+                return None;
+            }
+            let tool_out = tool_last_output_at_ms.unwrap_or(0);
+            let dead_still_since = seen.since_ms.max(tool_out);
+            let quiet_since = seen.quiet_since_ms.max(tool_out);
+            let dead_still = now_ms.saturating_sub(dead_still_since) >= STILL_AFTER_MS;
+            let quiet_still = now_ms.saturating_sub(quiet_since) >= QUIET_AFTER_MS;
+            if !dead_still && !quiet_still {
                 return None;
             }
             let parts = observation
@@ -157,18 +390,154 @@ fn still_command(
                 [command] => command.effective,
                 _ => *top,
             };
+            // Inspect regular-file stdout/stderr only after a command has crossed a threshold:
+            // if it wrote to its log file recently, it is still producing output; otherwise, use
+            // its last non-empty line when the provider did not stream tool output.
+            let file_output = regular_output_file_status(
+                observation.root,
+                shown,
+                seen.ran.keys().copied(),
+                seen.started_at_ms,
+                now_ms,
+                tool_last_output_line.is_none(),
+            );
+            let file_mtime = file_output.as_ref().map(|info| info.mtime_ms).unwrap_or(0);
+            let effective_dead_since = dead_still_since.max(file_mtime);
+            let effective_quiet_since = quiet_since.max(file_mtime);
+            let dead_still = now_ms.saturating_sub(effective_dead_since) >= STILL_AFTER_MS;
+            let quiet_still = now_ms.saturating_sub(effective_quiet_since) >= QUIET_AFTER_MS;
+            if !dead_still && !quiet_still {
+                return None;
+            }
+            let (since_ms, quiet_without_output) = if dead_still {
+                (effective_dead_since, false)
+            } else {
+                (effective_quiet_since, true)
+            };
             let runs = super::admission::arguments_of(shown)
                 .map(|argv| super::command_line(&argv))
                 .filter(|line| !line.is_empty())
                 .or_else(|| sample_of(shown).map(|sample| sample.command.clone()))
                 .unwrap_or_else(|| sample.command.clone());
+            let last_output_line = tool_last_output_line
+                .map(str::to_owned)
+                .or_else(|| file_output.and_then(|info| info.last_line));
             Some(StillCommand {
                 process_id: sample.process_id.clone(),
                 command: crate::secret_redaction::redact_secrets(&runs).into_owned(),
-                since_ms: seen.since_ms,
+                started_at_ms: seen.started_at_ms,
+                since_ms,
+                quiet_without_output,
+                last_output_line,
             })
         })
         .min_by_key(|command| command.since_ms)
+}
+
+struct RegularOutputFile {
+    mtime_ms: u64,
+    last_line: Option<String>,
+}
+
+/// Checks stdout/stderr file descriptors of the command's processes when redirected to a regular
+/// file (never pipes, sockets, PTYs, or log files inherited from the kernel or provider harness).
+/// Returns the newest non-empty output file's mtime and, when `read_tail` is true, its redacted
+/// last non-empty line from at most the last 8 KiB.
+#[cfg(target_os = "linux")]
+fn regular_output_file_status(
+    harness_root_pid: u32,
+    preferred_pid: u32,
+    pids: impl IntoIterator<Item = u32>,
+    started_at_ms: u64,
+    now_ms: u64,
+    read_tail: bool,
+) -> Option<RegularOutputFile> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::UNIX_EPOCH;
+
+    // Exclude any regular file inherited from the kernel itself or the provider harness root
+    // (such as a test runner's or daemon's own log file).
+    let mut inherited = Vec::<(u64, u64)>::new();
+    for base in [
+        format!("/proc/{harness_root_pid}/fd"),
+        "/proc/self/fd".to_owned(),
+    ] {
+        for fd in [1u8, 2u8] {
+            if let Ok(meta) = std::fs::metadata(format!("{base}/{fd}")) {
+                if meta.is_file() {
+                    inherited.push((meta.dev(), meta.ino()));
+                }
+            }
+        }
+    }
+
+    let mut ordered = vec![preferred_pid];
+    for pid in pids {
+        if pid != preferred_pid {
+            ordered.push(pid);
+        }
+    }
+    let min_mtime_ms = started_at_ms.saturating_sub(2_000);
+    let mut best: Option<(u64, String, u64)> = None;
+    for pid in ordered {
+        for fd in [1u8, 2u8] {
+            let path = format!("/proc/{pid}/fd/{fd}");
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            if inherited.contains(&(meta.dev(), meta.ino())) {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH) else {
+                continue;
+            };
+            let mtime_ms = u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX);
+            if mtime_ms < min_mtime_ms || mtime_ms > now_ms {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(prev, _, _)| mtime_ms > *prev) {
+                best = Some((mtime_ms, path, meta.len()));
+            }
+        }
+    }
+    let (mtime_ms, path, len) = best?;
+    let last_line = if read_tail {
+        std::fs::File::open(&path).ok().and_then(|mut file| {
+            let start = len.saturating_sub(OUTPUT_FILE_TAIL_BYTES);
+            file.seek(SeekFrom::Start(start)).ok()?;
+            let mut buf = Vec::with_capacity(len.saturating_sub(start) as usize);
+            file.take(OUTPUT_FILE_TAIL_BYTES)
+                .read_to_end(&mut buf)
+                .ok()?;
+            let text = String::from_utf8_lossy(&buf);
+            crate::app::last_non_empty_output_line(&text)
+        })
+    } else {
+        None
+    };
+    Some(RegularOutputFile {
+        mtime_ms,
+        last_line,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn regular_output_file_status(
+    _harness_root_pid: u32,
+    _preferred_pid: u32,
+    _pids: impl IntoIterator<Item = u32>,
+    _started_at_ms: u64,
+    _now_ms: u64,
+    _read_tail: bool,
+) -> Option<RegularOutputFile> {
+    None
 }
 
 #[cfg(test)]
@@ -216,9 +585,17 @@ mod tests {
         assert!(watch.due(look_every_ms()));
         let look = |watch: &mut Watch, now: u64| {
             watch.look(commands.clone(), &samples, now, |pid| match pid {
-                30 => Some((5, now)),
+                30 => Some(Ran {
+                    time: 5,
+                    children_time: 0,
+                    switches: now,
+                }),
                 40 => None,
-                _ => Some((5, 7)),
+                _ => Some(Ran {
+                    time: 5,
+                    children_time: 0,
+                    switches: 7,
+                }),
             })
         };
         let first = 1_000_000;
@@ -232,7 +609,13 @@ mod tests {
         );
         // A part of a command that begins or ends is the command going on.
         let only = BTreeMap::from([(10, vec![10])]);
-        let went_on = watch.look(only, &samples, first + 2_000_000, |_| Some((5, 7)));
+        let went_on = watch.look(only, &samples, first + 2_000_000, |_| {
+            Some(Ran {
+                time: 5,
+                children_time: 0,
+                switches: 7,
+            })
+        });
         assert_eq!(since(went_on), BTreeMap::from([(10, first + 2_000_000)]));
     }
 
@@ -313,5 +696,198 @@ mod tests {
         }
         assert_eq!(before.0, after.0);
         assert_ne!(before.1, after.1);
+    }
+
+    #[test]
+    fn row2548_low_cpu_ticking_command_stands_still_while_silent_build_does_not() {
+        let mut samples = [
+            sample(10, "node"),  // hung page test: ~0.04% CPU + continuous ctxt_switches
+            sample(20, "rustc"), // silent CPU build (row 2252): ~40% CPU
+            sample(30, "ld"),    // silent disk-bound linker (row 2252): 1% CPU + disk writes
+            sample(40, "node"),  // hung script with one short 1s GC spike at 9 min
+            sample(50, "cargo"), // build idle for 9 min, then wakes into 100% CPU burst
+        ];
+        let commands = BTreeMap::from([
+            (10, vec![10]),
+            (20, vec![20]),
+            (30, vec![30]),
+            (40, vec![40]),
+            (50, vec![50]),
+        ]);
+        let mut watch = Watch::default();
+        let t0 = 1_000_000u64;
+        let step_ms = 15_000u64;
+        let hz = clock_ticks_per_second();
+        let mut cpu = BTreeMap::from([(10u32, 0u64), (20, 0), (30, 0), (40, 0), (50, 0)]);
+        let mut switches = BTreeMap::from([(10u32, 1u64), (20, 1), (30, 1), (40, 1), (50, 1)]);
+
+        // Initial look at t0.
+        watch.look(commands.clone(), &samples, t0, |pid| {
+            Some(Ran {
+                time: cpu[&pid],
+                children_time: 0,
+                switches: switches[&pid],
+            })
+        });
+
+        let mut last_seen = BTreeMap::new();
+        for step in 1..=64u64 {
+            let now = t0 + step * step_ms;
+            // 10: hung page test (~1 tick every 5 steps = ~0.013% CPU, context switches every step).
+            if step % 5 == 0 {
+                *cpu.get_mut(&10).unwrap() += 1;
+            }
+            *switches.get_mut(&10).unwrap() += 30;
+            // 20: silent CPU build (~40% of one core = 6s CPU per 15s step).
+            *cpu.get_mut(&20).unwrap() += 6 * hz;
+            *switches.get_mut(&20).unwrap() += 500;
+            // 30: silent disk-bound linker (1% CPU, 512 KiB written every step).
+            *cpu.get_mut(&30).unwrap() += hz / 7;
+            *switches.get_mut(&30).unwrap() += 40;
+            samples[2].disk_written_bytes = Some(step * 512 * 1024);
+            // 40: hung script with one short 1s GC spike at step 36 (9 min).
+            if step == 36 {
+                *cpu.get_mut(&40).unwrap() += hz;
+            }
+            *switches.get_mut(&40).unwrap() += 15;
+            // 50: idle for 9 min, then compiles at 100% CPU at step 36 (15s CPU in one step).
+            if step >= 36 {
+                *cpu.get_mut(&50).unwrap() += 15 * hz;
+            }
+            *switches.get_mut(&50).unwrap() += 10;
+
+            last_seen = watch.look(commands.clone(), &samples, now, |pid| {
+                Some(Ran {
+                    time: cpu[&pid],
+                    children_time: 0,
+                    switches: switches[&pid],
+                })
+            });
+        }
+        let end = t0 + 64 * step_ms;
+        // Hung page test (10) and hung script with 1s GC spike (40) both stayed quiet past QUIET_AFTER_MS.
+        assert_eq!(last_seen[&10].quiet_since_ms, t0);
+        assert!(end - last_seen[&10].quiet_since_ms >= QUIET_AFTER_MS);
+        assert_eq!(last_seen[&40].quiet_since_ms, t0);
+        assert!(end - last_seen[&40].quiet_since_ms >= QUIET_AFTER_MS);
+        // Silent CPU build (20), silent disk-bound linker (30), and woken cargo build (50) all reset.
+        assert_eq!(last_seen[&20].quiet_since_ms, end);
+        assert_eq!(last_seen[&30].quiet_since_ms, end);
+        assert_eq!(last_seen[&50].quiet_since_ms, end);
+    }
+
+    #[test]
+    fn row2548_sleep_duration_parser_separates_polling_loops_from_long_sleeps() {
+        let s = |args: &[&str]| args.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert!(
+            parse_sleep_duration_secs(&s(&["sleep", "0.05"])).unwrap() < DELIBERATE_SLEEP_MIN_SECS
+        );
+        assert!(
+            parse_sleep_duration_secs(&s(&["sleep", "1"])).unwrap() < DELIBERATE_SLEEP_MIN_SECS
+        );
+        assert!(
+            parse_sleep_duration_secs(&s(&["sleep", "30s"])).unwrap() < DELIBERATE_SLEEP_MIN_SECS
+        );
+        assert!(
+            parse_sleep_duration_secs(&s(&["sleep", "60"])).unwrap() >= DELIBERATE_SLEEP_MIN_SECS
+        );
+        assert!(
+            parse_sleep_duration_secs(&s(&["sleep", "5m"])).unwrap() >= DELIBERATE_SLEEP_MIN_SECS
+        );
+        assert!(
+            parse_sleep_duration_secs(&s(&["sleep", "1h"])).unwrap() >= DELIBERATE_SLEEP_MIN_SECS
+        );
+        assert!(parse_sleep_duration_secs(&s(&["sleep", "infinity"]))
+            .unwrap()
+            .is_infinite());
+    }
+
+    /// Row 2548 + Row 2252: side by side in a real process domain, a hung low-CPU script that
+    /// printed its verdict to a log file and keeps waking on a timer IS reported with its last
+    /// output line, while a silent CPU-busy build is NOT reported.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row2548_real_low_cpu_hung_command_reports_last_line_while_silent_busy_build_does_not() {
+        use std::process::Stdio;
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("trial.log");
+        let script = format!(
+            "sh -c 'echo \"starting\"; echo \"VERDICT: PASS (r2548)\"; while :; do sleep 0.05; done' > {} 2>&1 & sh -c 'timeout 40 sh -c \"while :; do :; done\"' >/dev/null 2>&1 & wait",
+            log_path.display()
+        );
+        let mut provider = crate::process_spawn::command("sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let domain = super::super::PreparedDomain::for_tests()
+            .start(provider.id())
+            .unwrap();
+        let key = "row2548-low-cpu-vs-build";
+        domain.bind_key(key);
+        let mut found = None;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let state = observation_for_key(key).expect("watched");
+            let mut observation = state.lock().unwrap();
+            let mut entries = observation
+                .still
+                .iter()
+                .map(|(top, seen)| (*top, seen.quiet_since_ms, seen.since_ms))
+                .collect::<Vec<_>>();
+            entries.sort_by_key(|(_, quiet, _)| *quiet);
+            if let [(hung_top, hung_quiet, hung_since), (busy_top, busy_quiet, _)] = entries[..] {
+                // The hung script keeps waking (since_ms advances) while doing no real work
+                // (quiet_since_ms stays pinned); the silent CPU build keeps advancing quiet_since_ms.
+                if hung_since > hung_quiet
+                    && busy_quiet > hung_quiet + 2 * look_every_ms()
+                    && log_path.exists()
+                {
+                    let at_quiet = hung_quiet + QUIET_AFTER_MS;
+                    // Simulate that both processes kept running up to 5 s before `at_quiet`:
+                    // the hung script only ticked (`since_ms` moved, `quiet_since_ms` stayed pinned),
+                    // while the silent CPU build kept doing real work (`since_ms` and `quiet_since_ms` both moved).
+                    observation.still.get_mut(&hung_top).unwrap().since_ms = at_quiet - 5_000;
+                    let busy = observation.still.get_mut(&busy_top).unwrap();
+                    busy.since_ms = at_quiet - 5_000;
+                    busy.quiet_since_ms = at_quiet - 5_000;
+                    let only_busy =
+                        still_command(&observation, 0, None, None, hung_quiet + QUIET_AFTER_MS - 1);
+                    let reported = still_command(&observation, 0, None, None, at_quiet);
+                    let suppressed_by_recent_output = still_command(
+                        &observation,
+                        0,
+                        Some(at_quiet - 60_000),
+                        Some("still streaming"),
+                        at_quiet,
+                    );
+                    found = Some((only_busy, reported, suppressed_by_recent_output));
+                    break;
+                }
+            }
+        }
+        provider.kill().unwrap();
+        provider.wait().unwrap();
+        drop(domain);
+        let (before, reported, suppressed) =
+            found.expect("observed both hung low-CPU script and silent CPU build");
+        assert_eq!(before, None, "must not fire before QUIET_AFTER_MS");
+        assert_eq!(
+            suppressed, None,
+            "recent tool output must suppress quiet-command card"
+        );
+        let still = reported.expect("hung low-CPU command must be reported at QUIET_AFTER_MS");
+        assert!(still.quiet_without_output);
+        assert_eq!(
+            still.last_output_line.as_deref(),
+            Some("VERDICT: PASS (r2548)")
+        );
+        assert!(
+            !still.command.contains("while :; do :; done"),
+            "silent busy build must never be reported: {:?}",
+            still
+        );
     }
 }

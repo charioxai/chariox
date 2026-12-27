@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-10/MP-11: where the agent of one visitor of a trigger's page works, and all it can see.
 //!
 //! A visitor is a stranger, so their agent starts from an empty view instead of the owner's
@@ -59,6 +62,7 @@ const SIGN_IN_ENDS: &str = "sign-in-ends";
 const FILE_TOOLS: &str = "Read,Glob,Grep,Edit,Write";
 
 /// What a visitor's process keeps of the kernel's environment; everything else may hold a secret.
+#[cfg(target_os = "linux")]
 const KEPT_ENVIRONMENT: &[&str] = &[
     "PATH",
     "LANG",
@@ -116,6 +120,67 @@ impl VisitorPlace {
             .is_some_and(|ends| {
                 ends_soon(ends, now_ms) && account_ends_at_ms.is_some_and(|account| account > ends)
             })
+    }
+
+    /// Verifies that every component from `visitors/` down to this visitor's `files/` and
+    /// `profile/` directories is a real directory (never a symlink) and returns the canonical
+    /// `files/` path.
+    fn verified_files_directory(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<PathBuf, DaemonError> {
+        let places_dir = places();
+        let room = self
+            .root
+            .parent()
+            .ok_or_else(|| refused("a visitor's place has no room directory"))?;
+        let files = self.files();
+        let profile = self.profile();
+        for component in [&places_dir, room, &self.root, &files, &profile] {
+            let meta = std::fs::symlink_metadata(component).map_err(|error| {
+                refused(format!(
+                    "visitor folder `{}` cannot be verified: {error}",
+                    component.display()
+                ))
+            })?;
+            if !meta.file_type().is_dir() {
+                return Err(refused(format!(
+                    "visitor folder `{}` must be a real directory, not a link",
+                    component.display()
+                )));
+            }
+        }
+        let canonical_places = places_dir.canonicalize().map_err(|error| {
+            refused(format!(
+                "visitors root `{}` cannot be canonicalized: {error}",
+                places_dir.display()
+            ))
+        })?;
+        let expected_root = canonical_places
+            .join(crate::agent_temp::short_name(session_id))
+            .join(crate::agent_temp::short_name(agent_id));
+        let canonical_files = files.canonicalize().map_err(|error| {
+            refused(format!(
+                "visitor files folder `{}` cannot be canonicalized: {error}",
+                files.display()
+            ))
+        })?;
+        let canonical_profile = profile.canonicalize().map_err(|error| {
+            refused(format!(
+                "visitor profile folder `{}` cannot be canonicalized: {error}",
+                profile.display()
+            ))
+        })?;
+        if canonical_files != expected_root.join("files")
+            || canonical_profile != expected_root.join("profile")
+        {
+            return Err(refused(format!(
+                "visitor folder `{}` does not match its expected place",
+                files.display()
+            )));
+        }
+        Ok(canonical_files)
     }
 
     pub fn exists(&self) -> bool {
@@ -186,6 +251,53 @@ pub fn may_be_shared(folder: &Path) -> bool {
                 .iter()
                 .any(|secret| secret.starts_with(&folder) || folder.starts_with(secret))
     })
+}
+
+/// The one folder inside the kernel home that this visitor's launch may work in: its own `files`
+/// folder, verified against symlinks, `..` traversal, and renamed folders. Returns `None` for
+/// non-visitor launches so ordinary agents never inherit this exception.
+pub fn authorized_working_directory(
+    request: &LaunchProviderRequest,
+) -> Result<Option<PathBuf>, DaemonError> {
+    if shared_folder(&request.provider_config_overrides).is_none() {
+        return Ok(None);
+    }
+    let agent_id = request
+        .agent_id
+        .as_deref()
+        .ok_or_else(|| refused("a visitor's launch names no agent"))?;
+    let place = VisitorPlace::of(&request.session_id, agent_id);
+    let canonical_files = place.verified_files_directory(&request.session_id, agent_id)?;
+    if let Some(requested) = request.working_directory.as_deref() {
+        let has_parent_dir = requested
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+        let meta = std::fs::symlink_metadata(requested).map_err(|error| {
+            refused(format!(
+                "visitor working directory `{}` cannot be verified: {error}",
+                requested.display()
+            ))
+        })?;
+        if has_parent_dir || !meta.file_type().is_dir() {
+            return Err(refused(format!(
+                "visitor working directory `{}` must be the visitor's own files directory",
+                requested.display()
+            )));
+        }
+        let canonical_requested = requested.canonicalize().map_err(|error| {
+            refused(format!(
+                "visitor working directory `{}` cannot be canonicalized: {error}",
+                requested.display()
+            ))
+        })?;
+        if canonical_requested != canonical_files {
+            return Err(refused(format!(
+                "visitor working directory `{}` is outside its own files directory",
+                requested.display()
+            )));
+        }
+    }
+    Ok(Some(canonical_files))
 }
 
 /// The shared folder of a visitor's run; none for every other run.
@@ -369,6 +481,7 @@ pub fn instructions(shared: &Path, files: &Path, change_shared: bool) -> String 
 }
 
 /// The view of a visitor's process, applied in this order. This is the one list of visible places.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 pub struct View {
     pub links: Vec<(PathBuf, PathBuf)>,
@@ -380,10 +493,12 @@ pub struct View {
     pub directory: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 const SYSTEM_FOLDERS: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
 ];
 /// Of `/etc` only what a program needs to find libraries, names and certificates.
+#[cfg(target_os = "linux")]
 const SYSTEM_FILES: &[&str] = &[
     "/etc/alternatives",
     "/etc/ca-certificates",
@@ -408,6 +523,7 @@ const SYSTEM_FILES: &[&str] = &[
     "/etc/claude-code",
 ];
 
+#[cfg(target_os = "linux")]
 fn visible(
     program: &Path,
     shared: &Path,
@@ -476,6 +592,7 @@ fn visible(
 
 /// The launch of a visitor's agent inside its view. It fails when the view cannot be made; nothing
 /// runs outside it.
+#[cfg(target_os = "linux")]
 pub fn fence(
     mut launch: ProviderLaunchResult,
     request: &LaunchProviderRequest,
@@ -493,6 +610,7 @@ pub fn fence(
         .canonicalize()
         .map_err(|error| refused(format!("{program}: {error}")))?;
     let place = VisitorPlace::of(&request.session_id, agent_id);
+    place.verified_files_directory(&request.session_id, agent_id)?;
     for (name, _) in std::env::vars_os() {
         let Some(name) = name.to_str().map(str::to_owned) else {
             continue;
@@ -514,6 +632,19 @@ pub fn fence(
     launch.pty_program = Some(program);
     launch.pty_args = args;
     Ok(launch)
+}
+
+/// The launch of a visitor's agent inside its view. On operating systems without Linux Bubblewrap
+/// view confinement, visitor launches are refused before constructing a Linux view.
+#[cfg(not(target_os = "linux"))]
+pub fn fence(
+    _launch: ProviderLaunchResult,
+    _request: &LaunchProviderRequest,
+    _shared: &Path,
+) -> Result<ProviderLaunchResult, DaemonError> {
+    Err(refused(
+        "an agent cannot be kept to a visitor's own place on this operating system",
+    ))
 }
 
 fn refused(message: impl Into<String>) -> DaemonError {

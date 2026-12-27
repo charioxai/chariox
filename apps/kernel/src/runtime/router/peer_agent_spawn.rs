@@ -6,12 +6,12 @@ use crate::local::{LocalDaemonRequest, LocalDaemonResponse, SpawnAgentRequest};
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::state::peer_agent_inbound::peer_spawn_key;
 use crate::transport::relay_peer::{
-    PeerAgentRefusal, RelayPeerRequest, RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION,
+    PeerAgentRefusal, RelayPeerRequest, RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION,
 };
 
 fn refused(refusal: PeerAgentRefusal) -> RelayPeerResponse {
     RelayPeerResponse::PeerAgentRefused {
-        protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
         refusal,
     }
 }
@@ -28,7 +28,7 @@ impl CommandRouter {
         request: RelayPeerRequest,
     ) -> Result<RelayPeerResponse, DaemonError> {
         let RelayPeerRequest::SpawnRoomPeer {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id,
             sender_name,
             room,
@@ -46,7 +46,7 @@ impl CommandRouter {
         } = request
         else {
             return Err(crate::durable_state::agent_lifecycle::error(
-                "peer agent protocol version mismatch",
+                crate::transport::relay_peer::PEER_AGENT_VERSION_MISMATCH,
             ));
         };
         if request_id.trim().is_empty() || request_id.len() > 128 {
@@ -171,7 +171,7 @@ impl CommandRouter {
             Err(error) => return Err(error),
         };
         let mut answer = RelayPeerResponse::RoomPeerSpawned {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             duplicate: false,
             agent: self.runtime_state.peer_agent_stamp(&agent),
             alias: agent.alias().unwrap_or(agent.agent_ref()).to_string(),

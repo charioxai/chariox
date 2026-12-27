@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A03: durable timers, watched processes and
 //! driver-owned wake sources. Each wake is a task obligation with a live
 //! registration. Firing commits the inbox occurrence and the wake's receipts
@@ -955,6 +957,23 @@ fn confirm_start(
     save_wake(tx, wake)
 }
 
+/// Whether the wake row `id` still exists and is non-terminal (`scheduled`, `starting`, `running`,
+/// or `cancelling`). Finished-wake retention can drop old terminal rows from `agent_wakes`, so a
+/// missing row also means its watch is gone.
+pub fn wake_is_live(tx: &Transaction<'_>, id: &str) -> Result<bool, DaemonError> {
+    let payload: Option<String> = tx
+        .query_row("SELECT payload FROM agent_wakes WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(sql)?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let wake: AgentWake = decode(&payload)?;
+    Ok(!terminal(&wake))
+}
+
 /// A cancelled task cancels its wakes; so does a Stop of a Done task for the work it retained.
 fn stop_cancels_wake(task: &AgentTaskExecution, wake: &str) -> bool {
     task.state == ExecutionState::Cancelled
@@ -1444,23 +1463,41 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 ));
             }
             // Dead registrations are what keep the sources' last outcomes from waking the agent.
+            // Include already-dead registrations named by this wait too so a watch that ended (and
+            // may already have been purged from `agent_wakes`) still cancels its obligation.
             let mut sources = Vec::new();
+            let mut wait_obligations = Vec::new();
             for mut reg in registrations(tx, &t.task_id)? {
-                if reg.live && wait.registration_ids.contains(&reg.id) {
+                if !wait.registration_ids.contains(&reg.id) {
+                    continue;
+                }
+                if reg.live {
                     reg.live = false;
                     tx.execute(
                         "UPDATE agent_registrations SET payload=?2 WHERE id=?1",
                         params![reg.id, encode(&reg)?],
                     )
                     .map_err(sql)?;
-                    sources.push(reg.source_id);
                 }
+                if let Some(oid) = reg.obligation_id {
+                    wait_obligations.push(oid);
+                }
+                sources.push(reg.source_id);
             }
             for o in &mut t.obligations {
-                if o.requires_resolution()
-                    && o.completion_source()
-                        .is_some_and(|s| sources.iter().any(|x| x == s))
-                {
+                if !o.requires_resolution() {
+                    continue;
+                }
+                let in_wait = wait_obligations.iter().any(|id| id == &o.id)
+                    || wait
+                        .registration_ids
+                        .iter()
+                        .any(|id| id == &format!("completion-{}", o.id))
+                    || o.completion_source()
+                        .is_some_and(|s| sources.iter().any(|x| x == s));
+                let stale_source =
+                    o.status != "open" || (o.reports_after_turn() && !wake_is_live(tx, &o.id)?);
+                if in_wait || stale_source {
                     o.status = "cancelled".into();
                     o.dispatch_state = "cancelled".into();
                 }
@@ -1473,8 +1510,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     "the agent has other open work; cancel the agent's work to end it",
                 ));
             }
-            t.wait = None;
-            t.state = ExecutionState::Done;
+            super::settled_waits::close(tx, &mut t, CANCELLED_WAIT_REASON.into())?;
             t.revision += 1;
             save(tx, &t)?;
             let now = crate::session::unix_epoch_ms();

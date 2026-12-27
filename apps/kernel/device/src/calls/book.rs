@@ -9,15 +9,37 @@ use std::collections::BTreeSet;
 
 use crate::error::DaemonError;
 use crate::local::{
-    CallActor, CallAudioOwner, CallAudioRoute, CallAudit, CallDirection, CallEndReason,
-    CallHandler, CallModemState, CallSnapshot, CallState, CallVoiceMode,
+    CallActor, CallAudioOwner, CallAudioRoute, CallAudit, CallDirection, CallEndCause,
+    CallEndReason, CallHandler, CallModemState, CallSnapshot, CallState, CallVoiceMode,
 };
 
+use super::agent_call::CallEndDetails;
 use super::answering::{ended_by_refusal, listed_again, AnswerInterrupt, AnswerStep};
 use super::bridge::CallAudioUse;
 use super::emergency::normalize_dial_number;
 use super::modem::{ModemCall, ModemCallDirection, ModemCallState};
+use super::qmi_voice::{numbers_match, QmiCallEndRecord, QmiVoiceCallEndReason, QmiVoiceDirection};
+use super::watcher::{ModemCallStateChanged, ModemCallStateReason};
 use super::{is_call_already_gone_error, refuse, CallService, InboundDecision};
+
+/// What action currently owns a tracked call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallAction {
+    #[default]
+    None,
+    /// An action that cannot be preempted (answer, outgoing setup, remote audio attach/detach).
+    Exclusive,
+    /// Audio route, keypad tones, take-over, or hand-to-agent: a hang-up preempts it immediately.
+    Preemptable,
+    /// Hang-up or decline is in flight: no other action may enter or overwrite this call until it finishes.
+    Ending,
+}
+
+impl CallAction {
+    pub fn is_active(self) -> bool {
+        self != Self::None
+    }
+}
 
 /// One open call: its modem identity and what clients see.
 #[derive(Debug, Clone)]
@@ -25,11 +47,8 @@ pub struct TrackedCall {
     pub modem_id: String,
     pub modem_call_id: String,
     pub snapshot: CallSnapshot,
-    /// An action of the person is on its way to the modem; a second one is refused (first answer wins).
-    pub acting: bool,
-    /// The action under way is a microphone or speaker change. A hang-up still goes through:
-    /// the modem ends the call while the voice path settles.
-    pub routing: bool,
+    /// What action of the person is currently on its way to the modem or audio bridge.
+    pub action: CallAction,
     /// True while a Contacts lookup runs for this call and once one was answered, so unknown callers
     /// are not re-queried on every mute/speaker/state update.
     pub contact_lookup_attempted: bool,
@@ -44,6 +63,8 @@ pub struct TrackedCall {
     /// The call rings on until the call agent has finished its turn for the call before. Any action on this call ends
     /// the wait: whoever acts first has it.
     pub agent_waits: bool,
+    /// Why no voice could speak when the agent tried to answer this ringing call (row 2224).
+    pub no_voice_reason: Option<String>,
 }
 
 /// What a `Place` request led to.
@@ -95,6 +116,7 @@ fn new_snapshot(call: &ModemCall, direction: CallDirection, now_ms: u64) -> Call
         },
         agent_unavailable: None,
         text_locked: None,
+        end_cause: None,
     }
 }
 
@@ -104,8 +126,21 @@ pub(super) fn end(
     by: Option<CallActor>,
     now_ms: u64,
 ) {
+    end_with_cause(snapshot, reason, None, by, now_ms);
+}
+
+pub(super) fn end_with_cause(
+    snapshot: &mut CallSnapshot,
+    reason: CallEndReason,
+    end_cause: Option<CallEndCause>,
+    by: Option<CallActor>,
+    now_ms: u64,
+) {
     snapshot.state = CallState::Ended { reason };
     snapshot.ended_at_ms = Some(now_ms);
+    if end_cause.is_some() {
+        snapshot.end_cause = end_cause;
+    }
     if snapshot.audit.ended_by.is_none() {
         snapshot.audit.ended_by = by;
     }
@@ -123,15 +158,132 @@ fn outgoing_snapshot(call: &ModemCall, number: &str, now_ms: u64) -> CallSnapsho
     snapshot
 }
 
-/// How a call the modem ended by itself ended, from what we last saw of it.
-fn modem_end_reason(previous: CallState, state_reason: Option<&str>) -> CallEndReason {
-    if matches!(state_reason, Some("error" | "audio-setup-failed")) {
-        return CallEndReason::Dropped;
-    }
+const MAX_REMEMBERED_MODEM_STATE_CHANGES: usize = 64;
+const MAX_REMEMBERED_QMI_END_REASONS: usize = 32;
+const QMI_END_REASON_MAX_AGE_MS: u64 = 30_000;
+
+/// How a call the modem ended by itself ended, classifying ModemManager `StateReason` and QMI call
+/// end reason into the closed `CallEndCause` enum (Local 1114, row 2542).
+fn modem_end_outcome(
+    previous: CallState,
+    direction: CallDirection,
+    state_reason: Option<ModemCallStateReason>,
+    qmi_end_reason: Option<QmiVoiceCallEndReason>,
+) -> (CallEndReason, Option<CallEndCause>) {
     match previous {
-        CallState::RingingIn => CallEndReason::Missed,
-        _ => CallEndReason::RemoteEnded,
+        CallState::RingingIn => (CallEndReason::Missed, None),
+        CallState::Active => {
+            if matches!(
+                state_reason,
+                Some(ModemCallStateReason::Error | ModemCallStateReason::AudioSetupFailed)
+            ) {
+                (CallEndReason::Dropped, None)
+            } else {
+                (CallEndReason::RemoteEnded, None)
+            }
+        }
+        CallState::Dialing | CallState::RingingOut if direction == CallDirection::Outgoing => {
+            if let Some(qmi) = qmi_end_reason {
+                if let Some(cause) = qmi.outgoing_pre_answer_cause() {
+                    let reason = match cause {
+                        CallEndCause::Declined => CallEndReason::Declined,
+                        CallEndCause::Busy
+                        | CallEndCause::BusyOrRefused
+                        | CallEndCause::NoAnswer => CallEndReason::RemoteEnded,
+                        CallEndCause::CreditOrBarred | CallEndCause::Network => {
+                            CallEndReason::Dropped
+                        }
+                    };
+                    return (reason, Some(cause));
+                }
+            }
+            if matches!(
+                state_reason,
+                Some(ModemCallStateReason::Error | ModemCallStateReason::AudioSetupFailed)
+            ) {
+                return (CallEndReason::Dropped, Some(CallEndCause::Network));
+            }
+            if state_reason == Some(ModemCallStateReason::RefusedOrBusy) {
+                // Without a QMI reason we cannot tell busy vs declined and must name neither operator nor credit.
+                return (
+                    CallEndReason::RemoteEnded,
+                    Some(CallEndCause::BusyOrRefused),
+                );
+            }
+            // Ended while still dialing (never reached RingingOut) with no QMI reason: network failure, no credit claim.
+            if previous == CallState::Dialing {
+                return (CallEndReason::Dropped, Some(CallEndCause::Network));
+            }
+            (CallEndReason::RemoteEnded, Some(CallEndCause::NoAnswer))
+        }
+        _ => {
+            if matches!(
+                state_reason,
+                Some(ModemCallStateReason::Error | ModemCallStateReason::AudioSetupFailed)
+            ) {
+                (CallEndReason::Dropped, None)
+            } else {
+                (CallEndReason::RemoteEnded, None)
+            }
+        }
     }
+}
+
+fn take_matching_qmi_end_reason(
+    records: &mut std::collections::VecDeque<QmiCallEndRecord>,
+    direction: CallDirection,
+    number: Option<&str>,
+    now_ms: u64,
+) -> Option<QmiVoiceCallEndReason> {
+    records
+        .retain(|record| now_ms.saturating_sub(record.observed_at_ms) <= QMI_END_REASON_MAX_AGE_MS);
+    let wanted_dir = match direction {
+        CallDirection::Outgoing => QmiVoiceDirection::Mo,
+        CallDirection::Incoming => QmiVoiceDirection::Mt,
+    };
+    let index = records.iter().rposition(|record| {
+        let dir_ok =
+            record.direction == wanted_dir || record.direction == QmiVoiceDirection::Unknown;
+        if !dir_ok {
+            return false;
+        }
+        match (number, record.number.as_deref()) {
+            (Some(expected), Some(actual)) => numbers_match(expected, actual),
+            (None, None) => true,
+            // Some modems omit remote_party_number on the final END indication when only one call exists.
+            (_, None) => true,
+            _ => false,
+        }
+    })?;
+    records.remove(index).map(|record| record.end_reason)
+}
+
+fn resolve_modem_state_reason(
+    mmcli_reason: Option<&str>,
+    watched: Option<&ModemCallStateChanged>,
+) -> Option<ModemCallStateReason> {
+    let from_mmcli = mmcli_reason
+        .and_then(ModemCallStateReason::from_mmcli_str)
+        .filter(|reason| *reason != ModemCallStateReason::Unknown);
+    from_mmcli.or_else(|| {
+        watched
+            .map(|change| change.reason)
+            .filter(|reason| *reason != ModemCallStateReason::Unknown)
+    })
+}
+
+fn effective_previous_state(
+    previous: CallState,
+    watched: Option<&ModemCallStateChanged>,
+) -> CallState {
+    if previous == CallState::Dialing {
+        if let Some(change) = watched {
+            if change.old_state == Some(ModemCallState::RingingOut) {
+                return CallState::RingingOut;
+            }
+        }
+    }
+    previous
 }
 
 impl CallService {
@@ -139,7 +291,7 @@ impl CallService {
     pub async fn watch_modem(&self) -> CallModemState {
         let listed = self.backend.list_modems().await;
         let failed = listed.is_err();
-        let modem = match listed {
+        let mut modem = match listed {
             Ok(modems) => modems.into_iter().find(|modem| modem.voice_capable),
             Err(error) => {
                 crate::logging::warn_with_fields(
@@ -150,6 +302,13 @@ impl CallService {
                 None
             }
         };
+        if let Some(ref mut watched) = modem {
+            if let Some(sim_id) = watched.sim_id.as_deref() {
+                if let Ok(numbers) = self.backend.list_sim_emergency_numbers(sim_id).await {
+                    watched.emergency_numbers = numbers;
+                }
+            }
+        }
         let state = match &modem {
             Some(modem) => CallModemState::Watching {
                 modem_id: modem.id.clone(),
@@ -163,14 +322,50 @@ impl CallService {
         service.modem_ended.clear();
         service.kernel_ended.clear();
         service.held_back.clear();
+        service.modem_state_changes.clear();
+        service.qmi_end_reasons.clear();
+        service.reconcile_skipped_acting = false;
         drop(service);
         self.modem_searches.send_replace(failed);
+        if matches!(state, CallModemState::Watching { .. }) {
+            self.modem_ready.send_modify(|generation| *generation += 1);
+        }
         state
+    }
+
+    /// Records a ModemManager `Call.StateChanged` signal before the coalesced `mmcli` read runs so fast call
+    /// deletions never drop the termination reason (row 2542).
+    pub fn record_modem_state_changed(&self, change: ModemCallStateChanged) {
+        let mut state = self.lock();
+        if state.modem_state_changes.len() >= MAX_REMEMBERED_MODEM_STATE_CHANGES
+            && !state.modem_state_changes.contains_key(&change.call_id)
+        {
+            if let Some(oldest) = state.modem_state_changes.keys().next().cloned() {
+                state.modem_state_changes.remove(&oldest);
+            }
+        }
+        state
+            .modem_state_changes
+            .insert(change.call_id.clone(), change);
+    }
+
+    /// Records a call end reason from `QMI_VOICE_ALL_CALL_STATUS_IND` (`0x002E`) (row 2542).
+    pub fn record_qmi_call_end_reason(&self, record: QmiCallEndRecord) {
+        let mut state = self.lock();
+        if state.qmi_end_reasons.len() >= MAX_REMEMBERED_QMI_END_REASONS {
+            state.qmi_end_reasons.pop_front();
+        }
+        state.qmi_end_reasons.push_back(record);
     }
 
     /// Moves with each search for the voice modem: true when no list of modems came back.
     pub fn modem_searches(&self) -> tokio::sync::watch::Receiver<bool> {
         self.modem_searches.subscribe()
+    }
+
+    /// Moves whenever `watch_modem` finds or recovers a voice-capable modem (row 2542).
+    pub fn modem_ready(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.modem_ready.subscribe()
     }
 
     pub fn modem_state(&self) -> CallModemState {
@@ -225,21 +420,62 @@ impl CallService {
     /// The person's "Agent answers" could not be done: the call keeps ringing and shows why.
     pub fn mark_agent_unavailable(&self, call_id: &str, reason: &str) -> Option<CallSnapshot> {
         let mut state = self.lock();
-        let tracked = state
-            .calls
-            .get_mut(call_id)
-            .filter(|tracked| tracked.snapshot.state == CallState::RingingIn && !tracked.acting)?;
+        let tracked = state.calls.get_mut(call_id).filter(|tracked| {
+            tracked.snapshot.state == CallState::RingingIn && !tracked.action.is_active()
+        })?;
         tracked.snapshot.agent_unavailable = Some(reason.to_string());
         Some(tracked.snapshot.clone())
+    }
+
+    /// No voice could speak when the agent tried to answer this ringing call (row 2224): the call
+    /// stays ringing and remembers the reason for this ringing card until a voice becomes ready.
+    pub fn mark_call_no_voice(&self, call_id: &str, reason: &str) -> Option<CallSnapshot> {
+        let mut state = self.lock();
+        let tracked = state.calls.get_mut(call_id).filter(|tracked| {
+            tracked.snapshot.state == CallState::RingingIn && !tracked.action.is_active()
+        })?;
+        tracked.snapshot.agent_unavailable = Some(reason.to_string());
+        tracked.no_voice_reason = Some(reason.to_string());
+        Some(tracked.snapshot.clone())
+    }
+
+    /// Remembered per-call no-voice reason while this call still rings and the local voice is not ready.
+    pub fn call_no_voice_reason(&self, call_id: &str) -> Option<String> {
+        if self.local_voice_ready() {
+            return None;
+        }
+        self.lock().calls.get(call_id).and_then(|tracked| {
+            (tracked.snapshot.state == CallState::RingingIn)
+                .then(|| tracked.no_voice_reason.clone())
+                .flatten()
+        })
+    }
+
+    /// Clears remembered per-call no-voice refusals on ringing calls after voice or Vault state
+    /// changes (row 2224) so a still-ringing call can re-check readiness immediately.
+    pub fn clear_call_no_voice_reasons(&self) {
+        let changed = {
+            let mut state = self.lock();
+            let mut changed = false;
+            for tracked in state.calls.values_mut() {
+                if tracked.no_voice_reason.take().is_some() {
+                    tracked.snapshot.agent_unavailable = None;
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.changes.record_change();
+        }
     }
 
     /// The ringing call now waits for the call agent; none when it does not ring or somebody acts on it already.
     pub fn begin_agent_wait(&self, call_id: &str) -> Option<CallSnapshot> {
         let mut state = self.lock();
-        let tracked = state
-            .calls
-            .get_mut(call_id)
-            .filter(|tracked| tracked.snapshot.state == CallState::RingingIn && !tracked.acting)?;
+        let tracked = state.calls.get_mut(call_id).filter(|tracked| {
+            tracked.snapshot.state == CallState::RingingIn && !tracked.action.is_active()
+        })?;
         tracked.agent_waits = true;
         Some(tracked.snapshot.clone())
     }
@@ -292,6 +528,7 @@ impl CallService {
         let policy = self.policy();
         {
             let mut state = self.lock();
+            state.reconcile_skipped_acting = false;
             let never_accepted: BTreeSet<(String, String)> = state
                 .active_calls
                 .iter()
@@ -301,7 +538,8 @@ impl CallService {
             let tracked_ids: Vec<String> = state.calls.keys().cloned().collect();
             for call_id in tracked_ids {
                 let tracked = &state.calls[&call_id];
-                if tracked.acting {
+                if tracked.action.is_active() {
+                    state.reconcile_skipped_acting = true;
                     continue;
                 }
                 let seen = modem_calls.iter().find(|call| {
@@ -323,24 +561,82 @@ impl CallService {
                     }))
                 .then(|| listed_again(&modem_calls, &state.calls, tracked))
                 .flatten();
-                let tracked = state.calls.get_mut(&call_id).expect("listed key");
                 if let Some(again) = again {
+                    let tracked = state.calls.get_mut(&call_id).expect("listed key");
                     let old = tracked.follow(&again.id);
                     tracked.answer = AnswerStep::None;
                     state.kernel_ended.insert(old);
                     continue;
                 }
-                let before = tracked.snapshot.clone();
+                let (tracked_modem_call_id, before) = {
+                    let tracked = state.calls.get(&call_id).expect("listed key");
+                    (tracked.modem_call_id.clone(), tracked.snapshot.clone())
+                };
+                let watched = state
+                    .modem_state_changes
+                    .get(&tracked_modem_call_id)
+                    .cloned();
+                let mut end_cause: Option<CallEndDetails> = None;
                 match seen.map(|call| (call.state, call.state_reason.as_deref())) {
                     None => {
-                        let reason = modem_end_reason(before.state, None);
-                        end(&mut tracked.snapshot, reason, None, now_ms);
+                        let modem_state_reason = resolve_modem_state_reason(None, watched.as_ref());
+                        let qmi_end_reason = take_matching_qmi_end_reason(
+                            &mut state.qmi_end_reasons,
+                            before.direction,
+                            before.number.as_deref(),
+                            now_ms,
+                        );
+                        let effective_before =
+                            effective_previous_state(before.state, watched.as_ref());
+                        let (reason, wire_cause) = modem_end_outcome(
+                            effective_before,
+                            before.direction,
+                            modem_state_reason,
+                            qmi_end_reason,
+                        );
+                        let tracked = state.calls.get_mut(&call_id).expect("listed key");
+                        end_with_cause(&mut tracked.snapshot, reason, wire_cause, None, now_ms);
+                        end_cause = Some(CallEndDetails {
+                            reason,
+                            end_cause: wire_cause,
+                            answered: before.answered_at_ms.is_some(),
+                            modem_state_reason,
+                            qmi_end_reason,
+                        });
+                        let modem_call_id = tracked.modem_call_id.clone();
+                        state.modem_state_changes.remove(&modem_call_id);
                     }
                     Some((ModemCallState::Terminated, state_reason)) => {
-                        let reason = modem_end_reason(before.state, state_reason);
-                        end(&mut tracked.snapshot, reason, None, now_ms);
+                        let modem_state_reason =
+                            resolve_modem_state_reason(state_reason, watched.as_ref());
+                        let qmi_end_reason = take_matching_qmi_end_reason(
+                            &mut state.qmi_end_reasons,
+                            before.direction,
+                            before.number.as_deref(),
+                            now_ms,
+                        );
+                        let effective_before =
+                            effective_previous_state(before.state, watched.as_ref());
+                        let (reason, wire_cause) = modem_end_outcome(
+                            effective_before,
+                            before.direction,
+                            modem_state_reason,
+                            qmi_end_reason,
+                        );
+                        let tracked = state.calls.get_mut(&call_id).expect("listed key");
+                        end_with_cause(&mut tracked.snapshot, reason, wire_cause, None, now_ms);
+                        end_cause = Some(CallEndDetails {
+                            reason,
+                            end_cause: wire_cause,
+                            answered: before.answered_at_ms.is_some(),
+                            modem_state_reason,
+                            qmi_end_reason,
+                        });
+                        let modem_call_id = tracked.modem_call_id.clone();
+                        state.modem_state_changes.remove(&modem_call_id);
                     }
                     Some((ModemCallState::Active, _)) => {
+                        let tracked = state.calls.get_mut(&call_id).expect("listed key");
                         if before.state != CallState::Active {
                             tracked.snapshot.state = CallState::Active;
                             tracked.snapshot.answered_at_ms.get_or_insert(now_ms);
@@ -355,10 +651,12 @@ impl CallService {
                         }
                     }
                     Some((ModemCallState::RingingOut, _)) => {
+                        let tracked = state.calls.get_mut(&call_id).expect("listed key");
                         tracked.snapshot.state = CallState::RingingOut;
                     }
                     Some(_) => {}
                 }
+                let tracked = state.calls.get(&call_id).expect("listed key");
                 if tracked.snapshot != before {
                     if tracked.snapshot.state != before.state {
                         crate::logging::info_with_fields(
@@ -368,8 +666,24 @@ impl CallService {
                                 "call_id": tracked.snapshot.call_id,
                                 "direction": tracked.snapshot.direction,
                                 "state": tracked.snapshot.state,
+                                "modem_state_reason": end_cause
+                                    .as_ref()
+                                    .and_then(|c| c.modem_state_reason)
+                                    .map(|r| r.as_mmcli_str()),
+                                "qmi_end_reason": end_cause
+                                    .as_ref()
+                                    .and_then(|c| c.qmi_end_reason)
+                                    .map(|r| serde_json::json!({ "code": r.code(), "name": r.name() })),
                             }),
                         );
+                    }
+                    if let Some(cause) = end_cause {
+                        ended.push((
+                            tracked.snapshot.call_id.clone(),
+                            tracked.modem_id.clone(),
+                            tracked.modem_call_id.clone(),
+                            Some(cause),
+                        ));
                     }
                     changed.push(tracked.snapshot.clone());
                 }
@@ -393,14 +707,14 @@ impl CallService {
                         modem_id: call.modem_id,
                         modem_call_id: call.id,
                         snapshot,
-                        acting: false,
-                        routing: false,
+                        action: CallAction::None,
                         contact_lookup_attempted: false,
                         context: None,
                         hand_over_prepared: false,
                         screen_drawn: false,
                         answer: AnswerStep::None,
                         agent_waits: false,
+                        no_voice_reason: None,
                     },
                 );
             }
@@ -434,14 +748,14 @@ impl CallService {
                                 modem_id: call.modem_id.clone(),
                                 modem_call_id: call.id.clone(),
                                 snapshot,
-                                acting: false,
-                                routing: false,
+                                action: CallAction::None,
                                 contact_lookup_attempted: false,
                                 context: None,
                                 hand_over_prepared: false,
                                 screen_drawn: false,
                                 answer: AnswerStep::None,
                                 agent_waits: false,
+                                no_voice_reason: None,
                             },
                         );
                     }
@@ -470,14 +784,14 @@ impl CallService {
                                 modem_id: call.modem_id.clone(),
                                 modem_call_id: call.id.clone(),
                                 snapshot,
-                                acting: false,
-                                routing: false,
+                                action: CallAction::None,
                                 contact_lookup_attempted: false,
                                 context: None,
                                 hand_over_prepared: false,
                                 screen_drawn: false,
                                 answer: AnswerStep::None,
                                 agent_waits: false,
+                                no_voice_reason: None,
                             },
                         );
                     }
@@ -485,24 +799,32 @@ impl CallService {
             }
             state.calls.retain(|_, tracked| {
                 let open = !matches!(tracked.snapshot.state, CallState::Ended { .. });
-                if !open {
+                if !open
+                    && !ended
+                        .iter()
+                        .any(|(id, _, _, _)| id == &tracked.snapshot.call_id)
+                {
                     ended.push((
                         tracked.snapshot.call_id.clone(),
                         tracked.modem_id.clone(),
                         tracked.modem_call_id.clone(),
+                        None,
                     ));
                 }
                 open
             });
-            for (_, modem_id, modem_call_id) in &ended {
+            for (_, modem_id, modem_call_id, _) in &ended {
                 state
                     .kernel_ended
                     .insert((modem_id.clone(), modem_call_id.clone()));
             }
         }
-        for (call_id, modem_id, modem_call_id) in ended {
+        for (call_id, modem_id, modem_call_id, cause) in ended {
             self.stop_remote_audio(&call_id, "call_ended");
-            self.stop_agent_voice(&call_id);
+            match cause {
+                Some(cause) => self.stop_agent_voice_with_cause(&call_id, cause),
+                None => self.stop_agent_voice(&call_id),
+            }
             self.release_bridge(modem_id, modem_call_id).await;
         }
         for call_id in agent_answered {
@@ -635,14 +957,14 @@ impl CallService {
                 modem_id: call.modem_id,
                 modem_call_id: call.id,
                 snapshot: snapshot.clone(),
-                acting: false,
-                routing: false,
+                action: CallAction::None,
                 contact_lookup_attempted: false,
                 context: None,
                 hand_over_prepared: false,
                 screen_drawn: false,
                 answer: AnswerStep::None,
                 agent_waits: false,
+                no_voice_reason: None,
             },
         );
         snapshot
@@ -677,7 +999,7 @@ impl CallService {
                 .find(|(_, tracked)| {
                     tracked.modem_id == modem_id && tracked.modem_call_id == modem_call_id
                 })
-                .map(|(call_id, tracked)| (call_id.clone(), tracked.acting));
+                .map(|(call_id, tracked)| (call_id.clone(), tracked.action.is_active()));
             match open {
                 Some((_, true)) => return false,
                 Some((call_id, false)) => state.calls.remove(&call_id),
@@ -685,11 +1007,38 @@ impl CallService {
             }
         };
         if let Some(TrackedCall { mut snapshot, .. }) = closed {
-            self.lock()
-                .kernel_ended
-                .insert((modem_id.to_string(), modem_call_id.to_string()));
-            let reason = modem_end_reason(snapshot.state, None);
-            end(&mut snapshot, reason, None, crate::session::unix_epoch_ms());
+            let now_ms = crate::session::unix_epoch_ms();
+            let (reason, wire_cause, cause) = {
+                let mut state = self.lock();
+                state
+                    .kernel_ended
+                    .insert((modem_id.to_string(), modem_call_id.to_string()));
+                let watched = state.modem_state_changes.remove(modem_call_id);
+                let modem_state_reason = resolve_modem_state_reason(None, watched.as_ref());
+                let qmi_end_reason = take_matching_qmi_end_reason(
+                    &mut state.qmi_end_reasons,
+                    snapshot.direction,
+                    snapshot.number.as_deref(),
+                    now_ms,
+                );
+                let effective_before = effective_previous_state(snapshot.state, watched.as_ref());
+                let (reason, wire_cause) = modem_end_outcome(
+                    effective_before,
+                    snapshot.direction,
+                    modem_state_reason,
+                    qmi_end_reason,
+                );
+                let cause = CallEndDetails {
+                    reason,
+                    end_cause: wire_cause,
+                    answered: snapshot.answered_at_ms.is_some(),
+                    modem_state_reason,
+                    qmi_end_reason,
+                };
+                (reason, wire_cause, cause)
+            };
+            end_with_cause(&mut snapshot, reason, wire_cause, None, now_ms);
+            self.stop_agent_voice_with_cause(&snapshot.call_id, cause);
             self.unpublished
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -707,7 +1056,24 @@ impl CallService {
         call_id: &str,
         ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
     ) -> Result<TrackedCall, DaemonError> {
-        self.take_action(call_id, false, AnswerStep::None, ready)
+        self.take_action(call_id, CallAction::Exclusive, AnswerStep::None, ready)
+    }
+
+    /// Takes an open call for a route change, take-over, or hand-to-agent that hang-up can preempt immediately.
+    pub fn begin_preemptable_action(
+        &self,
+        call_id: &str,
+        ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
+    ) -> Result<TrackedCall, DaemonError> {
+        self.take_action(call_id, CallAction::Preemptable, AnswerStep::None, ready)
+    }
+
+    /// True once the call has already ended or a hang-up has preempted the running action.
+    pub fn call_is_ending_or_ended(&self, call_id: &str) -> bool {
+        self.lock().calls.get(call_id).is_none_or(|tracked| {
+            tracked.action == CallAction::Ending
+                || matches!(tracked.snapshot.state, CallState::Ended { .. })
+        })
     }
 
     /// Takes a ringing call for a person's answer. A decline meanwhile stops it (`decline_over_answer`).
@@ -727,29 +1093,31 @@ impl CallService {
             taken_over: false,
             refused: false,
         };
-        self.take_action(call_id, false, running, |call| match call.state {
-            CallState::RingingIn => Ok(()),
-            _ => Err(refuse(
-                "call_not_ringing",
-                "This call is no longer ringing.",
-                false,
-            )),
+        self.take_action(call_id, CallAction::Exclusive, running, |call| {
+            match call.state {
+                CallState::RingingIn => Ok(()),
+                _ => Err(refuse(
+                    "call_not_ringing",
+                    "This call is no longer ringing.",
+                    false,
+                )),
+            }
         })
     }
 
-    /// Takes the call for a hang-up, which also goes through while a route change is under way.
-    fn begin_hangup(
+    /// Takes the call for a hang-up, preempting audio route changes, take-over, or hand-to-agent.
+    pub(super) fn begin_hangup(
         &self,
         call_id: &str,
         ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
     ) -> Result<TrackedCall, DaemonError> {
-        self.take_action(call_id, true, AnswerStep::None, ready)
+        self.take_action(call_id, CallAction::Ending, AnswerStep::None, ready)
     }
 
     fn take_action(
         &self,
         call_id: &str,
-        over_route: bool,
+        next: CallAction,
         answer: AnswerStep,
         ready: impl FnOnce(&CallSnapshot) -> Result<(), DaemonError>,
     ) -> Result<TrackedCall, DaemonError> {
@@ -758,7 +1126,13 @@ impl CallService {
             .calls
             .get_mut(call_id)
             .ok_or_else(|| not_found(call_id))?;
-        if tracked.acting && !(over_route && tracked.routing) {
+        let allowed = match next {
+            CallAction::Ending => {
+                matches!(tracked.action, CallAction::None | CallAction::Preemptable)
+            }
+            _ => tracked.action == CallAction::None,
+        };
+        if !allowed {
             return Err(refuse(
                 "call_busy",
                 "Another action on this call is still running.",
@@ -766,13 +1140,13 @@ impl CallService {
             ));
         }
         ready(&tracked.snapshot)?;
-        tracked.acting = true;
+        tracked.action = next;
         tracked.answer = answer;
         tracked.agent_waits = false;
         Ok(tracked.clone())
     }
 
-    /// Ends an action: stores the call's new snapshot, or leaves it as it was when the action failed.
+    /// Ends a non-ending action: stores the call's new snapshot, or returns `None` if hang-up preempted it.
     pub fn finish_action(
         &self,
         call_id: &str,
@@ -794,9 +1168,11 @@ impl CallService {
         let Some(tracked) = state.calls.get_mut(call_id) else {
             return (None, AnswerInterrupt::None);
         };
+        if tracked.action == CallAction::Ending {
+            return (None, AnswerInterrupt::None);
+        }
         let interrupt = tracked.answer.interrupt();
-        tracked.acting = false;
-        tracked.routing = false;
+        tracked.action = CallAction::None;
         tracked.answer = tracked.answer.settled(snapshot.is_none());
         self.answer_over.notify_waiters();
         if let Some(snapshot) = snapshot {
@@ -813,11 +1189,35 @@ impl CallService {
         (Some(snapshot), interrupt)
     }
 
+    /// Ends a hang-up or decline action, clearing `CallAction::Ending` and removing an ended call.
+    fn finish_ending(&self, call_id: &str, snapshot: Option<CallSnapshot>) -> Option<CallSnapshot> {
+        let mut state = self.lock();
+        if snapshot.is_none() {
+            state.let_go_of_the_same_caller(call_id);
+        }
+        let tracked = state.calls.get_mut(call_id)?;
+        tracked.action = CallAction::None;
+        tracked.answer = tracked.answer.settled(snapshot.is_none());
+        self.answer_over.notify_waiters();
+        if let Some(snapshot) = snapshot {
+            tracked.snapshot = snapshot;
+        }
+        let snapshot = tracked.snapshot.clone();
+        if matches!(snapshot.state, CallState::Ended { .. }) {
+            if let Some(ended) = state.calls.remove(call_id) {
+                state
+                    .kernel_ended
+                    .insert((ended.modem_id, ended.modem_call_id));
+            }
+        }
+        Some(snapshot)
+    }
+
     /// Called when an agent answer accepted on the modem but failed to open voice: atomically checks
     /// whether a person decline or take-over is already waiting on `answer_over`.
-    /// - If interrupted (`Declined` or `TakenOver`), publishes `active_snapshot`, releases `acting`,
-    ///   and wakes the waiter so it hangs up or takes over exactly once.
-    /// - If not interrupted (`None`), clears `tracked.answer` while keeping `tracked.acting = true`
+    /// - If interrupted (`Declined` or `TakenOver`), publishes `active_snapshot`, clears the active
+    ///   action, and wakes the waiter so it hangs up or takes over exactly once.
+    /// - If not interrupted (`None`), clears `tracked.answer` while keeping `CallAction::Exclusive`
     ///   so the caller owns the single modem hang-up without racing a late decline.
     pub(super) fn claim_failed_answer_hangup(
         &self,
@@ -830,8 +1230,7 @@ impl CallService {
         };
         let interrupt = tracked.answer.interrupt();
         if interrupt != AnswerInterrupt::None {
-            tracked.acting = false;
-            tracked.routing = false;
+            tracked.action = CallAction::None;
             tracked.answer = AnswerStep::None;
             tracked.snapshot = active_snapshot;
             self.answer_over.notify_waiters();
@@ -899,7 +1298,7 @@ impl CallService {
             // The modem had already taken the answer.
             return self.hangup(call_id, actor).await;
         }
-        let tracked = self.begin_action(call_id, |call| match call.state {
+        let tracked = self.begin_hangup(call_id, |call| match call.state {
             CallState::RingingIn => Ok(()),
             _ => Err(refuse(
                 "call_not_ringing",
@@ -1189,7 +1588,7 @@ impl CallService {
                     crate::session::unix_epoch_ms(),
                 );
                 Ok(self
-                    .finish_action(call_id, Some(snapshot))
+                    .finish_ending(call_id, Some(snapshot))
                     .ok_or_else(|| not_found(call_id))?)
             }
             Err(error) if super::is_call_already_gone_error(&error) => {
@@ -1202,11 +1601,11 @@ impl CallService {
                     crate::session::unix_epoch_ms(),
                 );
                 Ok(self
-                    .finish_action(call_id, Some(snapshot))
+                    .finish_ending(call_id, Some(snapshot))
                     .ok_or_else(|| not_found(call_id))?)
             }
             Err(error) => {
-                self.finish_action(call_id, None);
+                self.finish_ending(call_id, None);
                 Err(error)
             }
         }
@@ -1218,7 +1617,7 @@ impl CallService {
         call_id: &str,
         tones: &str,
     ) -> Result<CallSnapshot, DaemonError> {
-        let tracked = self.begin_action(call_id, |call| match call.state {
+        let tracked = self.begin_preemptable_action(call_id, |call| match call.state {
             CallState::Active => Ok(()),
             _ => Err(refuse(
                 "call_not_active",
@@ -1272,7 +1671,7 @@ impl CallService {
         // the call, so a hang-up meanwhile goes through).
         let _audio = self.audio_ops.lock().await;
         let tracked = self
-            .begin_action(call_id, |call| match (&call.state, &call.handler) {
+            .begin_preemptable_action(call_id, |call| match (&call.state, &call.handler) {
                 (
                     CallState::Active | CallState::Dialing | CallState::RingingOut,
                     CallHandler::Person | CallHandler::Agent { .. } | CallHandler::AutoAnswer,
@@ -1284,9 +1683,6 @@ impl CallService {
                 )),
             })
             .inspect_err(refused)?;
-        if let Some(tracked) = self.lock().calls.get_mut(call_id) {
-            tracked.routing = true;
-        }
         // Keep the phone bridge's recorded route in sync even on remote-audio mute-only changes so
         // handing back to the phone never uses a stale mute flag (and speaker toggles always switch
         // the phone's physical loudspeaker/earpiece).
@@ -1319,6 +1715,11 @@ impl CallService {
                 Ok(updated)
             }
             Err(error) => {
+                if self.call_is_ending_or_ended(call_id) {
+                    let err = not_found(call_id);
+                    refused(&err);
+                    return Err(err);
+                }
                 // Every client sees the route the phone is really in after a refusal.
                 let actual = self
                     .bridge
@@ -1387,7 +1788,7 @@ impl CallService {
                 tracked.snapshot.answered_at_ms.get_or_insert(now_ms);
             }
             configure(&mut tracked.snapshot);
-            tracked.acting = true;
+            tracked.action = CallAction::Exclusive;
             tracked.contact_lookup_attempted |= contact_lookup_attempted;
             return (tracked.snapshot.clone(), true);
         }
@@ -1399,14 +1800,14 @@ impl CallService {
                 modem_id: modem_id.to_string(),
                 modem_call_id: call.id.clone(),
                 snapshot: snapshot.clone(),
-                acting: true,
-                routing: false,
+                action: CallAction::Exclusive,
                 contact_lookup_attempted,
                 context: None,
                 hand_over_prepared: false,
                 screen_drawn: false,
                 answer: AnswerStep::None,
                 agent_waits: false,
+                no_voice_reason: None,
             },
         );
         (snapshot, false)
@@ -1414,7 +1815,9 @@ impl CallService {
 
     pub fn finish_outgoing_tracked(&self, call_id: &str) {
         if let Some(tracked) = self.lock().calls.get_mut(call_id) {
-            tracked.acting = false;
+            if tracked.action == CallAction::Exclusive {
+                tracked.action = CallAction::None;
+            }
         }
     }
 
@@ -1450,6 +1853,17 @@ impl CallService {
     /// Dials a number for the person. An agent never calls an emergency number; other agent calls come with the
     /// agent binding.
     pub async fn place(&self, number: &str, actor: CallActor) -> Result<CallSnapshot, DaemonError> {
+        self.place_with_source(number, super::dial_country::DialSource::Direct, actor)
+            .await
+    }
+
+    /// Dials a number for the person, qualifying saved contacts without a country code when abroad.
+    pub async fn place_with_source(
+        &self,
+        number: &str,
+        source: super::dial_country::DialSource,
+        actor: CallActor,
+    ) -> Result<CallSnapshot, DaemonError> {
         let number = normalize_dial_number(number)
             .map_err(|error| refuse("call_invalid_number", format!("{error}."), false))?;
         let modem_id = self
@@ -1458,10 +1872,10 @@ impl CallService {
             .as_ref()
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
-        let call = self.dial(&modem_id, &number).await?;
+        let (call, dialled_number) = self.dial(&modem_id, &number, source).await?;
         let now_ms = crate::session::unix_epoch_ms();
         let (snapshot, _) =
-            self.reserve_outgoing_tracked(&modem_id, &call, &number, now_ms, false, |s| {
+            self.reserve_outgoing_tracked(&modem_id, &call, &dialled_number, now_ms, false, |s| {
                 s.handler = CallHandler::Person;
                 s.audio_owner = Some(CallAudioOwner::Phone);
                 s.audit.handler_chosen_by = Some(actor);

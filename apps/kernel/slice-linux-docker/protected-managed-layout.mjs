@@ -205,6 +205,11 @@ export function createManagedLayoutController({root, sourceDigest, docker, dataO
       const retainedOrigin = readProtectedLayoutReceipt(join(root, "capture-origins"), originKey(origin.containerId, archiveDigest))
       if (JSON.stringify(retainedOrigin) !== JSON.stringify(origin)) refuse()
       generations.resolve(container, record.homeVolume)
+      return {
+        activeHomeVolume: record.homeVolume,
+        ownerSliceId: record.ownerSliceId,
+        failedHomeVolume: pending.failedHomeVolume,
+      }
     },
     beginRestore(environment, archiveDigest, action) {
       if (!environment.CHARIOX_SLICE_PRIVATE_HOST_ROOT || !environment.CHARIOX_SLICE_SAVED_HOME_ARCHIVE) return

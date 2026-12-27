@@ -64,9 +64,13 @@ pub fn reach_need(request: &LocalDaemonRequest) -> ReachNeed {
             request,
             LocalDaemonRequest::RespondToInteraction(_)
                 | LocalDaemonRequest::StartProviderLogin(_)
+                | LocalDaemonRequest::StartSliceProviderLogin(_)
                 | LocalDaemonRequest::SendProviderLoginVaultEntry(_)
         )
     {
+        return ReachNeed::Owner;
+    }
+    if matches!(request, LocalDaemonRequest::ImportSliceProviderAuth(_)) {
         return ReachNeed::Owner;
     }
     if sudo_request_forbidden(request) {
@@ -284,9 +288,28 @@ impl KernelRuntimeState {
     /// Whether the reach caller `grant_id` is one of the owner's assistants, by this kernel's own
     /// record: what a forwarded request's `OnBehalfOf.assistant` vouches for (row 1176).
     pub fn reach_is_assistant(&self, grant_id: &str) -> bool {
-        self.reach_for_id(grant_id)
-            .and_then(|reach| self.owned.agent_store.get_agent(&reach.agent_id).ok())
-            .is_some_and(|agent| self.owned.is_assistant_agent(&agent))
+        self.owner_assistant(grant_id).is_some()
+    }
+
+    pub(crate) fn owner_assistant(
+        &self,
+        id: &str,
+    ) -> Option<(ReachCaller, crate::agent::AgentInstance)> {
+        let reach = self.reach_for_id(id)?;
+        let agent = self.owned.agent_store.get_agent(&reach.agent_id).ok()?;
+        self.is_assistant_for_owner(&agent)
+            .then_some((reach, agent))
+    }
+
+    pub(crate) fn is_assistant_for_owner(&self, agent: &crate::agent::AgentInstance) -> bool {
+        !agent.is_sub_agent()
+            && self
+                .owned
+                .session_store
+                .get_session(agent.session_id())
+                .is_ok_and(|session| {
+                    session.assistant().is_some() && !self.sends_for_a_guest(&session, agent)
+                })
     }
 
     /// Makes `command` act as the owner's agent `reach`, whichever way the agent sent it: its

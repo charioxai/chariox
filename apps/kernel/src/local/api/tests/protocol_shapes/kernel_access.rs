@@ -466,7 +466,7 @@ fn leased_sudo_fence_is_bound_to_relay_peer_protocol_83() {
     );
     assert_eq!(
         crate::runtime::state::LEASED_SUDO_PEER_PROTOCOL_VERSION,
-        RELAY_PEER_PROTOCOL_VERSION
+        MINIMUM_RELAY_PEER_RUNTIME_VERSION
     );
     let request = RelayPeerRequest::UpdateLeasedSudo {
         leased_agent_id: "leased-1".into(),

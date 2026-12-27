@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { formatSentAt, type PendingUserPrompt, type PromptAttachment } from "@chariox/terminal-domain"
+import type { PendingUserPrompt, PromptAttachment } from "@chariox/terminal-domain"
+import { formatSentAt } from "@chariox/terminal-domain/dist/transcript/turn-line.js"
 import { PaneImage } from "./pane-images.js"
 import { PromptWithCode, promptHasCode } from "./room-transcript.js"
 import { memo, useEffect, useState } from "react"
@@ -90,9 +91,9 @@ const picture = (file: PromptAttachment) => file.mime.startsWith("image/")
 /** A prompt still on its way after this long says "sending…"; before that its line stays empty. */
 const sendingSayMs = 2_000
 
-// Nothing says "sent" before the kernel took the prompt.
+// Nothing says "sent" before the kernel took the prompt; a prompt waiting on a reconnecting link says "sending…" at once.
 const pendingMeta = (row: PendingUserPrompt, slow: boolean, starting: boolean, stopping: boolean) => row.state === "waiting" || row.state === "sending"
-  ? (stopping ? "stopping…" : slow ? (starting ? "agent is starting…" : "sending…") : "")
+  ? (stopping ? "stopping…" : row.state === "waiting" ? "sending…" : slow ? (starting ? "agent is starting…" : "sending…") : "")
   : `sent at ${formatSentAt(row.sentAtMs)}${stopping ? ", stopping…" : ""}`
 
 /** Whether the prompt has been on its way for more than two seconds; it redraws when that time passes. */

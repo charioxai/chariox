@@ -34,6 +34,14 @@ test("standalone App list asks this computer's kernel the way chariox request do
   assert.equal(h.closed, 1)
 })
 
+test("standalone App open prints the user view id without a session", async () => {
+  const h = harness({ UserAppViewOpened: { view: { installation_id: "install-1", view_id: "v1" } } })
+  await runAppCommand(["app", "open", "install-1"], h.deps)
+  assert.deepEqual(h.requests, [{ OpenUserAppView: { installation_id: "install-1" } }])
+  assert.deepEqual(h.output, ["Opened install-1 (view v1).\n"])
+  assert.equal(h.closed, 1)
+})
+
 test("standalone App journal preserves relay target and authorization options", async () => {
   const h = harness({ AppInstallationJournal: { installation_id: "install-1", updates: [] } })
   await runAppCommand(["app", "journal", "install-1", "--relay-url", "wss://relay.example.test", "--relay-token", "fixture-token", "--target-daemon-id", "kernel-1"], h.deps)
@@ -44,7 +52,7 @@ test("standalone App journal preserves relay target and authorization options", 
 
 test("standalone App command rejects unsupported actions and invalid flags before connecting", async () => {
   for (const args of [
-    ["install", "path.cxapp"], ["update", "install-1", "path.cxapp"], ["open", "install-1"],
+    ["install", "path.cxapp"], ["update", "install-1", "path.cxapp"], ["open", "install-1", "--session", "session-1"],
     ["list", "--limit", "101"], ["status"], ["journal", "one", "two"],
     ["list", "--session", "session-1"], ["list", "--kernel-url"],
     ["list", "--relay-url", "wss://relay.example.test"],

@@ -86,6 +86,9 @@ impl KernelRuntimeState {
             Err(_) if self.app_updating(agent.owner_user_id(), &tool.name).await => {
                 return Err(coded(app_call_errors::updating()));
             }
+            Err(DaemonError::RelayTransport { code, .. }) if code == "app_update_required" => {
+                return Err(coded(app_call_errors::needs_update()));
+            }
             Err(error) => return Err(error),
         };
         // Readiness has its own budget; execution starts its budget afterward.
@@ -216,6 +219,16 @@ impl KernelRuntimeState {
             .unwrap_or(false)
     }
 
+    /// Whether the App's active release uses an older App contract that requires
+    /// an update before agents can call it.
+    pub async fn app_needs_update(&self, owner: &str, installation: &str) -> bool {
+        let store = self.owned.durable_state_store.clone();
+        let (owner, installation) = (owner.to_owned(), installation.to_owned());
+        tokio::task::spawn_blocking(move || store.active_app_needs_update(&owner, &installation))
+            .await
+            .unwrap_or(false)
+    }
+
     fn app_call_turn_cancellation(
         &self,
         agent: &crate::agent::AgentInstance,
@@ -262,6 +275,19 @@ impl KernelRuntimeState {
         installation: &str,
     ) -> Result<crate::runtime::app_worker::AppWorkerLease, DaemonError> {
         crate::runtime::app_on_demand::app_lease_on_demand(
+            self.app_control(),
+            &self.owned.durable_state_store,
+            owner,
+            installation,
+        )
+        .await
+    }
+    pub async fn app_lease_on_demand_for_person(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Result<crate::runtime::app_worker::AppWorkerLease, DaemonError> {
+        crate::runtime::app_on_demand::app_lease_on_demand_for_person(
             self.app_control(),
             &self.owned.durable_state_store,
             owner,

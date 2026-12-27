@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use super::{FolderGrantError, Result};
@@ -303,6 +303,23 @@ pub(super) fn revoke_for_installation(
          WHERE owner_id = ?2 AND installation_id = ?3 AND status = 'active'",
         params![revoked_at_ms, owner_id, installation_id],
     )?;
+    Ok(changed)
+}
+
+pub(super) fn enroll_owner(
+    conn: &mut Connection,
+    old_owner: &str,
+    new_owner: &str,
+) -> Result<usize> {
+    if old_owner == new_owner {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE app_folder_grants SET owner_id = ?1 WHERE owner_id = ?2",
+        params![new_owner, old_owner],
+    )?;
+    tx.commit()?;
     Ok(changed)
 }
 

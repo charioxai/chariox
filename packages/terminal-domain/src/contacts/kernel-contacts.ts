@@ -210,16 +210,20 @@ export function groupContactsForIos(contacts: readonly Contact[]): GroupedContac
   return { myCard, favorites, sections, availableLetters }
 }
 
+function foldSearchText(text: string): string {
+  return text.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase()
+}
+
 /** Live client-side filter over the loaded contacts list (name, other names, phone digits, email, organization). */
 export function filterContacts(contacts: readonly Contact[], query: string): readonly Contact[] {
-  const trimmed = query.trim().toLowerCase()
+  const trimmed = foldSearchText(query.trim())
   if (!trimmed) return contacts
   const queryDigits = trimmed.replace(/\D+/g, "")
   return contacts.filter(contact => {
-    if (contact.name.toLowerCase().includes(trimmed)) return true
-    if (contact.aliases.some(alias => alias.toLowerCase().includes(trimmed))) return true
-    if (contact.organization?.toLowerCase().includes(trimmed)) return true
-    if (contact.emails.some(email => email.address.toLowerCase().includes(trimmed))) return true
+    if (foldSearchText(contact.name).includes(trimmed)) return true
+    if (contact.aliases.some(alias => foldSearchText(alias).includes(trimmed))) return true
+    if (contact.organization && foldSearchText(contact.organization).includes(trimmed)) return true
+    if (contact.emails.some(email => foldSearchText(email.address).includes(trimmed))) return true
     if (contact.phones.some(phone => {
       if (phone.number.toLowerCase().includes(trimmed)) return true
       if (queryDigits.length > 0 && phone.number.replace(/\D+/g, "").includes(queryDigits)) return true
@@ -295,6 +299,8 @@ const pairsOf: Read<readonly ContactPair[]> = value => isRecord(value)
 export interface KernelContactsClient {
   readonly kernelId: KernelId
   list(offset?: number): Promise<ContactsPage>
+  /** Search contacts through the kernel's matcher (`PersonContacts` `list` with `query`). */
+  search?(query: string): Promise<ContactsPage>
   create(draft: ContactDraft): Promise<Contact>
   update(was: Contact, now: ContactDraft): Promise<Contact>
   delete(id: string): Promise<void>
@@ -338,6 +344,8 @@ export function createKernelContactsClient(
     kernelId,
     list: (offset = 0) =>
       ask(contactsRequest({ action: "list", limit: contactsListPageLimit, ...(offset > 0 ? { offset } : {}) }), "list", pageOf, "Could not load contacts."),
+    search: query =>
+      ask(contactsRequest({ action: "list", query, limit: contactsListPageLimit }), "list", pageOf, "Could not search contacts."),
     create: draft =>
       ask(contactsCreateRequest(draft), "contact", answeredContact, "Could not save the contact."),
     update: (was, now) =>

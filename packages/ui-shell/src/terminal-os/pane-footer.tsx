@@ -4,7 +4,8 @@
 // Overview and for full screen.
 import { memo, useRef, type KeyboardEvent, type PointerEvent } from "react"
 
-import { edgeDragSteps, edgeLimit, formatShortcut, minimapCellWidth, minimapColumnAt, minimapGap, planStrip, shortcutTable, type KeyPlatform } from "@chariox/terminal-os-model"
+import { formatShortcut, shortcutTable, type KeyPlatform } from "@chariox/terminal-os-model"
+import { edgeDragSteps, edgeLimit, minimapCellWidth, minimapColumnAt, minimapGap, planStrip } from "@chariox/terminal-os-model/dist/pane-strip.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import type { RoomStrip } from "./use-room-strip.js"

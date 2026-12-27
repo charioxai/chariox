@@ -169,6 +169,8 @@ export type SettingRefusal =
   | { readonly agent: AgentRef; readonly field: "queue"; readonly stays: "deferred" | "waiting"; readonly promptId: string }
 /** The kernel's refusal of a command whose attachment is gone: it proves the command was not dispatched. */
 const attachmentMissing = (error: unknown) => isAttachmentGoneError(error)
+/** The relay proved the target daemon was not connected when the request arrived, so the kernel never received it. */
+const targetNotConnected = (error: unknown) => (error as { readonly code?: unknown } | null)?.code === "target_not_connected"
 
 export interface PromptService {
   configurationSnapshot(agent: AgentRef): PromptAgentConfiguration | null
@@ -1107,19 +1109,20 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
         }
         const localId = `prompt-${Date.now()}-${++sequence}`
         let keepAccepted = false
+        let currentConnection = opened
+        const startedAtMs = Date.now()
         // A link whose last attempt failed is not up either: the prompt waits for a replacement, or for the evidence that ends the wait.
         const down = linkDown(link.status()) || link.status().state === "unreachable"
-        pending.update(rows => [...rows, { id: localId, agent: { ...room, agentId }, text: prompt, attachments, state: down ? "waiting" : "sending", sentAtMs: Date.now() }])
-        try {
-          // Sent while the link is down: the prompt waits, said unsent, and goes once the link is back instead of failing into the Prompt bar.
-          if (down) {
-            const ready = await linkReady(room.kernelId, opened)
-            link = ready.link; feed = ready.feed
-            pending.update(rows => rows.map(row => row.id === localId ? { ...row, state: "sending", sentAtMs: Date.now() } : row))
-          }
+        pending.update(rows => [...rows, { id: localId, agent: { ...room, agentId }, text: prompt, attachments, state: down ? "waiting" : "sending", sentAtMs: startedAtMs }])
+        const waitForReadyLink = async () => {
+          const ready = await linkReady(room.kernelId, currentConnection)
+          currentConnection = ready; link = ready.link; feed = ready.feed
+          pending.update(rows => rows.map(row => row.id === localId ? { ...row, state: "sending" } : row))
+        }
+        const sendOnce = async (onDispatch: () => void) => {
           await attached(link, room.sessionId, async attachmentId => {
             if (/^\/sudo(?:\s|$)/.test(prompt.trim())) await waitFor(feed, passkeyFeedWaitMs)
-            dispatched?.()
+            onDispatch()
             const reply = await (skilled
               ? submitWithSkills(link, { action: "submit", session_id: room.sessionId, attachment_id: attachmentId, target_agent_id: agentId, prompt, attachments: [...attachments], selections: [...selections] })
               : link.send<Record<string, unknown>>({ SubmitPrompt: { session_id: room.sessionId, attachment_id: attachmentId, target_agent_id: agentId, prompt, attachments } }, { expectedFailure: (_message, code) => code === "attachment_not_found" }))
@@ -1144,6 +1147,34 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
               if (!prompt.trimStart().startsWith("/") || (commandSession?.id !== room.sessionId && task?.session_id !== room.sessionId)) throw new Error("The machine did not confirm this prompt. Your draft is kept; check the Room before retrying.")
             }
           })
+        }
+        const deliver = async () => {
+          let submitDispatched = false
+          try {
+            await sendOnce(() => { submitDispatched = true; dispatched?.() })
+          } catch (error) {
+            // If the link dropped before SubmitPrompt left (or the relay proved the daemon was not connected),
+            // wait visibly as "sending" until reconnect and deliver once instead of bouncing the draft back.
+            const statusNow = link.status().state
+            const recoverableGap = !down
+              && !refusedByKernel(error)
+              && (!submitDispatched || targetNotConnected(error))
+              && statusNow !== "access-expired"
+              && statusNow !== "needs-update"
+              && Date.now() - startedAtMs < actionPatienceMs
+            if (!recoverableGap) throw error
+            // Give a queued transport-loss microtask a chance to move link.status() off "ready".
+            if (link.status().state === "ready") await Promise.resolve()
+            if (link.status().state === "ready") throw error
+            pending.update(rows => rows.map(row => row.id === localId ? { ...row, state: "waiting" } : row))
+            await waitForReadyLink()
+            await sendOnce(() => { dispatched?.() })
+          }
+        }
+        try {
+          // Sent while the link is down: the prompt waits, said unsent, and goes once the link is back instead of failing into the Prompt bar.
+          if (down) await waitForReadyLink()
+          await deliver()
         } catch (error) {
           stoppedStarts.get(localId)?.(refusedByKernel(error) ? "refused" : "unknown")
           throw error

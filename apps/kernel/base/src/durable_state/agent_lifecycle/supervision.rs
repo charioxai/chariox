@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: source outcomes, sweeps and owner disposition.
 use super::*;
 /// A turn that ended with a watched process, job, terminal watch or delegate still open left it
@@ -180,6 +182,7 @@ fn release_delegates(
 }
 
 pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
+    let peer_only = matches!(&op, Operation::PeerTurnEnded { .. });
     match op {
         Operation::Progress {
             task,
@@ -314,6 +317,18 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             mut delivery,
             terminal,
         } => {
+            // Row 2594: if the conversation was deleted and purged while a background sweep was
+            // in flight, do not re-insert task publication or terminal outcome rows for it.
+            let task_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE task_id = ?1 AND room_id = ?2 LIMIT 1)",
+                    params![task, room],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if !task_exists {
+                return Ok(Outcome::Saved);
+            }
             if let Some(terminal) = terminal {
                 apply(tx, *terminal)?;
             }
@@ -328,6 +343,16 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             Ok(Outcome::Saved)
         }
         Operation::TaskPublished { room, task, event } => {
+            let task_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE task_id = ?1 AND room_id = ?2 LIMIT 1)",
+                    params![task, room],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if !task_exists {
+                return Ok(Outcome::Saved);
+            }
             if let Some(e) = event {
                 super::event(tx, e)?;
             }
@@ -339,7 +364,15 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             .map_err(sql)?;
             Ok(Outcome::Saved)
         }
-        Operation::SourceOutcome {
+        Operation::PeerTurnEnded {
+            mut public_answer,
+            room,
+            agent: source,
+            occurrence: id,
+            success,
+            now,
+        }
+        | Operation::SourceOutcome {
             mut public_answer,
             room,
             source,
@@ -363,10 +396,39 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     return Err(error("public answer excerpt limit"));
                 }
             }
-            tx.execute("INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",params![room,source,id,success,public_answer.as_ref().map(encode).transpose()?]).map_err(sql)?;
-            let stored:(bool,Option<String>)=tx.query_row("SELECT success,public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",params![room,source,id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sql)?;
-            if stored.0 != success {
-                return Err(error("conflicting terminal source occurrence"));
+            // The turn can end before the task. Keep one occurrence so that completing the
+            // task later reaches its waiters without sending a second turn to followers.
+            let encoded_answer = public_answer.as_ref().map(encode).transpose()?;
+            let first = tx.execute(
+                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer,peer_only)
+                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                params![room,source,id,success,encoded_answer,peer_only],
+            ).map_err(sql)? != 0;
+            if !first {
+                let (prior_success, answer, turn_only): (bool, Option<String>, bool) = tx
+                    .query_row(
+                        "SELECT success,public_answer,peer_only FROM agent_source_occurrences
+                     WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+                        params![room, source, id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(sql)?;
+                if prior_success != success {
+                    return Err(error("conflicting terminal source occurrence"));
+                }
+                if peer_only {
+                    return Ok(Outcome::Saved);
+                }
+                if turn_only {
+                    tx.execute(
+                        "UPDATE agent_source_occurrences SET peer_only=0, public_answer=COALESCE(public_answer,?4)
+                         WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+                        params![room,source,id,encoded_answer],
+                    ).map_err(sql)?;
+                }
+                if answer.is_some() || !turn_only {
+                    public_answer = answer.map(|v| decode(&v)).transpose()?;
+                }
             }
             if id == format!("task-terminal-{source}") {
                 tx.execute(
@@ -374,10 +436,6 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     params![room, source],
                 ).map_err(sql)?;
             }
-            public_answer = stored
-                .1
-                .map(|v| decode::<serde_json::Value>(&v))
-                .transpose()?;
             let tasks = source_tasks(tx, &room, &source)?;
             // One receipt per recipient: how an agent hears this end is chosen once for it, before
             // any of its tasks' follows change below, so all of them write the same receipt. Only
@@ -394,6 +452,33 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             for mut t in tasks {
                 let held = registrations(tx, &t.task_id);
+                if peer_only {
+                    // An agent follow survives every turn. Leave the task, including any
+                    // delegation to this same agent, exactly as it was.
+                    if held?
+                        .iter()
+                        .any(|reg| reg.peer && reg.live && reg.source_id == source)
+                    {
+                        let heard_by =
+                            if creators.contains(&(t.room_id.clone(), t.agent_id.clone())) {
+                                super::transitions::EndHeardBy::Creator
+                            } else {
+                                super::transitions::EndHeardBy::Follower
+                            };
+                        event(
+                            tx,
+                            super::transitions::source_end(
+                                &t,
+                                &source,
+                                &id,
+                                success,
+                                &public_answer,
+                                heard_by,
+                            ),
+                        )?;
+                    }
+                    continue;
+                }
                 // A finished task is done with its sources, unless it still follows this peer or
                 // ended while this source was running.
                 // Row 1216: a person's card outlives a cancelled task too.
@@ -405,8 +490,10 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     });
                 if (t.state == ExecutionState::Done || outlived_card)
                     && !held.as_ref().is_ok_and(|held| {
-                        held.iter()
-                            .any(|reg| reg.peer && reg.live && reg.source_id == source)
+                        first
+                            && held
+                                .iter()
+                                .any(|reg| reg.peer && reg.live && reg.source_id == source)
                     })
                 {
                     if let Ok(held) = held {
@@ -471,6 +558,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 for mut reg in registrations {
                     if reg.source_id == source
                         && reg.live
+                        && (!reg.peer || first)
                         && !(success && super::delegation::unbound(&t, &reg))
                     {
                         peers_ended |= reg.peer;
@@ -532,15 +620,20 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     save(tx, &t)?;
                 }
             }
-            super::peer_follows::turn_ended(
-                tx,
-                &room,
-                &source,
-                &id,
-                success,
-                public_answer.as_ref(),
-                now,
-            )?;
+            if first {
+                super::peer_follows::turn_ended(
+                    tx,
+                    &room,
+                    &source,
+                    &id,
+                    success,
+                    public_answer.as_ref(),
+                    now,
+                )?;
+            }
+            if peer_only {
+                return Ok(Outcome::Saved);
+            }
             replies::forward_to_sender_room(
                 tx,
                 &room,
@@ -572,7 +665,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     }
                 }
                 if t.state == ExecutionState::Waiting {
-                    let regs = match registrations(tx, &t.task_id) {
+                    let mut regs = match registrations(tx, &t.task_id) {
                         Ok(regs) => regs,
                         Err(_) => {
                             quarantine::registrations(tx, &t.task_id)?;
@@ -585,6 +678,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                             continue;
                         }
                     };
+                    super::settled_waits::retire_gone_wake_registrations(tx, &t, &mut regs)?;
                     if super::settled_waits::finish(tx, &mut t, now, None)? {
                         t.revision += 1;
                         save(tx, &t)?;
@@ -620,6 +714,14 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                                 continue;
                             }
                         }
+                    }
+                    if super::settled_waits::finish_expired_or_watch_gone(
+                        tx, &mut t, &mut regs, now,
+                    )? {
+                        t.revision += 1;
+                        save(tx, &t)?;
+                        changed.push(t);
+                        continue;
                     }
                     let unread = match t.wait.as_ref() {
                         Some(w) => super::settled_waits::unread_outcome(tx, &t, w)?,
@@ -931,7 +1033,10 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
                 CancelInitiator::Agent => AGENT_CANCELLED_REASON,
             };
-            if !matches!(t.state, ExecutionState::Done | ExecutionState::Cancelled)
+            if !matches!(
+                t.state,
+                ExecutionState::Done | ExecutionState::Cancelled | ExecutionState::Blocked
+            ) && t.pending_prompt_id.is_none()
                 && t.reason != noted
             {
                 t.reason = noted.into();

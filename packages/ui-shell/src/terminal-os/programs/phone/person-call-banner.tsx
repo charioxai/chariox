@@ -21,12 +21,8 @@ import { Icon } from "../../icon.js"
 import { displayParty, muteLabel } from "./caller-heading.js"
 import { CallAgentConnecting, CallAgentWhy } from "./call-agent-why.js"
 import { handOverInstructionMaxLength } from "./phone-in-call.js"
-import { audioRouteFailureMessage, callActionErrorDismissMs, isStickyCallAudioWarning, PhoneWindow } from "./phone-window.js"
+import { audioRouteFailureMessage, callActionErrorDismissMs, isStickyCallAudioWarning, phoneActionFailureMessage, PhoneWindow } from "./phone-window.js"
 import { useHandOver } from "./use-hand-over.js"
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
 
 export const personCallBannerStyles = `
 .terminal-os .shell.variant-a:not(.browser-popout-shell)[data-has-call-dock="true"] { grid-template-areas: "system system" "dock call-bar" "dock desktop" "dock prompt"; grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
@@ -69,7 +65,21 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-lead > .call-agent-why { flex: 0 1 auto; width: auto; max-width: 100%; min-height: var(--density-row-compact); margin-inline-start: auto; padding-block: 0; background: var(--panel); }
 .terminal-os .person-call-banner-lead > button.call-agent-why:hover { background: linear-gradient(var(--surface-hover), var(--surface-hover)), var(--panel); }
 @container person-call-row (max-width: 870px) { .terminal-os .person-call-banner-lead > .call-agent-why { position: absolute; top: calc(100% + var(--density-gap) * 0.6 + var(--px) * 2); right: 0; } }
-.terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-hand-to-agent"]:disabled { opacity: 0.5; cursor: var(--cursor-default); }
+.terminal-os .person-call-banner-actions > .person-call-control:disabled:not([aria-busy="true"]) { opacity: 0.5; cursor: var(--cursor-default); }
+.terminal-os .person-call-banner-actions > .person-call-control[aria-busy="true"] { cursor: var(--cursor-progress); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.terminal-os .person-call-banner-actions > .person-call-control[aria-busy="true"]::after,
+.terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"][aria-busy="true"]::after {
+  content: ""; display: inline-block; width: calc(var(--px) * 12); height: calc(var(--px) * 12); flex: 0 0 auto; border-radius: 50%;
+  border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 25%, transparent); border-top-color: currentColor;
+  animation: phone-control-spin calc(var(--ms) * 900) linear infinite; will-change: transform;
+}
+.terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"][aria-busy="true"] { opacity: 1; cursor: var(--cursor-progress); }
+@media (prefers-reduced-motion: reduce) {
+  .terminal-os .person-call-banner-actions > .person-call-control[aria-busy="true"]::after,
+  .terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"][aria-busy="true"]::after {
+    animation: none; border-color: currentColor;
+  }
+}
 .terminal-os .person-call-banner-error { display: block; margin: 0; color: var(--danger); line-height: 1.3; }
 .terminal-os .person-call-banner-expanded-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding-bottom: calc(var(--density-gap) * 0.6); border-bottom: var(--rule); }
 .terminal-os .person-call-banner-expanded-origin { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; color: var(--muted); font-weight: 600; }
@@ -151,11 +161,15 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     return () => clearTimeout(timer)
   }, [actionError])
 
-  const perform = async (action: () => Promise<PhoneActionOutcome>, stillShown = () => true) => {
+  const perform = async (
+    action: () => Promise<PhoneActionOutcome | null>,
+    stillShown = () => true,
+    fallback = "Couldn’t update the call",
+  ) => {
     setActionError(null)
     try {
       const outcome = await action()
-      if (!stillShown()) return
+      if (!stillShown() || !outcome) return
       if (outcome.detail.call.state === "ended") setEndedCallId(outcome.detail.call.call_id)
       const notice = applyOutcome(outcome)
       if (notice) showActionError(notice)
@@ -166,12 +180,12 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
         await resync()
         return
       }
-      showActionError(errorMessage(err))
+      showActionError(phoneActionFailureMessage(err, fallback))
       throw err
     }
   }
-  const callAction = useAction("phone.banner-action", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
-  const hangupAction = useAction("phone.banner-hangup", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
+  const callAction = useAction("phone.banner-action", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown, "Couldn’t update the call"))
+  const hangupAction = useAction("phone.banner-hangup", (action: () => Promise<PhoneActionOutcome | null>, stillShown?: () => boolean) => perform(action, stillShown, "Couldn’t end the call"))
   const handOverAction = useHandOver(activeCallId, perform)
 
   if (!activeCall) return null

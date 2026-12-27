@@ -53,13 +53,7 @@ impl CommandRouter {
     /// Whether a relay client acts for this kernel's owner rather than as a Room collaborator.
     pub(crate) fn relay_caller_acts_for_owner(&self, caller: &KernelCaller) -> bool {
         let config = self.config_projection.snapshot();
-        if crate::runtime::cloud_relay_control::active_cloud_profile(&config).is_some() {
-            crate::runtime::cloud_relay_authorization::cloud_relay_caller_owner(&config, caller)
-        } else {
-            // Without Cloud, every admitted relay client is a terminal the owner paired.
-            caller.user_id.as_deref()
-                == Some(crate::runtime::self_host_terminal_grants::owner_user_id(&config).as_str())
-        }
+        crate::runtime::cloud_relay_authorization::relay_caller_acts_for_owner(&config, caller)
     }
 }
 

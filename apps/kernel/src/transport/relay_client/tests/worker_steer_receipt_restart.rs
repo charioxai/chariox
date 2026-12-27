@@ -626,9 +626,11 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
         crate::transport::relay_peer::LeasedPromptReceiptPhase::SteerAccepted
     );
     for (home_prompt_id, expected_phase, expected_run) in [
+        // CompleteLeasedPrompt settled the original turn before restart.
+        // Its durable receipt must preserve that outcome without replay.
         (
             target_home_prompt_id,
-            crate::transport::relay_peer::LeasedPromptReceiptPhase::Active,
+            crate::transport::relay_peer::LeasedPromptReceiptPhase::Completed,
             worker_provider_run_id.as_str(),
         ),
         (rejected_prompt_id, rejected_phase, ""),

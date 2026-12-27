@@ -444,3 +444,156 @@ async fn row_2449_monitor_reconnect_preserves_startup_lifted_and_user_mute() {
     drop(fifo2);
     assert!(task2.await.unwrap());
 }
+
+#[tokio::test]
+async fn row_2533_capture_sink_recorder_does_not_mute_browser() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let h = QuietHarness::new("row2533-capture-sink");
+    h.set_stream(71, "1.00", false);
+
+    let sound = h.sound();
+    let (_call_tx, mut call_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut startup_lifted = false;
+        run_once(&sound, &mut call_rx, &mut startup_lifted, |_| false).await;
+    });
+
+    let mut fifo = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&h.fifo_path)
+        .await
+        .unwrap();
+
+    // Playing Browser stream + recorders capturing the loudspeaker's own output via
+    // stream.capture.sink (bool true, string "true", string "1") and stream.monitor.
+    let frame1 = serde_json::json!([
+        browser_out(71),
+        {
+            "id": 90,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "running",
+                "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "pw-record",
+                    "stream.capture.sink": true
+                }
+            }
+        },
+        {
+            "id": 91,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "running",
+                "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "parecord",
+                    "stream.capture.sink": "true"
+                }
+            }
+        },
+        {
+            "id": 92,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "running",
+                "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "pw-cat",
+                    "stream.capture.sink": "1"
+                }
+            }
+        },
+        {
+            "id": 93,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "running",
+                "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "parecord",
+                    "stream.monitor": true
+                }
+            }
+        }
+    ]);
+    fifo.write_all(format!("{frame1}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !h.is_muted(71),
+        "recorders of the loudspeaker output (stream.capture.sink / stream.monitor) must NOT mute Browser"
+    );
+
+    // A delta frame setting stream.monitor=false on node 90 without repeating stream.capture.sink
+    // must keep treating node 90 as a sink-output recorder.
+    let frame2 = serde_json::json!([
+        {
+            "id": 90,
+            "info": {
+                "props": {
+                    "stream.monitor": false
+                }
+            }
+        }
+    ]);
+    fifo.write_all(format!("{frame2}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !h.is_muted(71),
+        "delta with stream.monitor=false must not erase stream.capture.sink=true"
+    );
+
+    // Control: a real microphone stream with stream.capture.sink=false MUST still mute Browser
+    // and restore it once closed.
+    let frame3 = serde_json::json!([
+        {
+            "id": 94,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "running",
+                "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "application.name": "Chromium",
+                    "stream.capture.sink": false
+                }
+            }
+        }
+    ]);
+    fifo.write_all(format!("{frame3}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo.flush().await.unwrap();
+    wait_until(|| h.is_muted(71)).await;
+
+    let frame4 = serde_json::json!([{"id": 94, "info": null}]);
+    fifo.write_all(format!("{frame4}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo.flush().await.unwrap();
+    wait_until(|| !h.is_muted(71)).await;
+
+    // Also verify a standard mic input without stream.capture.sink still quiets Browser and restores.
+    let frame5 = serde_json::json!([mic_in(95, "pw-record", "running")]);
+    fifo.write_all(format!("{frame5}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo.flush().await.unwrap();
+    wait_until(|| h.is_muted(71)).await;
+
+    let frame6 = serde_json::json!([{"id": 95, "info": null}]);
+    fifo.write_all(format!("{frame6}\n").as_bytes())
+        .await
+        .unwrap();
+    fifo.flush().await.unwrap();
+    wait_until(|| !h.is_muted(71)).await;
+
+    drop(fifo);
+    task.await.unwrap();
+}

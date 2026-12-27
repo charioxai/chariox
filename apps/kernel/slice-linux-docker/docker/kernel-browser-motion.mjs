@@ -20,11 +20,11 @@ export function areaBitrate(ceiling,width,height){
 export class MotionEncoder {
  constructor(source,encoder,{bitrate,codec,areaRate=false,independent=false,stripes=false,bootstrapExact=false,latest=false,valid=()=>true,shouldEncode=()=>true,minIntervalMs=()=>0,onEncode=()=>{},timing=()=>{},now=()=>performance.now()}={}){
   Object.assign(this,{source,encoder,bitrate,codec,areaRate,independent,stripes,bootstrapExact,latest,valid,shouldEncode,minIntervalMs,onEncode,timing,now});this.frames=[];this.pending=null;this.later=null;this.active=null;this.key=true;this.resetRows=new Set();this.rate=new CreditBudget(bitrate,now);this.revision=0;this.lastSerial=-1;this.closed=false;this.readyWaiters=new Set();this.lastEncodedAt=undefined;this.paceTimer=null;
-  this.off=source.subscribe(sample=>this.offer(sample));this.offer(source.sample());
+  this.off=source.subscribe(sample=>this.offer(sample));this.offFence=source.onFence?.(()=>this.wakeReady());this.offer(source.sample());
  }
  wakeReady(){for(const wake of [...this.readyWaiters])wake();}
  waitReady(ms=20,signal){
-  if(this.frames.length||this.failure||this.closed||signal?.aborted)return Promise.resolve();
+  if(this.frames.length||this.failure||this.closed||!this.valid()||signal?.aborted)return Promise.resolve();
   return new Promise(resolve=>{
    const wake=()=>{clearTimeout(timer);signal?.removeEventListener('abort',wake);this.readyWaiters.delete(wake);resolve();};
    const timer=setTimeout(wake,ms);this.readyWaiters.add(wake);signal?.addEventListener('abort',wake,{once:true});
@@ -157,10 +157,10 @@ export class MotionEncoder {
  // Drop only an unencoded pending raw sample without advancing or resetting the encoder reference chain.
  dropPending(){this.releasePending();this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
  invalidateRows(reoffer=true,cause){if(!this.rowMode||this.frames.some(frame=>!frame.encoded?.stripes))return this.invalidate(reoffer,cause);for(const frame of this.frames)for(const row of frame.encoded.stripes)this.resetRows.add(row.row);this.revision++;for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.releasePending();if(reoffer){this.lastSerial=-1;if(!this.closed)this.offer(this.source.sample())}else this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
- invalidate(reoffer=true,cause='invalidated'){this.revision++;this.keyed(cause);for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.releasePending();if(reoffer){this.lastSerial=-1;if(!this.closed)this.offer(this.source.sample())}else this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
+ invalidate(reoffer=true,cause='invalidated'){this.revision++;this.keyed(cause);for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.releasePending();if(reoffer){this.lastSerial=-1;const sample=!this.closed&&this.valid()?this.source.sample():null;if(sample)this.offer(sample);else this.wakeReady();}else{this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);this.wakeReady();}}
  // Diagnostics: the first reason a key was asked for since the last one shipped (display_key timing label).
  keyed(cause){this.key=true;this.keyCause??=cause;}
- close(){if(this.closing)return this.closing;this.closed=true;clearTimeout(this.paceTimer);this.paceTimer=null;this.wakeReady();this.off?.();this.invalidate(false);return this.closing=(async()=>{await this.active;})();}
+ close(){if(this.closing)return this.closing;this.closed=true;clearTimeout(this.paceTimer);this.paceTimer=null;this.wakeReady();this.off?.();this.offFence?.();this.invalidate(false);return this.closing=(async()=>{await this.active;})();}
 }
 
 // MD-DISPLAY-02/04: credit pressure, not a bandwidth estimator. Never exceed

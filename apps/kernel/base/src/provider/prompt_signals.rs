@@ -54,6 +54,8 @@ pub struct ProviderPromptSignalBatch {
     /// text, knows why; it replaces classifying `terminal_failure`.
     pub turn_outcome: Option<crate::provider::TurnOutcome>,
     pub notices: Vec<String>,
+    /// Diagnostic stderr / stdout-parse lines recorded for history and logs (`internal`), not user panes.
+    pub internal_notices: Vec<String>,
     /// Provider-confirmed identity for this prompt's ledger, never runtime selection.
     pub accounting_model: Option<String>,
     pub resolved_model: Option<String>,

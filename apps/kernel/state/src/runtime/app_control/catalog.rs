@@ -316,12 +316,22 @@ impl AppControlService {
                 continue;
             }
             listed.insert(catalog.installation_id().to_owned());
+            // Confirmation-view previews are Chariox's own card hooks (APPS_V2_CONTRACTS §8),
+            // never direct agent tools: exposing them would let an agent read/mutate App state
+            // around the person's switches.
+            let confirmation_views: BTreeSet<&str> = catalog
+                .app_catalog()
+                .ui_actions()
+                .iter()
+                .filter_map(|action| action.confirmation_view.as_deref())
+                .collect();
             for tool in catalog.app_catalog().tools() {
-                if tool
-                    .action
-                    .as_ref()
-                    .and_then(|action| action.critical_validation.as_ref())
-                    .is_some()
+                if confirmation_views.contains(tool.local_name.as_str())
+                    || tool
+                        .action
+                        .as_ref()
+                        .and_then(|action| action.critical_validation.as_ref())
+                        .is_some()
                 {
                     continue;
                 }

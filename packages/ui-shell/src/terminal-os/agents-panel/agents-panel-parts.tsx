@@ -3,11 +3,12 @@
 // The agents panel's markup that the first paint (agents-panel-first-paint.tsx) and the whole panel (agents-panel.tsx, its own
 // chunk) both draw, so the panel looks the same before and after its chunk is in and nothing moves when it takes over.
 import { memo, type ReactNode } from "react"
-import { assistantKey, assistantStatusDot, formatElapsed, personAgentKey, waitingForText, type AgentsPanelChoice, type AgentsPanelGroup, type PersonAgentRow, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed, personAgentKey, waitingForText, type AgentsPanelChoice, type AgentsPanelGroup, type PersonAgentRow, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { AgentDot } from "../agent-dot.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { KernelStatus, rowConnectivity } from "../kernel-status.js"
+import { MachineName } from "../machine-name.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 
@@ -101,18 +102,20 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
   const elapsed = dot === "idle" && settled !== null && now - settled >= 60_000 ? formatElapsed(settled, now) : null
   const waitText = !row.unreachable && row.status === "waiting" ? waitingForText(row.waiting_on, now) : null
   const noProvider = !hasProviderIcon(row.provider)
+  const routeChip = chip ? <span className="room-agent-route agents-route"><KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
+    <MachineName name={where.machine ?? where.room ?? ""} />{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null
+  const inlineRoute = !row.worktree && routeChip !== null
   return (
     <div className={`room-agent-item has-agent-menu agents-item${menuOpen ? " menu-open" : ""}`}>
       <ActionControl action="room.open"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={personAgentKey(row)} data-status={dot} data-waiting-line={waitText ? "true" : undefined} aria-pressed={active} onClick={onOpen}>
         <span className="room-agent-content agents-cell-agent">
           <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={elapsed !== null ? "true" : undefined}>{elapsed === null ? null : <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={dot} /></span></span>
           {waitText ? <small className="agents-wait-line" data-agent-wait={personAgentKey(row)} data-tooltip={waitText} data-tooltip-overflow>{waitText}</small> : null}
-          <span className="room-agent-secondary" data-no-provider={noProvider ? "true" : undefined} data-empty={!row.worktree && noProvider ? "true" : undefined}>
-            {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : <span />}
+          <span className="room-agent-secondary" data-no-provider={noProvider ? "true" : undefined} data-inline-route={inlineRoute ? "true" : undefined} data-empty={!row.worktree && !inlineRoute && noProvider ? "true" : undefined}>
+            {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : routeChip ?? <span />}
             <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
           </span>
-          {chip ? <span className="room-agent-route agents-route"><KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
-            <span>{where.machine ?? where.room}</span>{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null}
+          {!inlineRoute ? routeChip : null}
         </span>
         {columns}
       </button></ActionControl>
@@ -127,21 +130,27 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
  * The menu's Assistants section (Row 1135): sits above Room agents and their filters.
  * Its only filter is a small machine chip on the section header, beside the "+" New assistant button.
  */
-export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows, totalCount, machineLabel, machineFiltered, machineMenuOpen, selectedKey, emptyText, onMachineMenu, onCreate, onOpen, now: nowProp }: {
+export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows, totalCount, machineLabel, machineFiltered, machineMenuOpen, selectedKey, menuKey = null, defaultAssistantKey, emptyText, onMachineMenu, onCreate, onOpen, onMenu, now: nowProp }: {
   readonly rows: readonly PersonAssistantRow[]
   readonly totalCount: number
   readonly machineLabel: string
   readonly machineFiltered: boolean
   readonly machineMenuOpen: boolean
   readonly selectedKey: string | null
+  readonly menuKey?: string | null
+  readonly defaultAssistantKey?: string | null
   readonly emptyText: string | null
   readonly onMachineMenu?: (anchor: HTMLElement) => void
   readonly onCreate?: () => void
   readonly onOpen?: (row: PersonAssistantRow) => void
+  readonly onMenu?: (row: PersonAssistantRow, anchor: HTMLElement) => void
   readonly now?: number
 }) {
   const minuteNow = useMinuteNow(nowProp === undefined && rows.length > 0)
   const now = nowProp ?? minuteNow
+  const resolvedDefaultKey = defaultAssistantKey !== undefined
+    ? defaultAssistantKey
+    : (() => { const winner = defaultAssistantOf(rows); return winner ? assistantKey(winner) : null })()
   return (
     <div className="agents-assistants" data-assistants-section role="group" aria-label="Assistants">
       <header className="agents-assistants-head">
@@ -156,7 +165,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
             aria-expanded={machineMenuOpen}
             onClick={event => onMachineMenu?.(event.currentTarget)}
           >
-            <span className="assistants-machine-chip-value">{machineLabel}</span>
+            <MachineName name={machineLabel} className="assistants-machine-chip-value" />
             <Icon name="chevron" />
           </button>
           <button
@@ -176,14 +185,16 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
           {rows.map(row => {
             const key = assistantKey(row), dot = assistantStatusDot(row), settled = row.last_active_ms, active = key === selectedKey
             const elapsed = dot === "idle" && settled !== null && now - settled >= 60_000 ? formatElapsed(settled, now) : null
+            const hasMenu = onMenu !== undefined
+            const menuOpen = hasMenu && menuKey === key
             return (
-              <div key={key} className="room-agent-item">
+              <div key={key} className={`room-agent-item${hasMenu ? " has-agent-menu" : ""}${menuOpen ? " menu-open" : ""}`}>
                 <button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row assistant-menu-row${active ? " active" : ""}`} data-assistant={key} data-status={dot} aria-pressed={active} onClick={() => onOpen?.(row)}>
                   <span className="room-agent-content">
                     <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}>
                       <span className="assistant-menu-name">
                         <strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong>
-                        {row.is_default ? <small className="assistant-default-tag">Default</small> : null}
+                        {resolvedDefaultKey !== null && key === resolvedDefaultKey ? <small className="assistant-default-tag">Default</small> : null}
                       </span>
                       <span className="room-agent-state" data-has-time={elapsed ? "true" : undefined}>
                         {elapsed ? <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time> : null}
@@ -193,12 +204,27 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
                     <span className="room-agent-secondary">
                       <span className="room-agent-route agents-route">
                         <KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
-                        <span>{row.machine}</span>
+                        <MachineName name={row.machine} />
                       </span>
                       <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
                     </span>
                   </span>
                 </button>
+                {hasMenu ? (
+                  <button
+                    type="button"
+                    className="room-agent-menu-trigger"
+                    data-action="assistant-row-menu"
+                    data-assistant-menu-for={key}
+                    aria-label={`Options for ${row.name}`}
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    onPointerDown={event => event.stopPropagation()}
+                    onClick={event => { event.stopPropagation(); onMenu(row, event.currentTarget) }}
+                  >
+                    <Icon name="more-vertical" />
+                  </button>
+                ) : null}
               </div>
             )
           })}

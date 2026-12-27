@@ -1411,3 +1411,1060 @@ fn assistant_focuses_and_cycles_agents_while_sitter_guest_and_external_stay_refu
         .join()
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
+
+mod children;
+mod parity;
+
+#[test]
+fn row_2400_assistant_attach_keeps_full_terminal_while_other_agents_stay_automation_only() {
+    std::thread::Builder::new()
+        .name("assistant-attach-full-terminal".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant-attach-full");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    let (room_id, sitter_agent_id) = {
+                        let app = app.lock().await;
+                        let room_id = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let sitter_agent_id = app
+                            .agents()
+                            .get_session_agents(&room_id)
+                            .into_iter()
+                            .next()
+                            .expect("sitter agent")
+                            .id()
+                            .to_string();
+                        (room_id, sitter_agent_id)
+                    };
+
+                    // 1. Assistant requesting FullTerminal gets FullTerminal (not AutomationOnly).
+                    let attached = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "AttachToSession": {
+                                "session_id": room_id,
+                                "client_id": "assistant-full-terminal",
+                                "capability_level": "FullTerminal",
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must attach to the owner's Room");
+                    assert_eq!(
+                        attached["SessionAttached"]["attachment"]["capability_level"],
+                        "FullTerminal",
+                        "Row 2400: Assistant AttachToSession(FullTerminal) must stay FullTerminal"
+                    );
+                    let assistant_attachment_id = attached["SessionAttached"]["attachment"]["id"]
+                        .as_str()
+                        .expect("assistant attachment id")
+                        .to_string();
+
+                    // InteractiveStructured is preserved for an Assistant as well.
+                    let structured = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "AttachToSession": {
+                                "session_id": room_id,
+                                "client_id": "assistant-structured",
+                                "capability_level": "InteractiveStructured",
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must attach with InteractiveStructured");
+                    assert_eq!(
+                        structured["SessionAttached"]["attachment"]["capability_level"],
+                        "InteractiveStructured",
+                        "Assistant AttachToSession(InteractiveStructured) must stay InteractiveStructured"
+                    );
+
+                    // 2. Assistant can use its FullTerminal attachment for terminal-capability
+                    //    operations (ReadDirectoryTree) and SubmitPrompt even with room_agent_tools on.
+                    let tree = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "ReadDirectoryTree": {
+                                "session_id": room_id,
+                                "attachment_id": assistant_attachment_id,
+                                "path": null,
+                                "max_depth": 1,
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant FullTerminal attachment must pass capability_context");
+                    assert!(
+                        tree.get("DirectoryTreeRead").is_some(),
+                        "expected DirectoryTreeRead response, got {tree}"
+                    );
+
+                    let prompt_res = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "SubmitPrompt": {
+                                "session_id": room_id,
+                                "attachment_id": assistant_attachment_id,
+                                "target_agent_id": sitter_agent_id,
+                                "prompt": "check status",
+                                "attachments": [],
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must be allowed to SubmitPrompt using its FullTerminal attachment");
+                    assert!(
+                        prompt_res.get("PromptSubmitted").is_some(),
+                        "expected PromptSubmitted response, got {prompt_res}"
+                    );
+
+                    // 3. Ordinary Room agent stays downgraded to AutomationOnly and cannot borrow
+                    //    a FullTerminal attachment for SubmitPrompt (SB-01 preserved).
+                    let sitter_attached = kernel_request(
+                        &router,
+                        &sitter_token,
+                        serde_json::json!({
+                            "AttachToSession": {
+                                "session_id": room_id,
+                                "client_id": "sitter-wants-full",
+                                "capability_level": "FullTerminal",
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("sitter attach should still succeed as AutomationOnly");
+                    assert_eq!(
+                        sitter_attached["SessionAttached"]["attachment"]["capability_level"],
+                        "AutomationOnly",
+                        "ordinary Room agent must stay downgraded to AutomationOnly"
+                    );
+                    let sitter_borrow_err = kernel_request(
+                        &router,
+                        &sitter_token,
+                        serde_json::json!({
+                            "SubmitPrompt": {
+                                "session_id": room_id,
+                                "attachment_id": assistant_attachment_id,
+                                "target_agent_id": sitter_agent_id,
+                                "prompt": "borrow full terminal",
+                                "attachments": [],
+                            }
+                        }),
+                    )
+                    .await
+                    .expect_err("ordinary Room agent must not borrow a FullTerminal attachment");
+                    assert!(
+                        sitter_borrow_err.contains("automated prompts require an automated attachment"),
+                        "unexpected sitter refusal: {sitter_borrow_err}"
+                    );
+
+                    // 4. External agent stays downgraded to AutomationOnly and cannot borrow a
+                    //    FullTerminal attachment for SubmitPrompt.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    let ext_attach_req = LocalDaemonRequest::AttachToSession(
+                        AttachToSessionRequest {
+                            session_id: room_id.clone(),
+                            client_id: "external-wants-full".to_string(),
+                            capability_level: ClientCapabilityLevel::FullTerminal,
+                        },
+                    );
+                    let mut ext_attach_cmd = KernelCommand::from_local_request(
+                        "ext-attach-2400",
+                        None,
+                        None,
+                        &ext_attach_req,
+                    );
+                    ext_attach_cmd.caller.caller_id = external_grant.clone();
+                    ext_attach_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_attach_cmd.caller.user_id =
+                        Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let LocalDaemonResponse::SessionAttached {
+                        attachment: ext_attachment,
+                    } = router
+                        .dispatch(ext_attach_cmd, ext_attach_req)
+                        .await
+                        .expect("external agent attach should succeed as AutomationOnly")
+                    else {
+                        panic!("expected SessionAttached for external agent");
+                    };
+                    assert_eq!(
+                        ext_attachment.capability_level(),
+                        ClientCapabilityLevel::AutomationOnly,
+                        "external agent must stay downgraded to AutomationOnly"
+                    );
+                    let ext_prompt_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                        session_id: room_id.clone(),
+                        attachment_id: assistant_attachment_id.clone(),
+                        target_agent_id: Some(sitter_agent_id.clone()),
+                        prompt: "external borrow full terminal".to_string(),
+                        attachments: vec![],
+                    });
+                    let mut ext_prompt_cmd = KernelCommand::from_local_request(
+                        "ext-prompt-2400",
+                        None,
+                        None,
+                        &ext_prompt_req,
+                    );
+                    ext_prompt_cmd.caller.caller_id = external_grant;
+                    ext_prompt_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_prompt_cmd.caller.user_id =
+                        Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let ext_borrow_err = router
+                        .dispatch(ext_prompt_cmd, ext_prompt_req)
+                        .await
+                        .expect_err("external agent must not borrow a FullTerminal attachment");
+                    assert!(
+                        ext_borrow_err
+                            .to_string()
+                            .contains("automated prompts require an automated attachment"),
+                        "unexpected external-agent refusal: {ext_borrow_err}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
+fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_refused() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_debug_bundle");
+                    let log_dir = home.path().join("logs");
+                    std::fs::create_dir_all(&log_dir).unwrap();
+                    std::env::set_var("CHARIOX_LOG_DIR", &log_dir);
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    let (room_id, guest_agent_token) = {
+                        let mut app = app.lock().await;
+                        let room_id = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let (_, invite) = app
+                            .sessions_mut()
+                            .create_session_invite(
+                                &room_id,
+                                "invite-guest-debug".to_string(),
+                                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                                None,
+                                Some(1),
+                                crate::session::CollaborationLevel::Private,
+                            )
+                            .unwrap();
+                        app.sessions_mut()
+                            .join_session_invite(
+                                &room_id,
+                                invite.invite_id(),
+                                "guest-user".to_string(),
+                                1,
+                            )
+                            .unwrap();
+                        let mut guest_agent_req =
+                            crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
+                        guest_agent_req.alias = Some("guest-agent".to_string());
+                        guest_agent_req.owner_user_id = "guest-user".to_string();
+                        guest_agent_req.works_for_a_guest = true;
+                        let guest_agent = app.spawn_agent(guest_agent_req).unwrap();
+                        let guest_agent_token = launch_test_provider(
+                            &mut app,
+                            &room_id,
+                            guest_agent.id(),
+                            "dev-stub",
+                            "dev-stub",
+                            "model",
+                        )
+                        .runtime_mcp_auth_token()
+                        .unwrap()
+                        .to_string();
+                        (room_id, guest_agent_token)
+                    };
+
+                    let bearer_secret = "tok-bearer-secret-998877665544332211";
+                    let api_key_secret = "sk-ant-api03-debugbundle998877665544332211";
+                    let room_vault_secret = "plainroomvaultvalue99887766";
+                    let browser_vault_secret = "plainbrowservaultvalue44556677";
+                    router
+                        .runtime_state()
+                        .owned
+                        .room_secret_observations
+                        .register(&room_id, room_vault_secret)
+                        .unwrap();
+                    let browser_scope =
+                        crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key("local");
+                    router
+                        .runtime_state()
+                        .owned
+                        .kernel_browser_secret_observations
+                        .register(&browser_scope, browser_vault_secret)
+                        .unwrap();
+                    std::fs::write(
+                        log_dir.join("daemon-test.ndjson"),
+                        format!(
+                            "{}\n",
+                            serde_json::json!({
+                                "timestamp_ms": 1_700_000_000_000u64,
+                                "session_id": room_id,
+                                "message": format!(
+                                    "hello-debug-line Authorization: Bearer {bearer_secret} room={room_vault_secret} browser={browser_vault_secret}"
+                                ),
+                                "api_key": api_key_secret,
+                            })
+                        ),
+                    )
+                    .unwrap();
+
+                    let export_req = LocalDaemonRequest::ExportDebugBundle(
+                        crate::local::ExportDebugBundleRequest {
+                            session_id: room_id.clone(),
+                            bundle_label: Some("assistant-bundle".to_string()),
+                            limit: Some(50),
+                        },
+                    );
+                    let export_json = serde_json::to_value(&export_req).unwrap();
+
+                    // 1. Assistant exports a debug bundle; any secret-shaped fields/tokens are redacted.
+                    let exported = kernel_request(&router, &assistant_token, export_json.clone())
+                        .await
+                        .expect("Assistant must be able to export a debug bundle");
+                    let logs_path = exported["DebugBundleExported"]["logs_path"]
+                        .as_str()
+                        .expect("logs_path");
+                    let logs_body = std::fs::read_to_string(logs_path).unwrap();
+                    assert!(
+                        logs_body.contains("hello-debug-line"),
+                        "expected session log line in bundle: {logs_body}"
+                    );
+                    for leaked in [
+                        bearer_secret,
+                        api_key_secret,
+                        room_vault_secret,
+                        browser_vault_secret,
+                    ] {
+                        assert!(
+                            !logs_body.contains(leaked),
+                            "debug bundle must not contain key/token/Vault value `{leaked}`: {logs_body}"
+                        );
+                    }
+
+                    // 2. Ordinary Room agent stays refused.
+                    let sitter_refused =
+                        kernel_request(&router, &sitter_token, export_json.clone())
+                            .await
+                            .unwrap_err();
+                    assert!(
+                        sitter_refused.contains("Only the person"),
+                        "ordinary Room agent must stay refused: {sitter_refused}"
+                    );
+
+                    // 3. Guest (invited guest terminal, uninvited guest terminal, and guest Room
+                    //    agent) stays refused.
+                    for user in ["guest-user", "stranger-user"] {
+                        let mut guest_cmd = remote_command_for_request(&export_req, Some(user));
+                        guest_cmd.caller.connection_class =
+                            Some(crate::local::KernelConnectionClass::Terminal);
+                        assert!(
+                            router
+                                .dispatch(guest_cmd, export_req.clone())
+                                .await
+                                .is_err(),
+                            "{user} terminal must stay refused from exporting debug bundle"
+                        );
+                    }
+                    assert!(
+                        kernel_request(&router, &guest_agent_token, export_json)
+                            .await
+                            .is_err(),
+                        "guest Room agent must stay refused from exporting debug bundle"
+                    );
+
+                    // 4. Outside / external agent (even with an approved access grant) stays refused.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    let mut ext_cmd = KernelCommand::from_local_request(
+                        "ext-debug-bundle",
+                        None,
+                        None,
+                        &export_req,
+                    );
+                    ext_cmd.caller.caller_id = external_grant;
+                    ext_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_cmd.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let ext_err = router
+                        .dispatch(ext_cmd, export_req)
+                        .await
+                        .expect_err("external agent must stay refused from exporting debug bundle");
+                    assert!(
+                        ext_err.to_string().contains("Only the person")
+                            || ext_err.to_string().contains("not allowed"),
+                        "unexpected external-agent refusal: {ext_err}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
+fn assistant_grants_app_to_owner_agent_while_sitter_guest_and_external_stay_refused() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_app_grant_parity");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    crate::durable_state::app_state::fixture_named_installation(
+                        &router.runtime_state().owned.durable_state_store,
+                        crate::session::DEFAULT_LOCAL_USER_ID,
+                        "installed",
+                    );
+
+                    let (room_id, sitter_id, target_b_id, guest_agent_token) = {
+                        let mut app = app.lock().await;
+                        let room_id = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let sitter_id = app
+                            .agents()
+                            .get_session_agents(&room_id)
+                            .into_iter()
+                            .next()
+                            .expect("sitter agent")
+                            .id()
+                            .to_string();
+                        let target_b = spawn_test_agent(&mut app, &room_id, "second", "dev-stub");
+                        let target_b_id = target_b.id().to_string();
+                        let (_, invite) = app
+                            .sessions_mut()
+                            .create_session_invite(
+                                &room_id,
+                                "invite-guest-app".to_string(),
+                                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                                None,
+                                Some(1),
+                                crate::session::CollaborationLevel::Private,
+                            )
+                            .unwrap();
+                        app.sessions_mut()
+                            .join_session_invite(
+                                &room_id,
+                                invite.invite_id(),
+                                "guest-user".to_string(),
+                                1,
+                            )
+                            .unwrap();
+                        let mut guest_agent_req =
+                            crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
+                        guest_agent_req.alias = Some("guest-agent".to_string());
+                        guest_agent_req.owner_user_id = "guest-user".to_string();
+                        guest_agent_req.works_for_a_guest = true;
+                        let guest_agent = app.spawn_agent(guest_agent_req).unwrap();
+                        let guest_agent_token = launch_test_provider(
+                            &mut app,
+                            &room_id,
+                            guest_agent.id(),
+                            "dev-stub",
+                            "dev-stub",
+                            "model",
+                        )
+                        .runtime_mcp_auth_token()
+                        .unwrap()
+                        .to_string();
+                        (room_id, sitter_id, target_b_id, guest_agent_token)
+                    };
+
+                    // 1. Assistant grants an installed App to the owner's agent in another Room.
+                    let granted = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "GrantAgentExtension": {
+                                "workspace_id": null,
+                                "agent_ref": sitter_id,
+                                "kind": "app",
+                                "name": "installed",
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must be able to grant an installed App to the owner's agent");
+                    assert_eq!(granted["AgentExtensionGranted"]["agent"]["id"], sitter_id);
+                    assert!(
+                        router
+                            .runtime_state()
+                            .owned
+                            .agent_store
+                            .get_agent(&sitter_id)
+                            .unwrap()
+                            .has_extension_grant(crate::extension::ExtensionKind::App, "installed"),
+                        "owner's agent must now hold the App grant"
+                    );
+
+                    // 2. Ordinary Room agent stays refused for GrantAgentExtension(kind == App).
+                    let sitter_refused = kernel_request(
+                        &router,
+                        &sitter_token,
+                        serde_json::json!({
+                            "GrantAgentExtension": {
+                                "workspace_id": null,
+                                "agent_ref": target_b_id,
+                                "kind": "app",
+                                "name": "installed",
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        sitter_refused.contains(
+                            "owner focus and App acquisition require a terminal decision"
+                        ),
+                        "ordinary Room agent must stay refused: {sitter_refused}"
+                    );
+
+                    // 3. Guest (invited guest terminal, uninvited guest terminal, and guest's
+                    //    Room agent) stays refused from granting an App to the owner's agent.
+                    for user in ["guest-user", "stranger-user"] {
+                        let req = LocalDaemonRequest::GrantAgentExtension(
+                            crate::local::GrantAgentExtensionRequest {
+                                workspace_id: None,
+                                agent_ref: target_b_id.clone(),
+                                kind: crate::local::ExtensionKind::App,
+                                name: "installed".to_string(),
+                                environment: None,
+                                credential: None,
+                                max_safety: None,
+                            },
+                        );
+                        let mut cmd = remote_command_for_request(&req, Some(user));
+                        cmd.caller.connection_class =
+                            Some(crate::local::KernelConnectionClass::Terminal);
+                        assert!(
+                            router.dispatch(cmd, req).await.is_err(),
+                            "{user} terminal must stay refused from granting an App to owner's agent"
+                        );
+                    }
+                    assert!(
+                        kernel_request(
+                            &router,
+                            &guest_agent_token,
+                            serde_json::json!({
+                                "GrantAgentExtension": {
+                                    "workspace_id": null,
+                                    "agent_ref": target_b_id,
+                                    "kind": "app",
+                                    "name": "installed",
+                                }
+                            }),
+                        )
+                        .await
+                        .is_err(),
+                        "guest Room agent must stay refused from granting an App"
+                    );
+
+                    // 4. Outside / external agent (even with an approved access grant) stays refused.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    let ext_req = LocalDaemonRequest::GrantAgentExtension(
+                        crate::local::GrantAgentExtensionRequest {
+                            workspace_id: None,
+                            agent_ref: target_b_id.clone(),
+                            kind: crate::local::ExtensionKind::App,
+                            name: "installed".to_string(),
+                            environment: None,
+                            credential: None,
+                            max_safety: None,
+                        },
+                    );
+                    let mut ext_cmd =
+                        KernelCommand::from_local_request("ext-app-grant", None, None, &ext_req);
+                    ext_cmd.caller.caller_id = external_grant;
+                    ext_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_cmd.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let ext_err = router
+                        .dispatch(ext_cmd, ext_req)
+                        .await
+                        .expect_err("external agent must stay refused from granting an App");
+                    assert!(
+                        ext_err.to_string().contains(
+                            "owner focus and App acquisition require a terminal decision"
+                        ),
+                        "unexpected external-agent refusal: {ext_err}"
+                    );
+                    assert!(
+                        !router
+                            .runtime_state()
+                            .owned
+                            .agent_store
+                            .get_agent(&target_b_id)
+                            .unwrap()
+                            .has_extension_grant(crate::extension::ExtensionKind::App, "installed"),
+                        "refused callers must not have granted the App to target_b"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
+fn assistant_submits_prompt_with_explicit_skills_while_sitter_guest_and_external_stay_refused() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::skill::v2::{SkillSelection, SkillsV2Request, SkillsV2Response};
+
+                    let home = crate::test_support::TestWorktree::new("assistant_prompt_skills");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    let (room_id, project_id, sitter_id, attachment_id, guest_agent_token) = {
+                        let mut app = app.lock().await;
+                        let session = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room");
+                        let room_id = session.id().to_string();
+                        let project_id = session.project_id().to_string();
+                        let sitter_id = app
+                            .agents()
+                            .get_session_agents(&room_id)
+                            .into_iter()
+                            .next()
+                            .expect("sitter agent")
+                            .id()
+                            .to_string();
+                        let attachment = crate::app::KernelSessionService::new(&mut app)
+                            .attach(crate::attachment::AttachRequest::new(
+                                &room_id,
+                                "assistant-skills-attach",
+                                crate::attachment::ClientCapabilityLevel::FullTerminal,
+                            ))
+                            .unwrap();
+                        let (_, invite) = app
+                            .sessions_mut()
+                            .create_session_invite(
+                                &room_id,
+                                "invite-guest-skills".to_string(),
+                                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                                None,
+                                Some(1),
+                                crate::session::CollaborationLevel::Private,
+                            )
+                            .unwrap();
+                        app.sessions_mut()
+                            .join_session_invite(
+                                &room_id,
+                                invite.invite_id(),
+                                "guest-user".to_string(),
+                                1,
+                            )
+                            .unwrap();
+                        let mut guest_agent_req =
+                            crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
+                        guest_agent_req.alias = Some("guest-agent".to_string());
+                        guest_agent_req.owner_user_id = "guest-user".to_string();
+                        guest_agent_req.works_for_a_guest = true;
+                        let guest_agent = app.spawn_agent(guest_agent_req).unwrap();
+                        let guest_agent_token = launch_test_provider(
+                            &mut app,
+                            &room_id,
+                            guest_agent.id(),
+                            "dev-stub",
+                            "dev-stub",
+                            "model",
+                        )
+                        .runtime_mcp_auth_token()
+                        .unwrap()
+                        .to_string();
+                        (
+                            room_id,
+                            project_id,
+                            sitter_id,
+                            attachment.id().to_string(),
+                            guest_agent_token,
+                        )
+                    };
+
+                    let installed_rev = crate::test_support::install_skill_through_requests(
+                        &router,
+                        "probe-one",
+                        0,
+                    )
+                    .await;
+                    let LocalDaemonResponse::SkillsV2 {
+                        result: SkillsV2Response::Catalog { skills, .. },
+                    } = router
+                        .runtime_state()
+                        .execute_skills_catalog_request(
+                            SkillsV2Request::Catalog {
+                                project_id: Some(project_id),
+                                agent_id: None,
+                            },
+                            crate::session::DEFAULT_LOCAL_USER_ID.to_owned(),
+                        )
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected SkillsV2 catalog response");
+                    };
+                    let skill_id = skills[0].skill.id.clone();
+                    let selection = SkillSelection::Chariox {
+                        skill_id,
+                        name: "probe-one".into(),
+                        catalog_revision: installed_rev,
+                    };
+                    let submit_request = LocalDaemonRequest::SkillsV2(SkillsV2Request::Submit {
+                        session_id: room_id.clone(),
+                        attachment_id: attachment_id.clone(),
+                        target_agent_id: sitter_id.clone(),
+                        prompt: "run with explicit skill\n".into(),
+                        attachments: Vec::new(),
+                        selections: vec![selection],
+                    });
+                    let submit_json = serde_json::to_value(&submit_request).unwrap();
+
+                    // 1. Assistant submits a prompt with explicit skill selections.
+                    let submitted = kernel_request(&router, &assistant_token, submit_json.clone())
+                        .await
+                        .expect("Assistant must be able to submit a prompt with explicit skills");
+                    assert!(
+                        submitted["SkillsV2"]["result"]["kind"] == "submitted"
+                            && submitted["SkillsV2"]["result"]["session_id"] == room_id,
+                        "unexpected submit response: {submitted}"
+                    );
+
+                    // 2. Ordinary Room agent stays refused for explicit skill selections.
+                    let sitter_refused =
+                        kernel_request(&router, &sitter_token, submit_json.clone())
+                            .await
+                            .unwrap_err();
+                    assert!(
+                        sitter_refused.contains(
+                            "explicit skill selections require an authenticated user terminal"
+                        ),
+                        "ordinary Room agent must stay refused: {sitter_refused}"
+                    );
+
+                    // 3. Guest (invited guest terminal targeting owner's agent, uninvited guest
+                    //    terminal, and guest Room agent) stays refused.
+                    for user in ["guest-user", "stranger-user"] {
+                        let mut cmd = remote_command_for_request(&submit_request, Some(user));
+                        cmd.caller.connection_class =
+                            Some(crate::local::KernelConnectionClass::Terminal);
+                        assert!(
+                            router.dispatch(cmd, submit_request.clone()).await.is_err(),
+                            "{user} terminal must stay refused from submitting to owner's agent"
+                        );
+                    }
+                    assert!(
+                        kernel_request(&router, &guest_agent_token, submit_json)
+                            .await
+                            .is_err(),
+                        "guest Room agent must stay refused from submitting explicit skills"
+                    );
+
+                    // 4. Outside / external agent (even with an approved access grant) stays refused.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    let mut ext_cmd = KernelCommand::from_local_request(
+                        "ext-skills-submit",
+                        None,
+                        None,
+                        &submit_request,
+                    );
+                    ext_cmd.caller.caller_id = external_grant;
+                    ext_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_cmd.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let ext_err = router
+                        .dispatch(ext_cmd, submit_request)
+                        .await
+                        .expect_err("external agent must stay refused from explicit skill submit");
+                    assert!(
+                        ext_err.to_string().contains(
+                            "explicit skill selections require an authenticated user terminal"
+                        ),
+                        "unexpected external-agent refusal: {ext_err}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
+#[test]
+fn assistant_locks_vault_while_sitter_guest_and_external_stay_refused() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    const PASSKEY: &str = "vault-lock-test-passkey-1234";
+                    let home = crate::test_support::TestWorktree::new("assistant_vault_lock");
+                    let vault = home.path().join(".vault").join("assistant-lock-vault.json");
+                    crate::secret::create_chariox_encrypted_vault_for_test(&vault, PASSKEY)
+                        .unwrap();
+                    crate::secret::unlock_chariox_encrypted_vault(
+                        &vault,
+                        PASSKEY,
+                        crate::secret::VaultUnlockLease::KernelShutdown,
+                    )
+                    .unwrap();
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    config.user_config.credential_vault.backend =
+                        crate::config::CredentialVaultBackend::CharioxEncrypted;
+                    config.user_config.credential_vault.path = vault.display().to_string();
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    let (room_id, guest_agent_token) = {
+                        let mut app = app.lock().await;
+                        let room_id = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let (_, invite) = app
+                            .sessions_mut()
+                            .create_session_invite(
+                                &room_id,
+                                "invite-guest-lock".to_string(),
+                                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                                None,
+                                Some(1),
+                                crate::session::CollaborationLevel::Private,
+                            )
+                            .unwrap();
+                        app.sessions_mut()
+                            .join_session_invite(
+                                &room_id,
+                                invite.invite_id(),
+                                "guest-user".to_string(),
+                                1,
+                            )
+                            .unwrap();
+                        let mut guest_agent_req =
+                            crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
+                        guest_agent_req.alias = Some("guest-agent".to_string());
+                        guest_agent_req.owner_user_id = "guest-user".to_string();
+                        guest_agent_req.works_for_a_guest = true;
+                        let guest_agent = app.spawn_agent(guest_agent_req).unwrap();
+                        let guest_agent_token = launch_test_provider(
+                            &mut app,
+                            &room_id,
+                            guest_agent.id(),
+                            "dev-stub",
+                            "dev-stub",
+                            "model",
+                        )
+                        .runtime_mcp_auth_token()
+                        .unwrap()
+                        .to_string();
+                        (room_id, guest_agent_token)
+                    };
+
+                    // 1. Assistant locks the unlocked Vault; locking protects without exposing secrets.
+                    let locked = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({ "LockCredentialVault": null }),
+                    )
+                    .await
+                    .expect("Assistant must be able to lock the Vault");
+                    assert_eq!(locked["CredentialVaultLocked"]["status"]["unlocked"], false);
+                    assert!(
+                        !crate::secret::chariox_encrypted_vault_status(&vault)
+                            .unwrap()
+                            .unlocked,
+                        "Vault must be locked after Assistant LockCredentialVault"
+                    );
+
+                    // Re-unlock as owner to prove non-Assistant callers stay refused.
+                    crate::secret::unlock_chariox_encrypted_vault(
+                        &vault,
+                        PASSKEY,
+                        crate::secret::VaultUnlockLease::KernelShutdown,
+                    )
+                    .unwrap();
+                    assert!(
+                        crate::secret::chariox_encrypted_vault_status(&vault)
+                            .unwrap()
+                            .unlocked
+                    );
+
+                    // 2. Ordinary Room agent stays refused.
+                    let sitter_refused = kernel_request(
+                        &router,
+                        &sitter_token,
+                        serde_json::json!({ "LockCredentialVault": null }),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        sitter_refused
+                            .contains("Only the owner of this machine can lock its Vault"),
+                        "ordinary Room agent must stay refused: {sitter_refused}"
+                    );
+
+                    // 3. Guest (terminal and guest Room agent) stays refused.
+                    for user in ["guest-user", "stranger-user"] {
+                        let req = LocalDaemonRequest::LockCredentialVault(
+                            crate::local::LockCredentialVaultRequest,
+                        );
+                        let mut cmd = remote_command_for_request(&req, Some(user));
+                        cmd.caller.connection_class =
+                            Some(crate::local::KernelConnectionClass::Terminal);
+                        assert!(
+                            router.dispatch(cmd, req).await.is_err(),
+                            "{user} terminal must stay refused from locking the Vault"
+                        );
+                    }
+                    assert!(
+                        kernel_request(
+                            &router,
+                            &guest_agent_token,
+                            serde_json::json!({ "LockCredentialVault": null }),
+                        )
+                        .await
+                        .is_err(),
+                        "guest Room agent must stay refused from locking the Vault"
+                    );
+
+                    // 4. Outside / external agent (even with an approved access grant) stays refused.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    let ext_req = LocalDaemonRequest::LockCredentialVault(
+                        crate::local::LockCredentialVaultRequest,
+                    );
+                    let mut ext_cmd =
+                        KernelCommand::from_local_request("ext-vault-lock", None, None, &ext_req);
+                    ext_cmd.caller.caller_id = external_grant;
+                    ext_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_cmd.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let ext_err = router
+                        .dispatch(ext_cmd, ext_req)
+                        .await
+                        .expect_err("external agent must stay refused from locking the Vault");
+                    assert!(
+                        ext_err
+                            .to_string()
+                            .contains("Only the owner of this machine can lock its Vault"),
+                        "unexpected external-agent refusal: {ext_err}"
+                    );
+                    assert!(
+                        crate::secret::chariox_encrypted_vault_status(&vault)
+                            .unwrap()
+                            .unlocked,
+                        "refused callers must leave the Vault unlocked"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}

@@ -269,7 +269,7 @@ impl DaemonApp {
         let recipients = self
             .attachments
             .list_session_attachment_ids(started.run.session_id());
-        self.record_notice(
+        self.record_error_notice(
             started.run.session_id(),
             Some(started.run.id()),
             recipients,
@@ -452,8 +452,38 @@ impl DaemonApp {
             }
             crate::app::KernelSessionReadService::new(self).session_snapshot(run.session_id())?;
         }
+        self.retain_leased_provider_run_if_leased(&run);
         self.update_provider_run_projection(run.clone());
         Ok(run)
+    }
+
+    /// Durably retains the launched/relaunched provider run identity when it belongs to a
+    /// leased agent so post-restart recovery can still attach `provider_run` for successor
+    /// rebinding (`PLAIN=0` profile/effort relaunches) and full `A -> B -> C` chain draining.
+    pub fn retain_leased_provider_run_if_leased(&mut self, run: &RuntimeProviderRun) {
+        if let Some((leased_agent_id, execution_lease_id)) = self
+            .leased_agents
+            .values()
+            .find(|leased| {
+                leased.backing_session_id == run.session_id()
+                    && Some(leased.backing_agent_id.as_str()) == run.agent_instance_id()
+            })
+            .map(|leased| (leased.id.clone(), leased.lease_id.clone()))
+        {
+            if let Err(error) = crate::app::RemoteLeaseRuntime::new(self)
+                .retain_leased_provider_run(&leased_agent_id, &execution_lease_id, run)
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.app",
+                    "failed to retain leased provider run identity",
+                    serde_json::json!({
+                        "leased_agent_id": leased_agent_id,
+                        "provider_run_id": run.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
     }
 
     pub fn launch_provider(
@@ -676,6 +706,7 @@ impl DaemonApp {
                     &run,
                 )?;
             }
+            self.retain_leased_provider_run_if_leased(&run);
             self.update_provider_run_projection(run.clone());
             Ok(run)
         });

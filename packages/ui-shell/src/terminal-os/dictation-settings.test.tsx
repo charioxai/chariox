@@ -52,3 +52,32 @@ test("Row 2446: unset phone dictation defaults to Detect any language and never 
   assert.equal(langCommands().length, 2)
   assert.deepEqual(langCommands()[1], { op: "set_languages", languages: ["en", "es"], auto_detect: false })
 })
+
+test("Row 2567: Interrupt while speaking switch defaults OFF even with stale v1 enabled and persists explicit opt-in", async t => {
+  const { clientStorageChoiceKey } = await import("@chariox/terminal-domain")
+  const { readVoiceBargeInEnabled } = await import("@chariox/terminal-domain/voice")
+  const shell = await mount(t)
+  // Seed stale v1 "enabled" before opening Settings -> Voice.
+  const staleV1Key = clientStorageChoiceKey("chariox.os.v1.voice-barge-in.person-1", ["enabled", "disabled"] as const)
+  shell.storage.write(staleV1Key, "enabled")
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1082 }) })
+  await settle()
+  await shell.click("[data-dock-item='settings']")
+  await shell.click("[data-settings-section='dictation']")
+  await settle()
+
+  const toggle = () => shell.doc.querySelector<HTMLInputElement>("[data-voice-barge-in]")
+  assert.ok(toggle(), "Interrupt while speaking switch renders in Settings -> Voice")
+  assert.equal(toggle()!.checked, false, "switch starts OFF by default even if stale v1 enabled was saved")
+  assert.equal(readVoiceBargeInEnabled(shell.storage, "person-1"), false)
+
+  await shell.click("[data-voice-barge-in]")
+  await settle()
+  assert.equal(toggle()!.checked, true, "explicit toggle turns Interrupt while speaking ON")
+  assert.equal(readVoiceBargeInEnabled(shell.storage, "person-1"), true)
+
+  await shell.click("[data-voice-barge-in]")
+  await settle()
+  assert.equal(toggle()!.checked, false, "toggling again turns Interrupt while speaking OFF")
+  assert.equal(readVoiceBargeInEnabled(shell.storage, "person-1"), false)
+})

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 G02: Stop uses the parked task ledger.
 use super::goal_tests::blocked_task;
 use super::tests::{fixture_with_options, Fixture};
@@ -933,6 +935,264 @@ async fn row_1256_agent_cancel_wait_tool_cancels_detached_timer_on_completed_tur
     assert_eq!(
         store.agent_wake("detached-timer-1").unwrap().unwrap().state,
         "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn row_2274_agent_cancel_wait_closes_expired_wait_with_purged_watch() {
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = f.request.session_id.clone();
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let now = crate::session::unix_epoch_ms();
+    begin_task(&f, "stale-wait-turn");
+    let wake: AgentWake = serde_json::from_value(serde_json::json!({
+        "id": "purged-timer-1",
+        "task_id": "stale-wait-turn",
+        "room_id": room,
+        "agent_id": agent,
+        "registration_id": "completion-purged-timer-1",
+        "kind": "timer",
+        "label": "old timer",
+        "detail": null,
+        "state": "scheduled",
+        "created_at_ms": now.saturating_sub(120_000),
+        "verified_at_ms": null,
+        "next_due_ms": now.saturating_sub(60_000),
+        "interval_ms": null,
+        "command": [],
+        "match_text": null,
+        "matched_at_ms": null,
+        "pid": null,
+        "exit_code": null,
+        "fire_count": 0,
+        "missed_fires": 0,
+        "last_fired_at_ms": null,
+        "last_sequence": null,
+        "last_delivery": null,
+        "last_delivered_at_ms": null,
+        "last_acknowledged_at_ms": null,
+        "alerted_sequence": null
+    }))
+    .unwrap();
+    store
+        .agent_lifecycle(Operation::CreateWake {
+            task: "stale-wait-turn".into(),
+            prompt: "stale-wait-turn".into(),
+            wake,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Yield {
+            task: "stale-wait-turn".into(),
+            prompt: "stale-wait-turn".into(),
+            registrations: vec!["completion-purged-timer-1".into()],
+            cursor: 0,
+            deadline: Some(now.saturating_sub(30_000)),
+            reason: "waiting on old timer".into(),
+            now: now.saturating_sub(110_000),
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: "stale-wait-turn".into(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now: now.saturating_sub(100_000),
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::FireWakes {
+            now: now.saturating_sub(50_000),
+        })
+        .unwrap();
+    let seq = store.agent_inbox(&room, &agent, 0).unwrap()[0].sequence;
+    store
+        .agent_lifecycle(Operation::Ack {
+            room: room.clone(),
+            agent: agent.clone(),
+            sequence: seq,
+            handled: false,
+            now: now.saturating_sub(45_000),
+            reader: None,
+        })
+        .unwrap();
+    store.agent_ledger_sql_for_test("DELETE FROM agent_wakes WHERE id='purged-timer-1'");
+    assert!(
+        f.state
+            .owned
+            .session_snapshot(&room)
+            .unwrap()
+            .agent_is_waiting(&agent),
+        "stale wait must initially mark agent waiting"
+    );
+
+    begin_task(&f, "cancel-turn-2274");
+    let session = f.state.owned.session_store.get_session(&room).unwrap();
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &session,
+            &agent,
+            Some(PromptQueueItem::new(
+                "cancel-turn-2274",
+                &f.request.attachment_id,
+                &agent,
+                "Cancel stale waits",
+                PromptStatus::Running,
+            )),
+        );
+    let result = f
+        .state
+        .dispatch_agent_event_tool(
+            &f.run,
+            "chariox.events.cancel_wait",
+            serde_json::json!({
+                "work_id": "cancel-turn-2274",
+                "origin_prompt_id": "cancel-turn-2274",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.ok,
+        "chariox.events.cancel_wait must close expired wait with purged watch: {:?}",
+        result.payload
+    );
+    let cancelled_waits = result.payload["cancelled_waits"]
+        .as_array()
+        .expect("cancelled_waits array");
+    assert!(
+        cancelled_waits
+            .iter()
+            .any(|v| v.as_str() == Some("stale-wait-turn")),
+        "expected stale-wait-turn in cancelled_waits, got {:?}",
+        result.payload
+    );
+    let closed = store.agent_task("stale-wait-turn").unwrap().unwrap();
+    assert_eq!(closed.state, ExecutionState::Done);
+    assert!(closed.wait.is_none());
+    assert!(
+        !f.state
+            .owned
+            .session_snapshot(&room)
+            .unwrap()
+            .agent_is_waiting(&agent),
+        "agent must no longer show waiting after cancel_wait"
+    );
+}
+
+#[tokio::test]
+async fn row_2274_runtime_sweep_closes_expired_watch_gone_wait_and_clears_waiting() {
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = f.request.session_id.clone();
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let now = crate::session::unix_epoch_ms();
+    begin_task(&f, "expired-sweep-turn");
+    let wake: AgentWake = serde_json::from_value(serde_json::json!({
+        "id": "purged-timer-2",
+        "task_id": "expired-sweep-turn",
+        "room_id": room,
+        "agent_id": agent,
+        "registration_id": "completion-purged-timer-2",
+        "kind": "timer",
+        "label": "expired timer",
+        "detail": null,
+        "state": "scheduled",
+        "created_at_ms": now.saturating_sub(120_000),
+        "verified_at_ms": null,
+        "next_due_ms": now.saturating_sub(60_000),
+        "interval_ms": null,
+        "command": [],
+        "match_text": null,
+        "matched_at_ms": null,
+        "pid": null,
+        "exit_code": null,
+        "fire_count": 0,
+        "missed_fires": 0,
+        "last_fired_at_ms": null,
+        "last_sequence": null,
+        "last_delivery": null,
+        "last_delivered_at_ms": null,
+        "last_acknowledged_at_ms": null,
+        "alerted_sequence": null
+    }))
+    .unwrap();
+    store
+        .agent_lifecycle(Operation::CreateWake {
+            task: "expired-sweep-turn".into(),
+            prompt: "expired-sweep-turn".into(),
+            wake,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Yield {
+            task: "expired-sweep-turn".into(),
+            prompt: "expired-sweep-turn".into(),
+            registrations: vec!["completion-purged-timer-2".into()],
+            cursor: 0,
+            deadline: Some(now.saturating_sub(30_000)),
+            reason: "waiting on expired timer".into(),
+            now: now.saturating_sub(110_000),
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: "expired-sweep-turn".into(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now: now.saturating_sub(100_000),
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::FireWakes {
+            now: now.saturating_sub(50_000),
+        })
+        .unwrap();
+    let seq = store.agent_inbox(&room, &agent, 0).unwrap()[0].sequence;
+    store
+        .agent_lifecycle(Operation::Ack {
+            room: room.clone(),
+            agent: agent.clone(),
+            sequence: seq,
+            handled: false,
+            now: now.saturating_sub(45_000),
+            reader: None,
+        })
+        .unwrap();
+    store.agent_ledger_sql_for_test("DELETE FROM agent_wakes WHERE id='purged-timer-2'");
+    assert!(
+        f.state
+            .owned
+            .session_snapshot(&room)
+            .unwrap()
+            .agent_is_waiting(&agent),
+        "expired wait must initially mark agent waiting"
+    );
+
+    f.state.sweep_agent_lifecycle().await.unwrap();
+
+    let closed = store.agent_task("expired-sweep-turn").unwrap().unwrap();
+    assert_eq!(closed.state, ExecutionState::Done, "{closed:?}");
+    assert!(closed.wait.is_none());
+    assert!(!closed.reason.is_empty());
+    let projected = f
+        .state
+        .owned
+        .session_projection
+        .get(&room)
+        .expect("sweep must refresh session_projection after closing expired wait");
+    assert!(
+        !projected.agent_is_waiting(&agent),
+        "projected Room must no longer show agent waiting after sweep closes expired wait"
     );
 }
 

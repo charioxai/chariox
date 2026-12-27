@@ -10,6 +10,16 @@ pub fn fail_undelivered(
     reason: DelegateGoneReason,
     now: u64,
 ) -> Result<(), DaemonError> {
+    fail_undelivered_with_detail(tx, e, reason, None, now)
+}
+
+pub fn fail_undelivered_with_detail(
+    tx: &Transaction<'_>,
+    e: &mut InboxEvent,
+    reason: DelegateGoneReason,
+    detail: Option<&str>,
+    now: u64,
+) -> Result<(), DaemonError> {
     e.state = "failed".into();
     save_event(tx, e)?;
     wakes::record_delivery(tx, e)?;
@@ -17,12 +27,12 @@ pub fn fail_undelivered(
         return Ok(());
     }
     if e.reply_requested {
-        replies::recipient_unavailable(tx, e, now, reason)?;
+        replies::recipient_unavailable_with_detail(tx, e, now, reason, detail)?;
         if reason != DelegateGoneReason::AgentDeadlineReached {
             return Ok(());
         }
     }
-    tell_sender(tx, e, reason)
+    tell_sender(tx, e, reason, detail)
 }
 
 /// The deadline receipt and its message outcomes commit together. A queued message keeps its
@@ -60,6 +70,7 @@ fn tell_sender(
     tx: &Transaction<'_>,
     e: &InboxEvent,
     reason: DelegateGoneReason,
+    detail: Option<&str>,
 ) -> Result<(), DaemonError> {
     // A message to another room lives in the recipient's room and names the sender's room.
     let sender_room = e.payload["sender_room_id"].as_str().unwrap_or(&e.room_id);
@@ -102,7 +113,7 @@ fn tell_sender(
                 "public_history_ref": source,
                 "occurrence_id": id,
                 "success": false,
-                "public_answer": reason.answer(&e.agent_id),
+                "public_answer": reason.answer_with_detail(&e.agent_id, detail),
             }),
         ),
     )?;

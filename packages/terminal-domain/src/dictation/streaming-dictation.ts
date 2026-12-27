@@ -181,6 +181,8 @@ export function createStreamingDictationSession(
   const maxAudioBytes = Math.max(2, (options.maxAudioBytes ?? DICTATION_MAX_AUDIO_BYTES) & ~1)
   let uploadedBytes = 0
   let lastPartialBytes = 0
+  let appendStarted = false
+  let discardSent = false
   let aborted = false
   let finishing = false
   let closed = false
@@ -217,6 +219,7 @@ export function createStreamingDictationSession(
       || message.includes("dictation_vault_locked")
       || message.includes("dictation_mic_muted")
       || message.includes("dictation_audio_too_long")
+      || message.includes("dictation_busy")
     )
   }
 
@@ -290,6 +293,7 @@ export function createStreamingDictationSession(
         for (let pos = 0; pos < slice.byteLength; pos += MAX_CHUNK_BYTES) {
           if (aborted || closed) return null
           const piece = slice.subarray(pos, pos + MAX_CHUNK_BYTES)
+          appendStarted = true
           try {
             await send({
               Dictation: {
@@ -366,6 +370,26 @@ export function createStreamingDictationSession(
     },
     abort() {
       aborted = true
+      partialsDisabled = true
+      queued = null
+      // Release any kernel upload slot immediately after in-flight appends settle (row 2441).
+      void serialize(async () => {
+        if (!appendStarted || closed || discardSent) return
+        discardSent = true
+        closed = true
+        try {
+          await send({
+            Dictation: {
+              command: {
+                op: "discard_audio",
+                upload_id: uploadId,
+              },
+            },
+          }, { timeoutMs: APPEND_TIMEOUT_MS })
+        } catch {
+          // Best-effort cleanup: ignore offline relays or kernels that predate discard_audio.
+        }
+      })
     },
   }
 }

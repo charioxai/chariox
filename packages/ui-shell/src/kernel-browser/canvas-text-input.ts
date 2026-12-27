@@ -173,6 +173,8 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     sendText: value => letterKeys ? typed(value) : text(value),
     sendKey: key => send({ kind: "key", key }),
     isConnected: () => sink.isConnected,
+    isFocused: () => sink.isConnected && ownsFocus(),
+    dictationKey: "dictate",
     dismiss: () => { sink.blur(); canvas.blur() },
   }
   const onCanvasPointerDown = () => {

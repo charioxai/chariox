@@ -147,7 +147,7 @@ export const KernelStatus = memo(function KernelStatus({ connectivity, name, bus
   const style = notSaving ? "waiting" : busy ? "connecting" : status.state === "reconnecting" ? "reconnecting" : checking ? "checking" : steady ? "reachable" : status.state === "access-expired" && status.issuer === "cloud" ? "signed-out" : "unreachable"
   const label = notSaving ? "can no longer save" : steady ? "reachable" : connectivityLabel(status)
   return <span className={`kernel-status-dot ${style}`} data-kernel-status={status.state} role="img" aria-label={name ? `Machine ${name} ${label}` : label}>
-    {waiting ? <svg viewBox="0 0 16 16" aria-hidden="true">{Array.from({ length: 8 }, (_, index) => <line key={index} x1="8" y1="1" x2="8" y2="4" transform={`rotate(${index * 45} 8 8)`} />)}</svg> : null}
+    {waiting ? <svg className="kernel-status-spin" viewBox="0 0 16 16" aria-hidden="true">{Array.from({ length: 8 }, (_, index) => <line key={index} x1="8" y1="1" x2="8" y2="4" transform={`rotate(${index * 45} 8 8)`} />)}</svg> : null}
   </span>
 })
 
@@ -161,6 +161,11 @@ export const KernelStatusOf = memo(function KernelStatusOf({ kernels, id, name }
   const item = kernels.byId[id]
   const connectivity = item ? (item.machinePresence !== undefined ? kernelConnectivity({ connectivity: item.connectivity, machinePresence: item.machinePresence, link: item.link, failedAttempts: item.failedAttempts }) : item.connectivity) : null
   return <KernelStatus connectivity={connectivity} name={name} kernelId={id} />
+})
+
+/** Renders the central status dot for one outline machine without views reading connection state. */
+export const OutlineKernelStatus = memo(function OutlineKernelStatus({ kernel }: { readonly kernel: Pick<OutlineKernel, "id" | "name" | "connectivity"> }) {
+  return <KernelStatus connectivity={kernel.connectivity} name={kernel.name} kernelId={kernel.id} />
 })
 
 /** Primitive signature for KernelConnectivity so stores ignore healthy heartbeat churn that leaves connectivity unchanged. */

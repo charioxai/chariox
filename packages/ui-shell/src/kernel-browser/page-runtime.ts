@@ -10,6 +10,8 @@ import { browserInputRefused, browserVideoInterrupted, browserViewInterrupted } 
 import { browserLetterKey, type BrowserViewport } from "./input.js"
 import { browserReadCadence } from "./read-cadence.js"
 import { watchElement, type Watched } from "./watched.js"
+import { callScreenIsCovering, onCallScreenCovering } from "../terminal-os/call-screen-cover.js"
+import { kioskWindow } from "../terminal-os/kiosk-links.js"
 import { onPageScreenBlanked, pageScreenIsBlanked } from "../terminal-os/page-screen-blank.js"
 import { attachBrowserMirror2, type Mirror2Packet } from "../kernel/browser-mirror2.js"
 import { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
@@ -262,11 +264,18 @@ export function startBrowserPage(options: {
   // subscribed again (one snapshot, the painted frame held meanwhile) when it is seen. The display streams follow `watched` themselves.
   // A short hide (a tab switch and back) keeps the subscription: only a hide that outlasts the grace releases it.
   let hideTimer:ReturnType<typeof setTimeout>|undefined
-  // Row 1826: on a dark screen the person may still listen, and the machine pauses the sound of a page without a viewer. The
-  // page that was seen when the screen went dark keeps its stream, its pictures at rest, until the screen is on again. (What
-  // plays is no guide: `media_playing` misses some players, and it is false between two tracks.)
+  // Row 1826: on a dark screen or behind a full-screen call sheet the person may still listen, and the machine pauses the
+  // sound of a page without a viewer. The page that was seen keeps its mirror at rest (and its region video paused) until
+  // the screen or call sheet clears. (What plays is no guide: `media_playing` misses some players, and it is false between tracks.)
   let keptInDark=false
-  const stopBlanked=onPageScreenBlanked(()=>{if(keptInDark&&!pageScreenIsBlanked()){keptInDark=false;if(!watched.value)scheduleReleaseOnHide()}})
+  const pageCovered=()=>pageScreenIsBlanked()||callScreenIsCovering()
+  const pageView=options.canvas.ownerDocument?.defaultView??options.container.ownerDocument?.defaultView
+  const onPhoneScreen=()=>Boolean(pageView&&kioskWindow(pageView,pageView.location?.href??""))
+  onPhoneScreen()
+  const restLeftOnHide=()=>onPhoneScreen()?{left:true}:undefined
+  const onCoverChange=()=>{if(keptInDark&&!pageCovered()){keptInDark=false;if(!watched.value){scheduleReleaseOnHide();if(hideGraceMs()>0)mirror2?.rest?.(restLeftOnHide())}}}
+  const stopBlanked=onPageScreenBlanked(onCoverChange)
+  const stopCovered=onCallScreenCovering(onCoverChange)
   let releaseVideoOnHide:(()=>void)|undefined
   const hideGraceMs=()=>typeof options.hideGraceMs==="function"?options.hideGraceMs():(options.hideGraceMs??60_000)
   const scheduleReleaseOnHide=()=>{
@@ -279,10 +288,12 @@ export function startBrowserPage(options: {
   const unwatch=watched.subscribe(value=>{
     clearTimeout(hideTimer);hideTimer=undefined
     if(value){restoreChromeFocus(true);mirror2?.wake?.()}
-    keptInDark=!value&&pageScreenIsBlanked()
+    keptInDark=!value&&pageCovered()
     if(!value&&!keptInDark)scheduleReleaseOnHide()
-    // Row 486: a hidden page keeps one long poll; a flush ends the others now (the kernel admits 64 pending replies for all viewers).
-    if(!value&&(keptInDark||hideGraceMs()>0))mirror2?.rest?.()
+    // Row 486 / 1826 / 2285: a hidden page keeps one long poll; a flush ends the others now (the kernel admits 64 pending replies for all viewers).
+    // On the phone's own screen (kiosk=1), leaving the page (Home or lit lock: !keptInDark) sets `left: true`; a dark screen (or lock with dark screen) omits it so activeTarget stays watched.
+    // Everywhere else (computer, narrow desktop window, or a computer viewing the phone remotely), hiding sends a plain flush so the tab stays watched through hideGraceMs.
+    if(!value&&(keptInDark||hideGraceMs()>0))mirror2?.rest?.(keptInDark?undefined:restLeftOnHide())
   })
   // Row 486: a page warmed while hidden (prefetch) never sees a hide: its grace starts now, so a hovered Tab that is not
   // shown gives its stream back like any hidden one and keeps its painted page.
@@ -1235,7 +1246,7 @@ export function startBrowserPage(options: {
     resizeApplied() {if(!display||(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind===true)return;resizedAt=performance.now();resizeRetries=0;resizeApplied=true;endedDisplay=display;void display.close({preserveFrame:true}).catch(()=>{});cadence.wake()},
     /** Row 2253: re-evaluate hideGraceMs() when suspended flips true after visibilitychange already marked watched=false. */
     syncHideGrace() {
-      if (!active || watched.value) return
+      if (!active || watched.value || keptInDark) return
       if (hideGraceMs() <= 0) {
         clearTimeout(hideTimer); hideTimer = undefined
         restartMirror?.(UNWATCHED)
@@ -1313,6 +1324,6 @@ export function startBrowserPage(options: {
       if(!videoTakesInput()){options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
-    async close() {active=false;stopBlanked();options.canvas.removeEventListener?.("pointerdown",notePress,true);clearTimeout(previewTimer);endPreviewKeys();pageKeys.close();flushDeferredHeld();browserWindow?.removeEventListener(addressTypingEnded,addressEnded);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();if(shownPage.adopting===adoptWaiting)shownPage.adopting=undefined;handOverWaiting(shownPage,typing.release());typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();cadence.close();await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {active=false;stopBlanked();stopCovered();options.canvas.removeEventListener?.("pointerdown",notePress,true);clearTimeout(previewTimer);endPreviewKeys();pageKeys.close();flushDeferredHeld();browserWindow?.removeEventListener(addressTypingEnded,addressEnded);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();if(shownPage.adopting===adoptWaiting)shownPage.adopting=undefined;handOverWaiting(shownPage,typing.release());typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();cadence.close();await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
 }

@@ -659,7 +659,7 @@ export function orderedModelVariants(variants: string[]): string[] {
     : variants
 }
 
-const modelWords: Readonly<Record<string, string>> = { gpt: "GPT", glm: "GLM", deepseek: "DeepSeek", qwen: "Qwen", kimi: "Kimi", claude: "Claude", gemini: "Gemini" }
+const modelWords: Readonly<Record<string, string>> = { gpt: "GPT", glm: "GLM", deepseek: "DeepSeek", qwen: "Qwen", kimi: "Kimi", mimo: "MiMo", claude: "Claude", gemini: "Gemini" }
 
 function formatModelWord(word: string): string {
   const lower = word.toLowerCase()
@@ -706,4 +706,29 @@ export function catalogModelDisplayLabel(catalogLabel: string | undefined, model
   // Older native Claude picker rows sometimes report a bare family name ("Fable") for a concrete versioned id ("claude-fable-5-1").
   if (isClaudeProvider && !/\d/.test(normalized) && /\d/.test(modelId)) return modelDisplayName(modelId)
   return normalized
+}
+
+/** Resolve a model's clean display name from the kernel catalog (preserving exact casing), falling back to modelDisplayName. */
+export function catalogModelDisplayName(
+  catalog: ProviderCatalog | null | undefined,
+  modelId: string,
+  provider?: string,
+): string {
+  const trimmed = modelId.trim()
+  if (!trimmed) return modelId
+  if (catalog) {
+    if (provider && recognizedBackendProviderId(provider) !== null) {
+      const named = catalogModelNamedBy(catalog, trimmed, normalizeBackendProviderId(provider))
+      if (named) return catalogModelDisplayLabel(named.label, named.id, named.providerId)
+    }
+    const slash = trimmed.indexOf("/")
+    const prefix = slash > 0 ? trimmed.slice(0, slash) : ""
+    const leaf = slash > 0 ? trimmed.slice(slash + 1) : trimmed
+    for (const entry of catalog.all) {
+      if (prefix && entry.id !== prefix) continue
+      const model = entry.models[leaf] ?? entry.models[trimmed]
+      if (model) return catalogModelDisplayLabel(model.name, trimmed, entry.id)
+    }
+  }
+  return modelDisplayName(trimmed)
 }

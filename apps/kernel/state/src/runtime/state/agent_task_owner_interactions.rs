@@ -130,6 +130,7 @@ impl KernelRuntimeOwnedState {
                     choice_id: None,
                     reply: None,
                     withdrawn: true,
+                    files: Vec::new(),
                 });
             }
         }

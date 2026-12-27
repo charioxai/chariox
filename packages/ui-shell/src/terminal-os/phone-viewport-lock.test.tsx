@@ -5,9 +5,14 @@ import test from "node:test"
 
 import { floatWindow } from "@chariox/terminal-os-model"
 
+import { dictationBannerStyles } from "./dictation-banner.js"
+import { dictationWaveformStyles } from "./dictation-waveform.js"
 import { dockStyles } from "./dock-styles.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
+import { fieldDictationStyles } from "./phone-field-dictation.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
+import { phoneTerminalStyles } from "./phone-terminal-styles.js"
+import { phoneProgramStyles } from "./programs/phone/phone-styles.js"
 import { arrangement, mount } from "./shell-test-support.js"
 
 // The page's viewport meta, which locks the scale, is checked in apps/ui/browser.test.mjs.
@@ -17,25 +22,26 @@ test("Row 1432: phone shell disables pinch-zoom touch-action, and hides desktop 
     /html,\s*body,\s*\.terminal-os,\s*\.terminal-os \.shell\s*\{\s*touch-action:\s*pan-x pan-y;\s*overscroll-behavior:\s*none;\s*\}/,
     "phone shell root must set touch-action: pan-x pan-y and overscroll-behavior: none",
   )
-  assert.doesNotMatch(
-    phoneShellStyles,
-    /touch-action:\s*(?:manipulation|[^;]*pinch-zoom)/,
-    "phone shell styles must never opt into manipulation or pinch-zoom",
-  )
+  for (const [name, styles] of [
+    ["phoneShellStyles", phoneShellStyles],
+    ["phoneTerminalStyles", phoneTerminalStyles],
+    ["dockStyles", dockStyles],
+    ["lockScreenStyles", lockScreenStyles],
+    ["fieldDictationStyles", fieldDictationStyles],
+    ["dictationWaveformStyles", dictationWaveformStyles],
+    ["dictationBannerStyles", dictationBannerStyles],
+    ["phoneProgramStyles", phoneProgramStyles],
+  ] as const) {
+    assert.doesNotMatch(
+      styles,
+      /touch-action:\s*(?:manipulation|[^;]*pinch-zoom)/,
+      `${name} must never opt into manipulation or pinch-zoom`,
+    )
+  }
   assert.match(
     phoneShellStyles,
     /\.terminal-os \.screenshot-kernel-browser-surface\s*\{\s*touch-action:\s*none;\s*\}/,
     "a page shown as video zooms in its own surface (page-zoom), never with the whole screen",
-  )
-  assert.doesNotMatch(
-    dockStyles,
-    /touch-action:\s*(?:manipulation|[^;]*pinch-zoom)/,
-    "dock/desktop tile styles must not opt into manipulation or pinch-zoom",
-  )
-  assert.doesNotMatch(
-    lockScreenStyles,
-    /touch-action:[^;]*pinch-zoom/,
-    "lock screen cover must not opt into browser pinch-zoom",
   )
   assert.match(
     phoneShellStyles,
@@ -49,8 +55,8 @@ test("Row 1432: phone shell disables pinch-zoom touch-action, and hides desktop 
   )
   assert.match(
     phoneShellStyles,
-    /\.ui-textarea\s*\{\s*resize:\s*none;\s*\}/,
-    "phone shell must disable textarea drag-resize handles",
+    /\.terminal-os textarea:is\(textarea,\s*\.ui-textarea\.ui-textarea\)\s*\{\s*resize:\s*none;\s*\}/,
+    "phone shell must beat .ui-textarea.ui-textarea and disable drag-resize handles on all textareas",
   )
 })
 

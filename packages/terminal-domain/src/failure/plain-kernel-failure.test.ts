@@ -86,3 +86,14 @@ test("row 1888 a folder of the machine's own data is refused in plain words, how
   // Another refusal of Files keeps its own sentence.
   assert.equal(plainKernelFailure("`/home/me/a` is not a folder (code=file_not_a_directory retryable=false)"), "`/home/me/a` is not a folder.")
 })
+
+test("row 2579 busy local browser backpressure keeps plain wording after stripping transport metadata", () => {
+  const words = "This machine is busy. Try again."
+  for (const raw of [
+    `${words} (code=target_backpressure retryable=true)`,
+    `local transport \`list skills\` failed: ${words} (code=target_backpressure retryable=true)`,
+  ]) {
+    assert.equal(plainKernelFailure(raw), words, raw)
+    assert.equal(plainFailureText(new Error(raw), "Could not load skills."), words, raw)
+  }
+})

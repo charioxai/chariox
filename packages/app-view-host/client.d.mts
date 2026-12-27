@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+export interface AppViewFontFace {
+  readonly family: string
+  readonly dataUrl: string
+  readonly format: "woff2" | "truetype" | "opentype"
+  readonly weight: number
+  readonly unicodeRange?: string
+}
+
 export interface AppViewTheme {
   readonly base: "light" | "dark"
   readonly look?: string
   readonly tokens?: Readonly<Record<string, string>>
+  readonly fontFaces?: readonly AppViewFontFace[]
 }
 
 export interface AppViewBridgeCallOptions {
@@ -49,4 +58,4 @@ export interface MountedAppView {
   hasUnsavedChanges(): boolean
   close(options?: AppViewCloseOptions): Promise<void>
 }
-export function mountAppView(container: Element, options: { readonly hostUrl: string; readonly bundle: unknown; readonly trust: unknown; readonly allowedOrigins?: readonly string[]; readonly theme?: AppViewTheme; readonly call: (method: string, input: unknown, options?: AppViewBridgeCallOptions) => Promise<unknown>; readonly timeoutMs?: number; readonly confirmLeave?: AppViewConfirmLeave | null; readonly onContentReady?: (() => void) | null }): MountedAppView
+export function mountAppView(container: Element, options: { readonly hostUrl: string; readonly bundle: unknown; readonly trust: unknown; readonly allowedOrigins?: readonly string[]; readonly theme?: AppViewTheme; readonly call: (method: string, input: unknown, options?: AppViewBridgeCallOptions) => Promise<unknown>; readonly timeoutMs?: number; readonly confirmLeave?: AppViewConfirmLeave | null; readonly onContentReady?: (() => void) | null; readonly onUserActivity?: (() => void) | null }): MountedAppView

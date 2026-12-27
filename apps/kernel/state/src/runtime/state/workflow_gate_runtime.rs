@@ -22,6 +22,29 @@ fn reserve_worker() -> Result<WorkerSlot, gate::Failure> {
         .map_err(|_| gate::Failure::GateRuntimeUnavailable)
 }
 fn evaluate(
+    module: journal::Module,
+    evaluation: gate::Evaluation,
+    slot: Option<WorkerSlot>,
+) -> gate::Report {
+    match module {
+        journal::Module::Wasm(component) => evaluate_wasm(&component, evaluation, false, slot),
+        journal::Module::When => {
+            let started = std::time::Instant::now();
+            let outcome = slot
+                .map(Ok)
+                .unwrap_or_else(reserve_worker)
+                .and_then(|_slot| gate::when::evaluate(&evaluation));
+            gate::Report {
+                outcome,
+                fuel_consumed: 0,
+                execution_ms: started.elapsed().as_millis() as u64,
+                profile: gate::when::PROFILE.into(),
+            }
+        }
+    }
+}
+
+fn evaluate_wasm(
     component: &[u8],
     evaluation: gate::Evaluation,
     validate_only: bool,
@@ -177,7 +200,7 @@ impl KernelRuntimeState {
                 let store = self.owned.durable_state_store.clone();
                 let digest = sha256.clone();
                 self.run_workflow_compiler_operation(move || {
-                    evaluate(&component, evaluation, true, None)
+                    evaluate_wasm(&component, evaluation, true, None)
                         .outcome
                         .map_err(|e| journal::error(e.to_string()))?;
                     store.gate(Operation::Put {
@@ -194,14 +217,12 @@ impl KernelRuntimeState {
                 module_sha256,
                 evaluation,
             } => {
-                let component = self
+                let module = self
                     .owned
                     .durable_state_store
                     .gate_module(&owner, &module_sha256)?;
                 let report = self
-                    .run_workflow_compiler_operation(move || {
-                        Ok(evaluate(&component, evaluation, false, None))
-                    })
+                    .run_workflow_compiler_operation(move || Ok(evaluate(module, evaluation, None)))
                     .await?;
                 Ok(LocalDaemonResponse::WorkflowGateTested { report })
             }
@@ -287,7 +308,7 @@ impl KernelRuntimeOwnedState {
                 });
                 continue;
             }
-            let report = evaluate(&claim.component, claim.evaluation, false, Some(slot));
+            let report = evaluate(claim.module, claim.evaluation, Some(slot));
             let complete = || {
                 self.durable_state_store.gate(Operation::Complete {
                     id: claim.stored.entry.entry_id.clone(),

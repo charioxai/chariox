@@ -47,6 +47,7 @@ impl ActionCard {
                         super::runtime_interaction_owned_state::RESTART_INTERRUPTED_MESSAGE.into(),
                     ),
                     withdrawn: false,
+                    files: Vec::new(),
                 }
             }
             Err(error) => {

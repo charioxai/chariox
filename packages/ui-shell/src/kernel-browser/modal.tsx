@@ -172,11 +172,30 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }, [editingTab, current?.tab.tab_id, openingFrom, awaitingNewTab])
   // Release the pending New tab wait if open() fails without creating a Tab.
   useEffect(() => {
-    if (openingFrom && !controller.busy && controller.error) { openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false }
+    if (openingFrom && !controller.busy && controller.error) {
+      const untouched = selectNewTabAddress.current
+      openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false; pendingNewTabFocus.current = false
+      if (untouched) setEditing(false)
+    }
   }, [openingFrom, controller.busy, controller.error])
   // The New tab button selects the new Tab's address once the box shows it, however late the Tab arrives.
   const selectNewTabAddress = useRef(false)
+  const pendingNewTabFocus = useRef(false)
+  const focusingNewTab = useRef(false)
   const keepFocusSelection = useRef(false)
+  const focusNewTabAddress = () => {
+    const field = address.current
+    if (!field) return false
+    // Row 2465: clear the DOM value before focusing so synchronous typing before React commits never merges with the old Tab's URL.
+    field.value = ""
+    focusingNewTab.current = true
+    try { field.focus() } finally { focusingNewTab.current = false }
+    return field.ownerDocument.activeElement === field
+  }
+  useLayoutEffect(() => {
+    if (!pendingNewTabFocus.current || !openingFrom) return
+    if (focusNewTabAddress()) pendingNewTabFocus.current = false
+  }, [openingFrom, editing])
   // The pointer of the agent working in the shown Tab; the person has no use for it elsewhere, and it dims while they drive.
   const actingAgent = embedded && current ? controller.agentIn(current.tab.tab_id) : undefined
   const actingLine = actingAgent ? agentLine?.(actingAgent) : undefined
@@ -190,7 +209,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   // A fresh browser opens on the home page, like a browser window does.
   useEffect(() => { if (active) void controller.openHome() }, [active, controller.stateLoaded, current, controller.tabs.length, controller.busy, controller])
   // No Tab left (the last one closed): an empty address, never the closed Tab's.
-  useEffect(() => { if (!editing && !awaitingNewTab) setUrl(addressText(current?.tab ?? null, submitted)) }, [current?.tab.url, current?.tab.tab_id, editing, submitted, awaitingNewTab])
+  useEffect(() => { if ((!editing || (selectNewTabAddress.current && !url)) && !awaitingNewTab) setUrl(addressText(current?.tab ?? null, submitted)) }, [current?.tab.url, current?.tab.tab_id, editing, submitted, awaitingNewTab, url])
   useEffect(() => { if (submitted && addressArrived(current?.tab ?? null, submitted, !!controller.error)) setSubmitted(null) }, [submitted, current?.tab.url, current?.tab.tab_id, controller.error])
   useLayoutEffect(() => {
     if (selectNewTabAddress.current && url && !awaitingNewTab && address.current && address.current === document.activeElement) {
@@ -422,6 +441,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     openingFromRef.current = null
     setOpeningFrom(null)
     selectNewTabAddress.current = false
+    pendingNewTabFocus.current = false
     setEditing(false)
     if (!phone) bandNavigation.begin()
     const pending = submittedAddress(waitingNew ? null : current?.tab ?? null, value)
@@ -432,7 +452,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   useEffect(() => () => addressTyping.current?.(), [])
   // Enter gives the focus to the Browser window: what is typed there next is for the page this address opens.
   const enterAddress = (value: string, browser: HTMLElement | null) => {
-    const before = controller.current?.tab, navigated = submitAddress(value), opened = navigated.then(() => {
+    const waitingNew = openingFromRef.current !== null && (controller.current?.tab.tab_id ?? null) === openingFromRef.current.tabId
+    const before = waitingNew ? undefined : controller.current?.tab, navigated = submitAddress(value), opened = navigated.then(() => {
       const tab = controller.current?.tab
       // A download, a refused address or another tab: this address opened no page here.
       if (!tab || before && tab.tab_id !== before.tab_id) return undefined
@@ -465,18 +486,24 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     cancelPendingClaim()
     const from = { tabId: controller.current?.tab.tab_id ?? null, tabs: tabs.map(tab => tab.tab_id) }
     openingFromRef.current = from; setOpeningFrom(from)
-    setEditing(false); setSubmitted(null); setUrl(""); selectNewTabAddress.current = true
+    setSubmitted(null); setUrl(""); selectNewTabAddress.current = true
+    setEditing(true)
+    // Row 2465: put the cursor in the address field immediately at press time. On phone, the tab sheet marks the bar inert
+    // until React unmounts the sheet in this commit, so if synchronous focus cannot take yet, the layout effect completes it.
+    pendingNewTabFocus.current = !focusNewTabAddress()
     void controller.open().then(
       () => {
         if (openingFromRef.current === from && (controller.current?.tab.tab_id ?? null) === from.tabId) {
-          openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false
-          return
+          const untouched = selectNewTabAddress.current
+          openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false; pendingNewTabFocus.current = false
+          if (untouched) setEditing(false)
         }
-        address.current?.focus()
       },
       () => {
         if (openingFromRef.current === from) {
-          openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false
+          const untouched = selectNewTabAddress.current
+          openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false; pendingNewTabFocus.current = false
+          if (untouched) setEditing(false)
         }
       },
     )
@@ -488,7 +515,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const activateTab = (tabId: string) => {
     clearTimeout(hoverWarm.current)
     cancelPendingClaim()
-    openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false
+    openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false; pendingNewTabFocus.current = false
     const alreadyWarm = controller.isTabWarm(tabId)
     controller.selectTab(tabId)
     // Row 1066: on an uncached tab, let mirror_subscribe reach the kernel before show_tab so the first paint is not delayed.
@@ -546,7 +573,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   return <><section ref={windowElement} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"} data-embedded={embedded || undefined} data-phone={phone || undefined} data-suspended={suspendSurfaces ? "true" : undefined} aria-hidden={!open || undefined} inert={!open} className="kernel-browser-window" aria-label="Browser" onWheelCapture={event => { if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.noteForegroundInput() }} onPointerDownCapture={event => { if (!(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown() }} onKeyDownCapture={event => { const tabShortcut = browserTabShortcut(event); if (tabShortcut) { event.preventDefault(); event.stopPropagation(); handleTabShortcut(tabShortcut); return } if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown(); const direction = historyShortcut(event.nativeEvent); if (direction) { event.preventDefault(); event.stopPropagation(); void controller.history(direction) } }} data-band={native ? "" : undefined}
     style={area ? { left: area.left, top: area.top, width: area.width, height: area.height } : undefined}
     onKeyDown={event => event.stopPropagation()} onKeyUp={event => event.stopPropagation()} onKeyPress={event => event.stopPropagation()}>
-    {phone && open && <PhoneBrowserPages addressRef={address} url={url} editing={editing} loading={opening || !!leaving || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => setEditing(false)} onSubmit={(value, browser) => startHeaderNavigation(() => enterAddress(value, browser))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
+    {phone && open && <PhoneBrowserPages addressRef={address} onAddressNode={node => { if (node && pendingNewTabFocus.current && openingFromRef.current && focusNewTabAddress()) pendingNewTabFocus.current = false }} url={url} editing={editing} loading={opening || !!leaving || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (!focusingNewTab.current && hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => { selectNewTabAddress.current = false; setEditing(false) }} onSubmit={(value, browser) => startHeaderNavigation(() => enterAddress(value, browser))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
     {phone ? null : native ? (embedded ? null : <div className="kernel-browser-sessionbar">{session}</div>) : <><div className="kernel-browser-tabstrip">
       <div className="kernel-browser-tabs" role="tablist" aria-label="Browser tabs" ref={strip} onKeyDown={event => tabStripKey(event, tab => { closeTab(tab) })}
         onWheel={event => { if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY }}>
@@ -612,7 +639,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
         onMouseDown={event => { keepFocusSelection.current = event.currentTarget !== document.activeElement }}
         onMouseUp={event => { if (!keepFocusSelection.current) return; keepFocusSelection.current = false; const field = event.currentTarget; if (field.value && field.selectionStart === 0 && field.selectionEnd === field.value.length) event.preventDefault() }}
         onFocus={event => {
-          if (event.currentTarget.value) { selectNewTabAddress.current = false; setEditing(true); event.currentTarget.select() }
+          if (!focusingNewTab.current && event.currentTarget.value) { selectNewTabAddress.current = false; setEditing(true); event.currentTarget.select() }
           else if (!selectNewTabAddress.current) setEditing(true)
         }}
         onBlur={event => { event.currentTarget.scrollLeft = 0; keepFocusSelection.current = false; selectNewTabAddress.current = false; setEditing(false) }}
@@ -648,7 +675,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
               <p className="kernel-browser-empty-message">{emptyFailureText}</p>
               <button type="button" className="button-secondary" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>Try again</button>
             </div>
-          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={() => { void controller.open() }}>+</button>}
+          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>}
       </BrowserPagePlaceholder> : null}
       {pageStopped ? <p className="kernel-browser-notice" role="status">The page view stopped. <button type="button" className="kernel-browser-notice-action" onClick={() => { void controller.retry() }}>Try again</button></p> : null}
       {notice ? <p className="kernel-browser-notice" role={!embedded && !pageStopped && !restarting && failure ? "alert" : "status"}>{notice}</p> : null}

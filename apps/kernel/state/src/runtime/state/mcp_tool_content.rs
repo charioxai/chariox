@@ -1,7 +1,7 @@
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
 
-const RESULT_TEXT_BYTES: usize = 64 * 1024;
+pub(super) const RESULT_TEXT_BYTES: usize = 64 * 1024;
 const RESULT_PREVIEW_BYTES: usize = 6 * 1024;
 const RESULT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 

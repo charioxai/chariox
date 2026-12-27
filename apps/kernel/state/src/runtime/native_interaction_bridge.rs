@@ -71,7 +71,21 @@ impl ProviderNativeInteractionBridge for RuntimeStateNativeInteractionBridge {
         session_id: &str,
         interaction: RuntimeInteraction,
     ) -> Result<ProviderNativeInteractionResolution, DaemonError> {
-        self.request(session_id, interaction, None)
+        self.request(session_id, interaction, None, None)
+    }
+
+    fn request_blocking_while(
+        &self,
+        session_id: &str,
+        interaction: RuntimeInteraction,
+        still_pending: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<ProviderNativeInteractionResolution, DaemonError> {
+        self.request(
+            session_id,
+            interaction,
+            None,
+            Some(Arc::from(still_pending)),
+        )
     }
 
     fn request_codex_workspace_approval_blocking(
@@ -84,7 +98,7 @@ impl ProviderNativeInteractionBridge for RuntimeStateNativeInteractionBridge {
             adopted,
             transfer: Default::default(),
         };
-        let resolution = self.request(session_id, interaction, Some(&request))?;
+        let resolution = self.request(session_id, interaction, Some(&request), None)?;
         let handed_over = request
             .transfer
             .lock()
@@ -103,6 +117,7 @@ impl RuntimeStateNativeInteractionBridge {
         session_id: &str,
         interaction: RuntimeInteraction,
         codex_approval: Option<&CodexApprovalRequest>,
+        still_pending: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<ProviderNativeInteractionResolution, DaemonError> {
         let Some(origin) = interaction.native_origin().cloned() else {
             return Ok(ProviderNativeInteractionResolution {
@@ -110,6 +125,7 @@ impl RuntimeStateNativeInteractionBridge {
                 choice_id: None,
                 reply: None,
                 withdrawn: false,
+                files: Vec::new(),
             });
         };
         let session_id = session_id.to_string();
@@ -124,9 +140,26 @@ impl RuntimeStateNativeInteractionBridge {
         // Shutdown withdraws every pending decision: a provider thread blocked here is released
         // with a timed-out answer instead of holding the drain.
         self.handle.block_on(async {
+            let wait_settled = async {
+                let Some(check) = still_pending else {
+                    std::future::pending::<()>().await;
+                    return;
+                };
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let check_clone = Arc::clone(&check);
+                    let alive = tokio::task::spawn_blocking(move || check_clone())
+                        .await
+                        .unwrap_or(true);
+                    if !alive {
+                        return;
+                    }
+                }
+            };
             tokio::select! {
                 biased;
                 () = state.wait_for_provider_decisions_closed() => Ok(shutdown_resolution()),
+                () = wait_settled => Ok(shutdown_resolution()),
                 resolution = async {
                     if let Some(target) = state
                         .remote_native_interaction_context(&session_id, &interaction_agent_id, &origin)
@@ -162,6 +195,7 @@ pub fn shutdown_resolution() -> ProviderNativeInteractionResolution {
         choice_id: None,
         reply: None,
         withdrawn: true,
+        files: Vec::new(),
     }
 }
 
@@ -268,6 +302,7 @@ pub fn timed_out_resolution() -> ProviderNativeInteractionResolution {
         choice_id: None,
         reply: None,
         withdrawn: false,
+        files: Vec::new(),
     }
 }
 
@@ -325,6 +360,7 @@ pub async fn request_provider_native_interaction(
             choice_id: None,
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         });
     };
     tokio::select! {
@@ -458,6 +494,7 @@ pub async fn forward_relay_native_interaction(
             choice_id: None,
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         });
     }
     // Refuse an invalid wire type before creating even a forwarded-decision receipt.
@@ -487,6 +524,7 @@ pub async fn forward_relay_native_interaction(
                 choice_id: None,
                 reply: None,
                 withdrawn: false,
+                files: Vec::new(),
             })
         }
     };
@@ -734,6 +772,7 @@ pub async fn request_runtime_interaction_holding(
                 choice_id: None,
                 reply: None,
                 withdrawn: false,
+                files: Vec::new(),
             });
         }
         let receiver = if let Some(request) = codex_approval {
@@ -800,10 +839,41 @@ pub async fn request_runtime_interaction_holding(
         message: format!("interaction dropped before resolution: {error}"),
     })?;
     abandoned.0 = None;
+    let files = if forwarding.is_some() && !resolution.files.is_empty() {
+        use base64::Engine as _;
+        let mut encoded = Vec::with_capacity(resolution.files.len());
+        for delivered in &resolution.files {
+            let raw =
+                std::fs::read(&delivered.path).map_err(|error| DaemonError::LocalTransport {
+                    operation,
+                    message: format!(
+                        "could not read home copy of delivered file {}: {error}",
+                        delivered.name
+                    ),
+                })?;
+            encoded.push(crate::local::InteractionFileReply {
+                name: delivered.name.clone(),
+                contents_base64: base64::engine::general_purpose::STANDARD.encode(raw),
+                mime_type: delivered.mime_type.clone(),
+            });
+        }
+        // The worker kernel writes its own private copies from the peer payload, so remove the
+        // temporary home-kernel copies once encoded for transit.
+        for delivered in &resolution.files {
+            let _ = std::fs::remove_file(&delivered.path);
+            if let Some(dir) = std::path::Path::new(&delivered.path).parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+        encoded
+    } else {
+        Vec::new()
+    };
     Ok(ProviderNativeInteractionResolution {
         status: resolution.status.to_string(),
         choice_id: resolution.choice_id,
         reply: resolution.reply,
         withdrawn: resolution.withdrawn,
+        files,
     })
 }

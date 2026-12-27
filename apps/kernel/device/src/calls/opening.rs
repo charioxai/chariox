@@ -175,9 +175,12 @@ impl LiveVoiceKit {
                      calm, and nothing before or after them: \"{}\"",
                     opening.text
                 )),
+                tool_description: None,
                 vault: self.vault.clone(),
                 invoker: Arc::new(NoTools),
                 turn_end: TurnEnd::Certain,
+                interrupt_response: true,
+                stream_handover_speech: false,
             })
             .await
             .map_err(|error| reason(&error))?;

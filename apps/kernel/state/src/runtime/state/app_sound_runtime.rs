@@ -59,8 +59,8 @@ impl KernelRuntimeState {
         }
     }
 
-    pub fn sound_screen_opens(&self, place: Place) -> u64 {
-        self.app_sounds().listens(place)
+    pub fn sound_screen_opens(&self, place: Place, tab: Option<String>) -> u64 {
+        self.app_sounds().listens(place, tab)
     }
 
     pub fn sound_screen_closes(&self, listener: u64) {
@@ -271,8 +271,9 @@ impl KernelRuntimeState {
 
     /// The person took this folder back: what plays from it ends, also a song that is paused.
     pub async fn stop_sound_of_folder(&self, owner: &str, installation: &str, folder: &str) {
-        if self.app_sounds().plays_from(owner, installation, folder) {
-            self.stop_app_sound(owner, installation).await;
+        if let Some(run) = self.app_sounds().drop_folder(owner, installation, folder) {
+            self.tell_sound_host(owner, run, json!({ "action": "stop" }))
+                .await;
         }
     }
 

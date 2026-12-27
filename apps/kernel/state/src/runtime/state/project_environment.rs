@@ -248,6 +248,21 @@ impl KernelRuntimeState {
         })
     }
 
+    pub(super) fn project_secret_owner(
+        &self,
+        command: &crate::runtime::command::KernelCommand,
+        request: &SetProjectEnvironmentSecretRequest,
+    ) -> Result<String, DaemonError> {
+        if matches!(
+            request.source,
+            ProjectEnvironmentSecretSource::VaultEntry(_)
+        ) && self.is_owner_assistant(command)
+        {
+            return Ok(crate::runtime::command::command_caller_user_id(command));
+        }
+        self.owner_client_user_id(command)
+    }
+
     /// The owner's value for a Secret row, typed or taken from an entry of this kernel's Vault, goes into
     /// this kernel's Vault under the Project scope and nowhere else.
     pub async fn set_project_environment_secret(
@@ -255,7 +270,7 @@ impl KernelRuntimeState {
         command: &crate::runtime::command::KernelCommand,
         request: SetProjectEnvironmentSecretRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        let owner = self.owner_client_user_id(command)?;
+        let owner = self.project_secret_owner(command, &request)?;
         let project = self.owned_project(&request.project_id, &owner)?;
         let record = self.environment_secret_record(project.id(), &request.name)?;
         let links = self.secret_links();

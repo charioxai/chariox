@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -23,6 +22,7 @@ pub mod leased_projection;
 pub mod model_usage;
 mod operational_archive;
 mod operational_legacy_import;
+mod operational_purge;
 mod operational_query;
 mod operational_retention;
 mod operational_session;
@@ -34,6 +34,7 @@ mod session_log;
 pub mod usage_rates;
 
 pub use operational_archive::HistoryArchiveOutboxItem;
+pub use operational_purge::HistoryPurgeStats;
 #[cfg(unix)]
 pub use operational_session::PromptEnding;
 pub use operational_session::{
@@ -42,16 +43,13 @@ pub use operational_session::{
 pub use session_log::{
     external_provider_observed_merge_key, external_provider_observed_merge_key_prefix,
     external_provider_observed_state_merge_key, parse_external_provider_observed_id,
-    ExternalProviderObservedId, SessionHistoryEntry, SessionHistoryEntryKind,
+    ExternalProviderObservedId, RuntimeNoticeKind, SessionHistoryEntry, SessionHistoryEntryKind,
     SessionHistoryEntrySource, SessionHistoryExternalObservation, SessionHistoryNoticeReason,
     SessionHistoryPromptAttachment, SessionHistoryStore,
     EXTERNAL_PROVIDER_ACTIVE_PROMPT_SETTLED_REASON, EXTERNAL_PROVIDER_ACTIVE_PROMPT_STARTED_REASON,
     EXTERNAL_PROVIDER_HISTORY_UPDATED_STATUS,
 };
 
-pub const OPERATIONAL_HISTORY_HARD_MAX_BYTES: u64 = 500 * 1024 * 1024;
-pub const OPERATIONAL_HISTORY_HARD_MAX_MB: u32 =
-    (OPERATIONAL_HISTORY_HARD_MAX_BYTES / 1024 / 1024) as u32;
 pub const STEERING_PROMPT_MERGE_KEY_PREFIX: &str = "steering-prompt:";
 /// Where a provider's own turn resumes a prompt held for its background calls: the prompt's
 /// answer reads this segment as well as the one after its own boundary.
@@ -61,7 +59,7 @@ pub const PROMPT_SETTLEMENT_STATUS_METADATA_KEY: &str = "prompt_settlement_statu
 pub const TURN_OUTCOME_METADATA_KEY: &str = "turn_outcome";
 /// Settlements saved before the turn outcome kept a failure here, as `{ cause, retryable, message }`.
 pub const PRE_OUTCOME_FAILURE_METADATA_KEY: &str = "prompt_failure";
-const OPERATIONAL_HISTORY_SIZE_BUDGET_CHECK_BYTES: u64 = 1024 * 1024;
+const OPERATIONAL_HISTORY_WAL_CHECK_INTERVAL_BYTES: u64 = 1024 * 1024;
 const OPERATIONAL_HISTORY_READ_CONNECTIONS: usize = 4;
 const OPERATIONAL_HISTORY_WRITE_QUEUE_LIMIT: usize = 4096;
 const OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT: usize = 256;
@@ -309,6 +307,12 @@ impl HistoryEvent {
                 serde_json::to_value(prompt_origin).unwrap_or(serde_json::Value::Null),
             );
         }
+        if let Some(notice_kind) = entry.notice_kind {
+            metadata.insert(
+                "notice_kind".to_string(),
+                serde_json::to_value(notice_kind).unwrap_or(serde_json::Value::Null),
+            );
+        }
         if let Some(reason) = entry.notice_reason {
             metadata.insert(
                 "notice_reason".to_string(),
@@ -509,6 +513,13 @@ impl HistoryEvent {
                 .cloned()
                 .and_then(|value| serde_json::from_value(value).ok()),
             kind,
+            notice_kind: self
+                .metadata
+                .get("notice_kind")
+                .and_then(|kind| RuntimeNoticeKind::deserialize(kind).ok())
+                .or_else(|| {
+                    (kind == SessionHistoryEntryKind::Notice).then_some(RuntimeNoticeKind::Status)
+                }),
             notice_reason: self
                 .metadata
                 .get("notice_reason")
@@ -760,8 +771,8 @@ pub struct OperationalHistoryStore {
     /// rewrites and deletes.
     committed_revision: Arc<AtomicU64>,
     range_cache: Arc<range_cache::RangeCache>,
-    reclaim_in_progress: Arc<AtomicBool>,
-    appended_bytes_since_size_check: Arc<AtomicU64>,
+    checkpoint_in_progress: Arc<AtomicBool>,
+    appended_bytes_since_wal_check: Arc<AtomicU64>,
     read_delay_ms: u64,
     #[cfg(any(test, feature = "test-support"))]
     read_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -769,7 +780,6 @@ pub struct OperationalHistoryStore {
     delayed_reads: Arc<AtomicU64>,
     #[cfg(any(test, feature = "test-support"))]
     agent_history_loads: Arc<AtomicU64>,
-    max_size_bytes: u64,
     capture_enabled: Arc<AtomicBool>,
     writer: Arc<OperationalHistoryWriter>,
     pending_model_usage: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
@@ -800,18 +810,6 @@ impl OperationalHistoryStore {
     }
 
     pub fn open_with_read_delay(path: PathBuf, read_delay_ms: u64) -> Result<Self, DaemonError> {
-        Self::open_with_read_delay_and_max_size(
-            path,
-            read_delay_ms,
-            OPERATIONAL_HISTORY_HARD_MAX_BYTES,
-        )
-    }
-
-    pub fn open_with_read_delay_and_max_size(
-        path: PathBuf,
-        read_delay_ms: u64,
-        max_size_bytes: u64,
-    ) -> Result<Self, DaemonError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| DaemonError::SessionHistoryFailed {
                 session_id: None,
@@ -838,6 +836,9 @@ impl OperationalHistoryStore {
         connection
             .busy_timeout(Duration::from_secs(5))
             .map_err(|error| operational_history_error("configure busy timeout", error))?;
+        connection
+            .execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
+            .map_err(|error| operational_history_error("protect history connection", error))?;
         connection
             .execute_batch(OPERATIONAL_HISTORY_SCHEMA)
             .map_err(|error| operational_history_error("migrate schema", error))?;
@@ -920,8 +921,8 @@ impl OperationalHistoryStore {
             next_sequence: Arc::new(AtomicU64::new(max_sequence + 1)),
             committed_revision,
             range_cache: Arc::default(),
-            reclaim_in_progress: Arc::new(AtomicBool::new(false)),
-            appended_bytes_since_size_check: Arc::new(AtomicU64::new(0)),
+            checkpoint_in_progress: Arc::new(AtomicBool::new(false)),
+            appended_bytes_since_wal_check: Arc::new(AtomicU64::new(0)),
             read_delay_ms,
             #[cfg(any(test, feature = "test-support"))]
             read_gate: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
@@ -929,7 +930,6 @@ impl OperationalHistoryStore {
             delayed_reads: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             agent_history_loads: Arc::default(),
-            max_size_bytes: max_size_bytes.clamp(1, OPERATIONAL_HISTORY_HARD_MAX_BYTES),
             capture_enabled: Arc::new(AtomicBool::new(true)),
             pending_model_usage: Arc::default(),
             flushed_model_usage_alerts: Arc::default(),
@@ -941,7 +941,7 @@ impl OperationalHistoryStore {
                 health: writer_health,
             }),
         };
-        store.enforce_size_budget()?;
+        store.checkpoint_large_wal()?;
         Ok(store)
     }
 
@@ -1336,24 +1336,40 @@ impl OperationalHistoryStore {
             TURN_OUTCOME_METADATA_KEY.to_string(),
             serde_json::json!(outcome),
         );
-        let context = HistoryEventTurnContext {
-            session_id: Some(session_id.to_string()),
-            agent_id: Some(agent_id.to_string()),
-            turn_id: Some(prompt_id.to_string()),
-            prompt_id: Some(prompt_id.to_string()),
-            provider_run_id: provider_run_id.map(str::to_string),
-            ..HistoryEventTurnContext::default()
+        let settlement_event = |target_prompt_id: &str| {
+            let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+            HistoryEvent::operational(
+                sequence,
+                HistoryEventKind::ProviderStatus,
+                Some(HistoryEventRole::System),
+                None,
+                metadata.clone(),
+                HistoryEventTurnContext {
+                    session_id: Some(session_id.to_string()),
+                    agent_id: Some(agent_id.to_string()),
+                    turn_id: Some(target_prompt_id.to_string()),
+                    prompt_id: Some(target_prompt_id.to_string()),
+                    provider_run_id: provider_run_id.map(str::to_string),
+                    ..HistoryEventTurnContext::default()
+                },
+            )
         };
-        let event = self.append_operational_event(
-            HistoryEventKind::ProviderStatus,
-            Some(HistoryEventRole::System),
-            None,
-            metadata,
-            context,
-        )?;
+        // A workflow output follow-up replaces the original prompt in place without settling it
+        // first, while the session outline groups the turn under the original prompt id. Settle
+        // both atomically, putting the original prompt first so the follow-up turn keeps the
+        // higher sequence for latest-settlement readers.
+        let mut events = Vec::with_capacity(2);
+        if let Some(source_prompt_id) = prompt_id
+            .strip_prefix(crate::session::WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX)
+            .filter(|id| !id.is_empty())
+        {
+            events.push(settlement_event(source_prompt_id));
+        }
+        events.push(settlement_event(prompt_id));
+        self.append_many(&events)?;
         // The event is durable; the archive copy is the archive's own work.
         if archive_enabled {
-            if let Err(error) = self.enqueue_archive_events(std::slice::from_ref(&event)) {
+            if let Err(error) = self.enqueue_archive_events(&events) {
                 crate::logging::warn_with_fields(
                     "daemon.history",
                     "failed to enqueue prompt settlement history event",
@@ -1414,8 +1430,7 @@ impl OperationalHistoryStore {
         // so concurrent producers retain the existing grouped-write behavior.
         drop(_public_guard);
         self.await_history_write(response)?;
-        self.enforce_size_budget_after_append(estimated_append_bytes)?;
-        Ok(())
+        self.checkpoint_after_append(estimated_append_bytes)
     }
 
     fn enqueue_history_records(
@@ -1507,7 +1522,16 @@ fn commit_operational_history_batch(
     projector: &public_history::ProjectorSlot,
     committed_revision: &AtomicU64,
 ) {
-    let transaction = match connection.transaction() {
+    // Preparing the insert on a new connection opens the text index its triggers write to, and
+    // that reads the file. Without the write lock taken first, the write after such a read fails
+    // at once while another connection writes, whatever the busy timeout. A flush alone writes
+    // nothing and must not wait for other writers.
+    let behavior = if batch.iter().all(|request| request.records.is_empty()) {
+        rusqlite::TransactionBehavior::Deferred
+    } else {
+        rusqlite::TransactionBehavior::Immediate
+    };
+    let transaction = match connection.transaction_with_behavior(behavior) {
         Ok(transaction) => transaction,
         Err(error) => {
             send_operational_history_batch_error(batch, error.to_string());
@@ -1635,16 +1659,6 @@ const OPERATIONAL_HISTORY_ANSWERED_SESSION_SQL: &str =
 impl OperationalHistoryStore {
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    pub fn max_size_bytes(&self) -> u64 {
-        self.max_size_bytes
-    }
-
-    fn size_budget_check_interval_bytes(&self) -> u64 {
-        OPERATIONAL_HISTORY_SIZE_BUDGET_CHECK_BYTES
-            .min((self.max_size_bytes / 4).max(1))
-            .max(1)
     }
 }
 
@@ -1950,14 +1964,13 @@ fn collect_searchable_json_strings(value: &serde_json::Value, parts: &mut Vec<St
 }
 
 fn unix_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    crate::session::unix_epoch_ms()
 }
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod writer_busy_tests;
 #[cfg(test)]
 mod writer_latency_tests;

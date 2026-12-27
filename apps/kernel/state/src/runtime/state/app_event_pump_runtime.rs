@@ -41,11 +41,12 @@ impl KernelRuntimeState {
     /// Coordinator wiring only: admission and the one-pass reservation move into
     /// blocking ownership. Cancelling an awaiting task cannot release them early.
     pub fn schedule_app_event_pump(&self) {
-        if self
-            .owned
-            .durable_state_store
-            .require_writer_healthy()
-            .is_err()
+        if self.is_shutting_down()
+            || self
+                .owned
+                .durable_state_store
+                .require_writer_healthy()
+                .is_err()
         {
             return;
         }
@@ -58,30 +59,51 @@ impl KernelRuntimeState {
         let leases = self
             .app_control()
             .active_app_leases(pass.delivery_after(), PAGE);
-        let runtime = self.clone();
+        struct EventPumpScope<P> {
+            // Drop order: runtime, leases and permit release store/worker refs BEFORE
+            // `pass` marks the pump idle and wakes `wait_idle()`.
+            runtime: KernelRuntimeState,
+            leases: Vec<AppWorkerLease>,
+            _permit: P,
+            pass: AppEventPass,
+        }
+        let mut scope = EventPumpScope {
+            runtime: self.clone(),
+            leases,
+            _permit: permit,
+            pass,
+        };
         tokio::spawn(async move {
-            runtime.route_remote_workflow_notifications().await;
-            runtime.route_agent_notifications().await;
-            runtime.route_app_agent_notifications(&leases).await;
-            let owned = runtime.owned.clone();
+            scope.runtime.route_remote_workflow_notifications().await;
+            scope.runtime.route_agent_notifications().await;
+            scope
+                .runtime
+                .route_app_agent_notifications(&scope.leases)
+                .await;
             let result = tokio::task::spawn_blocking(move || {
-                let output = owned.pump_app_event_pass(&pass, leases);
-                (pass, permit, output)
+                let leases = std::mem::take(&mut scope.leases);
+                let output = scope.runtime.owned.pump_app_event_pass(&scope.pass, leases);
+                (scope, output)
             })
             .await;
-            if let Ok((pass, _permit, output)) = result {
-                runtime.spawn_workflow_prompt_dispatches(output.dispatches);
-                if let Ok(due) = runtime.owned.durable_state_store.gate_next_due() {
-                    let now = crate::session::unix_epoch_ms();
-                    runtime
-                        .app_control()
-                        .event_pump()
-                        .set_gate_due(due.map(|due| {
-                            std::time::Instant::now()
-                                + std::time::Duration::from_millis(due.saturating_sub(now))
-                        }));
+            if let Ok((mut scope, output)) = result {
+                if !scope.runtime.is_shutting_down() {
+                    scope
+                        .runtime
+                        .spawn_workflow_prompt_dispatches(output.dispatches);
+                    if let Ok(due) = scope.runtime.owned.durable_state_store.gate_next_due() {
+                        let now = crate::session::unix_epoch_ms();
+                        scope
+                            .runtime
+                            .app_control()
+                            .event_pump()
+                            .set_gate_due(due.map(|due| {
+                                std::time::Instant::now()
+                                    + std::time::Duration::from_millis(due.saturating_sub(now))
+                            }));
+                    }
                 }
-                pass.finish(
+                scope.pass.record_outcome(
                     output.delivery,
                     output.maintenance,
                     output.dispatch,
