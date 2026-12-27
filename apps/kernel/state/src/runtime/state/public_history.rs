@@ -82,8 +82,8 @@ impl room_secret_observation::RoomSecretObservations {
             agent_id: event.agent_id.clone()?,
             kind: event.kind,
             turn_id: event.prompt_id.clone().or_else(|| event.turn_id.clone()),
-            truncated: text.chars().count() > 64 * 1024,
-            text: text.chars().take(64 * 1024).collect(),
+            truncated: false,
+            text,
         };
         // Canonical scope/reference fields are internal authority, never rewritten
         // into another identity. A secret collision excludes the entire document.
@@ -498,6 +498,7 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         event_ref: String,
         requested: Option<String>,
+        offset: usize,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let state = self.clone();
         let session = session.clone();
@@ -520,7 +521,7 @@ impl KernelRuntimeState {
             let document = state
                 .owned
                 .operational_history_store
-                .read_public_history_locked(room.owner_user_id(), room.id(), &event_ref)?;
+                .read_public_message_locked(room.owner_user_id(), room.id(), &event_ref)?;
             drop(_guard);
             let _guard = state.finish_public_history_snapshot(
                 &session,
@@ -539,7 +540,8 @@ impl KernelRuntimeState {
                             .owned
                             .room_secret_observations
                             .scrub_text_or_withhold(room.id(), &document.text);
-                        serde_json::json!({"event":document})
+                        let next_offset = document.take_page(offset);
+                        serde_json::json!({"event":document, "next_offset": next_offset})
                     }
                     None => serde_json::json!({"error":"Public history reference is unavailable"}),
                 },

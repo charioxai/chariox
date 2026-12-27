@@ -395,22 +395,28 @@ impl KernelRuntimeState {
                 self.meta_turn_overview(session, agent, args).await
             }
             META_TURN_BLOB_TOOL => {
-                let args =
+                let (args, offset) =
                     if crate::transport::runtime_tools::canonical_room_tool_name(raw_tool_name)
                         == Some(META_TURN_BLOB_TOOL)
                         || (from_provider_mcp && self.room_agent_tools_enabled())
                     {
                         let room_args = serde_json::from_value::<RoomHistoryReadArgs>(arguments)
                             .map_err(invalid_meta_args)?;
-                        MetaTurnBlobArgs {
-                            blob_id: room_args.event_ref,
-                            session_id: room_args.session_id,
-                        }
+                        (
+                            MetaTurnBlobArgs {
+                                blob_id: room_args.event_ref,
+                                session_id: room_args.session_id,
+                            },
+                            room_args.offset,
+                        )
                     } else {
-                        serde_json::from_value::<MetaTurnBlobArgs>(arguments)
-                            .map_err(invalid_meta_args)?
+                        (
+                            serde_json::from_value::<MetaTurnBlobArgs>(arguments)
+                                .map_err(invalid_meta_args)?,
+                            0,
+                        )
                     };
-                self.meta_turn_blob(session, agent, args).await
+                self.meta_turn_blob(session, agent, args, offset).await
             }
             META_SUBSCRIBE_TRACE_TOOL => {
                 let args = serde_json::from_value::<MetaSubscribeTraceArgs>(arguments)

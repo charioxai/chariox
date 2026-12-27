@@ -41,6 +41,9 @@ impl KernelRuntimeState {
         let Some(condition) = self.durable_state_store().take_writer_condition_change() else {
             return;
         };
+        if condition == DurableWriterCondition::StorageFull {
+            self.observe_storage_space(crate::runtime::person_inbox::low_space::StorageSpace::Full);
+        }
         for session_id in sessions {
             let recipients = attachments.list_session_attachment_ids(&session_id);
             if condition != DurableWriterCondition::Stopped {

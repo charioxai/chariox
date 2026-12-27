@@ -162,6 +162,26 @@ async fn row2615_low_history_space_warns_the_owner_even_without_an_agent() {
     assert!(!cards[0].card_id.contains(":saving_stopped:"));
     runtime.tend_disk(&mut pace).await;
     assert_eq!(read(&runtime)[0].card_id, cards[0].card_id);
+    // A full history volume must supersede a milder warning about state.
+    runtime.disk_volume_probe = Some(|path| {
+        let free = if path.ends_with("operational.db") {
+            0
+        } else {
+            1
+        };
+        Some((1, free, 1_000))
+    });
+    runtime.tend_disk(&mut pace).await;
+    let full = read(&runtime);
+    assert_eq!(full.len(), 1);
+    let loss = "New messages are not saved until you free space.";
+    assert!(notice(&full[0]).body.as_deref().unwrap().contains(loss));
+    assert_ne!(notice(&full[0]).title, warning.title);
+    use crate::durable_state::storage_full::DurableWriterCondition;
+    assert!(DurableWriterCondition::StorageFull.notice().contains(loss));
+    assert!(!warning.body.as_deref().unwrap().contains(loss));
+    runtime.tend_disk(&mut pace).await;
+    assert_eq!(read(&runtime)[0].card_id, full[0].card_id);
     runtime.disk_volume_probe = Some(|_| Some((1, 2_000, 1_000)));
     runtime.tend_disk(&mut pace).await;
     assert!(read(&runtime).is_empty());

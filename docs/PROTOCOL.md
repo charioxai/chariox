@@ -1336,6 +1336,11 @@ MP-08 / MP-10 / MP-11 G08: legacy recall tools (`chariox.search_recall`,
 Both values resolve to the caller's own session, including under `/sudo`; any
 other `session_id` is denied before lookup. The room history tools
 (`chariox.history.search`, `chariox.history.read`) follow the same rule.
+`chariox.history.read` returns up to 65,536 Unicode characters from a protected
+public message. Start with its `event_ref` alone. While `next_offset` is a number,
+pass it as `offset` with that same reference. A null `next_offset` ends the message.
+Every page checks the caller's current access and protection rules. Search indexes
+the first page and reports messages with longer text in `coverage.truncated_events`.
 `chariox.history.turn` also reads one turn in another room of the same owner: its answer and, when
 it failed, its `outcome` and `failure_reason`, and nothing else. The caller names the exact
 `agent_ref` (agent id) and `turn_ref`, and either is above that agent or was told that turn's answer
@@ -9323,7 +9328,9 @@ Row 812 (relay peer 460): a followed peer's `event` outcome carries `public_answ
 answer (bounded excerpt, secrets redacted) that a follower on the peer's own kernel gets with its
 `turn_ended` or `turn_failed`, so a parent following a child on another kernel learns what the child
 reported, as a same-kernel parent does from `child_finished`. The followed kernel keeps the answer
-in its outbox row until the follower takes it; `source_lost` carries none.
+in its outbox until the follower acknowledges delivery or ends the follow. Pending
+answers survive disconnection regardless of their age or count. The `source_lost`
+event carries no answer.
 
 ### Chunked kernel uploads and the measured window — relay peer 441
 

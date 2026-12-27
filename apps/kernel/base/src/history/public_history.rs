@@ -61,6 +61,37 @@ pub struct PublicHistoryDocument {
     pub truncated: bool,
 }
 
+const PUBLIC_HISTORY_PAGE_CHARS: usize = 64 * 1024;
+
+impl PublicHistoryDocument {
+    // The full sanitized message stays in document_json, where registry updates
+    // can invalidate it. Only its first page belongs in the search index.
+    fn index_length(&mut self) -> usize {
+        let end = self.text.char_indices().nth(PUBLIC_HISTORY_PAGE_CHARS);
+        self.truncated = end.is_some();
+        end.map_or(self.text.len(), |(i, _)| i)
+    }
+
+    /// Take one page in Unicode characters after protection has covered the entire message.
+    pub fn take_page(&mut self, offset: usize) -> Option<usize> {
+        let start = self
+            .text
+            .char_indices()
+            .nth(offset)
+            .map_or(self.text.len(), |(i, _)| i);
+        self.text.drain(..start);
+        let end = self.index_length();
+        self.text.truncate(end);
+        self.text.shrink_to_fit();
+        self.truncated.then(|| offset + PUBLIC_HISTORY_PAGE_CHARS)
+    }
+
+    fn preview(mut self) -> Self {
+        let _ = self.take_page(0);
+        self
+    }
+}
+
 #[derive(Default)]
 pub struct PublicHistoryTurn {
     pub prompt_id: Option<String>,
@@ -429,6 +460,17 @@ impl OperationalHistoryStore {
         room: &str,
         event_ref: &str,
     ) -> Result<Option<PublicHistoryDocument>, DaemonError> {
+        Ok(self
+            .read_public_message_locked(owner, room, event_ref)?
+            .map(PublicHistoryDocument::preview))
+    }
+
+    pub fn read_public_message_locked(
+        &self,
+        owner: &str,
+        room: &str,
+        event_ref: &str,
+    ) -> Result<Option<PublicHistoryDocument>, DaemonError> {
         if event_ref.len() > 256 || owner.is_empty() || room.is_empty() {
             return Err(invalid_search());
         }
@@ -501,7 +543,7 @@ impl OperationalHistoryStore {
             turn.prompt_id = row.get(0).map_err(public_error)?;
             if let Some(json) = row.get::<_, Option<String>>(1).map_err(public_error)? {
                 turn.events
-                    .push(public_document(&json, turn.prompt_id.clone())?);
+                    .push(public_document(&json, turn.prompt_id.clone())?.preview());
             }
         }
         Ok(turn)
@@ -816,26 +858,19 @@ pub fn write_public_document(
         }
         message.text.truncate(boundary);
         message.text.push_str(&projected.text);
-        let end = message
-            .text
-            .char_indices()
-            .nth(64 * 1024)
-            .map(|(index, _)| index);
-        message.truncated |= projected.truncated || end.is_some();
-        if let Some(end) = end {
-            message.text.truncate(end);
-        }
+        let end = message.index_length();
         connection.execute(
             "UPDATE public_history SET text=?2,document_json=?3 WHERE sequence=?1",
-            params![sequence, message.text, encode(&message)?],
+            params![sequence, &message.text[..end], encode(&message)?],
         )?;
         sequence
     } else {
-        let Some(doc) = projector.project(event) else {
+        let Some(mut doc) = projector.project(event) else {
             return Ok(());
         };
+        let end = doc.index_length();
         connection.execute("INSERT INTO public_history(sequence,event_ref,owner_user_id,session_id,agent_id,kind,text,document_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![doc.sequence as i64,doc.event_ref,doc.owner_user_id,doc.session_id,doc.agent_id,history_event_kind_key(doc.kind),doc.text,encode(&doc)?])?;
+            params![doc.sequence as i64,doc.event_ref,doc.owner_user_id,doc.session_id,doc.agent_id,history_event_kind_key(doc.kind),&doc.text[..end],encode(&doc)?])?;
         doc.sequence as i64
     };
     connection.execute(
