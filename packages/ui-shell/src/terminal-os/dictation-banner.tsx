@@ -19,12 +19,14 @@ warmHeadStyle("dictation-banner", dictationBannerStyles)
 export const DictationBanner = memo(function DictationBanner({
   problem,
   actionLabel,
+  actionName = "unmute-microphone",
   actionBusy,
   onAction,
   onDismiss,
 }: {
   readonly problem: string | null
   readonly actionLabel?: string | undefined
+  readonly actionName?: string | undefined
   readonly actionBusy?: boolean | undefined
   readonly onAction?: (() => void) | undefined
   readonly onDismiss: () => void
@@ -35,7 +37,7 @@ export const DictationBanner = memo(function DictationBanner({
     <div className="dictation-error" role="alert" data-dictation-problem>
       <span className="dictation-error-text">{problem}</span>
       {actionLabel && onAction ? (
-        <button type="button" className="dictation-action" data-action="unmute-microphone" disabled={actionBusy} aria-busy={actionBusy || undefined} onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onAction}>{actionBusy ? "Unmuting…" : actionLabel}</button>
+        <button type="button" className="dictation-action" data-action={actionName} disabled={actionBusy} aria-busy={actionBusy || undefined} onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onAction}>{actionBusy ? "Unmuting…" : actionLabel}</button>
       ) : null}
       <button type="button" className="dictation-dismiss" data-action="dismiss-dictation-error" aria-label="Dismiss dictation error" onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onDismiss}>×</button>
     </div>
