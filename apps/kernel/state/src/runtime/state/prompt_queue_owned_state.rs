@@ -956,6 +956,9 @@ impl KernelRuntimeOwnedState {
             self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
             pruned += 1;
         }
+        if pruned > 0 {
+            self.archive_and_publish_terminal_workflow_runs(session_id)?;
+        }
         Ok(pruned)
     }
 
@@ -2501,10 +2504,13 @@ impl KernelRuntimeOwnedState {
                 hook();
             }
         });
-        if self
+        let removed = self
             .remove_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)?
-            .is_some()
-        {
+            .is_some();
+        if removed || prompt.workflow_run_id().is_some() {
+            self.archive_and_publish_terminal_workflow_runs(session_id)?;
+        }
+        if removed {
             self.session_snapshot(session_id)?;
         }
         Ok(())
