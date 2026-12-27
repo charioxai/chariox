@@ -289,7 +289,8 @@ impl KernelRuntimeOwnedState {
         // being an in-flight mutation that requires its own completion event.
         let pending_transfer = u8::from(
             self.managed_context_transfers
-                .has_pending_transfer(crate::session::unix_epoch_ms()),
+                .has_pending_transfer(crate::session::unix_epoch_ms())
+                || self.has_pending_upload(),
         );
 
         let mut in_flight: BTreeSet<(&str, &str)> = BTreeSet::new();

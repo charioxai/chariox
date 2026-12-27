@@ -147,3 +147,37 @@ async fn file_admission_cannot_overtake_a_stop_reservation() {
         .recv_timeout(std::time::Duration::from_secs(2))
         .unwrap());
 }
+
+#[tokio::test(start_paused = true)]
+async fn row2605_only_the_last_completed_or_abandoned_upload_allows_idle() {
+    let mut config = DaemonConfig::for_tests();
+    config.relay_request_timeout_ms = 30_000;
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let runtime = CommandRouter::with_interactive_capacity(app, 1).runtime_state();
+    runtime
+        .ensure_managed_activity_tracking("upload-kernel")
+        .unwrap();
+    let first = uuid::Uuid::new_v4();
+    let second = uuid::Uuid::new_v4();
+    let chunk = |id, complete| {
+        let operation = runtime.begin_file_operation().unwrap();
+        operation.record_upload(id, complete);
+    };
+    let count = || {
+        runtime
+            .managed_activity_report_snapshot()
+            .unwrap()
+            .1
+            .working_agent_count
+    };
+    chunk(first, false);
+    chunk(second, false);
+    chunk(first, true);
+    assert_eq!(count(), 1);
+    tokio::time::advance(std::time::Duration::from_secs(20)).await;
+    chunk(second, false);
+    tokio::time::advance(std::time::Duration::from_secs(20)).await;
+    assert_eq!(count(), 1);
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    assert_eq!(count(), 0);
+}
