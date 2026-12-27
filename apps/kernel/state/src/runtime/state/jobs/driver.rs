@@ -46,6 +46,7 @@ impl WakeDriver for JobDriver {
         let Ok(mut record) = self.read(id) else {
             return Recovery::Lost("job record missing".into());
         };
+        summary::ensure_live(&self.state, &record);
         let Some(state) = self.recovery_state() else {
             return Recovery::Lost("job service unavailable".into());
         };

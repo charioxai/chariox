@@ -314,8 +314,35 @@ impl KernelRuntimeState {
     /// Runs on the existing scheduler. Both answered and cancelled cards can
     /// survive a crash between the ledger commit and projection cleanup.
     pub fn tick_interaction_wakes(&self, now: u64) -> Result<(), DaemonError> {
-        for wake in self.owned.durable_state_store.agent_wakes(None, None)? {
-            if wake.kind != KIND {
+        let store = &self.owned.durable_state_store;
+        let mut seen = BTreeSet::new();
+        for wake in store.agent_open_interaction_wakes()? {
+            seen.insert(wake.id.clone());
+            if let Err(error) = self.tick_interaction_wake(&wake, now) {
+                tracing::warn!(wake_id=%wake.id, error=%crate::secret_redaction::redact_secrets(&error.to_string()),
+                    "MP-08/MP-09/MP-10/MP-11: question reconciliation failed; other wakes continue");
+            }
+        }
+        // Finished questions that still show an open card are found from the open cards
+        // themselves rather than scanning historical finished wakes.
+        let mut open_card_ids: BTreeSet<String> = {
+            let pending = self.owned.pending_interactions.write();
+            pending
+                .iter()
+                .filter(|(_, p)| p.belongs_to(&self.owned.session_store))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        open_card_ids.extend(self.owned.session_store.active_interaction_ids());
+        for card_id in open_card_ids {
+            if seen.contains(&card_id) {
+                continue;
+            }
+            let Some(wake) = store.agent_wake(&card_id)? else {
+                continue;
+            };
+            if wake.kind != KIND || !matches!(wake.state.as_str(), "exited" | "lost" | "cancelled")
+            {
                 continue;
             }
             if let Err(error) = self.tick_interaction_wake(&wake, now) {
@@ -408,16 +435,31 @@ impl KernelRuntimeState {
     /// Removes any already-settled (`exited`/`lost`/`cancelled`) question card for `(room, agent)`
     /// immediately after a task transition instead of waiting for the next scheduler tick.
     pub fn reconcile_closed_interaction_wakes(&self, room: &str, agent: &str) {
-        let Ok(wakes) = self
-            .owned
-            .durable_state_store
-            .agent_wakes(Some(room), Some(agent))
-        else {
-            return;
+        let mut open_card_ids: BTreeSet<String> = {
+            let pending = self.owned.pending_interactions.write();
+            pending
+                .iter()
+                .filter(|(_, p)| p.session_id == room && p.belongs_to(&self.owned.session_store))
+                .map(|(id, _)| id.clone())
+                .collect()
         };
+        open_card_ids.extend(
+            self.owned
+                .session_store
+                .active_interaction_ids_for_session(room),
+        );
+        if open_card_ids.is_empty() {
+            return;
+        }
         let now = crate::session::unix_epoch_ms();
-        for wake in wakes {
-            if wake.kind != KIND || !matches!(wake.state.as_str(), "exited" | "lost" | "cancelled")
+        for card_id in open_card_ids {
+            let Ok(Some(wake)) = self.owned.durable_state_store.agent_wake(&card_id) else {
+                continue;
+            };
+            if wake.room_id != room
+                || wake.agent_id != agent
+                || wake.kind != KIND
+                || !matches!(wake.state.as_str(), "exited" | "lost" | "cancelled")
             {
                 continue;
             }

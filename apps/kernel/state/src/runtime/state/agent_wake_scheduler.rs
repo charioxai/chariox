@@ -593,15 +593,7 @@ impl KernelRuntimeState {
         }) {
             self.tick_timer_wakes(now, false)?;
         }
-        let wakes: BTreeMap<_, _> = store
-            .agent_wakes(None, None)?
-            .into_iter()
-            .map(|w| (w.id.clone(), w))
-            .collect();
-        for receipt in store.agent_wake_receipts(None, None)? {
-            let Some(wake) = wakes.get(&receipt.wake_id) else {
-                continue;
-            };
+        for (receipt, wake) in store.agent_unalerted_undelivered_wake_receipts()? {
             if receipt.delivered_at_ms.is_none()
                 && receipt
                     .fired_at_ms
@@ -619,7 +611,7 @@ impl KernelRuntimeState {
                 } else {
                     "retrying"
                 };
-                self.wake_notice(wake, format!("Wake alert: '{}' fire {} at {} is not delivered after {} s (delivery {}); {outcome}", wake.label, receipt.sequence, iso(receipt.fired_at_ms), (now - receipt.fired_at_ms) / 1000, receipt.delivery));
+                self.wake_notice(&wake, format!("Wake alert: '{}' fire {} at {} is not delivered after {} s (delivery {}); {outcome}", wake.label, receipt.sequence, iso(receipt.fired_at_ms), (now - receipt.fired_at_ms) / 1000, receipt.delivery));
             }
         }
         Ok(())
@@ -831,7 +823,7 @@ impl KernelRuntimeState {
         let lost: Vec<_> = self
             .owned
             .durable_state_store
-            .agent_wakes(None, None)?
+            .agent_armed_wakes()?
             .into_iter()
             .filter(|wake| {
                 wake.kind == "process"
@@ -891,7 +883,7 @@ impl KernelRuntimeState {
     /// reattached by its driver or reported lost; it is never relaunched.
     pub fn recover_driver_wakes(&self, now: u64) -> Result<(), DaemonError> {
         let monitor = &self.owned.agent_wakes;
-        for wake in self.owned.durable_state_store.agent_wakes(None, None)? {
+        for wake in self.owned.durable_state_store.agent_armed_wakes()? {
             if wake.kind == "process"
                 || !matches!(wake.state.as_str(), "starting" | "running" | "cancelling")
                 || wake.created_at_ms >= monitor.started_at_ms
@@ -913,7 +905,11 @@ impl KernelRuntimeState {
     pub fn sweep_driver_liveness(&self, now: u64) -> Result<(), DaemonError> {
         let monitor = &self.owned.agent_wakes;
         let recovered = monitor.drivers_recovered.load(Ordering::Acquire);
-        for wake in self.owned.durable_state_store.agent_wakes(None, None)? {
+        for wake in self
+            .owned
+            .durable_state_store
+            .agent_running_driver_wakes()?
+        {
             if wake.kind == "process"
                 || wake.state != "running"
                 || (!recovered && wake.created_at_ms < monitor.started_at_ms)
@@ -1055,7 +1051,7 @@ impl KernelRuntimeState {
         let wakes = match wakes {
             Some(w) => w,
             None => {
-                let stored = match self.owned.durable_state_store.agent_wakes(None, None) {
+                let stored = match self.owned.durable_state_store.agent_armed_wakes() {
                     Ok(wakes) => wakes,
                     Err(_) => {
                         for session in self
@@ -1070,7 +1066,7 @@ impl KernelRuntimeState {
                         return;
                     }
                 };
-                all = stored.into_iter().filter(armed).collect::<Vec<_>>();
+                all = stored;
                 &all
             }
         };

@@ -16,7 +16,14 @@ pub struct WakeFireReceipt {
 }
 
 pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS agent_wake_receipts(wake_id TEXT NOT NULL, sequence INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(wake_id,sequence));").map_err(sql)
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_wake_receipts(wake_id TEXT NOT NULL, sequence INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(wake_id,sequence));
+         CREATE INDEX IF NOT EXISTS agent_wake_receipts_undelivered_unalerted ON agent_wake_receipts(wake_id,sequence)
+             WHERE json_extract(payload,'$.delivered_at_ms') IS NULL
+               AND json_extract(payload,'$.delivery')!='expired'
+               AND COALESCE(json_extract(payload,'$.alerted'),0)=0;",
+    )
+    .map_err(sql)
 }
 
 impl DurableKernelStateStore {
@@ -83,6 +90,35 @@ impl DurableKernelStateStore {
             })
             .map_err(sql)?;
         rows.map(|row| decode(&row.map_err(sql)?)).collect()
+    }
+
+    /// Undelivered, non-expired, unalerted wake receipts joined to their wakes through the
+    /// partial index so periodic sweeps never scan delivered or settled receipt history.
+    pub fn agent_unalerted_undelivered_wake_receipts(
+        &self,
+    ) -> Result<Vec<(WakeFireReceipt, AgentWake)>, DaemonError> {
+        let pairs = {
+            let db = self.lock_connection("agent.lifecycle.undelivered_wake_receipts")?;
+            let mut q = db
+                .prepare_cached(
+                    "SELECT r.payload, w.payload \
+                     FROM agent_wake_receipts r INDEXED BY agent_wake_receipts_undelivered_unalerted \
+                     JOIN agent_wakes w ON w.id = r.wake_id \
+                     WHERE json_extract(r.payload,'$.delivered_at_ms') IS NULL \
+                       AND json_extract(r.payload,'$.delivery')!='expired' \
+                       AND COALESCE(json_extract(r.payload,'$.alerted'),0)=0 \
+                     ORDER BY r.sequence",
+                )
+                .map_err(sql)?;
+            let rows = q
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        pairs
+            .into_iter()
+            .map(|(receipt, wake)| Ok((decode(&receipt)?, decode(&wake)?)))
+            .collect()
     }
 }
 

@@ -523,14 +523,8 @@ impl KernelRuntimeOwnedState {
     ) -> Result<Vec<String>, DaemonError> {
         Ok(self
             .durable_state_store
-            .agent_wakes(Some(room), Some(agent))?
+            .agent_live_wakes_for_agent(room, agent)?
             .into_iter()
-            .filter(|wake| {
-                matches!(
-                    wake.state.as_str(),
-                    "scheduled" | "starting" | "running" | "cancelling"
-                )
-            })
             .map(|wake| format!("{} ({}, {})", wake.id, wake.kind, wake.state))
             .collect())
     }

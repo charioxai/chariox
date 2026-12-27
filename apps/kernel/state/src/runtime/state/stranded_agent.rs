@@ -104,7 +104,7 @@ impl KernelRuntimeOwnedState {
         // A backstop of an earlier task covered an idle interval a later turn ended: it holds nobody.
         let latest = tasks.last().map(|task| task.task_id.as_str());
         Ok(store
-            .agent_wakes(Some(room), Some(agent))?
+            .agent_live_wakes_for_agent(room, agent)?
             .iter()
             .find(|wake| {
                 matches!(wake.state.as_str(), "scheduled" | "starting" | "running")

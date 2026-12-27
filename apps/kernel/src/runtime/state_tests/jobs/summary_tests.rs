@@ -457,3 +457,95 @@ async fn an_agent_status_lists_jobs_newest_first_and_pages_back_to_the_first() {
     let jobs = page["jobs"].as_array().unwrap();
     assert_eq!(jobs.last().unwrap()["job_id"], format!("job-{:032x}", 0));
 }
+
+#[tokio::test]
+async fn row2616_live_jobs_stay_apart_from_finished_jobs_while_history_remains_readable() {
+    let ((state, run, task, _workspace), finished_template) = completed().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+    let state_root = state
+        .owned
+        .config_projection
+        .snapshot()
+        .private_runtime_state_root();
+    let jobs_dir = state_root.join("jobs");
+    use sha2::{Digest, Sha256};
+    let room_hash = format!("{:x}", Sha256::digest(task.room_id.as_bytes()));
+    let summary_dir = jobs_dir
+        .join("summaries")
+        .join(&room_hash)
+        .join(&task.agent_id);
+
+    // Seed 200 historical finished job records + summaries directly on disk without touching recent.
+    let mut historical_id = String::new();
+    for i in 0..200usize {
+        let mut hist = finished_template.clone();
+        hist.job_id = format!("job-a0{:030x}", i);
+        hist.started_at_ms = 1_000 + i as u64;
+        if i == 0 {
+            historical_id = hist.job_id.clone();
+        }
+        let body_bytes = serde_json::to_vec(&hist).unwrap();
+        let body_path = jobs_dir.join(format!("{}.json", hist.job_id));
+        std::fs::write(&body_path, &body_bytes).unwrap();
+        let mtime = std::fs::metadata(&body_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_string();
+        let header = super::summary::Summary::new(&hist, body_bytes.len() as u64, mtime);
+        std::fs::write(
+            summary_dir.join(format!("{}.json", hist.job_id)),
+            serde_json::to_vec(&header).unwrap(),
+        )
+        .unwrap();
+    }
+
+    // Save one live job and verify it lives in jobs/live/ while finished jobs do not.
+    let mut live_job = finished_template.clone();
+    live_job.job_id = format!("job-b0{:030x}", 1);
+    live_job.state = "running".into();
+    live_job.result = None;
+    live_job.started_at_ms = finished_template.started_at_ms + 100;
+    driver.save(&live_job).unwrap();
+
+    let live_ids: Vec<String> = state
+        .live_session_jobs(&task.room_id)
+        .into_iter()
+        .map(|j| j.job_id)
+        .collect();
+    assert_eq!(live_ids, vec![live_job.job_id.clone()]);
+
+    // Session view returns live + recent finished (2 jobs), never scanning the 200 historical ones.
+    let session_view_ids: Vec<String> = state
+        .session_jobs(&task.room_id)
+        .into_iter()
+        .map(|j| j.job_id)
+        .collect();
+    assert_eq!(
+        session_view_ids,
+        vec![finished_template.job_id.clone(), live_job.job_id.clone()]
+    );
+
+    // Finishing the live job removes it from jobs/live/ while keeping it in session_jobs & summaries.
+    live_job.state = "finished".into();
+    live_job.result = finished_template.result.clone();
+    driver.save(&live_job).unwrap();
+    assert!(state.live_session_jobs(&task.room_id).is_empty());
+    assert!(state.queued_job_processes(&task.room_id).is_empty());
+
+    // Historical finished jobs are NOT deleted and remain readable by status and list.
+    let opened = state
+        .dispatch_job_tool(
+            Some(&run),
+            "chariox.jobs.status",
+            &serde_json::json!({"job_id": historical_id}),
+            &task,
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["job_id"], historical_id);
+    assert_eq!(state.own_headers(&task.room_id, &task.agent_id).len(), 202);
+}

@@ -139,7 +139,7 @@ impl KernelRuntimeState {
         let registration = self
             .owned
             .durable_state_store
-            .agent_wakes(Some(room), None)
+            .agent_live_wakes(room)
             .ok()?
             .into_iter()
             .find(|wake| {

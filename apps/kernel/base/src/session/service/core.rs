@@ -1344,6 +1344,31 @@ impl SessionService {
         self.store.list()
     }
 
+    /// Open interaction IDs across non-ended Rooms without cloning any `RuntimeSession`.
+    pub fn active_interaction_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for session in self.store.non_ended_sessions() {
+            for interaction in session.active_interactions() {
+                ids.push(interaction.id().to_owned());
+            }
+        }
+        ids
+    }
+
+    /// Open interaction IDs of one Room without cloning its `RuntimeSession`.
+    pub fn active_interaction_ids_for_session(&self, session_id: &str) -> Vec<String> {
+        self.store
+            .get(session_id)
+            .map(|session| {
+                session
+                    .active_interactions()
+                    .iter()
+                    .map(|interaction| interaction.id().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn list_workflows(&self, session_id: &str) -> Result<Vec<WorkflowDefinition>, DaemonError> {
         Ok(self.get_session(session_id)?.workflows().to_vec())
     }

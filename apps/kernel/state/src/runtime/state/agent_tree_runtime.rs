@@ -32,7 +32,7 @@ impl KernelRuntimeState {
         let tasks = self
             .owned
             .durable_state_store
-            .agent_tasks(Some(&request.session_id), None)?;
+            .agent_latest_tasks_for_room(&request.session_id)?;
         let agents = self.owned.agent_store.list_agents();
         let active_turns = self.active_turn_snapshot();
         let (tree, _) = self
@@ -102,16 +102,16 @@ impl KernelRuntimeState {
                 let active = active_turns.values().any(|turn| {
                     turn.session_id == agent.session_id() && turn.agent_id == agent.id()
                 });
-                let other_tasks;
-                let tasks = if agent.session_id() == session.id() {
-                    tasks
+                let other_task;
+                let task = if agent.session_id() == session.id() {
+                    tasks.iter().rev().find(|task| task.agent_id == agent.id())
                 } else {
-                    other_tasks = store
-                        .agent_tasks(Some(agent.session_id()), Some(agent.id()))
-                        .unwrap_or_default();
-                    &other_tasks
+                    other_task = store
+                        .agent_latest_task(agent.session_id(), agent.id())
+                        .ok()
+                        .flatten();
+                    other_task.as_ref()
                 };
-                let task = tasks.iter().rev().find(|task| task.agent_id == agent.id());
                 let outcome = if agent.state() == crate::agent::AgentState::Error {
                     self.owned
                         .latest_recorded_turn_outcome(agent.session_id(), agent.id())
@@ -234,13 +234,24 @@ impl KernelRuntimeState {
             .iter()
             .filter_map(|agent| agent.parent_agent_id())
             .collect::<std::collections::HashSet<_>>();
+        let mut candidate_sessions: BTreeSet<String> =
+            tree_rev::seen_sessions().into_iter().collect();
+        for agent in &agents {
+            if parents.contains(agent.id()) {
+                candidate_sessions.insert(agent.session_id().to_owned());
+            }
+        }
+        if candidate_sessions.is_empty() {
+            return;
+        }
         let active_turns = self.active_turn_snapshot();
-        for session in self
-            .owned
-            .session_store
-            .list_non_ended_sessions_including_hidden()
-        {
-            let session_id = session.id().to_owned();
+        for session_id in candidate_sessions {
+            let Ok(session) = self.owned.session_store.get_session(&session_id) else {
+                continue;
+            };
+            if session.status() == crate::session::SessionStatus::Ended {
+                continue;
+            }
             // A root that lost its last child still has a change to announce.
             let mut roots = tree_rev::seen_roots(&session_id);
             roots.extend(
@@ -263,7 +274,7 @@ impl KernelRuntimeState {
             let Ok(tasks) = self
                 .owned
                 .durable_state_store
-                .agent_tasks(Some(&session_id), None)
+                .agent_latest_tasks_for_room(&session_id)
             else {
                 continue;
             };

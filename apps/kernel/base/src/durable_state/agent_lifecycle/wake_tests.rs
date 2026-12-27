@@ -2888,3 +2888,215 @@ fn kwait_an_older_tasks_timer_still_fires_after_a_later_event_turn() {
         .iter()
         .any(|e| e.source_id == wake.id && e.kind == "source_completed"));
 }
+
+#[test]
+fn row2616_open_wake_and_undelivered_receipt_queries_use_indexes_without_scanning_finished_rows() {
+    let f = Fixture::new();
+    let finished_count = 2_000usize;
+    let now_ms = 5_000_000_000u64;
+    let old_ms = now_ms - 3 * 86_400_000;
+    {
+        let mut db = Connection::open(f.root.join("state.sqlite")).unwrap();
+        let tx = db.transaction().unwrap();
+        {
+            let mut wake_stmt = tx
+                .prepare(
+                    "INSERT INTO agent_wakes(id,task_id,room_id,agent_id,payload) VALUES(?1,?2,?3,?4,?5)",
+                )
+                .unwrap();
+            let mut receipt_stmt = tx
+                .prepare(
+                    "INSERT INTO agent_wake_receipts(wake_id,sequence,payload) VALUES(?1,?2,?3)",
+                )
+                .unwrap();
+            for i in 0..finished_count {
+                let id = format!("hist-wake-{i:05}");
+                let task_id = format!("hist-task-{i:05}");
+                let wake_json = serde_json::json!({
+                    "id": id,
+                    "task_id": task_id,
+                    "room_id": "room",
+                    "agent_id": "agent",
+                    "registration_id": format!("hist-reg-{i:05}"),
+                    "kind": "timer",
+                    "label": "hist",
+                    "state": "fired",
+                    "created_at_ms": old_ms + i as u64,
+                    "verified_at_ms": old_ms + i as u64,
+                    "next_due_ms": null,
+                    "interval_ms": null,
+                    "command": [],
+                    "match_text": null,
+                    "matched_at_ms": null,
+                    "pid": null,
+                    "exit_code": null,
+                    "summary": "",
+                    "detail": {},
+                    "fire_count": 1,
+                    "missed_fires": 0,
+                    "last_fired_at_ms": old_ms + i as u64,
+                    "last_sequence": i as u64 + 1,
+                    "last_delivery": "handled",
+                    "last_delivered_at_ms": old_ms + i as u64 + 10,
+                    "last_acknowledged_at_ms": old_ms + i as u64 + 20,
+                    "alerted_sequence": null
+                })
+                .to_string();
+                wake_stmt
+                    .execute(params![id, task_id, "room", "agent", wake_json])
+                    .unwrap();
+                let receipt_json = serde_json::json!({
+                    "wake_id": id,
+                    "sequence": i as u64 + 1,
+                    "fired_at_ms": old_ms + i as u64,
+                    "delivered_at_ms": old_ms + i as u64 + 10,
+                    "turn_started_at_ms": old_ms + i as u64 + 10,
+                    "acknowledged_at_ms": old_ms + i as u64 + 20,
+                    "delivery": "handled",
+                    "alerted": false
+                })
+                .to_string();
+                receipt_stmt
+                    .execute(params![id, i as i64 + 1, receipt_json])
+                    .unwrap();
+            }
+            // Add open interaction wake, running driver wake, and pending/failed/expired/alerted receipts.
+            for (id, kind, state) in [
+                ("open-question", "interaction", "running"),
+                ("running-driver", "job", "running"),
+                ("running-process", "process", "running"),
+                ("armed-timer", "timer", "scheduled"),
+            ] {
+                let wake_json = serde_json::json!({
+                    "id": id,
+                    "task_id": "p",
+                    "room_id": "room",
+                    "agent_id": "agent",
+                    "registration_id": format!("reg-{id}"),
+                    "kind": kind,
+                    "label": id,
+                    "state": state,
+                    "created_at_ms": now_ms,
+                    "verified_at_ms": now_ms,
+                    "next_due_ms": null,
+                    "interval_ms": null,
+                    "command": [],
+                    "match_text": null,
+                    "matched_at_ms": null,
+                    "pid": null,
+                    "exit_code": null,
+                    "summary": "",
+                    "detail": {},
+                    "fire_count": 0,
+                    "missed_fires": 0,
+                    "last_fired_at_ms": null,
+                    "last_sequence": null,
+                    "last_delivery": null,
+                    "last_delivered_at_ms": null,
+                    "last_acknowledged_at_ms": null,
+                    "alerted_sequence": null
+                })
+                .to_string();
+                wake_stmt
+                    .execute(params![id, "p", "room", "agent", wake_json])
+                    .unwrap();
+            }
+            for (seq, delivery, alerted) in [
+                (90_001i64, "pending", false),
+                (90_002i64, "failed", false),
+                (90_003i64, "expired", false),
+                (90_004i64, "pending", true),
+            ] {
+                let receipt_json = serde_json::json!({
+                    "wake_id": "hist-wake-00001",
+                    "sequence": seq,
+                    "fired_at_ms": now_ms - 120_000,
+                    "delivered_at_ms": null,
+                    "turn_started_at_ms": null,
+                    "acknowledged_at_ms": null,
+                    "delivery": delivery,
+                    "alerted": alerted
+                })
+                .to_string();
+                receipt_stmt
+                    .execute(params!["hist-wake-00001", seq, receipt_json])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let explain = |sql: &str| -> String {
+            let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let open_q_plan = explain(
+            "SELECT payload FROM agent_wakes INDEXED BY agent_wakes_state \
+             WHERE json_extract(payload,'$.state') IN ('starting','running') \
+             AND json_extract(payload,'$.kind')='interaction' ORDER BY rowid",
+        );
+        assert!(
+            open_q_plan.contains("USING INDEX agent_wakes_state"),
+            "expected agent_wakes_state index, got: {open_q_plan}"
+        );
+        let receipt_plan = explain(
+            "SELECT r.payload, w.payload \
+             FROM agent_wake_receipts r INDEXED BY agent_wake_receipts_undelivered_unalerted \
+             JOIN agent_wakes w ON w.id = r.wake_id \
+             WHERE json_extract(r.payload,'$.delivered_at_ms') IS NULL \
+               AND json_extract(r.payload,'$.delivery')!='expired' \
+               AND COALESCE(json_extract(r.payload,'$.alerted'),0)=0 ORDER BY r.sequence",
+        );
+        assert!(
+            receipt_plan.contains("USING INDEX agent_wake_receipts_undelivered_unalerted"),
+            "expected partial receipt index, got: {receipt_plan}"
+        );
+    }
+
+    let open_questions = f.store.agent_open_interaction_wakes().unwrap();
+    assert_eq!(
+        open_questions
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["open-question"]
+    );
+    let running_drivers = f.store.agent_running_driver_wakes().unwrap();
+    assert_eq!(
+        running_drivers
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["open-question", "running-driver"]
+    );
+    let armed = f.store.agent_armed_wakes().unwrap();
+    assert_eq!(armed.len(), 4);
+
+    let pending_receipts = f.store.agent_unalerted_undelivered_wake_receipts().unwrap();
+    let seqs: Vec<u64> = pending_receipts.iter().map(|(r, _)| r.sequence).collect();
+    assert_eq!(seqs, vec![90_001, 90_002]);
+    assert!(pending_receipts
+        .iter()
+        .all(|(_, wake)| wake.id == "hist-wake-00001"));
+
+    // Room-wide visible wakes must skip all 2,000 old finished wakes and still show the 4 live ones.
+    let visible = f.store.agent_visible_wakes("room", None, now_ms).unwrap();
+    assert_eq!(visible.len(), 4);
+
+    // Nothing was deleted from durable history.
+    let db = f
+        .store
+        .lock_connection("test.row2616.verify_counts")
+        .unwrap();
+    let total_wakes: i64 = db
+        .query_row("SELECT COUNT(*) FROM agent_wakes", [], |r| r.get(0))
+        .unwrap();
+    let total_receipts: i64 = db
+        .query_row("SELECT COUNT(*) FROM agent_wake_receipts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total_wakes, finished_count as i64 + 4);
+    assert_eq!(total_receipts, finished_count as i64 + 4);
+}

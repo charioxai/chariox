@@ -119,6 +119,15 @@ impl SessionStateStore {
         self.service().list_all_sessions()
     }
 
+    pub fn active_interaction_ids(&self) -> Vec<String> {
+        self.service().active_interaction_ids()
+    }
+
+    pub fn active_interaction_ids_for_session(&self, session_id: &str) -> Vec<String> {
+        self.service()
+            .active_interaction_ids_for_session(session_id)
+    }
+
     pub fn list_projects(
         &self,
         owner_user_id: &str,

@@ -49,11 +49,14 @@ impl KernelRuntimeState {
                     || (agent.parent_agent_id() == Some(requester.id())
                         && agent.owner_user_id() == requester.owner_user_id())
                 {
-                    let jobs = self
-                        .session_jobs(session.id())
+                    let mut jobs = self
+                        .own_headers(session.id(), agent.id())
                         .into_iter()
-                        .filter(|job| job.agent_id == agent.id())
+                        .map(|header| header.view)
                         .collect::<Vec<_>>();
+                    jobs.sort_by(|a, b| {
+                        (a.started_at_ms, &a.job_id).cmp(&(b.started_at_ms, &b.job_id))
+                    });
                     let budget = JOB_PAGE_BYTES.saturating_sub(description.to_string().len());
                     let page = match newest_jobs_page(jobs, args.before.as_deref(), budget) {
                         Ok(page) => page,

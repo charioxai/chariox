@@ -2,7 +2,31 @@ use super::*;
 
 impl KernelRuntimeState {
     pub fn session_jobs(&self, room: &str) -> Vec<crate::local::JobView> {
-        let mut jobs: Vec<_> = summary::read(self, room)
+        let mut jobs: Vec<_> = summary::read_session_view(self, room)
+            .into_iter()
+            .map(|summary| summary.view)
+            .collect();
+        jobs.sort_by(|a, b| (a.started_at_ms, &a.job_id).cmp(&(b.started_at_ms, &b.job_id)));
+        jobs
+    }
+
+    /// Only live (queued, starting, running) jobs of `room`, reading `jobs/live/` alone.
+    pub fn live_session_jobs(&self, room: &str) -> Vec<crate::local::JobView> {
+        let mut jobs: Vec<_> = summary::read_live(self, room)
+            .into_iter()
+            .map(|summary| summary.view)
+            .collect();
+        jobs.sort_by(|a, b| (a.started_at_ms, &a.job_id).cmp(&(b.started_at_ms, &b.job_id)));
+        jobs
+    }
+
+    /// Only live jobs of one `agent` in `room`, reading `jobs/live/` alone.
+    pub fn live_session_jobs_for_agent(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Vec<crate::local::JobView> {
+        let mut jobs: Vec<_> = summary::read_live_for_agent(self, room, agent)
             .into_iter()
             .map(|summary| summary.view)
             .collect();
@@ -14,7 +38,7 @@ impl KernelRuntimeState {
         &self,
         room: &str,
     ) -> Vec<crate::runtime::process_resources::SessionProcess> {
-        self.held_job_processes(room, &summary::read(self, room))
+        self.held_job_processes(room, &summary::read_live(self, room))
     }
 
     /// The held launches among `headers`, built from the headers and the launches alone: no job body
@@ -117,7 +141,7 @@ impl KernelRuntimeState {
 
     pub fn job_duration_estimate(&self, record: &Record) -> Option<u64> {
         let command_hash = summary::command_hash(&record.request.command);
-        let mut durations: Vec<_> = summary::read(self, &record.room_id)
+        let mut durations: Vec<_> = summary::read_session_view(self, &record.room_id)
             .into_iter()
             .filter(|previous| previous.matches(record, &command_hash))
             .filter_map(|previous| {
