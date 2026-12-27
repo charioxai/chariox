@@ -620,6 +620,34 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                     return Ok(Reply::Review(InstallReviewDisposition::Approved));
                 }
             }
+            // Row 2425: pressing Get in the Store (or an agent calling
+            // chariox.store.install) is already consent for a signed Store App
+            // whose capabilities are shown on its Store page, so install
+            // directly without a second approval prompt. Deployment copies keep
+            // Protocol 367's consent rules above.
+            if current.input.as_ref().is_some_and(|input| {
+                input.source
+                    == chariox_app_runtime::installation::channel::AcquisitionSource::Library
+                    && input.deployment.is_none()
+            }) {
+                binding
+                    .decide_in(
+                        &tx,
+                        &owner,
+                        &trust,
+                        CapabilityDecision::Approved {
+                            approval: CapabilityApproval {
+                                decision_id: request_id.clone(),
+                                authority_ref: "kernel_store_install".into(),
+                            },
+                        },
+                        now()? as u64,
+                    )
+                    .map_err(|_| InstallOperationError::Stale)?;
+                limit(&budget)?;
+                tx.commit().map_err(commit_failed)?;
+                return Ok(Reply::Review(InstallReviewDisposition::Approved));
+            }
             // Consent covers capabilities: a local update of the same App,
             // publisher and exactly the approved capabilities needs no new
             // decision. Any capability change asks the owner again, and so does

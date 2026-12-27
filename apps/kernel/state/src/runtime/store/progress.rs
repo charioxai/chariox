@@ -110,6 +110,15 @@ impl StoreInstalls {
                         InstallPhase::AwaitingApproval if operation.approved => {
                             StoreInstallStep::Queued
                         }
+                        InstallPhase::AwaitingApproval
+                            if operation.input.as_ref().is_some_and(|input| {
+                                input.source
+                                    == chariox_app_runtime::installation::channel::AcquisitionSource::Library
+                                    && input.deployment.is_none()
+                            }) =>
+                        {
+                            StoreInstallStep::Preparing
+                        }
                         InstallPhase::AwaitingApproval => StoreInstallStep::AwaitingApproval,
                         InstallPhase::Starting => StoreInstallStep::Starting,
                         InstallPhase::Committed => StoreInstallStep::Installed,

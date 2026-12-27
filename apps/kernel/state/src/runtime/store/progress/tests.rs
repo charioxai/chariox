@@ -233,3 +233,62 @@ fn row_1419_an_install_that_stops_without_a_result_counts_as_failed() {
     assert_eq!(listed.step, StoreInstallStep::Failed);
     assert_eq!(listed.failure.as_deref(), Some("store_install_failed"));
 }
+
+#[test]
+fn row_2425_store_install_progress_never_reports_awaiting_approval_for_staged_library_install() {
+    use crate::durable_state::app_installation_operations::InstallInput;
+    use crate::durable_state::app_state::{fixture_event_catalog, fixture_event_package};
+    use crate::runtime::app_operation_budget::AppOperationBudget;
+    use chariox_app_package::{verify, VerificationPolicy};
+    use chariox_app_runtime::installation::VerifiedInstallCandidate;
+
+    let root = crate::test_support::TestTempDir::new("store-progress-row2425");
+    let store = DurableKernelStateStore::open_owned(root.path().join("kernel.sqlite")).unwrap();
+    fixture_event_catalog(&store);
+    let (bytes, publisher) = fixture_event_package();
+    let package = verify(
+        &bytes,
+        &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
+    )
+    .unwrap();
+    let trust = store
+        .trusted_app_publisher("alice", "com.example", "state-key")
+        .unwrap();
+    let candidate = VerifiedInstallCandidate::from_verified(&package, &trust).unwrap();
+    let digest = candidate.release_metadata().package_digest.clone();
+    let budget = || AppOperationBudget::from_supervisor(|| false);
+
+    store
+        .reserve_app_install(
+            "alice",
+            "store-req-1",
+            InstallInput {
+                source: AcquisitionSource::Library,
+                expected_upload_digest: None,
+                session_id: String::new(),
+                upload_handle: format!("upload_{}", "a".repeat(64)),
+                update: None,
+                deployment: None,
+            },
+            &digest,
+            budget(),
+        )
+        .unwrap();
+    store
+        .complete_app_install_preparation("alice", "store-req-1", candidate, budget())
+        .unwrap();
+
+    let installs = StoreInstalls::default();
+    let run = installs.begin("alice", "com.example.todo", "1.0.0", "store-req-1");
+    run.handed_over();
+
+    let listed = installs.read(&store, "alice");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].step,
+        StoreInstallStep::Preparing,
+        "staged Store install must not flash awaiting_approval before arm_app_install_review"
+    );
+
+    store.fence_writer().unwrap();
+}

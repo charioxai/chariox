@@ -1382,3 +1382,125 @@ async fn row_2571_owner_agent_turn_consent_skips_prompt_and_posts_conversation_n
     );
     f.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2425_library_install_skips_approval_interaction_for_store_and_agent() {
+    use chariox_app_runtime::installation::channel::AcquisitionSource;
+
+    let f = Fixture::new();
+    let (handle_store, digest_store) = f.uploaded().await;
+
+    // 1. Person pressing Get in the Store (roomless Library install) raises no prompt.
+    let begin_store = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::Library,
+        session_id: String::new(),
+        request_id: "store-get".into(),
+        upload_handle: handle_store,
+        expected_package_digest: digest_store,
+    });
+    assert_eq!(
+        status(f.request("alice", begin_store).await).phase,
+        AppInstallOperationPhase::Preparing
+    );
+    f.until(|| {
+        f.control()
+            .0
+            .shared
+            .store
+            .first_app_install_status("alice", "store-get")
+            .is_ok_and(|op| {
+                op.approved
+                    || matches!(
+                        op.phase,
+                        InstallPhase::Starting | InstallPhase::Committed | InstallPhase::Failed
+                    )
+            })
+    })
+    .await;
+    assert!(
+        f.state.passkey_prompts_for("alice").is_empty(),
+        "Store Get must not raise an Install App card, banner, or notification"
+    );
+    let store_op = f
+        .control()
+        .0
+        .shared
+        .store
+        .first_app_install_status("alice", "store-get")
+        .unwrap();
+    assert!(store_op.approved, "Store Get must be approved immediately");
+    assert!(store_op.interaction_id.is_none());
+
+    // 2. Agent installing from the Store (Room-scoped Library install) also raises no prompt.
+    let agent_archive = crate::runtime::app_package_preparation::test_package::archive_as(
+        27,
+        "com.example.agent-store",
+        "1.0.0",
+        "developer-1",
+    );
+    let (handle_agent, digest_agent) = f.upload_bytes("upload-agent", &agent_archive).await;
+    let begin_agent = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::Library,
+        session_id: f.session.clone(),
+        request_id: "agent-store-install".into(),
+        upload_handle: handle_agent,
+        expected_package_digest: digest_agent,
+    });
+    assert_eq!(
+        status(f.request("alice", begin_agent).await).phase,
+        AppInstallOperationPhase::Preparing
+    );
+    f.until(|| {
+        f.control()
+            .0
+            .shared
+            .store
+            .first_app_install_status("alice", "agent-store-install")
+            .is_ok_and(|op| {
+                op.approved
+                    || matches!(
+                        op.phase,
+                        InstallPhase::Starting | InstallPhase::Committed | InstallPhase::Failed
+                    )
+            })
+    })
+    .await;
+    assert!(
+        f.state.passkey_prompts_for("alice").is_empty(),
+        "agent Store install must not raise an Install App prompt"
+    );
+    let agent_op = f
+        .control()
+        .0
+        .shared
+        .store
+        .first_app_install_status("alice", "agent-store-install")
+        .unwrap();
+    assert!(
+        agent_op.approved,
+        "agent Store install must be approved immediately"
+    );
+    assert!(agent_op.interaction_id.is_none());
+
+    // 3. LocalFile install still prompts the owner.
+    let local_archive = crate::runtime::app_package_preparation::test_package::archive_as(
+        27,
+        "com.example.local-file",
+        "1.0.0",
+        "developer-1",
+    );
+    let (handle_local, digest_local) = f.upload_bytes("upload-local", &local_archive).await;
+    let begin_local = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::LocalFile,
+        session_id: f.session.clone(),
+        request_id: "local-install".into(),
+        upload_handle: handle_local,
+        expected_package_digest: digest_local,
+    });
+    status(f.request("alice", begin_local).await);
+    f.until(|| !f.state.passkey_prompts_for("alice").is_empty())
+        .await;
+    assert_eq!(f.state.passkey_prompts_for("alice").len(), 1);
+
+    f.shutdown().await;
+}
