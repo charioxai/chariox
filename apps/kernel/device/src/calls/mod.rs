@@ -1266,7 +1266,7 @@ impl CallService {
             .unwrap_or_default()
     }
 
-    pub(super) fn is_emergency_number(&self, number: &str) -> bool {
+    pub fn is_emergency_number(&self, number: &str) -> bool {
         emergency::is_emergency_number(number, &self.emergency_numbers())
     }
 

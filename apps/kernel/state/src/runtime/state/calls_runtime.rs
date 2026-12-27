@@ -606,7 +606,7 @@ impl KernelRuntimeState {
                 // An agent never calls an emergency number, whoever asks: the person gets the Call offer.
                 let dial = crate::calls::emergency::normalize_dial_number(&number)
                     .map_err(|error| call_error("call_invalid_number", &format!("{error}.")))?;
-                if crate::calls::emergency::is_emergency_number(&dial, &[]) {
+                if calls.is_emergency_number(&dial) {
                     return Ok(CallResult::EmergencyNumber { number: dial });
                 }
                 // The person's own Agent calls request is the instruction; only the call agent dials.
@@ -1653,6 +1653,11 @@ impl KernelRuntimeState {
         Some(plain_requester_label(candidate.as_deref()))
     }
 
+    /// Whether `number` is a built-in, country-prefixed, or SIM-listed emergency number for the watched modem.
+    pub fn is_emergency_call_number(&self, number: &str) -> bool {
+        self.owned.calls.is_emergency_number(number)
+    }
+
     /// `request_call`: the call agent dials for an agent (or the person) with a goal; the outcome goes back to the
     /// requester when the call ends. Emergency numbers are refused with the person's own Call offer.
     pub async fn request_call(
@@ -1666,7 +1671,7 @@ impl KernelRuntimeState {
         let number = self.number_to_dial(number).await?;
         let dial = crate::calls::emergency::normalize_dial_number(&number)
             .map_err(|error| call_error("call_invalid_number", &format!("{error}.")))?;
-        if crate::calls::emergency::is_emergency_number(&dial, &[]) {
+        if self.owned.calls.is_emergency_number(&dial) {
             return Ok(CallResult::EmergencyNumber { number: dial });
         }
         let plain_goal = goal.trim();
