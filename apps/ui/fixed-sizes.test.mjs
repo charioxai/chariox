@@ -62,31 +62,60 @@ test("Desks overview Empty desk pill has readable wash and phone delete controls
   const opened = await openPage(t)
   if (!opened) return
   await opened.page.setViewportSize({ width: 390, height: 844 })
-  await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}${overviewStyles}</style>
-    <div class="terminal-os"><div class="shell"><div class="overview-sheet desk-overview-sheet"><div class="overview-grid desk-overview-grid">
-      <div class="window-card desk-card">
-        <button type="button" class="desk-card-preview"><span class="desk-preview-empty">Empty desk</span></button>
-        <div class="desk-card-footer"><strong>Desk 1</strong><button type="button" class="desk-delete-button" aria-label="Delete Desk 1">🗑</button></div>
-        <div class="desk-delete-confirmation"><span><strong>Delete Desk 1?</strong></span><div class="desk-delete-actions"><button type="button">Cancel</button><button type="button" class="danger">Delete</button></div></div>
-      </div>
-    </div></div></div></div>`)
+  const bundle = await build({
+    stdin: {
+      contents: `
+        import { createElement } from "react"
+        import { createRoot } from "react-dom/client"
+        import { DeskOverview } from "./desk-overview.js"
+        export function mount(target) {
+          const state = {
+            activeDeskId: "d1",
+            desks: [
+              { id: "d1", name: "Desk 1", windows: [], focusedWindowId: null },
+              { id: "d2", name: "Desk 2", windows: [], focusedWindowId: null },
+            ],
+          }
+          const noop = () => {}
+          createRoot(target).render(createElement(DeskOverview, { state, onSwitch: noop, onAdd: noop, onRemove: noop, onClose: noop }))
+        }
+      `,
+      resolveDir: join(import.meta.dirname, "../../packages/ui-shell/dist/terminal-os"),
+    },
+    bundle: true,
+    write: false,
+    format: "iife",
+    globalName: "deskTest",
+    platform: "browser",
+    define: { "process.env.NODE_ENV": '"production"' },
+  })
+  await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}${overviewStyles}</style><div class="terminal-os"><div class="shell"><div id="host"></div></div></div>`)
+  await opened.page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await opened.page.evaluate(() => globalThis.deskTest.mount(document.getElementById("host")))
+  await opened.page.locator('[data-desk-id="d2"] [data-action="overview-remove-desk"]').click()
+  await opened.page.locator('[data-desk-id="d2"] .desk-delete-confirmation:not([hidden])').waitFor({ state: "visible" })
   const m = await opened.page.evaluate(() => {
-    const empty = document.querySelector(".desk-preview-empty")
+    const card = document.querySelector('[data-desk-id="d2"]')
+    const empty = card.querySelector(".desk-preview-empty")
     const emptyCs = getComputedStyle(empty)
-    const del = document.querySelector(".desk-delete-button").getBoundingClientRect()
-    const actions = [...document.querySelectorAll(".desk-delete-actions button")].map(b => Math.round(b.getBoundingClientRect().height))
+    const del = card.querySelector(".desk-delete-button").getBoundingClientRect()
+    const actions = [...card.querySelectorAll(".desk-delete-confirmation .dialog-actions button")].map(b => ({
+      text: b.textContent.trim(),
+      h: Math.round(b.getBoundingClientRect().height),
+    }))
     return {
       overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       emptyBg: emptyCs.backgroundColor,
       emptyPadL: parseFloat(emptyCs.paddingLeft),
       delW: Math.round(del.width),
       delH: Math.round(del.height),
-      actionHeights: actions,
+      actions,
     }
   })
   assert.equal(m.overflowX, 0)
   assert.notEqual(m.emptyBg, "rgba(0, 0, 0, 0)", `Empty desk pill needs visible backdrop wash: ${JSON.stringify(m)}`)
   assert.ok(m.emptyPadL >= 8, `Empty desk pill needs horizontal padding: ${m.emptyPadL}`)
   assert.ok(m.delW >= 44 && m.delH >= 44, `Desk delete button >=44x44: ${m.delW}x${m.delH}`)
-  for (const h of m.actionHeights) assert.ok(h >= 44, `Desk delete confirmation action >=44px: ${h}`)
+  assert.equal(m.actions.length, 2, `Cancel and Delete buttons render: ${JSON.stringify(m.actions)}`)
+  for (const a of m.actions) assert.ok(a.h >= 44, `Desk delete confirmation ${a.text} >=44px: ${a.h}px`)
 })

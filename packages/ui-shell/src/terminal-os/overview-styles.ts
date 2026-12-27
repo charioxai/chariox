@@ -63,6 +63,6 @@ export const overviewStyles = `
 @media (max-width: 700px) {
   .terminal-os .desk-delete-button { width: var(--touch-target); height: var(--touch-target); }
   .terminal-os .desk-delete-confirmation { flex-wrap: wrap; }
-  .terminal-os .desk-delete-actions button { height: auto; min-height: var(--touch-target); }
+  .terminal-os .desk-delete-confirmation .dialog-actions :is(button.button-secondary.button-secondary, button.button-danger.button-danger, button) { height: auto; min-height: var(--touch-target); }
 }
 `
