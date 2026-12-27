@@ -397,8 +397,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         // Protocol 530: right button without mirror resolution belongs to Chrome's band only; B4: a mirror's
         // resolved right click is the page's; Row 661: middle-click reaches the page (opens links in background tabs).
         if (input.kind === "click" && input.button !== undefined && input.button !== "middle" && !(resolved && input.button === "right")) throw new Error("MD-2: unsupported input");
-        if (input.kind === "move" && resolved) {
-          // B3: the page hovers where the viewer's pointer is (mouseenter/over/move, :hover); no button, no focus.
+        if (input.kind === "move") {
+          // B3 / Row 2488: the page hovers where the pointer is (mouseenter/over/move, :hover); no button, no focus.
+          if (!resolved) await check();
           await mirrorGuard?.();
           const prev = lastClicks.get(tab.target_id);
           if (prev && Math.hypot(input.x - prev.x, input.y - prev.y) > MULTI_CLICK_MAX_PX) clearLastClick();
