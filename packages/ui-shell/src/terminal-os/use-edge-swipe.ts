@@ -87,7 +87,7 @@ export function useEdgeSwipe(
     const element = ref.current!
     const dir = zone === "top" ? 1 : -1
     let foldedHandle: HTMLElement | null = null
-    let start: { readonly id: number; readonly x: number; readonly y: number; readonly onRange: boolean; lastY: number; lastT: number; vy: number; maxMove: number } | null = null
+    let start: { readonly id: number; readonly x: number; readonly y: number; readonly onRange: boolean; readonly onHandle: boolean; lastY: number; lastT: number; vy: number; maxMove: number } | null = null
     let drag: {
       readonly home: HTMLElement | null
       readonly frame: HTMLElement
@@ -157,6 +157,16 @@ export function useEdgeSwipe(
       && element.dataset.phoneFoldedHandle === "true"
       && element.parentElement?.dataset.phoneOverlay !== "true"
 
+    const isOnFoldedHandle = (event: TouchEvent, touch: Touch): boolean => {
+      if (!foldedHandle) return false
+      const rect = foldedHandle.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0) {
+        return touch.clientX >= rect.left && touch.clientX <= rect.right && touch.clientY >= rect.top
+      }
+      const target = event.target as Node | null
+      return Boolean(target && foldedHandle.contains(target))
+    }
+
     const setHandlePressed = (pressed: boolean) => {
       if (!foldedHandle) return
       if (pressed) foldedHandle.dataset.pressed = "true"
@@ -199,8 +209,9 @@ export function useEdgeSwipe(
         clearInline(prev.home, prev.frame, prev.controls, prev.dock)
       }
       const onRange = zone === "panel" && Boolean((event.target as Element).closest("input[type=range]"))
-      start = { id: touch.identifier, x: touch.clientX, y: touch.clientY, onRange, lastY: touch.clientY, lastT: event.timeStamp, vy: 0, maxMove: 0 }
-      if (isFoldedStrip()) setHandlePressed(true)
+      const onHandle = isFoldedStrip() && isOnFoldedHandle(event, touch)
+      start = { id: touch.identifier, x: touch.clientX, y: touch.clientY, onRange, onHandle, lastY: touch.clientY, lastT: event.timeStamp, vy: 0, maxMove: 0 }
+      if (onHandle) setHandlePressed(true)
       if (zone === "bottom") {
         const targets = resolveDrag()
         // Measure frame height before toggling data-home-dragging so touchstart never triggers read-after-write layout (Row 1394).
@@ -254,7 +265,7 @@ export function useEdgeSwipe(
         // travel to catch up rather than cancelling early, so slanted starts still go home while
         // purely sideways wiggles never lift the window. When sharing the strip with the folded
         // prompt tap handle, keep an 8 px deadzone so a trembling tap never jitters the window.
-        const engageMin = isFoldedStrip() ? FOLDED_TAP_MAX_PX : 0
+        const engageMin = start.onHandle ? FOLDED_TAP_MAX_PX : 0
         if (!drag.engaged && (upward <= engageMin || upward < dx)) return
         if (!drag.engaged) {
           drag.engaged = true
@@ -361,7 +372,8 @@ export function useEdgeSwipe(
         run()
         return
       }
-      if (isFoldedStrip() && maxMove <= FOLDED_TAP_MAX_PX && onTapRef.current) {
+      if (origin.onHandle && isFoldedStrip() && maxMove <= FOLDED_TAP_MAX_PX && onTapRef.current) {
+        if (event.cancelable) event.preventDefault()
         onTapRef.current()
       }
     }
@@ -389,7 +401,7 @@ export function useEdgeSwipe(
         foldedHandle.addEventListener("touchstart", down, { passive: false })
         foldedHandle.addEventListener("touchmove", move, { passive: true })
         foldedHandle.addEventListener("touchcancel", onCancel)
-        foldedHandle.addEventListener("touchend", end, { passive: true })
+        foldedHandle.addEventListener("touchend", end, { passive: false })
       }
     }
     const syncHandle = () => {
@@ -412,7 +424,7 @@ export function useEdgeSwipe(
     element.addEventListener("touchstart", down, { passive: zone === "panel" })
     element.addEventListener("touchmove", move, { passive: true })
     element.addEventListener("touchcancel", onCancel)
-    element.addEventListener("touchend", end, { passive: true })
+    element.addEventListener("touchend", end, { passive: zone === "panel" })
     return () => {
       handleObserver?.disconnect()
       bindHandle(null)

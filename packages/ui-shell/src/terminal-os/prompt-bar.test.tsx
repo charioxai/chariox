@@ -256,6 +256,7 @@ test("row 1810 + row 2535: phone home edge and folded handle share one 20px stri
     Object.defineProperty(event, "timeStamp", { configurable: true, value: timeStamp })
     Object.assign(event, { touches: type === "touchend" || type === "touchcancel" ? [] : changedTouches, changedTouches })
     el.dispatchEvent(event)
+    return event
   }
   const foldPrompt = async () => {
     await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
@@ -270,16 +271,34 @@ test("row 1810 + row 2535: phone home edge and folded handle share one 20px stri
   assert.equal(bar.getAttribute("data-phone-folded-voice"), null)
   assert.equal(shellEl.getAttribute("data-phone-window"), "true")
   assert.equal(shellEl.getAttribute("data-phone-prompt-folded"), null, "folding must not mutate data-phone-prompt-folded on .shell")
-  const showBtn = () => shell.doc.querySelector<HTMLButtonElement>("[data-action='show-prompt']")!
+  const showBtn = () => {
+    const handle = shell.doc.querySelector<HTMLButtonElement>("[data-action='show-prompt']")!
+    handle.getBoundingClientRect = () => ({ top: 824, bottom: 844, left: 147, right: 243, width: 96, height: 20, x: 147, y: 824, toJSON() {} })
+    return handle
+  }
   assert.equal(showBtn().getAttribute("aria-label"), "Show prompt")
 
-  // 2. Tap with 5px trembling (dx=3, dy=-4, hypot=5 <= 8) on the handle unfolds without going Home.
+  // 1b. Bottom-left and bottom-right corner taps on .phone-home-edge (outside the centered 96x20 handle) must NOT unfold the prompt.
+  for (const cornerX of [24, 366]) {
+    let cornerEnd!: Event
+    await act(async () => {
+      touch(edge, "touchstart", cornerX, 834, 80)
+      assert.equal(showBtn().getAttribute("data-pressed"), null, "corner touch must not highlight the centered handle")
+      cornerEnd = touch(edge, "touchend", cornerX, 834, 120)
+    })
+    assert.equal(bar.getAttribute("data-phone-folded"), "true", `corner tap at x=${cornerX} must not unfold the prompt`)
+    assert.equal(cornerEnd.defaultPrevented, false, `corner tap at x=${cornerX} leaves touchend unprevented`)
+  }
+
+  // 2. Tap with 5px trembling (dx=3, dy=-4, hypot=5 <= 8) on the handle unfolds without going Home and prevents trailing synthetic click.
+  let tapEnd!: Event
   await act(async () => {
     const handle = showBtn()
     touch(handle, "touchstart", 195, 834, 100)
     touch(handle, "touchmove", 198, 830, 140)
-    touch(handle, "touchend", 197, 831, 180)
+    tapEnd = touch(handle, "touchend", 197, 831, 180)
   })
+  assert.equal(tapEnd.defaultPrevented, true, "folded handle tap must preventDefault() on touchend so Chrome's trailing click cannot hit the unfolded prompt bar")
   assert.equal(bar.getAttribute("data-phone-folded"), "false", "tap with 5px trembling unfolds immediately")
   assert.equal(desktop.getAttribute("data-phone-folded-handle"), null, "unfolding clears .desktop marker")
   assert.equal(edge.getAttribute("data-phone-folded-handle"), null, "unfolding clears .phone-home-edge marker")
