@@ -4,8 +4,9 @@
 writes, logs and sends nothing. The kernel owns the microphone: it closes the pipe when a call begins, and this
 program ends with it.
 Input: 16 kHz mono signed 16-bit samples, without a header.
-Output: "RDY0" once the model is loaded. For every wake word "HRD0", a little-endian u32 with a length in bytes (at
-most 64,000), and that much of the sound that ended with the words."""
+Output: "RDY0" once the model is loaded. For every wake word "HRD0", a little-endian header
+`<u16 variant_id, u16 token_count, u32 word_ms, u32 byte_len>` (byte_len at most 64,000), and
+that much of the sound that ended with the words."""
 import os
 import resource
 import signal
@@ -90,15 +91,30 @@ def serve(model, runtime, keywords, score, threshold, max_paths="6"):
 
         stream.accept_waveform(RATE, samples)
         found = False
+        variant_id = 0
+        token_count = 0
+        word_ms = 0
         while spotter.is_ready(stream):
             spotter.decode_stream(stream)
-            if spotter.get_result(stream):
+            res = spotter.keyword_spotter.get_result(stream)
+            if res.keyword:
+                kw = res.keyword.strip()
+                if kw.startswith("V") and kw[1:].isdigit():
+                    variant_id = min(int(kw[1:]), 65535)
+                tokens = list(res.tokens) if res.tokens else []
+                token_count = min(len(tokens), 65535)
+                ts = list(res.timestamps) if res.timestamps else []
+                if len(ts) >= 2:
+                    word_ms = max(0, int(round((ts[-1] - ts[0] + 0.08) * 1000.0)))
+                elif len(ts) == 1:
+                    word_ms = 80
                 spotter.reset_stream(stream)
                 found = True
         if found and heard >= quiet_until:
             quiet_until = heard + PAUSE
             try:
-                answer.write(b"HRD0" + struct.pack("<I", len(last)) + last)
+                header = struct.pack("<HHII", variant_id, token_count, word_ms, len(last))
+                answer.write(b"HRD0" + header + last)
                 answer.flush()
             except BrokenPipeError:
                 return

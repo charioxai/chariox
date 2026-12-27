@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
-use crate::calls::caller_voice::{CallerVoiceCheck, VoiceMatch};
+use crate::calls::caller_voice::{
+    CallerVoiceCheck, VoiceCheckDetailed, VoiceCheckMetrics, VoiceMatch,
+};
 use crate::dictation::streaming::VAD_FRAME_BYTES;
 
 /// 16 kHz mono s16le audio format shared with `press_to_talk`, `owner_voice`, and the KWS worker.
@@ -32,8 +34,11 @@ pub const SAMPLE_RATE: u32 = 16_000;
 pub const BYTES_PER_SECOND: usize = (SAMPLE_RATE as usize) * 2;
 /// Startup ready frame emitted once the KWS worker has loaded the model.
 pub const READY_FRAME: [u8; 4] = *b"RDY0";
-/// Trigger frame followed by `<u32 le byte_len>` (`<= MAX_TRIGGER_PCM_BYTES`) and raw s16le PCM.
+/// Trigger frame followed by `<u16 le variant_id>`, `<u16 le token_count>`, `<u32 le word_ms>`,
+/// `<u32 le byte_len>` (`<= MAX_TRIGGER_PCM_BYTES`), and raw s16le PCM.
 pub const HEARD_FRAME: [u8; 4] = *b"HRD0";
+/// Header size of an `HRD0` frame (`4` magic + `2` variant + `2` tokens + `4` word_ms + `4` len).
+const HEARD_HEADER_BYTES: usize = 16;
 /// Maximum rolling trigger audio returned by the KWS worker (`2.0 s` of 16 kHz mono s16le).
 pub const MAX_TRIGGER_PCM_BYTES: usize = BYTES_PER_SECOND * 2;
 /// Extra post-wake speech buffered strictly in memory when the wake phrase alone returns `NotSure` (`0.5 s`).
@@ -218,7 +223,20 @@ pub async fn read_ready_frame<R: AsyncRead + Unpin + ?Sized>(
     Ok(())
 }
 
-/// Cancel-safe streaming parser for `HRD0` + `<u32 le len>` + `<len bytes>` trigger frames.
+/// One decoded `HRD0` wake trigger from the KWS worker (numbers + raw PCM, zero text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeardTrigger {
+    /// 1-based spelling line index in `wake_word_keywords.txt` (`0` if unavailable).
+    pub variant_id: u16,
+    /// Number of matched KWS tokens reported by `sherpa-onnx`.
+    pub token_count: u16,
+    /// Duration of the matched wake phrase estimated from KWS timestamps, in milliseconds.
+    pub word_ms: u32,
+    /// Rolling raw 16 kHz mono s16le PCM (`<= 2.0 s`) ending at the wake trigger.
+    pub pcm: Vec<u8>,
+}
+
+/// Cancel-safe streaming parser for `HRD0` + `<u16 variant_id, u16 token_count, u32 word_ms, u32 len>` + `<len bytes>`.
 /// Preserves partial reads across `tokio::select!` cancellations without losing bytes.
 pub struct HeardFrameBuffer {
     buf: Vec<u8>,
@@ -233,11 +251,11 @@ impl Default for HeardFrameBuffer {
 impl HeardFrameBuffer {
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(8 + 4096),
+            buf: Vec::with_capacity(HEARD_HEADER_BYTES + 4096),
         }
     }
 
-    fn try_parse(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+    fn try_parse(&mut self) -> std::io::Result<Option<HeardTrigger>> {
         if self.buf.len() < 4 {
             return Ok(None);
         }
@@ -247,23 +265,32 @@ impl HeardFrameBuffer {
                 "unexpected wake-word trigger header",
             ));
         }
-        if self.buf.len() < 8 {
+        if self.buf.len() < HEARD_HEADER_BYTES {
             return Ok(None);
         }
-        let len = u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) as usize;
+        let variant_id = u16::from_le_bytes([self.buf[4], self.buf[5]]);
+        let token_count = u16::from_le_bytes([self.buf[6], self.buf[7]]);
+        let word_ms = u32::from_le_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]]);
+        let len =
+            u32::from_le_bytes([self.buf[12], self.buf[13], self.buf[14], self.buf[15]]) as usize;
         if len == 0 || len > MAX_TRIGGER_PCM_BYTES || !len.is_multiple_of(2) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "wake-word trigger length out of range",
             ));
         }
-        let total = 8 + len;
+        let total = HEARD_HEADER_BYTES + len;
         if self.buf.len() < total {
             return Ok(None);
         }
-        let pcm = self.buf[8..total].to_vec();
+        let pcm = self.buf[HEARD_HEADER_BYTES..total].to_vec();
         self.buf.drain(..total);
-        Ok(Some(pcm))
+        Ok(Some(HeardTrigger {
+            variant_id,
+            token_count,
+            word_ms,
+            pcm,
+        }))
     }
 
     /// Reads the next complete trigger frame from `stdout`.
@@ -271,11 +298,11 @@ impl HeardFrameBuffer {
     pub async fn read_next<R: AsyncRead + Unpin + ?Sized>(
         &mut self,
         stdout: &mut R,
-    ) -> std::io::Result<Option<Vec<u8>>> {
+    ) -> std::io::Result<Option<HeardTrigger>> {
         let mut tmp = [0u8; 4096];
         loop {
-            if let Some(pcm) = self.try_parse()? {
-                return Ok(Some(pcm));
+            if let Some(trigger) = self.try_parse()? {
+                return Ok(Some(trigger));
             }
             let read = stdout.read(&mut tmp).await?;
             if read == 0 {
@@ -292,11 +319,11 @@ impl HeardFrameBuffer {
     }
 }
 
-/// Reads one `HRD0` + `<u32 le len>` + `<len bytes>` trigger frame from a KWS worker's stdout.
+/// Reads one `HRD0` trigger frame from a KWS worker's stdout.
 /// Returns `Ok(None)` on clean EOF.
 pub async fn read_heard_frame<R: AsyncRead + Unpin + ?Sized>(
     stdout: &mut R,
-) -> std::io::Result<Option<Vec<u8>>> {
+) -> std::io::Result<Option<HeardTrigger>> {
     HeardFrameBuffer::new().read_next(stdout).await
 }
 
@@ -522,15 +549,167 @@ impl KwsWorkerFactory for ProcessKwsWorkerFactory {
     }
 }
 
+/// Numeric voice-check metrics collected during the wake-word owner-voice gate.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VoiceGateMetrics {
+    pub pass1: Option<VoiceCheckMetrics>,
+    pub pass2: Option<VoiceCheckMetrics>,
+}
+
 /// Outcome of the in-memory owner-voice gate right after `HRD0`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum VoiceGateOutcome {
     Accepted {
         trigger_pcm: Vec<u8>,
         pre_roll: Vec<u8>,
         used_follow_up: bool,
+        metrics: VoiceGateMetrics,
     },
-    Rejected,
+    Rejected {
+        used_follow_up: bool,
+        metrics: VoiceGateMetrics,
+    },
+}
+
+/// Numeric-only structured log record emitted for every wake-word opening and refusal.
+/// Contains zero spoken words, zero transcripts, and zero audio samples.
+/// Note: `sherpa-onnx` `KeywordResult` exposes matched keyword/tokens/timestamps without a
+/// per-hit scalar score, so `kws_score` records the configured keyword boost alongside
+/// `kws_threshold`, `kws_variant`, and `kws_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WakeDecisionLog {
+    pub accepted: bool,
+    pub locked: bool,
+    pub kws_variant: u16,
+    pub kws_tokens: u16,
+    pub kws_score: f32,
+    pub kws_threshold: f32,
+    pub voice_cosine: Option<f32>,
+    pub voice_score: Option<f32>,
+    pub voice_pass2_cosine: Option<f32>,
+    pub voice_pass2_score: Option<f32>,
+    pub voice_fits_from: Option<f32>,
+    pub voice_another_below: Option<f32>,
+    pub trigger_dbfs: f32,
+    pub word_ms: u32,
+    pub trigger_ms: u64,
+    pub spoken_ms: Option<u64>,
+    pub pass2_spoken_ms: Option<u64>,
+    pub used_follow_up: bool,
+    pub wake_to_verified_ms: u64,
+}
+
+fn round_dp(value: f32, factor: f64) -> f64 {
+    (f64::from(value) * factor).round() / factor
+}
+
+/// Computes the RMS loudness in dBFS of raw 16 kHz mono s16le PCM, floored at `-96.0 dBFS`.
+pub fn pcm_rms_dbfs(pcm: &[u8]) -> f32 {
+    let chunks = pcm.as_chunks::<2>().0;
+    if chunks.is_empty() {
+        return -96.0;
+    }
+    let sum_sq: f64 = chunks
+        .iter()
+        .map(|pair| {
+            let s = f64::from(i16::from_le_bytes(*pair)) / 32768.0;
+            s * s
+        })
+        .sum();
+    let mean_sq = sum_sq / (chunks.len() as f64);
+    if mean_sq <= 1e-18 {
+        return -96.0;
+    }
+    (10.0 * mean_sq.log10() as f32).max(-96.0)
+}
+
+struct TriggerSummary {
+    variant_id: u16,
+    token_count: u16,
+    word_ms: u32,
+    dbfs: f32,
+    ms: u64,
+}
+
+impl TriggerSummary {
+    fn from_trigger(trigger: &HeardTrigger) -> Self {
+        Self {
+            variant_id: trigger.variant_id,
+            token_count: trigger.token_count,
+            word_ms: trigger.word_ms,
+            dbfs: pcm_rms_dbfs(&trigger.pcm),
+            ms: (trigger.pcm.len() as u64).saturating_mul(1000) / (BYTES_PER_SECOND as u64),
+        }
+    }
+}
+
+impl WakeDecisionLog {
+    fn from_gate(
+        accepted: bool,
+        locked: bool,
+        trigger: &TriggerSummary,
+        used_follow_up: bool,
+        wake_to_verified_ms: u64,
+        metrics: VoiceGateMetrics,
+    ) -> Self {
+        let thresholds = metrics.pass1.or(metrics.pass2);
+        Self {
+            accepted,
+            locked,
+            kws_variant: trigger.variant_id,
+            kws_tokens: trigger.token_count,
+            kws_score: KWS_KEYWORDS_SCORE.parse::<f32>().unwrap_or(1.5),
+            kws_threshold: KWS_KEYWORDS_THRESHOLD.parse::<f32>().unwrap_or(0.15),
+            voice_cosine: metrics.pass1.and_then(|m| m.cosine),
+            voice_score: metrics.pass1.and_then(|m| m.score),
+            voice_pass2_cosine: metrics.pass2.and_then(|m| m.cosine),
+            voice_pass2_score: metrics.pass2.and_then(|m| m.score),
+            voice_fits_from: thresholds.map(|m| m.fits_from),
+            voice_another_below: thresholds.map(|m| m.another_below),
+            trigger_dbfs: trigger.dbfs,
+            word_ms: trigger.word_ms,
+            trigger_ms: trigger.ms,
+            spoken_ms: metrics.pass1.map(|m| m.spoken_ms),
+            pass2_spoken_ms: metrics.pass2.map(|m| m.spoken_ms),
+            used_follow_up,
+            wake_to_verified_ms,
+        }
+    }
+
+    /// Serializes strictly numeric / boolean fields for structured `voice.wake_word` logging.
+    pub fn to_log_fields(&self) -> serde_json::Value {
+        serde_json::json!({
+            "outcome": if self.accepted { "accepted" } else { "rejected" },
+            "locked": self.locked,
+            "kws_variant": self.kws_variant,
+            "kws_tokens": self.kws_tokens,
+            "kws_score": round_dp(self.kws_score, 100.0),
+            "kws_threshold": round_dp(self.kws_threshold, 100.0),
+            "voice_cosine": self.voice_cosine.map(|v| round_dp(v, 10_000.0)),
+            "voice_score": self.voice_score.map(|v| round_dp(v, 100.0)),
+            "voice_pass2_cosine": self.voice_pass2_cosine.map(|v| round_dp(v, 10_000.0)),
+            "voice_pass2_score": self.voice_pass2_score.map(|v| round_dp(v, 100.0)),
+            "voice_fits_from": self.voice_fits_from.map(|v| round_dp(v, 100.0)),
+            "voice_another_below": self.voice_another_below.map(|v| round_dp(v, 100.0)),
+            "trigger_dbfs": round_dp(self.trigger_dbfs, 10.0),
+            "word_ms": self.word_ms,
+            "trigger_ms": self.trigger_ms,
+            "spoken_ms": self.spoken_ms,
+            "pass2_spoken_ms": self.pass2_spoken_ms,
+            "used_follow_up": self.used_follow_up,
+            "wake_to_verified_ms": self.wake_to_verified_ms,
+        })
+    }
+}
+
+/// Writes one structured numeric-only `voice.wake_word` log line for an accepted or rejected wake.
+pub fn emit_wake_decision_log(decision: &WakeDecisionLog) {
+    let message = if decision.accepted {
+        "owner voice verified after wake word"
+    } else {
+        "owner voice rejected after wake word"
+    };
+    crate::logging::info_with_fields("voice.wake_word", message, decision.to_log_fields());
 }
 
 /// Prepends the wake-word trigger audio strictly in memory before running the whole-sentence
@@ -564,6 +743,17 @@ impl CallerVoiceCheck for PrefixedVoiceCheck {
         combined.extend_from_slice(&speech);
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.compare(std::mem::take(&mut *combined)).await })
+    }
+
+    fn compare_detailed(
+        &self,
+        speech: Vec<u8>,
+    ) -> crate::calls::agent_loop::CallFuture<'static, VoiceCheckDetailed> {
+        let mut combined = Zeroizing::new(Vec::with_capacity(self.prefix.len() + speech.len()));
+        combined.extend_from_slice(&self.prefix);
+        combined.extend_from_slice(&speech);
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.compare_detailed(std::mem::take(&mut *combined)).await })
     }
 }
 
@@ -617,20 +807,42 @@ pub async fn verify_wake_owner_voice(
     extra_timeout: Duration,
 ) -> VoiceGateOutcome {
     let mut trigger_pcm = Zeroizing::new(trigger_pcm);
-    match owner_voice.compare(trigger_pcm.to_vec()).await {
-        Ok(VoiceMatch::Fits) => {
+    let pass1 = match owner_voice.compare_detailed(trigger_pcm.to_vec()).await {
+        Ok(detail) => detail,
+        Err(_) => {
+            return VoiceGateOutcome::Rejected {
+                used_follow_up: false,
+                metrics: VoiceGateMetrics::default(),
+            };
+        }
+    };
+    let mut metrics = VoiceGateMetrics {
+        pass1: pass1.metrics,
+        pass2: None,
+    };
+    match pass1.verdict {
+        VoiceMatch::Fits => {
             return VoiceGateOutcome::Accepted {
                 trigger_pcm: std::mem::take(&mut *trigger_pcm),
                 pre_roll: Vec::new(),
                 used_follow_up: false,
+                metrics,
             };
         }
-        Ok(VoiceMatch::AnotherVoice) | Err(_) => return VoiceGateOutcome::Rejected,
-        Ok(VoiceMatch::NotSure) => {}
+        VoiceMatch::AnotherVoice => {
+            return VoiceGateOutcome::Rejected {
+                used_follow_up: false,
+                metrics,
+            };
+        }
+        VoiceMatch::NotSure => {}
     }
 
     if extra_bytes == 0 {
-        return VoiceGateOutcome::Rejected;
+        return VoiceGateOutcome::Rejected {
+            used_follow_up: false,
+            metrics,
+        };
     }
 
     // Wake phrase alone was too short (`NotSure`): gather up to `extra_bytes` of following
@@ -650,19 +862,35 @@ pub async fn verify_wake_owner_voice(
         }
     }
     if follow_up.is_empty() {
-        return VoiceGateOutcome::Rejected;
+        return VoiceGateOutcome::Rejected {
+            used_follow_up: true,
+            metrics,
+        };
     }
 
     let mut combined = Zeroizing::new(Vec::with_capacity(trigger_pcm.len() + follow_up.len()));
     combined.extend_from_slice(&trigger_pcm);
     combined.extend_from_slice(&follow_up);
-    match owner_voice.compare(combined.to_vec()).await {
-        Ok(VoiceMatch::Fits) => VoiceGateOutcome::Accepted {
-            trigger_pcm: std::mem::take(&mut *trigger_pcm),
-            pre_roll: std::mem::take(&mut *follow_up),
+    match owner_voice.compare_detailed(combined.to_vec()).await {
+        Ok(pass2) => {
+            metrics.pass2 = pass2.metrics;
+            match pass2.verdict {
+                VoiceMatch::Fits => VoiceGateOutcome::Accepted {
+                    trigger_pcm: std::mem::take(&mut *trigger_pcm),
+                    pre_roll: std::mem::take(&mut *follow_up),
+                    used_follow_up: true,
+                    metrics,
+                },
+                VoiceMatch::AnotherVoice | VoiceMatch::NotSure => VoiceGateOutcome::Rejected {
+                    used_follow_up: true,
+                    metrics,
+                },
+            }
+        }
+        Err(_) => VoiceGateOutcome::Rejected {
             used_follow_up: true,
+            metrics,
         },
-        _ => VoiceGateOutcome::Rejected,
     }
 }
 
@@ -709,7 +937,7 @@ pub fn worker_retry_delay(base: Duration, max: Duration, consecutive_failures: u
 
 enum WorkerWriteOutcome {
     Written,
-    Heard(Vec<u8>),
+    Heard(HeardTrigger),
     Stalled,
     Closed,
 }
@@ -734,7 +962,7 @@ async fn write_to_worker_draining_stdout(
         }
         enum WriteStep {
             Write(std::io::Result<usize>),
-            Heard(std::io::Result<Option<Vec<u8>>>),
+            Heard(std::io::Result<Option<HeardTrigger>>),
             TimedOut,
         }
         let step = tokio::select! {
@@ -773,6 +1001,7 @@ pub async fn wait_for_wake(
     worker_factory: &dyn KwsWorkerFactory,
     owner_voice: Arc<dyn CallerVoiceCheck>,
     timings: WakeTimings,
+    is_locked: impl Fn() -> bool,
     on_status: impl Fn(Option<String>),
 ) -> WakeOutcome {
     let mut consecutive_worker_failures: u32 = 0;
@@ -866,7 +1095,7 @@ pub async fn wait_for_wake(
         loop {
             enum Step {
                 Audio(std::io::Result<usize>),
-                Heard(std::io::Result<Option<Vec<u8>>>),
+                Heard(std::io::Result<Option<HeardTrigger>>),
                 CheckSource,
                 AudioStalled,
             }
@@ -881,7 +1110,7 @@ pub async fn wait_for_wake(
                     () = tokio::time::sleep_until(stall_deadline) => Step::AudioStalled,
                 }
             };
-            let trigger_pcm = match step {
+            let trigger = match step {
                 Step::CheckSource => {
                     if !monitor.source_present(&target).await {
                         pinned_lost = true;
@@ -921,7 +1150,7 @@ pub async fn wait_for_wake(
                             }
                             None
                         }
-                        WorkerWriteOutcome::Heard(pcm) => Some(pcm),
+                        WorkerWriteOutcome::Heard(trigger) => Some(trigger),
                         WorkerWriteOutcome::Stalled => {
                             crate::logging::warn_with_fields(
                                 "voice.wake_word",
@@ -944,13 +1173,14 @@ pub async fn wait_for_wake(
                     worker_failed = true;
                     break;
                 }
-                Step::Heard(Ok(Some(trigger_pcm))) => Some(trigger_pcm),
+                Step::Heard(Ok(Some(trigger))) => Some(trigger),
             };
 
-            if let Some(trigger_pcm) = trigger_pcm {
+            if let Some(trigger) = trigger {
                 let detected_at = Instant::now();
+                let trigger_summary = TriggerSummary::from_trigger(&trigger);
                 match verify_wake_owner_voice(
-                    trigger_pcm,
+                    trigger.pcm,
                     &mut *recorder,
                     &owner_voice,
                     timings.extra_voice_bytes,
@@ -962,9 +1192,19 @@ pub async fn wait_for_wake(
                         trigger_pcm,
                         pre_roll,
                         used_follow_up,
+                        metrics,
                     } => {
                         let wake_to_verified_ms =
                             u64::try_from(detected_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let decision = WakeDecisionLog::from_gate(
+                            true,
+                            is_locked(),
+                            &trigger_summary,
+                            used_follow_up,
+                            wake_to_verified_ms,
+                            metrics,
+                        );
+                        emit_wake_decision_log(&decision);
                         worker.close_stdin();
                         drop(worker);
                         return WakeOutcome::Woke {
@@ -975,7 +1215,21 @@ pub async fn wait_for_wake(
                             used_follow_up,
                         };
                     }
-                    VoiceGateOutcome::Rejected => {
+                    VoiceGateOutcome::Rejected {
+                        used_follow_up,
+                        metrics,
+                    } => {
+                        let wake_to_verified_ms =
+                            u64::try_from(detected_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let decision = WakeDecisionLog::from_gate(
+                            false,
+                            is_locked(),
+                            &trigger_summary,
+                            used_follow_up,
+                            wake_to_verified_ms,
+                            metrics,
+                        );
+                        emit_wake_decision_log(&decision);
                         // Discarded in memory; zero audio leaves the phone.
                         last_audio_at = tokio::time::Instant::now();
                     }

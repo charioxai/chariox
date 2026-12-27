@@ -25,6 +25,28 @@ pub enum VoiceMatch {
     AnotherVoice,
 }
 
+/// Numeric score breakdown from an owner-voice comparison (zero audio or text).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceCheckMetrics {
+    /// Cosine similarity against the enrolled print (`None` when too short or no print).
+    pub cosine: Option<f32>,
+    /// Standardized score `(cosine - others_mean) / others_spread` (`None` when unscored).
+    pub score: Option<f32>,
+    /// Configured acceptance threshold (`fits_from`), in spreads above `others_mean`.
+    pub fits_from: f32,
+    /// Configured rejection threshold (`another_below`), in spreads above `others_mean`.
+    pub another_below: f32,
+    /// Active speech duration evaluated by the speaker model, in milliseconds.
+    pub spoken_ms: u64,
+}
+
+/// Verdict plus optional numeric score metrics from a voice check.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceCheckDetailed {
+    pub verdict: VoiceMatch,
+    pub metrics: Option<VoiceCheckMetrics>,
+}
+
 /// Compares speech with the owner's voice print, on this machine.
 pub trait CallerVoiceCheck: Send + Sync {
     /// Loads what a comparison needs; it waits for that.
@@ -32,6 +54,18 @@ pub trait CallerVoiceCheck: Send + Sync {
 
     /// `speech` is 16 kHz mono s16le without its pauses.
     fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch>;
+
+    /// Same as [`Self::compare`], also returning numeric score, thresholds, and active speech
+    /// duration when the implementation computes them.
+    fn compare_detailed(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceCheckDetailed> {
+        let fut = self.compare(speech);
+        Box::pin(async move {
+            Ok(VoiceCheckDetailed {
+                verdict: fut.await?,
+                metrics: None,
+            })
+        })
+    }
 }
 
 /// What the call learns when the agent has to change how it treats the caller.
