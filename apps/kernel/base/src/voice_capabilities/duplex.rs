@@ -428,13 +428,16 @@ pub fn truncate_tool_output(raw: &str, max_chars: usize) -> String {
 /// Pure JSON wire codec for OpenAI Realtime WebSocket frames (no provider SDK).
 pub struct OpenAiRealtimeCodec;
 
+pub const DEFAULT_OPENAI_AGENT_TOOL_DESCRIPTION: &str =
+    "Ask the focused Chariox agent to inspect files, run commands, or answer a technical question.";
+
 impl OpenAiRealtimeCodec {
     /// Builds the GA `session.update` frame that registers `ask_chariox_agent` and
     /// configures 24 kHz PCM16 audio with server VAD barge-in and user transcription.
     /// In [`TurnEnd::Minimal`], optional tuning settings (`turn_detection`, `noise_reduction`,
     /// `reasoning`) are omitted so the service falls back to its own defaults.
     pub fn session_update_frame(voice: &str, instructions: &str, turn_end: TurnEnd) -> String {
-        Self::session_update_frame_with_options(voice, instructions, turn_end, true)
+        Self::session_update_frame_with_options(voice, instructions, turn_end, true, None)
     }
 
     pub fn session_update_frame_with_options(
@@ -442,12 +445,17 @@ impl OpenAiRealtimeCodec {
         instructions: &str,
         turn_end: TurnEnd,
         interrupt_response: bool,
+        tool_description: Option<&str>,
     ) -> String {
+        let description = tool_description
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_OPENAI_AGENT_TOOL_DESCRIPTION);
         let pcm = json!({ "type": "audio/pcm", "rate": OPENAI_REALTIME_SAMPLE_RATE_HZ });
         let tools = json!([{
             "type": "function",
             "name": DUPLEX_AGENT_TOOL_NAME,
-            "description": "Ask the focused Chariox agent to inspect files, run commands, or answer a technical question.",
+            "description": description,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1039,6 +1047,7 @@ impl OpenAiRealtimeTransport {
             instructions,
             TurnEnd::Certain,
             true,
+            None,
         )
         .await
     }
@@ -1050,7 +1059,16 @@ impl OpenAiRealtimeTransport {
         voice: &str,
         instructions: &str,
     ) -> Result<Self, DaemonError> {
-        Self::connect_to_url(url, api_key, voice, instructions, TurnEnd::Certain, true).await
+        Self::connect_to_url(
+            url,
+            api_key,
+            voice,
+            instructions,
+            TurnEnd::Certain,
+            true,
+            None,
+        )
+        .await
     }
 
     pub async fn connect_to_url(
@@ -1060,6 +1078,7 @@ impl OpenAiRealtimeTransport {
         instructions: &str,
         turn_end: TurnEnd,
         interrupt_response: bool,
+        tool_description: Option<&str>,
     ) -> Result<Self, DaemonError> {
         validate_realtime_url(url)?;
         let key = api_key.trim();
@@ -1094,6 +1113,7 @@ impl OpenAiRealtimeTransport {
                 instructions,
                 turn_end,
                 interrupt_response,
+                tool_description,
             )
             .into(),
         ))
