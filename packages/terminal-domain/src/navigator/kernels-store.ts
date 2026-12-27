@@ -220,10 +220,11 @@ function disambiguateMachineNames(state: KernelsState): KernelsState {
       ? (item.nameTracksMachine ? nextMachineName! : item.name)
       : formatMachineDisplayName(base, null, suffix)
     const nextRawDisplayName = !hasMachine ? (item.rawDisplayName ?? base) : item.rawDisplayName
+    const tracksBase = !hasMachine || item.nameTracksMachine
     const nextRenamed = item.renamed
       ? {
           to: nextName,
-          from: item.renamed.from.filter(value => value !== nextName && value !== base),
+          from: item.renamed.from.filter(value => value !== nextName && (!tracksBase || value !== base)),
           ...(item.renamed.fromMachine
             ? { fromMachine: item.renamed.fromMachine.filter(value => value !== nextMachineName && value !== base) }
             : {}),
