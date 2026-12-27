@@ -549,3 +549,228 @@ async fn row2616_live_jobs_stay_apart_from_finished_jobs_while_history_remains_r
     assert_eq!(opened["job_id"], historical_id);
     assert_eq!(state.own_headers(&task.room_id, &task.agent_id).len(), 202);
 }
+
+fn job_index_paths(
+    state: &KernelRuntimeState,
+    room_id: &str,
+    agent_id: &str,
+    job_id: &str,
+) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    use sha2::{Digest, Sha256};
+    let root = state
+        .owned
+        .config_projection
+        .snapshot()
+        .private_runtime_state_root()
+        .join("jobs");
+    let room_hash = format!("{:x}", Sha256::digest(room_id.as_bytes()));
+    let body = root.join(format!("{job_id}.json"));
+    let summary = root
+        .join("summaries")
+        .join(&room_hash)
+        .join(agent_id)
+        .join(format!("{job_id}.json"));
+    let live = root
+        .join("live")
+        .join(&room_hash)
+        .join(agent_id)
+        .join(format!("{job_id}.json"));
+    let recent = root.join("recent").join(format!("{room_hash}.json"));
+    (body, summary, live, recent)
+}
+
+#[tokio::test]
+async fn row2616_crash_between_finished_summary_and_live_remove_reconciles_to_finished() {
+    let ((state, _run, task, _workspace), finished_template) = completed().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+    let mut job = finished_template.clone();
+    job.job_id = format!("job-c0{:030x}", 1);
+    job.state = "running".into();
+    job.result = None;
+    job.exec_id = Some("exec-crash-1".into());
+    job.started_at_ms = finished_template.started_at_ms + 10;
+    driver.save(&job).unwrap();
+
+    let (body_path, summary_path, live_path, recent_path) =
+        job_index_paths(&state, &task.room_id, &task.agent_id, &job.job_id);
+    let stale_live_bytes = std::fs::read(&live_path).unwrap();
+
+    // Transition running -> finished, then simulate crash after writing body + summary
+    // and before removing jobs/live/ (and before updating jobs/recent/).
+    job.state = "finished".into();
+    job.result = finished_template.result.clone();
+    driver.save(&job).unwrap();
+    std::fs::write(&live_path, &stale_live_bytes).unwrap();
+    let _ = std::fs::remove_file(&recent_path);
+
+    // 1) Restart recovery (ensure_live) removes stale live index entry for a finished job.
+    super::summary::ensure_live(&state, &job);
+    assert!(
+        !live_path.exists(),
+        "ensure_live must remove stale jobs/live entry for finished record"
+    );
+
+    // 2) Direct read without ensure_live reconciles stale jobs/live against canonical summary.
+    std::fs::write(&live_path, &stale_live_bytes).unwrap();
+    let _ = std::fs::remove_file(&recent_path);
+    assert!(
+        state
+            .live_session_jobs(&task.room_id)
+            .iter()
+            .all(|j| j.job_id != job.job_id),
+        "finished job with stale jobs/live entry must not appear live"
+    );
+
+    // Re-seed stale live entry to verify read_session_view directly too.
+    std::fs::write(&live_path, &stale_live_bytes).unwrap();
+    let _ = std::fs::remove_file(&recent_path);
+    let view = state
+        .session_jobs(&task.room_id)
+        .into_iter()
+        .find(|j| j.job_id == job.job_id)
+        .expect("finished job must remain visible in session_jobs");
+    assert_eq!(view.state, "finished");
+    assert!(
+        view.result.is_some(),
+        "finished result summary must be kept"
+    );
+    assert_eq!(
+        view.read_error, None,
+        "valid finished job must not show read_error"
+    );
+    assert!(
+        !live_path.exists(),
+        "stale live index entry must be cleaned"
+    );
+    assert!(
+        body_path.is_file() && summary_path.is_file(),
+        "truth record and summary must stay"
+    );
+}
+
+#[tokio::test]
+async fn row2616_crash_between_finished_body_and_summary_reconciles_from_truth_record() {
+    let ((state, _run, task, _workspace), finished_template) = completed().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+    let mut job = finished_template.clone();
+    job.job_id = format!("job-c0{:030x}", 2);
+    job.state = "running".into();
+    job.result = None;
+    job.exec_id = Some("exec-crash-2".into());
+    job.started_at_ms = finished_template.started_at_ms + 20;
+    driver.save(&job).unwrap();
+
+    let (body_path, summary_path, live_path, recent_path) =
+        job_index_paths(&state, &task.room_id, &task.agent_id, &job.job_id);
+    let _ = std::fs::remove_file(&recent_path);
+
+    // Simulate crash right after writing the finished body record, before writing summary or removing live.
+    job.state = "finished".into();
+    job.result = finished_template.result.clone();
+    let finished_bytes = serde_json::to_vec(&job).unwrap();
+    super::record::atomic_write(&body_path, &finished_bytes).unwrap();
+
+    let view = state
+        .session_jobs(&task.room_id)
+        .into_iter()
+        .find(|j| j.job_id == job.job_id)
+        .expect("finished job must remain visible in session_jobs after body-only crash");
+    assert_eq!(view.state, "finished");
+    assert!(view.result.is_some());
+    assert_eq!(view.read_error, None);
+    assert!(!live_path.exists(), "stale live index must be removed");
+    assert!(summary_path.is_file() && body_path.is_file());
+    assert!(state
+        .live_session_jobs(&task.room_id)
+        .iter()
+        .all(|j| j.job_id != job.job_id));
+}
+
+#[tokio::test]
+async fn row2616_crash_between_live_update_summary_and_live_index_keeps_job_live() {
+    let ((state, _run, task, _workspace), finished_template) = completed().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+    let mut job = finished_template.clone();
+    job.job_id = format!("job-c0{:030x}", 3);
+    job.state = "queued".into();
+    job.result = None;
+    job.exec_id = None;
+    job.started_at_ms = finished_template.started_at_ms + 30;
+    driver.save(&job).unwrap();
+
+    let (_body_path, _summary_path, live_path, _recent_path) =
+        job_index_paths(&state, &task.room_id, &task.agent_id, &job.job_id);
+    let stale_live_bytes = std::fs::read(&live_path).unwrap();
+
+    // Transition queued -> running (live -> live), then simulate crash before updating jobs/live/.
+    job.state = "running".into();
+    job.exec_id = Some("exec-crash-3".into());
+    driver.save(&job).unwrap();
+    std::fs::write(&live_path, &stale_live_bytes).unwrap();
+
+    // 1) Restart recovery (ensure_live) refreshes stale live_path.
+    super::summary::ensure_live(&state, &job);
+    let live_after_ensure = state
+        .live_session_jobs(&task.room_id)
+        .into_iter()
+        .find(|j| j.job_id == job.job_id)
+        .expect("ensure_live must refresh stale live_path so running job stays listed");
+    assert_eq!(live_after_ensure.state, "running");
+    assert_eq!(live_after_ensure.read_error, None);
+
+    // 2) Direct read_live / live_agent_jobs without ensure_live also refreshes stale live_path.
+    std::fs::write(&live_path, &stale_live_bytes).unwrap();
+    let live_direct = state
+        .live_session_jobs(&task.room_id)
+        .into_iter()
+        .find(|j| j.job_id == job.job_id)
+        .expect("read_live must reconcile stale live_path so running job never drops out");
+    assert_eq!(live_direct.state, "running");
+    assert_eq!(live_direct.read_error, None);
+
+    std::fs::write(&live_path, &stale_live_bytes).unwrap();
+    let live_agent = super::summary::read_live_for_agent(&state, &task.room_id, &task.agent_id)
+        .into_iter()
+        .find(|s| s.view.job_id == job.job_id)
+        .expect("read_live_for_agent must reconcile stale live_path");
+    assert_eq!(live_agent.view.state, "running");
+    assert_eq!(live_agent.view.read_error, None);
+}
+
+#[tokio::test]
+async fn row2616_crash_between_live_body_and_summary_reconciles_from_truth_record() {
+    let ((state, _run, task, _workspace), finished_template) = completed().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+    let mut job = finished_template.clone();
+    job.job_id = format!("job-c0{:030x}", 4);
+    job.state = "queued".into();
+    job.result = None;
+    job.exec_id = None;
+    job.started_at_ms = finished_template.started_at_ms + 40;
+    driver.save(&job).unwrap();
+
+    let (body_path, _summary_path, _live_path, _recent_path) =
+        job_index_paths(&state, &task.room_id, &task.agent_id, &job.job_id);
+
+    // Simulate crash right after writing updated running body, before writing summary or live index.
+    job.state = "running".into();
+    job.exec_id = Some("exec-crash-4".into());
+    let updated_bytes = serde_json::to_vec(&job).unwrap();
+    super::record::atomic_write(&body_path, &updated_bytes).unwrap();
+
+    let live = state
+        .live_session_jobs(&task.room_id)
+        .into_iter()
+        .find(|j| j.job_id == job.job_id)
+        .expect("running job must stay live after crash between body and summary write");
+    assert_eq!(live.state, "running");
+    assert_eq!(live.read_error, None);
+
+    let view = state
+        .session_jobs(&task.room_id)
+        .into_iter()
+        .find(|j| j.job_id == job.job_id)
+        .expect("running job must stay visible in session_jobs");
+    assert_eq!(view.state, "running");
+    assert_eq!(view.read_error, None);
+}

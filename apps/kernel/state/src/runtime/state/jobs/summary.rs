@@ -192,7 +192,6 @@ pub fn save(state: &KernelRuntimeState, record: &Record, bytes: u64) -> Result<(
         super::record::atomic_write(&live_path, &encoded)?;
         remove_recent_finished(state, &record.room_id, &record.job_id);
     } else {
-        remove_if_present(&live_path)?;
         record_recent_finished(
             state,
             &record.room_id,
@@ -202,32 +201,93 @@ pub fn save(state: &KernelRuntimeState, record: &Record, bytes: u64) -> Result<(
                 started_at_ms: record.started_at_ms,
             },
         );
+        remove_if_present(&live_path)?;
     }
     Ok(())
 }
 
-/// Ensures a live recovered job is present in the separated `jobs/live/` directory without
-/// rewriting its body record.
+fn header_matches_body(path: &Path, id: &str, agent: &str, bytes: u64, modified: &str) -> bool {
+    read_header(path).is_some_and(|summary| {
+        summary.view.job_id == id
+            && summary.view.agent_id == agent
+            && summary.record_bytes == bytes
+            && summary.record_modified_ns == modified
+    })
+}
+
+/// Reconciles `jobs/live/` (and canonical `jobs/summaries/` if stale) from the truth `record`
+/// without rewriting its body file: a finished record removes any stale `jobs/live/` index entry,
+/// and a live record writes or refreshes `jobs/live/` whenever missing or older than the record.
 pub fn ensure_live(state: &KernelRuntimeState, record: &Record) {
-    if record.result.is_some() || record.state == "finished" {
-        return;
-    }
+    let summary_path = directory(state, &record.room_id)
+        .join(&record.agent_id)
+        .join(format!("{}.json", record.job_id));
     let live_path = live_directory(state, &record.room_id)
         .join(&record.agent_id)
         .join(format!("{}.json", record.job_id));
-    if live_path.is_file() {
+    let body = path_for_body(state, &record.job_id);
+    let body_meta = std::fs::metadata(&body)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .and_then(|meta| Some((meta.len(), modified_ns(&meta).ok()?)));
+
+    if record.result.is_some() || record.state == "finished" {
+        if let Some((bytes, modified)) = body_meta {
+            if !header_matches_body(
+                &summary_path,
+                &record.job_id,
+                &record.agent_id,
+                bytes,
+                &modified,
+            ) {
+                let summary = Summary::new(record, bytes, modified);
+                if let Ok(encoded) = serde_json::to_vec(&summary) {
+                    let _ = super::record::atomic_write(&summary_path, &encoded);
+                }
+            }
+        }
+        record_recent_finished(
+            state,
+            &record.room_id,
+            RecentFinishedEntry {
+                agent_id: record.agent_id.clone(),
+                job_id: record.job_id.clone(),
+                started_at_ms: record.started_at_ms,
+            },
+        );
+        let _ = remove_if_present(&live_path);
         return;
     }
-    let body = path_for_body(state, &record.job_id);
-    let Ok(metadata) = std::fs::metadata(&body) else {
+
+    let Some((bytes, modified)) = body_meta else {
         return;
     };
-    let Ok(modified) = modified_ns(&metadata) else {
+    let summary_fresh = header_matches_body(
+        &summary_path,
+        &record.job_id,
+        &record.agent_id,
+        bytes,
+        &modified,
+    );
+    let live_fresh = header_matches_body(
+        &live_path,
+        &record.job_id,
+        &record.agent_id,
+        bytes,
+        &modified,
+    );
+    if summary_fresh && live_fresh {
         return;
-    };
-    let summary = Summary::new(record, metadata.len(), modified);
+    }
+    let summary = Summary::new(record, bytes, modified);
     if let Ok(encoded) = serde_json::to_vec(&summary) {
-        let _ = super::record::atomic_write(&live_path, &encoded);
+        if !summary_fresh {
+            let _ = super::record::atomic_write(&summary_path, &encoded);
+        }
+        if !live_fresh {
+            let _ = super::record::atomic_write(&live_path, &encoded);
+        }
+        remove_recent_finished(state, &record.room_id, &record.job_id);
     }
 }
 
@@ -372,9 +432,136 @@ fn read_agent_dir(state: &KernelRuntimeState, root: PathBuf, agent: &str) -> Vec
         .collect()
 }
 
+fn reconcile_live_index_entry(
+    state: &KernelRuntimeState,
+    room: &str,
+    live_path: &Path,
+    id: &str,
+    agent: &str,
+) -> Summary {
+    let summary = load_summary_file(state, live_path, id, agent);
+    if summary.view.read_error.is_none() && summary.is_live() {
+        return summary;
+    }
+
+    // `jobs/live/` is only an index; when stale or out of sync after a mid-write stop, reconcile
+    // first from canonical `jobs/summaries/` and then from the truth record `jobs/<id>.json`.
+    let summary_path = directory(state, room)
+        .join(agent)
+        .join(format!("{id}.json"));
+    let canonical = load_summary_file(state, &summary_path, id, agent);
+    if canonical.view.read_error.is_none() {
+        if canonical.is_live() {
+            if let Ok(encoded) = serde_json::to_vec(&canonical) {
+                let _ = super::record::atomic_write(live_path, &encoded);
+            }
+            remove_recent_finished(state, room, id);
+        } else {
+            record_recent_finished(
+                state,
+                room,
+                RecentFinishedEntry {
+                    agent_id: agent.to_owned(),
+                    job_id: id.to_owned(),
+                    started_at_ms: canonical.view.started_at_ms,
+                },
+            );
+            let _ = remove_if_present(live_path);
+        }
+        return canonical;
+    }
+
+    let body = path_for_body(state, id);
+    let Ok(metadata) = std::fs::metadata(&body) else {
+        return summary;
+    };
+    if !metadata.is_file() {
+        return summary;
+    }
+    let Ok(modified) = modified_ns(&metadata) else {
+        return summary;
+    };
+    let Ok(bytes) = std::fs::read(&body) else {
+        return summary;
+    };
+    let Ok(record) = serde_json::from_slice::<Record>(&bytes) else {
+        return summary;
+    };
+    if record.job_id != id || record.room_id != room || record.agent_id != agent {
+        return summary;
+    }
+    let rebuilt = Summary::new(&record, metadata.len(), modified);
+    if let Ok(encoded) = serde_json::to_vec(&rebuilt) {
+        let _ = super::record::atomic_write(&summary_path, &encoded);
+        if rebuilt.is_live() {
+            let _ = super::record::atomic_write(live_path, &encoded);
+            remove_recent_finished(state, room, id);
+        } else {
+            record_recent_finished(
+                state,
+                room,
+                RecentFinishedEntry {
+                    agent_id: record.agent_id.clone(),
+                    job_id: record.job_id.clone(),
+                    started_at_ms: record.started_at_ms,
+                },
+            );
+            let _ = remove_if_present(live_path);
+        }
+    }
+    rebuilt
+}
+
+fn read_live_dir_tree(state: &KernelRuntimeState, room: &str) -> Vec<Summary> {
+    let Ok(entries) = std::fs::read_dir(live_directory(state, room)) else {
+        return vec![];
+    };
+    entries
+        .filter_map(Result::ok)
+        .flat_map(|agent| {
+            std::fs::read_dir(agent.path())
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+        })
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .map(|entry| {
+            let path = entry.path();
+            let id = path
+                .file_stem()
+                .and_then(|id| id.to_str())
+                .unwrap_or_default();
+            let agent = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|id| id.to_str())
+                .unwrap_or_default();
+            reconcile_live_index_entry(state, room, &path, id, agent)
+        })
+        .collect()
+}
+
+fn read_live_agent_dir(state: &KernelRuntimeState, room: &str, agent: &str) -> Vec<Summary> {
+    let Ok(entries) = std::fs::read_dir(live_directory(state, room).join(agent)) else {
+        return vec![];
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .map(|entry| {
+            let path = entry.path();
+            let id = path
+                .file_stem()
+                .and_then(|id| id.to_str())
+                .unwrap_or_default();
+            reconcile_live_index_entry(state, room, &path, id, agent)
+        })
+        .collect()
+}
+
 /// Reads only live (queued/starting/running) job headers for `room`, never touching finished jobs.
 pub fn read_live(state: &KernelRuntimeState, room: &str) -> Vec<Summary> {
-    read_dir_tree(state, live_directory(state, room))
+    read_live_dir_tree(state, room)
         .into_iter()
         .filter(Summary::is_live)
         .collect()
@@ -382,7 +569,7 @@ pub fn read_live(state: &KernelRuntimeState, room: &str) -> Vec<Summary> {
 
 /// Reads only live job headers of one `agent` in `room`, never touching finished jobs.
 pub fn read_live_for_agent(state: &KernelRuntimeState, room: &str, agent: &str) -> Vec<Summary> {
-    read_agent_dir(state, live_directory(state, room), agent)
+    read_live_agent_dir(state, room, agent)
         .into_iter()
         .filter(Summary::is_live)
         .collect()
@@ -396,7 +583,7 @@ pub fn read_for_agent(state: &KernelRuntimeState, room: &str, agent: &str) -> Ve
 /// Reads all live jobs plus the bounded recent-finished window for Room snapshots and state views
 /// without scanning historical finished job files on disk.
 pub fn read_session_view(state: &KernelRuntimeState, room: &str) -> Vec<Summary> {
-    let mut rows = read_dir_tree(state, live_directory(state, room));
+    let mut rows = read_live_dir_tree(state, room);
     let mut seen: std::collections::HashSet<String> =
         rows.iter().map(|s| s.view.job_id.clone()).collect();
     let base = directory(state, room);
