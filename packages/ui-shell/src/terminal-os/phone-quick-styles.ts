@@ -4,20 +4,18 @@ export const phoneQuickStyles = `
 @media (max-width: 700px) {
   /* The Dock already represents the Desk. Windows hide it, leaving the edge below the prompt free. */
   .terminal-os .phone-home-edge { display: none; }
-  .terminal-os[data-phone-status-bar="true"] > .shell[data-phone-window="true"] > .prompt-bar:not([data-phone-typing="true"]),
-  .terminal-os > .phone-status-bar + .shell[data-phone-window="true"] > .prompt-bar:not([data-phone-typing="true"]) {
+  .terminal-os[data-phone-status-bar="true"] > .shell[data-phone-window="true"] > .prompt-bar:not([data-phone-typing="true"]):not([data-phone-folded="true"]),
+  .terminal-os > .phone-status-bar + .shell[data-phone-window="true"] > .prompt-bar:not([data-phone-typing="true"]):not([data-phone-folded="true"]),
+  .terminal-os[data-phone-status-bar="true"] > .shell[data-phone-window="true"] > .prompt-bar[data-phone-folded-voice="true"]:not([data-phone-typing="true"]),
+  .terminal-os > .phone-status-bar + .shell[data-phone-window="true"] > .prompt-bar[data-phone-folded-voice="true"]:not([data-phone-typing="true"]) {
     transform: translate3d(0, calc(-1 * (calc(18 * var(--px)) + env(safe-area-inset-bottom))), 0);
   }
-  /* With the phone home edge present, keep the folded handle strictly above it and reserve room for both so page content stays clear while the bottom edge belongs to Home. */
-  .terminal-os[data-phone-status-bar="true"] > .shell[data-phone-window="true"] > .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"]):not([data-phone-typing="true"]),
-  .terminal-os > .phone-status-bar + .shell[data-phone-window="true"] > .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"]):not([data-phone-typing="true"]) {
-    transform: translate3d(0, calc(-1 * (calc(18 * var(--px)) + env(safe-area-inset-bottom))), 0);
-    height: calc(var(--px) * 20);
-    padding-bottom: 0;
+  /* When the prompt folds to its handle, share one bottom strip with Home: pull-up goes Home and tap unfolds, drawing only the handle bar in the middle. */
+  .terminal-os[data-phone-window="true"]:not([data-phone-overlay="true"]) > .phone-home-edge[data-phone-folded-handle="true"]:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
+    height: calc(var(--px) * 20 + env(safe-area-inset-bottom));
   }
-  .terminal-os[data-phone-status-bar="true"] > .shell > .desktop[data-phone-folded-handle="true"] > .window-layer,
-  .terminal-os > .phone-status-bar + .shell > .desktop[data-phone-folded-handle="true"] > .window-layer {
-    --phone-prompt-reserve: calc(var(--px) * 38 + env(safe-area-inset-bottom));
+  .terminal-os[data-phone-window="true"]:not([data-phone-overlay="true"]) > .phone-home-edge[data-phone-folded-handle="true"]::after {
+    display: none;
   }
   .terminal-os:is([data-phone-window="true"], [data-phone-overlay="true"]) > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
     display: grid; place-items: center; position: fixed; inset: auto 0 0; height: calc(calc(16 * var(--px)) + env(safe-area-inset-bottom)); z-index: var(--z-raised);

@@ -232,7 +232,7 @@ test("row 1808: clicking Show prompt unfolds synchronously and focuses the promp
   assert.equal(shell.doc.activeElement, area, "focus stays in the prompt textarea after rAF")
 })
 
-test("row 1810 + row 2535: with phone home edge and folded handle both present, one tap unfolds the handle without going Home and pull-up belongs to Home", async t => {
+test("row 1810 + row 2535: phone home edge and folded handle share one 20px strip where tap (with 5px tremble) unfolds without going Home and pull (including slow slanted pull) goes Home without unfolding", async t => {
   const shell = await mount(t, {
     compact: true,
     url: "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1",
@@ -243,65 +243,86 @@ test("row 1810 + row 2535: with phone home edge and folded handle both present, 
   await appears(() => shell.doc.querySelector(".phone-status-bar"), "the phone status bar mounts")
   const edge = shell.doc.querySelector<HTMLElement>(".phone-home-edge")!
   assert.ok(edge, ".phone-home-edge is mounted alongside the folded handle")
-  edge.getBoundingClientRect = () => ({ top: 828, bottom: 844, left: 0, right: 390, width: 390, height: 16, x: 0, y: 828, toJSON() {} })
+  edge.getBoundingClientRect = () => ({ top: 824, bottom: 844, left: 0, right: 390, width: 390, height: 20, x: 0, y: 824, toJSON() {} })
 
   const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
   const shellEl = shell.doc.querySelector<HTMLElement>(".shell")!
   const desktop = shell.doc.querySelector<HTMLElement>(".shell > .desktop")!
   const area = input(shell)
   const ViewEvent = shell.doc.defaultView!.Event
-  const touch = (el: Element, type: string, clientX: number, clientY: number) => {
+  const touch = (el: Element, type: string, clientX: number, clientY: number, timeStamp = 100) => {
     const event = new ViewEvent(type, { bubbles: true, cancelable: true })
-    const changedTouches = [{ clientX, clientY, identifier: 1 }]
+    const changedTouches = [{ clientX, clientY, identifier: 1, target: el }]
+    Object.defineProperty(event, "timeStamp", { configurable: true, value: timeStamp })
     Object.assign(event, { touches: type === "touchend" || type === "touchcancel" ? [] : changedTouches, changedTouches })
     el.dispatchEvent(event)
   }
+  const foldPrompt = async () => {
+    await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
+    await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='hide-prompt']")!.click() })
+    assert.equal(bar.getAttribute("data-phone-folded"), "true")
+    assert.equal(desktop.getAttribute("data-phone-folded-handle"), "true")
+    assert.equal(edge.getAttribute("data-phone-folded-handle"), "true")
+  }
 
-  // Fold via + -> Hide prompt
-  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
-  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='hide-prompt']")!.click() })
-  assert.equal(bar.getAttribute("data-phone-folded"), "true")
+  // 1. Fold via + -> Hide prompt: marks .desktop and .phone-home-edge without mutating .shell.
+  await foldPrompt()
   assert.equal(bar.getAttribute("data-phone-folded-voice"), null)
   assert.equal(shellEl.getAttribute("data-phone-window"), "true")
   assert.equal(shellEl.getAttribute("data-phone-prompt-folded"), null, "folding must not mutate data-phone-prompt-folded on .shell")
-  assert.equal(desktop.getAttribute("data-phone-folded-handle"), "true", "folded handle marks .desktop synchronously so --phone-prompt-reserve drops cleanly")
+  const showBtn = () => shell.doc.querySelector<HTMLButtonElement>("[data-action='show-prompt']")!
+  assert.equal(showBtn().getAttribute("aria-label"), "Show prompt")
 
-  const showBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='show-prompt']")!
-  assert.equal(showBtn.getAttribute("aria-label"), "Show prompt")
-
-  // Upward pull starting on the folded handle must NOT unfold it (pull belongs strictly to Home).
+  // 2. Tap with 5px trembling (dx=3, dy=-4, hypot=5 <= 8) on the handle unfolds without going Home.
   await act(async () => {
-    touch(showBtn, "touchstart", 195, 816)
-    touch(showBtn, "touchmove", 195, 780)
-    touch(showBtn, "touchend", 195, 780)
+    const handle = showBtn()
+    touch(handle, "touchstart", 195, 834, 100)
+    touch(handle, "touchmove", 198, 830, 140)
+    touch(handle, "touchend", 197, 831, 180)
   })
-  assert.equal(bar.getAttribute("data-phone-folded"), "true", "pull-up on the folded handle must not unfold it")
-  assert.equal(shellEl.getAttribute("data-phone-window"), "true", "pull-up on the folded handle keeps the window open")
+  assert.equal(bar.getAttribute("data-phone-folded"), "false", "tap with 5px trembling unfolds immediately")
+  assert.equal(desktop.getAttribute("data-phone-folded-handle"), null, "unfolding clears .desktop marker")
+  assert.equal(edge.getAttribute("data-phone-folded-handle"), null, "unfolding clears .phone-home-edge marker")
+  assert.equal(shellEl.getAttribute("data-phone-window"), "true", "tap with 5px trembling does not go Home")
+  assert.equal(shell.doc.activeElement, area, "tap unfolds and focuses the prompt textarea")
 
-  // One tap on the folded handle unfolds immediately, focuses the prompt, and does NOT go Home.
+  // 3. Re-fold; small sideways drag (> 8px, not an upward Home pull) neither unfolds nor goes Home.
+  await foldPrompt()
   await act(async () => {
-    touch(showBtn, "touchstart", 195, 816)
-    touch(showBtn, "touchend", 195, 816)
+    const handle = showBtn()
+    touch(handle, "touchstart", 195, 834, 200)
+    touch(handle, "touchmove", 215, 832, 260)
+    touch(handle, "touchend", 215, 832, 300)
   })
-  assert.equal(bar.getAttribute("data-phone-folded"), "false", "one tap on the folded handle unfolds immediately")
-  assert.equal(desktop.getAttribute("data-phone-folded-handle"), null, "unfolding clears data-phone-folded-handle on .desktop")
-  assert.equal(shellEl.getAttribute("data-phone-window"), "true", "tapping the folded handle does not trigger Home")
-  assert.equal(shell.doc.activeElement, area, "tapping the handle unfolds and focuses the prompt textarea")
+  assert.equal(bar.getAttribute("data-phone-folded"), "true", "movement over 8px must not unfold")
+  assert.equal(shellEl.getAttribute("data-phone-window"), "true", "sideways drag must not go Home")
 
-  // Re-fold, then pull up from .phone-home-edge: Home wins and returns to Desk without unfolding the prompt.
-  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
-  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='hide-prompt']")!.click() })
+  // 4. Slow, slightly slanted pull-up starting on the handle goes Home and leaves prompt folded.
+  await act(async () => {
+    const handle = showBtn()
+    touch(handle, "touchstart", 195, 834, 100)
+    touch(handle, "touchmove", 202, 818, 350)
+    touch(handle, "touchmove", 210, 795, 650)
+    touch(handle, "touchmove", 217, 770, 950)
+    touch(handle, "touchend", 217, 770, 1000)
+  })
+  assert.equal(shellEl.getAttribute("data-phone-window"), null, "slow, slightly slanted pull-up from the shared strip goes Home")
+  assert.equal(bar.getAttribute("data-phone-folded"), "true", "pull-up to Home must not unfold the prompt")
+
+  // 5. Reopen window: straight pull-up from .phone-home-edge also goes Home without unfolding.
+  await shell.openRoom()
+  assert.equal(shellEl.getAttribute("data-phone-window"), "true")
   assert.equal(bar.getAttribute("data-phone-folded"), "true")
   await act(async () => {
-    touch(edge, "touchstart", 195, 838)
-    touch(edge, "touchend", 195, 680)
+    touch(edge, "touchstart", 120, 836, 100)
+    touch(edge, "touchend", 120, 680, 220)
   })
-  assert.equal(shellEl.getAttribute("data-phone-window"), null, "pull-up on .phone-home-edge returns to Desk")
-  assert.equal(bar.getAttribute("data-phone-folded"), "true", "pull-up on .phone-home-edge leaves the prompt folded")
+  assert.equal(shellEl.getAttribute("data-phone-window"), null, "pull-up from .phone-home-edge returns to Desk")
+  assert.equal(bar.getAttribute("data-phone-folded"), "true", "pull-up from .phone-home-edge leaves prompt folded")
 })
 
-test("row 1810 + row 2535: phonePromptStyles and phoneQuickStyles separate the folded handle from .phone-home-edge without upward page overlap", () => {
-  // Without .phone-home-edge: .window-layer reserve drops to 20px + safe-area-inset-bottom across Browser and all other windows.
+test("row 1810 + row 2535: phonePromptStyles and phoneQuickStyles share one 20px bottom strip with zero upward page overlap", () => {
+  // Normal folded (no live voice): .window-layer reserve is 20px + safe-area-inset-bottom across Browser and all windows (with or without .phone-home-edge).
   assert.match(
     phonePromptStyles,
     /\.shell\s*>\s*\.desktop\[data-phone-folded-handle="true"\]\s*>\s*\.window-layer\s*\{\s*--phone-prompt-reserve:\s*calc\(var\(--px\)\s*\*\s*20\s*\+\s*env\(safe-area-inset-bottom\)\);/,
@@ -313,22 +334,32 @@ test("row 1810 + row 2535: phonePromptStyles and phoneQuickStyles separate the f
     /\.shell\[data-phone-window="true"\]\s*>\s*\.prompt-bar\[data-phone-folded="true"\]:not\(\[data-phone-folded-voice="true"\]\)\s*\{[^}]*transform:\s*none;[^}]*height:\s*calc\(var\(--px\)\s*\*\s*20\s*\+\s*env\(safe-area-inset-bottom\)\);[^}]*pointer-events:\s*none;/,
     "folded open-window prompt bar must sit flush at bottom:0 at 20px height with pointer-events:none",
   )
-  // With .phone-home-edge present ([data-phone-status-bar="true"] / .phone-status-bar + .shell), phoneQuickStyles lifts the folded handle strictly above the 16px home edge (bottom: 18..38px) and reserves 38px so page content stays clear while Home keeps the full bottom edge.
+  // With .phone-home-edge present, phoneQuickStyles lifts only unfolded or folded-voice prompt bars (never the folded handle), shares the 20px bottom strip, and hides the duplicate home line so only the handle bar draws in the middle.
   assert.match(
     phoneQuickStyles,
-    /\.terminal-os\[data-phone-status-bar="true"\]\s*>\s*\.shell\[data-phone-window="true"\]\s*>\s*\.prompt-bar\[data-phone-folded="true"\]:not\(\[data-phone-folded-voice="true"\]\):not\(\[data-phone-typing="true"\]\)[^}]*transform:\s*translate3d\(0,\s*calc\(-1\s*\*\s*\(calc\(18\s*\*\s*var\(--px\)\)\s*\+\s*env\(safe-area-inset-bottom\)\)\),\s*0\);[^}]*height:\s*calc\(var\(--px\)\s*\*\s*20\);[^}]*padding-bottom:\s*0;/,
-    "phoneQuickStyles must lift the folded handle strictly above .phone-home-edge without double-counting safe-area-inset-bottom",
+    /\.terminal-os\[data-phone-status-bar="true"\]\s*>\s*\.shell\[data-phone-window="true"\]\s*>\s*\.prompt-bar:not\(\[data-phone-typing="true"\]\):not\(\[data-phone-folded="true"\]\)/,
+    "phoneQuickStyles must not lift the normal folded handle above .phone-home-edge",
   )
   assert.match(
     phoneQuickStyles,
-    /\.terminal-os\[data-phone-status-bar="true"\]\s*>\s*\.shell\s*>\s*\.desktop\[data-phone-folded-handle="true"\]\s*>\s*\.window-layer[^}]*--phone-prompt-reserve:\s*calc\(var\(--px\)\s*\*\s*38\s*\+\s*env\(safe-area-inset-bottom\)\);/,
-    "phoneQuickStyles must reserve 38px + safe-area-inset-bottom when both .phone-home-edge and folded handle are present",
+    /\.terminal-os\[data-phone-window="true"\]:not\(\[data-phone-overlay="true"\]\)\s*>\s*\.phone-home-edge\[data-phone-folded-handle="true"\]:not\(\[data-field-focused="true"\]\):not\(\[data-phone-typing="true"\]\)\s*\{\s*height:\s*calc\(var\(--px\)\s*\*\s*20\s*\+\s*env\(safe-area-inset-bottom\)\);/,
+    "phoneQuickStyles must match .phone-home-edge to the shared 20px bottom strip when folded",
   )
-  // Intentional bottom-edge grabber exception: hit box stays strictly 96x20px centered with touch-action: manipulation (tap-only, no upward reach over page content).
+  assert.match(
+    phoneQuickStyles,
+    /\.terminal-os\[data-phone-window="true"\]:not\(\[data-phone-overlay="true"\]\)\s*>\s*\.phone-home-edge\[data-phone-folded-handle="true"\]::after\s*\{\s*display:\s*none;/,
+    "phoneQuickStyles must hide the duplicate home line while the folded handle bar is drawn in the middle",
+  )
+  assert.doesNotMatch(
+    phoneQuickStyles,
+    /--phone-prompt-reserve:\s*calc\(var\(--px\)\s*\*\s*38/,
+    "single shared strip must not reserve 38px",
+  )
+  // Intentional bottom-edge grabber exception: hit box stays strictly 96x20px centered with touch-action: none (no upward reach over page content; shares bottom strip with Home).
   assert.match(
     phonePromptStyles,
-    /\.prompt-bar\[data-phone-folded="true"\]:not\(\[data-phone-folded-voice="true"\]\)\s*>\s*\.phone-show-prompt\s*\{[^}]*pointer-events:\s*auto;[^}]*width:\s*calc\(var\(--px\)\s*\*\s*96\);[^}]*height:\s*calc\(var\(--px\)\s*\*\s*20\);[^}]*min-height:\s*0;[^}]*touch-action:\s*manipulation;/,
-    "folded handle hit box must stay strictly 96x20px tap-only with touch-action:manipulation",
+    /\.prompt-bar\[data-phone-folded="true"\]:not\(\[data-phone-folded-voice="true"\]\)\s*>\s*\.phone-show-prompt\s*\{[^}]*pointer-events:\s*auto;[^}]*width:\s*calc\(var\(--px\)\s*\*\s*96\);[^}]*height:\s*calc\(var\(--px\)\s*\*\s*20\);[^}]*min-height:\s*0;[^}]*touch-action:\s*none;/,
+    "folded handle hit box must stay strictly 96x20px with touch-action:none",
   )
   // Centered 40x4 visual grabber bar inside ::before using design tokens only (no raw px/color literals).
   assert.match(

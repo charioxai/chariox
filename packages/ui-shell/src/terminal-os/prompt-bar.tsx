@@ -2162,14 +2162,82 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const phoneFoldedVoice = phoneFolded && Boolean(voiceConversationState)
   const phoneFoldedHandle = phoneFolded && !phoneFoldedVoice
   const unfoldPhonePrompt = () => { flushSync(() => phone.fold(false)); input.current?.focus() }
-  // One tap unfolds the folded handle; pull-up from the bottom edge belongs strictly to Home (.phone-home-edge).
-  useFastTouchTap(phone.bar, phoneFolded, "button.phone-show-prompt", undefined, markPressed)
+  // Live-voice folded pill keeps fast tap; the 20px folded handle uses an 8px tap threshold
+  // (shared with .phone-home-edge when the phone home edge is active, or handled directly here otherwise).
+  useFastTouchTap(phone.bar, phoneFoldedVoice, "button.phone-show-prompt", undefined, markPressed)
+  useEffect(() => {
+    const bar = phone.bar.current
+    if (!bar || !phoneFoldedHandle) return
+    const TAP_MAX_PX = 8
+    let active: { readonly id: number; readonly x: number; readonly y: number; readonly target: HTMLElement; maxMove: number } | null = null
+    const clear = () => {
+      if (active) delete active.target.dataset.pressed
+      active = null
+    }
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1) return clear()
+      const touch = event.touches[0]
+      const target = (event.target as Element | null)?.closest<HTMLElement>("button.phone-show-prompt")
+      if (!touch || !target || !bar.contains(target)) return clear()
+      // When the phone home edge owns the open-window bottom strip, useEdgeSwipe is the sole touch arbiter.
+      const shell = bar.closest<HTMLElement>(".shell")
+      const host = shell?.parentElement
+      const homeEdge = host?.querySelector<HTMLElement>(":scope > .phone-home-edge")
+      if (
+        homeEdge
+        && host?.dataset.phoneWindow === "true"
+        && host?.dataset.phoneOverlay !== "true"
+        && homeEdge.dataset.phoneFoldedHandle === "true"
+        && homeEdge.dataset.fieldFocused !== "true"
+        && homeEdge.dataset.phoneTyping !== "true"
+      ) return clear()
+      active = { id: touch.identifier, x: touch.clientX, y: touch.clientY, target, maxMove: 0 }
+      target.dataset.pressed = "true"
+    }
+    const onTouchMove = (event: TouchEvent) => {
+      if (!active) return
+      const touch = Array.from(event.touches).find(item => item.identifier === active!.id)
+      if (!touch) return clear()
+      active.maxMove = Math.max(active.maxMove, Math.hypot(touch.clientX - active.x, touch.clientY - active.y))
+      if (active.maxMove > TAP_MAX_PX) clear()
+    }
+    const onTouchEnd = (event: TouchEvent) => {
+      const origin = active
+      if (!origin) return
+      const touch = Array.from(event.changedTouches).find(item => item.identifier === origin.id)
+      clear()
+      if (!touch || event.touches.length !== 0) return
+      const finalMove = Math.max(origin.maxMove, Math.hypot(touch.clientX - origin.x, touch.clientY - origin.y))
+      if (finalMove <= TAP_MAX_PX) {
+        if (event.cancelable) event.preventDefault()
+        origin.target.click()
+      }
+    }
+    bar.addEventListener("touchstart", onTouchStart, { passive: true })
+    bar.addEventListener("touchmove", onTouchMove, { passive: true })
+    bar.addEventListener("touchend", onTouchEnd, { passive: false })
+    bar.addEventListener("touchcancel", clear)
+    return () => {
+      clear()
+      bar.removeEventListener("touchstart", onTouchStart)
+      bar.removeEventListener("touchmove", onTouchMove)
+      bar.removeEventListener("touchend", onTouchEnd)
+      bar.removeEventListener("touchcancel", clear)
+    }
+  }, [phone.bar, phoneFoldedHandle])
   useLayoutEffect(() => {
-    const desktop = phone.bar.current?.closest<HTMLElement>(".shell")?.querySelector<HTMLElement>(":scope > .desktop")
-    if (!desktop) return
-    if (phoneFoldedHandle) desktop.dataset.phoneFoldedHandle = "true"
-    else delete desktop.dataset.phoneFoldedHandle
-    return () => { delete desktop.dataset.phoneFoldedHandle }
+    const shell = phone.bar.current?.closest<HTMLElement>(".shell")
+    const desktop = shell?.querySelector<HTMLElement>(":scope > .desktop") ?? null
+    const homeEdge = shell?.parentElement?.querySelector<HTMLElement>(":scope > .phone-home-edge") ?? null
+    for (const node of [desktop, homeEdge]) {
+      if (!node) continue
+      if (phoneFoldedHandle) node.dataset.phoneFoldedHandle = "true"
+      else delete node.dataset.phoneFoldedHandle
+    }
+    return () => {
+      if (desktop) delete desktop.dataset.phoneFoldedHandle
+      if (homeEdge) delete homeEdge.dataset.phoneFoldedHandle
+    }
   }, [phone.bar, phoneFoldedHandle])
   return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phoneFolded} data-phone-folded-voice={phoneFoldedVoice ? "true" : undefined} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onTouchStartCapture={event => {

@@ -15,6 +15,7 @@ import type { QuickSettingsSection } from "./settings-window.js"
 import { BatterySavingLeaf } from "./battery-saving.js"
 import { PhoneBattery } from "./phone-battery.js"
 import { useEdgeSwipe } from "./use-edge-swipe.js"
+import { unfoldPromptEvent } from "./use-phone-prompt.js"
 import { isPhoneKeyboardActive, isPhoneKeyboardVisible, subscribePhoneKeyboardActive, subscribePhoneKeyboardVisible } from "../kernel-browser/phone-keyboard-sink.js"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { registeredMobile, usePhoneStatus } from "./data/use-phone-status.js"
@@ -99,6 +100,13 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
       dock: shell.querySelector<HTMLElement>(":scope > .dock"),
       prompt: shell.querySelector<HTMLElement>(":scope > .prompt-bar:not([data-phone-typing='true'])"),
     }
+  }, () => {
+    if (locked) return
+    const host = bar.current?.parentElement
+    if (host?.dataset.phoneOverlay === "true") return
+    const promptBar = host?.querySelector<HTMLElement>(':scope > .shell > .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"])')
+    if (!promptBar) return
+    promptBar.dispatchEvent(new (promptBar.ownerDocument.defaultView ?? window).Event(unfoldPromptEvent))
   })
   useEffect(() => {
     if (locked && opened !== null) setOpened(null)
