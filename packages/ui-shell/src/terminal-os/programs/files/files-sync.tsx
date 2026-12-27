@@ -138,6 +138,7 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
           <span className="files-name" title={`${peer.machine} — ${peer.path}`}>{peer.machine}</span>
           <span className="files-sync-peer-path" title={peer.path}>{peer.path}</span>
           <span className={`files-sync-peer-state ${syncToneClass(peer.state)}`}>{stateLabels[peer.state]}</span>
+          {peer.state === "paused" && peer.error ? <span className="files-sync-peer-reason">{peer.error}</span> : null}
         </div>)}
       </div>
       {activeSync.conflicts.length > 0 ? <div className="files-sync-conflicts" data-files-sync-conflicts>

@@ -301,7 +301,7 @@ impl KernelRuntimeState {
                     pending_files: 0,
                     last_synced_ms: None,
                 };
-                match self.folder_syncs.register_sync(record, true) {
+                match self.folder_syncs.register_joined_sync(record) {
                     Ok(summary) => Ok(RelayPeerResponse::FolderSyncPeerJoined {
                         sync_id,
                         machine_name: self.local_folder_sync_machine_name(),
@@ -313,10 +313,10 @@ impl KernelRuntimeState {
             RelayPeerRequest::GetFolderSyncManifest { sync_id } => {
                 if !self
                     .folder_syncs
-                    .is_enrolled_peer(&sync_id, sender_kernel_id)
+                    .accept_peer_request(&sync_id, sender_kernel_id)
                 {
                     return Ok(RelayPeerResponse::FileRefused {
-                        reason: format!("peer is not enrolled in synced folder `{sync_id}`"),
+                        reason: crate::folder_sync::not_enrolled_reason(&sync_id),
                     });
                 }
                 let svc = Arc::clone(&self.folder_syncs);
@@ -339,10 +339,10 @@ impl KernelRuntimeState {
             RelayPeerRequest::FolderSyncNotify { sync_id } => {
                 if !self
                     .folder_syncs
-                    .is_enrolled_peer(&sync_id, sender_kernel_id)
+                    .accept_peer_request(&sync_id, sender_kernel_id)
                 {
                     return Ok(RelayPeerResponse::FileRefused {
-                        reason: format!("peer is not enrolled in synced folder `{sync_id}`"),
+                        reason: crate::folder_sync::not_enrolled_reason(&sync_id),
                     });
                 }
                 Ok(match self.folder_syncs.notify_from_peer(&sync_id) {

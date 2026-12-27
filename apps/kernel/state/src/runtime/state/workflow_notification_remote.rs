@@ -143,6 +143,7 @@ impl KernelRuntimeState {
             .notification_inventory_projection
             .take_appeared_kernels();
         if !connected.is_empty() {
+            self.folder_syncs.links_restored(Some(&connected));
             let _ = self
                 .owned
                 .durable_state_store

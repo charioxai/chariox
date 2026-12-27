@@ -381,6 +381,7 @@ impl KernelRuntimeState {
     /// Followed side: this kernel's relay connection is back, so the kernels it owes outcomes
     /// can be reached again: every owed outcome goes out now, not when its retry falls due.
     pub fn peer_links_restored(&self) {
+        self.folder_syncs.links_restored(None);
         self.peer_outcomes_owed_now
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.spawn_peer_agent_outcome_delivery();
