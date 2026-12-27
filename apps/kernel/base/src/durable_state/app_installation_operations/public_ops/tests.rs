@@ -1234,6 +1234,7 @@ fn row_2425_signed_store_install_approves_directly_without_prompt_while_local_an
     let copy_input = InstallInput {
         source: AcquisitionSource::Library,
         expected_upload_digest: None,
+        owner_turn_consent: None,
         session_id: "session".into(),
         upload_handle: String::new(),
         update: None,

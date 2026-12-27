@@ -269,6 +269,7 @@ fn row_2425_store_install_progress_never_reports_awaiting_approval_for_staged_li
                 upload_handle: format!("upload_{}", "a".repeat(64)),
                 update: None,
                 deployment: None,
+                owner_turn_consent: None,
             },
             &digest,
             budget(),

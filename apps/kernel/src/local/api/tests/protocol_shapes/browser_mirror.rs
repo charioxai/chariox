@@ -54,6 +54,7 @@ fn browser_mirror_protocol_443_shapes_and_hash() {
             resend: None,
             flush: None,
             materialize: None,
+            left: None,
         },
         C::MirrorSubscribe {
             tab_id: "t".into(),
@@ -84,6 +85,7 @@ fn browser_mirror_protocol_443_shapes_and_hash() {
             resend: None,
             flush: None,
             materialize: None,
+            left: None,
         },
         C::MirrorNext {
             subscription_id: "s".into(),
@@ -96,6 +98,7 @@ fn browser_mirror_protocol_443_shapes_and_hash() {
             resend: Some(true),
             flush: None,
             materialize: None,
+            left: None,
         },
         C::MirrorClose {
             subscription_id: "s".into(),
@@ -203,6 +206,7 @@ fn browser_mirror_protocol_443_shapes_and_hash() {
             resend: Some(true),
             flush: None,
             materialize: None,
+            left: None,
         },
     });
     assert!(
@@ -702,4 +706,56 @@ fn browser_mirror2_continued_build_1051_shape_is_pinned() {
         let typed: LocalDaemonResponse = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(typed).unwrap(), wire);
     }
+}
+
+#[test]
+fn browser_mirror2_left_1119_shape_roundtrips() {
+    // Local 1119 (row 2285): `flush: true, left: true` distinguishes Home/lit-lock rest from a dark screen (plain `flush: true`).
+    let away = serde_json::json!({
+        "KernelBrowser": {
+            "command": {
+                "op": "mirror_next",
+                "subscription_id": "s",
+                "generation": 2,
+                "after_sequence": 3,
+                "drift_nodes": [],
+                "wait_ms": 0,
+                "flush": true,
+                "left": true
+            }
+        }
+    });
+    let typed_away: LocalDaemonRequest = serde_json::from_value(away.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&typed_away).unwrap(), away);
+
+    let dark = serde_json::json!({
+        "KernelBrowser": {
+            "command": {
+                "op": "mirror_next",
+                "subscription_id": "s",
+                "generation": 2,
+                "after_sequence": 3,
+                "drift_nodes": [],
+                "wait_ms": 0,
+                "flush": true
+            }
+        }
+    });
+    let typed_dark: LocalDaemonRequest = serde_json::from_value(dark.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&typed_dark).unwrap(), dark);
+
+    let bad = serde_json::json!({
+        "KernelBrowser": {
+            "command": {
+                "op": "mirror_next",
+                "subscription_id": "s",
+                "generation": 2,
+                "after_sequence": 3,
+                "drift_nodes": [],
+                "flush": true,
+                "left": "home"
+            }
+        }
+    });
+    assert!(serde_json::from_value::<LocalDaemonRequest>(bad).is_err());
 }
