@@ -473,6 +473,17 @@ impl KernelRuntimeState {
             .try_begin_operation(slice_ref, operation)
     }
 
+    /// For the operations that first call `finish_pending_slice_backup_restore`.
+    pub fn begin_slice_operation_after_restore_recovery(
+        &self,
+        slice_ref: &str,
+        operation: &'static str,
+    ) -> Result<crate::slice::SliceOperationGuard, DaemonError> {
+        self.owned
+            .slice_store
+            .try_begin_operation_after_restore_recovery(slice_ref, operation)
+    }
+
     pub async fn ensure_slice_private_relay_home_connection(
         &self,
         slice_id: &str,
@@ -1068,6 +1079,39 @@ impl KernelRuntimeState {
             })?;
         self.owned.runtime_projection_changes.record_change();
         Ok(slice)
+    }
+
+    /// Rolls back an earlier restore of this slice that is still pending, as
+    /// the kernel does when it starts. The error names why it still waits.
+    pub fn finish_pending_slice_backup_restore(
+        &self,
+        slice_id: &str,
+        options: &crate::slice::LocalDockerSliceOptions,
+        operation: &'static str,
+    ) -> Result<(), DaemonError> {
+        let Some(transaction) = self
+            .owned
+            .slice_store
+            .list_pending_backup_restores()
+            .into_iter()
+            .find(|transaction| transaction.source_slice_id == slice_id)
+        else {
+            return Ok(());
+        };
+        let pending = crate::slice::roll_back_pending_backup_restore(
+            &self.owned.slice_store,
+            &self.owned.durable_state_store,
+            options,
+            &transaction,
+        );
+        self.owned.runtime_projection_changes.record_change();
+        if let Some(message) = pending? {
+            return Err(DaemonError::LocalTransport { operation, message });
+        }
+        if let Err(error) = self.reconcile_slice_backup_restore_acknowledgements(Some(slice_id)) {
+            tracing::warn!(%error, "restore acknowledgement remains durably pending");
+        }
+        Ok(())
     }
 
     /// Retries owed managed broker acknowledgements for one slice or all.
