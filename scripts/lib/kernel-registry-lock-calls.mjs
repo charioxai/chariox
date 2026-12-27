@@ -31,7 +31,7 @@ export const registryLockCalls = [
   { call: 'hand_over_released', form: 'path', defined: handover, via: 'registry()' },
   { call: 'adopt_released', form: 'path', defined: handover, via: 'start_released(' },
   { call: 'bind_terminal_for_key', form: 'path', defined: processResources, via: 'with_submissions_for_key(' },
-  { call: 'line_started_for_key', form: 'path', defined: processResources, via: 'with_submissions_for_key(' },
+  { call: 'line_started_for_key', form: 'path', defined: processResources, via: 'observation_for_key(' },
   { call: 'line_finished_for_key', form: 'path', defined: processResources, via: 'with_submissions_for_key(' },
   { call: 'release', form: 'method', receiver: 'resources', defined: processResources, via: 'registry()' },
   { call: 'observe', form: 'method', receiver: 'permit', defined: launch, via: 'samples_for_key(' },
