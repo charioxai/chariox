@@ -1407,3 +1407,86 @@ test('row 2517: phone shows all 5 view tabs with zero overflow, CalDAV editor ex
     await context.close();
   }
 });
+
+test('row 1447: Month view selects a tapped day in place for the split agenda, drills into Day on second tap, and shows +N more over 2 events', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = '2030-01-02T10:00:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const at = (iso) => Date.parse(iso);
+  app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Today Coffee',
+    startMs: at('2030-01-02T09:00:00Z'),
+    endMs: at('2030-01-02T10:00:00Z'),
+    timeZone: 'UTC',
+  });
+  for (const [index, title] of ['First', 'Second', 'Third', 'Fourth'].entries()) {
+    const startHour = String(8 + index).padStart(2, '0');
+    const endHour = String(9 + index).padStart(2, '0');
+    app.tools.calendar_create({
+      calendarId: 'local',
+      title,
+      startMs: at(`2030-01-15T${startHour}:00:00Z`),
+      endMs: at(`2030-01-15T${endHour}:00:00Z`),
+      timeZone: 'UTC',
+    });
+  }
+
+  for (const [width, height] of [
+    [1280, 800],
+    [390, 844],
+  ]) {
+    const context = await browser.newContext({
+      timezoneId: 'UTC',
+      locale: 'en-US',
+      viewport: { width, height },
+    });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(3000);
+    await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+    await page.route('https://calendar.test/', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+        body: '<!doctype html><div id="' + source.rootId + '"></div>',
+      }),
+    );
+    await page.goto('https://calendar.test/');
+    await page.addStyleTag({ content: source.style });
+    await page.evaluate(() => {
+      window.chariox = { call: window.invoke };
+    });
+    await page.addScriptTag({ content: source.script });
+    await page.locator('#grid.month').waitFor();
+
+    const jan15 = page.locator('#grid.month .date:not(.outside)', { hasText: /^15/ });
+    const more = jan15.locator('.more');
+    assert.equal(await more.textContent(), '+2 more');
+    if (width > 720) assert.ok(await more.isVisible(), 'desktop Month cell shows +2 more overflow count');
+    else assert.ok(await more.isHidden(), 'phone Month cell keeps compact dot without +N text');
+
+    // First tap selects Jan 15 in place inside Month view and updates the split agenda.
+    await jan15.click();
+    await page.locator('#grid.month .date[aria-pressed="true"]', { hasText: /^15/ }).waitFor();
+    await page.locator('#agenda .event', { hasText: 'Fourth' }).waitFor();
+
+    // Second tap on the already-selected day drills into Day view.
+    await page.locator('#grid.month .date[aria-pressed="true"]', { hasText: /^15/ }).click();
+    await page.locator('#grid.day').waitFor();
+    await page.getByRole('heading', { name: 'Tuesday, Jan 15', exact: true, level: 1 }).waitFor();
+    await context.close();
+  }
+});

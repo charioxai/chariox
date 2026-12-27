@@ -172,3 +172,34 @@ test("Open Calendar passes the chosen day instead of today", async () => {
   assert.equal(opened[1].getMonth(), 2)
   assert.equal(opened[1].getDate(), 5)
 })
+
+test("row 1447: month grid shows event dots on busy timed and multi-day all-day dates and clears stale dots on month change", async () => {
+  let finishNext!: (items: ReturnType<typeof entry>[]) => void
+  show(async start => {
+    if (start <= day(1)) {
+      return [
+        entry("Standup", 14, 9),
+        { id: "trip", title: "Offsite", startMs: Date.UTC(2028, 1, 20), endMs: Date.UTC(2028, 1, 22), allDay: true },
+        entry("March kickoff", 32, 9),
+      ]
+    }
+    return new Promise(resolve => { finishNext = resolve })
+  })
+  const panel = screen.getByRole("dialog")
+  await screen.findByText("March kickoff")
+  const cellButton = (dayNum: string) =>
+    within(panel).getAllByRole("button").find(btn => btn.textContent === dayNum)!
+  for (const busy of ["14", "20", "21"]) {
+    const btn = cellButton(busy)
+    assert.equal(btn.getAttribute("data-has-events"), "true", `Feb ${busy} must be marked as having events`)
+    assert.ok(btn.querySelector(".calendar-day-dot"), `Feb ${busy} must render an event dot`)
+  }
+  for (const free of ["15", "22", "29"]) {
+    const btn = cellButton(free)
+    assert.equal(btn.getAttribute("data-has-events"), null, `Feb ${free} must not show an event dot`)
+    assert.equal(btn.querySelector(".calendar-day-dot"), null)
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Next month" }))
+  assert.equal(panel.querySelectorAll(".calendar-day-dot").length, 0, "dots clear while the next month loads")
+  await act(async () => finishNext([]))
+})
