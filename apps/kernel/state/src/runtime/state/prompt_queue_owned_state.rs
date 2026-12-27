@@ -1548,7 +1548,7 @@ impl KernelRuntimeOwnedState {
             prompt.prompt_origin(),
             Some(sequence),
         );
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             Some(&context.provider_run_id),
             self.other_attachment_ids(session_id, attachment_id),
@@ -1928,7 +1928,8 @@ impl KernelRuntimeOwnedState {
                 (!provider_run_id.is_empty()).then_some(provider_run_id),
                 Some(agent_id),
                 note,
-            ),
+            )
+            .with_notice_reason(crate::history::SessionHistoryNoticeReason::SteerUnconfirmed),
             self.attachment_store
                 .list_session_attachment_ids(session_id),
             Some(turn_prompt_id),
@@ -2152,7 +2153,7 @@ impl KernelRuntimeOwnedState {
             prompt.prompt_origin(),
             Some(sequence),
         );
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             Some(&projected_provider_run_id),
             self.other_attachment_ids(session_id, attachment_id),
@@ -2266,7 +2267,7 @@ impl KernelRuntimeOwnedState {
                         ),
                     })?;
                 self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
-                self.record_notice(
+                self.record_internal_notice(
                     session_id,
                     Some(&projected_provider_run_id),
                     self.other_attachment_ids(session_id, &source_attachment_id),
@@ -2550,7 +2551,7 @@ impl KernelRuntimeOwnedState {
         if !self.room_has_any_queued_prompt(session) {
             self.withdraw_room_vault_unlock_if_unwaited(session_id);
         }
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.other_attachment_ids(session_id, attachment_id),
@@ -2739,7 +2740,7 @@ impl KernelRuntimeOwnedState {
                 ),
             })?;
         self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.other_attachment_ids(session_id, attachment_id),

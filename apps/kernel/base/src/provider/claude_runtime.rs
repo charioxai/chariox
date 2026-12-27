@@ -463,7 +463,7 @@ pub fn drain_claude_events(
             Ok(ClaudeRuntimeMessage::StdoutParseError(error)) => {
                 state.turn_watchdog.record_runtime_message(Instant::now());
                 batch
-                    .notices
+                    .internal_notices
                     .push(format!("Claude stdout parse warning: {error}"));
             }
             Ok(ClaudeRuntimeMessage::Stderr(line)) => {
@@ -656,7 +656,9 @@ fn apply_claude_stderr(
             return;
         }
     }
-    batch.notices.push(format!("Claude stderr: {line}"));
+    batch
+        .internal_notices
+        .push(format!("Claude stderr: {line}"));
 }
 
 fn apply_claude_turn_stall_policy(
@@ -3578,11 +3580,13 @@ pub fn drain_stopped_claude_events(
             }
             ClaudeRuntimeMessage::StdoutParseError(error) => {
                 batch
-                    .notices
+                    .internal_notices
                     .push(format!("Claude stdout parse warning: {error}"));
             }
             ClaudeRuntimeMessage::Stderr(line) => {
-                batch.notices.push(format!("Claude stderr: {line}"));
+                batch
+                    .internal_notices
+                    .push(format!("Claude stderr: {line}"));
             }
         }
     }

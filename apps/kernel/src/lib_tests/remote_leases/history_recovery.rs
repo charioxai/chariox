@@ -167,7 +167,12 @@ fn leased_projection_history_output_with_notice_does_not_complete_active_prompt(
         completions,
         ..
     } = event;
-    assert_eq!(notices, vec!["remote notice".to_string()]);
+    assert_eq!(
+        notices,
+        vec![crate::transport::relay_peer::RelayProjectedNotice::status(
+            "remote notice",
+        )]
+    );
     assert_eq!(output_chunks.len(), 1);
     assert!(completions.is_empty(), "output is not a turn completion");
     assert!(app

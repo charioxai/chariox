@@ -329,18 +329,23 @@ test("queued prompt lifecycle runtime notices stay out of transcript scrollback"
 
   controller.applyRuntimeNotices([
     {
-      message: "A queued message from attachment `attachment-4` was added to agent `agent-1` in session `session-1` as `prompt-7`. Queue depth is now 1.",
+      notice_kind: "internal",
+      message: "Attachment `attachment-4` queued prompt `prompt-7` for agent `agent-1`.",
     },
     {
+      notice_kind: "internal",
       message: "Attachment `attachment-1` steered queued prompt `prompt-4` to agent `agent-1`.",
     },
     {
+      notice_kind: "internal",
       message: "Attachment `attachment-1` cancelled queued prompt `prompt-5` for agent `agent-1`.",
     },
     {
+      notice_kind: "internal",
       message: "Attachment `attachment-1` updated queued prompt `prompt-6` for agent `agent-1`.",
     },
     {
+      notice_kind: "error",
       message: "Provider prompt dispatch failed: denied",
     },
   ] satisfies RuntimeNoticeRecord[])

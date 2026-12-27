@@ -145,7 +145,7 @@ impl<'a> KernelAgentService<'a> {
             ),
         };
         self.app
-            .record_notice(session_id, None, recipients, message);
+            .record_internal_notice(session_id, None, recipients, message);
         crate::app::KernelSessionReadService::new(self.app).session_snapshot(session_id)?;
         Ok(PromptCancellation {
             prompt,

@@ -252,7 +252,7 @@ impl<'a> KernelAgentService<'a> {
             );
             let _ = crate::app::KernelSessionReadService::new(self.app)
                 .session_snapshot(&dispatch.session_id);
-            self.app.record_notice(
+            self.app.record_error_notice(
                 &dispatch.session_id,
                 Some(&dispatch.provider_run_id),
                 self.app
@@ -548,7 +548,7 @@ impl<'a> KernelAgentService<'a> {
             &submitted.admission.session_id,
             prompt.source_attachment_id(),
         );
-        self.app.record_notice_for_agent(
+        self.app.record_internal_notice_for_agent(
             &submitted.admission.session_id,
             provider_run_id,
             Some(&submitted.admission.target_agent_id),

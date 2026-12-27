@@ -1014,6 +1014,10 @@ pub use workspace::*;
 /// Local 1101 (row 2350, relay peer unchanged): AppInstallationSummary adds `needs_update`, and AppRequestErrorCode adds `app_update_required` for installed Apps on an older App contract.
 /// Local 1102 (row 2406, relay peer unchanged): MirrorNext adds optional `materialize` to flush scroll-gated mirror2 backfills on demand.
 /// Local 1103 (row 1409, relay peer unchanged): opt-in "Hey phone" wake word while locked (`LockCommand::SetHeyPhoneWhileLocked`, `LockState.hey_phone_while_locked`, `LockState.hey_phone_status`).
+/// Local 1106 (row 2174, relay peer 482): `RuntimeNoticeKind`
+/// (`notice_kind`: `status` | `error` | `internal`) on `SessionHistoryEntry`, `RuntimeNoticeRecord`, and
+/// `RelayProjectedNotice`, plus `SessionHistoryNoticeReason::{SteerUnconfirmed, PromptUnconfirmed}` so
+/// clients render notices without text regexes.
 /// Local 1110 (row 2507, relay peer unchanged): LockState.talk_to exposes the persisted target agent for this device's own unlocked screen so Home bar, Talk and double press keep the chosen assistant across kernel and page restarts.
 /// Local 1114 (row 2542, relay peer unchanged): `CallSnapshot` adds optional typed `end_cause` (`CallEndCause`: `busy`, `declined`, `busy_or_refused`, `no_answer`, `credit_or_barred`, `network`).
 /// Local 1115 (row 2409, relay peer 483): `RuntimeInteraction.file_request` and `RespondToInteractionRequest.files` let agents ask the person for files on a Question card.

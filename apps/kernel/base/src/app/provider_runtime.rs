@@ -269,7 +269,7 @@ impl DaemonApp {
         let recipients = self
             .attachments
             .list_session_attachment_ids(started.run.session_id());
-        self.record_notice(
+        self.record_error_notice(
             started.run.session_id(),
             Some(started.run.id()),
             recipients,

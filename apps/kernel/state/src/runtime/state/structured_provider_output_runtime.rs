@@ -1059,12 +1059,30 @@ impl KernelRuntimeState {
                 .map(provider_notice_message),
         );
         recorded_notice_messages.extend(failure_notice);
+        let notice_kind = if poll_result.terminal_failure.is_some() {
+            crate::history::RuntimeNoticeKind::Error
+        } else {
+            crate::history::RuntimeNoticeKind::Status
+        };
         for notice in &poll_result.notices {
             let message = provider_notice_message(notice);
             if !recorded_notice_messages.insert(message.clone()) {
                 continue;
             }
-            owned.record_notice(
+            owned.record_notice_with_kind(
+                session_id,
+                Some(provider_run_id),
+                recipient_attachment_ids.clone(),
+                notice_kind,
+                message,
+            );
+        }
+        for notice in &poll_result.internal_notices {
+            let message = provider_notice_message(notice);
+            if !recorded_notice_messages.insert(message.clone()) {
+                continue;
+            }
+            owned.record_internal_notice(
                 session_id,
                 Some(provider_run_id),
                 recipient_attachment_ids.clone(),

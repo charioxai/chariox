@@ -131,7 +131,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
     entries: [
       ...(answer ? [{ entry_index: 2, entry: { kind: "provider_output", text: "The answer", merge_key: "answer" } }] : []),
       { entry_index: 3, entry: { kind: "user_prompt", text: promptText, merge_key: "steering-prompt:steer-1" } },
-      { entry_index: 4, entry: { kind: "notice", text: note } },
+      { entry_index: 4, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: note } },
     ],
   }) as unknown as SessionHistoryOutlineTurn
   for (const [answer, promptText] of [[true, "Also the second file"], [false, "Also check `foo.ts`"]] as const) {
@@ -161,7 +161,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
       { entry_index: 2, entry: { kind: "user_prompt", text: "Confirmed steer", merge_key: "steering-prompt:ok" } },
       { entry_index: 3, entry: { kind: "provider_output", text: "Done.", merge_key: "answer" } },
       { entry_index: 4, entry: { kind: "user_prompt", text: "Unconfirmed steer", merge_key: "steering-prompt:lost" } },
-      { entry_index: 5, entry: { kind: "notice", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+      { entry_index: 5, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
     ],
   } as unknown as SessionHistoryOutlineTurn
   const mixedHtml = renderToStaticMarkup(
@@ -184,7 +184,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
     user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Initial task" } },
     blobs: [{ blob_id: "b-steer", kind: "user_prompt", sequence_start: 2, sequence_end: 2, entry_count: 1 }],
     entries: [
-      { entry_index: 3, entry: { kind: "notice", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+      { entry_index: 3, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
     ],
   } as unknown as SessionHistoryOutlineTurn
   const blobbedHtml = renderToStaticMarkup(
@@ -220,7 +220,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
     completed_at_ms: 1000,
     user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Recovered unconfirmed steer", merge_key: "steering-prompt:root-lost" } },
     entries: [
-      { entry_index: 2, entry: { kind: "notice", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+      { entry_index: 2, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
     ],
   } as unknown as SessionHistoryOutlineTurn
   const rootUnconfirmedHtml = renderToStaticMarkup(
@@ -332,8 +332,8 @@ test("an open turn says under the prompt that another machine has not confirmed 
         lifecycle,
         user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Check the build" } },
         entries: [
-          { entry_index: 2, entry: { kind: "notice", text: "Helper: Worker connection uncertain. The kernel is checking for reconnection." } },
-          { entry_index: 3, entry: { kind: "notice", text: note } },
+          { entry_index: 2, entry: { kind: "notice", notice_kind: "status", text: "Helper: Worker connection uncertain. The kernel is checking for reconnection." } },
+          { entry_index: 3, entry: { kind: "notice", notice_kind: "status", notice_reason: "prompt_unconfirmed", text: note } },
           ...(answer ? [{ entry_index: 6, entry: { kind: "provider_output", text: "The answer", merge_key: "answer" } }] : []),
         ],
         // The kernel reports the same sentence as an error each time it asks again; the page folds those away.
@@ -372,15 +372,15 @@ test("Row 1643: the conversation says a permission change in the words of the me
 })
 
 test("Row 2175: kernel notices about cost, time limits, sudo, sign-in and lost context render in the conversation while internal plumbing stays hidden", () => {
-  const notice = (entry_index: number, text: string) => ({ entry_index, entry: { kind: "notice", text } })
+  const notice = (entry_index: number, text: string, notice_kind: "status" | "internal" = "status") => ({ entry_index, entry: { kind: "notice", text, notice_kind } })
   const turn = {
     turn_id: "turn-2175", started_at_ms: Date.now() - 60_000, lifecycle: "completed",
     user_prompt: { entry_index: 3, entry: { kind: "user_prompt", text: "Continue the work" } },
     entries: [
       notice(4, "Agent worker's time limit ends in about 5 minutes."),
       notice(5, "Claude compaction failed. The next turn will start a new native session with the protected conversation handoff."),
-      notice(6, "Attachment `att-1` queued prompt `p1` for agent `a1`."),
-      notice(7, "Agent inbox: event 9 from parent (message)"),
+      notice(6, "Attachment `att-1` queued prompt `p1` for agent `a1`.", "internal"),
+      notice(7, "Agent inbox: event 9 from parent (message)", "internal"),
     ],
   } as unknown as SessionHistoryOutlineTurn
   const html = renderToStaticMarkup(

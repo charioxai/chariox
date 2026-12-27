@@ -113,7 +113,7 @@ fn turn_at_capacity_waits_and_starts_when_the_running_turn_completes() {
     assert!(completions.is_empty(), "a held turn must not settle");
     assert!(notices
         .iter()
-        .any(|notice| notice.starts_with("Waiting for worker capacity")));
+        .any(|notice| notice.message.starts_with("Waiting for worker capacity")));
     assert!(waiting(&mut app, &second.id));
 
     RemoteLeaseRuntime::new(&mut app)
