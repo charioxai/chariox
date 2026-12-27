@@ -77,8 +77,8 @@ fn the_voice_line_grows_in_place_and_each_person_utterance_is_its_own_line() {
     );
 }
 
-#[test]
-fn response_finished_closes_caption_line_and_returns_speaking_to_listening() {
+#[tokio::test(start_paused = true)]
+async fn response_finished_closes_caption_line_and_returns_speaking_to_listening() {
     let shared = Shared::new(
         "conv-response-finished",
         VoiceConversationTarget {
@@ -109,6 +109,16 @@ fn response_finished_closes_caption_line_and_returns_speaking_to_listening() {
         },
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+    // The provider is done before the speaker drains. Follow the same timer as the live loop.
+    assert!(!replies.response_active);
+    assert!(super::voice_still_sounding(
+        &shared,
+        replies.playout_ends_at
+    ));
+    assert_eq!(shared.view().state, VoiceConversationState::Speaking);
+    super::sleep_until_optional(replies.playout_ends_at).await;
+    replies.finish_playout(&shared);
+    assert_eq!(shared.view().state, VoiceConversationState::Listening);
     replies.apply(
         &shared,
         DuplexAction::Transcript {
@@ -2284,7 +2294,6 @@ async fn read_aloud_closed_mid_reply_stops_playback_and_leaves_speaking() {
 }
 
 mod phone_v013_tests {
-    use base64::Engine as _;
     use serde_json::{json, Value};
 
     use super::*;

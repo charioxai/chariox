@@ -548,3 +548,17 @@ static REGISTER_BASE_TEST_UPPER_APP_BOOTSTRAP: extern "C" fn() =
 #[link_section = ".CRT$XCU"]
 static REGISTER_BASE_TEST_UPPER_APP_BOOTSTRAP: extern "C" fn() =
     register_base_test_upper_app_bootstrap;
+
+/// Keep provider discovery hermetic without hiding the programs used by the first
+/// confined version probe in a fresh test process.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn link_provider_sandbox_tools(path: &Path) {
+    for tool in ["bwrap", "setpriv", "env"] {
+        let installed = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join(tool))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| panic!("this test needs {tool} installed"));
+        std::os::unix::fs::symlink(installed, path.join(tool))
+            .unwrap_or_else(|error| panic!("fixture PATH should reach {tool}: {error}"));
+    }
+}

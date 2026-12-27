@@ -606,7 +606,8 @@ fn c1042_3_post_exec_serve_settles_applying_immediately_when_target_version_runs
 
 #[test]
 fn row_2344_self_update_prepares_opencode_2_only_when_missing_or_old() {
-    let _guard = crate::env_lock::lock();
+    // The sandbox caches tool paths for the life of its process. These belong to this fixture.
+    crate::test_support::isolated_env_test!();
     let temp = TestTempDir::new("chariox-row2344-prepare-opencode");
     let home = temp.path().join("home");
     let old_bin_dir = home.join(".opencode/bin");
@@ -624,13 +625,12 @@ fn row_2344_self_update_prepares_opencode_2_only_when_missing_or_old() {
     fs::write(&setup_bin, setup_script).unwrap();
     fs::set_permissions(&setup_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let prev_home = std::env::var_os("HOME");
-    let prev_path = std::env::var_os("PATH");
-    let prev_override = std::env::var_os("CHARIOX_OPENCODE_BIN");
-    let empty_path = temp.path().join("empty-path");
-    fs::create_dir_all(&empty_path).unwrap();
+    let sandbox_bin = temp.path().join("sandbox-bin");
+    fs::create_dir_all(&sandbox_bin).unwrap();
+    #[cfg(target_os = "linux")]
+    crate::test_support::link_provider_sandbox_tools(&sandbox_bin);
     std::env::set_var("HOME", &home);
-    std::env::set_var("PATH", &empty_path);
+    std::env::set_var("PATH", &sandbox_bin);
     std::env::set_var("CHARIOX_OPENCODE_BIN", &old_opencode);
 
     // 1. With CHARIOX_OPENCODE_BIN pointing to 1.19.0, self-update invokes --prepare-opencode
@@ -654,17 +654,4 @@ fn row_2344_self_update_prepares_opencode_2_only_when_missing_or_old() {
     // 2. Once managed OpenCode 2 is present (or any OpenCode 2 is resolved), self-update skips it.
     prepare_managed_opencode_if_needed(&setup_bin);
     assert_eq!(fs::read_to_string(&calls_file).unwrap(), "called\n");
-
-    match prev_home {
-        Some(v) => std::env::set_var("HOME", v),
-        None => std::env::remove_var("HOME"),
-    }
-    match prev_path {
-        Some(v) => std::env::set_var("PATH", v),
-        None => std::env::remove_var("PATH"),
-    }
-    match prev_override {
-        Some(v) => std::env::set_var("CHARIOX_OPENCODE_BIN", v),
-        None => std::env::remove_var("CHARIOX_OPENCODE_BIN"),
-    }
 }

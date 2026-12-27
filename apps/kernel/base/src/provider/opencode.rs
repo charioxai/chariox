@@ -1043,7 +1043,8 @@ mod tests {
     #[test]
     fn row_2344_prefers_chariox_managed_opencode_2_over_older_1x_in_env_or_path() {
         use std::os::unix::fs::PermissionsExt as _;
-        let _guard = env_guard();
+        // The sandbox caches tool paths for the life of its process. These belong to this fixture.
+        crate::test_support::isolated_env_test!();
         let root = crate::test_support::TestTempDir::new("opencode-row2344-managed-fallback");
         let home = root.path().join("home");
         let user_bin = home.join(".opencode/bin");
@@ -1052,6 +1053,8 @@ mod tests {
         for dir in [&user_bin, &sys_bin, &managed_bin] {
             fs::create_dir_all(dir).unwrap();
         }
+        #[cfg(target_os = "linux")]
+        crate::test_support::link_provider_sandbox_tools(&sys_bin);
         let user_v1 = user_bin.join("opencode");
         let sys_v1 = sys_bin.join("opencode");
         let managed_v2 = managed_bin.join("opencode");
@@ -1061,10 +1064,6 @@ mod tests {
         for bin in [&user_v1, &sys_v1, &managed_v2] {
             fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
         }
-
-        let prev_home = std::env::var_os("HOME");
-        let prev_path = std::env::var_os("PATH");
-        let prev_override = std::env::var_os("CHARIOX_OPENCODE_BIN");
 
         // 1. Inherited CHARIOX_OPENCODE_BIN pointing to 1.19.5 prefers managed 2.6.7.
         std::env::set_var("HOME", &home);
@@ -1087,18 +1086,5 @@ mod tests {
         let resolved_old = super::resolve_opencode_executable_unlocked().unwrap();
         assert_eq!(resolved_old, sys_v1);
         assert!(super::require_opencode_2(&resolved_old).is_err());
-
-        match prev_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-        match prev_path {
-            Some(v) => std::env::set_var("PATH", v),
-            None => std::env::remove_var("PATH"),
-        }
-        match prev_override {
-            Some(v) => std::env::set_var("CHARIOX_OPENCODE_BIN", v),
-            None => std::env::remove_var("CHARIOX_OPENCODE_BIN"),
-        }
     }
 }
