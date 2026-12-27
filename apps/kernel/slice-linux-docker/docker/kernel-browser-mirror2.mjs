@@ -1305,7 +1305,9 @@ export class Mirror2 {
           this.host.mediaPausedTargets?.delete(tab.target_id);
           // Row 665: a hidden background pane woken via 2-credit mirror2.wake() without show_tab must restore its background hold.
           if (this.host.activeTarget && tab.target_id !== this.host.activeTarget) void this.host.holdBackground?.(tab).catch(() => {});
-          if (this.host.frozenTargets?.has(tab.target_id) || this.host.freezingTargets?.has(tab.target_id)) void this.host.wakeTarget?.(tab.target_id).catch(() => {});
+          if (this.host.frozenTargets?.has(tab.target_id) || this.host.freezingTargets?.has(tab.target_id) || this.host.pausedMedia?.has(tab.target_id)) {
+            void (this.host.wakeForViewer ?? this.host.wakeTarget)?.call(this.host, tab.target_id).catch(() => {});
+          }
         }
       }
     }
@@ -1449,7 +1451,8 @@ export class Mirror2 {
         }
       }
       if (isFrozenOrFreezing()) {
-        await this.host.wakeTarget?.(storedTab.target_id);
+        const wake = stream.hiddenAt === undefined ? (this.host.wakeForViewer ?? this.host.wakeTarget) : this.host.wakeTarget;
+        await wake?.call(this.host, storedTab.target_id);
         assertNotCancelled(signal);
       }
     }

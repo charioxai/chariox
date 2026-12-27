@@ -8730,3 +8730,104 @@ test("Row 2372 v4: mirror_hide arriving before show_tab releases a stale viewer 
   assert.equal(host.frozenTargets.has(vidEntry.target_id), true, "background video tab must freeze immediately");
   assert.ok(frozenSessions.includes(`session-${vidEntry.target_id}`));
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundIdleMs: 60_000, backgroundFreezeMs: 60_000 }));
+
+test("Row 2280: unwatched paused video resumes only when a viewer returns, never on agent wake, and never restarts person-paused video", t => using(async ({ host, sent, connection }) => {
+  const previousDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  const previousMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
+  t.after(() => {
+    if (previousDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY; else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
+    if (previousMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR; else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = previousMirror;
+  });
+
+  const opened = await host.request({ op: "open", url: "https://video.example/film" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+
+  let mediaPlaying = true;
+  let resumeCalls = 0;
+  let lastResumeUserGesture = false;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      sent.push({ method, params, sessionId });
+      const paused = mediaPlaying ? 1 : 0;
+      mediaPlaying = false;
+      return { result: { value: { paused, pausedAudible: paused, audioPlaying: 0 } } };
+    }
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("chariox.unwatchedPausedVideos") && params.expression.includes("delete globalThis[key]")) {
+      sent.push({ method, params, sessionId });
+      resumeCalls++;
+      lastResumeUserGesture = params.userGesture === true;
+      mediaPlaying = true;
+      return { result: { value: 1 } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const pauseNow = async () => {
+    host.noteTabUnwatched(tabId);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await host.pauseUnwatchedMedia();
+    assert.equal(mediaPlaying, false, "unwatched video is paused");
+    assert.equal(host.pausedMedia.has(targetId), true, "host remembers paused video for returning viewer");
+  };
+
+  // 1. Agent wakeTarget does NOT resume the video; pausedMedia stays remembered for the viewer.
+  await pauseNow();
+  await host.wakeTarget(targetId);
+  assert.equal(mediaPlaying, false, "agent wake must not resume unwatched paused video");
+  assert.equal(resumeCalls, 0);
+  assert.equal(host.pausedMedia.has(targetId), true);
+
+  // 2. Rejected mirror_subscribe (stale generation) does NOT resume the video.
+  await assert.rejects(() => host.request({ op: "mirror_subscribe", tab_id: tabId, generation: host.generation + 99, wire: 2 }));
+  assert.equal(mediaPlaying, false, "rejected subscribe must not resume paused video");
+  assert.equal(resumeCalls, 0);
+
+  // 3. Returning viewer via display_subscribe resumes once with userGesture:true and drains pausedMedia.
+  const sub = await host.request({ op: "display_subscribe", tab_id: tabId, generation: host.generation, codecs: ["png"], bitrate: 8_000_000, device_scale_factor: 1 });
+  assert.equal(mediaPlaying, true, "returning display viewer resumes host-paused video");
+  assert.equal(resumeCalls, 1);
+  assert.equal(lastResumeUserGesture, true);
+  assert.equal(host.pausedMedia.has(targetId), false);
+
+  // 4. Person pauses video themselves, leaves, and returns: pausedCount=0, so nothing resumes.
+  mediaPlaying = false;
+  await host.request({ op: "unsubscribe", subscription_id: sub.subscription_id, generation: host.generation });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  await host.pauseUnwatchedMedia();
+  assert.equal(host.pausedMedia.has(targetId), false, "person-paused video is not recorded");
+  const sub2 = await host.request({ op: "display_subscribe", tab_id: tabId, generation: host.generation, codecs: ["png"], bitrate: 8_000_000, device_scale_factor: 1 });
+  assert.equal(mediaPlaying, false, "person-paused video stays paused on viewer return");
+  assert.equal(resumeCalls, 1);
+
+  // 5. display_park(true) -> unwatched pause -> display_park(false) resumes the video.
+  mediaPlaying = true;
+  await host.request({ op: "display_park", subscription_id: sub2.subscription_id, generation: host.generation, parked: true });
+  await pauseNow();
+  await host.request({ op: "display_park", subscription_id: sub2.subscription_id, generation: host.generation, parked: false });
+  assert.equal(mediaPlaying, true, "unparking display resumes host-paused video");
+  assert.equal(resumeCalls, 2);
+
+  // 6. Computer desktop viewer (host.computer display_subscribe) resumes activeTab's paused video.
+  await host.request({ op: "unsubscribe", subscription_id: sub2.subscription_id, generation: host.generation });
+  await pauseNow();
+  host.desktopDisplay.subscribe = async () => ({ subscription_id: "desktop-2" });
+  const deskReply = await host.handle({ id: 1, method: "host.computer", params: { op: "display_subscribe", codecs: ["png"] } });
+  assert.equal(deskReply.ok, true, JSON.stringify(deskReply.error));
+  assert.equal(mediaPlaying, true, "returning Computer desktop viewer resumes active tab's paused video");
+  assert.equal(resumeCalls, 3);
+
+  // 7. Warm Mirror2 2-credit wake (noteAsked) resumes a paused video without a fresh subscribe.
+  await pauseNow();
+  const warmStream = { tab_id: tabId, hiddenAt: 1, asked: new Set() };
+  const release1 = host.mirror.v2.noteAsked(warmStream, { id: 1 });
+  const release2 = host.mirror.v2.noteAsked(warmStream, { id: 2 });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  release1(); release2();
+  assert.equal(mediaPlaying, true, "warm Mirror2 2-credit return from Home resumes host-paused video");
+  assert.equal(resumeCalls, 4);
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
