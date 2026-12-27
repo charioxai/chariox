@@ -668,3 +668,310 @@ async fn ends_their_blocking_calls_hold_take_no_place_and_are_told_when_the_call
         );
     }
 }
+
+fn history_row(
+    room: &str,
+    agent: &str,
+    kind: &str,
+    key: Option<String>,
+    run: Option<&str>,
+    text: String,
+) -> crate::history::SessionHistoryEntry {
+    serde_json::from_value(
+        serde_json::json!({"session_id":room,"agent_id":agent,"kind":kind,
+        "merge_key":key,"provider_run_id":run,"text":text,"timestamp_ms":1,
+        "source_attachment_id":(kind == "user_prompt").then_some("attachment")}),
+    )
+    .unwrap()
+}
+
+fn append_history(
+    store: &crate::history::OperationalHistoryStore,
+    rows: &[crate::history::SessionHistoryEntry],
+) {
+    for rows in rows.chunks(200) {
+        let rows = rows
+            .iter()
+            .map(|row| {
+                let context = crate::history::HistoryEventTurnContext {
+                    session_id: Some(row.session_id.clone()),
+                    agent_id: row.agent_id.clone(),
+                    provider_run_id: row.provider_run_id.clone(),
+                    ..Default::default()
+                };
+                (row, context)
+            })
+            .collect();
+        store.append_transcripts(rows).unwrap();
+    }
+}
+
+/// How many history rows the publisher reads for a finished turn behind `older` other turns.
+async fn rows_a_publication_reads(older: usize) -> u64 {
+    let worktree = crate::test_support::TestWorktree::new("publish-reads-one-turn");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (room, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let turn_rows = |turn: &str, run: &str| {
+        ["user_prompt", "provider_tool", "provider_output"].map(|kind| {
+            let (key, run) = match kind {
+                "user_prompt" => (format!("prompt:{turn}"), None),
+                kind => (format!("{kind}:{turn}"), Some(run)),
+            };
+            history_row(room.id(), agent.id(), kind, Some(key), run, turn.into())
+        })
+    };
+    let older_turns = (0..older)
+        .flat_map(|turn| turn_rows(&format!("older-{turn}"), "older-run"))
+        .collect::<Vec<_>>();
+    append_history(&app.operational_history_store(), &older_turns);
+    // Submitting the turn writes its prompt row, behind the older turns.
+    crate::test_support::admit_room_test_turn(&mut app, room.id(), agent.id());
+    let run = app
+        .providers()
+        .get_run_for_agent(room.id(), agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let prompt = app
+        .sessions()
+        .get_session(room.id())
+        .unwrap()
+        .active_prompt_for_agent(agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let history = &runtime.owned.operational_history_store;
+    append_history(history, &turn_rows(&prompt, &run)[1..]);
+    let task = end_turn_unpublished(&runtime, room.id(), agent.id(), &prompt, &run);
+    let before = history.rows_decoded();
+    runtime.publish_due_finished_tasks();
+    runtime.task_work_settled().await;
+    let read = history.rows_decoded() - before;
+    assert!(runtime
+        .owned
+        .durable_state_store
+        .agent_task_terminal_recorded(&task)
+        .unwrap());
+    let answer = runtime.owned.public_agent_task_answer(&task).unwrap();
+    assert!(answer.unwrap().to_string().contains(&prompt));
+    read
+}
+
+/// Row 2649: the publisher reads the finished turn, not the agent's whole conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publication_reads_the_same_few_rows_behind_any_number_of_older_turns() {
+    let few = rows_a_publication_reads(5).await;
+    let many = rows_a_publication_reads(300).await;
+    assert!(few > 0, "the publication reads its turn");
+    assert_eq!(many, few, "older turns add no reads");
+}
+
+/// Row 2649: reading one turn gives the answer that reading everything gave, over random
+/// conversations with every kind of row a turn can hold.
+#[test]
+fn one_turns_rows_give_the_answer_the_whole_history_gives() {
+    use chariox_kernel_state::runtime::state::agent_task_projection as projection;
+    const TURNS: usize = 1500;
+    let worktree = crate::test_support::TestWorktree::new("turn-rows-answer");
+    let store = crate::history::OperationalHistoryStore::open(
+        worktree.path().join("turn-rows-answer.sqlite"),
+    )
+    .unwrap();
+    let mut seed = 0x2649_u64;
+    let mut pick = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+    let runs = ["run-1", "run-2", "leased:lease:run-1"];
+    let row = |kind: &str, key: Option<String>, run: Option<&str>, text: String| {
+        history_row("room", "agent", kind, key, run, text)
+    };
+    let imported = |mut entry: crate::history::SessionHistoryEntry| {
+        entry.source = Some(crate::history::SessionHistoryEntrySource::ExternalProviderObserved);
+        entry.external_provider = Some("codex".into());
+        entry.external_provider_session_id = Some("native".into());
+        entry.external_provider_turn_id = Some("item".into());
+        entry
+    };
+    let mut rows = Vec::new();
+    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    for turn in 0..TURNS {
+        let run = runs[pick(3) as usize];
+        let start = match pick(20) {
+            0 => {
+                *seen.entry("no boundary").or_default() += 1;
+                None
+            }
+            1 | 2 => {
+                *seen.entry("steered into the turn before").or_default() += 1;
+                Some(crate::history::steering_prompt_merge_key(&format!(
+                    "p{turn}"
+                )))
+            }
+            _ => Some(format!("prompt:p{turn}")),
+        };
+        if let Some(key) = start {
+            rows.push(row("user_prompt", Some(key), None, format!("ask {turn}")));
+        }
+        for part in 0..pick(9) {
+            let key = |name: &str| Some(format!("{name}:{turn}:{}", part / 2));
+            let text = format!("{turn}.{part} é界 ").repeat(1 + pick(40) as usize);
+            let (name, entry) = match pick(16) {
+                0..=3 => (
+                    "piece",
+                    row("provider_output", key("message"), Some(run), text),
+                ),
+                4 => (
+                    "piece without id",
+                    row("provider_output", None, Some(run), text),
+                ),
+                5 => (
+                    "empty piece",
+                    row(
+                        "provider_output",
+                        key("message"),
+                        Some(run),
+                        " \n".repeat(pick(3) as usize),
+                    ),
+                ),
+                6 | 7 => ("tool", row("provider_tool", key("tool"), Some(run), text)),
+                8 => ("notice", row("notice", None, None, text)),
+                9 => (
+                    "steering",
+                    row(
+                        "user_prompt",
+                        Some(crate::history::steering_prompt_merge_key(&format!(
+                            "s{turn}.{part}"
+                        ))),
+                        None,
+                        text,
+                    ),
+                ),
+                10 => {
+                    let earlier = turn.saturating_sub(pick(4) as usize);
+                    (
+                        "resumed after a restart",
+                        row(
+                            "user_prompt",
+                            Some(crate::history::resumed_prompt_merge_key(&format!(
+                                "p{earlier}"
+                            ))),
+                            None,
+                            text,
+                        ),
+                    )
+                }
+                11 => (
+                    "recovery echo",
+                    imported(row(
+                        "user_prompt",
+                        Some("external:codex:native:echo".into()),
+                        None,
+                        "<turn_aborted> continue".into(),
+                    )),
+                ),
+                12 | 13 => {
+                    // A replay names a message of a turn before, after or in this one, or none.
+                    let other = (turn + pick(5) as usize).saturating_sub(2);
+                    (
+                        "import",
+                        imported(row(
+                            "provider_output",
+                            Some(crate::history::external_provider_observed_merge_key(
+                                "codex",
+                                "native",
+                                &format!("message:{other}:{}", pick(3)),
+                            )),
+                            Some(run),
+                            text,
+                        )),
+                    )
+                }
+                14 => (
+                    "import state",
+                    imported(row(
+                        "user_prompt",
+                        Some(crate::history::external_provider_observed_state_merge_key(
+                            "codex", "native", "updated", "x",
+                        )),
+                        None,
+                        text,
+                    )),
+                ),
+                _ => (
+                    "another agent",
+                    history_row(
+                        "room",
+                        "other-agent",
+                        "user_prompt",
+                        Some(format!("prompt:p{turn}")),
+                        None,
+                        text,
+                    ),
+                ),
+            };
+            *seen.entry(name).or_default() += 1;
+            rows.push(entry);
+        }
+    }
+    append_history(&store, &rows);
+    assert!(
+        seen.len() == 13 && seen.values().all(|count| *count > 30),
+        "{seen:?}"
+    );
+
+    let whole = store
+        .load_session_history_entries("room", Some("agent"))
+        .unwrap();
+    let (mut answered, mut empty, mut several) = (0, 0, 0);
+    let mut most = 0;
+    for turn in 0..TURNS {
+        let prompt = format!("p{turn}");
+        let before = store.rows_decoded();
+        let scoped = store
+            .load_prompt_turn_history_entries("room", "agent", &prompt)
+            .unwrap();
+        most = most.max(store.rows_decoded() - before);
+        for run in [
+            None,
+            Some("run-1"),
+            Some("run-2"),
+            Some("leased:lease:run-1"),
+        ] {
+            let run = projection::task_answer_history_run(run);
+            let expected = projection::final_answer(&whole, &prompt, run);
+            assert!(
+                projection::final_answer(&scoped, &prompt, run) == expected,
+                "turn {turn} run {run:?}: the answer differs"
+            );
+            let pieces = projection::task_public_outputs(&whole, &prompt, run);
+            assert!(
+                projection::task_public_outputs(&scoped, &prompt, run) == pieces,
+                "turn {turn} run {run:?}: the pieces differ"
+            );
+            if run.is_some() {
+                answered += usize::from(!expected.last.is_empty());
+                empty += usize::from(expected.last.is_empty());
+                several += usize::from(pieces.len() > 1);
+            }
+        }
+    }
+    eprintln!("{TURNS} turns, {} rows: {answered} answers, {empty} empty, {several} in pieces, at most {most} rows for a turn; {seen:?}", rows.len());
+    assert!(answered > 500 && empty > 500 && several > 300);
+    assert!(most < 120, "a turn read {most} rows");
+
+    for plan in store.prompt_turn_query_plans() {
+        assert!(
+            plan.contains("USING INDEX idx_history_events_") && !plan.contains("SCAN"),
+            "{plan}"
+        );
+    }
+}
