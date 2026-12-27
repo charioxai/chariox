@@ -304,6 +304,7 @@ async fn an_external_agents_pairing_still_waits_for_the_owners_card_and_cannot_a
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
         let mut ext_answer =
             KernelCommand::from_local_request("ext-answer", None, None, &answer_req);
@@ -363,6 +364,7 @@ async fn a_guest_callers_pairing_still_waits_for_the_owners_card_and_cannot_answ
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
         let mut guest_answer =
             KernelCommand::from_local_request("guest-answer", None, None, &answer_req);
@@ -527,6 +529,7 @@ async fn forwarded_owners_own_agent_pairs_without_card_and_can_answer_device_cod
             custom_reply: Some("004321".into()),
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
         let mut cmd =
             KernelCommand::from_local_request("forwarded-own-answer", None, None, &answer_req);

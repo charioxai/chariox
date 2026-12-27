@@ -6922,6 +6922,7 @@ fn row_2279_locked_phone_receives_and_answers_agent_hand_over_without_reason_or_
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             phone_screen.clone(),
         )
@@ -6951,6 +6952,7 @@ fn row_2279_locked_phone_receives_and_answers_agent_hand_over_without_reason_or_
                 custom_reply: Some("extra".into()),
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             phone_screen.clone(),
         )
@@ -6968,6 +6970,7 @@ fn row_2279_locked_phone_receives_and_answers_agent_hand_over_without_reason_or_
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
             phone_screen,
         )
