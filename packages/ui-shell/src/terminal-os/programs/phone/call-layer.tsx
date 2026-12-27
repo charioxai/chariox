@@ -3,13 +3,12 @@
 import { memo, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom"
 
-import { useOnGlass } from "../../glass-mark.js"
+import { OnGlass } from "../../glass-mark.js"
 
 // A window's z-index cannot rise above a modal. Use the browser top layer and release it
 // before unmount so the browser can restore focus to the interrupted window.
-export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog">) {
+export const CallScreen = memo(function CallScreen({ children, ...props }: ComponentProps<"dialog">) {
   const ref = useRef<HTMLDialogElement>(null)
-  useOnGlass("call")
   useLayoutEffect(() => {
     const dialog = ref.current!
     // Fixed positioning alone uses the layout viewport, which extends beyond
@@ -47,7 +46,10 @@ export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog
       dialog.close()
     }
   }, [])
-  return <dialog tabIndex={-1} {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()} />
+  return <dialog tabIndex={-1} {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()}>
+    {children}
+    <OnGlass surface="call" />
+  </dialog>
 })
 
 // A popover above a modal is still inert unless it belongs to that modal.

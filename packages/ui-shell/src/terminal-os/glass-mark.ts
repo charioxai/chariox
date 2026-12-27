@@ -3,7 +3,7 @@
 // Row 1617: a kiosk phone keeps its dark cover up until the page has drawn the lock screen or the call screen under it.
 // The page says so with invisible marks in its window title, which the phone reads from the compositor (kiosk_screen.py),
 // as it reads the in-app keyboard's U+2060. The first mark says that this page reports at all.
-import { useLayoutEffect } from "react"
+import { createElement, useLayoutEffect, useRef, type ComponentProps } from "react"
 
 export const glassReportMark = "\u2061"
 export const glassMarks = { lock: "\u2062", call: "\u2063", listens: "\u2064" } as const
@@ -29,24 +29,37 @@ export function reportGlassIn(page: Document): () => void {
   }
 }
 
-/** Marks a full-screen surface once a frame with it is out, and takes the mark back before the page draws without it. */
-export function useOnGlass(surface: GlassSurface): void {
+type ElementTiming = PerformanceEntry & { readonly identifier: string; readonly element: Element | null }
+
+const nothing = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+/**
+ * One transparent point inside a full-screen surface. Once the browser has shown it, the surface is marked, and the mark goes
+ * before the page draws without it. Only the browser knows what is shown: a frame the page has handed over stays with it
+ * while the display is off, and the glass keeps the picture of before.
+ */
+export function OnGlass({ surface }: { readonly surface: GlassSurface }) {
+  const point = useRef<HTMLImageElement>(null)
   useLayoutEffect(() => {
-    if (typeof requestAnimationFrame !== "function") return
+    if (typeof window.PerformanceObserver !== "function") return
     let marked = false
-    // The second frame starts only after the first one, which has the surface, was handed over.
-    let frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(() => {
-        marked = true
-        drawn.push(surface)
-        write()
-      })
+    const shown = new window.PerformanceObserver(list => {
+      if (!(list.getEntries() as ElementTiming[]).some(entry => entry.element !== null && entry.element === point.current)) return
+      shown.disconnect()
+      marked = true
+      drawn.push(surface)
+      write()
     })
+    shown.observe({ type: "element", buffered: true })
     return () => {
-      cancelAnimationFrame(frame)
+      shown.disconnect()
       if (!marked) return
       drawn.splice(drawn.indexOf(surface), 1)
       write()
     }
   }, [surface])
+  return createElement("img", {
+    ref: point, src: nothing, alt: "", width: 1, height: 1, elementtiming: `glass:${surface}`,
+    style: { position: "absolute", top: 0, left: 0, pointerEvents: "none" },
+  } as ComponentProps<"img">)
 }

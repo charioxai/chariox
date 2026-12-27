@@ -241,9 +241,14 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   itself; everything else runs. The mark goes along with messages to other agents, with new agents and with the agent's
   own later turns. The person says yes to this once, on the unlocked phone; no agent can.
 - **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which asks
-  the modem itself and plays the ring tone. When the page has drawn the ringing screen of a call, the kernel sends the
-  ModemManager call id (`3`), once for each call and without waiting, so that sound and screen come together. The ring
-  program sets its own limit for the wait and rings without the message; without the socket nothing changes.
+  the modem itself and plays the ring tone. When a call's Answer button is visible (drawn, no cover over it, panel lit),
+  the kiosk's screen controller sends the ModemManager call id (`3`), once for each call and without waiting, so that
+  sound and screen come together. The ring program sets its own limit for the wait and rings without the message; without
+  the socket nothing changes.
+- **Drawn call screen socket**: `$XDG_RUNTIME_DIR/chariox-kiosk-screen.sock`, a datagram socket of the kiosk's screen
+  controller. When the page has drawn the ringing screen of a call, the kernel sends the ModemManager call id, once for each
+  call and without waiting; the controller then lifts the cover of a locked phone. The page's window title says the same
+  200 ms later, because Chromium holds title changes back.
 - **Auto-lock**: `in_use` is true while someone touches the screen or types (the compositor's `ext_idle_notifier_v1`, so
   also in web pages and Apps) and while a video plays (Chromium's `org.freedesktop.ScreenSaver` hold); `uses` counts the
   starts. The file holds no time, no key and no content. The kernel locks after the set time without use, never while a
