@@ -1023,7 +1023,7 @@ async fn conversation_delivers_in_flight_pane_agent_answer_after_mid_work_drop()
         })
         .await
         .unwrap();
-    let mut watch = conversations
+    let watch = conversations
         .watch("owner-1", &view.conversation_id)
         .unwrap();
     let mut mirror = conversations
@@ -1067,7 +1067,9 @@ async fn conversation_delivers_in_flight_pane_agent_answer_after_mid_work_drop()
         reconnect_update["session"]["audio"]["input"]["turn_detection"]["interrupt_response"],
         false
     );
-    // Now pane agent finishes! Its answer must be delivered to conn 2 and spoken aloud on the feed.
+    // The first connection can already have spoken the handover acknowledgement.
+    // Listen only for the detached answer, starting before we release the pane agent.
+    let mut answer = watch.events.resubscribe();
     release.notify_one();
     until("reconnected session received agent answer guidance", || {
         standin
@@ -1081,9 +1083,9 @@ async fn conversation_delivers_in_flight_pane_agent_answer_after_mid_work_drop()
     let mut got_caption = false;
     let mut saw_speaking = false;
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !(got_audio && got_caption) {
-            match watch.events.recv().await {
-                Ok(VoiceConversationFeedEvent::Audio { .. }) => got_audio = true,
+        while !(saw_speaking && got_audio && got_caption) {
+            match answer.recv().await {
+                Ok(VoiceConversationFeedEvent::Audio { .. }) if saw_speaking => got_audio = true,
                 Ok(VoiceConversationFeedEvent::State {
                     state: VoiceConversationState::Speaking,
                 }) => saw_speaking = true,
