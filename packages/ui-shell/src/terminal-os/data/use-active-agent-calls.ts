@@ -11,6 +11,7 @@ import {
   callTakeOverRequest,
   phoneStatusResource,
   readPhoneActionResponse,
+  whenKernelReady,
   type CallSnapshot,
   type KernelId,
   type KernelRequest,
@@ -216,6 +217,47 @@ export function activePersonCallEntries(
     }
   }
   return entries
+}
+
+export function useRemoteCallHangup() {
+  return useKeyedAction<[ActiveRemoteCallEntry, Navigator["requestKernel"]]>(
+    "phone.remote-call.hangup",
+    entry => entry.key,
+    async (entry, requestKernel) => {
+      const response = await requestKernel(entry.kernel.id, callHangupRequest(entry.call.call_id))
+      if (!response || typeof response !== "object" || !("Call" in response)) {
+        throw new Error("The machine did not confirm the call action.")
+      }
+    },
+    {
+      failureMessage: agentCallFailureFallback("hangup"),
+      failureDetails: entry => ({ machineName: entry.kernel.name }),
+    },
+  )
+}
+
+// After a reconnect only a fresh status can confirm the original call. Retry the read, never the hangup.
+export async function remoteCallStillOpen(
+  entry: ActiveRemoteCallEntry,
+  kernels: Navigator["kernels"],
+  requestKernel: Navigator["requestKernel"],
+  cancelled: () => boolean,
+): Promise<boolean> {
+  const kernelId = entry.kernel.id
+  const statusRequest: KernelRequest = { Call: { command: { op: "status" } } }
+  for (let attempt = 0; attempt < 12; attempt++) {
+    await whenKernelReady(kernels, kernelId)
+    if (cancelled()) return false
+    try {
+      const response = await requestKernel(kernelId, statusRequest)
+      if (cancelled() || !response || typeof response !== "object" || !("Call" in response)) return false
+      const fresh = phoneStatusResource.sanitize(response.Call)
+      return fresh?.open_calls.some(call => call.call_id === entry.call.call_id && call.state !== "ended") ?? false
+    } catch {
+      if (attempt < 11) await new Promise(resolve => setTimeout(resolve, 300))
+    }
+  }
+  return false
 }
 
 export function useActiveAgentCalls(

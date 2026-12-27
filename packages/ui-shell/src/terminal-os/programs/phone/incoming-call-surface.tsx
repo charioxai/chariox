@@ -24,14 +24,10 @@ import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { useCallScreenDrawn, type CallScreenDrawn } from "./use-call-screen-drawn.js"
 import { memo, useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import {
-  callHangupRequest,
   insertDictatedWords,
-  phoneStatusResource,
-  whenKernelReady,
   type CallSnapshot,
   type DictationRecorder,
   type KernelId,
-  type KernelRequest,
   type Navigator,
   type OutlineKernel,
   type PersonDocDevice,
@@ -40,7 +36,7 @@ import {
 } from "@chariox/terminal-domain"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { formatCallDuration, formatDialNumber, kernelSupportsRemoteCallAudio } from "@chariox/terminal-domain/phone"
-import { agentCallAudioControlPendingKey, agentCallAudioPendingKey, agentCallHangupPendingKey, type ActiveAgentCallEntry, type ActivePersonCallEntry, type ActiveRemoteCallEntry } from "../../data/use-active-agent-calls.js"
+import { agentCallAudioControlPendingKey, agentCallAudioPendingKey, agentCallHangupPendingKey, remoteCallStillOpen, useRemoteCallHangup, type ActiveAgentCallEntry, type ActivePersonCallEntry, type ActiveRemoteCallEntry } from "../../data/use-active-agent-calls.js"
 import type { InboxEntry } from "../../data/use-person-inbox.js"
 import {
   useRemoteCallAudio,
@@ -821,6 +817,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   const [minimizedIncomingKey, setMinimizedIncomingKey] = useState<string | null>(null)
   const [revealedWhyKeys, setRevealedWhyKeys] = useState<ReadonlySet<string>>(() => new Set())
   const previousUnavailableRef = useRef<ReadonlySet<string>>(new Set())
+  const remoteHangup = useRemoteCallHangup()
   const [pendingRemoteHangups, setPendingRemoteHangups] = useState<ReadonlySet<string>>(() => new Set())
   const queuedRemoteHangupsRef = useRef<Map<string, { readonly callId: string; readonly run: () => Promise<void> }>>(new Map())
   const unmountedRef = useRef(false)
@@ -1441,7 +1438,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
               remoteAudioController.stop()
               onClearClaimedRemoteCall?.()
               if (navigator?.requestKernel) {
-                await navigator.requestKernel(entry.kernel.id, callHangupRequest(entry.call.call_id)).catch(() => {})
+                await remoteHangup.run(entry, navigator.requestKernel)
               } else {
                 await remoteAudioController.hangup()
               }
@@ -1452,30 +1449,14 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                 setPendingRemoteHangups(prev => new Set(prev).add(entry.key))
                 if (reconnecting) {
                   if (navigator?.kernels && navigator?.requestKernel) {
-                    const kernelId = entry.kernel.id
                     const callId = entry.call.call_id
                     const kernelsStore = navigator.kernels
                     const requestKernel = navigator.requestKernel
                     queuedRemoteHangupsRef.current.set(entry.key, { callId, run: runRemoteHangupDirect })
                     void (async () => {
                       try {
-                        const statusReq: KernelRequest = { Call: { command: { op: "status" } } }
-                        let fresh: ReturnType<typeof phoneStatusResource.sanitize> = undefined
-                        for (let attempt = 0; attempt < 12; attempt++) {
-                          await whenKernelReady(kernelsStore, kernelId)
-                          if (unmountedRef.current) return
-                          try {
-                            const response = await requestKernel(kernelId, statusReq)
-                            if (unmountedRef.current || !response || typeof response !== "object" || !("Call" in response)) return
-                            fresh = phoneStatusResource.sanitize((response as { readonly Call: unknown }).Call)
-                            break
-                          } catch {
-                            if (attempt < 11) await new Promise(resolve => setTimeout(resolve, 300))
-                          }
-                        }
-                        if (!fresh || unmountedRef.current) return
-                        const stillOpen = fresh.open_calls.some(c => c.call_id === callId && c.state !== "ended")
-                        if (!stillOpen) return
+                        const stillOpen = await remoteCallStillOpen(entry, kernelsStore, requestKernel, () => unmountedRef.current)
+                        if (!stillOpen || unmountedRef.current) return
                         await runRemoteHangupDirect()
                       } catch {
                         // Drop cleanly if the link could not confirm the call after reconnect.

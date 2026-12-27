@@ -15,7 +15,7 @@ import { float32ToPcm16LeBase64 } from "@chariox/terminal-domain/phone/call-audi
 import { createDataStore, phoneStatusResource, type CallSnapshot, type FeedWatcher, type KernelEntry, type KernelRequest, type Navigator, type OutlineKernel, type PhoneStatus } from "@chariox/terminal-domain"
 import { remoteCallAudioMinimumProtocolVersion } from "@chariox/terminal-domain/phone"
 import { useRequestedIncomingAgentCalls } from "../../data/use-inbox-answer.js"
-import { DataProvider } from "../../data/data-context.js"
+import { ActionNoticeProvider, DataProvider } from "../../data/data-context.js"
 import { FakeKernel, id, mount } from "../../shell-test-support.js"
 import { appears } from "../../appears-test-support.js"
 import {
@@ -4809,4 +4809,49 @@ test("Row 2279: locked phone shows the agent's hand-over request without reason 
     { session_id: "kernel-access", interaction_id: cardId, choice_id: "take_over", custom_reply: null },
     "Take over answers in one press with no extra confirmation question",
   )
+})
+
+test("Row 2259: a refused remote Hang up reports the failure once and releases the button", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+  const phoneId = id("phone-remote-refused")
+  const entry: ActiveRemoteCallEntry = {
+    key: "phone-remote-refused\u0000remote\u0000call-1",
+    kernel: { id: phoneId, name: "Phone", connectivity: { state: "connected", protocol: 1066 } } as OutlineKernel,
+    streamId: "stream-1",
+    call: {
+      call_id: "call-1", direction: "inbound", number: "+15550177", contact_name: "Sam",
+      state: "active", handler: { kind: "person" }, voice_mode: "duplex",
+      audio_owner: { kind: "remote", stream_id: "stream-1" }, muted: false, speaker: false,
+      started_at_ms: 1000, answered_at_ms: 1200, missed: false,
+    },
+  }
+  const sent: unknown[] = []
+  const notices: string[] = []
+  await act(async () => {
+    root.render(
+      <ActionNoticeProvider notify={text => notices.push(text)}>
+        <IncomingCallSurface
+          entries={[]} remoteCalls={[entry]} device="desktop" compact={false}
+          localKernelId={id("desktop")} pendingKeys={new Set()} onAnswer={() => {}}
+          remoteAudioOverride={{ kernelId: phoneId, callId: "call-1", streamId: entry.streamId, state: "live", muted: false, micError: null, error: null }}
+          navigator={{ requestKernel: async (_, request) => {
+            sent.push(request)
+            throw new Error("The phone refused to end the call.")
+          } }}
+        />
+      </ActionNoticeProvider>,
+    )
+  })
+  const button = host.querySelector<HTMLButtonElement>("[data-remote-call-banner='call-1'] [data-choice-id='hangup']")!
+  await act(async () => button.click())
+  assert.deepEqual(sent, [{ Call: { command: { op: "hangup", call_id: "call-1" } } }])
+  assert.equal(notices.length, 1)
+  assert.match(notices[0]!, /Couldn’t hang up/)
+  assert.equal(button.disabled, false)
 })
