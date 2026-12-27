@@ -516,3 +516,142 @@ test("row 2350: Settings > Apps follows an in-flight Store update instead of sta
   const errorEl = container.querySelector("[data-settings-app-update-error='inst-bg-updating']")
   assert.ok(errorEl && errorEl.textContent && errorEl.textContent.length > 0, "must surface an error instead of treating AppRequestFailed as committed")
 })
+
+test("row 2586: Settings > Apps shows Start for a Stopped Browser, Starting… while starting, Restart when running, and reverts to Start if stopped again", async t => {
+  const kernelId = "k-2586" as KernelId
+  const kernel: OutlineKernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1086 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+    heartbeatAt: Date.now(),
+    lastSeenAt: Date.now(),
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  store.put(appInstallationsResource, kernelId, undefined, [])
+
+  let browserRunning = false
+  let releaseRestart: (() => void) | null = null
+  let restartCalls = 0
+  const host = {
+    open: () => ({
+      client: Promise.resolve({
+        send: async (request: { KernelBrowser?: { command?: { op?: string } } }) => {
+          const op = request.KernelBrowser?.command?.op
+          if (op === "restart") {
+            restartCalls++
+            await new Promise<void>(resolve => { releaseRestart = resolve })
+            browserRunning = true
+            return { KernelBrowser: { result: { restarted: true } } }
+          }
+          return { KernelBrowser: { result: { state: browserRunning ? "ready" : "stopped", sites: [] } } }
+        },
+      }),
+      close: async () => {},
+    }),
+  } as unknown as RoomBrowserHost
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={host} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  while (!t.signal.aborted && !container.querySelector("[data-signed-in-sites-stopped]")) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  }
+
+  const stateEl = () => container.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent
+  const actionBtn = () => container.querySelector<HTMLButtonElement>("[data-settings-app='browser'] [data-action='restart-browser']")!
+
+  assert.equal(stateEl(), "Stopped")
+  assert.equal(actionBtn().textContent, "Start", "Stopped Browser must offer a Start button, not Restart")
+  assert.equal(actionBtn().getAttribute("aria-label"), "Start the browser")
+  assert.equal(actionBtn().disabled, false)
+
+  // Click Start: enters Starting… and disables the button until the kernel finishes starting Chrome.
+  await act(async () => { actionBtn().click() })
+  assert.equal(restartCalls, 1)
+  assert.equal(stateEl(), "Starting…")
+  assert.equal(actionBtn().textContent, "Start")
+  assert.equal(actionBtn().disabled, true)
+
+  // Kernel completes starting the browser and signed-in sites refreshes to ready.
+  await act(async () => {
+    releaseRestart?.()
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  while (!t.signal.aborted && !container.querySelector("[data-signed-in-sites-empty]")) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  }
+  assert.equal(stateEl(), "Started")
+  assert.equal(actionBtn().textContent, "Restart", "Running Browser must show Restart")
+  assert.equal(actionBtn().getAttribute("aria-label"), "Restart the browser")
+  assert.equal(actionBtn().disabled, false)
+
+  // Click Restart on a running browser: enters Restarting…, then Restarted.
+  releaseRestart = null
+  await act(async () => { actionBtn().click() })
+  assert.equal(restartCalls, 2)
+  assert.equal(stateEl(), "Restarting…")
+  assert.equal(actionBtn().textContent, "Restart")
+  assert.equal(actionBtn().disabled, true)
+
+  await act(async () => {
+    releaseRestart?.()
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  assert.equal(stateEl(), "Restarted")
+  assert.equal(actionBtn().textContent, "Restart")
+  assert.equal(actionBtn().disabled, false)
+
+  // If Start completes but the follow-up status check still reports stopped, the row reverts to Stopped + Start.
+  const hostStoppedAfterRestart = {
+    open: () => ({
+      client: Promise.resolve({
+        send: async (request: { KernelBrowser?: { command?: { op?: string } } }) => {
+          if (request.KernelBrowser?.command?.op === "restart") return { KernelBrowser: { result: { restarted: true } } }
+          return { KernelBrowser: { result: { state: "stopped", sites: [] } } }
+        },
+      }),
+      close: async () => {},
+    }),
+  } as unknown as RoomBrowserHost
+  const c2 = document.createElement("div")
+  document.body.append(c2)
+  const r2 = createRoot(c2)
+  t.after(async () => { await act(async () => r2.unmount()); c2.remove() })
+  await act(async () => {
+    r2.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={hostStoppedAfterRestart} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  while (!t.signal.aborted && !c2.querySelector("[data-signed-in-sites-stopped]")) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  }
+  const btn2 = () => c2.querySelector<HTMLButtonElement>("[data-settings-app='browser'] [data-action='restart-browser']")!
+  const st2 = () => c2.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent
+  assert.equal(st2(), "Stopped")
+  assert.equal(btn2().textContent, "Start")
+  await act(async () => {
+    btn2().click()
+    await new Promise(resolve => setTimeout(resolve, 30))
+  })
+  assert.equal(st2(), "Stopped", "if Browser is still stopped after Start, row must not stay stuck on Started")
+  assert.equal(btn2().textContent, "Start")
+})

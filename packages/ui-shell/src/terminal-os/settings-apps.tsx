@@ -17,7 +17,7 @@ import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useBrowserH264 } from "./data/use-browser-h264.js"
-import { useBrowserRestart } from "./data/use-browser-restart.js"
+import { useBrowserRestart, type BrowserRestartMode, type BrowserRestartProgress } from "./data/use-browser-restart.js"
 import { useBrowserSignedInSites, type BrowserSitesState } from "./data/use-browser-signed-in-sites.js"
 import { useSettingsCommands } from "./ui-actions/settings-commands.js"
 import type { UninstallAppTarget } from "./uninstall-app-confirm.js"
@@ -36,14 +36,26 @@ function appStateLabel(app: AppInstallationRecord, system: boolean): string {
 }
 
 function browserStateLabel(
-  state: "restarting" | "restarted" | undefined,
+  state: BrowserRestartProgress | undefined,
   sitesStatus?: BrowserSitesState["status"],
 ): string {
+  if (state === "starting") return "Starting…"
+  if (state === "started") return "Started"
   if (state === "restarting") return "Restarting…"
   if (state === "restarted") return "Restarted"
   if (sitesStatus === "stopped") return "Stopped"
   if (sitesStatus === "loading") return "Checking…"
   return "Running"
+}
+
+function browserAction(
+  state: BrowserRestartProgress | undefined,
+  sitesStatus?: BrowserSitesState["status"],
+): { readonly label: "Start" | "Restart"; readonly ariaLabel: string; readonly mode: BrowserRestartMode; readonly busy: boolean } {
+  if (state === "starting") return { label: "Start", ariaLabel: "Start the browser", mode: "start", busy: true }
+  if (state === "restarting") return { label: "Restart", ariaLabel: "Restart the browser", mode: "restart", busy: true }
+  if (state === undefined && sitesStatus === "stopped") return { label: "Start", ariaLabel: "Start the browser", mode: "start", busy: false }
+  return { label: "Restart", ariaLabel: "Restart the browser", mode: "restart", busy: false }
 }
 
 const appAgentPermissionsCopy = {
@@ -211,14 +223,39 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
   readonly openApp?: (kernelId: KernelId, app: RoomApp) => void
   readonly onUninstallApp?: (app: UninstallAppRequest) => void
 }) {
-  const { progress, restart } = useBrowserRestart(host)
+  const { progress, restart, clear } = useBrowserRestart(host)
   const root = useRef<HTMLDivElement>(null)
+  const prevSitesStatusRef = useRef<Map<KernelId, BrowserSitesState["status"]>>(new Map())
   const selected = useSelectedMachine().kernel
   const selectedKernels = kernels.filter(kernel => kernel.id === selected?.id && !kernel.shared)
   const allRestartable = host ? kernels.filter(kernel => !kernel.shared && kernelSupportsBrowserRestart(kernel)) : []
   const restartable = allRestartable.filter(kernel => kernel.id === selected?.id)
   const siteKernels = restartable.filter(kernelSupportsBrowserSignedInSites)
   const { byKernel, signingOut, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id), navigator)
+
+  useEffect(() => {
+    const previous = prevSitesStatusRef.current
+    for (const [id, sitesState] of byKernel) {
+      const prior = previous.get(id)
+      const currentProgress = progress.get(id)
+      // If the browser stops again after an earlier Start/Restart, drop the stale completion badge so the row reverts to Stopped / Start.
+      if (prior !== "stopped" && sitesState.status === "stopped" && (currentProgress === "started" || currentProgress === "restarted")) {
+        clear(id)
+      }
+      previous.set(id, sitesState.status)
+    }
+    for (const id of [...previous.keys()]) {
+      if (!byKernel.has(id)) previous.delete(id)
+    }
+  }, [byKernel, progress, clear])
+
+  const runBrowserAction = (target: OutlineKernel, mode: BrowserRestartMode) =>
+    restart(target.id, mode).then(async () => {
+      if (!kernelSupportsBrowserSignedInSites(target)) return
+      const nextStatus = await refresh(target.id)
+      if (nextStatus === "stopped") clear(target.id)
+    })
+
   useSettingsCommands(root, envelope => {
     if (envelope.command.kind !== "restartBrowser") return
     const kernelId = envelope.command.kernelId
@@ -226,7 +263,8 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
     if (!target || !host) return
     envelope.handled = true
     envelope.detail = { machine: target.name, restarted: true }
-    envelope.pending = restart(target.id).then(() => undefined)
+    const mode: BrowserRestartMode = byKernel.get(target.id)?.status === "stopped" ? "start" : "restart"
+    envelope.pending = runBrowserAction(target, mode)
   })
   return (
     <div ref={root} className="settings-window" data-settings-apps>
@@ -241,6 +279,8 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
             const state = progress.get(kernel.id)
             const supportsSites = kernelSupportsBrowserSignedInSites(kernel)
             const sitesState = supportsSites ? byKernel.get(kernel.id) : undefined
+            const sitesStatus = supportsSites && host ? (sitesState?.status ?? "loading") : sitesState?.status
+            const action = browserAction(state, sitesStatus)
             return (
               <div key={`browser:${kernel.id}`}>
                 <div className="status-row settings-kernel settings-kernel-management-row settings-app-row" data-settings-app="browser" data-settings-kernel={kernel.id} data-restart={state ?? "idle"}>
@@ -248,8 +288,8 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                   <span className="settings-app-identity">
                     <span className="settings-kernel-name">Browser</span>
                   </span>
-                  <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state, supportsSites && host ? (sitesState?.status ?? "loading") : sitesState?.status)}</small>
-                  <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={state === "restarting"} aria-label="Restart the browser" onClick={() => { void restart(kernel.id).then(() => { if (supportsSites) void refresh(kernel.id) }, () => {}) }}>Restart</button></ActionControl>
+                  <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state, sitesStatus)}</small>
+                  <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={action.busy} aria-label={action.ariaLabel} onClick={() => { void runBrowserAction(kernel, action.mode).catch(() => {}) }}>{action.label}</button></ActionControl>
                 </div>
                 {supportsSites ? (
                   <div className="settings-kernels" data-settings-browser-sites={kernel.id} aria-label="Signed-in sites">
