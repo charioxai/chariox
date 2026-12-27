@@ -30,7 +30,7 @@ impl KernelRuntimeState {
 impl ManagedFileOperation {
     /// Record the result before the disk guard drops, so there is no idle gap
     /// between chunks. An interrupted upload can be resumed, but must not keep
-    /// a rented machine awake indefinitely if its sender disappears.
+    /// a managed machine awake indefinitely if its sender disappears.
     pub fn record_upload(&self, id: uuid::Uuid, complete: bool) {
         let state = &self.runtime.owned;
         if !state.managed_activity_transitions.is_enabled() {

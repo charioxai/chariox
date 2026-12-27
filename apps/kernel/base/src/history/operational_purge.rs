@@ -5,7 +5,7 @@
 //! one deleted conversation, and truncates `operational.db-wal`.
 //!
 //! Only tables that hold conversation words (or derived FTS/projection state for those
-//! deleted rows) are touched; billing/accounting tables such as `pending_leased_accounting`
+//! deleted rows) are touched. Accounting tables such as `pending_leased_accounting`
 //! and lease/compaction IDs are never deleted here.
 use std::time::Duration;
 

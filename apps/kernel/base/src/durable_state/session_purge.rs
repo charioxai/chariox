@@ -5,7 +5,7 @@
 //! follower notices without dropping the notices).
 //!
 //! Only word-bearing tables for the deleted `session_id` are touched:
-//! - Money, rental, limit, and routing tables (`durable_acquired_machines`,
+//! - Machine, limit, and routing tables (`durable_acquired_machines`,
 //!   `peer_agent_followers`, `created_peers`, `decision_holders`, `durable_browser_import`,
 //!   `durable_room_setups`, `durable_room_environments`) are NEVER deleted here.
 //! - Nothing runs on kernel startup or in background sweeps; old leftovers or interrupted
