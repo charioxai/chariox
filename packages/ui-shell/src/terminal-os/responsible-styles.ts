@@ -21,4 +21,8 @@ export const responsibleStyles = `
 .terminal-os .workflow-responsible-row > small { min-width: 0; flex: 1 1 0; margin-left: auto; overflow: hidden; color: var(--muted); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .workflow-responsible-row > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); flex: 0 0 auto; margin-left: auto; }
 .terminal-os .workflow-responsible-row > small + .icon { margin-left: 0; }
+@media (max-width: 700px) {
+  .terminal-os .workflow-responsible-menu .nav-row,
+  .terminal-os .workflow-responsible-row { min-height: var(--touch-target); height: auto; }
+}
 `
