@@ -156,7 +156,7 @@ const PromptSound = memo(function PromptSound({
   useEffect(() => {
     setBargeInEnabled(readVoiceBargeInEnabled(storage, principal))
     return onVoiceBargeInChanged((changedPrincipal, choice) => {
-      if (changedPrincipal === principal) setBargeInEnabled(choice !== "disabled")
+      if (changedPrincipal === principal) setBargeInEnabled(choice === "enabled")
     })
   }, [storage, principal])
 

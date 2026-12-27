@@ -3,8 +3,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import type { ClientStorage } from "../platform/client-storage.js"
 import type { FeedWatcher } from "../data/kernel-feed.js"
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
+import { readVoiceBargeInEnabled, voiceBargeInKey } from "./setup-choice.js"
 import { createVoiceSpeakerController } from "./voice-speaker.js"
 
 const kernelId = "k1" as KernelId
@@ -197,4 +199,27 @@ test("Row 1248: swiping Home mid-answer lets the running answer finish, then swi
   await settle()
   assert.equal(f.played.length, 3, "Home's answer is read aloud once Ada finished")
   while (resolvers.length > 0) resolvers.shift()!()
+})
+
+test("Row 2567: read-aloud voice interruption defaults OFF and ignores stale v1 enabled values", () => {
+  const values = new Map<string, unknown>()
+  const storage: ClientStorage = {
+    read: key => values.get(key.name) as never,
+    write: (key, value) => { values.set(key.name, value); return { saved: true } },
+  }
+  assert.equal(readVoiceBargeInEnabled(storage, "owner"), false, "unset preference defaults OFF")
+
+  // A phone upgraded from an earlier build may still carry the old v1 key set to "enabled".
+  values.set("chariox.os.v1.voice-barge-in.owner", "enabled")
+  assert.equal(
+    readVoiceBargeInEnabled(storage, "owner"),
+    false,
+    "stale v1 enabled value must not keep spurious read-aloud barge-in alive",
+  )
+
+  // Explicit opt-in on the current key enables it, and turning it back off disables it.
+  storage.write(voiceBargeInKey("owner"), "enabled")
+  assert.equal(readVoiceBargeInEnabled(storage, "owner"), true, "explicit opt-in enables barge-in")
+  storage.write(voiceBargeInKey("owner"), "disabled")
+  assert.equal(readVoiceBargeInEnabled(storage, "owner"), false, "explicit opt-out disables barge-in")
 })
