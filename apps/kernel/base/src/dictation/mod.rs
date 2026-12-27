@@ -872,45 +872,13 @@ impl DictationService {
         vault: Option<crate::config::UserCredentialVaultConfig>,
     ) -> Result<DictationResult, DaemonError> {
         let (provider, auto_selected) = self.resolved_service(owner, vault.as_ref());
-        self.transcribe_with_resolution(owner, upload_id, vault, provider, auto_selected)
-            .await
-    }
-
-    async fn transcribe_with_resolution(
-        self: &Arc<Self>,
-        owner: &str,
-        upload_id: &str,
-        vault: Option<crate::config::UserCredentialVaultConfig>,
-        provider: DictationProvider,
-        auto_selected: bool,
-    ) -> Result<DictationResult, DaemonError> {
-        self.transcribe_with_resolution_and_hints(
-            owner,
-            upload_id,
-            vault,
-            provider,
-            auto_selected,
-            Vec::new(),
-        )
-        .await
-    }
-
-    async fn transcribe_with_resolution_and_hints(
-        self: &Arc<Self>,
-        owner: &str,
-        upload_id: &str,
-        vault: Option<crate::config::UserCredentialVaultConfig>,
-        provider: DictationProvider,
-        auto_selected: bool,
-        hints: Vec<String>,
-    ) -> Result<DictationResult, DaemonError> {
         self.transcribe_with_resolution_hints_and_pcm(
             owner,
             upload_id,
             vault,
             provider,
             auto_selected,
-            hints,
+            Vec::new(),
             None,
         )
         .await
