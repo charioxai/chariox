@@ -227,7 +227,7 @@ impl CommandRouter {
                     number,
                     handler: crate::local::CallHandlerChoice::Person,
                 } => crate::calls::emergency::normalize_dial_number(number)
-                    .is_ok_and(|dial| crate::calls::emergency::is_emergency_number(&dial, &[])),
+                    .is_ok_and(|dial| self.runtime_state.is_emergency_call_number(&dial)),
                 _ => false,
             },
             LocalDaemonRequest::RespondToInteraction(respond) => {

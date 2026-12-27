@@ -1309,57 +1309,76 @@ impl CallService {
         drop(self.audio_ops.lock().await);
     }
 
+    pub(super) fn emergency_numbers(&self) -> Vec<String> {
+        self.lock()
+            .modem
+            .as_ref()
+            .map(|modem| modem.emergency_numbers.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn emergency_dial_number(&self, number: &str) -> Option<String> {
+        emergency::emergency_dial_number(number, &self.emergency_numbers())
+    }
+
+    pub fn is_emergency_number(&self, number: &str) -> bool {
+        self.emergency_dial_number(number).is_some()
+    }
+
     async fn dial(
         &self,
         modem_id: &str,
         number: &str,
         source: dial_country::DialSource,
     ) -> Result<(ModemCall, String), DaemonError> {
+        // An emergency uses the short number accepted by the modem even while
+        // roaming or unregistered. Keep the person's number in call history.
+        if let Some(short) = self.emergency_dial_number(number) {
+            let call = self.backend.create_and_start_call(modem_id, &short).await?;
+            return Ok((call, number.to_owned()));
+        }
         let mut dial_number = number.to_owned();
         // A SIM swap can leave the watched modem voice-capable but unregistered.
-        // Never delay an emergency dial on an ordinary service check.
-        if !emergency::is_emergency_number(number, &[]) {
-            let modems = self.backend.list_modems().await.map_err(|_| {
+        let modems = self.backend.list_modems().await.map_err(|_| {
+            refuse(
+                "call_service_unavailable",
+                "Could not check mobile service. Try again in a moment.",
+                true,
+            )
+        })?;
+        let modem = modems
+            .iter()
+            .find(|modem| modem.id == modem_id && modem.voice_capable)
+            .ok_or_else(|| {
                 refuse(
                     "call_service_unavailable",
-                    "Could not check mobile service. Try again in a moment.",
+                    "The phone is not ready. Wait for mobile service, then try again.",
                     true,
                 )
             })?;
-            let modem = modems
-                .iter()
-                .find(|modem| modem.id == modem_id && modem.voice_capable)
-                .ok_or_else(|| {
-                    refuse(
-                        "call_service_unavailable",
-                        "The phone is not ready. Wait for mobile service, then try again.",
-                        true,
-                    )
-                })?;
-            if !matches!(
-                modem.state.as_str(),
-                "registered" | "connecting" | "connected" | "disconnecting"
-            ) {
-                return Err(refuse(
-                    "call_service_unavailable",
-                    "Only emergency numbers are available. Wait for mobile service, then try again.",
-                    true,
-                ));
-            }
-            if source == dial_country::DialSource::SavedContactWithoutCountryCode
-                && dial_country::needs_abroad_qualification(number)
-                && (modem.is_roaming() || modem.network_operator_code.is_some())
-            {
-                let sim_home_mcc = if modem.sim_home_mcc.is_some() {
-                    modem.sim_home_mcc.clone()
-                } else if let Some(sim_id) = modem.sim_id.as_deref() {
-                    self.backend.read_sim_home_mcc(sim_id).await.ok().flatten()
-                } else {
-                    None
-                };
-                dial_number =
-                    dial_country::qualify_for_dial(number, source, modem, sim_home_mcc.as_deref());
-            }
+        if !matches!(
+            modem.state.as_str(),
+            "registered" | "connecting" | "connected" | "disconnecting"
+        ) {
+            return Err(refuse(
+                "call_service_unavailable",
+                "Only emergency numbers are available. Wait for mobile service, then try again.",
+                true,
+            ));
+        }
+        if source == dial_country::DialSource::SavedContactWithoutCountryCode
+            && dial_country::needs_abroad_qualification(number)
+            && (modem.is_roaming() || modem.network_operator_code.is_some())
+        {
+            let sim_home_mcc = if modem.sim_home_mcc.is_some() {
+                modem.sim_home_mcc.clone()
+            } else if let Some(sim_id) = modem.sim_id.as_deref() {
+                self.backend.read_sim_home_mcc(sim_id).await.ok().flatten()
+            } else {
+                None
+            };
+            dial_number =
+                dial_country::qualify_for_dial(number, source, modem, sim_home_mcc.as_deref());
         }
         let call = self
             .backend

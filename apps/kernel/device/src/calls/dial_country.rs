@@ -484,6 +484,7 @@ mod tests {
             model: None,
             state: "registered".into(),
             own_numbers: own_numbers.iter().map(|s| (*s).to_owned()).collect(),
+            emergency_numbers: Vec::new(),
             voice_capable: true,
             sim_id: Some("0".into()),
             sim_home_mcc: sim_home_mcc.map(str::to_owned),

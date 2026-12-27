@@ -80,6 +80,8 @@ pub struct ModemInfo {
     pub model: Option<String>,
     pub state: String,
     pub own_numbers: Vec<String>,
+    #[serde(default)]
+    pub emergency_numbers: Vec<String>,
     pub voice_capable: bool,
     /// Numeric SIM id extracted from `modem.generic.sim` (`/org/freedesktop/ModemManager1/SIM/<id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,6 +134,11 @@ impl ModemCall {
 
 pub trait ModemBackend: Send + Sync {
     fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>>;
+    /// Reads SIM-listed emergency numbers for `sim_id` (best-effort; empty when absent or unreadable).
+    /// Called when a modem is watched, never on the ordinary or emergency dial path.
+    fn list_sim_emergency_numbers(&self, _sim_id: &str) -> ModemFuture<'_, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>>;
     /// The ids of every call object the modem keeps, ended ones included, without reading any of them.
     fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>>;
@@ -561,6 +568,20 @@ impl ModemBackend for MmcliModemBackend {
                 modems.push(info);
             }
             Ok(modems)
+        })
+    }
+
+    fn list_sim_emergency_numbers(&self, sim_id: &str) -> ModemFuture<'_, Vec<String>> {
+        let sim_id = sim_id.to_owned();
+        Box::pin(async move {
+            validate_numeric_object_id(&sim_id, "sim")?;
+            let Ok(sim_stdout) = self
+                .run_mmcli(vec!["-J".to_string(), "-i".to_string(), sim_id])
+                .await
+            else {
+                return Ok(Vec::new());
+            };
+            Ok(parse_sim_emergency_numbers_json(&sim_stdout))
         })
     }
 
@@ -1246,6 +1267,7 @@ pub fn parse_modem_detail_json(json: &str) -> Result<ModemInfo, DaemonError> {
         model,
         state,
         own_numbers,
+        emergency_numbers: Vec::new(),
         voice_capable,
         sim_id,
         sim_home_mcc: None,
@@ -1270,6 +1292,27 @@ pub fn parse_sim_home_mcc_json(json: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Parses SIM-listed emergency numbers (`sim.properties.emergency-numbers`) from `mmcli -J -i <id>`.
+pub fn parse_sim_emergency_numbers_json(json: &str) -> Vec<String> {
+    let Ok(value) = parse_json(json) else {
+        return Vec::new();
+    };
+    value
+        .get("sim")
+        .and_then(|node| node.get("properties"))
+        .and_then(|node| node.get("emergency-numbers"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(non_placeholder_str)
+                .filter_map(|raw| normalize_dial_number(&raw).ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_qrtr_port_node(raw: &str) -> Option<u32> {
@@ -1564,6 +1607,7 @@ impl MockModemBackend {
             model: Some("Simulated SDM845".to_string()),
             state: "registered".to_string(),
             own_numbers: vec!["+14155550100".to_string()],
+            emergency_numbers: Vec::new(),
             voice_capable: true,
             sim_id: None,
             sim_home_mcc: None,
