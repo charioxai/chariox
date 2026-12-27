@@ -5,9 +5,6 @@ use super::{person_inbox, text_lock, DurableKernelStateStore, DurableWriteOperat
 use crate::error::DaemonError;
 use crate::local::{CallSnapshot, CallTranscriptLine};
 
-/// An audit row is kept one year (design 1029, section 3).
-pub const CALL_RETENTION_MS: u64 = 365 * 24 * 60 * 60 * 1000;
-
 #[derive(Debug)]
 pub enum CallWrite {
     Save {
@@ -372,16 +369,6 @@ fn apply_write(transaction: &Transaction<'_>, write: &CallWrite) -> rusqlite::Re
                     OR json_extract(excluded.snapshot_json, '$.ended_at_ms') IS NOT NULL",
                 params![call_id, started, snapshot_json, transcript_json, sealed],
             )?;
-            let oldest_kept =
-                i64::try_from(started_at_ms.saturating_sub(CALL_RETENTION_MS)).unwrap_or(0);
-            transaction.execute(
-                "DELETE FROM durable_calls WHERE started_at_ms < ?1",
-                params![oldest_kept],
-            )?;
-            transaction.execute(
-                "DELETE FROM durable_deleted_calls WHERE started_at_ms < ?1",
-                params![oldest_kept],
-            )?;
         }
         CallWrite::MarkMissedSeen => {
             transaction.execute(
@@ -638,13 +625,14 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.windows(9).any(|part| part == b"KEPTWORDS"));
 
-        // The id is forgotten with the year the calls are kept for.
-        let later = with_summary(
-            "call-2",
-            1_900_000_000_000 + CALL_RETENTION_MS + 60_000,
-            "-",
-        );
+        let later = with_summary("call-2", 1_900_000_000_000 + 366 * 86_400_000, "-");
         store.save_call(&later, &[]).unwrap();
-        assert!(!store.call_was_deleted("call-1").unwrap());
+        let (_, transcript) = store.call("call-10").unwrap().expect("keep the older call");
+        assert_eq!(transcript[0].text, "KEPTWORDS said");
+        assert!(store.call_was_deleted("call-1").unwrap());
+        store
+            .save_call(&gone, &[line(0, "GONEWORDS late")])
+            .unwrap();
+        assert!(store.call("call-1").unwrap().is_none());
     }
 }

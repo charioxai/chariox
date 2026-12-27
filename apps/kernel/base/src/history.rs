@@ -50,9 +50,6 @@ pub use session_log::{
     EXTERNAL_PROVIDER_HISTORY_UPDATED_STATUS,
 };
 
-pub const OPERATIONAL_HISTORY_HARD_MAX_BYTES: u64 = 500 * 1024 * 1024;
-pub const OPERATIONAL_HISTORY_HARD_MAX_MB: u32 =
-    (OPERATIONAL_HISTORY_HARD_MAX_BYTES / 1024 / 1024) as u32;
 pub const STEERING_PROMPT_MERGE_KEY_PREFIX: &str = "steering-prompt:";
 /// Where a provider's own turn resumes a prompt held for its background calls: the prompt's
 /// answer reads this segment as well as the one after its own boundary.
@@ -62,7 +59,7 @@ pub const PROMPT_SETTLEMENT_STATUS_METADATA_KEY: &str = "prompt_settlement_statu
 pub const TURN_OUTCOME_METADATA_KEY: &str = "turn_outcome";
 /// Settlements saved before the turn outcome kept a failure here, as `{ cause, retryable, message }`.
 pub const PRE_OUTCOME_FAILURE_METADATA_KEY: &str = "prompt_failure";
-const OPERATIONAL_HISTORY_SIZE_BUDGET_CHECK_BYTES: u64 = 1024 * 1024;
+const OPERATIONAL_HISTORY_WAL_CHECK_INTERVAL_BYTES: u64 = 1024 * 1024;
 const OPERATIONAL_HISTORY_READ_CONNECTIONS: usize = 4;
 const OPERATIONAL_HISTORY_WRITE_QUEUE_LIMIT: usize = 4096;
 const OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT: usize = 256;
@@ -774,8 +771,8 @@ pub struct OperationalHistoryStore {
     /// rewrites and deletes.
     committed_revision: Arc<AtomicU64>,
     range_cache: Arc<range_cache::RangeCache>,
-    reclaim_in_progress: Arc<AtomicBool>,
-    appended_bytes_since_size_check: Arc<AtomicU64>,
+    checkpoint_in_progress: Arc<AtomicBool>,
+    appended_bytes_since_wal_check: Arc<AtomicU64>,
     read_delay_ms: u64,
     #[cfg(any(test, feature = "test-support"))]
     read_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -783,7 +780,6 @@ pub struct OperationalHistoryStore {
     delayed_reads: Arc<AtomicU64>,
     #[cfg(any(test, feature = "test-support"))]
     agent_history_loads: Arc<AtomicU64>,
-    max_size_bytes: u64,
     capture_enabled: Arc<AtomicBool>,
     writer: Arc<OperationalHistoryWriter>,
     pending_model_usage: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
@@ -814,18 +810,6 @@ impl OperationalHistoryStore {
     }
 
     pub fn open_with_read_delay(path: PathBuf, read_delay_ms: u64) -> Result<Self, DaemonError> {
-        Self::open_with_read_delay_and_max_size(
-            path,
-            read_delay_ms,
-            OPERATIONAL_HISTORY_HARD_MAX_BYTES,
-        )
-    }
-
-    pub fn open_with_read_delay_and_max_size(
-        path: PathBuf,
-        read_delay_ms: u64,
-        max_size_bytes: u64,
-    ) -> Result<Self, DaemonError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| DaemonError::SessionHistoryFailed {
                 session_id: None,
@@ -937,8 +921,8 @@ impl OperationalHistoryStore {
             next_sequence: Arc::new(AtomicU64::new(max_sequence + 1)),
             committed_revision,
             range_cache: Arc::default(),
-            reclaim_in_progress: Arc::new(AtomicBool::new(false)),
-            appended_bytes_since_size_check: Arc::new(AtomicU64::new(0)),
+            checkpoint_in_progress: Arc::new(AtomicBool::new(false)),
+            appended_bytes_since_wal_check: Arc::new(AtomicU64::new(0)),
             read_delay_ms,
             #[cfg(any(test, feature = "test-support"))]
             read_gate: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
@@ -946,7 +930,6 @@ impl OperationalHistoryStore {
             delayed_reads: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             agent_history_loads: Arc::default(),
-            max_size_bytes: max_size_bytes.clamp(1, OPERATIONAL_HISTORY_HARD_MAX_BYTES),
             capture_enabled: Arc::new(AtomicBool::new(true)),
             pending_model_usage: Arc::default(),
             flushed_model_usage_alerts: Arc::default(),
@@ -958,7 +941,7 @@ impl OperationalHistoryStore {
                 health: writer_health,
             }),
         };
-        store.enforce_size_budget()?;
+        store.checkpoint_large_wal()?;
         Ok(store)
     }
 
@@ -1447,8 +1430,7 @@ impl OperationalHistoryStore {
         // so concurrent producers retain the existing grouped-write behavior.
         drop(_public_guard);
         self.await_history_write(response)?;
-        self.enforce_size_budget_after_append(estimated_append_bytes)?;
-        Ok(())
+        self.checkpoint_after_append(estimated_append_bytes)
     }
 
     fn enqueue_history_records(
@@ -1668,16 +1650,6 @@ const OPERATIONAL_HISTORY_ANSWERED_SESSION_SQL: &str =
 impl OperationalHistoryStore {
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    pub fn max_size_bytes(&self) -> u64 {
-        self.max_size_bytes
-    }
-
-    fn size_budget_check_interval_bytes(&self) -> u64 {
-        OPERATIONAL_HISTORY_SIZE_BUDGET_CHECK_BYTES
-            .min((self.max_size_bytes / 4).max(1))
-            .max(1)
     }
 }
 

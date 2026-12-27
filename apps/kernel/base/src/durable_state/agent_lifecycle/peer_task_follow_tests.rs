@@ -189,7 +189,7 @@ fn a_turn_reaches_followers_once_and_only_task_completion_settles_the_delegate()
             .unwrap()
             .live
     );
-    let outbox = f.store.peer_agent_outbox_due(100, 10).unwrap();
+    let outbox = f.store.peer_agent_outbox_due(100).unwrap();
     assert_eq!(outbox.len(), 1);
     assert_eq!(outbox[0].occurrence_id, "task-terminal-t1");
     f.apply(Operation::PeerOutboxDelivered {
@@ -204,7 +204,7 @@ fn a_turn_reaches_followers_once_and_only_task_completion_settles_the_delegate()
     assert_eq!(f.task().obligations[0].status, "failed");
     assert_eq!(inbox("early").len(), 1);
     assert!(inbox("late").is_empty());
-    assert!(f.store.peer_agent_outbox_due(100, 11).unwrap().is_empty());
+    assert!(f.store.peer_agent_outbox_due(100).unwrap().is_empty());
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn peer_turn_ended_notifies_peer_followers_without_closing_delegate_obligations(
             .live
     );
     // Cross-kernel follower gets one outbox row.
-    let outbox = f.store.peer_agent_outbox_due(100, 10).unwrap();
+    let outbox = f.store.peer_agent_outbox_due(100).unwrap();
     assert_eq!(outbox.len(), 1, "{outbox:?}");
     assert_eq!(outbox[0].occurrence_id, "task-terminal-turn-2");
 
@@ -322,7 +322,7 @@ fn peer_turn_ended_notifies_peer_followers_without_closing_delegate_obligations(
         public_answer: None,
         now: 11,
     });
-    assert!(f.store.peer_agent_outbox_due(100, 11).unwrap().is_empty());
+    assert!(f.store.peer_agent_outbox_due(100).unwrap().is_empty());
     let watcher_events_after: Vec<_> = f
         .store
         .agent_inbox("other-room", "watcher", 0)

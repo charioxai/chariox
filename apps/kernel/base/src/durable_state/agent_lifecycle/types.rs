@@ -925,11 +925,10 @@ pub enum Operation {
     ReleaseCreatedPeer {
         peer: super::created_peers::CreatedPeer,
     },
-    /// Another attempt later; outcomes past their age are dropped with it.
+    /// Another attempt after a failed delivery.
     PeerOutboxRetry {
         delivery: String,
         at: u64,
-        now: u64,
     },
     /// An event without a sender turn on this kernel, such as a message from a peer on
     /// another kernel; de-duplicated on (room, agent, source, occurrence).

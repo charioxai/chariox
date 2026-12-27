@@ -353,10 +353,9 @@ impl DaemonApp {
         );
 
         let operational_history_started = Instant::now();
-        let operational_history = OperationalHistoryStore::open_with_read_delay_and_max_size(
+        let operational_history = OperationalHistoryStore::open_with_read_delay(
             config.operational_history_path(),
             config.operational_history_read_delay_ms,
-            config.operational_history_max_size_bytes(),
         )?;
         operational_history.set_capture_enabled(config.user_config.history.operational.enabled);
         crate::logging::info_with_fields(

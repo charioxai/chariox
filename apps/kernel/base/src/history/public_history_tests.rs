@@ -940,6 +940,14 @@ fn public_history_assembled_answer_is_bounded_and_uses_only_retained_public_part
         .unwrap();
     assert_eq!(document.text.chars().count(), 64 * 1024);
     assert!(document.truncated);
+    let mut tail = f
+        .store
+        .read_public_message_locked("owner", "room", &second.event_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail.take_page(64 * 1024), None);
+    assert_eq!(tail.text, "界".repeat(80_000 - 64 * 1024));
+    assert!(!tail.truncated);
     f.store
         .connection
         .lock()
@@ -953,6 +961,11 @@ fn public_history_assembled_answer_is_bounded_and_uses_only_retained_public_part
     assert!(f
         .store
         .read_public_history_locked("owner", "room", &second.event_id)
+        .unwrap()
+        .is_none());
+    assert!(f
+        .store
+        .read_public_message_locked("owner", "room", &second.event_id)
         .unwrap()
         .is_none());
     drop(_guard);

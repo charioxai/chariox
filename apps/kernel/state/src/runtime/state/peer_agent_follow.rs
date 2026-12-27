@@ -425,7 +425,7 @@ impl KernelRuntimeState {
         for row in self
             .owned
             .durable_state_store
-            .peer_agent_outbox_due(due_by, now)?
+            .peer_agent_outbox_due(due_by)?
         {
             by_kernel
                 .entry(row.subscriber_kernel_id.clone())
@@ -474,7 +474,6 @@ impl KernelRuntimeState {
             }
             store.agent_lifecycle(Operation::PeerOutboxRetry {
                 delivery,
-                now,
                 at: now.saturating_add(
                     RETRY_FIRST_MS
                         .saturating_mul(1 << row.attempts.min(16))

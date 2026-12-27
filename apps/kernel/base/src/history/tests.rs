@@ -1354,7 +1354,7 @@ fn operational_history_store_appends_and_loads_events_idempotently() {
 }
 
 #[test]
-fn operational_history_amortizes_size_budget_checks_for_small_appends() {
+fn operational_history_amortizes_wal_checks_for_small_appends() {
     let path = std::env::temp_dir().join(format!(
         "chariox-operational-history-amortized-{}-{}.db",
         std::process::id(),
@@ -1364,12 +1364,8 @@ fn operational_history_amortizes_size_budget_checks_for_small_appends() {
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
 
-    let store = OperationalHistoryStore::open_with_read_delay_and_max_size(
-        path.clone(),
-        0,
-        16 * 1024 * 1024,
-    )
-    .expect("operational history store should open");
+    let store =
+        OperationalHistoryStore::open(path.clone()).expect("operational history store should open");
     let entry = SessionHistoryEntry::provider_output(
         "session-amortized",
         "provider-run-amortized",
@@ -1381,20 +1377,15 @@ fn operational_history_amortizes_size_budget_checks_for_small_appends() {
     let event = HistoryEvent::transcript(1, &entry, HistoryEventTurnContext::default());
     store.append(&event).expect("event should append");
     assert!(
-        store
-            .appended_bytes_since_size_check
-            .load(Ordering::Acquire)
-            > 0,
-        "small appends should defer retention work until the byte threshold is reached"
+        store.appended_bytes_since_wal_check.load(Ordering::Acquire) > 0,
+        "small appends should defer the WAL check until the byte threshold is reached"
     );
 
     store
-        .enforce_size_budget()
-        .expect("explicit retention check should succeed");
+        .checkpoint_large_wal()
+        .expect("explicit WAL check should succeed");
     assert_eq!(
-        store
-            .appended_bytes_since_size_check
-            .load(Ordering::Acquire),
+        store.appended_bytes_since_wal_check.load(Ordering::Acquire),
         0
     );
 
@@ -1449,58 +1440,6 @@ fn operational_history_writer_groups_concurrent_acknowledged_appends() {
     );
 
     drop(store);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("db-wal"));
-    let _ = std::fs::remove_file(path.with_extension("db-shm"));
-}
-
-#[test]
-fn operational_history_enforces_size_budget_for_temp_stores() {
-    let path = std::env::temp_dir().join(format!(
-        "chariox-operational-history-cap-{}-{}.db",
-        std::process::id(),
-        super::unix_epoch_ms()
-    ));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("db-wal"));
-    let _ = std::fs::remove_file(path.with_extension("db-shm"));
-
-    let max_size_bytes = 1024 * 1024;
-    let store =
-        OperationalHistoryStore::open_with_read_delay_and_max_size(path.clone(), 0, max_size_bytes)
-            .expect("operational history store should open");
-    for index in 0..80 {
-        let entry = SessionHistoryEntry::provider_output(
-            "session-cap",
-            "provider-run-cap",
-            Some("agent-cap"),
-            TerminalOutputKind::ProviderOutput,
-            Some(format!("chunk-{index}")),
-            "x".repeat(64 * 1024),
-        );
-        let event = HistoryEvent::transcript(index + 1, &entry, HistoryEventTurnContext::default());
-        store.append(&event).expect("event should append");
-    }
-
-    let size = std::fs::metadata(&path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0)
-        + std::fs::metadata(path.with_extension("db-wal"))
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
-    assert!(
-        size <= max_size_bytes,
-        "operational history should stay under the configured hard cap: {size}"
-    );
-    assert!(
-        store
-            .load_session_events("session-cap", None)
-            .expect("events should load")
-            .len()
-            < 80,
-        "oldest events should be pruned once the size cap is exceeded"
-    );
-
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
@@ -1749,4 +1688,55 @@ fn append_prompt_settlement_for_workflow_follow_up_also_settles_source_prompt() 
             .is_none(),
         "empty source prompt id must not be recorded"
     );
+}
+
+#[test]
+fn row2615_operational_history_keeps_event_one_after_growth_and_reopen() {
+    let config = DaemonConfig::for_tests();
+    let path = config.operational_history_path();
+    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+    for sequence in 1..=24 {
+        let entry = SessionHistoryEntry::user_prompt(
+            "room",
+            "attachment",
+            "agent",
+            format!("message {sequence} {}", "x".repeat(64 * 1024)),
+        );
+        store
+            .append(&HistoryEvent::transcript(
+                sequence,
+                &entry,
+                HistoryEventTurnContext::default(),
+            ))
+            .unwrap();
+    }
+    drop(store);
+    let reopened = OperationalHistoryStore::open(path).unwrap();
+    let events = reopened.load_session_events("room", None).unwrap();
+    assert_eq!(events.first().map(|event| event.sequence), Some(1));
+    assert_eq!(events.len(), 24);
+}
+
+#[test]
+fn row2615_room_history_keeps_first_message_after_growth_and_reopen() {
+    let config = DaemonConfig::for_tests();
+    let mut sessions = SessionService::new(&config);
+    let session = sessions
+        .create_session(CreateSessionRequest::new("workspace", "worktree"))
+        .unwrap();
+    let store = SessionHistoryStore::new(config.session_history_root()).unwrap();
+    for sequence in 1..=24 {
+        let entry = SessionHistoryEntry::user_prompt(
+            session.id(),
+            "attachment",
+            "agent",
+            format!("message {sequence} {}", "x".repeat(64 * 1024)),
+        );
+        store.append(&session, &entry).unwrap();
+    }
+    drop(store);
+    let reopened = SessionHistoryStore::new(config.session_history_root()).unwrap();
+    let entries = reopened.load(&session).unwrap();
+    assert!(entries.first().unwrap().text.starts_with("message 1 "));
+    assert_eq!(entries.len(), 24);
 }

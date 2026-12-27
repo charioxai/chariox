@@ -209,12 +209,6 @@ impl CharioxUserConfig {
                     true,
                 )?)
             }
-            "history.operational.max_size_mb" => {
-                self.history.operational.max_size_mb = Some(
-                    parse_config_u32("history.operational.max_size_mb", &value, true)?
-                        .min(crate::history::OPERATIONAL_HISTORY_HARD_MAX_MB),
-                )
-            }
             "history.operational.keep_pinned_sessions" => {
                 self.history.operational.keep_pinned_sessions = Some(parse_config_bool(
                     "history.operational.keep_pinned_sessions",
@@ -642,7 +636,6 @@ impl CharioxUserConfig {
             "history.operational.enabled" => self.history.operational.enabled = true,
             "history.operational.path" => self.history.operational.path = None,
             "history.operational.retention_days" => self.history.operational.retention_days = None,
-            "history.operational.max_size_mb" => self.history.operational.max_size_mb = None,
             "history.operational.keep_pinned_sessions" => {
                 self.history.operational.keep_pinned_sessions = None
             }

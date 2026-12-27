@@ -1,6 +1,9 @@
 # M8 History And Persistence Plan
 
-Status: planned.
+This historical plan describes proposed archive policies. Its automatic deletion
+proposals are superseded. Conversation history stays available until the owner
+deletes it, including after archive export. SQLite checkpoints keep the write-ahead
+log manageable without discarding history.
 
 ## Goal
 
@@ -114,7 +117,6 @@ Initial shape:
 backend = "sqlite"
 path = "~/.chariox/history/operational.db"
 retention_days = 30
-max_size_mb = 5000
 keep_pinned_sessions = true
 archive_inactive_after_days = 30
 archive_deleted_agents = true

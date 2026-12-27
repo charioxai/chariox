@@ -31,6 +31,7 @@ pub mod phone_sign_in;
 pub mod provider_account;
 #[cfg(any(test, feature = "test-support"))]
 pub use provider_account::reconcile_claude_setup_token_expiry_notices;
+pub mod low_space;
 pub mod saving_stopped;
 pub mod slice_updated;
 pub mod sms;
@@ -321,7 +322,12 @@ pub fn execute_set_inbox_card_state(
                 )))
             }
         };
-        if runtime_state.change_saving_stopped_card(&card_id, &request.change, now) {
+        if runtime_state.change_saving_stopped_card(&card_id, &request.change, now)
+            || runtime_state
+                .owned
+                .low_space_card
+                .change(&card_id, &request.change, now)
+        {
             continue;
         }
         by_owner.entry(owner).or_default().push(card_id);
@@ -619,6 +625,11 @@ impl OwnedInbox {
         state.app_rules.extend(authority_app_rules);
         if let Some(notice) = runtime_state.saving_stopped_notice(&account_owner) {
             state.notices.push(notice);
+        } else {
+            runtime_state
+                .owned
+                .low_space_card
+                .include(&account_owner, &mut state, now_ms);
         }
         if cleared_stale {
             runtime_state.record_person_inbox_change();
