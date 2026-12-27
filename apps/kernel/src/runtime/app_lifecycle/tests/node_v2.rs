@@ -257,6 +257,7 @@ export default handlers;
 
 #[test]
 fn kernel_installs_starts_calls_tool_and_stops_contained_node_v2_app() {
+    crate::test_support::isolated_env_test!();
     let scratch = Scratch::new();
     let worker_bin = stage_trusted_node_worker(&scratch.0);
     let bin_dir = worker_bin.parent().unwrap();
@@ -270,6 +271,23 @@ fn kernel_installs_starts_calls_tool_and_stops_contained_node_v2_app() {
     )
     .expect("NodeRuntime::open_beside_dir should discover supported Node LTS on PATH");
     let node_bin = discovered.node_binary().to_path_buf();
+    // An agent call opens the link immediately. Record the host invocation
+    // without depending on a desktop or starting a real browser.
+    let opener = scratch.0.join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    let opened = scratch.0.join("opened");
+    fs::write(
+        &opener,
+        "#!/bin/sh\nprintf '%s' \"$1\" >> \"$OPENED_LINK\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("OPENED_LINK", &opened);
+    std::env::set_var("DISPLAY", ":test");
+    std::env::set_var("PATH", &scratch.0);
     let runtime = runtime();
     let store = scratch.store();
     let (bytes, publisher) = signed_node_v2_package();
@@ -372,8 +390,9 @@ fn kernel_installs_starts_calls_tool_and_stops_contained_node_v2_app() {
     let host_reply = runtime.block_on(host_response.receive()).unwrap();
     assert_eq!(
         store.accept_app_tool_reply(host_reply).unwrap(),
-        json!({ "hasNotify": false, "linkState": "pending" })
+        json!({ "hasNotify": false, "linkState": "accepted" })
     );
+    assert_eq!(fs::read_to_string(opened).unwrap(), "https://example.com");
 
     let list_response = store
         .enqueue_app_tool(
