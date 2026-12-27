@@ -73,6 +73,8 @@ export const phoneWorkSheetStyles = `
   .terminal-os .pane-work-status > .work-copy, .terminal-os .pane-work-status > [data-ui-action] > .work-copy { min-height: var(--touch-target); justify-content: space-between; gap: var(--density-gap); padding: 0; }
   .terminal-os .pane-work-status .work-copy > .icon { flex: 0 0 auto; width: var(--ap-icon); height: var(--ap-icon); color: var(--muted); }
   .terminal-os [data-phone-sheet] .dialog-actions > button { min-height: var(--touch-target); }
+  .terminal-os .shortcut-sheet[data-phone-sheet] .shortcut-row { gap: var(--density-gap); padding-block: var(--density-gap); border-radius: 0; }
+  .terminal-os .shortcut-sheet[data-phone-sheet] .key-binding { height: auto; min-height: var(--touch-target); }
   .terminal-os .phone-sheet-controls button { display: flex; align-items: center; gap: var(--density-pad-inline); min-height: var(--touch-target); padding: 0 var(--density-pad-inline) 0 var(--density-pad-block); border: 0; color: var(--muted); background: transparent; font-weight: 500; }
   .terminal-os .phone-sheet-controls .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os [data-phone-sheet] :is(.agent-option-choices,.app-popup-body) { max-height: none; overflow: visible; }
