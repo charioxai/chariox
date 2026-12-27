@@ -3,6 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { prototypeStyles } from "./prototype-styles.js"
+import { phoneTypeStyles } from "./phone-type-styles.js"
 import { roomViewStyles } from "./room-view-styles.js"
 import { workflowWorkbenchStyles } from "./workflows/workflow-workbench-styles.js"
 
@@ -21,4 +22,12 @@ test("row 2648: shell, room view, and workflow styles use theme font and overlay
   assert.match(prototypeStyles, /\.terminal-os\s+\.avatar\s*\{[^}]*font-family:\s*var\(--serif-font\)/)
   assert.match(roomViewStyles, /font-family:\s*var\(--mono-font\)/)
   assert.match(workflowWorkbenchStyles, /font-family:\s*var\(--mono-font\)/)
+})
+
+test("row 2648: phone type scale excludes .placeholder-view h2 from 24 px titleLarge so empty Settings views match other empty pages", () => {
+  assert.match(
+    phoneTypeStyles,
+    /h2:not\([^)]*\.placeholder-view[^)]*\)/,
+    "phoneTypeStyles excludes .placeholder-view h2 from the 24 px titleLarge rule",
+  )
 })
