@@ -280,6 +280,10 @@ display: flex;
 justify-content: flex-end;
 padding-bottom: var(--density-pad-inline);
 }
+.terminal-os .room-collaborators-empty {
+margin: 0;
+color: var(--muted);
+}
 .terminal-os [data-room-invite] .agent-option-choice {
 align-items: start;
 }
