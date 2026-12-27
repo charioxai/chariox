@@ -244,10 +244,16 @@ test("a phone that cannot read the list after the code has ended says nothing ab
   assert.match(page.text(), /Firefox on Windows is signed in\./)
 })
 
-test("a phone that cannot read its state says why, and goes on when it can", async t => {
+test("a phone that is not signed in to Cloud hides Sign in another device", async t => {
   const page = await open(t, { unread: refused("sign_ins_not_linked", "This phone is not linked to your account. Link it in Settings, Machines.") })
+  assert.equal(Boolean(page.button("Sign in another device")), false)
+  assert.equal(page.text().trim(), "")
+})
+
+test("a phone that cannot read its state says why, and goes on when it can", async t => {
+  const page = await open(t, { unread: refused("sign_ins_offline", "No internet.") })
   await page.press("Sign in another device")
-  assert.match(page.text(), /This phone is not linked to your account\. Link it in Settings, Machines\./)
+  assert.match(page.text(), /No internet\./)
   page.phone.unread = null
   await settle(2_200)
   assert.ok(document.querySelector('[aria-label="Code on the new device"]'))
