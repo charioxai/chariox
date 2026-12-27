@@ -9,6 +9,7 @@ import { build } from "esbuild"
 import { chromium } from "playwright-core"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 import { filesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
+import { overviewStyles } from "@chariox/ui-shell/terminal-os/overview-styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 
@@ -55,4 +56,66 @@ test("Files keeps the path's row while the folder is still being asked for", { t
   const [before, after] = await opened.heights(waiting + known, ".files-path")
   assert.ok(before > 20)
   assert.equal(before, after)
+})
+
+test("Desks overview Empty desk pill has readable wash and phone delete controls meet 44px", { timeout: 60_000 }, async t => {
+  const opened = await openPage(t)
+  if (!opened) return
+  await opened.page.setViewportSize({ width: 390, height: 844 })
+  const bundle = await build({
+    stdin: {
+      contents: `
+        import { createElement } from "react"
+        import { createRoot } from "react-dom/client"
+        import { DeskOverview } from "./desk-overview.js"
+        export function mount(target) {
+          const state = {
+            activeDeskId: "d1",
+            desks: [
+              { id: "d1", name: "Desk 1", windows: [], focusedWindowId: null },
+              { id: "d2", name: "Desk 2", windows: [], focusedWindowId: null },
+            ],
+          }
+          const noop = () => {}
+          createRoot(target).render(createElement(DeskOverview, { state, onSwitch: noop, onAdd: noop, onRemove: noop, onClose: noop }))
+        }
+      `,
+      resolveDir: join(import.meta.dirname, "../../packages/ui-shell/dist/terminal-os"),
+    },
+    bundle: true,
+    write: false,
+    format: "iife",
+    globalName: "deskTest",
+    platform: "browser",
+    define: { "process.env.NODE_ENV": '"production"' },
+  })
+  await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}${overviewStyles}</style><div class="terminal-os"><div class="shell"><div id="host"></div></div></div>`)
+  await opened.page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await opened.page.evaluate(() => globalThis.deskTest.mount(document.getElementById("host")))
+  await opened.page.locator('[data-desk-id="d2"] [data-action="overview-remove-desk"]').click()
+  await opened.page.locator('[data-desk-id="d2"] .desk-delete-confirmation:not([hidden])').waitFor({ state: "visible" })
+  const m = await opened.page.evaluate(() => {
+    const card = document.querySelector('[data-desk-id="d2"]')
+    const empty = card.querySelector(".desk-preview-empty")
+    const emptyCs = getComputedStyle(empty)
+    const del = card.querySelector(".desk-delete-button").getBoundingClientRect()
+    const actions = [...card.querySelectorAll(".desk-delete-confirmation .dialog-actions button")].map(b => ({
+      text: b.textContent.trim(),
+      h: Math.round(b.getBoundingClientRect().height),
+    }))
+    return {
+      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      emptyBg: emptyCs.backgroundColor,
+      emptyPadL: parseFloat(emptyCs.paddingLeft),
+      delW: Math.round(del.width),
+      delH: Math.round(del.height),
+      actions,
+    }
+  })
+  assert.equal(m.overflowX, 0)
+  assert.notEqual(m.emptyBg, "rgba(0, 0, 0, 0)", `Empty desk pill needs visible backdrop wash: ${JSON.stringify(m)}`)
+  assert.ok(m.emptyPadL >= 8, `Empty desk pill needs horizontal padding: ${m.emptyPadL}`)
+  assert.ok(m.delW >= 44 && m.delH >= 44, `Desk delete button >=44x44: ${m.delW}x${m.delH}`)
+  assert.equal(m.actions.length, 2, `Cancel and Delete buttons render: ${JSON.stringify(m.actions)}`)
+  for (const a of m.actions) assert.ok(a.h >= 44, `Desk delete confirmation ${a.text} >=44px: ${a.h}px`)
 })
