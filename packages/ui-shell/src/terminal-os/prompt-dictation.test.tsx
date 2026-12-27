@@ -1341,3 +1341,43 @@ test("waiting microphone in prompt bar cancels on Send and ignores late audio wh
   assert.equal(pressed(shell), "false", "late audio after Send must not start listening")
   assert.equal(field.value, "", "late audio after Send must not write into the prompt")
 })
+
+test("prompt history during microphone startup keeps recording and appends speech to the recalled text", async t => {
+  let push!: (pcm: Uint8Array) => void
+  let aborted = false
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm) {
+      push = onPcm
+      return { stop: async () => {}, abort() { aborted = true } }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  shell.kernel.startedPromptId = "prompt-history"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  const selector = "[data-prompt-input]"
+  const field = shell.doc.querySelector<HTMLTextAreaElement>(selector)!
+  await act(async () => {
+    field.value = "previous prompt"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  await shell.click("[data-action='send-prompt']")
+  assert.equal(field.value, "")
+
+  shell.kernel.dictation.text = "keep this recording"
+  shell.kernel.dictation.partialTexts = []
+  await shell.click(mic)
+  assert.ok(push)
+  assert.equal(pressed(shell), "false")
+  await shell.press({ key: "ArrowUp" }, selector)
+  assert.equal(field.value, "previous prompt")
+  assert.equal(aborted, false, "recalling history must keep the waiting microphone")
+  await shell.press({ key: "ArrowDown" }, selector)
+  assert.equal(field.value, "")
+  await shell.press({ key: "ArrowUp" }, selector)
+  await act(async () => { push(speech) })
+  assert.equal(pressed(shell), "true")
+  await shell.click(mic)
+  assert.equal(field.value, "previous prompt keep this recording")
+})
