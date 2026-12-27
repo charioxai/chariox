@@ -642,3 +642,339 @@ async fn an_urgent_request_read_in_a_turn_is_answered_by_the_message_that_turn_s
         );
     }
 }
+
+#[test]
+fn row2649_turn_end_and_wake_paths_read_constant_history_rows_at_60_and_600_turns() {
+    let run_id = "provider-run-row2649";
+    let measure = |turns: usize| -> (u64, u64, u64, u64) {
+        let f = Fixture::new();
+        let store = &f.runtime.owned.operational_history_store;
+        let mut batch: Vec<(
+            crate::history::SessionHistoryEntry,
+            crate::history::HistoryEventTurnContext,
+        )> = Vec::new();
+        for i in 1..=turns {
+            let pid = format!("prompt-turn-{i:05}");
+            let mut user = crate::history::SessionHistoryEntry::user_prompt(
+                &f.room,
+                "att-2649",
+                &f.child,
+                format!("turn {i} request"),
+            );
+            user.merge_key = Some(format!("prompt:{pid}"));
+            let tool = crate::history::SessionHistoryEntry::provider_output(
+                &f.room,
+                run_id,
+                Some(&f.child),
+                crate::terminal::TerminalOutputKind::ProviderTool,
+                Some(format!("tool:{pid}")),
+                format!("tool output {i}"),
+            );
+            let reply = crate::history::SessionHistoryEntry::provider_output(
+                &f.room,
+                run_id,
+                Some(&f.child),
+                crate::terminal::TerminalOutputKind::ProviderOutput,
+                Some(format!("msg:{pid}")),
+                format!("final answer for turn {i}"),
+            );
+            let ctx = crate::history::HistoryEventTurnContext {
+                session_id: Some(f.room.clone()),
+                agent_id: Some(f.child.clone()),
+                prompt_id: Some(pid),
+                provider_run_id: Some(run_id.into()),
+                ..Default::default()
+            };
+            batch.push((user, ctx.clone()));
+            batch.push((tool, ctx.clone()));
+            batch.push((reply, ctx));
+            if batch.len() >= 150 || i == turns {
+                let refs: Vec<_> = batch.iter().map(|(e, c)| (e, c.clone())).collect();
+                store.append_transcripts(refs).unwrap();
+                batch.clear();
+            }
+        }
+
+        let last_pid = format!("prompt-turn-{turns:05}");
+        let prompt_item = crate::session::PromptQueueItem::new(
+            &last_pid,
+            "att-2649",
+            &f.child,
+            "last turn",
+            crate::session::PromptStatus::Completed,
+        );
+
+        // 1) Turn end (`settle_agent_task_answered_by`)
+        store.reset_history_rows_read();
+        let (task, _) = f
+            .runtime
+            .owned
+            .settle_agent_task_answered_by(&f.room, &f.child, &prompt_item, run_id, run_id, false)
+            .unwrap()
+            .expect("turn end should settle task");
+        let settle_rows = store.history_rows_read();
+
+        // 2) Task public answer (`public_agent_task_answer`)
+        store.reset_history_rows_read();
+        let answer = f
+            .runtime
+            .owned
+            .public_agent_task_answer(&task)
+            .unwrap()
+            .expect("task answer should exist");
+        assert!(answer
+            .to_string()
+            .contains(&format!("final answer for turn {turns}")));
+        let answer_rows = store.history_rows_read();
+
+        // 3) Substantive-answer check (`source_prompt_has_substantive_answer`)
+        store.reset_history_rows_read();
+        assert!(f.runtime.owned.source_prompt_has_substantive_answer(
+            &f.room,
+            &f.child,
+            &last_pid,
+            Some(run_id),
+            0,
+        ));
+        let substantive_rows = store.history_rows_read();
+
+        // 4) Wake continuation original-prompt lookup (`load_user_prompt_by_merge_key`)
+        store.reset_history_rows_read();
+        let key = format!("prompt:{last_pid}");
+        let original = store
+            .load_user_prompt_by_merge_key(&f.room, &f.child, &key)
+            .unwrap()
+            .expect("original prompt should be found");
+        assert!(original.text.contains(&format!("turn {turns} request")));
+        let wake_original_rows = store.history_rows_read();
+
+        (
+            settle_rows,
+            answer_rows,
+            substantive_rows,
+            wake_original_rows,
+        )
+    };
+
+    let (settle_60, answer_60, sub_60, wake_60) = measure(60);
+    let (settle_600, answer_600, sub_600, wake_600) = measure(600);
+    eprintln!(
+            "ROW2649_COUNTS at_60=({settle_60},{answer_60},{sub_60},{wake_60}) at_600=({settle_600},{answer_600},{sub_600},{wake_600})"
+        );
+    assert_eq!(
+        settle_600, settle_60,
+        "turn end at 600 turns must read the same number of history rows as at 60 turns"
+    );
+    assert_eq!(
+        answer_600, answer_60,
+        "task answer at 600 turns must read the same number of history rows as at 60 turns"
+    );
+    assert_eq!(
+            sub_600, sub_60,
+            "substantive answer check at 600 turns must read the same number of history rows as at 60 turns"
+        );
+    assert_eq!(
+            wake_600, wake_60,
+            "wake original-prompt lookup at 600 turns must read the same number of history rows as at 60 turns"
+        );
+}
+
+#[test]
+fn row2649_prompt_spread_over_restart_and_background_answer_matches_full_history() {
+    let f = Fixture::new();
+    let store = &f.runtime.owned.operational_history_store;
+    let run_id = "provider-run-restart";
+    let ctx_for = |pid: &str| crate::history::HistoryEventTurnContext {
+        session_id: Some(f.room.clone()),
+        agent_id: Some(f.child.clone()),
+        prompt_id: Some(pid.to_string()),
+        provider_run_id: Some(run_id.into()),
+        ..Default::default()
+    };
+
+    // 60 older turns that must never be read when inspecting `target`.
+    let mut seed = Vec::new();
+    for i in 1..=60 {
+        let pid = format!("old-{i:04}");
+        let mut u = crate::history::SessionHistoryEntry::user_prompt(
+            &f.room,
+            "att",
+            &f.child,
+            format!("old request {i}"),
+        );
+        u.merge_key = Some(format!("prompt:{pid}"));
+        let a = crate::history::SessionHistoryEntry::provider_output(
+            &f.room,
+            run_id,
+            Some(&f.child),
+            crate::terminal::TerminalOutputKind::ProviderOutput,
+            Some(format!("msg:{pid}")),
+            format!("old answer {i}"),
+        );
+        let ctx = ctx_for(&pid);
+        seed.push((u, ctx.clone()));
+        seed.push((a, ctx));
+    }
+    let seed_refs: Vec<_> = seed.iter().map(|(e, c)| (e, c.clone())).collect();
+    store.append_transcripts(seed_refs).unwrap();
+
+    // Target prompt spread across an interleaved background turn + restart resume + steering,
+    // followed by a newer unrelated prompt.
+    let mut target_start = crate::history::SessionHistoryEntry::user_prompt(
+        &f.room,
+        "att",
+        &f.child,
+        "target original request",
+    );
+    target_start.merge_key = Some("prompt:target".into());
+    let part1 = crate::history::SessionHistoryEntry::provider_output(
+        &f.room,
+        run_id,
+        Some(&f.child),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("msg:part1".into()),
+        "part 1 before restart",
+    );
+
+    let mut bg_prompt = crate::history::SessionHistoryEntry::user_prompt(
+        &f.room,
+        "att",
+        &f.child,
+        "background check",
+    );
+    bg_prompt.merge_key = Some("prompt:bg-task".into());
+    let bg_out = crate::history::SessionHistoryEntry::provider_output(
+        &f.room,
+        run_id,
+        Some(&f.child),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("msg:bg".into()),
+        "unrelated background answer",
+    );
+
+    let mut target_resumed = crate::history::SessionHistoryEntry::user_prompt(
+        &f.room,
+        "att",
+        &f.child,
+        "resume after restart",
+    );
+    target_resumed.merge_key = Some(crate::history::resumed_prompt_merge_key("target"));
+    let part2 = crate::history::SessionHistoryEntry::provider_output(
+        &f.room,
+        run_id,
+        Some(&f.child),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("msg:part2".into()),
+        "part 2 after restart",
+    );
+
+    let mut steer =
+        crate::history::SessionHistoryEntry::user_prompt(&f.room, "att", &f.child, "steering note");
+    steer.merge_key = Some(crate::history::steering_prompt_merge_key("steer-1"));
+    let part3 = crate::history::SessionHistoryEntry::provider_output(
+        &f.room,
+        run_id,
+        Some(&f.child),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("msg:part3".into()),
+        "part 3 after steer",
+    );
+
+    let mut later_prompt = crate::history::SessionHistoryEntry::user_prompt(
+        &f.room,
+        "att",
+        &f.child,
+        "newer prompt after target",
+    );
+    later_prompt.merge_key = Some("prompt:later".into());
+    let later_out = crate::history::SessionHistoryEntry::provider_output(
+        &f.room,
+        run_id,
+        Some(&f.child),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("msg:later".into()),
+        "later unrelated answer",
+    );
+
+    let tail_events = vec![
+        (target_start, ctx_for("target")),
+        (part1, ctx_for("target")),
+        (bg_prompt, ctx_for("bg-task")),
+        (bg_out, ctx_for("bg-task")),
+        (target_resumed, ctx_for("target")),
+        (part2, ctx_for("target")),
+        (steer, ctx_for("steer-1")),
+        (part3, ctx_for("target")),
+        (later_prompt, ctx_for("later")),
+        (later_out, ctx_for("later")),
+    ];
+    let tail_refs: Vec<_> = tail_events.iter().map(|(e, c)| (e, c.clone())).collect();
+    store.append_transcripts(tail_refs).unwrap();
+
+    let full = store
+        .load_session_history_entries(&f.room, Some(&f.child))
+        .unwrap();
+    store.reset_history_rows_read();
+    let scoped = store
+        .load_prompt_turn_history_entries(&f.room, &f.child, "target")
+        .unwrap();
+    let scoped_rows = store.history_rows_read();
+
+    assert_eq!(
+        chariox_kernel_state::runtime::state::agent_task_projection::task_public_outputs(
+            &scoped,
+            "target",
+            Some(run_id),
+        ),
+        chariox_kernel_state::runtime::state::agent_task_projection::task_public_outputs(
+            &full,
+            "target",
+            Some(run_id),
+        ),
+        "scoped prompt-turn load must match full history across restart, steering, and later turns"
+    );
+    assert_eq!(
+        chariox_kernel_state::runtime::state::agent_task_projection::final_answer(
+            &scoped,
+            "target",
+            Some(run_id),
+        ),
+        chariox_kernel_state::runtime::state::agent_task_projection::final_answer(
+            &full,
+            "target",
+            Some(run_id),
+        ),
+    );
+    assert_eq!(
+        scoped_rows, 10,
+        "scoped load must stop at prompt:target and never read the 60 older turns (120 rows)"
+    );
+
+    // Verify the existing index `idx_history_events_agent_sequence` is used with zero new indexes.
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    let mut plan_stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+                 SELECT kind, merge_key, event_json
+                 FROM history_events INDEXED BY idx_history_events_agent_sequence
+                 WHERE agent_id = ?1 AND session_id = ?2
+                 ORDER BY sequence DESC",
+        )
+        .unwrap();
+    let plan: Vec<String> = plan_stmt
+        .query_map(rusqlite::params![&f.child, &f.room], |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let joined = plan.join(" | ");
+    assert!(
+        joined.contains("USING INDEX idx_history_events_agent_sequence"),
+        "expected existing agent_sequence index, got: {joined}"
+    );
+    assert!(
+        !joined.contains("TEMP B-TREE"),
+        "expected backwards index walk without temp sort, got: {joined}"
+    );
+}

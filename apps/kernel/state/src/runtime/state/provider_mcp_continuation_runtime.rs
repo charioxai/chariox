@@ -473,7 +473,7 @@ impl KernelRuntimeState {
             .and_then(|(prompt_id, run_id)| {
                 self.owned
                     .operational_history_store
-                    .load_session_history_entries(session_id, Some(agent_id))
+                    .load_prompt_turn_history_entries(session_id, agent_id, prompt_id)
                     .ok()
                     .map(|entries| {
                         super::agent_task_projection::task_public_outputs(

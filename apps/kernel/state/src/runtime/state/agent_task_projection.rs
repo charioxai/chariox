@@ -138,7 +138,7 @@ impl KernelRuntimeOwnedState {
         }
         let entries = self
             .operational_history_store
-            .load_session_history_entries(&task.room_id, Some(&task.agent_id))?
+            .load_prompt_turn_history_entries(&task.room_id, &task.agent_id, &task.prompt_id)?
             .into_iter()
             .map(|entry| {
                 self.room_secret_observations
