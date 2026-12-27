@@ -2897,9 +2897,13 @@ export class KernelBrowserHost {
     frames.set(sessionId, connection);
     this.pausedMedia.set(tab.target_id, frames);
   }
-  async wakeForViewer(targetId) {
+  async wakeForViewer(targetId, wokenTarget) {
     if (!targetId) return;
-    await this.wakeTarget(targetId);
+    // A restore may already have woken this target before the viewer reattached.
+    // Resume its media only after reattachment, even when it needs no second wake.
+    if (targetId !== wokenTarget || this.frozenTargets?.has(targetId) || this.freezingByTarget?.has(targetId)) {
+      await this.wakeTarget(targetId);
+    }
     const paused = this.pausedMedia.get(targetId);
     if (!paused) return;
     this.pausedMedia.delete(targetId);
@@ -3458,17 +3462,19 @@ export class KernelBrowserHost {
       const binding=stream=>this.displayResumeBinding(stream,signal);
       if (command.op === 'display_resume') {
         const stream = this.displays.get(command.subscription_id);
+        let wokenTarget;
         if (stream) {
           const tid = this.shownTarget(stream);
           const subTab = stream.tab_id ? this.tabs.get(stream.tab_id) : null;
           if (!subTab || this.isForegroundTarget(subTab) || !this.isDeferredUnloaded(stream.tab_id)) {
             await this.wakeTarget(tid);
+            wokenTarget = tid;
             if (subTab && this.isForegroundTarget(subTab)) await this.resumeDeferredRestore(stream.tab_id);
           }
           if (!subTab || !this.isDeferredUnloaded(stream.tab_id)) this.resumeDeferredCrash(tid);
         }
         const resumed = await this.displaySessions.resume(command.subscription_id,scope,command.generation,binding);
-        if (stream && !this.isDeferredUnloaded(stream.tab_id)) await this.wakeForViewer(this.shownTarget(stream));
+        if (stream && !this.isDeferredUnloaded(stream.tab_id)) await this.wakeForViewer(this.shownTarget(stream), wokenTarget);
         await stream?.ensureRegionRender?.();
         if (stream && stream.source_kind !== 'desktop' && !stream.parked && !stream.suspended) {
           const subTab = stream.tab_id ? this.tabs.get(stream.tab_id) : null;
@@ -3500,11 +3506,13 @@ export class KernelBrowserHost {
       // The kernel pump parks an unwatched display (`watch`): no capture, source paused, and each park renews the host
       // binding's 60 s expiry. A viewer's own park (DOM mirror painting) is the Tab's next commit to clear.
       const willUnpark = !command.parked && !(command.watch === true ? stream.viewParked : stream.watchParked);
+      let wokenTarget;
       if (willUnpark) {
         const tid = this.shownTarget(stream);
         const subTab = stream.tab_id ? this.tabs.get(stream.tab_id) : null;
         if (!subTab || this.isForegroundTarget(subTab) || !this.isDeferredUnloaded(stream.tab_id)) {
           await this.wakeTarget(tid);
+          wokenTarget = tid;
           if (subTab && this.isForegroundTarget(subTab)) await this.resumeDeferredRestore(stream.tab_id);
         }
         if (!subTab || !this.isDeferredUnloaded(stream.tab_id)) this.resumeDeferredCrash(tid);
@@ -3519,7 +3527,7 @@ export class KernelBrowserHost {
         this.releaseViewerBackgroundHold(stream.tab_id);
         this.noteTabUnwatched(stream.tab_id);
       } else {
-        if (willUnpark && !this.isDeferredUnloaded(stream.tab_id)) await this.wakeForViewer(this.shownTarget(stream));
+        if (willUnpark && !this.isDeferredUnloaded(stream.tab_id)) await this.wakeForViewer(this.shownTarget(stream), wokenTarget);
         const subTab = stream.tab_id ? this.tabs.get(stream.tab_id) : null;
         if (subTab && subTab.target_id !== this.activeTarget && !this.isDeferredUnloaded(stream.tab_id)) {
           void this.holdBackground(subTab, { linger: false }).catch(() => {});

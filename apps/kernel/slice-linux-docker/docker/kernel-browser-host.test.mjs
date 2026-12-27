@@ -278,6 +278,8 @@ test('MP-08/MP-10 push credit waits on encoder readiness and retires the base on
   host.compositors.set(tab.tab_id,{document:tab.document_id,source,ready:Promise.resolve(source)});host.displays.set(stream.subscription_id,stream);
   const before=sent.length,started=performance.now();
   const credit={op:'screenshot',display_subscription_id:'push',generation:opened.generation,after_sequence:0,push:{reset:false,congested:false}};
+  // Exercise an active stream. A settled stream with no recent push uses the idle budget.
+  stream.pushedAt=started;
   const result=await host.request(credit);
   assert.equal(result.frame_sent,false);assert.ok(performance.now()-started>=90,'an empty push credit waits for its budget');
   assert.ok(waits.length>=1&&waits.every(ms=>ms>0&&ms<=100),'waits are bounded by the credit budget');
