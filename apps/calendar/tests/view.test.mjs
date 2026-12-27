@@ -1570,3 +1570,119 @@ test('row 1447: tapping an empty time in Day and Week creates at :00 or :30, and
     await page.locator('#editor').waitFor({ state: 'hidden' });
   }
 });
+
+test('row 1447: Search shows status while typing, empty result, date-grouped results jumping back to the day, and List spans 90 days; repeating editor offers this-only vs future scope', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = '2030-01-02T09:00:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Spring Review',
+    startMs: Date.parse('2030-03-01T14:00:00Z'),
+    endMs: Date.parse('2030-03-01T15:00:00Z'),
+    timeZone: 'UTC',
+  });
+  app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Weekly Standup',
+    startMs: Date.parse('2030-01-02T10:00:00Z'),
+    endMs: Date.parse('2030-01-02T10:30:00Z'),
+    repeat: 'WEEKLY',
+    until: '2030-01-23',
+    timeZone: 'UTC',
+  });
+
+  const context = await browser.newContext({
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    viewport: { width: 390, height: 844 },
+  });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(3000);
+  let holdSearch = null;
+  await page.exposeFunction('invoke', async (name, input) => {
+    if (name === 'calendar_search' && input.query === 'spring') {
+      await new Promise((resolve) => { holdSearch = resolve; });
+    }
+    return app.tools[name](input);
+  });
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+
+  // 1. List view shows events up to 90 days ahead (including March 1, 58 days out).
+  await page.click('[data-mode="list"]');
+  await page.locator('#grid.list').waitFor();
+  await page.locator('#grid.list .event', { hasText: 'Spring Review' }).waitFor();
+
+  // 2. Search shows "Searching…" while in flight, groups results by date heading, jumps back to the day, and reports empty result.
+  await page.click('#search');
+  await page.locator('#searchDialog[open]').waitFor();
+  await page.fill('#searchInput', 'spring');
+  await page.locator('#searchStatus', { hasText: 'Searching…' }).waitFor();
+  holdSearch();
+  await page.locator('#searchResults h2 .agenda-day', { hasText: /Mar 1/ }).waitFor();
+  await page.locator('#searchResults .event', { hasText: 'Spring Review' }).click();
+  await page.locator('#detail[open]').waitFor();
+  await page.click('#close');
+  await page.locator('#grid.day').waitFor();
+  await page.getByRole('heading', { name: 'Friday, Mar 1', exact: true, level: 1 }).waitFor();
+
+  await page.click('#search');
+  await page.fill('#searchInput', 'zzz-nonexistent');
+  await page.locator('#searchStatus', { hasText: 'No matching events' }).waitFor();
+  await page.click('#searchClose');
+
+  // 3. Repeating event: opening 2nd occurrence (Jan 9) offers Edit and lets the user choose "This event only".
+  await page.click('#today');
+  await page.click('[data-mode="month"]');
+  await page.locator('#grid.month').waitFor();
+  await page.locator('.date:not(.outside)', { hasText: /^9/ }).click();
+  await page.locator('.date[aria-pressed="true"]', { hasText: /^9/ }).click();
+  await page.locator('#grid.day').waitFor();
+  await page.locator('#grid.day .event', { hasText: 'Weekly Standup' }).click();
+  await page.locator('#detail[open]').waitFor();
+  await page.locator('#edit').waitFor({ state: 'visible' });
+  await page.click('#edit');
+  await page.locator('#editor[open]').waitFor();
+  await page.fill('#title', 'One-off Standup');
+  await page.click('#save');
+  await page.locator('#repeatScope').waitFor({ state: 'visible' });
+  await page.click('#scopeThis');
+  await page.locator('#editor').waitFor({ state: 'hidden' });
+  await page.locator('#grid.day .event', { hasText: 'One-off Standup' }).waitFor();
+  // Jan 16 still has original "Weekly Standup".
+  const eventsJan = app.tools.calendar_events({
+    startMs: Date.parse('2030-01-01T00:00:00Z'),
+    endMs: Date.parse('2030-01-25T00:00:00Z'),
+  }).events;
+  assert.deepEqual(
+    eventsJan.map((e) => e.title),
+    ['Weekly Standup', 'One-off Standup', 'Weekly Standup', 'Weekly Standup'],
+  );
+});

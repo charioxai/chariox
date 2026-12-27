@@ -427,3 +427,93 @@ test('calendar_people searches shared contacts and degrades cleanly without cont
     people: [],
   });
 });
+
+test('row 1447: unbounded calendar_search prefers upcoming matches over older history', async (t) => {
+  const { tools } = open(t);
+  // Create 55 old matching events before now, plus 2 upcoming matches.
+  for (let i = 1; i <= 55; i++) {
+    const oldStart = startMs - (i + 1) * 86400000;
+    await tools.calendar_create({
+      calendarId: 'local',
+      title: `Retro #${i}`,
+      startMs: oldStart,
+      endMs: oldStart + 3600000,
+    });
+  }
+  await tools.calendar_create({
+    calendarId: 'local',
+    title: 'Retro Next Week',
+    startMs: startMs + 7 * 86400000,
+    endMs: startMs + 7 * 86400000 + 3600000,
+  });
+  await tools.calendar_create({
+    calendarId: 'local',
+    title: 'Retro Today',
+    startMs,
+    endMs,
+  });
+  const found = tools.calendar_search({ query: 'retro', limit: 50 }).events.map((e) => e.title);
+  assert.equal(found[0], 'Retro Today', 'nearest upcoming match must appear first');
+  assert.equal(found[1], 'Retro Next Week', 'later upcoming match must not be truncated by 50+ past matches');
+  assert.equal(found.length, 50);
+});
+
+test('row 1447: repeating events support changing or deleting this event only vs this and future events', async (t) => {
+  const { tools } = open(t);
+  await tools.calendar_create({
+    ...input,
+    title: 'Weekly Sync',
+    repeat: 'WEEKLY',
+    until: '2030-04-26',
+    timeZone: 'UTC',
+  });
+  const span = { startMs: startMs - 86400000, endMs: startMs + 30 * 86400000 };
+  const initial = tools.calendar_events(span).events;
+  assert.equal(initial.length, 4, '4 weekly occurrences created');
+
+  // 1. Edit ONLY the 2nd occurrence (scope: "this"): detaches it without changing 1st, 3rd, or 4th.
+  const second = initial[1];
+  await tools.calendar_edit({
+    id: second.id,
+    revision: second.revision,
+    title: 'Special Sync',
+    scope: 'this',
+  });
+  const afterThisEdit = tools.calendar_events(span).events;
+  assert.deepEqual(
+    afterThisEdit.map((e) => e.title),
+    ['Weekly Sync', 'Special Sync', 'Weekly Sync', 'Weekly Sync'],
+  );
+
+  // 2. Edit the 3rd occurrence for THIS AND FUTURE (scope: "future"): leaves 1st and 2nd untouched, updates 3rd and 4th.
+  const third = afterThisEdit[2];
+  await tools.calendar_edit({
+    id: third.id,
+    revision: third.revision,
+    title: 'Renamed Sync',
+    repeat: 'WEEKLY',
+    until: '2030-04-26',
+    scope: 'future',
+  });
+  const afterFutureEdit = tools.calendar_events(span).events;
+  assert.deepEqual(
+    afterFutureEdit.map((e) => e.title),
+    ['Weekly Sync', 'Special Sync', 'Renamed Sync', 'Renamed Sync'],
+  );
+
+  // 3. Delete ONLY the 4th occurrence (scope: "this"): leaves 1st, 2nd, 3rd intact.
+  const fourth = afterFutureEdit[3];
+  await tools.calendar_delete({ id: fourth.id, revision: fourth.revision, scope: 'this' });
+  assert.deepEqual(
+    tools.calendar_events(span).events.map((e) => e.title),
+    ['Weekly Sync', 'Special Sync', 'Renamed Sync'],
+  );
+
+  // 4. Delete THIS AND FUTURE from the 1st occurrence (scope: "future"): removes remaining occurrences of original series (1st), leaving detached 2nd and split 3rd.
+  const remaining = tools.calendar_events(span).events;
+  await tools.calendar_delete({ id: remaining[0].id, revision: remaining[0].revision, scope: 'future' });
+  assert.deepEqual(
+    tools.calendar_events(span).events.map((e) => e.title),
+    ['Special Sync', 'Renamed Sync'],
+  );
+});

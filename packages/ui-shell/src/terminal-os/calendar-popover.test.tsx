@@ -203,3 +203,14 @@ test("row 1447: month grid shows event dots on busy timed and multi-day all-day 
   assert.equal(panel.querySelectorAll(".calendar-day-dot").length, 0, "dots clear while the next month loads")
   await act(async () => finishNext([]))
 })
+
+test("row 1447: Omarchy-inspired top-bar calendar shows ISO week numbers and clicking an agenda event opens Calendar", async () => {
+  const actions = show(async () => [entry("Design review", 29, 14)])
+  const panel = screen.getByRole("dialog")
+  const eventButton = await screen.findByRole("button", { name: /Design review/ })
+  // February 2028 starts on Tuesday in ISO week 5 and ends on Tuesday Feb 29 in ISO week 9.
+  const weeks = [...panel.querySelectorAll("[data-iso-week]")].map(el => el.getAttribute("data-iso-week"))
+  assert.deepEqual(weeks, ["5", "6", "7", "8", "9"], "ISO week numbers render alongside every month row")
+  fireEvent.click(eventButton)
+  assert.deepEqual(actions, ["dismiss", "open"], "clicking an agenda event dismisses the popover and opens Calendar")
+})
