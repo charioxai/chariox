@@ -324,13 +324,19 @@ export async function startBrowserLivePcmCapture(
         if (stopped) return
         stopped = true
         if (beepDetector && !switchingToFallback && pendingPcm.length > 0) {
+          const finalVerdict = beepDetector.finish()
           const buffered = pendingPcm
           pendingPcm = []
           beepDetector = null
-          for (const chunk of buffered) {
-            events?.onAudioPiece?.()
-            onPcm(chunk)
+          if (finalVerdict === "real") {
+            for (const chunk of buffered) {
+              events?.onAudioPiece?.()
+              onPcm(chunk)
+            }
           }
+        } else {
+          pendingPcm = []
+          beepDetector = null
         }
         clearStallTimer()
         detachTrackListeners()
@@ -519,7 +525,9 @@ export async function beginBrowserBatchDictation(
     stopBeepProbe = () => {}
     stopMeter()
     stopMeter = () => {}
-    activeStream.getTracks().forEach(track => track.stop())
+    if (!switchingToFallback) {
+      activeStream.getTracks().forEach(track => track.stop())
+    }
   }
   const mimeType = preferredTypes.find(type => MediaRecorder.isTypeSupported?.(type))
   let recorder: BrowserDictationRecorder
@@ -535,6 +543,8 @@ export async function beginBrowserBatchDictation(
   let prefixDecodeFailures = 0
   let recorderGeneration = 0
   let beepClassificationPending = false
+  let beepDetector: ChromeFakeBeepDetector | null = null
+  let switchingToFallback = false
 
   // The recorder can end by itself (the microphone was unplugged or its track ended); what it recorded still counts.
   let settled = false
@@ -653,6 +663,7 @@ export async function beginBrowserBatchDictation(
         const probeProcessor = probeCtx.createScriptProcessor(2048, 1, 1)
         const probeGain = typeof probeCtx.createGain === "function" ? probeCtx.createGain() : null
         const detector = createChromeFakeBeepDetector(probeCtx.sampleRate)
+        beepDetector = detector
         let probeClosed = false
         const closeProbe = () => {
           if (probeClosed) return
@@ -671,6 +682,7 @@ export async function beginBrowserBatchDictation(
           closeProbe()
           if (verdict === "real") {
             beepClassificationPending = false
+            beepDetector = null
             maybeDecodePrefix(recorderGeneration, true)
             return
           }
@@ -678,6 +690,8 @@ export async function beginBrowserBatchDictation(
           recorderGeneration += 1
           const nextGeneration = recorderGeneration
           beepClassificationPending = false
+          beepDetector = null
+          switchingToFallback = true
           const oldRecorder = recorder
           oldRecorder.ondataavailable = null; oldRecorder.onstop = null; oldRecorder.onerror = null
           try { oldRecorder.stop() } catch { /* ignore */ }
@@ -702,12 +716,17 @@ export async function beginBrowserBatchDictation(
                 recorder = new MediaRecorder(activeStream, mimeType ? { mimeType } : undefined)
                 wireRecorder(recorder, nextGeneration)
                 recorder.start(batchTimesliceMs)
+                switchingToFallback = false
                 if (onLevel) stopMeter = startStreamLevelMeter(activeStream, AudioContext, onLevel)
               } catch {
+                switchingToFallback = false
                 notifyStreamEnded()
               }
             },
-            () => { if (!stopped) notifyStreamEnded() },
+            () => {
+              switchingToFallback = false
+              if (!stopped) notifyStreamEnded()
+            },
           )
         }
         probeSource.connect(probeProcessor)
@@ -740,6 +759,20 @@ export async function beginBrowserBatchDictation(
     stop() {
       stopped = true
       clearPieceStall()
+      const discardFakeBeep =
+        switchingToFallback
+        || (beepClassificationPending && beepDetector?.finish() === "fakeBeep")
+      beepClassificationPending = false
+      beepDetector = null
+      if (discardFakeBeep) {
+        parts.length = 0
+        recorder.ondataavailable = null; recorder.onstop = null; recorder.onerror = null
+        if (recorder.state !== "inactive") {
+          try { recorder.stop() } catch { /* ignore */ }
+        }
+        resolveFinished(new Blob([]))
+        return finished.finally(release).then(() => new Uint8Array(0))
+      }
       if (recorder.state !== "inactive") {
         try {
           recorder.stop()
@@ -768,6 +801,8 @@ export async function beginBrowserBatchDictation(
     },
     abort() {
       stopped = true
+      beepClassificationPending = false
+      beepDetector = null
       clearPieceStall()
       recorder.ondataavailable = null; recorder.onstop = null; recorder.onerror = null
       try { recorder.stop() } catch { /* Already inactive. */ }

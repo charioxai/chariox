@@ -715,3 +715,359 @@ test("row 2530: live dictation keeps opaque Linux default when real audio flows,
     batch.abort()
   }
 })
+
+test("row 2530: Stop between first and second Chrome AUDIO_FAKE beep discards undecided beep while keeping real short speech", async () => {
+  const sampleRate = 16_000
+  const makeSingleBeep = (totalMs: number, startMs = 480, durationMs = 100, freqHz = 325): Float32Array => {
+    const out = new Float32Array(Math.round((sampleRate * totalMs) / 1000))
+    const s0 = Math.round((sampleRate * startMs) / 1000)
+    const s1 = Math.min(out.length, Math.round((sampleRate * (startMs + durationMs)) / 1000))
+    for (let i = s0; i < s1; i++) {
+      out[i] = 0.55 * Math.sin((2 * Math.PI * freqHz * (i - s0)) / sampleRate)
+    }
+    return out
+  }
+  const makeShortRealSpeech = (totalMs: number, startMs = 150, durationMs = 160): Float32Array => {
+    const out = new Float32Array(Math.round((sampleRate * totalMs) / 1000))
+    const s0 = Math.round((sampleRate * startMs) / 1000)
+    const s1 = Math.min(out.length, Math.round((sampleRate * (startMs + durationMs)) / 1000))
+    for (let i = s0; i < s1; i++) {
+      const t = (i - s0) / sampleRate
+      const env = Math.sin((Math.PI * (i - s0)) / Math.max(1, s1 - s0))
+      // Voiced syllable with pitch glide + formants (irregular zero-crossings, unlike pure sine beep).
+      const f0 = 210 + 70 * (t / (durationMs / 1000))
+      out[i] = env * (
+        0.24 * Math.sin(2 * Math.PI * f0 * t)
+        + 0.18 * Math.sin(2 * Math.PI * (f0 * 2.7) * t + 0.4)
+        + 0.14 * Math.sin(2 * Math.PI * 1650 * t + 1.1)
+      )
+    }
+    return out
+  }
+  const makeSoftShortSpeech = (totalMs: number, startMs = 120, durationMs = 180): Float32Array => {
+    const out = new Float32Array(Math.round((sampleRate * totalMs) / 1000))
+    const s0 = Math.round((sampleRate * startMs) / 1000)
+    const s1 = Math.min(out.length, Math.round((sampleRate * (startMs + durationMs)) / 1000))
+    for (let i = s0; i < s1; i++) {
+      const t = (i - s0) / sampleRate
+      out[i] = 0.018 * Math.sin(2 * Math.PI * 260 * t) + 0.012 * Math.sin(2 * Math.PI * 520 * t)
+    }
+    return out
+  }
+
+  const linuxDevices = [
+    { kind: "audioinput", deviceId: "default", groupId: "grp-default-hash", label: "Default" },
+    { kind: "audioinput", deviceId: "hw-first", groupId: "grp-first", label: "First Mic" },
+    { kind: "audioinput", deviceId: "hw-second", groupId: "grp-second", label: "Second Mic" },
+  ]
+
+  // 1. Live dictation: Stop between 1st and 2nd simulated beep (750 ms total, 1st beep at 480 ms) -> 0 bytes emitted!
+  for (const durationMs of [100, 25]) {
+    let defaultStopped = 0
+    const gumRequests: unknown[] = []
+    const defaultStream = {
+      id: `live-single-beep-${durationMs}`,
+      getTracks: () => [{ label: "Default", readyState: "live", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "Default", readyState: "live", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+
+    let processor: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+    class FakeCtx {
+      state = "running"
+      sampleRate = sampleRate
+      destination = {}
+      createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+      createScriptProcessor() {
+        processor = { onaudioprocess: null }
+        return Object.assign(processor, { connect() {}, disconnect() {} })
+      }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+      async close() {}
+    }
+
+    const emitted: Uint8Array[] = []
+    const live = await startBrowserLivePcmCapture(
+      pcm => emitted.push(pcm),
+      {
+        enumerateDevices: async () => linuxDevices,
+        getUserMedia: async constraints => {
+          gumRequests.push((constraints.audio as MediaTrackConstraints).deviceId ?? null)
+          return defaultStream
+        },
+        AudioContext: FakeCtx as unknown as new () => AudioContext,
+      },
+    )
+
+    const singleBeep = makeSingleBeep(750, 480, durationMs, 325)
+    for (let off = 0; off + 320 <= singleBeep.length; off += 320) {
+      processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => singleBeep.subarray(off, off + 320) } })
+    }
+    await live.stop()
+
+    assert.equal(emitted.length, 0, `live Stop between 1st and 2nd beep (${durationMs}ms) must not emit undecided beep PCM`)
+    assert.equal(defaultStopped, 1, "default stream must be stopped on Stop")
+    assert.deepEqual(gumRequests, [null], "Stop before 2nd beep must not open fallback mic after stopping")
+  }
+
+  // 2. Batch dictation: Stop between 1st and 2nd simulated beep -> 0 progressive bytes and 0 tail bytes!
+  {
+    let defaultStopped = 0
+    let decodeCalls = 0
+    const recorders: Array<{ state: "inactive" | "recording" | "paused"; ondataavailable: ((ev: { readonly data: Blob }) => void) | null; onstop: (() => void) | null; onerror: (() => void) | null; stop(): void }> = []
+    const defaultStream = {
+      id: "batch-single-beep",
+      getTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+
+    let probeProc: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+    class ProbeCtx {
+      state = "running"
+      sampleRate = sampleRate
+      destination = {}
+      createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+      createScriptProcessor() {
+        probeProc = { onaudioprocess: null }
+        return Object.assign(probeProc, { connect() {}, disconnect() {} })
+      }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+      async decodeAudioData() {
+        decodeCalls += 1
+        return { duration: 0.75, sampleRate, getChannelData: () => new Float32Array(Math.round(sampleRate * 0.75)).fill(0.25) }
+      }
+      async close() {}
+    }
+    class OfflineDec {
+      async decodeAudioData() {
+        decodeCalls += 1
+        return { duration: 0.75, sampleRate, getChannelData: () => new Float32Array(Math.round(sampleRate * 0.75)).fill(0.25) }
+      }
+    }
+    class FakeBatchRecorder {
+      state: "inactive" | "recording" | "paused" = "inactive"
+      ondataavailable: ((event: { readonly data: Blob }) => void) | null = null
+      onstop: (() => void) | null = null
+      onerror: (() => void) | null = null
+      constructor() { recorders.push(this) }
+      start() { this.state = "recording" }
+      stop() { this.state = "inactive"; this.onstop?.() }
+    }
+
+    const uploadedPcm: Uint8Array[] = []
+    const batch = await beginBrowserBatchDictation(
+      {
+        enumerateDevices: async () => linuxDevices,
+        getUserMedia: async () => defaultStream,
+        MediaRecorder: FakeBatchRecorder as unknown as Parameters<typeof beginBrowserBatchDictation>[0]["MediaRecorder"],
+        AudioContext: ProbeCtx as unknown as new () => AudioContext,
+        OfflineAudioContext: OfflineDec as unknown as new (c: number, l: number, r: number) => OfflineAudioContext,
+      },
+      pcm => uploadedPcm.push(pcm),
+    )
+
+    recorders[0]!.ondataavailable?.({ data: new Blob([new Uint8Array(4096)]) })
+    const singleBeep = makeSingleBeep(750, 480, 100, 325)
+    for (let off = 0; off + 320 <= singleBeep.length; off += 320) {
+      probeProc!.onaudioprocess?.({ inputBuffer: { getChannelData: () => singleBeep.subarray(off, off + 320) } })
+    }
+    const tail = await batch.stop()
+
+    assert.equal(uploadedPcm.length, 0, "batch progressive upload must stay empty for undecided beep")
+    assert.equal(tail.byteLength, 0, "batch Stop between 1st and 2nd beep must return 0 PCM bytes")
+    assert.equal(decodeCalls, 0, "batch Stop must not decode an undecided beep recording")
+    assert.equal(defaultStopped, 1, "default stream must be stopped on batch Stop")
+  }
+
+  // 3. Live dictation: genuinely short real speech (160 ms formant syllable and soft 180 ms speech) stopped quickly (< 600 ms) IS KEPT!
+  for (const [label, speech] of [
+    ["voiced-formant-160ms", makeShortRealSpeech(550, 150, 160)],
+    ["soft-speech-180ms", makeSoftShortSpeech(500, 120, 180)],
+  ] as const) {
+    let defaultStopped = 0
+    const defaultStream = {
+      id: `live-short-${label}`,
+      getTracks: () => [{ label: "Default", readyState: "live", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "Default", readyState: "live", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+
+    let processor: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+    class FakeCtx {
+      state = "running"
+      sampleRate = sampleRate
+      destination = {}
+      createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+      createScriptProcessor() {
+        processor = { onaudioprocess: null }
+        return Object.assign(processor, { connect() {}, disconnect() {} })
+      }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+      async close() {}
+    }
+
+    const emitted: Uint8Array[] = []
+    const live = await startBrowserLivePcmCapture(
+      pcm => emitted.push(pcm),
+      {
+        enumerateDevices: async () => linuxDevices,
+        getUserMedia: async () => defaultStream,
+        AudioContext: FakeCtx as unknown as new () => AudioContext,
+      },
+    )
+
+    let fedSamples = 0
+    for (let off = 0; off + 320 <= speech.length; off += 320) {
+      processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => speech.subarray(off, off + 320) } })
+      fedSamples += 320
+    }
+    await live.stop()
+
+    const totalBytes = emitted.reduce((sum, buf) => sum + buf.byteLength, 0)
+    assert.equal(totalBytes, fedSamples * 2, `live Stop must preserve all short real speech (${label})`)
+    assert.equal(defaultStopped, 1)
+  }
+
+  // 4. Batch dictation: genuinely short real speech stopped quickly (< 600 ms) IS KEPT!
+  for (const [label, speech] of [
+    ["voiced-formant-160ms", makeShortRealSpeech(550, 150, 160)],
+    ["soft-speech-180ms", makeSoftShortSpeech(500, 120, 180)],
+  ] as const) {
+    let defaultStopped = 0
+    const recorders: Array<{ state: "inactive" | "recording" | "paused"; ondataavailable: ((ev: { readonly data: Blob }) => void) | null; onstop: (() => void) | null; onerror: (() => void) | null; stop(): void }> = []
+    const defaultStream = {
+      id: `batch-short-${label}`,
+      getTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+
+    let probeProc: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+    class ProbeCtx {
+      state = "running"
+      sampleRate = sampleRate
+      destination = {}
+      createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+      createScriptProcessor() {
+        probeProc = { onaudioprocess: null }
+        return Object.assign(probeProc, { connect() {}, disconnect() {} })
+      }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+      async close() {}
+    }
+    class OfflineDec {
+      async decodeAudioData() {
+        return { duration: speech.length / sampleRate, sampleRate, getChannelData: () => speech }
+      }
+    }
+    class FakeBatchRecorder {
+      state: "inactive" | "recording" | "paused" = "inactive"
+      ondataavailable: ((event: { readonly data: Blob }) => void) | null = null
+      onstop: (() => void) | null = null
+      onerror: (() => void) | null = null
+      constructor() { recorders.push(this) }
+      start() { this.state = "recording" }
+      stop() { this.state = "inactive"; this.onstop?.() }
+    }
+
+    const uploadedPcm: Uint8Array[] = []
+    const batch = await beginBrowserBatchDictation(
+      {
+        enumerateDevices: async () => linuxDevices,
+        getUserMedia: async () => defaultStream,
+        MediaRecorder: FakeBatchRecorder as unknown as Parameters<typeof beginBrowserBatchDictation>[0]["MediaRecorder"],
+        AudioContext: ProbeCtx as unknown as new () => AudioContext,
+        OfflineAudioContext: OfflineDec as unknown as new (c: number, l: number, r: number) => OfflineAudioContext,
+      },
+      pcm => uploadedPcm.push(pcm),
+    )
+
+    recorders[0]!.ondataavailable?.({ data: new Blob([new Uint8Array(4096)]) })
+    for (let off = 0; off + 320 <= speech.length; off += 320) {
+      probeProc!.onaudioprocess?.({ inputBuffer: { getChannelData: () => speech.subarray(off, off + 320) } })
+    }
+    const tail = await batch.stop()
+    const totalBytes = uploadedPcm.reduce((sum, buf) => sum + buf.byteLength, 0) + tail.byteLength
+    assert.equal(totalBytes, speech.length * 2, `batch Stop must preserve all short real speech (${label})`)
+    assert.equal(defaultStopped, 1)
+  }
+
+  // 5. Batch dictation: Stop while fallbackToConcrete is in flight after 2nd beep returns 0 bytes and stops late replacement stream!
+  {
+    let defaultStopped = 0
+    let replacementStopped = 0
+    let decodeCalls = 0
+    let resolveFallback!: (stream: MediaStream) => void
+    const defaultStream = {
+      id: "batch-inflight-default",
+      getTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+    const replacementStream = {
+      id: "batch-inflight-concrete",
+      getTracks: () => [{ label: "First Mic", readyState: "live", muted: false, getSettings: () => ({ deviceId: "hw-first" }), stop: () => { replacementStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "First Mic", readyState: "live", muted: false, getSettings: () => ({ deviceId: "hw-first" }), stop: () => { replacementStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+
+    let probeProc: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+    class ProbeCtx {
+      state = "running"
+      sampleRate = sampleRate
+      destination = {}
+      createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+      createScriptProcessor() {
+        probeProc = { onaudioprocess: null }
+        return Object.assign(probeProc, { connect() {}, disconnect() {} })
+      }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+      async close() {}
+    }
+    class OfflineDec {
+      async decodeAudioData() {
+        decodeCalls += 1
+        return { duration: 1.0, sampleRate, getChannelData: () => new Float32Array(sampleRate).fill(0.25) }
+      }
+    }
+    class FakeBatchRecorder {
+      state: "inactive" | "recording" | "paused" = "inactive"
+      ondataavailable: ((event: { readonly data: Blob }) => void) | null = null
+      onstop: (() => void) | null = null
+      onerror: (() => void) | null = null
+      start() { this.state = "recording" }
+      stop() { this.state = "inactive"; this.onstop?.() }
+    }
+
+    const uploadedPcm: Uint8Array[] = []
+    const batch = await beginBrowserBatchDictation(
+      {
+        enumerateDevices: async () => linuxDevices,
+        getUserMedia: async c => (
+          (c.audio as MediaTrackConstraints).deviceId
+            ? new Promise<MediaStream>(resolve => { resolveFallback = resolve })
+            : defaultStream
+        ),
+        MediaRecorder: FakeBatchRecorder as unknown as Parameters<typeof beginBrowserBatchDictation>[0]["MediaRecorder"],
+        AudioContext: ProbeCtx as unknown as new () => AudioContext,
+        OfflineAudioContext: OfflineDec as unknown as new (c: number, l: number, r: number) => OfflineAudioContext,
+      },
+      pcm => uploadedPcm.push(pcm),
+    )
+
+    // Feed 2 beeps so fallback starts and stays pending in flight, then Stop before fallback resolves.
+    const twoBeeps = new Float32Array(Math.round((sampleRate * 1300) / 1000))
+    for (const startMs of [480, 980]) {
+      const s0 = Math.round((sampleRate * startMs) / 1000)
+      const s1 = Math.round((sampleRate * (startMs + 100)) / 1000)
+      for (let i = s0; i < s1; i++) twoBeeps[i] = 0.55 * Math.sin((2 * Math.PI * 325 * (i - s0)) / sampleRate)
+    }
+    for (let off = 0; off + 320 <= twoBeeps.length; off += 320) {
+      probeProc!.onaudioprocess?.({ inputBuffer: { getChannelData: () => twoBeeps.subarray(off, off + 320) } })
+    }
+    const tail = await batch.stop()
+    resolveFallback(replacementStream)
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    assert.equal(uploadedPcm.length, 0)
+    assert.equal(tail.byteLength, 0, "batch Stop while fallback is in flight must return 0 bytes")
+    assert.equal(decodeCalls, 0)
+    assert.equal(defaultStopped, 1)
+    assert.equal(replacementStopped, 1, "late fallback stream resolving after Stop must be stopped immediately")
+  }
+})

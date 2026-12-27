@@ -34,6 +34,9 @@ export type ChromeFakeBeepVerdict = "pending" | "real" | "fakeBeep"
 export interface ChromeFakeBeepDetector {
   readonly state: ChromeFakeBeepVerdict
   push(samples: Float32Array): ChromeFakeBeepVerdict
+  /** Finalizes an undecided stream on Stop: returns `"fakeBeep"` when only an unrefuted
+   *  synthetic pure-tone beep was observed, and `"real"` for speech or non-beep silence. */
+  finish(): "real" | "fakeBeep"
 }
 
 export interface RealMicrophoneSession {
@@ -70,11 +73,16 @@ export function createChromeFakeBeepDetector(sampleRate: number): ChromeFakeBeep
   let burstPosCrossings = 0
   let burstPrevSample = 0
   let burstHasPrev = false
+  let burstLastCrossingSample = -1
+  let burstIntervalCount = 0
+  let burstIntervalSum = 0
+  let burstIntervalSumSq = 0
 
   const silenceRmsMax = 0.0025
   const activeRmsMin = 0.015
   const activeSampleMin = 0.01
   const beepPeakRmsMin = 0.03
+  const maxPureToneCv = 0.2
   const maxNonSilentRunMs = 240
   const firstBurstDeadlineMs = 850
 
@@ -86,6 +94,18 @@ export function createChromeFakeBeepDetector(sampleRate: number): ChromeFakeBeep
     burstPosCrossings = 0
     burstPrevSample = 0
     burstHasPrev = false
+    burstLastCrossingSample = -1
+    burstIntervalCount = 0
+    burstIntervalSum = 0
+    burstIntervalSumSq = 0
+  }
+
+  const isPureToneIntervals = (): boolean => {
+    if (burstIntervalCount < 3) return true
+    const mean = burstIntervalSum / burstIntervalCount
+    if (mean <= 0) return false
+    const variance = Math.max(0, burstIntervalSumSq / burstIntervalCount - mean * mean)
+    return Math.sqrt(variance) / mean <= maxPureToneCv
   }
 
   const analyzeWindow = () => {
@@ -108,12 +128,8 @@ export function createChromeFakeBeepDetector(sampleRate: number): ChromeFakeBeep
       }
       if (rms >= activeRmsMin) {
         if (!inBurst) {
+          resetBurst()
           inBurst = true
-          burstPeakRms = 0
-          burstFirstActiveSample = -1
-          burstLastActiveSample = -1
-          burstPosCrossings = 0
-          burstHasPrev = false
         }
         if (rms > burstPeakRms) burstPeakRms = rms
       }
@@ -131,6 +147,13 @@ export function createChromeFakeBeepDetector(sampleRate: number): ChromeFakeBeep
           if (burstHasPrev && burstFirstActiveSample >= 0 && burstPrevSample <= 0 && sample > 0) {
             if (abs >= 0.005 || Math.abs(burstPrevSample) >= 0.005) {
               burstPosCrossings += 1
+              if (burstLastCrossingSample >= 0) {
+                const interval = idx - burstLastCrossingSample
+                burstIntervalCount += 1
+                burstIntervalSum += interval
+                burstIntervalSumSq += interval * interval
+              }
+              burstLastCrossingSample = idx
             }
           }
           burstPrevSample = sample
@@ -155,9 +178,10 @@ export function createChromeFakeBeepDetector(sampleRate: number): ChromeFakeBeep
       const burstStartMs = (burstFirstActiveSample * 1000) / sampleRate
       const peak = burstPeakRms
       const freqHz = spanSamples > 0 ? (burstPosCrossings * sampleRate) / spanSamples : 0
+      const pureTone = isPureToneIntervals()
       resetBurst()
 
-      if (activeDurationMs < 10 || activeDurationMs > maxNonSilentRunMs || peak < beepPeakRmsMin || freqHz < 200 || freqHz > 550) {
+      if (activeDurationMs < 10 || activeDurationMs > maxNonSilentRunMs || peak < beepPeakRmsMin || freqHz < 200 || freqHz > 550 || !pureTone) {
         state = "real"
         return
       }
@@ -200,6 +224,41 @@ export function createChromeFakeBeepDetector(sampleRate: number): ChromeFakeBeep
           analyzeWindow()
         }
       }
+      return state
+    },
+    finish(): "real" | "fakeBeep" {
+      if (state === "fakeBeep") return "fakeBeep"
+      if (state === "real") return "real"
+      if (firstBurst !== null) {
+        if (inBurst) {
+          const spanSamples = burstFirstActiveSample >= 0 ? burstLastActiveSample - burstFirstActiveSample : 0
+          const activeDurationMs = (spanSamples * 1000) / sampleRate
+          const freqHz = spanSamples > 0 ? (burstPosCrossings * sampleRate) / spanSamples : 0
+          const looksLikeBeep =
+            activeDurationMs <= maxNonSilentRunMs
+            && (spanSamples < Math.round(sampleRate * 0.015) || (freqHz >= 200 && freqHz <= 550))
+            && isPureToneIntervals()
+          state = looksLikeBeep ? "fakeBeep" : "real"
+          return state
+        }
+        state = "fakeBeep"
+        return state
+      }
+      if (inBurst) {
+        const spanSamples = burstFirstActiveSample >= 0 ? burstLastActiveSample - burstFirstActiveSample : 0
+        const activeDurationMs = (spanSamples * 1000) / sampleRate
+        const freqHz = spanSamples > 0 ? (burstPosCrossings * sampleRate) / spanSamples : 0
+        const looksLikeFirstBeep =
+          activeDurationMs >= 10
+          && activeDurationMs <= maxNonSilentRunMs
+          && burstPeakRms >= beepPeakRmsMin
+          && freqHz >= 200
+          && freqHz <= 550
+          && isPureToneIntervals()
+        state = looksLikeFirstBeep ? "fakeBeep" : "real"
+        return state
+      }
+      state = "real"
       return state
     },
   }

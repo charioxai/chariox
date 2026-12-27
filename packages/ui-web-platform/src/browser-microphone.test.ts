@@ -349,6 +349,33 @@ test("row 2530: createChromeFakeBeepDetector distinguishes Chrome AUDIO_FAKE 500
     const det = createChromeFakeBeepDetector(sr)
     assert.equal(det.push(new Float32Array(Math.round(sr * 0.9))), "real")
   }
+
+  // Stop between 1st and 2nd simulated beep -> finish() classifies undecided beep as fakeBeep.
+  {
+    const det = createChromeFakeBeepDetector(sr)
+    assert.equal(det.push(makeBeep([480], 325, 750)), "pending")
+    assert.equal(det.finish(), "fakeBeep")
+  }
+
+  // Stop during short 160 ms voiced speech with formants/pitch glide -> classified real, never discarded.
+  {
+    const det = createChromeFakeBeepDetector(sr)
+    const buf = new Float32Array(Math.round(sr * 0.55))
+    const s0 = Math.round(sr * 0.15)
+    const s1 = Math.round(sr * 0.31)
+    for (let i = s0; i < s1; i++) {
+      const t = (i - s0) / sr
+      const env = Math.sin((Math.PI * (i - s0)) / (s1 - s0))
+      const f0 = 210 + 70 * (t / 0.16)
+      buf[i] = env * (
+        0.24 * Math.sin(2 * Math.PI * f0 * t)
+        + 0.18 * Math.sin(2 * Math.PI * (f0 * 2.7) * t + 0.4)
+        + 0.14 * Math.sin(2 * Math.PI * 1650 * t + 1.1)
+      )
+    }
+    det.push(buf)
+    assert.equal(det.finish(), "real")
+  }
 })
 
 test("row 2530: openRealMicrophoneSession attaches concrete fallback only for opaque Linux default", async () => {
