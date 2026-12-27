@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+export interface AppViewFontFace {
+  readonly family: string
+  readonly dataUrl: string
+  readonly format: "woff2" | "truetype" | "opentype"
+  readonly weight: number
+  readonly unicodeRange?: string
+}
+
 export interface AppViewTheme {
   readonly base: "light" | "dark"
   readonly look?: string
   readonly tokens?: Readonly<Record<string, string>>
+  readonly fontFaces?: readonly AppViewFontFace[]
 }
 
 export interface AppViewBridgeCallOptions {

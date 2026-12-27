@@ -14,6 +14,7 @@ import {
 } from "../../user-app-views/native-app-view.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { appViewThemeOf } from "../theme-paint.js"
+import { createBuiltInAppThemeDeliverer, loadBuiltInAppFontFaces } from "./app-view-fonts.js"
 import type { AppNavigationRequest } from "../app-deep-links.js"
 import { useAction } from "../data/use-action.js"
 import { useAppContractUpdate } from "../data/use-app-contract-update.js"
@@ -196,6 +197,7 @@ export const AppViewWindow = memo(function AppViewWindow({
   viewVisibleRef.current = viewVisible
   const slot0Ref = useRef<HTMLDivElement>(null)
   const mountedHandlesRef = useRef<Map<MountedAppView, boolean>>(new Map())
+  const builtInThemeDelivererRef = useRef(createBuiltInAppThemeDeliverer())
   const lookRef = useRef(look)
   lookRef.current = look
   const slot1Ref = useRef<HTMLDivElement>(null)
@@ -454,6 +456,10 @@ export const AppViewWindow = memo(function AppViewWindow({
 
     lastNavNonce.current = null
     const slotContainer = (slot: 0 | 1) => (slot === 0 ? slot0Ref.current! : slot1Ref.current!)
+    const prefetchLook = lookRef.current?.current()
+    const prefetchShellHost = surface.current?.closest<HTMLElement>(".shell") ?? surface.current?.closest<HTMLElement>(".terminal-os")
+    const prefetchThemeTokens = prefetchLook ? appViewThemeOf(prefetchLook, prefetchShellHost, { builtIn: true }).tokens : undefined
+    void loadBuiltInAppFontFaces(prefetchThemeTokens, viewWindow)
 
     const session = startAppViewSession({
       link: heldViewLink(navigator, kernelId),
@@ -477,9 +483,11 @@ export const AppViewWindow = memo(function AppViewWindow({
         const activeLook = lookRef.current?.current()
         const shellHost = surface.current?.closest<HTMLElement>(".shell") ?? surface.current?.closest<HTMLElement>(".terminal-os")
         const isBuiltIn = view.tier.kind === "trusted"
-        const initialTheme: AppViewTheme = activeLook
+        const baseInitialTheme: AppViewTheme = activeLook
           ? appViewThemeOf(activeLook, shellHost, { builtIn: isBuiltIn })
           : { base: viewWindow?.document.documentElement.dataset.theme === "dark" ? "dark" : "light", tokens: {} }
+        const initialBuiltIn = isBuiltIn ? builtInThemeDelivererRef.current.prepareInitial(baseInitialTheme) : null
+        const initialTheme: AppViewTheme = initialBuiltIn ? initialBuiltIn.initialTheme : baseInitialTheme
         const trackedCall: typeof view.call = (method, input, callOptions) => {
           const pending = view.call(method, input, callOptions)
           if (
@@ -514,6 +522,15 @@ export const AppViewWindow = memo(function AppViewWindow({
           },
         })
         mountedHandlesRef.current.set(mountedHandle, isBuiltIn)
+        if (initialBuiltIn && !initialBuiltIn.complete) {
+          void builtInThemeDelivererRef.current.completeInitial(
+            initialBuiltIn.seq,
+            baseInitialTheme,
+            mountedHandle,
+            () => mountedHandlesRef.current.has(mountedHandle),
+            viewWindow,
+          )
+        }
         mountBridge.bridge.attachMount(mountedHandle)
         if (!viewVisibleRef.current) void mountedHandle.setVisible(false).catch(() => undefined)
         if (!isStaged) handOffFocus()
@@ -702,12 +719,21 @@ export const AppViewWindow = memo(function AppViewWindow({
           if (publicChanged) lastSerializedPublic = serialized
         }
       }
+      const builtInHandles: MountedAppView[] = []
       for (const [handle, isBuiltIn] of mountedHandlesRef.current) {
-        if (isBuiltIn && builtInChanged && builtInTheme) {
-          void handle.setTheme(builtInTheme).catch(() => undefined)
-        } else if (!isBuiltIn && publicChanged && publicTheme) {
+        if (isBuiltIn) {
+          builtInHandles.push(handle)
+        } else if (publicChanged && publicTheme) {
           void handle.setTheme(publicTheme).catch(() => undefined)
         }
+      }
+      if (builtInChanged && builtInTheme && builtInHandles.length > 0) {
+        void builtInThemeDelivererRef.current.deliverUpdate(
+          builtInTheme,
+          builtInHandles,
+          sink => mountedHandlesRef.current.has(sink as MountedAppView),
+          viewWindow,
+        )
       }
     }
     const schedulePush = (overrideLook?: ReturnType<LookHost["current"]>) => {
