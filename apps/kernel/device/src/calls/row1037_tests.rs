@@ -2349,3 +2349,156 @@ async fn per_sentence_timeout_and_empty_audio_skip_only_that_sentence_and_keep_c
     let summary = driver.await.unwrap().expect("clean cancel exit");
     assert!(summary.cancelled);
 }
+
+/// Row 2184 / Row 1245: proves both immediate `speech_notify` wakeup and immediate first-audio
+/// flush after synthesis without relying on tight wall-clock thresholds, by setting the outbound
+/// playback tick interval to 60 s and verifying `SynthFirstAudio` + `AudioOut` arrive without
+/// waiting for a tick.
+#[tokio::test]
+async fn row_2184_cascade_wakes_and_flushes_first_audio_without_playback_tick() {
+    use super::agent_loop::{DuplexConversation, LoopStage};
+
+    struct NotifyWakeConversation {
+        polls: usize,
+        ready_after_initial_tick: Arc<tokio::sync::Notify>,
+        speech_notify: Arc<tokio::sync::Notify>,
+        pending_speech: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+        stages: Arc<std::sync::Mutex<Vec<LoopStage>>>,
+        audio_out: Arc<tokio::sync::Notify>,
+    }
+
+    impl DuplexConversation for NotifyWakeConversation {
+        fn next_speech(&mut self, _caller_speaking: bool) -> Option<String> {
+            self.polls += 1;
+            if self.polls == 2 {
+                // Poll 1 precedes the immediate t=0 interval tick; poll 2 runs right after it,
+                // when the next playback tick is 60 s away.
+                self.ready_after_initial_tick.notify_one();
+            }
+            self.pending_speech.lock().unwrap().pop_front()
+        }
+
+        fn on_event(&mut self, _event: &CallLoopEvent, _agent_speaking: bool) {}
+
+        fn on_stage(&mut self, stage: LoopStage) {
+            self.stages.lock().unwrap().push(stage);
+            if stage == LoopStage::AudioOut {
+                self.audio_out.notify_one();
+            }
+        }
+
+        fn speech_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+            Some(Arc::clone(&self.speech_notify))
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeSink {
+        writes: AtomicUsize,
+    }
+
+    impl CallAudioSink for WakeSink {
+        fn write_16khz_pcm(&self, _pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    let dir = TestTempDir::new("calls-row2184-clock-free-wake");
+    let sink = Arc::new(WakeSink::default());
+    let tts = Arc::new(RecordingTts::new(16_000, 1_600));
+    let session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "call-row2184-wake",
+            "0",
+            "+14155550184",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let ready_after_initial_tick = Arc::new(tokio::sync::Notify::new());
+    let speech_notify = Arc::new(tokio::sync::Notify::new());
+    let pending_speech = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let stages = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let audio_out = Arc::new(tokio::sync::Notify::new());
+
+    let conversation = NotifyWakeConversation {
+        polls: 0,
+        ready_after_initial_tick: Arc::clone(&ready_after_initial_tick),
+        speech_notify: Arc::clone(&speech_notify),
+        pending_speech: Arc::clone(&pending_speech),
+        stages: Arc::clone(&stages),
+        audio_out: Arc::clone(&audio_out),
+    };
+
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_with_tick(
+        session,
+        capture,
+        cancel.clone(),
+        conversation,
+        None,
+        std::time::Duration::from_secs(60),
+    ));
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ready_after_initial_tick.notified(),
+    )
+    .await
+    .expect("driver must finish initial tick and enter idle select");
+
+    pending_speech
+        .lock()
+        .unwrap()
+        .push_back("Immediate wake reply.".to_string());
+    speech_notify.notify_one();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), audio_out.notified())
+        .await
+        .expect("cascade must wake TTS and flush first audio without waiting for the 60 s playback tick");
+
+    let recorded = stages.lock().unwrap().clone();
+    let synth_pos = recorded
+        .iter()
+        .position(|s| *s == LoopStage::SynthFirstAudio)
+        .expect("SynthFirstAudio stage recorded");
+    let out_pos = recorded
+        .iter()
+        .position(|s| *s == LoopStage::AudioOut)
+        .expect("AudioOut stage recorded");
+    assert!(
+        synth_pos < out_pos,
+        "SynthFirstAudio must precede AudioOut: {recorded:?}"
+    );
+    assert!(
+        sink.writes.load(Ordering::SeqCst) > 0,
+        "first synthesized audio frame must be flushed to the sink immediately"
+    );
+
+    cancel.store(true, Ordering::Release);
+    speech_notify.notify_one();
+    drop(tx);
+    let summary = tokio::time::timeout(std::time::Duration::from_secs(5), driver)
+        .await
+        .expect("driver exits promptly on cancel")
+        .unwrap()
+        .expect("driver exits cleanly");
+    assert!(summary.outbound_bytes_written > 0);
+}

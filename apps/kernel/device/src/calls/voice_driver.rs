@@ -74,11 +74,30 @@ type InFlightTts = (String, JoinHandle<Result<Vec<u8>, DaemonError>>);
 /// interrupts promptly even during slow inference. Guarantees unconditional capture and playback
 /// teardown on success, error, max duration, or cancellation.
 pub async fn run_call_voice_duplex_owned(
+    session: CallAgentSession,
+    capture: Box<dyn CallAudioCapture>,
+    cancel: Arc<AtomicBool>,
+    conversation: impl DuplexConversation,
+    initial_greeting: Option<String>,
+) -> Result<DuplexCallRunSummary, DaemonError> {
+    run_call_voice_duplex_with_tick(
+        session,
+        capture,
+        cancel,
+        conversation,
+        initial_greeting,
+        OUTBOUND_TICK_INTERVAL,
+    )
+    .await
+}
+
+pub(super) async fn run_call_voice_duplex_with_tick(
     mut session: CallAgentSession,
     mut capture: Box<dyn CallAudioCapture>,
     cancel: Arc<AtomicBool>,
     mut conversation: impl DuplexConversation,
     initial_greeting: Option<String>,
+    outbound_tick_interval: Duration,
 ) -> Result<DuplexCallRunSummary, DaemonError> {
     let mut summary = DuplexCallRunSummary {
         frames_processed: 0,
@@ -142,7 +161,7 @@ pub async fn run_call_voice_duplex_owned(
             }
         }
 
-        let mut playback_tick = tokio::time::interval(OUTBOUND_TICK_INTERVAL);
+        let mut playback_tick = tokio::time::interval(outbound_tick_interval);
         playback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {

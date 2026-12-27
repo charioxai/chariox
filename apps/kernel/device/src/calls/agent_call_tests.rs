@@ -1845,29 +1845,34 @@ async fn row_1245_cascade_wakes_immediately_on_speak_and_flushes_first_audio_wit
     assert_eq!(timing.replies, 5, "{timing:?}");
     assert_eq!(timing.interrupted, 0, "{timing:?}");
 
-    let stage_p95 = |from: CallVoiceStage, to: CallVoiceStage| {
-        timing
+    // Row 2184: judge the middle value (`p50_ms`) across the 5 staggered turns rather than
+    // `p95_ms` (which for 5 samples is the maximum and flakes on a single busy-host scheduling
+    // stall); clock-free proof of immediate notify wake + flush lives in
+    // `row1037_tests::row_2184_cascade_wakes_and_flushes_first_audio_without_playback_tick`.
+    let stage_p50 = |from: CallVoiceStage, to: CallVoiceStage| {
+        let stage = timing
             .stages
             .iter()
             .find(|stage| stage.from == from && stage.to == to)
-            .and_then(|stage| stage.p95_ms)
-            .unwrap_or(u64::MAX)
+            .unwrap_or_else(|| panic!("missing stage {from:?} -> {to:?}: {timing:?}"));
+        assert_eq!(stage.count, 5, "stage {from:?} -> {to:?}: {timing:?}");
+        stage.p50_ms.unwrap_or(u64::MAX)
     };
-    let model_to_synth = stage_p95(
+    let model_to_synth = stage_p50(
         CallVoiceStage::ModelFirstToken,
         CallVoiceStage::SynthFirstAudio,
     );
-    let synth_to_out = stage_p95(
+    let synth_to_out = stage_p50(
         CallVoiceStage::SynthFirstAudio,
         CallVoiceStage::FirstAudioOut,
     );
     assert!(
         model_to_synth <= 8,
-        "call.speak() must wake TTS without waiting for a 20 ms tick: p95={model_to_synth}ms ({timing:?})"
+        "call.speak() must wake TTS without waiting for a 20 ms tick: p50={model_to_synth}ms ({timing:?})"
     );
     assert!(
         synth_to_out <= 8,
-        "first synthesized cascade audio must flush without waiting for a 20 ms tick: p95={synth_to_out}ms ({timing:?})"
+        "first synthesized cascade audio must flush without waiting for a 20 ms tick: p50={synth_to_out}ms ({timing:?})"
     );
 }
 
