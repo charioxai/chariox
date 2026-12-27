@@ -444,6 +444,11 @@ struct ConversationState {
     goodbye_called_off: bool,
     /// A hang-up was cancelled (not interrupted by the caller): drop only its own goodbye from any held speech (row 2630).
     goodbye_retracted: bool,
+    /// Test-visible live-voice state while a farewell is held before `send_guidance`.
+    #[cfg(test)]
+    farewell_held: bool,
+    #[cfg(test)]
+    farewell_waiting_quietly: bool,
     /// It was said, or its time was up.
     goodbye_over: bool,
     /// What the caller said since anybody answered them.
@@ -1222,6 +1227,23 @@ impl AgentConversation {
     pub fn waiting_for_caller_at_hangup(&self) -> bool {
         let state = self.lock();
         state.hanging_up && state.turn_open && !state.farewell
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_farewell_wait_state(&self, held: bool, waiting_quietly: bool) {
+        let mut state = self.lock();
+        state.farewell_held = held;
+        state.farewell_waiting_quietly = waiting_quietly;
+    }
+
+    #[cfg(test)]
+    pub(super) fn farewell_held(&self) -> bool {
+        self.lock().farewell_held
+    }
+
+    #[cfg(test)]
+    pub(super) fn farewell_waiting_quietly(&self) -> bool {
+        self.lock().farewell_waiting_quietly
     }
 
     /// The live voice's view of the caller's turn.

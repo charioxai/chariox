@@ -1189,6 +1189,14 @@ pub async fn run_live_voice(
                             || (!conversation.is_muted() && !hold_outbound.is_empty());
                         conversation.set_speaking(talks || !held.is_empty(), None);
                         conversation.set_voice_replying(response_active);
+                        #[cfg(test)]
+                        conversation.set_farewell_wait_state(
+                            !held.is_empty() && conversation.farewell_queued(),
+                            !held.is_empty()
+                                && conversation.farewell_queued()
+                                && !response_active
+                                && outbound.is_empty(),
+                        );
                     }
                     action = live.actions.recv() => match action {
                         Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
