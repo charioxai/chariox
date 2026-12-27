@@ -2810,6 +2810,7 @@ async fn row2505_talk_out_of_band_streamed_sentences_preserve_pending_user_follo
     let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
         dir.path(),
     )));
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     device.set_own_screen_for_test();
     let conversations = VoiceConversations::new(sessions, Arc::clone(&device));
     let view = conversations
