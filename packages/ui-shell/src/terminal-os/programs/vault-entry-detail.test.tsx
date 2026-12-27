@@ -133,9 +133,11 @@ test("Row 1814: Vault API key Replace and New secret show the computer-entry hin
   await act(async () => root.render(<VaultEntryDetail entry={baseEntry} model={model} kernel={kernel} initialAction="replace" busy={false} onLocked={() => {}} />))
   const replaceHint = doc.querySelector<HTMLElement>("[data-secret-key-remote-hint]")
   assert.ok(replaceHint, "shows computer-entry hint when replacing an API key on phone")
-  assert.match(replaceHint.textContent ?? "", /OnePlus/)
-  assert.match(replaceHint.textContent ?? "", /Vault/)
-  assert.doesNotMatch(replaceHint.textContent ?? "", /\bkernel\b/i)
+  const replaceText = replaceHint.textContent?.trim() ?? ""
+  assert.ok(replaceText.length <= 60, `replace hint must be at most 60 chars, got ${replaceText.length}: ${replaceText}`)
+  assert.match(replaceText, /OnePlus/)
+  assert.match(replaceText, /Vault/)
+  assert.doesNotMatch(replaceText, /\bkernel\b/i)
 
   // 2) Replace Password on phone -> hides hint.
   await act(async () => root.render(<VaultEntryDetail key="pw" entry={{ ...baseEntry, id: "vault-entry-2", kind: "Password" }} model={model} kernel={kernel} initialAction="replace" busy={false} onLocked={() => {}} />))
@@ -153,8 +155,10 @@ test("Row 1814: Vault API key Replace and New secret show the computer-entry hin
   })
   const newHint = doc.querySelector<HTMLElement>("[data-secret-key-remote-hint]")
   assert.ok(newHint, "switching New secret Kind to API key shows the one-line computer-entry hint on phone")
-  assert.match(newHint.textContent ?? "", /OnePlus/)
-  assert.match(newHint.textContent ?? "", /Vault/)
+  const newText = newHint.textContent?.trim() ?? ""
+  assert.ok(newText.length <= 60, `new secret hint must be at most 60 chars, got ${newText.length}: ${newText}`)
+  assert.match(newText, /OnePlus/)
+  assert.match(newText, /Vault/)
 
   // 4) Desktop -> hides hint even for API key.
   isPhone = false

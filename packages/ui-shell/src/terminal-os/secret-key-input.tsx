@@ -8,13 +8,19 @@ import { Icon } from "./icon.js"
 import { setFieldValueSync } from "./phone-keyboard/field-bridge.js"
 import { useCompact } from "./use-compact.js"
 
-/** Plain-word one-line hint shown beside long API key fields on the phone so the person knows they can paste it from their computer instead. */
+const MAX_REMOTE_API_KEY_HINT_CHARS = 60
+
+/** Plain-word one-line hint (at most 60 chars) shown beside long API key fields on the phone. */
 export function remoteApiKeyHint(
   machineName: string | null | undefined,
-  section: "Settings → Voice" | "Vault",
+  section: "Voice" | "Vault",
 ): string {
-  const machine = machineName?.trim() || "this phone"
-  return `Or paste from your computer: pick ${machine} at the top, then open ${section}.`
+  const cleaned = machineName?.trim()
+  if (cleaned) {
+    const named = `Or paste on your computer: pick ${cleaned}, then ${section}.`
+    if (named.length <= MAX_REMOTE_API_KEY_HINT_CHARS) return named
+  }
+  return `Or paste on your computer: pick this phone, then ${section}.`
 }
 
 export interface SecretKeyInputProps {

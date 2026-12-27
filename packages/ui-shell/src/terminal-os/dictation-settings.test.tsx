@@ -100,8 +100,9 @@ test("Row 1814: Settings -> Voice shows one-line computer-entry hint beside API 
   assert.equal(phoneHints.length, 2, "shows one computer-entry hint line for Dictation API key and one for Speech output API key on phone")
   for (const hint of phoneHints) {
     const text = hint.textContent?.trim() ?? ""
+    assert.ok(text.length <= 60, `phone hint must be at most 60 chars, got ${text.length}: ${text}`)
     assert.match(text, /computer/i)
-    assert.match(text, /Settings → Voice/)
+    assert.match(text, /Voice\.$/)
     assert.doesNotMatch(text, /\bkernel\b/i, "plain words only — never expose 'kernel'")
     assert.equal(hint.querySelector("button"), null, "hint is a single calm line, not an extra button or card")
   }

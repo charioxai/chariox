@@ -205,9 +205,15 @@ test("Row 1814: SecretKeyInput shows one-line computer-entry hint only on compac
   document.body.append(host)
   const root = createRoot(host)
   try {
-    const hintText = remoteApiKeyHint("OnePlus", "Settings → Voice")
-    assert.equal(hintText, "Or paste from your computer: pick OnePlus at the top, then open Settings → Voice.")
-    assert.equal(remoteApiKeyHint("   ", "Vault"), "Or paste from your computer: pick this phone at the top, then open Vault.")
+    const hintText = remoteApiKeyHint("OnePlus", "Voice")
+    assert.equal(hintText, "Or paste on your computer: pick OnePlus, then Voice.")
+    assert.ok(hintText.length <= 60, `hint must be at most 60 chars, got ${hintText.length}`)
+    const blankHint = remoteApiKeyHint("   ", "Vault")
+    assert.equal(blankHint, "Or paste on your computer: pick this phone, then Vault.")
+    assert.ok(blankHint.length <= 60, `blank fallback hint must be at most 60 chars, got ${blankHint.length}`)
+    const longNameHint = remoteApiKeyHint("Very Long Machine Name On The Network 1234", "Voice")
+    assert.equal(longNameHint, "Or paste on your computer: pick this phone, then Voice.")
+    assert.ok(longNameHint.length <= 60, `long machine name hint must stay at most 60 chars, got ${longNameHint.length}`)
     assert.doesNotMatch(hintText, /\bkernel\b/i)
 
     await act(async () => {
