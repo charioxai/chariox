@@ -2312,14 +2312,14 @@ export class KernelBrowserHost {
     const entry = this.deferredRestoreTabs?.get(tabId);
     return Boolean(entry && !entry.navigated);
   }
-  async waitForDeferredCommit(tabId, signal) {
+  async waitForDeferredCommit(tabId, signal, timeoutMs = this.deferredCommitWaitMs) {
     assertNotCancelled(signal);
     const live = this.tabs.get(tabId);
     if (!live || !this.browser) return;
     const deferred = this.deferredRestoreTabs?.get(tabId);
     const blankDoc = deferred?.blankDocId;
     const currentDoc = this.browser.documentIdsByTarget?.get(live.target_id) ?? live.document_id;
-    const waitMs = Number.isFinite(this.deferredCommitWaitMs) && this.deferredCommitWaitMs > 0 ? this.deferredCommitWaitMs : 5_000;
+    const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5_000;
     if (deferred && blankDoc && currentDoc === blankDoc && typeof this.browser.whenDocumentMoves === "function") {
       const watch = this.browser.whenDocumentMoves(live.target_id, blankDoc);
       let onAbort;
@@ -3682,6 +3682,20 @@ export class KernelBrowserHost {
     // An agent's address does the same while the next page is still on its way: no page is there to be named.
     const arriving = this.browser?.arrivingTargets?.has(this.tabs.get(command.tab_id)?.target_id) === true;
     const anyDocument = command.op === "navigate" && (!agentRequest || arriving) && typeof command.document_id !== "string";
+    // A renderer waiting on the saved URL cannot answer Page.getFrameTree.
+    const opening = historyKey && this.resumingRestoreTabs?.get(command.tab_id);
+    if (historyKey && (opening || this.deferredRestoreTabs?.get(command.tab_id)?.navigated)) {
+      const owned = this.ownedTab(command);
+      try {
+        await this.waitForDeferredCommit(owned.tab_id, signal, INPUT_DOCUMENT_WAIT_MS);
+      } catch (error) {
+        if (error.code !== "browser_cdp_timeout") throw error;
+        const { connection, sessionId } = await this.browser.resolvePageTarget(owned.target_id);
+        assertNotCancelled(signal);
+        await connection.send("Page.stopLoading", {}, sessionId);
+      }
+      if (opening) await opening;
+    }
     let tab = crashedTab
       ? (() => {
           const owned = this.ownedTab(command);
@@ -3696,7 +3710,7 @@ export class KernelBrowserHost {
     const skipBgDisplayWake = command.op === 'display_subscribe' && !this.isForegroundTarget(tab) && (this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id));
     if (!skipBgDisplayWake) await this.wakeTarget(tab.target_id);
     let restoredHistoryDocument;
-    const waitForCommit = historyKey || ['snapshot', 'screenshot', 'note_selection', 'pointer_cursor', 'save'].includes(command.op);
+    const waitForCommit = ['snapshot', 'screenshot', 'note_selection', 'pointer_cursor', 'save'].includes(command.op);
     if ((this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id) || (waitForCommit && this.deferredRestoreTabs?.has(tab.tab_id))) && !['close', 'mute', 'resize', 'navigate', 'show_tab', 'display_subscribe'].includes(command.op)) {
       // A history key addresses the saved tab. Only its own resting document
       // can follow this wake to the restored page.
