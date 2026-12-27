@@ -1300,3 +1300,107 @@ fn ended_parts_keep_unread_inbox_words_after_a_day() {
         "a recently ended part keeps its rows"
     );
 }
+
+fn room_questions() -> Fixture {
+    let f = Fixture::new();
+    f.store
+        .outside_mutate(Mutation::Identity {
+            kernel: "kernel-a".into(),
+            machine: "machine-a".into(),
+        })
+        .unwrap();
+    let mut remote = target("x", None);
+    remote.kernel = "kernel-b".into();
+    subscribe(
+        &f,
+        "grant",
+        true,
+        vec![target("x", None), target("y", None), remote],
+    );
+    subscribe(&f, "other", true, vec![target("y", None)]);
+    for (kernel, room, message) in [
+        ("kernel-a", "x", "remove me"),
+        ("kernel-a", "y", "keep local"),
+        ("kernel-b", "x", "keep remote"),
+    ] {
+        let mut question = event(room, "agent");
+        question.kernel = kernel.into();
+        question.refs.interaction_id = Some(message.into());
+        question.value = OutsideEventValue::Interaction {
+            state: EventInteractionState::Pending,
+            pointer: None,
+            question: Some(Box::new(EventQuestion {
+                title: None,
+                message: message.into(),
+                choices: vec![],
+                text_reply: None,
+                expires_at_ms: None,
+                default_on_timeout: None,
+            })),
+            resolution: None,
+            shown_in: None,
+        };
+        publish(&f, message, question);
+    }
+    assert_eq!(list(&f, "grant").events.len(), 3);
+    f
+}
+
+fn delete_room_x(f: &Fixture) {
+    f.store
+        .append_event(
+            "session.deleted",
+            Some("x".into()),
+            serde_json::json!({"session":{"id":"x","host_daemon_id":"kernel-a"}}),
+        )
+        .unwrap();
+}
+
+#[test]
+fn row2615_room_deletion_forgets_only_its_own_outside_questions() {
+    let f = room_questions();
+    let before = list(&f, "grant");
+    let other = list(&f, "other");
+    delete_room_x(&f);
+    assert_eq!(list(&f, "grant").events, before.events[1..]);
+    assert_eq!(list(&f, "other").events, other.events);
+}
+
+#[test]
+fn row2615_room_deletion_purges_questions_before_and_after_ack() {
+    for ack in [false, true] {
+        let f = room_questions();
+        let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+        let counts = || {
+            db.query_row(
+                "SELECT (SELECT count(*) FROM agent_inbox WHERE room_id='' AND agent_id='grant'),
+                    count(*), count(*) FILTER(WHERE payload LIKE '%remove me%'),
+                    count(*) FILTER(WHERE payload LIKE '%keep remote%'),
+                    count(*) FILTER(WHERE payload LIKE '%keep local%')
+             FROM agent_outside_interaction_history",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        if ack {
+            f.store
+                .outside_mutate(Mutation::Ack {
+                    id: "grant".into(),
+                    cursor: list(&f, "grant").next_cursor,
+                })
+                .unwrap();
+        }
+        assert_eq!(counts(), (if ack { 0 } else { 3 }, 4, 1, 1, 2));
+        delete_room_x(&f);
+        assert_eq!(counts(), (if ack { 0 } else { 2 }, 3, 0, 1, 2));
+    }
+}

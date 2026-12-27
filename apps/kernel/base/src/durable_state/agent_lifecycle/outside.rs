@@ -47,7 +47,39 @@ pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
          );",
     )
     .map_err(sql)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS agent_outside_subscriptions(id TEXT PRIMARY KEY,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS agent_outside_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),kernel TEXT NOT NULL,machine TEXT NOT NULL); CREATE INDEX IF NOT EXISTS agent_inbox_notification_deadline ON agent_inbox(json_extract(payload,'$.value.deadline_ms')) WHERE room_id='' AND json_extract(payload,'$.type')='notification';").map_err(sql)
+    db.execute_batch("CREATE TABLE IF NOT EXISTS agent_outside_subscriptions(id TEXT PRIMARY KEY,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS agent_outside_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),kernel TEXT NOT NULL,machine TEXT NOT NULL); CREATE INDEX IF NOT EXISTS agent_inbox_notification_deadline ON agent_inbox(json_extract(payload,'$.value.deadline_ms')) WHERE room_id='' AND json_extract(payload,'$.type')='notification';").map_err(sql)?;
+    // Outside subscribers have no recipient Room. Match the event's source instead.
+    db.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS outside_inbox_session_deleted
+         AFTER INSERT ON durable_state_events WHEN NEW.kind = 'session.deleted'
+         BEGIN
+            DELETE FROM agent_inbox
+            WHERE room_id = ''
+              AND source_id = (SELECT kernel FROM agent_outside_identity WHERE singleton = 1)
+              AND json_extract(payload, '$.session_id') = NEW.subject_id;
+         END;",
+    )
+    .map_err(sql)?;
+    // An acknowledgement may already have removed the reference. Delete the
+    // projected words themselves in the same transaction in either case.
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS outside_interaction_source
+         ON agent_outside_interaction_history(json_extract(payload, '$.kernel'), json_extract(payload, '$.session_id'));
+         CREATE TRIGGER IF NOT EXISTS outside_interaction_deleted
+         AFTER DELETE ON agent_outside_interaction_history
+         BEGIN
+            DELETE FROM agent_inbox
+            WHERE sequence = OLD.sequence AND room_id = '' AND agent_id = OLD.subscription_id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS outside_interactions_session_deleted
+         AFTER INSERT ON durable_state_events WHEN NEW.kind = 'session.deleted'
+         BEGIN
+            DELETE FROM agent_outside_interaction_history
+            WHERE json_extract(payload, '$.kernel') = (SELECT kernel FROM agent_outside_identity WHERE singleton = 1)
+              AND json_extract(payload, '$.session_id') = NEW.subject_id;
+         END;",
+    )
+    .map_err(sql)
 }
 pub fn read(db: &Connection, id: &str) -> Result<Option<Part>, DaemonError> {
     db.query_row(
