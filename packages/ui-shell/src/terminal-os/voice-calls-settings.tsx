@@ -46,6 +46,11 @@ function plainCallSaveError(error: unknown): string {
 const pad2 = (value: number) => String(value).padStart(2, "0")
 const formatTime = (hour: number, minute: number) => `${pad2(hour)}:${pad2(minute)}`
 
+/** Formats a quiet-hours clock time using the browser's locale clock format so the summary matches `<input type="time">`. */
+export function formatQuietHoursClock(hour: number, minute: number, locale?: string): string {
+  return new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }).format(new Date(2000, 0, 1, hour, minute))
+}
+
 function parseTime(value: string): { readonly hour: number; readonly minute: number } | null {
   const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(value.trim())
   if (!match) return null
@@ -242,7 +247,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         <span className="settings-kernel-name">Quiet hours</span>
         <small className="nav-row-count">
           {policy.quiet_hours
-            ? `${formatTime(policy.quiet_hours.start_hour, policy.quiet_hours.start_minute)}–${formatTime(policy.quiet_hours.end_hour, policy.quiet_hours.end_minute)}`
+            ? `${formatQuietHoursClock(policy.quiet_hours.start_hour, policy.quiet_hours.start_minute)}–${formatQuietHoursClock(policy.quiet_hours.end_hour, policy.quiet_hours.end_minute)}`
             : "Off"}
         </small>
         <span data-menu-anchor><Icon name="chevron" className="choice-row-chevron" /></span>
@@ -250,11 +255,12 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
 
       {policy.quiet_hours ? (
         <form onSubmit={onQuietHoursSubmit} data-calls-quiet-hours-form>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--density-gap)" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", alignItems: "end", gap: "var(--density-gap)" }}>
             <label className="work-editor-field">
-              <span>Quiet hours start (HH:MM)</span>
+              <span>Start</span>
               <input
                 type="time"
+                aria-label="Quiet hours start"
                 value={quietStart}
                 disabled={busy}
                 data-calls-quiet-start
@@ -262,9 +268,10 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
               />
             </label>
             <label className="work-editor-field">
-              <span>Quiet hours end (HH:MM)</span>
+              <span>End</span>
               <input
                 type="time"
+                aria-label="Quiet hours end"
                 value={quietEnd}
                 disabled={busy}
                 data-calls-quiet-end

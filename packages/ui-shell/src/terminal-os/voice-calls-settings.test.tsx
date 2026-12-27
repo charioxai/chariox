@@ -130,3 +130,35 @@ test("row 2588: Settings > Voice shows disclosure chevron on Quiet hours and ali
     "terminalOsStyles must zero horizontal padding on .device-switch-row inside [data-dictation-settings]",
   )
 })
+
+test("row 2434: quiet hours labels omit (HH:MM), align fields on one line, and match locale clock format", async t => {
+  const { host } = await mountCallsSettings(t, {
+    inbound_mode: "ask_owner",
+    allowed_numbers: [],
+    blocked_numbers: [],
+    max_call_duration_secs: 600,
+    quiet_hours: { start_minute: 22 * 60, end_minute: 7 * 60 },
+  })
+  const form = host.querySelector<HTMLFormElement>("[data-calls-quiet-hours-form]")
+  assert.ok(form, "quiet hours form rendered")
+  const startInput = form.querySelector<HTMLInputElement>("[data-calls-quiet-start]")
+  const endInput = form.querySelector<HTMLInputElement>("[data-calls-quiet-end]")
+  assert.ok(startInput && endInput, "start and end time inputs rendered")
+  assert.equal(startInput.value, "22:00")
+  assert.equal(endInput.value, "07:00")
+  const startLabel = startInput.closest("label")?.querySelector("span")?.textContent ?? ""
+  const endLabel = endInput.closest("label")?.querySelector("span")?.textContent ?? ""
+  assert.doesNotMatch(startLabel, /HH:MM/i, "time field label omits format hint")
+  assert.doesNotMatch(endLabel, /HH:MM/i, "time field label omits format hint")
+  const grid = startInput.closest("label")?.parentElement as HTMLElement | null
+  assert.equal(grid?.style.alignItems, "end", "quiet hours fields align along their bottom edge")
+
+  // Summary line must follow the browser locale clock format used by <input type="time"> instead of hardcoded 24h HH:MM.
+  const { formatQuietHoursClock } = await import("./voice-calls-settings.js")
+  assert.equal(formatQuietHoursClock(22, 0, "en-US"), "10:00 PM")
+  assert.equal(formatQuietHoursClock(7, 0, "en-US"), "07:00 AM")
+  assert.equal(formatQuietHoursClock(22, 0, "en-GB"), "22:00")
+  assert.equal(formatQuietHoursClock(7, 0, "en-GB"), "07:00")
+  const summary = host.querySelector("[data-calls-quiet-hours-toggle] .nav-row-count")?.textContent ?? ""
+  assert.equal(summary, `${formatQuietHoursClock(22, 0)}–${formatQuietHoursClock(7, 0)}`)
+})
