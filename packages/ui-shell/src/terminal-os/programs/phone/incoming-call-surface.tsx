@@ -1142,7 +1142,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       onClick={() => {
                         if (choice.id === "agent_answers") {
                           markTriedAgentKey(activeFullIncoming.key)
-                        if (why) return
+                          if (why) return
                         }
                         onAnswer(activeFullIncoming, choice.id, true)
                       }}
@@ -1327,7 +1327,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                     onSend: choice => {
                       if (choice.id === "agent_answers") {
                         markTriedAgentKey(entry.key)
-                      if (why) return
+                        if (why) return
                       }
                       onAnswer(entry, choice.id, onThisDevice(entry.kernel))
                     },
