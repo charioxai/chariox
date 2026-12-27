@@ -21,11 +21,12 @@ export function useUsageLimitResume(service: KernelUsageLimitResume, kernelId: K
   })
   useEffect(() => {
     let live = true
+    // A setting changes only when a person sets it: a minute keeps another viewer's change in reach without a request every five seconds.
     const stop = pollWhileVisible(async () => {
       const current = action.fence()
       const value = await service.read(kernelId)
       if (live && current()) store.put(usageLimitResumeResource, kernelId, undefined, value)
-    }, { intervalMs: 5000 })
+    }, { intervalMs: 60_000, retryFloorMs: 5_000 })
     return () => { live = false; stop() }
   }, [service, kernelId, store])
   /** The same choice sent to another machine (Apply to all machines): that machine's own resource is read again by its own row. */

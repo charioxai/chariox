@@ -45,6 +45,7 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
       if (!live) return
       setSupport({ kernelId, state: ok ? "supported" : "unsupported" })
       if (!ok) return
+      // A setting changes only when a person sets it: a minute keeps another viewer's change in reach without a request every five seconds.
       stop = pollWhileVisible(async () => {
         const assistantFence = assistantAction.fence()
         const roomAgentFence = roomAgentAction.fence()
@@ -52,7 +53,7 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
         if (!live) return
         if (assistantFence()) store.put(assistantToolLoadingResource, kernelId, undefined, value.assistant)
         if (roomAgentFence()) store.put(roomAgentToolLoadingResource, kernelId, undefined, value.roomAgent)
-      }, { intervalMs: 5000 })
+      }, { intervalMs: 60_000, retryFloorMs: 5_000 })
     }).catch(() => {
       // Transient schema read failure keeps any remembered rows visible until the next check succeeds.
     })

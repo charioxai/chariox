@@ -21,11 +21,12 @@ export function useBrowserH264(service: KernelBrowserH264, kernelId: KernelId) {
   })
   useEffect(() => {
     let live = true
+    // A setting changes only when a person sets it: a minute keeps another viewer's change in reach without a request every five seconds.
     const stop = pollWhileVisible(async () => {
       const current = action.fence()
       const value = await service.read(kernelId)
       if (live && current()) store.put(browserH264Resource, kernelId, undefined, value)
-    }, { intervalMs: 5000 })
+    }, { intervalMs: 60_000, retryFloorMs: 5_000 })
     return () => { live = false; stop() }
   }, [service, kernelId, store])
   return { value: view.state === "data" ? view.data : null, run: action.run }
