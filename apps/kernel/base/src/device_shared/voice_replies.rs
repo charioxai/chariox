@@ -308,8 +308,12 @@ impl SentenceSplitter {
     }
 
     /// Finish the current turn immediately and allow the next reply to start early.
+    /// After extracting any prose before an open/EOF fence, retires remaining turn buffers so an
+    /// unclosed block or closing fence without a trailing newline cannot swallow or skew the next turn.
     pub fn finish_turn(&mut self) -> Vec<Piece> {
         let rest = self.last_pieces();
+        self.texts.clear();
+        self.order.clear();
         self.starts_early = true;
         rest
     }

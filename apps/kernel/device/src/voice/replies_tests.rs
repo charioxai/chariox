@@ -506,3 +506,28 @@ fn row_2165_quiet_flush_after_partial_opening_fence_and_non_chunk_signals() {
     after.extend(splitter.finish_turn());
     assert_eq!(aloud(&after), "Now check the logs.");
 }
+
+#[test]
+fn row_2165_finish_turn_retires_eof_and_unclosed_fences_for_next_unkeyed_turn() {
+    let unkeyed = |text: &str| ReplyText::chunk(None, text.to_owned(), false);
+
+    // Case 1: unkeyed turn ending in a closing fence without a trailing newline.
+    let mut eof_closed = SentenceSplitter::starting_early();
+    let mut turn1 = eof_closed.pieces(&unkeyed("First intro.\n```sh\ncargo test\n```"));
+    turn1.extend(eof_closed.finish_turn());
+    assert_eq!(aloud(&turn1), "First intro.");
+
+    let mut turn2 = eof_closed.pieces(&unkeyed("- Second turn answer at 8:15."));
+    turn2.extend(eof_closed.finish_turn());
+    assert_eq!(aloud(&turn2), "Second turn answer at 8:15.");
+
+    // Case 2: unkeyed turn ending in an unclosed code fence.
+    let mut unclosed = SentenceSplitter::starting_early();
+    let mut turn1 = unclosed.pieces(&unkeyed("Before code\n```sh\necho never spoken\n"));
+    turn1.extend(unclosed.finish_turn());
+    assert_eq!(aloud(&turn1), "Before code");
+
+    let mut turn2 = unclosed.pieces(&unkeyed("Next unkeyed turn is spoken."));
+    turn2.extend(unclosed.finish_turn());
+    assert_eq!(aloud(&turn2), "Next unkeyed turn is spoken.");
+}
