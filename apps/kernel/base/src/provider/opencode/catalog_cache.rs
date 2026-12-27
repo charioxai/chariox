@@ -514,7 +514,7 @@ where
     }
 
     let catalog = fetch()?;
-    if !catalog.all.is_empty() {
+    if catalog.has_connected_models() {
         let post_fingerprint = build_fingerprint(owner_user_id, account_profile, environment, None)
             .unwrap_or(fingerprint);
         let mut state = lock_cache();

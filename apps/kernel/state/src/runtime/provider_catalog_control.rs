@@ -91,8 +91,8 @@ pub async fn execute_get_provider_catalog_request(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CatalogReadMode {
     /// Passive snapshot (unlock / cold or returning page): serve any held catalog
-    /// whose revision matches, or hydrate stored disk/offline catalogs without
-    /// starting any provider CLI or server.
+    /// whose revision matches. Read disk before discovering free models on a
+    /// machine without any usable catalog.
     Passive,
     /// Model picker open: if the held list is older than `fresh_ttl` (5 minutes),
     /// return the old list at once and run one coalesced refresh per account.
@@ -135,12 +135,13 @@ pub async fn load_catalog_with_freshness(
     request: crate::local::GetProviderCatalogRequest,
     allow_stale: bool,
 ) -> Result<(crate::provider::OpenCodeProviderCatalog, bool), DaemonError> {
-    match read_catalog(
+    match read_catalog_with_mode(
         provider_catalog_projection,
         config_projection,
         account_profiles,
         owner_user_id,
         request,
+        CatalogReadMode::PickerRefresh(PROVIDER_CATALOG_PICKER_FRESH_TTL),
         allow_stale,
         false,
     )
@@ -185,7 +186,7 @@ pub fn peek_held_catalog(
     let catalog_revision = provider_catalog_revision(account_profiles, request);
     if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
         &cache_key,
-        PROVIDER_CATALOG_CACHE_TTL,
+        PROVIDER_CATALOG_PICKER_FRESH_TTL,
         &catalog_revision,
     ) {
         return HeldCatalogPeek {
@@ -217,7 +218,7 @@ pub fn held_catalog(
     let catalog_revision = provider_catalog_revision(account_profiles, &request);
     if let Some(catalog) = provider_catalog_projection.get_scoped_for_revision(
         &cache_key,
-        PROVIDER_CATALOG_CACHE_TTL,
+        PROVIDER_CATALOG_PICKER_FRESH_TTL,
         &catalog_revision,
     ) {
         return HeldCatalog::Held(catalog);
@@ -233,8 +234,8 @@ pub fn held_catalog(
         owner_user_id.to_string(),
         request,
         cache_key,
-        PROVIDER_CATALOG_CACHE_TTL,
-        CatalogLoad::Requested,
+        PROVIDER_CATALOG_PICKER_FRESH_TTL,
+        CatalogLoad::RefreshIfOlderThan(PROVIDER_CATALOG_PICKER_FRESH_TTL),
         FailureKept::ForAgentDiscovery,
     );
     match (stale, failure) {
@@ -290,7 +291,7 @@ pub(super) async fn read_catalog_with_mode(
         if let Some(catalog) =
             provider_catalog_projection.cached_valid_for_revision(&cache_key, &catalog_revision)
         {
-            if !focused_placeholder_can_be_enriched(
+            if !page_needs_hydration(
                 &catalog,
                 provider_catalog_projection,
                 &config_snapshot,
@@ -328,7 +329,7 @@ pub(super) async fn read_catalog_with_mode(
         if let Some(catalog) =
             provider_catalog_projection.cached_valid_for_revision(&cache_key, &catalog_revision)
         {
-            if !focused_placeholder_can_be_enriched(
+            if !page_needs_hydration(
                 &catalog,
                 provider_catalog_projection,
                 &config,
@@ -354,8 +355,20 @@ pub(super) async fn read_catalog_with_mode(
         let registry = account_profiles.clone();
         let load_started = Instant::now();
         let load_owner = owner_user_id.clone();
+        let projection = provider_catalog_projection.clone();
+        let key = cache_key.clone();
+        let revision = catalog_revision.clone();
         let catalog = crate::shutdown::spawn_blocking("provider catalog stored load", move || {
-            load_provider_catalog_stored(config, registry, load_owner, request, held_fallback)
+            load_page_catalog(
+                &projection,
+                &key,
+                &revision,
+                config,
+                registry,
+                load_owner,
+                request,
+                held_fallback,
+            )
         })
         .await
         .map_err(|error| DaemonError::LocalTransport {
@@ -485,10 +498,13 @@ pub(super) async fn read_catalog_with_mode(
             &cache_key,
             catalog.clone(),
             generation,
-            Some(catalog_revision),
+            Some(catalog_revision.clone()),
         );
     }
-    Ok(CatalogRead::Loaded(catalog))
+    let effective = provider_catalog_projection
+        .cached_scoped_for_revision(&cache_key, &catalog_revision)
+        .unwrap_or(catalog);
+    Ok(CatalogRead::Loaded(effective))
 }
 
 /// The kernel loads the default catalog before any client asks. It never starts
@@ -615,7 +631,7 @@ fn catalog_has_models_for_family(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn focused_placeholder_can_be_enriched(
+fn page_needs_hydration(
     cached: &crate::provider::OpenCodeProviderCatalog,
     provider_catalog_projection: &ProviderCatalogProjectionStore,
     config: &crate::config::DaemonConfig,
@@ -625,6 +641,12 @@ fn focused_placeholder_can_be_enriched(
     cache_key: &str,
     catalog_revision: &str,
 ) -> bool {
+    if request == &Default::default() {
+        // Warm-up deliberately leaves out account-free OpenCode. A disconnected
+        // provider in `all` does not mean the person has a model to choose.
+        return !cached.has_connected_models()
+            && crate::provider::resolve_opencode_executable().is_ok();
+    }
     let Some(focus_family) = request
         .provider
         .as_deref()
@@ -647,6 +669,35 @@ fn focused_placeholder_can_be_enriched(
         return false;
     };
     catalog_has_models_for_family(&fallback, focus_family)
+}
+
+// Called under the same per-scope load lock as picker and agent discovery.
+// A scoped placeholder must never start the provider just by being rendered.
+#[allow(clippy::too_many_arguments)]
+fn load_page_catalog(
+    projection: &ProviderCatalogProjectionStore,
+    key: &str,
+    revision: &str,
+    config: crate::config::DaemonConfig,
+    registry: crate::account_profile::ProviderAccountProfileRegistry,
+    owner: String,
+    request: crate::local::GetProviderCatalogRequest,
+    held: Option<crate::provider::OpenCodeProviderCatalog>,
+) -> Result<crate::provider::OpenCodeProviderCatalog, DaemonError> {
+    if request != Default::default() || crate::provider::resolve_opencode_executable().is_err() {
+        return load_provider_catalog_stored(config, registry, owner, request, held);
+    }
+    let stored = load_provider_catalog_stored(
+        config.clone(),
+        registry.clone(),
+        owner.clone(),
+        request.clone(),
+        held,
+    )?;
+    if stored.has_connected_models() || !projection.claim_initial_discovery(key, revision) {
+        return Ok(stored);
+    }
+    load_provider_catalog_for(config, registry, owner, request, CatalogLoad::Requested)
 }
 
 fn hydrate_provider_catalog_stored_in_background(
@@ -674,7 +725,7 @@ fn hydrate_provider_catalog_stored_in_background(
         if let Some(cached) =
             provider_catalog_projection.cached_valid_for_revision(&cache_key, &catalog_revision)
         {
-            if !focused_placeholder_can_be_enriched(
+            if !page_needs_hydration(
                 &cached,
                 &provider_catalog_projection,
                 &config,
@@ -698,6 +749,9 @@ fn hydrate_provider_catalog_stored_in_background(
             &catalog_revision,
         );
         let load_started = Instant::now();
+        let projection = provider_catalog_projection.clone();
+        let key = cache_key.clone();
+        let revision = catalog_revision.clone();
         let result =
             crate::shutdown::spawn_blocking("provider catalog stored hydration", move || {
                 let _stops = crate::shutdown::stop_cancels_this_thread();
@@ -707,7 +761,10 @@ fn hydrate_provider_catalog_stored_in_background(
                         message: "cancelled because kernel shutdown started".to_string(),
                     });
                 }
-                load_provider_catalog_stored(
+                load_page_catalog(
+                    &projection,
+                    &key,
+                    &revision,
                     config,
                     registry,
                     owner_user_id,

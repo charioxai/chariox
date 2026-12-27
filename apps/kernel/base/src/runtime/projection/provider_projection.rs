@@ -507,6 +507,9 @@ pub enum FailureKept {
 pub struct ProviderCatalogProjectionStore {
     load_locks: Arc<StdMutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     catalogs: Arc<StdMutex<BTreeMap<String, CachedProviderCatalogProjection>>>,
+    // Only the broad local scope can start discovery on a first page. Remember
+    // the last attempt even when the provider failed to produce a catalog.
+    initial_discovery: Arc<StdMutex<BTreeMap<String, String>>>,
     changes: Arc<tokio::sync::Notify>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     /// Scopes whose background discovery runs, and whether an agent's own discovery reads its
@@ -732,6 +735,18 @@ impl ProviderCatalogProjectionStore {
             .map(|entry| entry.cached_at)
     }
 
+    pub fn claim_initial_discovery(&self, cache_key: &str, revision: &str) -> bool {
+        let mut attempts = self
+            .initial_discovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if attempts.get(cache_key).is_some_and(|last| last == revision) {
+            return false;
+        }
+        attempts.insert(cache_key.to_owned(), revision.to_owned());
+        true
+    }
+
     pub fn cached_scoped(&self, cache_key: &str) -> Option<OpenCodeProviderCatalog> {
         self.catalogs
             .lock()
@@ -886,6 +901,16 @@ impl ProviderCatalogProjectionStore {
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
             return false;
         }
+        // A provider can return an empty list without a transport error.
+        // Keep the usable list and its age so a later explicit request can retry.
+        if !catalog.has_connected_models()
+            && cached.get(cache_key).is_some_and(|previous| {
+                previous.executable_revision == executable_revision
+                    && previous.catalog.has_connected_models()
+            })
+        {
+            return true;
+        }
         let changed = cached
             .get(cache_key)
             .is_none_or(|previous| previous.catalog != catalog);
@@ -952,7 +977,8 @@ impl ProviderCatalogProjectionStore {
                         .is_none_or(|current| stored == current)
                 });
             same_revision
-                && ((!previous.provisional && previous.generation == generation)
+                && ((previous.catalog.has_connected_models() && !catalog.has_connected_models())
+                    || (!previous.provisional && previous.generation == generation)
                     || previous.catalog.all.iter().any(|kept| {
                         !catalog.all.iter().any(|offered| offered.id == kept.id)
                             && (!previous.provisional || !kept.models.is_empty())
