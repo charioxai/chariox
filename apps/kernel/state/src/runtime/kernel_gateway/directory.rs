@@ -1,6 +1,6 @@
 //! Kernel names to live kernels, kept current from the inventory source.
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,19 +23,46 @@ struct Seen {
     online: bool,
 }
 
+type Renewal = Shared<BoxFuture<'static, Result<(), GatewayError>>>;
+
+#[derive(Default)]
+struct Renewals {
+    pass: Option<Renewal>,
+    last_log: Option<tokio::time::Instant>,
+    starters: BTreeMap<&'static str, u64>,
+}
+
+impl Renewals {
+    fn record_start(&mut self, source: &'static str) {
+        *self.starters.entry(source).or_default() += 1;
+        let now = tokio::time::Instant::now();
+        if self
+            .last_log
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(60))
+        {
+            return;
+        }
+        crate::logging::info_with_fields(
+            "daemon.relay_discovery",
+            "Gateway kernel list refresh",
+            serde_json::json!({
+                "source": source,
+                "count": self.starters.values().sum::<u64>(),
+                "by_source": self.starters,
+            }),
+        );
+        self.starters.clear();
+        self.last_log = Some(now);
+    }
+}
+
 pub struct Directory {
     source: Arc<dyn InventorySource>,
     seen: Mutex<BTreeMap<String, Seen>>,
     /// Kernels the relay refused for their age: listed, never routed to. Only their machine, id
     /// and protocol are known.
     refused: Mutex<BTreeMap<String, Seen>>,
-    /// A refresh behind a request is running; one at a time.
-    refreshing: Arc<AtomicBool>,
-    /// Renewals asked for a name only a departed kernel carried: one runs at a time, and a
-    /// request that waited for one uses its list instead of asking the relay again.
-    renewal: Arc<tokio::sync::Mutex<()>>,
-    /// Renewals of that kind finished so far.
-    renewals: Arc<AtomicU64>,
+    renewal: Mutex<Renewals>,
 }
 
 impl Directory {
@@ -44,27 +71,31 @@ impl Directory {
             source,
             seen: Mutex::new(BTreeMap::new()),
             refused: Mutex::new(BTreeMap::new()),
-            refreshing: Arc::new(AtomicBool::new(false)),
-            renewal: Arc::new(tokio::sync::Mutex::new(())),
-            renewals: Arc::new(AtomicU64::new(0)),
+            renewal: Mutex::default(),
         }
     }
 
     pub async fn kernels(&self) -> Result<Vec<GatewayKernel>, GatewayError> {
         // The list is shown as the truth, so it is renewed unless it was taken a moment ago.
+        let mut limited = None;
         if !self.source.refreshed_within(LISTING_MAX_AGE_MS) {
-            self.refresh_now().await?;
+            match self.renew("list").await {
+                Err(error @ GatewayError::DirectoryLimited { .. }) => limited = Some(error),
+                result => result?,
+            }
         }
         self.merge();
         let via = self.source.via();
         let seen = self.seen.lock().expect("directory poisoned");
         let refused = self.refused.lock().expect("directory poisoned");
         let now_ms = crate::session::unix_epoch_ms();
-        Ok(names::grouped(
+        // A cached route is still worth trying during a limit. It does not confirm presence.
+        let online = |seen: &Seen| seen.online && limited.is_none();
+        let listed = names::grouped(
             seen.values()
                 .chain(refused.values())
                 .filter(|seen| {
-                    seen.online
+                    online(seen)
                         || crate::runtime::machine_presence::still_reconnecting(
                             seen.last_seen_ms,
                             now_ms,
@@ -76,7 +107,7 @@ impl Directory {
                     kernel_id: seen.kernel.kernel_id.clone(),
                     machine_id: seen.kernel.machine_id.clone(),
                     machine_alias: seen.kernel.machine_alias.clone(),
-                    status: if seen.online {
+                    status: if online(seen) {
                         GatewayKernelStatus::Online
                     } else {
                         GatewayKernelStatus::Offline
@@ -89,7 +120,14 @@ impl Directory {
                     approved_by: None,
                 })
                 .collect(),
-        ))
+        );
+        // A recently disconnected kernel is still displayed even if the live source is empty.
+        if listed.is_empty() {
+            if let Some(error) = limited {
+                return Err(error);
+            }
+        }
+        Ok(listed)
     }
 
     /// The one kernel `name` means; unknown and ambiguous are errors. Offline is the relay's answer.
@@ -103,14 +141,19 @@ impl Directory {
         self.merge();
         match self.lookup_known(name) {
             Ok(kernel) if kernel.kernel_id == name || self.is_live(&kernel.kernel_id) => {
-                self.refresh_behind();
+                if !self.source.is_fresh() {
+                    drop(self.renew("forward"));
+                }
                 return Ok(kernel);
             }
             // The relay gives a machine's names to its kernels in registration order, so a name
             // only a kernel that left the list carries may now belong to another one: a fresh
             // list decides, even one taken a moment ago: the name may have moved since. When the
             // list cannot be renewed, the kernel it named is still asked.
-            Ok(_) => self.renew_for_departed_name().await,
+            Ok(_) => {
+                let _ = self.renew("departed_name").await;
+                self.merge();
+            }
             Err(_) => self.refresh().await?,
         }
         self.lookup_known(name).map_err(|error| match error {
@@ -160,52 +203,49 @@ impl Directory {
         self.lookup_known(name).ok().map(|kernel| kernel.kernel_id)
     }
 
-    fn refresh_behind(&self) {
-        if self.source.is_fresh() || self.refreshing.swap(true, Ordering::AcqRel) {
-            return;
+    /// Listings, background routing and departed names share the same pass.
+    /// The directory drives it to completion even if the initiating request goes away.
+    fn renew(&self, starter: &'static str) -> Renewal {
+        let mut current = self.renewal.lock().expect("directory poisoned");
+        if let Some(pass) = current.pass.as_ref() {
+            match pass.peek() {
+                None => return pass.clone(),
+                Some(Err(GatewayError::DirectoryLimited { retry_at }))
+                    if *retry_at > tokio::time::Instant::now() =>
+                {
+                    return pass.clone()
+                }
+                _ => {}
+            }
         }
-        let (source, refreshing) = (Arc::clone(&self.source), Arc::clone(&self.refreshing));
-        tokio::spawn(async move {
-            // A failed refresh leaves the last list in use; the next request tries again.
-            let _ = tokio::time::timeout(REFRESH_TIMEOUT, source.refresh()).await;
-            refreshing.store(false, Ordering::Release);
-        });
-    }
-
-    /// One renewal for every request that asked while it ran. A failed renewal keeps the last
-    /// list, so the kernel it named is still asked.
-    async fn renew_for_departed_name(&self) {
-        let finished = self.renewals.load(Ordering::Acquire);
-        let turn = Arc::clone(&self.renewal).lock_owned().await;
-        if self.renewals.load(Ordering::Acquire) == finished {
-            let (source, renewals) = (Arc::clone(&self.source), Arc::clone(&self.renewals));
-            // The directory runs the renewal, not the request: the gateway cancels requests in
-            // normal use, and the requests waiting on this renewal must get its list.
-            let _ = tokio::spawn(async move {
-                let _ = refresh_source(source.as_ref()).await;
-                renewals.fetch_add(1, Ordering::AcqRel);
-                drop(turn);
-            })
-            .await;
-        }
-        self.merge();
+        current.record_start(starter);
+        let source = self.source.clone();
+        let pass = async move { refresh_source(source.as_ref()).await }
+            .boxed()
+            .shared();
+        tokio::spawn(pass.clone());
+        current.pass = Some(pass.clone());
+        pass
     }
 
     async fn refresh(&self) -> Result<(), GatewayError> {
         if !self.source.is_fresh() {
-            self.refresh_now().await?;
+            self.renew("unknown_name").await?;
         }
         self.merge();
         Ok(())
     }
 
-    async fn refresh_now(&self) -> Result<(), GatewayError> {
-        refresh_source(self.source.as_ref()).await
-    }
-
-    /// Takes the source's latest list as what is live now.
+    /// Reading the same snapshot again must not extend the reconnect window.
     fn merge(&self) {
         let now = crate::session::unix_epoch_ms();
+        let refreshed = self.source.refreshed_at_ms();
+        let sighting = |previous: Option<&Seen>| {
+            refreshed
+                .or_else(|| previous.map(|entry| entry.last_seen_ms))
+                .unwrap_or(now)
+                .min(now)
+        };
         let live = self.source.kernels();
         let linked = self.source.linked_kernels();
         let mut seen = self.seen.lock().expect("directory poisoned");
@@ -213,11 +253,12 @@ impl Directory {
             seen.online = false;
         }
         for kernel in live {
+            let last_seen_ms = sighting(seen.get(&kernel.kernel_id));
             seen.insert(
                 kernel.kernel_id.clone(),
                 Seen {
                     kernel,
-                    last_seen_ms: now,
+                    last_seen_ms,
                     online: true,
                 },
             );
@@ -244,11 +285,15 @@ impl Directory {
             }
             // One entry per kernel: the refusal is the newer word than an earlier live sighting.
             seen.remove(&kernel.kernel_id);
+            let last_seen_ms = sighting(refused.get(&kernel.kernel_id));
+            if !crate::runtime::machine_presence::still_reconnecting(last_seen_ms, now) {
+                continue;
+            }
             refused.insert(
                 kernel.kernel_id.clone(),
                 Seen {
                     kernel: stub(&kernel),
-                    last_seen_ms: now,
+                    last_seen_ms,
                     online: false,
                 },
             );
@@ -261,6 +306,11 @@ async fn refresh_source(source: &dyn InventorySource) -> Result<(), GatewayError
         .await
         .map_err(|_| unreachable_inventory("the kernel list did not refresh in time".into()))?
         .map_err(|error| {
+            if let crate::error::DaemonError::CloudDiscoveryLimited { seconds } = error {
+                return GatewayError::DirectoryLimited {
+                    retry_at: tokio::time::Instant::now() + Duration::from_secs(seconds),
+                };
+            }
             unreachable_inventory(super::error::plain_cause(
                 "the relay did not answer the request for the kernel list",
                 &error,
@@ -363,6 +413,7 @@ mod tests {
     use crate::local::{GatewayKernelUpdate, GatewayKernelVia};
     use std::future::Future;
     use std::pin::Pin;
+    use std::sync::atomic::Ordering;
 
     struct Fixed(Mutex<Vec<RelayKernelPresence>>);
 
@@ -561,6 +612,7 @@ mod tests {
 
     /// An old list the Cloud directory refuses to renew.
     struct Failing {
+        limited: bool,
         listed: Mutex<Vec<RelayKernelPresence>>,
         refreshes: std::sync::atomic::AtomicU32,
     }
@@ -584,6 +636,9 @@ mod tests {
         {
             self.refreshes.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
+                if self.limited {
+                    return Err(crate::error::DaemonError::CloudDiscoveryLimited { seconds: 37 });
+                }
                 Err(crate::error::DaemonError::RelayTransport {
                     operation: "list relay kernels",
                     code: "cloud_request_failed".into(),
@@ -594,11 +649,137 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn row2596_limited_refresh_cannot_renew_a_stale_live_sighting() {
+        let (mut directory, _) = directory(vec![kernel("k-b3", Some("b3"), "ovh-b3", true)]);
+        let live = directory.kernels().await.unwrap();
+        assert_eq!(live[0].status, GatewayKernelStatus::Online);
+        directory.source = Arc::new(Failing {
+            limited: true,
+            listed: Mutex::new(vec![kernel("k-b3", Some("b3"), "ovh-b3", true)]),
+            refreshes: std::sync::atomic::AtomicU32::new(0),
+        });
+        let previous = crate::session::unix_epoch_ms() - 15_000;
+        directory
+            .seen
+            .lock()
+            .unwrap()
+            .get_mut("k-b3")
+            .unwrap()
+            .last_seen_ms = previous;
+        let retained = directory.kernels().await.unwrap();
+        assert_eq!(retained[0].last_seen_ms, previous);
+        assert_eq!(retained[0].status, GatewayKernelStatus::Offline);
+        assert_eq!(directory.resolve("b3").await.unwrap().kernel_id, "k-b3");
+        let expired = crate::session::unix_epoch_ms()
+            - crate::runtime::machine_presence::RECONNECTING_WINDOW_MS
+            - 1;
+        directory
+            .seen
+            .lock()
+            .unwrap()
+            .get_mut("k-b3")
+            .unwrap()
+            .last_seen_ms = expired;
+        directory.resolve("b3").await.unwrap();
+        assert!(matches!(
+            directory.kernels().await,
+            Err(GatewayError::DirectoryLimited { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn row2596_keeps_reconnecting_kernels_on_429() {
+        let (mut directory, source) = directory(vec![kernel("k-b3", Some("b3"), "ovh-b3", true)]);
+        assert_eq!(
+            directory.kernels().await.unwrap()[0].status,
+            GatewayKernelStatus::Online
+        );
+        source.0.lock().unwrap().clear();
+        let retained = directory.kernels().await.unwrap();
+        assert_eq!(retained[0].status, GatewayKernelStatus::Offline);
+        directory.source = Arc::new(Failing {
+            limited: true,
+            listed: Mutex::new(Vec::new()),
+            refreshes: std::sync::atomic::AtomicU32::new(0),
+        });
+        assert_eq!(directory.kernels().await.unwrap(), retained);
+        let gone_ms = crate::runtime::machine_presence::RECONNECTING_WINDOW_MS + 1;
+        directory
+            .seen
+            .lock()
+            .unwrap()
+            .get_mut("k-b3")
+            .unwrap()
+            .last_seen_ms = crate::session::unix_epoch_ms() - gone_ms;
+        assert!(matches!(
+            directory.kernels().await,
+            Err(GatewayError::DirectoryLimited { .. })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn row2596_refresh_log_counts_starters_at_most_once_a_minute() {
+        let logs = crate::logging::capture::start();
+        let directory = Directory::new(Arc::new(Failing {
+            limited: false,
+            listed: Mutex::new(vec![kernel("k-b3", Some("b3"), "ovh-b3", true)]),
+            refreshes: std::sync::atomic::AtomicU32::new(0),
+        }));
+        for _ in 0..3 {
+            directory.kernels().await.unwrap_err();
+        }
+        directory.resolve("b3").await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        directory.kernels().await.unwrap_err();
+        let lines: Vec<_> = logs
+            .records()
+            .into_iter()
+            .filter(|line| line.contains("Gateway kernel list refresh"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains(r#""list":1"#));
+        assert!(lines[1].contains(r#""list":3"#));
+        assert!(lines[1].contains(r#""forward":1"#));
+        assert!(lines[1].contains(r#""count":4"#));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn row2596_limit_names_the_wait_and_keeps_the_last_kernel_list() {
+        let source = Arc::new(Failing {
+            limited: true,
+            listed: Mutex::new(Vec::new()),
+            refreshes: std::sync::atomic::AtomicU32::new(0),
+        });
+        let directory = Directory::new(source.clone());
+        let message = directory.kernels().await.unwrap_err().message();
+        assert!(
+            message.contains("429") && message.contains("retry in 37 seconds"),
+            "{message}"
+        );
+        source
+            .listed
+            .lock()
+            .unwrap()
+            .push(kernel("k-b3", Some("b3"), "ovh-b3", true));
+        assert_eq!(directory.kernels().await.unwrap()[0].kernel_id, "k-b3");
+        for _ in 0..180 {
+            assert_eq!(directory.resolve("b3").await.unwrap().kernel_id, "k-b3");
+            tokio::time::advance(Duration::from_millis(200)).await;
+        }
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        directory.kernels().await.unwrap();
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 2);
+    }
+
     // Row 785: the last list dropped a kernel the relay still carries, and the list cannot be
     // renewed. The relay alone says whether that kernel is connected, so it is still asked.
     #[tokio::test]
     async fn a_known_kernel_the_last_list_dropped_is_routed_while_the_list_cannot_be_renewed() {
         let source = Arc::new(Failing {
+            limited: false,
             listed: Mutex::new(vec![kernel("k-b3", Some("b3"), "ovh-b3", true)]),
             refreshes: std::sync::atomic::AtomicU32::new(0),
         });
@@ -713,7 +894,7 @@ mod tests {
             true
         }
         fn refreshed_within(&self, _max_age_ms: u64) -> bool {
-            true
+            false
         }
         fn refresh(
             &self,
@@ -726,6 +907,25 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn row2596_simultaneous_lists_join_the_same_refresh() {
+        let source = Arc::new(HeldRenewal {
+            listed: Mutex::new(Vec::new()),
+            renewed: Mutex::new(vec![kernel("k-b3", Some("b3"), "ovh-b3", true)]),
+            refreshes: std::sync::atomic::AtomicU32::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let directory = Directory::new(source.clone());
+        let release = async {
+            tokio::task::yield_now().await;
+            source.release.add_permits(2);
+        };
+        let (one, two, ()) = tokio::join!(directory.kernels(), directory.kernels(), release);
+        assert_eq!(one.unwrap()[0].kernel_id, "k-b3");
+        assert_eq!(two.unwrap()[0].kernel_id, "k-b3");
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
     }
 
     // Review P2 on #1853: a burst of requests for a name only a departed kernel carried shares

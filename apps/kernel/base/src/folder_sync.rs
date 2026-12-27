@@ -14,3 +14,10 @@ mod tests;
 
 pub use state::{validate_sync_root, FolderSyncPeerRecord, FolderSyncRecord};
 pub use worker::{FolderSyncPeerBridge, FolderSyncService, PeerFuture};
+
+pub const FOLDER_SYNC_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The manifest and notify requests use the same definitive refusal.
+pub fn not_enrolled_reason(sync_id: &str) -> String {
+    format!("peer is not enrolled in synced folder `{sync_id}`")
+}
