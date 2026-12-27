@@ -325,7 +325,10 @@ pub struct FolderSyncManifestEntry {
 }
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
-pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
+/// The number of v0.1.1 and v0.1.2: the additions since (`notice_kinds`, `file_request`, `files`) are
+/// optional and skipped by those kernels, so an agent keeps working on a machine that is updated later.
+/// Raise it only when this kernel needs something an older worker cannot do.
+pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = 481;
 /// MP-08/MP-11: typed leased Computer grants require peer 109.
 pub const MINIMUM_LEASED_COMPUTER_PEER_VERSION: u32 = 109;
 /// The worker refused a leased prompt before admission because the selected
@@ -3661,7 +3664,9 @@ mod mp08_transport_compatibility_tests {
             (Some(114), false),
             (Some(121), false),
             (Some(128), false),
-            (Some(super::RELAY_PEER_PROTOCOL_VERSION - 1), false),
+            (Some(480), false),
+            // Written out: installed workers of v0.1.1 and v0.1.2.
+            (Some(481), true),
             (Some(super::RELAY_PEER_PROTOCOL_VERSION), true),
             (Some(super::RELAY_PEER_PROTOCOL_VERSION + 1), true),
         ] {

@@ -8,9 +8,12 @@ use crate::transport::relay_peer::{
     MINIMUM_RELAY_PEER_RUNTIME_VERSION, RELAY_PEER_PROTOCOL_VERSION,
 };
 
-/// Sends a message to an agent leased before the update; returns its leased agent before and
+/// Sends a message to an agent whose lease was made at `format`; returns its leased agent before and
 /// after, whether the message reached a run there, and the format the home holds then.
-async fn message_after_update(worker_forgets: bool) -> (String, String, bool, Option<u32>) {
+async fn message_after_update(
+    format: u32,
+    worker_forgets: bool,
+) -> (String, String, bool, Option<u32>) {
     let fixture = StaleLeaseFixture::leased(worker_forgets).await;
     let binding_now = || async {
         fixture
@@ -25,7 +28,7 @@ async fn message_after_update(worker_forgets: bool) -> (String, String, bool, Op
             .unwrap()
     };
     let mut before_update = binding_now().await;
-    before_update.relay_peer_protocol_version = Some(MINIMUM_RELAY_PEER_RUNTIME_VERSION - 1);
+    before_update.relay_peer_protocol_version = Some(format);
     fixture
         .home
         .lock()
@@ -67,7 +70,8 @@ async fn message_after_update(worker_forgets: bool) -> (String, String, bool, Op
 fn a_message_after_both_machines_were_updated_reaches_the_lease_the_worker_kept() {
     crate::test_support::isolated_env_test!();
     run_async_with_large_test_stack("lease-format-kept", || async {
-        let (before, after, reached, format) = message_after_update(false).await;
+        let (before, after, reached, format) =
+            message_after_update(MINIMUM_RELAY_PEER_RUNTIME_VERSION - 1, false).await;
         assert!(reached, "the message must reach the agent");
         assert_eq!(after, before, "the lease the worker kept goes on");
         assert_eq!(format, Some(RELAY_PEER_PROTOCOL_VERSION));
@@ -78,9 +82,22 @@ fn a_message_after_both_machines_were_updated_reaches_the_lease_the_worker_kept(
 fn a_message_after_both_machines_were_updated_reaches_an_agent_the_worker_forgot() {
     crate::test_support::isolated_env_test!();
     run_async_with_large_test_stack("lease-format-forgotten", || async {
-        let (before, after, reached, format) = message_after_update(true).await;
+        let (before, after, reached, format) =
+            message_after_update(MINIMUM_RELAY_PEER_RUNTIME_VERSION - 1, true).await;
         assert!(reached, "the message must reach the agent");
         assert_ne!(after, before, "the forgotten lease is replaced");
         assert_eq!(format, Some(RELAY_PEER_PROTOCOL_VERSION));
+    });
+}
+
+/// The home is updated first. 481 is written out: the number of the installed kernels v0.1.1 and v0.1.2.
+#[test]
+fn a_message_reaches_an_agent_on_a_machine_that_was_not_updated_yet() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-format-installed", || async {
+        let (before, after, reached, format) = message_after_update(481, false).await;
+        assert!(reached, "the message must reach the agent");
+        assert_eq!(after, before, "the lease goes on");
+        assert_eq!(format, Some(481), "the lease is good as it is");
     });
 }

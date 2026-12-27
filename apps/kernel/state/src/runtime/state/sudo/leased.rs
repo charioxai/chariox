@@ -7,7 +7,7 @@ use crate::transport::relay_peer::{LeasedSudoGrant, RelayPeerRequest, RelayPeerR
 
 /// Peer protocol that carries `UpdateLeasedSudo`; older workers are refused.
 pub const LEASED_SUDO_PEER_PROTOCOL_VERSION: u32 =
-    crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+    crate::transport::relay_peer::MINIMUM_RELAY_PEER_RUNTIME_VERSION;
 /// A worker refusal meaning it lost the window (restart): the home ends it.
 pub const LEASED_SUDO_LOST: &str = "worker no longer holds this sudo window";
 

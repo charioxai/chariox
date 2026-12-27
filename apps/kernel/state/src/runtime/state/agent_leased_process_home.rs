@@ -181,12 +181,10 @@ impl KernelRuntimeState {
         let remote = target
             .remote_execution()
             .ok_or_else(|| ledger::error("leased watcher target missing"))?;
-        if remote.relay_peer_protocol_version
-            != Some(crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION)
-        {
+        if !remote.relay_peer_protocol_compatible() {
             return Err(ledger::error(format!(
-                "leased watched processes require relay peer protocol {}; upgrade the worker",
-                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
+                "leased watched processes require relay peer protocol {} or newer; upgrade the worker",
+                crate::transport::relay_peer::MINIMUM_RELAY_PEER_RUNTIME_VERSION
             )));
         }
         let binding = LeasedProcessBinding {

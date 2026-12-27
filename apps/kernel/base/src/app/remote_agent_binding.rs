@@ -649,7 +649,9 @@ mod tests {
         RuntimeProviderRun,
     };
     use crate::session::CreateSessionRequest;
-    use crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+    use crate::transport::relay_peer::{
+        MINIMUM_RELAY_PEER_RUNTIME_VERSION, RELAY_PEER_PROTOCOL_VERSION,
+    };
 
     #[test]
     fn off_lock_account_sync_wait_covers_both_native_probes() {
@@ -911,7 +913,7 @@ mod tests {
         };
         assert!(!pre_artifact.relay_peer_protocol_compatible());
         let previous = RemoteAgentBinding {
-            relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION - 1),
+            relay_peer_protocol_version: Some(MINIMUM_RELAY_PEER_RUNTIME_VERSION - 1),
             ..legacy.clone()
         };
         assert!(!previous.relay_peer_protocol_compatible());
