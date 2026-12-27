@@ -1258,6 +1258,7 @@ pub async fn auto_update_incompatible_apps(
             existing: Some(info),
             request_id: request_id.clone(),
             target_session: String::new(),
+            owner_turn_consent: None,
         };
         let run = runtime.app_control().store_installs().begin(
             owner,
