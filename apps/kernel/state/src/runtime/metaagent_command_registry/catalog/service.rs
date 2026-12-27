@@ -40,7 +40,7 @@ pub const COMMANDS: &[MetaCommandDoc] = &[
         examples: &["voice get", r#"voice set_language '{"target":"dictation","language":"fr"}'"#],
         tags: &["voice", "dictation", "speech", "language", "settings"], intents: &["change the dictation or speech language", "choose the voice service", "read voice settings"],
         scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
-        description: "get|clear_service|download_model {target?}; set_service {service: local|openai|elevenlabs, target?}; set_language {language: code, or null to detect any language and keep the list, target?}; set_languages {languages: [codes, main first], auto_detect?} (dictation only); set_voice {voice} (speech only). target: dictation|voice|both (default both). Each takes machine?. API keys stay with the person.",
+        description: "get|clear_service|download_model {target?}; set_service {service: local|openai|elevenlabs, target?}; set_language {language: code, or null to detect any language and keep the list, target?}; set_languages {languages: [codes, main first], auto_detect?} (dictation only); set_voice {voice} (speech only); set_live_voice {mode: auto|off, provider?, voice?} (calls; omitted provider/voice keep current, null clears); set_talk_live_voice {mode: auto|off, provider?, voice?} (Talk; omitted provider/voice keep current, null clears). target: dictation|voice|both (default both). Each takes machine?. API keys stay with the person.",
     },
     MetaCommandDoc {
         name: "slices", aliases: &[], usage: "slices <action> ['<json>']",

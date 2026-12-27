@@ -1014,6 +1014,7 @@ pub use workspace::*;
 /// Local 1101 (row 2350, relay peer unchanged): AppInstallationSummary adds `needs_update`, and AppRequestErrorCode adds `app_update_required` for installed Apps on an older App contract.
 /// Local 1102 (row 2406, relay peer unchanged): MirrorNext adds optional `materialize` to flush scroll-gated mirror2 backfills on demand.
 /// Local 1103 (row 1409, relay peer unchanged): opt-in "Hey phone" wake word while locked (`LockCommand::SetHeyPhoneWhileLocked`, `LockState.hey_phone_while_locked`, `LockState.hey_phone_status`).
+/// Local 1104 (rows 2215/2518, relay peer unchanged): separate Talk live voice (`VoiceStatus.talk_live_voice`, `VoiceCommand::SetTalkLiveVoice`) and open both `SetLiveVoice` and `SetTalkLiveVoice` to the owner's agents.
 /// Local 1106 (row 2174, relay peer 482): `RuntimeNoticeKind`
 /// (`notice_kind`: `status` | `error` | `internal`) on `SessionHistoryEntry`, `RuntimeNoticeRecord`, and
 /// `RelayProjectedNotice`, plus `SessionHistoryNoticeReason::{SteerUnconfirmed, PromptUnconfirmed}` so

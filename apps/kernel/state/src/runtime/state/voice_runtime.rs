@@ -116,6 +116,12 @@ impl KernelRuntimeState {
                     .voice
                     .set_live_voice(owner, live_voice, Some(&config))?,
             }),
+            VoiceCommand::SetTalkLiveVoice { live_voice } => Ok(VoiceResult::Status {
+                status: self
+                    .owned
+                    .voice
+                    .set_talk_live_voice(owner, live_voice, Some(&config))?,
+            }),
             VoiceCommand::SetLanguage { language } => Ok(VoiceResult::Status {
                 status: self
                     .owned

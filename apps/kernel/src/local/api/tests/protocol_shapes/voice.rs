@@ -18,6 +18,8 @@ fn voice_dictation_partial_shapes_roundtrip() {
         serde_json::json!({"Voice": {"command": {"op": "set_language", "language": "es"}}}),
         serde_json::json!({"Voice": {"command": {"op": "set_live_voice", "live_voice": {"mode": "auto", "provider": "openai", "voice": "marin"}}}}),
         serde_json::json!({"Voice": {"command": {"op": "set_live_voice", "live_voice": {"mode": "off", "provider": null, "voice": null}}}}),
+        serde_json::json!({"Voice": {"command": {"op": "set_talk_live_voice", "live_voice": {"mode": "auto", "provider": "openai", "voice": "marin"}}}}),
+        serde_json::json!({"Voice": {"command": {"op": "set_talk_live_voice", "live_voice": {"mode": "off", "provider": null, "voice": null}}}}),
         serde_json::json!({"Voice": {"command": {"op": "speak_text", "text": "Build complete.", "raw": false}}}),
         serde_json::json!({"Voice": {"command": {"op": "speak_agent_answer", "session_id": "sess-1", "agent_id": "agent-1", "prompt_id": "prompt-1"}}}),
         serde_json::json!({"Voice": {"command": {"op": "read_audio_chunk", "utterance_id": "utt-1", "offset": 0}}}),
@@ -49,7 +51,8 @@ fn voice_dictation_partial_shapes_roundtrip() {
                         "voice": null,
                         "language": "en",
                         "local_supported": true,
-                        "live_voice": {"mode": "auto", "provider": "openai", "voice": "marin"}
+                        "live_voice": {"mode": "auto", "provider": "openai", "voice": "marin"},
+                        "talk_live_voice": {"mode": "off", "provider": null, "voice": null}
                     }
                 }
             }
