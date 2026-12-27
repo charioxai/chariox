@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { LOCAL_DAEMON_PROTOCOL_VERSION } from '@chariox/kernel-client/kernel-types'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { attachBrowserMirror2 } from './browser-mirror2.js'
@@ -11,10 +12,10 @@ const packet = (sequence: number, reset: boolean) => reset
   : { wire: 2, sequence, ops: [] }
 
 /** A page copy of a page that answers its first question (or not even that) and then hangs. `open` holds what the kernel has not answered. */
-async function hangingCopy(answersFirst = true) {
+async function hangingCopy(answersFirst = true, protocolVersion: number = LOCAL_DAEMON_PROTOCOL_VERSION) {
   let shown = true, first = answersFirst
   const open: Array<{ command: Command; end(): void }> = []
-  const transport = { protocolVersion: 1051, request: async (request: unknown) => {
+  const transport = { protocolVersion, request: async (request: unknown) => {
     const command = (request as { KernelBrowser: { command: Command } }).KernelBrowser.command
     if (command.op !== 'mirror_next') return { KernelBrowser: { result: command.op === 'mirror_subscribe' ? { subscription_id: 's' } : {} } }
     if (first) { first = false; return { KernelBrowser: { result: packet(1, true) } } }
@@ -26,7 +27,7 @@ async function hangingCopy(answersFirst = true) {
   const mirror = await attachBrowserMirror2(transport as never, {} as HTMLElement, { tab_id: 't', generation: 1, device_scale_factor: 1 } as never, { failure: error => failures.push(error), diagnostic: (stage, error) => failures.push([stage, error]) },
     { waitMs: 200, renderer: renderer as never, liveCredits: () => shown ? Number.POSITIVE_INFINITY : 1 })
   for (let i = 0; i < 100 && open.length < (answersFirst ? 8 : 1); i++) await pause(5)
-  return { mirror, open, failures, hide: () => { shown = false; mirror.rest() }, show: () => { shown = true; mirror.wake() } }
+  return { mirror, open, failures, hide: (left = false) => { shown = false; mirror.rest({ left }) }, show: () => { shown = true; mirror.wake() } }
 }
 
 test('row 1905: a hidden copy of a page that hangs asks one last question and opens no more, however long it hangs', async () => {
@@ -130,3 +131,25 @@ test('row 2285 / 1826: rest({ left: true }) sends flush:true + left:true while p
   assert.equal(syncFlush.command.left, undefined, 'synchronize() omits left')
   await copy.mirror.close()
 })
+
+for (const protocol of [1103, LOCAL_DAEMON_PROTOCOL_VERSION]) {
+  test(`Home marks the flush and warm poll only on a host that accepts left (protocol ${protocol})`, async () => {
+    const copy = await hangingCopy(true, protocol)
+    const expected = protocol === LOCAL_DAEMON_PROTOCOL_VERSION ? true : undefined
+    try {
+      copy.hide(true)
+      assert.equal(flushes(copy).at(-1)!.command.left, expected)
+      for (const pending of [...copy.open]) pending.end()
+      await pause(20)
+      assert.equal(copy.open.length, 1)
+      const warm = copy.open[0]
+      assert.equal(warm.command.flush, undefined)
+      assert.equal(warm.command.left, expected)
+      copy.show()
+      await pause(20)
+      const visible = copy.open.filter(item => item !== warm && !item.command.flush)
+      assert.ok(visible.length > 0)
+      assert.ok(visible.every(item => item.command.left === undefined))
+    } finally { await copy.mirror.close() }
+  })
+}

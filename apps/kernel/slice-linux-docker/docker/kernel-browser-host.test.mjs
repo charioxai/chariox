@@ -6851,7 +6851,7 @@ test("Row 1484 / Row 1826: hidden warm Mirror2 stream releases background hold a
   host.mirror.streams.delete("m-fg");
 }, { shownIdleMs: 50, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50, backgroundIdleMs: 30_000 }));
 
-test("Row 1484 review F2/F3/F4: hidden frozen flush/resend skips CDP, wake during in-flight freeze re-activates, and 2-credit background wake restores backgroundHolds", () => using(async ({ host, sent, connection }) => {
+test("Row 1484 review F2/F3/F4: hidden frozen flush/resend skips CDP, wake during in-flight freeze re-activates, and background wake restores backgroundHolds", () => using(async ({ host, sent, connection }) => {
   const bg = await host.request({ op: "open", url: "https://bg.example/split" });
   const fg = await host.request({ op: "open", url: "https://fg.example/front" });
   const bgTarget = host.tabs.get(bg.tab_id).target_id;
@@ -6876,7 +6876,7 @@ test("Row 1484 review F2/F3/F4: hidden frozen flush/resend skips CDP, wake durin
   };
 
   // F3: Start freezeIdleBackground on bg; while Page.setWebLifecycleState('frozen') is in flight,
-  // a 2-credit mirror2.wake() clears hiddenAt -> host must re-activate immediately and restore backgroundHolds (F4).
+  // a visible poll clears hiddenAt -> host must re-activate immediately and restore backgroundHolds (F4).
   const bgStream = host.mirror.v2.stream({ id: "m-bg", scope: "viewer", tab_id: bg.tab_id, expires: Date.now() + 60_000, policy: null, releaseRender: null });
   bgStream.hiddenAt = 1;
   host.mirror.streams.set("m-bg", bgStream);
@@ -6896,11 +6896,10 @@ test("Row 1484 review F2/F3/F4: hidden frozen flush/resend skips CDP, wake durin
   assert.deepEqual(resendPkt, { wire: 2, sequence: 4 }, "resend:true on hidden frozen/freezing stream parks without CDP");
   assert.equal(cdpWorldCalls, 0, "hidden frozen/freezing flush and resend must never invoke CDP world()");
 
-  // F3 + F4: 2-credit wake arrives mid-freeze.
-  const end1 = host.mirror.v2.noteAsked(bgStream, {});
-  const end2 = host.mirror.v2.noteAsked(bgStream, {});
+  // F3 + F4: visible poll arrives mid-freeze.
+  host.mirror.v2.noteAsked(bgStream);
   assert.equal(bgStream.hiddenAt, undefined);
-  assert.equal(host.backgroundHolds.has(bgTarget), true, "F4: 2-credit wake of hidden background pane restores backgroundHolds");
+  assert.equal(host.backgroundHolds.has(bgTarget), true, "F4: visible poll of hidden background pane restores backgroundHolds");
 
   releaseFreezeCdp();
   await freezing;
@@ -6908,7 +6907,6 @@ test("Row 1484 review F2/F3/F4: hidden frozen flush/resend skips CDP, wake durin
   const states = sent.filter(c => c.method === "Page.setWebLifecycleState" && c.session === `session-${bgTarget}`).map(c => c.params.state);
   assert.deepEqual(states, ["frozen", "active"], "F3: in-flight freeze immediately sends active when tab became watched mid-CDP");
 
-  end1(); end2();
   host.mirror.streams.delete("m-bg");
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50, backgroundIdleMs: 30_000 }));
 
@@ -8475,16 +8473,13 @@ test("Row 2372: actively watched second-pane background tab stays unfrozen and r
   await host.freezeIdleShown();
   assert.equal(host.frozenTargets.has(pane2Entry.target_id), false, "watched second-pane background tab stays unfrozen");
 
-  // Brief hide followed by 2 concurrent credits (noteAsked) clears hiddenAt and unwatched clock.
+  // Brief hide followed by one visible poll (noteAsked) clears hiddenAt and unwatched clock.
   host.mirror.v2.noteHidden(pane2Stream);
   assert.equal(host.isTabWatched(pane2.tab_id), false);
-  const done1 = host.mirror.v2.noteAsked(pane2Stream, { id: 1 });
-  const done2 = host.mirror.v2.noteAsked(pane2Stream, { id: 2 });
+  host.mirror.v2.noteAsked(pane2Stream);
   assert.equal(pane2Stream.hiddenAt, undefined);
   assert.equal(host.isTabWatched(pane2.tab_id), true);
   assert.equal(host.tabUnwatchedAt.has(pane2.tab_id), false);
-  done1();
-  done2();
   await new Promise(resolve => setTimeout(resolve, 45));
   await host.freezeIdleShown();
   assert.equal(host.frozenTargets.has(pane2Entry.target_id), false, "re-shown second-pane tab stays unfrozen");
@@ -8904,14 +8899,12 @@ test("Row 2280: unwatched paused video resumes only when a viewer returns, never
   assert.equal(mediaPlaying, true, "returning Computer desktop viewer resumes active tab's paused video");
   assert.equal(resumeCalls, 3);
 
-  // 7. Warm Mirror2 2-credit wake (noteAsked) resumes a paused video without a fresh subscribe.
+  // 7. Warm Mirror2 visible poll (noteAsked) resumes a paused video without a fresh subscribe.
   await pauseNow();
-  const warmStream = { tab_id: tabId, hiddenAt: 1, asked: new Set() };
-  const release1 = host.mirror.v2.noteAsked(warmStream, { id: 1 });
-  const release2 = host.mirror.v2.noteAsked(warmStream, { id: 2 });
+  const warmStream = { tab_id: tabId, hiddenAt: 1 };
+  host.mirror.v2.noteAsked(warmStream);
   await new Promise(resolve => setTimeout(resolve, 10));
-  release1(); release2();
-  assert.equal(mediaPlaying, true, "warm Mirror2 2-credit return from Home resumes host-paused video");
+  assert.equal(mediaPlaying, true, "warm Mirror2 return from Home resumes host-paused video");
   assert.equal(resumeCalls, 4);
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
 
@@ -8997,13 +8990,11 @@ test("Row 2285 + 1826: each signal in turn on activeTarget (dark stays alive; Ho
   await host.freezeIdleShown();
   assert.equal(host.frozenTargets.has(silentTarget), true, "Home / lit-lock freezes silent activeTarget after shownIdleMs");
 
-  const done1 = host.mirror.v2.noteAsked(silentStream, { id: 1 });
-  const done2 = host.mirror.v2.noteAsked(silentStream, { id: 2 });
+  host.mirror.v2.noteAsked(silentStream);
   await new Promise(resolve => setTimeout(resolve, 25));
-  assert.equal(silentStream.left, false, "2-credit wake clears stream.left");
-  assert.equal(host.isTabWatched(silentId), true, "2-credit wake marks tab watched again");
-  assert.equal(host.frozenTargets.has(silentTarget), false, "2-credit wake unfreezes activeTarget");
-  done1(); done2();
+  assert.equal(silentStream.left, false, "visible poll clears stream.left");
+  assert.equal(host.isTabWatched(silentId), true, "visible poll marks tab watched again");
+  assert.equal(host.frozenTargets.has(silentTarget), false, "visible poll unfreezes activeTarget");
   host.mirror.streams.delete(silentStream.id);
 
   // 2. Sound-playing tab on activeTarget: keeps playing and stays unfrozen in dark, lock+dark, Home, and lit-lock.

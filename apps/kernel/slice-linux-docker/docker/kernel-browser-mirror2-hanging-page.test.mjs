@@ -81,14 +81,14 @@ test('row 1905: the shown Tab never gives way, however old its copy is, and nobo
   } finally { it.close(); }
 });
 
-/** The same browser with viewers: a seen page has several questions open, a hidden one sends a flush and keeps to one. */
+/** The same browser with viewers: a hidden page sends a flush and marks its one warm poll. */
 function viewers(tabs) {
   const it = browser(tabs), ids = new Map(); let command = 0;
   it.service.v2.packet = async stream => { await sleep(1); return { sequence: ++stream.issued }; };
   const ask = (tab, more) => it.service.next({ subscription_id: ids.get(tab), generation: 1, after_sequence: 1, wait_ms: 1000, command_id: `q${++command}`, ...more }, 'terminal:a');
   const see = tab => Promise.all([ask(tab), ask(tab), ask(tab)]), flush = tab => ask(tab, { wait_ms: 0, flush: true });
-  return { ...it, see, async card(tab) { ids.set(tab, await it.copy(tab)); await see(tab); }, async open(tab) { ids.set(tab, await it.show(tab)); await see(tab); }, async warm(tab) { ids.set(tab, await it.copy(tab)); await ask(tab); },
-    async hide(tab) { await flush(tab); await ask(tab); }, async handover(tab) { await Promise.all([flush(tab), see(tab)]); } };
+  return { ...it, see, async card(tab) { ids.set(tab, await it.copy(tab)); await see(tab); }, async open(tab) { ids.set(tab, await it.show(tab)); await see(tab); }, async warm(tab) { ids.set(tab, await it.copy(tab)); await ask(tab, { left: true }); },
+    async hide(tab) { await flush(tab); await ask(tab, { left: true }); }, async handover(tab) { await Promise.all([flush(tab), see(tab)]); } };
 }
 
 test('row 1905: a page seen in a card or a second pane keeps its copy while hidden ones, all newer, give way', async () => {
@@ -120,4 +120,23 @@ test('row 1905: a copy warmed and never seen gives way before a page somebody lo
     await it.open('new');
     assert.deepEqual(it.copies(), ['card', 'front', 'w2', 'w3', 'w4', 'w5', 'w6', 'new']);
   } finally { it.close(); }
+});
+
+test('a single unmarked poll wakes a hidden tab, including from an older viewer', async () => {
+  const shown = [];
+  const mirror = new Mirror2({ host: { onMirrorStreamShown: id => shown.push(id) } });
+  const stream = { tab_id: 'tab', chain: Promise.resolve(), issued: 5 };
+  mirror.packet = async () => ({ sequence: stream.issued });
+  const ask = options => mirror.next(stream, { after_sequence: 5, wait_ms: 0, ...options }, 'scope');
+  await ask({ flush: true, left: true });
+  await ask({ left: true });
+  assert.equal(stream.left, true);
+  assert.deepEqual(shown, []);
+  // Old viewers also send an unmarked request while hidden. Waking early costs
+  // some idle time, but the next visible picture must still be delivered.
+  await ask({});
+  assert.equal(stream.left, false);
+  assert.equal(stream.hiddenAt, undefined);
+  await ask({});
+  assert.deepEqual(shown, ['tab']);
 });

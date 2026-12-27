@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { LOCAL_DAEMON_PROTOCOL_VERSION } from '@chariox/kernel-client/kernel-types'
 import assert from "node:assert/strict"
 import test from "node:test"
 import { startBrowserPage } from "./page-runtime.js"
@@ -405,7 +406,7 @@ test("row 2285 / 1826: viewer sends left:true on Home/lit-lock, omits left on da
   const rests: Array<boolean> = []
   let closed = 0, graceMs = 60_000
   const page = startBrowserPage({
-    client: { localDaemonProtocolVersion: 1119, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    client: { localDaemonProtocolVersion: LOCAL_DAEMON_PROTOCOL_VERSION, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
     binding: { tab_id: "t-signals", generation: 1, device_scale_factor: 1 },
     container, canvas, watched, hideGraceMs: () => graceMs, onMode() {}, onError() {}, onMirror() {},
   }, {

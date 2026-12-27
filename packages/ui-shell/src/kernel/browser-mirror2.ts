@@ -4583,6 +4583,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   let typical = 0
   // Row 486: a hidden (warm) view keeps one long poll instead of a window: the kernel admits 64 pending controller replies
   // for every viewer together, and a dozen warm Tabs with eight credits each crossed it during fast switching.
+  const supportsLeft = transport.protocolVersion >= 1117
   const cap = (): number => Math.max(1, Math.min(credits, liveCredits?.() ?? credits))
   const window = (): number => Math.min(cap(), Math.max(Math.min(CREDIT_FLOOR, cap()), Math.floor(CREDIT_BYTES / Math.max(typical, 1))))
   let answeredSheets = '', answeredFonts = '' // the retained-sheet and retained-font lists the kernel last answered a credit for
@@ -4751,7 +4752,10 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     if (afterSequence > sentAck) sentAck = afterSequence
     // A resend can return an older packet from history: it includes no scroll for certain.
     const includes = resend ? 0 : renderer.rootScrollIncluded
-    request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}), ...(flush ? { flush: true } : {}), ...(materialize ? { materialize: true } : {}) })
+    // A visible idle page also has just one poll. Mark the hidden poll explicitly
+    // so the host can wake a visible page without waiting for overlapping requests.
+    const warm = !flush && !reset && !resend && supportsLeft && liveCredits?.() === 1
+    request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}), ...(flush ? { flush: true } : {}), ...(warm ? { left: true } : {}), ...(materialize ? { materialize: true } : {}) })
       .then(async (packet: Mirror2WirePacket) => {
         if (closed) return
         answered = true
@@ -4781,7 +4785,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
       })
       .finally(() => { outstanding.splice(outstanding.indexOf(entry), 1); if (outstanding[0] && !outstanding[0].oldestAt) outstanding[0].oldestAt = performance.now(); if (resend) resendOutstanding = false; inflight--; if (!closed) { if (failures) setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1))); else queueMicrotask(fill) } })
   }
-  // Row 1905: the kernel takes a flush for a hide unless several questions follow it, so a page that is seen asks on.
+  // Row 1905: a flush marks the page hidden, so a visible page immediately asks again.
   const askOn = (): void => { if (applied > 0 && liveCredits?.() !== 1) { activeAt = performance.now(); fill() } }
   // Pipelined credits start once a snapshot is applied; a reset or a resend is a single credit and never waits
   // behind credits in flight (the kernel ends their wait).
@@ -4840,7 +4844,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     async synchronize(options?: { left?: boolean }): Promise<Mirror2Packet> {
       if (closed) throw Error('mirror closed')
       const includes = renderer.rootScrollIncluded
-      const asked = request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true,...(options?.left?{left:true}:{})})
+      const asked = request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true,...(supportsLeft && options?.left ? {left:true} : {})})
       askOn()
       const wire = await asked as Mirror2WirePacket
       if (!wire || wire.wire !== 2 || !Number.isSafeInteger(wire.sequence) || wire.sequence <= 0) throw Error('foreign mirror packet')

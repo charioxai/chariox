@@ -196,7 +196,7 @@ test('Row 1484: background tab with hidden warm Mirror2 stream freezes while for
         try {
           const pkt = await call({
             op: 'mirror_next', subscription_id: bgSub.subscription_id, generation: host.generation,
-            after_sequence: seq, drift_nodes: [], wait_ms: 4_000, observed_by: 'viewer:main',
+            after_sequence: seq, drift_nodes: [], wait_ms: 4_000, left: true, observed_by: 'viewer:main',
           }, { signal: pollAbort.signal });
           if (pkt?.sequence) seq = Math.max(seq, pkt.sequence);
         } catch (err) {
@@ -591,5 +591,27 @@ for (const kind of ['order', 'failed_credit']) test(`a late page change is neith
     const values = JSON.stringify(packets).match(/late (one|two)/g) ?? [];
     assert.equal(values.at(-1), 'late two', 'the viewer ends with the newest value');
     assert.ok(late.includes(kind), 'the late change is named');
+  },
+));
+
+test('one visible request wakes a tab after Home and delivers late text, while warm requests let it sleep', () => withHost(
+  { shownIdleMs: 1_200, unwatchedMediaPauseMs: 250 },
+  async ({ host, call, waitFor, evaluate, origin }) => {
+    const { tab_id, generation } = await call({ op: 'open', url: origin + '/sleep' });
+    assert.ok(await waitFor(() => evaluate(tab_id, '!!document.querySelector("h1")').catch(() => false)));
+    const target = host.tabs.get(tab_id).target_id;
+    const { subscription_id } = await call({ op: 'mirror_subscribe', tab_id, generation, device_scale_factor: 1, wire: 2 });
+    const next = (after_sequence, options = {}) => call({
+      op: 'mirror_next', subscription_id, generation, after_sequence, drift_nodes: [], wait_ms: 0, ...options,
+    });
+    const first = await next(0);
+    await evaluate(tab_id, "document.addEventListener('resume', () => { document.querySelector('h1').textContent = 'late after Home' }, { once: true }); undefined");
+    const hidden = await next(first.sequence, { flush: true, left: true });
+    assert.ok(await waitFor(() => host.frozenTargets.has(target)), 'Home puts the silent tab to sleep');
+    const warm = await next(hidden.sequence, { left: true, wait_ms: 100 });
+    assert.ok(host.frozenTargets.has(target), 'the hidden page keeps its one warm poll');
+    const shown = await next(warm.sequence, { wait_ms: 1_500 });
+    assert.equal(host.frozenTargets.has(target), false, 'a visible poll has no need of a second poll');
+    assert.match(JSON.stringify(shown.ops), /late after Home/);
   },
 ));

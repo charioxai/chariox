@@ -1345,9 +1345,11 @@ export class Mirror2 {
     let run = answered;
     if (plain) {
       const queue = stream.queued ??= new Set(); queue.add(place);
-      const settled = this.noteAsked(stream, place);
+      // A warm poll keeps the last flush's visibility. A slow viewer may
+      // have only one request in flight even when the page is visible.
+      if (command.left !== true) this.noteAsked(stream);
       const own = { wire: 2, sequence: command.after_sequence }; // the packet this viewer already has: nothing new, and no sequence spent
-      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => { queue.delete(place); settled(); });
+      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => { queue.delete(place); });
     }
     if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); if (stream.replies.size > 8) stream.replies.delete(stream.replies.keys().next().value); }
     return run;
@@ -1375,25 +1377,20 @@ export class Mirror2 {
   noteHidden(stream, { left = false } = {}) {
     stream.hiddenAt = this.hides = (this.hides ?? 0) + 1;
     if (left) stream.left = true;
-    stream.asked = new Set();
     const tab = this.host.tabs?.get(stream.tab_id);
     if (left || !tab || tab.target_id !== this.host.activeTarget) {
       this.regions.retireStream(stream, 'stream_hidden');
     }
     this.host.noteMirrorHidden?.(stream.tab_id);
   }
-  noteAsked(stream, place) {
-    const asked = stream.asked ??= new Set(); asked.add(place);
-    if (asked.size > 1) {
-      const wasHidden = stream.hiddenAt !== undefined;
-      stream.seen = true; stream.hiddenAt = undefined; stream.left = false;
-      if (wasHidden) {
-        stream.frozenWake?.();
-        void this.service.ensureRenderHold?.(stream);
-        this.host.onMirrorStreamShown?.(stream.tab_id);
-      }
-    }
-    return () => { asked.delete(place); };
+  noteAsked(stream) {
+    stream.seen = true;
+    if (stream.hiddenAt === undefined) return;
+    stream.hiddenAt = undefined;
+    stream.left = false;
+    stream.frozenWake?.();
+    void this.service.ensureRenderHold?.(stream);
+    this.host.onMirrorStreamShown?.(stream.tab_id);
   }
   // Credits that arrived before this point stop waiting (their hurry count is older).
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; return this.wake(stream); }
