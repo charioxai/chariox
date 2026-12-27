@@ -4,7 +4,7 @@
 // pointer for moving the view and the panes, and zooms the whole strip out for the Overview.
 import { memo, useMemo, useState, type ReactNode } from "react"
 
-import { overviewMetrics } from "@chariox/terminal-os-model"
+import { overviewMetrics, stripPadding } from "@chariox/terminal-os-model"
 import { PaneOverview, type OverviewAgent } from "./pane-overview.js"
 import { StripHandles } from "./strip-handles.js"
 import { useCompact } from "./use-compact.js"
@@ -46,7 +46,9 @@ export const PaneStrip = memo(function PaneStrip({ strip, agents, ready, renderP
   const startDrag = useStripDrag(strip)
   const measured = size.width > 0
   const compact = useCompact()
-  const classes = ["room-strip", layout.fullScreen && !overview ? "strip-full" : "", overview ? "strip-over" : "", hasSinglePane(layout) ? "strip-single" : "", settled ? "" : "strip-still"].filter(Boolean).join(" ")
+  const singlePane = hasSinglePane(layout)
+  const padInset = stripPadding * 2
+  const classes = ["room-strip", layout.fullScreen && !overview ? "strip-full" : "", overview ? "strip-over" : "", singlePane ? "strip-single" : "", settled ? "" : "strip-still"].filter(Boolean).join(" ")
   // In full screen one pane is in view; otherwise the panes of the columns in view.
   const shown = useMemo(() => {
     const visible = new Set<string | null>()
@@ -72,8 +74,21 @@ export const PaneStrip = memo(function PaneStrip({ strip, agents, ready, renderP
           // A phone hides a pane out of view with content-visibility, which also takes it from focus and from screen readers. `inert` on
           // top of that would restyle the whole conversation at each switch, because every element inherits it.
           const off = measured && !overview && !shown.has(id)
+          // Before ResizeObserver reports the strip's size on a cold Room open, stripGeometry yields 0x0 boxes.
+          // A single, full-screen or compact selected pane always spans the padded strip, so sizing it via CSS
+          // avoids a 0px-to-full-width layout jump without forcing a synchronous reflow; multi-pane strips stay
+          // hidden until the first observation places every column.
+          const fillsBeforeMeasure = !measured && !overview && Boolean(box) && (singlePane || ((layout.fullScreen || compact) && id === strip.selected))
+          const hiddenBeforeMeasure = !measured && !overview && Boolean(box) && !fillsBeforeMeasure
+          const paneStyle = !box
+            ? { display: "none" }
+            : fillsBeforeMeasure
+              ? { transform: `translate(${stripPadding}px, ${stripPadding}px)`, width: `calc(100% - ${padInset}px)`, height: `calc(100% - ${padInset}px)` }
+              : hiddenBeforeMeasure
+                ? { transform: `translate(${box.x}px, ${box.y}px)`, width: box.w, height: box.h, visibility: "hidden" as const }
+                : { transform: `translate(${box.x}px, ${box.y}px)`, width: box.w, height: box.h }
           return (
-            <div key={strip.paneKey(id)} className="strip-pane" data-strip-pane={id} style={box ? { transform: `translate(${box.x}px, ${box.y}px)`, width: box.w, height: box.h } : { display: "none" }} data-out-of-view={off || undefined} inert={off && !compact || undefined} aria-hidden={off || undefined}>
+            <div key={strip.paneKey(id)} className="strip-pane" data-strip-pane={id} style={paneStyle} data-out-of-view={off || undefined} inert={off && !compact || undefined} aria-hidden={off || undefined}>
               {renderPane(id, drawn(id))}
             </div>
           )
