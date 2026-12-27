@@ -542,6 +542,15 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
         other => panic!("expected NeedsYou approval card, got {other:?}"),
     }
 
+    let expected_thread_len = harness
+        .runtime_state()
+        .messages_service()
+        .get_thread("alice", &thread_id, None, None)
+        .unwrap()
+        .1
+        .len()
+        + 1;
+
     harness
         .dispatch_as_user(
             "alice",
@@ -557,10 +566,16 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
         )
         .expect("answer approval card");
 
-    // Wait briefly for the spawned Send settlement task to deliver the SMS.
+    // Wait for the spawned Send settlement task to deliver the SMS via the modem and commit it to
+    // the thread store (`send_sms` completes before `record_sms_message` persists the row).
     harness.block_on_test_task(async {
-        for _ in 0..40 {
-            if backend.sent_messages().len() == 2 {
+        for _ in 0..200 {
+            let committed = harness
+                .runtime_state()
+                .messages_service()
+                .get_thread("alice", &thread_id, None, None)
+                .is_ok_and(|(_, msgs)| msgs.len() >= expected_thread_len);
+            if backend.sent_messages().len() == 2 && committed {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
