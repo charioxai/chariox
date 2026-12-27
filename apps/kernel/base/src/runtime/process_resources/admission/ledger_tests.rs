@@ -66,6 +66,7 @@ fn entry(arrived: u64, expected: Peak) -> Entry {
             key: format!("key-{arrived}"),
             line: format!("job {arrived}"),
             cwd: Some(PathBuf::from("/scratch")),
+            program: None,
         }),
         ..Entry::default()
     }
