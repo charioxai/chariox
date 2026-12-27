@@ -41,3 +41,6 @@ export { Menu } from "./Menu.js"
 
 export { SteadyTitle } from "./SteadyTitle.js"
 export type { SteadyTitleProps } from "./SteadyTitle.js"
+
+export { SteadyLabel } from "./SteadyLabel.js"
+export type { SteadyLabelProps } from "./SteadyLabel.js"

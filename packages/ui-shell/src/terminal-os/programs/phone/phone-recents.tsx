@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { ActionButton } from "../../../design-system/ActionButton.js"
+import { SteadyLabel } from "../../../design-system/SteadyLabel.js"
 import { memo, useState } from "react"
 import { type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
 import { formatCallDuration, formatDialNumber, matchContactForNumber } from "@chariox/terminal-domain/phone"
@@ -143,6 +144,8 @@ function callHandlerLabel(call: CallSnapshot): string | null {
 }
 
 /** Asks before a call is deleted; the answer cannot be undone. */
+const deleteCallLabels = ["Delete", "Deleting…"] as const
+
 const DeleteCallConfirm = memo(function DeleteCallConfirm({ onCancel, onDelete }: {
   readonly onCancel: () => void
   readonly onDelete: () => Promise<void>
@@ -166,7 +169,7 @@ const DeleteCallConfirm = memo(function DeleteCallConfirm({ onCancel, onDelete }
       {error ? <p className="phone-detail-text phone-delete-error" role="alert">{error}</p> : null}
       <div className="phone-delete-actions">
         <button type="button" className="button-secondary" data-action="phone-delete-cancel" autoFocus disabled={busy} onClick={onCancel}>Cancel</button>
-        <button type="button" className="button-danger" data-solid="true" data-action="phone-delete-confirm" disabled={busy} onClick={() => void confirm()}>{busy ? "Deleting…" : "Delete"}</button>
+        <button type="button" className="button-danger" data-solid="true" data-action="phone-delete-confirm" disabled={busy} onClick={() => void confirm()}><SteadyLabel label={busy ? "Deleting…" : "Delete"} states={deleteCallLabels} /></button>
       </div>
     </div>
   )

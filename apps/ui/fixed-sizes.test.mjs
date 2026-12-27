@@ -56,3 +56,98 @@ test("Files keeps the path's row while the folder is still being asked for", { t
   assert.ok(before > 20)
   assert.equal(before, after)
 })
+
+test("row 1600: pressing buttons that switch labels never resizes the button or shifts sibling controls", { timeout: 60_000 }, async t => {
+  const opened = await openPage(t)
+  if (!opened) return
+  const { vaultStyles } = await import("@chariox/ui-shell/terminal-os/programs/vault-styles")
+  const { uninstallAppConfirmStyles } = await import("@chariox/ui-shell/terminal-os/uninstall-app-confirm-styles")
+  const bundle = await build({
+    stdin: {
+      contents: `
+        import React from "react"
+        import { createRoot } from "react-dom/client"
+        import { paintTheme } from "./theme-paint.js"
+        import { SecretKeyInput } from "./secret-key-input.js"
+        import UninstallAppConfirm from "./uninstall-app-confirm.js"
+        import { VaultEntryDetail } from "./programs/vault-entry-detail.js"
+        export { React, createRoot, paintTheme, SecretKeyInput, UninstallAppConfirm, VaultEntryDetail }
+      `,
+      resolveDir: join(import.meta.dirname, "../../packages/ui-shell/dist/terminal-os"),
+      loader: "tsx",
+    },
+    bundle: true,
+    write: false,
+    format: "iife",
+    globalName: "steadySuite",
+    platform: "browser",
+    define: { "process.env.NODE_ENV": '"production"' },
+  })
+  for (const [width, height, themeId] of [[1440, 900, "opal-light"], [390, 844, "opal-dark"]]) {
+    await opened.page.setViewportSize({ width, height })
+    await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}${vaultStyles}${uninstallAppConfirmStyles}</style><div class="terminal-os" id="host"><div id="app"></div></div>`)
+    await opened.page.addScriptTag({ content: bundle.outputFiles[0].text })
+    await opened.page.evaluate(theme => {
+      const { React, createRoot, paintTheme, SecretKeyInput, UninstallAppConfirm, VaultEntryDetail } = globalThis.steadySuite
+      paintTheme(document.getElementById("host"), theme)
+      Object.defineProperty(navigator, "clipboard", {
+        value: { readText: async () => { throw new Error("denied") }, writeText: async () => {} },
+        configurable: true,
+      })
+      const entry = {
+        id: "c1", name: "API key", kind: "API key", vaultKey: "k1", ownerCreated: true, editableUse: false,
+        usage: "Deploy", hosts: [], uses: [], createdAt: 1, updatedAt: null, roomId: null, provider: null,
+      }
+      const fakeModel = { reveal: async () => ({ ok: true, value: "tok" }), activity: async () => ({ ok: true, events: [] }), replace: async () => ({ ok: true }), remove: async () => ({ ok: true }), updateUse: async () => ({ ok: true }) }
+      const fakeNav = { requestKernel: () => new Promise(() => {}), watchKernelResource: () => () => {} }
+      function Harness() {
+        const [showUninstall, setShowUninstall] = React.useState(false)
+        globalThis.openUninstall = () => setShowUninstall(true)
+        return React.createElement("div", null,
+          React.createElement("div", { className: "workflow-settings", style: { maxWidth: "460px" } },
+            React.createElement(SecretKeyInput, { ariaLabel: "API key" }),
+          ),
+          React.createElement("div", { className: "vault-design", style: { maxWidth: "560px" } },
+            React.createElement(VaultEntryDetail, { entry, model: fakeModel, kernel: { id: "k1", name: "Box", projects: [] }, busy: false, connected: true, onLocked: () => {} }),
+          ),
+          showUninstall ? React.createElement(UninstallAppConfirm, {
+            navigator: fakeNav,
+            target: { kernelId: "k1", kernelName: "Box", installationId: "i1", appId: "app", name: "Sheets" },
+            host: document.getElementById("host"),
+            onClose: () => {},
+            onUninstalled: () => {},
+          }) : null,
+        )
+      }
+      createRoot(document.getElementById("app")).render(React.createElement(Harness))
+    })
+    const box = sel => opened.page.locator(sel).first().boundingBox()
+    await opened.page.locator('[data-action="paste-secret"]').waitFor({ state: "visible" })
+    const bPaste = await box('[data-action="paste-secret"]')
+    const bInput = await box('[data-secret-key-input]')
+    const bCopy = await box('[data-vault-copy]')
+    const bAct = await box('[data-vault-activity]')
+    await opened.page.locator('[data-action="paste-secret"]').click()
+    await opened.page.locator('[data-vault-copy]').click()
+    await opened.page.waitForFunction(() => document.querySelector('[data-action="paste-secret"]')?.textContent === "Blocked" && document.querySelector('[data-vault-copy]')?.textContent === "Copied")
+    const aPaste = await box('[data-action="paste-secret"]')
+    const aInput = await box('[data-secret-key-input]')
+    const aCopy = await box('[data-vault-copy]')
+    const aAct = await box('[data-vault-activity]')
+    assert.ok(Math.abs(aPaste.width - bPaste.width) <= 0.5, `${width} ${themeId} Paste width changed: ${bPaste.width} -> ${aPaste.width}`)
+    assert.ok(Math.abs(aInput.width - bInput.width) <= 0.5, `${width} ${themeId} SecretKeyInput width changed: ${bInput.width} -> ${aInput.width}`)
+    assert.ok(Math.abs(aCopy.width - bCopy.width) <= 0.5, `${width} ${themeId} Vault Copy width changed: ${bCopy.width} -> ${aCopy.width}`)
+    assert.ok(Math.abs(aAct.x - bAct.x) <= 0.5, `${width} ${themeId} Vault Activity shifted: ${bAct.x} -> ${aAct.x}`)
+
+    await opened.page.evaluate(() => globalThis.openUninstall())
+    await opened.page.locator('[data-action="confirm-uninstall-app"]').waitFor({ state: "visible" })
+    const bUninst = await box('[data-action="confirm-uninstall-app"]')
+    const bCancel = await box('[data-action="cancel-uninstall-app"]')
+    await opened.page.locator('[data-action="confirm-uninstall-app"]').click()
+    await opened.page.waitForFunction(() => document.querySelector('[data-action="confirm-uninstall-app"]')?.textContent === "Uninstalling…")
+    const aUninst = await box('[data-action="confirm-uninstall-app"]')
+    const aCancel = await box('[data-action="cancel-uninstall-app"]')
+    assert.ok(Math.abs(aUninst.width - bUninst.width) <= 0.5, `${width} ${themeId} Uninstall width changed: ${bUninst.width} -> ${aUninst.width}`)
+    assert.ok(Math.abs(aCancel.x - bCancel.x) <= 0.5, `${width} ${themeId} Cancel shifted: ${bCancel.x} -> ${aCancel.x}`)
+  }
+})

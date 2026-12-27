@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // the API-backed subset of the whole-window Vault proposal.
 import { memo, useEffect, useRef, useState } from "react"
+import { SteadyLabel } from "../../design-system/SteadyLabel.js"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 
 import type { OutlineKernel, ProviderAccountsRegistry } from "@chariox/terminal-domain"
@@ -31,6 +32,9 @@ const VaultLease = memo(function VaultLease({ expiresAt, singleUse, unlockAtStar
 })
 
 /** The Vault of the selected machine; choosing another machine in the top bar shows that machine's Vault in place. `kernels` are the other machines that can lend a passphrase. */
+const vaultLockLabels = ["Lock", "Sending…"] as const
+const vaultAutoUnlockLabels = ["Unlock at start", "Disable auto-unlock", "Sending…"] as const
+
 export const VaultWindow = memo(function VaultWindow({ vaults, kernel, kernels, directoryReady = true, deskActive, requestedUnlock = false }: { readonly requestedUnlock?: boolean; readonly directoryReady?: boolean; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly deskActive: boolean }) {
   if (!kernel) return directoryReady ? <div className="placeholder-view"><strong>No machines online</strong></div> : <LoadingMark data-vault-window />
   return <VaultKernelView key={kernel.id} vaults={vaults} kernel={kernel} kernels={kernels} deskActive={deskActive} requestedUnlock={requestedUnlock} />
@@ -93,7 +97,7 @@ const VaultKernelView = memo(function VaultKernelView({ vaults, kernel, kernels,
   const open = locked === false
   const showUnlockAtStart = open && lockable !== false && supportsUnlockAtStart
   return <div ref={bodyRef} className="vault-window-body" {...cachedViewMarks("vault", locked !== null && !(open && !inventory.received))}>
-    <div className="vault-window-toolbar" data-has-unlock-at-start={showUnlockAtStart ? "true" : undefined} role="toolbar" aria-label="Vault">{open ? <span className="vault-state" data-vault-status><strong>Unlocked</strong><VaultLease expiresAt={expiresAt} singleUse={singleUse} unlockAtStart={unlockAtStart} /></span> : null}<span className="vault-toolbar-spacer" />{showUnlockAtStart ? <button type="button" className="button-secondary" data-vault-unlock-at-start={unlockAtStart ? "on" : "off"} disabled={Boolean(inventory.busy) || locking !== null || togglingStart !== null} onClick={() => void toggleUnlockAtStart()}>{togglingStart === "sending" ? "Sending…" : unlockAtStart ? "Disable auto-unlock" : "Unlock at start"}</button> : null}{open && lockable !== false ? <button type="button" className="button-secondary" data-vault-lock disabled={Boolean(inventory.busy) || locking !== null || togglingStart !== null} onClick={() => void lock()}>{locking === "sending" ? "Sending…" : "Lock"}</button> : null}</div>
+    <div className="vault-window-toolbar" data-has-unlock-at-start={showUnlockAtStart ? "true" : undefined} role="toolbar" aria-label="Vault">{open ? <span className="vault-state" data-vault-status><strong>Unlocked</strong><VaultLease expiresAt={expiresAt} singleUse={singleUse} unlockAtStart={unlockAtStart} /></span> : null}<span className="vault-toolbar-spacer" />{showUnlockAtStart ? <button type="button" className="button-secondary" data-vault-unlock-at-start={unlockAtStart ? "on" : "off"} disabled={Boolean(inventory.busy) || locking !== null || togglingStart !== null} onClick={() => void toggleUnlockAtStart()}><SteadyLabel label={togglingStart === "sending" ? "Sending…" : unlockAtStart ? "Disable auto-unlock" : "Unlock at start"} states={vaultAutoUnlockLabels} /></button> : null}{open && lockable !== false ? <button type="button" className="button-secondary" data-vault-lock disabled={Boolean(inventory.busy) || locking !== null || togglingStart !== null} onClick={() => void lock()}><SteadyLabel label={locking === "sending" ? "Sending…" : "Lock"} states={vaultLockLabels} /></button> : null}</div>
     {copyUnlockRequests.map(request => <div key={request.interactionId} className="vault-window-toolbar" data-vault-copy-unlock>
       <strong>Vault unlock requested</strong>
       <button type="button" className="button-inverted" onClick={ask}>{awaitingPassphrase ? "Create Vault" : "Unlock"}</button>

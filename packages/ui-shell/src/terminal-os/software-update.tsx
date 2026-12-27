@@ -9,6 +9,7 @@
 import { MenuChoice } from "../design-system/MenuChoice.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionButton } from "../design-system/ActionButton.js"
+import { SteadyLabel } from "../design-system/SteadyLabel.js"
 import { memo, useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 
@@ -81,6 +82,8 @@ function countSummary(readyCount: number, applyingCount: number): string {
 
 /** The notice of a machine that can no longer save sends the person here to look for this one thing. */
 const noNewerChariox = "No newer Chariox yet. Look here again later."
+
+const updateRetryLabels = ["Update", "Retry"] as const
 
 export const SoftwareUpdate = memo(function SoftwareUpdate({
   updates,
@@ -288,7 +291,7 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
                         aria-label={charioxFailure ? "Update Chariox again" : "Update Chariox"}
                         onClick={() => apply([charioxLine])}
                       >
-                        {charioxFailure ? "Retry" : "Update"}
+                        <SteadyLabel label={charioxFailure ? "Retry" : "Update"} states={updateRetryLabels} />
                       </ActionButton>
                     ) : null}
                   </div>

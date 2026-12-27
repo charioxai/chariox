@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings → Machines → Account: what other accounts have on this device, and bringing them to the signed-in one (row 1900).
 // The approvals are the person's own, given in the browser: none of these controls is a UI action.
+import { SteadyLabel } from "../design-system/SteadyLabel.js"
 import { Overlay } from "./overlay.js"
 import { ShellLink } from "./shell-link.js"
 import { useStore } from "./use-store.js"
@@ -95,6 +96,8 @@ const JoinDialog = memo(function JoinDialog({ joining, state }: { readonly joini
   )
 })
 
+const approveAccountLabels = ["Approve", "New code", "Getting a code…"] as const
+
 const JoinLine = memo(function JoinLine({ joining, state, line, name, own = false }: { readonly joining: LocalUiAccountJoin; readonly state: LocalUiAccountJoinState; readonly line: AccountJoinLine; readonly name: string; readonly own?: boolean }) {
   const { approval } = line
   const asking = state.asking.includes(line.account)
@@ -104,7 +107,7 @@ const JoinLine = memo(function JoinLine({ joining, state, line, name, own = fals
       <div className="settings-account-main">
         <span className="settings-account-text"><strong>{name}</strong><small>{own ? "The account you use now" : `${usedText(line)} · ${thingsText([line])}`}</small></span>
         {approval.state === "approved" ? <span className="settings-account-hint">Approved</span>
-          : <button type="button" className="button-secondary" data-action="approve-account" aria-label={`Approve ${name}`} disabled={asking || state.joining} onClick={() => { void joining.approve(line.account) }}>{asking ? "Getting a code…" : approval.state === "waiting" ? "New code" : "Approve"}</button>}
+          : <button type="button" className="button-secondary" data-action="approve-account" aria-label={`Approve ${name}`} disabled={asking || state.joining} onClick={() => { void joining.approve(line.account) }}><SteadyLabel label={asking ? "Getting a code…" : approval.state === "waiting" ? "New code" : "Approve"} states={approveAccountLabels} /></button>}
       </div>
       {approval.state === "waiting" && !asking ? <>
         <p>Open the approval page, sign in there with this account and approve this code: <code className="settings-account-code">{approval.user_code}</code></p>

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1710: the lasting instructions of one agent, a row in its options and the editor that row opens.
 import { memo, useId, useState } from "react"
+import { SteadyLabel } from "../design-system/SteadyLabel.js"
 import { agentInstructionsBytes, agentInstructionsMaxBytes, plainFailureText, type AgentInstructions, type AgentRef, type Navigator } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { agentInstructionsStyles } from "./agent-instructions-styles.js"
@@ -28,6 +29,8 @@ function lastChange({ text, changed }: AgentInstructions): string {
   const who = changed.by.kind === "person" ? "you" : changed.by.kind === "agent" ? changed.by.name : "an outside agent"
   return `${text ? "Changed" : "Removed"} by ${who} · ${localTime(changed.atMs)}`
 }
+
+const saveInstructionsLabels = ["Save", "Saving…"] as const
 
 export const AgentInstructionsEditor = memo(function AgentInstructionsEditor({ navigator, target, name, host, onClose }: { readonly navigator: Navigator; readonly target: AgentRef; readonly name: string; readonly host?: HTMLElement; readonly onClose: () => void }) {
   const { available, value, save, failure: loadFailure, retry } = useAgentInstructions(navigator, target)
@@ -67,7 +70,7 @@ export const AgentInstructionsEditor = memo(function AgentInstructionsEditor({ n
         </small>
         <div className="dialog-actions">
           <button type="button" className="button-secondary" onClick={onClose}>Cancel</button>
-          {available && missing ? <button type="button" className="button-inverted" data-agent-instructions-retry onClick={retry}>Try again</button> : <button type="submit" className="button-inverted agent-instructions-save" disabled={saving || over > 0 || draft === null || draft.trim() === value?.text}>{saving ? "Saving…" : "Save"}</button>}
+          {available && missing ? <button type="button" className="button-inverted" data-agent-instructions-retry onClick={retry}>Try again</button> : <button type="submit" className="button-inverted agent-instructions-save" disabled={saving || over > 0 || draft === null || draft.trim() === value?.text}><SteadyLabel label={saving ? "Saving…" : "Save"} states={saveInstructionsLabels} /></button>}
         </div>
       </form>
     </Overlay>

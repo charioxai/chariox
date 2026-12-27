@@ -5,6 +5,7 @@
 // PIN inputs are uncontrolled refs cleared immediately on submit — never stored in React state, DataStore, or browser storage.
 import { TextField } from "../design-system/TextField.js"
 import { ActionButton } from "../design-system/ActionButton.js"
+import { SteadyLabel } from "../design-system/SteadyLabel.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import { kernelSupportsHeyPhoneWhileLocked, kernelTalksWhileLocked, type ClientStorage, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { kioskWindow } from "./kiosk-links.js"
@@ -51,6 +52,10 @@ function autoLockLabel(seconds: number | undefined): string {
 }
 
 type PinSheetMode = "set" | "change" | "clear"
+
+const pinClearLabels = ["Remove PIN", "Saving…"] as const
+const pinChangeLabels = ["Save PIN", "Saving…"] as const
+const pinSetLabels = ["Set PIN", "Saving…"] as const
 
 export const LockSettingsPage = memo(function LockSettingsPage({
   navigator,
@@ -428,7 +433,10 @@ export const LockSettingsPage = memo(function LockSettingsPage({
                 data-action="lock-pin-submit"
                 disabled={lock.busy}
               >
-                {lock.busy ? "Saving…" : sheet === "clear" ? "Remove PIN" : sheet === "change" ? "Save PIN" : "Set PIN"}
+                <SteadyLabel
+                  label={lock.busy ? "Saving…" : sheet === "clear" ? "Remove PIN" : sheet === "change" ? "Save PIN" : "Set PIN"}
+                  states={sheet === "clear" ? pinClearLabels : sheet === "change" ? pinChangeLabels : pinSetLabels}
+                />
               </button>
             </div>
           </form>

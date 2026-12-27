@@ -6,6 +6,7 @@
 import { TextField } from "../design-system/TextField.js"
 import { SelectField } from "../design-system/SelectField.js"
 import { ActionButton } from "../design-system/ActionButton.js"
+import { SteadyLabel } from "../design-system/SteadyLabel.js"
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import type { WifiJoinChoice, WifiNetwork } from "@chariox/kernel-client/device"
 import { exceedsVaultSecretLimit } from "@chariox/terminal-domain"
@@ -43,6 +44,8 @@ interface PasswordTarget {
   readonly replaceId: string | null
   readonly update?: boolean
 }
+
+const wifiScanLabels = ["Scan", "Scanning…"] as const
 
 export const WifiSettingsPage = memo(function WifiSettingsPage({
   navigator,
@@ -359,7 +362,7 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
                   disabled={changesDisabled}
                   onClick={() => { void handleScan() }}
                 >
-                  {wifi.scanning ? "Scanning…" : "Scan"}
+                  <SteadyLabel label={wifi.scanning ? "Scanning…" : "Scan"} states={wifiScanLabels} />
                 </ActionButton>
               </div>
 
