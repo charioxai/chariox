@@ -173,6 +173,7 @@ fn only_a_kernel_presence_source_takes_a_presence_record_and_what_is_told_with_i
             owner: "local".into(),
             seen: list(studio, at_ms),
             source_ids: vec![source_id.into()],
+            fence: None,
         })
     };
     let told = || f.store.kernel_presence_ledger().unwrap();

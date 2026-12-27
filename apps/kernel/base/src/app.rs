@@ -594,6 +594,18 @@ impl DaemonApp {
         app.restore_durable_state()?;
         app.finish_account_join()?;
         app.enroll_existing_local_state()?;
+        let local_owner = app.config_projection.local_owner_user_id();
+        if let Err(error) = app.durable_state.notify(
+            crate::durable_state::workflow_notifications::NotificationOperation::ClearKernelPresence {
+                only_if_owner_differs_from: Some(local_owner),
+            },
+        ) {
+            crate::logging::warn_with_fields(
+                "kernel",
+                "failed to prune stale-owner workflow notification kernel presence on startup",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
         app.restore_agent_move_backings()?;
         #[cfg(unix)]
         app.restore_handed_over_leases();

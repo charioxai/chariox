@@ -112,6 +112,7 @@ impl DaemonApp {
             .cloud_relay
             .as_ref()
             .map(crate::transport::relay_discovery::authorization::cloud_directory_key);
+        let previous_owner = self.config.cloud_relay.as_ref().map(|p| p.user_id.clone());
         self.config.persist_cloud_relay_profile(profile)?;
         self.enroll_existing_local_state()?;
         self.config_projection.update(self.config.clone());
@@ -120,7 +121,10 @@ impl DaemonApp {
             .cloud_relay
             .as_ref()
             .map(crate::transport::relay_discovery::authorization::cloud_directory_key);
-        if previous_directory.is_some() && previous_directory != next_directory {
+        let next_owner = self.config.cloud_relay.as_ref().map(|p| p.user_id.clone());
+        if previous_directory.is_some()
+            && (previous_directory != next_directory || previous_owner != next_owner)
+        {
             self.refresh_inventory_after_cloud_directory_retirement();
         }
         Ok(())
@@ -137,6 +141,7 @@ impl DaemonApp {
             .cloud_relay
             .as_ref()
             .map(crate::transport::relay_discovery::authorization::cloud_directory_key);
+        let previous_owner = self.config.cloud_relay.as_ref().map(|p| p.user_id.clone());
         self.config
             .persist_relay_with_cloud_profile(relay_url, relay_token, profile)?;
         self.enroll_existing_local_state()?;
@@ -146,17 +151,39 @@ impl DaemonApp {
             .cloud_relay
             .as_ref()
             .map(crate::transport::relay_discovery::authorization::cloud_directory_key);
-        if previous_directory.is_some() && previous_directory != next_directory {
+        let next_owner = self.config.cloud_relay.as_ref().map(|p| p.user_id.clone());
+        if previous_directory.is_some()
+            && (previous_directory != next_directory || previous_owner != next_owner)
+        {
             self.refresh_inventory_after_cloud_directory_retirement();
         }
         Ok(())
     }
 
     fn refresh_inventory_after_cloud_directory_retirement(&self) {
-        let _ = crate::boundary_helpers::retain_remembered_machines(
+        let projection = self.remote_relay_inventory_projection_store();
+        if let Err(error) = crate::boundary_helpers::retire_cloud_directory_machines(
             &self.config.host_machine_id,
-            &self.remote_relay_inventory_projection_store(),
-        );
+            &projection,
+        ) {
+            crate::logging::warn_with_fields(
+                "kernel",
+                "failed to retire Cloud directory machines from projection",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            projection.kernel_presence_feed().retire_cloud_directory();
+        }
+        if let Err(error) = self.durable_state.notify(
+            crate::durable_state::workflow_notifications::NotificationOperation::ClearKernelPresence {
+                only_if_owner_differs_from: None,
+            },
+        ) {
+            crate::logging::warn_with_fields(
+                "kernel",
+                "failed to clear workflow notification kernel presence after Cloud directory retirement",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
     }
 
     pub fn apply_no_ask_settings(

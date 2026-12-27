@@ -442,6 +442,24 @@ pub fn retain_remembered_machines(
     })
 }
 
+pub fn retire_cloud_directory_machines(
+    host_machine_id: &str,
+    projection: &RemoteRelayInventoryProjectionStore,
+) -> Result<u64, DaemonError> {
+    let mut generation = 0;
+    DaemonConfig::update_machine_registry(|registry| {
+        generation =
+            projection.retire_cloud_directory(crate::runtime::machine_presence::reconcile(
+                registry,
+                Vec::new(),
+                &projection.online_machine_ids(),
+                host_machine_id,
+                unix_epoch_ms(),
+            ));
+    })?;
+    Ok(generation)
+}
+
 // --- runtime_transport local auth & agent_cli token ---
 
 pub static KERNEL_LOCAL_AUTH_TOKEN: OnceLock<Option<Arc<str>>> = OnceLock::new();

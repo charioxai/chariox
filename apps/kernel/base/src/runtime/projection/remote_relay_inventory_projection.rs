@@ -521,15 +521,10 @@ impl RemoteRelayInventoryProjectionStore {
         state.link_up_after_pass = Some(state.passes);
     }
 
-    /// The relay is unreachable: no kernel is live and the projection holds only what the kernel
-    /// remembers (reconnecting and offline machines). It stays stale, so the next refresh asks the relay.
-    /// It is a pass that starts and publishes at once: a live pass that started before it saw the
-    /// relay before it went away, and does not publish after it.
-    pub fn retain_remembered(&self, remembered: RemoteMachineInventory) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn apply_remembered(
+        state: &mut RemoteRelayInventoryProjectionState,
+        remembered: RemoteMachineInventory,
+    ) {
         state.passes += 1;
         state.published_pass = state.passes;
         state.remote_machines = remembered.machines;
@@ -541,9 +536,34 @@ impl RemoteRelayInventoryProjectionStore {
         state.machine_directory_reads.clear();
         state.fresh_linked_kernels = None;
         state.link_up_after_pass = None;
+    }
+
+    /// The relay is unreachable: no kernel is live and the projection holds only what the kernel
+    /// remembers (reconnecting and offline machines). It stays stale, so the next refresh asks the relay.
+    /// It is a pass that starts and publishes at once: a live pass that started before it saw the
+    /// relay before it went away, and does not publish after it.
+    pub fn retain_remembered(&self, remembered: RemoteMachineInventory) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::apply_remembered(&mut state, remembered);
         // Row 682: reported under the lock, so the feed keeps it in order with the lists.
         self.presence_feed
             .report([crate::runtime::kernel_presence::KernelPresenceSeen::Remembered]);
+    }
+
+    /// Row 2078: a Cloud directory was retired (sign-out, account switch, or permanent removal).
+    /// Supersedes any in-flight live pass, keeps only remembered non-Cloud machines, and drops
+    /// queued machine-list presence from the retired directory instead of queuing `Remembered`
+    /// behind stale Cloud lists.
+    pub fn retire_cloud_directory(&self, remembered: RemoteMachineInventory) -> u64 {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::apply_remembered(&mut state, remembered);
+        self.presence_feed.retire_cloud_directory()
     }
 }
 
