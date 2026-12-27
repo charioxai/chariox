@@ -121,7 +121,7 @@ export const materialStyles = materialThemes + materialSurfaces + `
   filter: var(--icon-dark-outline);
 }
 /* The grid wraps over different parts of the landscape as tiles are added. */
-.terminal-os .shell .desktop-tile-caption strong {
+.terminal-os .shell .desktop-home .desktop-tile-caption strong {
   font-weight: 600;
   color: color-mix(in srgb, var(--ink) 44%, light-dark(black, white));
   padding-inline: calc(6 * var(--px));
