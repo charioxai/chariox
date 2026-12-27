@@ -317,6 +317,7 @@ impl CallService {
         service.held_back.clear();
         service.modem_state_changes.clear();
         service.qmi_end_reasons.clear();
+        service.reconcile_skipped_acting = false;
         drop(service);
         self.modem_searches.send_replace(failed);
         if matches!(state, CallModemState::Watching { .. }) {
@@ -520,6 +521,7 @@ impl CallService {
         let policy = self.policy();
         {
             let mut state = self.lock();
+            state.reconcile_skipped_acting = false;
             let never_accepted: BTreeSet<(String, String)> = state
                 .active_calls
                 .iter()
@@ -530,6 +532,7 @@ impl CallService {
             for call_id in tracked_ids {
                 let tracked = &state.calls[&call_id];
                 if tracked.action.is_active() {
+                    state.reconcile_skipped_acting = true;
                     continue;
                 }
                 let seen = modem_calls.iter().find(|call| {
