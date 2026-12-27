@@ -522,37 +522,6 @@ test("a scope refused as provider_profile_unavailable recovers after an account 
   assert.ok(current.accountCatalogs?.[JSON.stringify(["opencode", "added-later"])], "scoped catalog loads once the account is present")
 })
 
-test("passive warm and linkReturned send only snapshots while picker refresh sends coalesced GetProviderCatalog and preserves revisions", async () => {
-  let current: KernelLaunch = { target: null, defaults: null, catalog: null, projects: null, worktrees: null }
-  const sent: Record<string, unknown>[] = []
-  let releaseRefresh: (() => void) | undefined
-  const link = {
-    status: () => ({ state: "ready", protocol: 1100 }),
-    send: async (request: Record<string, unknown>) => {
-      sent.push(request)
-      if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
-      if ("GetClientCatalogSnapshot" in request) return catalogSnapshotReply("r1")
-      if ("GetProviderCatalog" in request) {
-        await new Promise<void>(resolve => { releaseRefresh = resolve })
-        return emptyProviderCatalogReply()
-      }
-      return {}
-    },
-  } as unknown as KernelLink
-  const reader = startLaunchReader({ link, now: () => 1, schedule: () => () => {}, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
-
-  reader.warm(); await settle()
-  reader.linkReturned(); await settle()
-  assert.equal(sent.filter(request => "GetProviderCatalog" in request).length, 0, "passive warm and linkReturned must not send GetProviderCatalog")
-  assert.equal(current.catalog?.revisions?.provider_catalog, "r1")
-
-  reader.warm(undefined, undefined, { refresh: true })
-  reader.warm(undefined, undefined, { refresh: true })
-  assert.equal(sent.filter(request => "GetProviderCatalog" in request).length, 1, "concurrent picker refreshes coalesce into one GetProviderCatalog")
-  releaseRefresh!(); await settle()
-  assert.equal(current.catalog?.revisions?.provider_catalog, "r1", "picker refresh preserves snapshot revisions")
-})
-
 test("row 2335: device unlock keeps confirmed catalog and defaults quiet, retries withheld reads, and ignores ui_surface and non-unlock kernel_resources resumes", async () => {
   assert.equal(announcesMissedEvents({ event: "transport_resumed", session_id: uiSurfaceSentinel, resumed_from_event_id: null } as KernelEventRecord), false)
   assert.equal(announcesMissedEvents({ event: "transport_resumed", session_id: kernelResourcesSentinel, resumed_from_event_id: null } as KernelEventRecord), false)

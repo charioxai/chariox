@@ -25,9 +25,8 @@ export function kernelEntrySupportsUsageAlert(
 }
 
 export interface UsageReading<T> { readonly snapshot: T | null; readonly error: string | null }
-export interface UsageRefreshOptions { readonly active?: boolean }
 /** One kernel request kept current: read when its link is ready and whenever `refresh` is called. */
-export interface UsageReference<T> { readonly state: Store<UsageReading<T>>; refresh(options?: UsageRefreshOptions): void; close(): void }
+export interface UsageReference<T> { readonly state: Store<UsageReading<T>>; refresh(): void; close(): void }
 export interface UsageTiming {
   readonly retryDelaysMs?: readonly number[]
   readonly schedule?: (run: () => void, delayMs: number) => () => void
@@ -88,7 +87,7 @@ export function openUsage<T>(
   connect()
   return {
     state,
-    refresh(options) { open?.reference.refresh(options) },
+    refresh() { open?.reference.refresh() },
     close() { closed = true; stopKernels(); cancelRetry?.(); cancelRetry = null; shut() },
   }
 }

@@ -25,10 +25,7 @@ mod usage_probe;
 
 pub use auth_probe::verify_claude_setup_token;
 pub use catalog::claude_provider_catalog;
-#[cfg(any(test, feature = "test-support"))]
 pub use catalog::claude_provider_catalog_cached;
-pub use catalog::claude_provider_catalog_cached_with_max_age;
-pub use catalog::claude_provider_catalog_stored;
 use catalog::CLAUDE_HEADLESS_PROVIDER_ID;
 pub use catalog_cache::invalidate_claude_account_catalog;
 use launch_args::claude_launch_args;

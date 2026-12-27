@@ -78,12 +78,6 @@ pub struct AuthChanges {
     changed: tokio::sync::Notify,
     discovery_requested: tokio::sync::Notify,
     last_discovery_request: Mutex<Option<std::time::Instant>>,
-    #[cfg(any(test, feature = "test-support"))]
-    discovery_request_seq: AtomicU64,
-    #[cfg(any(test, feature = "test-support"))]
-    discovery_completed_seq: AtomicU64,
-    #[cfg(any(test, feature = "test-support"))]
-    discovery_pass_done: tokio::sync::Notify,
 }
 
 impl AuthChanges {
@@ -94,12 +88,6 @@ impl AuthChanges {
             changed: tokio::sync::Notify::new(),
             discovery_requested: tokio::sync::Notify::new(),
             last_discovery_request: Mutex::new(None),
-            #[cfg(any(test, feature = "test-support"))]
-            discovery_request_seq: AtomicU64::new(0),
-            #[cfg(any(test, feature = "test-support"))]
-            discovery_completed_seq: AtomicU64::new(0),
-            #[cfg(any(test, feature = "test-support"))]
-            discovery_pass_done: tokio::sync::Notify::new(),
         }
     }
 
@@ -173,86 +161,11 @@ impl ProviderAccountProfileRegistry {
             return;
         }
         *last = Some(std::time::Instant::now());
-        #[cfg(any(test, feature = "test-support"))]
-        self.auth_changes
-            .discovery_request_seq
-            .fetch_add(1, Ordering::AcqRel);
         self.auth_changes.discovery_requested.notify_one();
     }
 
     pub async fn wait_for_discovery_request(&self) {
         self.auth_changes.discovery_requested.notified().await;
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn clear_discovery_recheck_for_test(&self) {
-        *self
-            .auth_changes
-            .last_discovery_request
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.mark_discovery_pass_completed_for_test(self.discovery_request_seq_for_test());
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn discovery_request_seq_for_test(&self) -> u64 {
-        self.auth_changes
-            .discovery_request_seq
-            .load(Ordering::Acquire)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn mark_discovery_pass_completed_for_test(&self, target_seq: u64) {
-        let mut current = self
-            .auth_changes
-            .discovery_completed_seq
-            .load(Ordering::Acquire);
-        while current < target_seq {
-            match self
-                .auth_changes
-                .discovery_completed_seq
-                .compare_exchange_weak(current, target_seq, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-        self.auth_changes.discovery_pass_done.notify_waiters();
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn wait_for_requested_discovery_passes_for_test(&self) {
-        let target = self.discovery_request_seq_for_test();
-        loop {
-            let notified = self.auth_changes.discovery_pass_done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self
-                .auth_changes
-                .discovery_completed_seq
-                .load(Ordering::Acquire)
-                >= target
-            {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn age_profile_observations_for_test(&self, age_ms: u64) {
-        let aged = crate::session::unix_epoch_ms().saturating_sub(age_ms);
-        let mut document = self.write_document().unwrap();
-        for stored in &mut document.profiles {
-            stored.public.last_validated_at_ms = Some(aged);
-            if stored.public.usage.observed_at_ms.is_some() {
-                stored.public.usage.observed_at_ms = Some(aged);
-            }
-            for meter in &mut stored.public.usage.meters {
-                meter.observed_at_ms = aged;
-            }
-        }
-        self.persist_locked(&document).unwrap();
     }
 
     /// Whether discovery should probe a machine location now. A location a profile

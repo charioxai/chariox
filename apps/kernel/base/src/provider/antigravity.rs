@@ -15,14 +15,10 @@ mod catalog_cache;
 mod mcp_config;
 mod usage;
 
-#[cfg(any(test, feature = "test-support"))]
 pub use catalog::antigravity_provider_catalog_cached;
 pub use catalog::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
     logout_antigravity, shutdown_antigravity_account_catalogs,
-};
-pub use catalog::{
-    antigravity_provider_catalog_cached_with_max_age, antigravity_provider_catalog_stored,
 };
 pub use mcp_config::antigravity_acp_mcp_servers;
 pub use usage::read_antigravity_account_usage;
