@@ -2169,3 +2169,119 @@ test("Row 2408: another setup command rejecting while Emulation.setScrollbarsHid
     await browser.close();
   }
 });
+
+test("Row 2408: deferred navigation waits for Emulation.setScrollbarsHidden before sending Page.navigate", { timeout: 5_000 }, async () => {
+  const connection = new FakeConnection();
+  const scrollbarsStarted = Promise.withResolvers();
+  const releaseScrollbars = Promise.withResolvers();
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Emulation.setScrollbarsHidden") {
+      connection.calls.push({ method, params, sessionId });
+      scrollbarsStarted.resolve();
+      await releaseScrollbars.promise;
+      return {};
+    }
+    return origSend(method, params, sessionId);
+  };
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    const sessionPromise = browser.ensureTargetSession(connection, "target-a", {
+      navigateUrl: "https://skinned.example/page",
+      awaitNavigation: true,
+    });
+    sessionPromise.catch(() => {});
+    await scrollbarsStarted.promise;
+    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.enable").length,
+      1,
+      "independent setup commands still run concurrently with Emulation.setScrollbarsHidden",
+    );
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.navigate").length,
+      0,
+      "Page.navigate must not be dispatched before Emulation.setScrollbarsHidden resolves",
+    );
+    releaseScrollbars.resolve();
+    await sessionPromise;
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.navigate").length,
+      1,
+      "Page.navigate runs once Emulation.setScrollbarsHidden completes",
+    );
+    assert.equal(browser.deferredOpenOptionsByTarget.has("target-a"), false);
+  } finally {
+    releaseScrollbars.resolve();
+    await browser.close();
+  }
+});
+
+test("Row 2408: failed Emulation.setScrollbarsHidden skips Page.navigate, preserves deferred open options, and permits clean retry", { timeout: 5_000 }, async () => {
+  const connection = new FakeConnection();
+  let scrollbarAttempts = 0;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Emulation.setScrollbarsHidden") {
+      connection.calls.push({ method, params, sessionId });
+      scrollbarAttempts += 1;
+      if (scrollbarAttempts === 1) throw new Error("renderer detached during scrollbar hide");
+      return {};
+    }
+    if (method === "Runtime.enable" && scrollbarAttempts === 1) {
+      connection.calls.push({ method, params, sessionId });
+      throw new Error("concurrent setup failure");
+    }
+    return origSend(method, params, sessionId);
+  };
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    await assert.rejects(
+      browser.ensureTargetSession(connection, "target-a", {
+        navigateUrl: "https://skinned.example/retry",
+        awaitNavigation: true,
+      }),
+      /renderer detached during scrollbar hide|concurrent setup failure/,
+    );
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.navigate").length,
+      0,
+      "Page.navigate must not be sent after Emulation.setScrollbarsHidden fails",
+    );
+    assert.equal(
+      browser.deferredOpenOptionsByTarget.get("target-a")?.navigateUrl,
+      "https://skinned.example/retry",
+      "deferred open options remain available for retry when Page.navigate was not sent",
+    );
+    await browser.ensureTargetSession(connection, "target-a");
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.navigate" && call.params.url === "https://skinned.example/retry").length,
+      1,
+      "retry dispatches the deferred Page.navigate once Emulation.setScrollbarsHidden succeeds",
+    );
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Row 2408: canonical display skips Emulation.setScrollbarsHidden and still dispatches Page.navigate", { timeout: 5_000 }, async () => {
+  const connection = new FakeConnection();
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  browser.applyCanonicalDisplay = true;
+  try {
+    await browser.ensureConnection();
+    await browser.ensureTargetSession(connection, "target-a", {
+      navigateUrl: "https://canonical.example/page",
+      awaitNavigation: true,
+    });
+    assert.equal(connection.calls.filter((call) => call.method === "Emulation.setScrollbarsHidden").length, 0);
+    assert.equal(
+      connection.calls.filter((call) => call.method === "Page.navigate" && call.params.url === "https://canonical.example/page").length,
+      1,
+    );
+  } finally {
+    await browser.close();
+  }
+});
