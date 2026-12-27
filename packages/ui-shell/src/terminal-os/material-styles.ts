@@ -168,6 +168,11 @@ ${shell} :is(.window-frame,.agents-panel,.inner-panel,.agent-pane,.dock,.provide
 ${shell} :is(.agents-search,.nav-row,.window-tab,.prompt-setting,.prompt-icon-button,.send-button,.pane-transcript-prompt,.dock-totals) {
   border-radius: var(--button-curve);
 }
+${shell} :is([data-dictation-settings], [data-call-agent-settings]) .nav-row-compact,
+${shell} :is(.settings-kernel-management-row, .settings-terminal-management-row) {
+  border-radius: 0;
+  corner-shape: round;
+}
 ${shell} :is(.provider-menu,.prompt-bar .prompt-box,.dock,.inner-panel) {
   border-radius: var(--pane-curve);
 }
