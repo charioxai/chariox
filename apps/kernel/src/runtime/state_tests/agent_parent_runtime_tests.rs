@@ -1348,8 +1348,6 @@ impl LeasedTree {
                 tokio::time::Instant::now() < deadline,
                 "the home must take the worker's word that the stopped turn is over"
             );
-            // Its refusal of the stop evicts its cached key once the home has read it.
-            self.worker_back().await;
             let envelope = tokio::select! {
                 Some(envelope) = self.priority_rx.recv() => envelope,
                 () = tokio::time::sleep(std::time::Duration::from_millis(20)) => continue,
@@ -1654,9 +1652,6 @@ async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
         .unwrap()
         .expect("settled cancellation should succeed")
         .expect("remote cancellation should be handled");
-    // Any peer error response evicts the cached worker key; restore it since the worker is still
-    // online in this in-memory relay fixture.
-    tree.worker_back().await;
 
     let active_prompt = |tree: &LeasedTree| {
         let session = tree
