@@ -140,14 +140,41 @@ impl LocalUiHandle {
 impl Drop for LocalUiHandle {
     fn drop(&mut self) {
         if let Some(direct) = self.direct.upgrade() {
-            direct.clear_local_ui_if_matching(self.state_ptr);
+            if let Some(state) = direct.clear_local_ui_if_matching(self.state_ptr) {
+                #[cfg(unix)]
+                if crate::hot_reload::handing_over() {
+                    state.hand_over_sessions();
+                }
+            }
         }
         let _ = std::fs::remove_file(&self.endpoint_path);
     }
 }
 
 impl LocalUiState {
+    #[cfg(test)]
     pub(super) fn new(ui_root: PathBuf, port: u16, endpoint_epoch: String) -> Self {
+        Self::new_with_sessions(ui_root, port, endpoint_epoch, BTreeMap::new())
+    }
+
+    pub(super) fn new_with_sessions(
+        ui_root: PathBuf,
+        port: u16,
+        endpoint_epoch: String,
+        mut adopted_sessions: BTreeMap<String, u64>,
+    ) -> Self {
+        adopted_sessions.retain(|cookie, _| !cookie.is_empty());
+        while adopted_sessions.len() > MAX_SESSIONS {
+            if let Some(oldest) = adopted_sessions
+                .iter()
+                .min_by_key(|(_, created)| *created)
+                .map(|(k, _)| k.clone())
+            {
+                adopted_sessions.remove(&oldest);
+            } else {
+                break;
+            }
+        }
         Self {
             phone_timing: std::env::var("CHARIOX_DEV_PHONE_TIMING").as_deref() == Ok("1"),
             ui_root,
@@ -156,9 +183,15 @@ impl LocalUiState {
             owner_secret: random_token(),
             tickets: Mutex::new(BTreeMap::new()),
             launch: Mutex::new(None),
-            sessions: Mutex::new(BTreeMap::new()),
+            sessions: Mutex::new(adopted_sessions),
             ws_nonces: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    #[cfg(unix)]
+    fn hand_over_sessions(&self) {
+        let sessions = self.sessions.lock().expect("local ui sessions poisoned");
+        crate::hot_reload::stage_local_ui_sessions(&sessions);
     }
 
     pub(super) fn port(&self) -> u16 {

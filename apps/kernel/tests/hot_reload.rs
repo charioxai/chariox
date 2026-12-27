@@ -94,7 +94,7 @@ with open(path) as fh:
 with open(out_doc, "w") as fh:
     json.dump(document, fh)
 fds = []
-for key in ("credentials_fd", "vault_fd"):
+for key in ("credentials_fd", "vault_fd", "local_ui_sessions_fd"):
     if isinstance(document.get(key), int):
         fds.append(document[key])
 for part in document.get("terminals", []):
