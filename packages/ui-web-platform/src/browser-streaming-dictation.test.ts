@@ -577,11 +577,13 @@ test("row 2530: live dictation keeps opaque Linux default when real audio flows,
     assert.equal(defaultStopped, 1)
   }
 
-  // Case C: Compact/batch MediaRecorder dictation also hot-swaps from opaque Linux default Chrome AUDIO_FAKE beep to hw-first!
+  // Case C: Compact/batch MediaRecorder dictation holds progressive onPcm uploads while classifying opaque default,
+  // discards fake beep prefixes on fallback to hw-first, and releases buffered real audio once classified.
   {
     let defaultStopped = 0
     let concreteStopped = 0
     const recorderStreams: string[] = []
+    const recorders: FakeBatchRecorder[] = []
     const defaultStream = {
       id: "batch-default-fake",
       getTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
@@ -604,36 +606,112 @@ test("row 2530: live dictation keeps opaque Linux default when real audio flows,
         return Object.assign(probeProc, { connect() {}, disconnect() {} })
       }
       createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
-      async decodeAudioData() { return { duration: 0.2, sampleRate, getChannelData: () => new Float32Array(3200).fill(0.1) } }
+      async decodeAudioData() { return { duration: 1.0, sampleRate, getChannelData: () => new Float32Array(sampleRate).fill(0.25) } }
       async close() {}
+    }
+    class OfflineDec {
+      async decodeAudioData() { return { duration: 1.0, sampleRate, getChannelData: () => new Float32Array(sampleRate).fill(0.25) } }
     }
     class FakeBatchRecorder {
       state: "inactive" | "recording" | "paused" = "inactive"
       ondataavailable: ((event: { readonly data: Blob }) => void) | null = null
       onstop: (() => void) | null = null
       onerror: (() => void) | null = null
-      constructor(stream: MediaStream) { recorderStreams.push((stream as unknown as { id: string }).id) }
+      constructor(stream: MediaStream) {
+        recorderStreams.push((stream as unknown as { id: string }).id)
+        recorders.push(this)
+      }
       start() { this.state = "recording" }
       stop() { this.state = "inactive"; this.onstop?.() }
     }
 
-    const batch = await beginBrowserBatchDictation({
-      enumerateDevices: async () => linuxDevices,
-      getUserMedia: async c => ((c.audio as MediaTrackConstraints).deviceId ? concreteStream : defaultStream),
-      MediaRecorder: FakeBatchRecorder as unknown as Parameters<typeof beginBrowserBatchDictation>[0]["MediaRecorder"],
-      AudioContext: ProbeCtx as unknown as new () => AudioContext,
-      OfflineAudioContext: (class {}) as unknown as new (c: number, l: number, r: number) => OfflineAudioContext,
-    })
+    const uploadedPcm: Uint8Array[] = []
+    const batch = await beginBrowserBatchDictation(
+      {
+        enumerateDevices: async () => linuxDevices,
+        getUserMedia: async c => ((c.audio as MediaTrackConstraints).deviceId ? concreteStream : defaultStream),
+        MediaRecorder: FakeBatchRecorder as unknown as Parameters<typeof beginBrowserBatchDictation>[0]["MediaRecorder"],
+        AudioContext: ProbeCtx as unknown as new () => AudioContext,
+        OfflineAudioContext: OfflineDec as unknown as new (c: number, l: number, r: number) => OfflineAudioContext,
+      },
+      pcm => uploadedPcm.push(pcm),
+    )
 
+    // Emit MediaRecorder data chunks while fake beep classification is still pending: 0 bytes may upload!
+    recorders[0]!.ondataavailable?.({ data: new Blob([new Uint8Array(4096)]) })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(uploadedPcm.length, 0, "must hold progressive batch uploads while opaque default classification is pending")
+
+    // Feed Chrome AUDIO_FAKE 500ms 325Hz beep -> switches to hw-first and discards fake prefix without uploading.
     const fakeAudio = makeChromeBeepSignal(1300)
     for (let off = 0; off + 320 <= fakeAudio.length; off += 320) {
       probeProc!.onaudioprocess?.({ inputBuffer: { getChannelData: () => fakeAudio.subarray(off, off + 320) } })
     }
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await new Promise(resolve => setTimeout(resolve, 30))
 
     assert.equal(defaultStopped, 1, "batch dictation must stop fake default stream on Chrome beep")
     assert.deepEqual(recorderStreams, ["batch-default-fake", "batch-concrete-first"], "batch dictation must restart MediaRecorder on concrete[0]")
+    assert.equal(uploadedPcm.length, 0, "fake beep chunks must never reach onPcm")
+
+    // Now the replacement concrete recorder emits real audio -> progressive upload delivers it cleanly!
+    recorders[1]!.ondataavailable?.({ data: new Blob([new Uint8Array(4096)]) })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.ok(uploadedPcm.length >= 1 && uploadedPcm[0]!.byteLength > 0, "replacement concrete batch recorder must upload real audio")
+
     batch.abort()
     assert.equal(concreteStopped, 1)
+  }
+
+  // Case D: Compact/batch MediaRecorder dictation on real opaque Linux default releases buffered progressive upload as soon as classified real.
+  {
+    const recorders: Array<{ ondataavailable: ((ev: { readonly data: Blob }) => void) | null; onstop: (() => void) | null; stop(): void }> = []
+    const defaultStream = {
+      id: "batch-default-real",
+      getTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => {}, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => {}, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+    let probeProc: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+    class ProbeCtx {
+      state = "running"
+      sampleRate = sampleRate
+      destination = {}
+      createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+      createScriptProcessor() {
+        probeProc = { onaudioprocess: null }
+        return Object.assign(probeProc, { connect() {}, disconnect() {} })
+      }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+      async close() {}
+    }
+    class OfflineDec {
+      async decodeAudioData() { return { duration: 1.0, sampleRate, getChannelData: () => new Float32Array(sampleRate).fill(0.25) } }
+    }
+    class FakeBatchRecorder {
+      state: "inactive" | "recording" | "paused" = "inactive"
+      ondataavailable: ((event: { readonly data: Blob }) => void) | null = null
+      onstop: (() => void) | null = null
+      onerror: (() => void) | null = null
+      constructor() { recorders.push(this) }
+      start() { this.state = "recording" }
+      stop() { this.state = "inactive"; this.onstop?.() }
+    }
+    const uploadedPcm: Uint8Array[] = []
+    const batch = await beginBrowserBatchDictation(
+      {
+        enumerateDevices: async () => linuxDevices,
+        getUserMedia: async () => defaultStream,
+        MediaRecorder: FakeBatchRecorder as unknown as Parameters<typeof beginBrowserBatchDictation>[0]["MediaRecorder"],
+        AudioContext: ProbeCtx as unknown as new () => AudioContext,
+        OfflineAudioContext: OfflineDec as unknown as new (c: number, l: number, r: number) => OfflineAudioContext,
+      },
+      pcm => uploadedPcm.push(pcm),
+    )
+    recorders[0]!.ondataavailable?.({ data: new Blob([new Uint8Array(4096)]) })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(uploadedPcm.length, 0, "buffered while pending")
+    probeProc!.onaudioprocess?.({ inputBuffer: { getChannelData: () => makeRealTone(40, 880) } })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.ok(uploadedPcm.length >= 1 && uploadedPcm[0]!.byteLength > 0, "buffered real batch audio releases immediately once classified real")
+    batch.abort()
   }
 })

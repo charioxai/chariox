@@ -533,6 +533,8 @@ export async function beginBrowserBatchDictation(
   let lastPrefixDecodeAt = 0
   let decodedPartsCount = 0
   let prefixDecodeFailures = 0
+  let recorderGeneration = 0
+  let beepClassificationPending = false
 
   // The recorder can end by itself (the microphone was unplugged or its track ended); what it recorded still counts.
   let settled = false
@@ -557,19 +559,60 @@ export async function beginBrowserBatchDictation(
     failFinished = () => finishReject(new DictationRecorderError("microphoneUnavailable"))
   })
   finished.catch(() => {})
-  const wireRecorder = (target: BrowserDictationRecorder) => {
+  const maybeDecodePrefix = (generation: number, force = false) => {
+    if (
+      stopped
+      || progressiveDisabled
+      || prefixDecoding
+      || beepClassificationPending
+      || generation !== recorderGeneration
+      || !onPcm
+      || parts.length <= decodedPartsCount
+    ) return
+    const now = Date.now()
+    if (!force && now - lastPrefixDecodeAt < progressiveDecodeIntervalMs) return
+    lastPrefixDecodeAt = now
+    decodedPartsCount = parts.length
+    prefixDecoding = true
+    const prefix = new Blob(parts, { type: parts[0]?.type })
+    void toKernelPcm(prefix, { AudioContext, OfflineAudioContext }, { fastOnly: true })
+      .then(pcm => {
+        if (generation !== recorderGeneration || beepClassificationPending) return
+        prefixDecodeFailures = 0
+        if (stopped || !onPcm) return
+        const safeEnd = Math.min(maxPcmBytes, Math.max(0, pcm.byteLength - progressiveTailMarginBytes) & ~1)
+        if (safeEnd - emittedBytes >= progressiveMinStepBytes) {
+          const chunk = pcm.subarray(emittedBytes, safeEnd)
+          emittedBytes = safeEnd
+          onPcm(chunk)
+        }
+      })
+      .catch(() => {
+        if (generation !== recorderGeneration) return
+        // The first 100 ms WebM/Opus chunk can hold only container headers before decodable frames arrive.
+        // Only disable progressive pre-upload after repeated failures (e.g. fragmented audio/mp4).
+        prefixDecodeFailures += 1
+        if (prefixDecodeFailures >= 3) progressiveDisabled = true
+      })
+      .finally(() => {
+        if (generation === recorderGeneration) prefixDecoding = false
+      })
+  }
+  const wireRecorder = (target: BrowserDictationRecorder, generation: number) => {
     target.onstop = () => {
+      if (generation !== recorderGeneration) return
       const unexpected = !stopped
       resolveFinished(new Blob(parts, { type: parts[0]?.type }))
       if (unexpected) notifyStreamEnded()
     }
     target.onerror = () => {
+      if (generation !== recorderGeneration) return
       const unexpected = !stopped
       failFinished()
       if (unexpected) notifyStreamEnded()
     }
     target.ondataavailable = event => {
-      if (!event.data.size) return
+      if (generation !== recorderGeneration || !event.data.size) return
       parts.push(event.data)
       if (!stopped && !trackEnded) {
         if (readyForEvents) {
@@ -579,36 +622,17 @@ export async function beginBrowserBatchDictation(
           sawBufferedPiece = true
         }
       }
-      if (stopped || progressiveDisabled || prefixDecoding || !onPcm || parts.length <= decodedPartsCount) return
-      const now = Date.now()
-      if (now - lastPrefixDecodeAt < progressiveDecodeIntervalMs) return
-      lastPrefixDecodeAt = now
-      decodedPartsCount = parts.length
-      prefixDecoding = true
-      const prefix = new Blob(parts, { type: parts[0]?.type })
-      void toKernelPcm(prefix, { AudioContext, OfflineAudioContext }, { fastOnly: true })
-        .then(pcm => {
-          prefixDecodeFailures = 0
-          if (stopped || !onPcm) return
-          const safeEnd = Math.min(maxPcmBytes, Math.max(0, pcm.byteLength - progressiveTailMarginBytes) & ~1)
-          if (safeEnd - emittedBytes >= progressiveMinStepBytes) {
-            const chunk = pcm.subarray(emittedBytes, safeEnd)
-            emittedBytes = safeEnd
-            onPcm(chunk)
-          }
-        })
-        .catch(() => {
-          // The first 100 ms WebM/Opus chunk can hold only container headers before decodable frames arrive.
-          // Only disable progressive pre-upload after repeated failures (e.g. fragmented audio/mp4).
-          prefixDecodeFailures += 1
-          if (prefixDecodeFailures >= 3) progressiveDisabled = true
-        })
-        .finally(() => { prefixDecoding = false })
+      maybeDecodePrefix(generation)
     }
   }
-  wireRecorder(recorder)
+  wireRecorder(recorder, recorderGeneration)
   // Start MediaRecorder immediately before awaiting PipeWire's transient track-unmute grace so the
   // very first unmuted frame is captured without waiting through setup afterwards (row 2449).
+  if (session.fallbackToConcrete) {
+    // Hold progressive pre-uploads until the opaque Linux "Default" probe classifies the stream
+    // so synthetic AUDIO_FAKE beep bytes never reach the append-only kernel upload.
+    beepClassificationPending = true
+  }
   try { recorder.start(batchTimesliceMs) } catch { release(); throw new DictationRecorderError("microphoneUnavailable") }
   if (await waitForUnmutedCaptureStream(activeStream)) {
     stopped = true
@@ -645,20 +669,30 @@ export async function beginBrowserBatchDictation(
           const verdict = detector.push(event.inputBuffer.getChannelData(0))
           if (verdict === "pending") return
           closeProbe()
+          if (verdict === "real") {
+            beepClassificationPending = false
+            maybeDecodePrefix(recorderGeneration, true)
+            return
+          }
           if (verdict !== "fakeBeep" || stopped || released || !session.fallbackToConcrete) return
+          recorderGeneration += 1
+          const nextGeneration = recorderGeneration
+          beepClassificationPending = false
           const oldRecorder = recorder
           oldRecorder.ondataavailable = null; oldRecorder.onstop = null; oldRecorder.onerror = null
           try { oldRecorder.stop() } catch { /* ignore */ }
           parts.length = 0
           emittedBytes = 0
           decodedPartsCount = 0
+          prefixDecoding = false
+          prefixDecodeFailures = 0
           stopMeter()
           stopMeter = () => {}
           detachTrackListeners()
           activeStream.getTracks().forEach(track => track.stop())
           void session.fallbackToConcrete().then(
             replacement => {
-              if (stopped || released) {
+              if (stopped || released || nextGeneration !== recorderGeneration) {
                 replacement.getTracks().forEach(track => track.stop())
                 return
               }
@@ -666,7 +700,7 @@ export async function beginBrowserBatchDictation(
               attachTrackListeners(activeStream)
               try {
                 recorder = new MediaRecorder(activeStream, mimeType ? { mimeType } : undefined)
-                wireRecorder(recorder)
+                wireRecorder(recorder, nextGeneration)
                 recorder.start(batchTimesliceMs)
                 if (onLevel) stopMeter = startStreamLevelMeter(activeStream, AudioContext, onLevel)
               } catch {
@@ -685,9 +719,12 @@ export async function beginBrowserBatchDictation(
           probeProcessor.connect(probeCtx.destination)
         }
       } else {
+        beepClassificationPending = false
         void probeCtx.close?.().catch(() => {})
       }
-    } catch { /* probe unavailable in minimal environment */ }
+    } catch {
+      beepClassificationPending = false
+    }
   }
   readyForEvents = true
   if (sawBufferedPiece) {
