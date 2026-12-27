@@ -62,4 +62,46 @@ export const skillsStyles = `
   .terminal-os .skills-row-main { grid-template-columns: minmax(0, 1fr); gap: calc(var(--density-pad-block) / 2); }
   .terminal-os .skills-state-text { text-align: left; padding: 0 var(--density-pad-inline); }
 }
+@media (max-width: 700px) {
+  .terminal-os .skills-tablist > .view-tab {
+    min-height: var(--touch-target);
+  }
+  .terminal-os .skills-design :is(.skills-button, button.button-inverted.button-inverted, button.button-inverted.button-compact.button-compact, button.button-secondary.button-secondary, button.button-secondary.button-compact.button-compact, button.button-danger.button-danger) {
+    height: auto;
+    min-height: var(--touch-target);
+  }
+  .terminal-os .skills-design :is(input.ui-input.ui-input.ui-input, input.ui-input.ui-input.ui-input.ui-input-compact, select.ui-select.ui-select, select.ui-select.ui-select.ui-select-compact) {
+    height: auto;
+    min-height: var(--touch-target);
+  }
+  .terminal-os .skills-row,
+  .terminal-os .skills-group-head {
+    grid-template-columns: minmax(0, 1fr) calc(var(--px) * 100) var(--touch-target);
+    gap: var(--density-gap);
+    padding-inline: var(--density-pad-inline);
+  }
+  .terminal-os .skills-row-main {
+    grid-template-columns: minmax(0, 1fr);
+    gap: calc(var(--density-pad-block) / 2);
+    min-height: var(--touch-target);
+    align-content: center;
+  }
+  .terminal-os .skills-row > .window-action,
+  .terminal-os .skills-group-head > .window-action {
+    width: var(--touch-target);
+    height: var(--touch-target);
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+  .terminal-os .skills-inline {
+    flex-wrap: wrap;
+  }
+  .terminal-os .skills-inline > .ui-input.ui-input.ui-input {
+    flex: 1 1 calc(var(--px) * 180);
+  }
+  .terminal-os .skills-checks label {
+    min-height: var(--touch-target);
+    align-items: center;
+  }
+}
 `
