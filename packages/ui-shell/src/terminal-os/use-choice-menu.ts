@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { flushSync } from "react-dom"
 import { useEffect, useLayoutEffect, type RefObject } from "react"
+import { outOfReach } from "./out-of-reach.js"
+
+const isInert = (node: HTMLElement) => {
+  for (let at: HTMLElement | null = node; at; at = at.parentElement) if (at.inert) return true
+  return false
+}
 
 /** The menus whose rows open a second level: the pane's options and the Room panel's agent details, as the prototype's `compact` choices. */
 export const submenuParents = ".agent-options-menu, .session-flyout-panel, .prompt-plus-menu"
@@ -170,7 +176,7 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
     return () => {
       doc.removeEventListener("pointerdown", outside); doc.removeEventListener("keydown", key, true)
       const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true'], [data-phone-sheet]")].filter(isActiveModal).at(-1)
-      if (!dismissedOutside && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock") && (!modal || modal.contains(opener))) opener.focus({ preventScroll: true })
+      if (!dismissedOutside && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock") && !opener.closest(outOfReach) && !isInert(opener) && (!modal || modal.contains(opener))) opener.focus({ preventScroll: true })
     }
   }, [anchor, panel, close, navigation, returnFocus])
 }
