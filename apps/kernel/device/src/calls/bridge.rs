@@ -64,10 +64,18 @@ pub trait CallAudioBridge: Send + Sync {
     /// The person takes the call from the kernel's voice: the phone's microphone goes back to the call.
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError>;
     /// Called once a bridged call reaches `Active` (e.g. an outgoing call is answered) so the
-    /// bridge can re-arm in-call DSP switches on the live voice session and verify readback.
+    /// bridge can reopen a stale voice path (after a pre-pickup speaker change), re-arm in-call
+    /// DSP switches on the live voice session, and verify readback.
     fn on_call_active(&self, call_id: &str) -> Result<(), DaemonError> {
         let _ = call_id;
         Ok(())
+    }
+    /// Reopens the voice path and re-arms in-call DSP switches when audible outbound reply audio
+    /// does not appear on `VOICE_RECORD_TX` (`hw:0,4`). Returns `Ok(true)` when the path was
+    /// reopened, or `Ok(false)` when the call is no longer active unmuted kernel voice.
+    fn recover_silent_uplink(&self, call_id: &str) -> Result<bool, DaemonError> {
+        let _ = call_id;
+        Ok(false)
     }
     /// Returns `(arecord_binary, uplink_capture_pcm)` when the bridge exposes a `VOICE_RECORD_TX`
     /// uplink tap (`MultiMedia5`) for live level proof.

@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Level-only proof that agent call audio reaches the cellular uplink (`MultiMedia5` / `VOICE_RECORD_TX`).
+//! Level-only proof and bounded closed-loop recovery for agent call audio on the cellular uplink
+//! (`MultiMedia5` / `VOICE_RECORD_TX`).
 //!
 //! Computes only frame peak amplitude (no audio samples are kept or written to disk). When the agent
-//! writes audible reply audio while unmuted, this monitor logs the player position once uplink sound
-//! is confirmed; if `VOICE_RECORD_TX` stays silent for 300 ms while a reply plays, it logs
-//! `"the agent's voice does not reach the line"` with route, call state, and player position.
+//! writes audible reply audio while unmuted:
+//! - Once `VOICE_RECORD_TX` confirms sound, this monitor logs the player position.
+//! - If `VOICE_RECORD_TX` stays silent for 300 ms, it triggers a bounded reopen of the voice path
+//!   (`reopen_voice()` + in-call switch re-arm) up to [`MAX_UPLINK_RECOVERY_ATTEMPTS`] times.
+//! - If uplink remains silent after the bounded attempts, it stops retrying, emits one clear log
+//!   line, and marks the call state [`OTHER_SIDE_CANNOT_HEAR`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::DaemonError;
@@ -20,10 +25,15 @@ use super::bridge::CallAudioBridge;
 pub(super) const REPLY_AUDIBLE_PEAK: u16 = 200;
 /// Minimum peak amplitude (~-60 dBFS) on `VOICE_RECORD_TX` to confirm audio reached the line.
 pub(super) const UPLINK_AUDIBLE_PEAK: u16 = 32;
-/// Continuous audible reply duration with silent uplink before logging the warning line.
+/// Continuous audible reply duration with silent uplink before triggering recovery or alerting.
 pub(super) const SILENT_UPLINK_THRESHOLD_MS: u64 = 300;
-/// Maximum age of the latest loud `VOICE_RECORD_TX` sample that still counts as live uplink sound.
-const UPLINK_FRESHNESS_MS: u64 = 350;
+/// Maximum age of the latest loud `VOICE_RECORD_TX` sample that still counts as live uplink sound
+/// (6 ALSA 20 ms periods).
+const UPLINK_FRESHNESS_MS: u64 = 120;
+/// Bounded maximum closed-loop voice-path reopen attempts per route epoch.
+pub(super) const MAX_UPLINK_RECOVERY_ATTEMPTS: u32 = 2;
+/// Plain-language state recorded once bounded silent-uplink recovery attempts are exhausted.
+pub(super) const OTHER_SIDE_CANNOT_HEAR: &str = "the other side cannot hear";
 
 /// Read-only snapshot of `VOICE_RECORD_TX` amplitude (level only, never audio samples).
 #[derive(Debug, Clone, Copy, Default)]
@@ -49,6 +59,13 @@ impl UplinkLevelSource for UplinkLevelTap {
     }
 }
 
+/// Callback invoked when `VOICE_RECORD_TX` stays silent for [`SILENT_UPLINK_THRESHOLD_MS`] during
+/// audible outbound reply playback. Must invoke `on_done(reopened, gap_ms)` once the attempt ends.
+pub(super) type UplinkRecoverFn = Arc<dyn Fn(u32, Box<dyn FnOnce(bool, u64) + Send>) + Send + Sync>;
+
+/// Callback invoked once bounded silent-uplink recovery attempts are exhausted.
+pub(super) type UplinkDeadFn = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Computes peak absolute amplitude of 16-bit signed little-endian PCM without keeping any samples.
 pub(super) fn pcm16_peak(pcm: &[u8]) -> u16 {
     pcm.as_chunks::<2>()
@@ -66,10 +83,14 @@ struct ProofState {
     silent_uplink_ms: u64,
     logged_confirmed_turn: bool,
     alerted_route_epoch: bool,
+    recovery_attempts: u32,
+    recovery_in_flight: bool,
+    last_recovery_gap_ms: Option<u64>,
     last_speaker: Option<bool>,
 }
 
-/// Wraps a call's outbound [`CallAudioSink`] to verify `VOICE_RECORD_TX` carries audio while replies play.
+/// Wraps a call's outbound [`CallAudioSink`] to verify `VOICE_RECORD_TX` carries audio while replies
+/// play, with optional bounded closed-loop voice-path reopen recovery.
 pub(super) struct UplinkProofSink {
     call_id: String,
     modem_call_id: String,
@@ -78,7 +99,11 @@ pub(super) struct UplinkProofSink {
     inner: Arc<dyn CallAudioSink>,
     tap: Box<dyn UplinkLevelSource>,
     route: Arc<dyn Fn() -> CallAudioRoute + Send + Sync>,
-    state: Mutex<ProofState>,
+    cancelled: Arc<AtomicBool>,
+    max_recovery_attempts: u32,
+    recover: Option<UplinkRecoverFn>,
+    on_dead: Option<UplinkDeadFn>,
+    state: Arc<Mutex<ProofState>>,
 }
 
 impl UplinkProofSink {
@@ -99,8 +124,27 @@ impl UplinkProofSink {
             inner,
             tap,
             route,
-            state: Mutex::new(ProofState::default()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            max_recovery_attempts: 0,
+            recover: None,
+            on_dead: None,
+            state: Arc::new(Mutex::new(ProofState::default())),
         }
+    }
+
+    /// Enables bounded closed-loop reopen recovery when `VOICE_RECORD_TX` stays silent for 0.3 s.
+    pub(super) fn with_recovery(
+        mut self,
+        max_recovery_attempts: u32,
+        cancelled: Arc<AtomicBool>,
+        recover: UplinkRecoverFn,
+        on_dead: UplinkDeadFn,
+    ) -> Self {
+        self.max_recovery_attempts = max_recovery_attempts;
+        self.cancelled = cancelled;
+        self.recover = Some(recover);
+        self.on_dead = Some(on_dead);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, ProofState> {
@@ -121,7 +165,7 @@ impl UplinkProofSink {
 impl CallAudioSink for UplinkProofSink {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
         self.inner.write_16khz_pcm(pcm_16khz_s16le)?;
-        if pcm_16khz_s16le.is_empty() {
+        if pcm_16khz_s16le.is_empty() || self.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
         let reply_peak = pcm16_peak(pcm_16khz_s16le);
@@ -130,62 +174,134 @@ impl CallAudioSink for UplinkProofSink {
         let snap = self.tap.snapshot(UPLINK_FRESHNESS_MS);
         let spawns = self.inner.spawn_count();
 
-        let mut state = self.lock();
-        state.frames_written += 1;
-        state.bytes_written += pcm_16khz_s16le.len() as u64;
-        if state.last_speaker != Some(route.speaker) {
-            state.last_speaker = Some(route.speaker);
-            state.silent_uplink_ms = 0;
-            state.logged_confirmed_turn = false;
-            state.alerted_route_epoch = false;
-        }
-        if route.muted || reply_peak < REPLY_AUDIBLE_PEAK {
-            return Ok(());
-        }
-        if snap.loud_within_ms {
-            state.silent_uplink_ms = 0;
-            if !state.logged_confirmed_turn {
-                state.logged_confirmed_turn = true;
-                crate::logging::info_with_fields(
-                    "calls.audio",
-                    "agent uplink audio reached the line",
-                    serde_json::json!({
-                        "call_id": self.call_id,
-                        "modem_call_id": self.modem_call_id,
-                        "call_state": "active",
-                        "speaker": route.speaker,
-                        "muted": route.muted,
-                        "frames_written": state.frames_written,
-                        "bytes_written": state.bytes_written,
-                        "aplay_spawns": spawns,
-                        "reply_peak": reply_peak,
-                        "uplink_frames": snap.frames,
-                        "uplink_peak": snap.recent_peak,
-                    }),
-                );
+        let mut trigger_recovery: Option<u32> = None;
+        let mut notify_dead = false;
+
+        {
+            let mut state = self.lock();
+            state.frames_written += 1;
+            state.bytes_written += pcm_16khz_s16le.len() as u64;
+            if state.last_speaker != Some(route.speaker) {
+                state.last_speaker = Some(route.speaker);
+                state.silent_uplink_ms = 0;
+                state.logged_confirmed_turn = false;
+                state.alerted_route_epoch = false;
+                state.recovery_attempts = 0;
             }
-        } else {
-            state.silent_uplink_ms += frame_ms;
-            if state.silent_uplink_ms >= SILENT_UPLINK_THRESHOLD_MS && !state.alerted_route_epoch {
-                state.alerted_route_epoch = true;
-                crate::logging::warn_with_fields(
-                    "calls.audio",
-                    "the agent's voice does not reach the line",
-                    serde_json::json!({
-                        "call_id": self.call_id,
-                        "modem_call_id": self.modem_call_id,
-                        "call_state": "active",
-                        "speaker": route.speaker,
-                        "muted": route.muted,
-                        "frames_written": state.frames_written,
-                        "bytes_written": state.bytes_written,
-                        "aplay_spawns": spawns,
-                        "reply_peak": reply_peak,
-                        "uplink_frames": snap.frames,
-                        "uplink_peak": snap.recent_peak,
-                        "silent_ms": state.silent_uplink_ms,
-                    }),
-                );
+            if route.muted || reply_peak < REPLY_AUDIBLE_PEAK {
+                return Ok(());
+            }
+            if snap.loud_within_ms {
+                state.silent_uplink_ms = 0;
+                state.alerted_route_epoch = false;
+                if !state.logged_confirmed_turn {
+                    state.logged_confirmed_turn = true;
+                    crate::logging::info_with_fields(
+                        "calls.audio",
+                        "agent uplink audio reached the line",
+                        serde_json::json!({
+                            "call_id": self.call_id,
+                            "modem_call_id": self.modem_call_id,
+                            "call_state": "active",
+                            "speaker": route.speaker,
+                            "muted": route.muted,
+                            "frames_written": state.frames_written,
+                            "bytes_written": state.bytes_written,
+                            "aplay_spawns": spawns,
+                            "reply_peak": reply_peak,
+                            "uplink_frames": snap.frames,
+                            "uplink_peak": snap.recent_peak,
+                            "recovery_attempts": state.recovery_attempts,
+                            "recovery_gap_ms": state.last_recovery_gap_ms,
+                        }),
+                    );
+                }
+            } else if !state.recovery_in_flight && !state.alerted_route_epoch {
+                state.silent_uplink_ms += frame_ms;
+                if state.silent_uplink_ms >= SILENT_UPLINK_THRESHOLD_MS {
+                    if self.recover.is_some()
+                        && state.recovery_attempts < self.max_recovery_attempts
+                    {
+                        state.recovery_attempts += 1;
+                        let attempt = state.recovery_attempts;
+                        let silent_ms = state.silent_uplink_ms;
+                        state.recovery_in_flight = true;
+                        state.silent_uplink_ms = 0;
+                        crate::logging::warn_with_fields(
+                            "calls.audio",
+                            "the agent's voice does not reach the line; reopening voice path",
+                            serde_json::json!({
+                                "call_id": self.call_id,
+                                "modem_call_id": self.modem_call_id,
+                                "call_state": "active",
+                                "speaker": route.speaker,
+                                "muted": route.muted,
+                                "frames_written": state.frames_written,
+                                "bytes_written": state.bytes_written,
+                                "aplay_spawns": spawns,
+                                "reply_peak": reply_peak,
+                                "uplink_frames": snap.frames,
+                                "uplink_peak": snap.recent_peak,
+                                "silent_ms": silent_ms,
+                                "attempt": attempt,
+                                "max_attempts": self.max_recovery_attempts,
+                            }),
+                        );
+                        trigger_recovery = Some(attempt);
+                    } else {
+                        state.alerted_route_epoch = true;
+                        let message = if self.recover.is_some() {
+                            OTHER_SIDE_CANNOT_HEAR
+                        } else {
+                            "the agent's voice does not reach the line"
+                        };
+                        crate::logging::warn_with_fields(
+                            "calls.audio",
+                            message,
+                            serde_json::json!({
+                                "call_id": self.call_id,
+                                "modem_call_id": self.modem_call_id,
+                                "call_state": "active",
+                                "state": OTHER_SIDE_CANNOT_HEAR,
+                                "speaker": route.speaker,
+                                "muted": route.muted,
+                                "frames_written": state.frames_written,
+                                "bytes_written": state.bytes_written,
+                                "aplay_spawns": spawns,
+                                "reply_peak": reply_peak,
+                                "uplink_frames": snap.frames,
+                                "uplink_peak": snap.recent_peak,
+                                "silent_ms": state.silent_uplink_ms,
+                                "recovery_attempts": state.recovery_attempts,
+                                "max_attempts": self.max_recovery_attempts,
+                                "recovery_gap_ms": state.last_recovery_gap_ms,
+                            }),
+                        );
+                        notify_dead = true;
+                    }
+                }
+            }
+        }
+
+        if let (Some(attempt), Some(recover)) = (trigger_recovery, &self.recover) {
+            let shared_state = Arc::clone(&self.state);
+            recover(
+                attempt,
+                Box::new(move |reopened, gap_ms| {
+                    let mut state = shared_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.recovery_in_flight = false;
+                    state.silent_uplink_ms = 0;
+                    if reopened {
+                        state.last_recovery_gap_ms = Some(gap_ms);
+                    }
+                }),
+            );
+        }
+        if notify_dead {
+            if let Some(on_dead) = &self.on_dead {
+                on_dead(OTHER_SIDE_CANNOT_HEAR);
             }
         }
         Ok(())
@@ -235,7 +351,8 @@ impl CallAudioSink for UplinkProofSink {
     }
 }
 
-/// Wraps `sink` with a live `MultiMedia5` (`VOICE_RECORD_TX`) level monitor if the capture device opens.
+/// Wraps `sink` with a live `MultiMedia5` (`VOICE_RECORD_TX`) level monitor and bounded closed-loop
+/// voice-path reopen recovery if the capture device opens.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wrap_with_alsa_tap(
     call_id: String,
@@ -246,6 +363,9 @@ pub(super) fn wrap_with_alsa_tap(
     sample_rate_hz: u32,
     channels: u16,
     bridge: Arc<dyn CallAudioBridge>,
+    cancelled: Arc<AtomicBool>,
+    recover: UplinkRecoverFn,
+    on_dead: UplinkDeadFn,
 ) -> Arc<dyn CallAudioSink> {
     let alsa = AlsaCallBridge::with_binaries(arecord_binary, "aplay");
     let tap = match alsa.open_uplink_level_tap(
@@ -270,13 +390,16 @@ pub(super) fn wrap_with_alsa_tap(
         }
     };
     let route_id = modem_call_id.clone();
-    Arc::new(UplinkProofSink::new(
-        call_id,
-        modem_call_id,
-        sample_rate_hz,
-        channels,
-        sink,
-        Box::new(tap),
-        Arc::new(move || bridge.audio_route(&route_id).unwrap_or_default()),
-    ))
+    Arc::new(
+        UplinkProofSink::new(
+            call_id,
+            modem_call_id,
+            sample_rate_hz,
+            channels,
+            sink,
+            Box::new(tap),
+            Arc::new(move || bridge.audio_route(&route_id).unwrap_or_default()),
+        )
+        .with_recovery(MAX_UPLINK_RECOVERY_ATTEMPTS, cancelled, recover, on_dead),
+    )
 }
