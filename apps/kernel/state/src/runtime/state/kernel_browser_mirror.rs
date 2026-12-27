@@ -137,12 +137,22 @@ fn mirror_host_params(
 /// acknowledgement only. The full browser state already reconciled the actor
 /// ledger below; the viewer sees the input's effect in the next packet. v2
 /// packets arrive already encoded by the controller (compact deltas, bodies
-/// deflated in the subscription's context) and pass through unchanged.
+/// deflated in the subscription's context) and pass through unchanged. An action's
+/// own answer goes along: the context menu, and where the focus is now.
 fn mirror_reply(input: bool, result: Value) -> Value {
     if input {
         let mut reply = json!({"accepted": true});
         if let Some(menu) = result.get("context_menu") {
             reply["context_menu"] = menu.clone();
+        }
+        // Row 2430: the mirror node focused after a click, focus or selection (null: none). Without it a
+        // viewer cannot tell a late packet from a page that moved the focus back. A host that could not
+        // read it leaves it out.
+        if let Some(focused) = result
+            .get("mirror_focused")
+            .filter(|focused| focused.is_null() || focused.is_string())
+        {
+            reply["mirror_focused"] = focused.clone();
         }
         reply
     } else {
@@ -165,6 +175,15 @@ mod tests {
             mirror_reply(true, with_menu),
             json!({"accepted": true, "context_menu": {"handled": false, "link_url": "https://example.com/next", "editable": false}})
         );
+        for focused in [json!("n12"), Value::Null] {
+            let with_focus = json!({"state":"running","tabs":[],"mirror_focused":focused});
+            assert_eq!(
+                mirror_reply(true, with_focus),
+                json!({"accepted": true, "mirror_focused": focused})
+            );
+        }
+        let malformed = json!({"tabs":[],"mirror_focused":{"url":"https://example.com/"}});
+        assert_eq!(mirror_reply(true, malformed), json!({"accepted": true}));
         let packet = json!({"wire":2,"sequence":4,"encoding":"deflate","packet_bytes":900,"packet_base64":"AAAA"});
         assert_eq!(mirror_reply(false, packet.clone()), packet);
     }
