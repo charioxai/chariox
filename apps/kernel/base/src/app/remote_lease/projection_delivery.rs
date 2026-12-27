@@ -84,7 +84,27 @@ impl LeasedProjectionDelivery {
 struct RetainedProjection {
     sequence: u64,
     provider_run_id: String,
+    #[serde(deserialize_with = "read_retained_event")]
     event: RelayPeerEvent,
+}
+
+// A live upgrade can inherit a reply the home has not acknowledged yet.
+// Only the retained copy can contain the previous release's plain notices.
+fn read_retained_event<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<RelayPeerEvent, D::Error> {
+    use serde::{de::Error, Deserialize};
+    use serde_json::Value;
+
+    let mut event = Value::deserialize(reader)?;
+    if let Some(notices) = event.get_mut("notices").and_then(Value::as_array_mut) {
+        for notice in notices {
+            if notice.is_string() {
+                *notice = serde_json::json!({ "message": notice.take() });
+            }
+        }
+    }
+    serde_json::from_value(event).map_err(D::Error::custom)
 }
 
 #[derive(Debug)]
@@ -345,6 +365,55 @@ mod tests {
                     .collect();
                 (texts, drained.sequence)
             })
+    }
+
+    #[test]
+    fn lease_handover_keeps_the_unacknowledged_answer_and_notices_across_an_upgrade() {
+        let (mut app, leased, run) = leased_app_with_output(b"ANSWER");
+        assert_eq!(
+            drain(&mut app, &leased, &run, 0),
+            Some((vec!["ANSWER".to_string()], 1))
+        );
+        let mut part = serde_json::to_value(app.lease_handovers().remove(0)).unwrap();
+        let delivery = &mut part["projection_delivery"];
+        // The previous release handed over plain notices without a completion index.
+        delivery
+            .as_object_mut()
+            .unwrap()
+            .remove("projected_completion_keys");
+        let event = &mut delivery["unacknowledged"]["event"];
+        event["completions"] = serde_json::json!([{"message_id":"done","completed_at_ms":42}]);
+        let mut malformed = part.clone();
+        malformed["projection_delivery"]["unacknowledged"]["event"]["notices"] =
+            serde_json::json!(["Working", 7]);
+        assert!(serde_json::from_value::<crate::app::LeaseHandover>(malformed).is_err());
+        for (notice, kind) in [
+            (serde_json::json!("Working"), "status"),
+            (
+                serde_json::json!({"message":"Working", "notice_kind":"error"}),
+                "error",
+            ),
+        ] {
+            let mut input = part.clone();
+            input["projection_delivery"]["unacknowledged"]["event"]["notices"] =
+                serde_json::json!([notice]);
+            let lease: crate::app::LeaseHandover = serde_json::from_value(input).unwrap();
+            assert_eq!(
+                lease.backing_agent(),
+                (
+                    leased.backing_session_id.as_str(),
+                    leased.backing_agent_id.as_str()
+                )
+            );
+            let saved = serde_json::to_value(lease).unwrap();
+            assert_eq!(saved["projection_delivery"]["last_sequence"], 1);
+            let pending = &saved["projection_delivery"]["unacknowledged"];
+            assert_eq!(pending["provider_run_id"], run);
+            assert_eq!(pending["sequence"], 1);
+            let mut expected = part["projection_delivery"]["unacknowledged"]["event"].clone();
+            expected["notices"] = serde_json::json!([{"message":"Working", "notice_kind":kind}]);
+            assert_eq!(pending["event"], expected);
+        }
     }
 
     // MP-08 / MP-10 A10-S02: a 170 s relay partition lost the final PART_DONE text
