@@ -7916,6 +7916,28 @@ test("row 2532: the playback grant waits for the asked page when open or navigat
   await load(session);
   assert.equal(playbackCalls().length, 0, "a page the person opens gets no grant");
 
+  // 3b. The older page finishes loading between the answer and the commit: that load belongs to the page being left.
+  sent.length = 0;
+  await navigate();
+  await load(session);
+  assert.equal(playbackCalls().length, 0, "the load of the page being left does not take the grant");
+  await arrive();
+  assert.equal(playbackCalls().length, 1, "the asked page still gets the grant when it commits");
+  await load(session);
+
+  // 3c. The empty page of a new Tab reports its load while the asked page is on its way.
+  sent.length = 0;
+  const late = await host.request({ op: "open", url: "https://video.example.test/late", focused_agent: true, _bring_to_front: true });
+  const lateTarget = host.tabs.get(late.tab_id).target_id, lateSession = asked.session;
+  emit({ method: "Page.frameStartedNavigating", sessionId: lateSession, params: { frameId: host.browser.currentPageFrame(lateTarget).frame.id, url: asked.url, loaderId: asked.loaderId, navigationType: "differentDocument" } });
+  assert.equal(host.browser.currentPageFrame(lateTarget), null, "the asked page is on its way");
+  await load(lateSession);
+  assert.equal(playbackCalls().length, 0, "the load of about:blank does not take the grant");
+  await arrive();
+  assert.equal(playbackCalls().length, 1, "the asked page still gets the grant when it commits");
+  await load(lateSession);
+  await host.request({ op: "show_tab", tab_id: film.tab_id, generation: film.generation });
+
   // 4. No page record at the answer, and no commit seen: the load of the asked page still takes the grant.
   sent.length = 0;
   await navigate();

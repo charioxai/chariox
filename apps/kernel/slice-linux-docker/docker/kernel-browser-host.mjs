@@ -2262,6 +2262,8 @@ export class KernelBrowserHost {
       return;
     }
     if (grant.documentId === null) {
+      // A load while another page is on its way belongs to the page being left.
+      if (!this.browser.currentPageFrame?.(targetId) && (this.browser.pageFramesByTarget?.has(targetId) || this.browser.suspendedPageFrames?.has(targetId))) return;
       const frameUrl = this.browser?.currentPageFrame?.(targetId)?.frame?.url ?? "";
       if (!documentId || frameUrl === "about:blank" || (grant.previousDocumentId && documentId === grant.previousDocumentId)) return;
       grant.documentId = documentId;
