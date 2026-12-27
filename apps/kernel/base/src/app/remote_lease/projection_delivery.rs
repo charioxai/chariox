@@ -84,27 +84,7 @@ impl LeasedProjectionDelivery {
 struct RetainedProjection {
     sequence: u64,
     provider_run_id: String,
-    #[serde(deserialize_with = "read_retained_event")]
     event: RelayPeerEvent,
-}
-
-// A live upgrade can inherit a reply the home has not acknowledged yet.
-// Only the retained copy can contain the previous release's plain notices.
-fn read_retained_event<'de, D: serde::Deserializer<'de>>(
-    reader: D,
-) -> Result<RelayPeerEvent, D::Error> {
-    use serde::{de::Error, Deserialize};
-    use serde_json::Value;
-
-    let mut event = Value::deserialize(reader)?;
-    if let Some(notices) = event.get_mut("notices").and_then(Value::as_array_mut) {
-        for notice in notices {
-            if notice.is_string() {
-                *notice = serde_json::json!({ "message": notice.take() });
-            }
-        }
-    }
-    serde_json::from_value(event).map_err(D::Error::custom)
 }
 
 #[derive(Debug)]
@@ -387,16 +367,21 @@ mod tests {
         malformed["projection_delivery"]["unacknowledged"]["event"]["notices"] =
             serde_json::json!(["Working", 7]);
         assert!(serde_json::from_value::<crate::app::LeaseHandover>(malformed).is_err());
-        for (notice, kind) in [
-            (serde_json::json!("Working"), "status"),
+        for (notice, kinds, kind) in [
+            (serde_json::json!("Working"), None, "status"),
+            (serde_json::json!("Working"), Some("error"), "error"),
             (
                 serde_json::json!({"message":"Working", "notice_kind":"error"}),
+                None,
                 "error",
             ),
         ] {
             let mut input = part.clone();
-            input["projection_delivery"]["unacknowledged"]["event"]["notices"] =
-                serde_json::json!([notice]);
+            let event = &mut input["projection_delivery"]["unacknowledged"]["event"];
+            event["notices"] = serde_json::json!([notice]);
+            if let Some(kind) = kinds {
+                event["notice_kinds"] = serde_json::json!([kind]);
+            }
             let lease: crate::app::LeaseHandover = serde_json::from_value(input).unwrap();
             assert_eq!(
                 lease.backing_agent(),
@@ -411,7 +396,9 @@ mod tests {
             assert_eq!(pending["provider_run_id"], run);
             assert_eq!(pending["sequence"], 1);
             let mut expected = part["projection_delivery"]["unacknowledged"]["event"].clone();
-            expected["notices"] = serde_json::json!([{"message":"Working", "notice_kind":kind}]);
+            // The texts stay as v0.1.2 reads them, so it can also take this copy over again.
+            expected["notices"] = serde_json::json!(["Working"]);
+            expected["notice_kinds"] = serde_json::json!([kind]);
             assert_eq!(pending["event"], expected);
         }
     }
