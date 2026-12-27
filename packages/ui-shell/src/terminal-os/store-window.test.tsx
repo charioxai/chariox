@@ -1248,6 +1248,16 @@ const mailStore = (kernel: FakeKernel, progress: () => Record<string, unknown> |
     const publisher = { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true }
     if (asked.action === "progress") return progressAnswer(progress()) as T
     if (asked.action === "install") return await install(asked.request_id!) as T
+    if (asked.action === "get") {
+      return { Store: { result: {
+        kind: "app", store_url: "https://store.example",
+        app: {
+          app_id: "com.chariox.mail", display_name: "Mail", summary: "Email", description: "Read and triage email.", category: "Communication", version: "1.0.0", publisher,
+          min_kernel_protocol: 1040, required_features: ["node-v8"], runtime_engine: "node", package_bytes: 1_000_000, icon_data_url: svg("#111"),
+          access_summary: ["Isolated App data"], status: status(), ...(status() === "installed" ? { installation_id: "inst-1", installed_version: "1.0.0", generation: "1" } : {}),
+        },
+      } } } as T
+    }
     if (asked.action !== "list") return original<T>(request)
     return { Store: { result: {
       kind: "listed", store_url: "https://store.example", generated_at_ms: 1_800_000_000_000, expires_at_ms: 1_802_592_000_000, publisher,
@@ -2486,4 +2496,40 @@ test("row 2584 (phone): suppressed install failure surfaces standalone when Stor
 
   progressGate.release?.()
   await settle()
+})
+test("Row 2576: a failed install started outside Store while Store is open shows inline plain error on list and detail without extra cards", async t => {
+  const shell = await mount(t)
+  let measured: Record<string, unknown> | null = null
+  mailStore(shell.kernel, () => measured, async () => assert.fail("Store did not start this install"))
+  await openStore(shell)
+  // Baseline read saw no active or ended installs; Store stays open and idle.
+  for (let i = 0; i < 6; i++) await settle()
+  assert.ok(!shell.doc.querySelector("[data-store-action-error]"), "no error before external install fails")
+
+  // Simulate an agent-started install failing fast in Preparing (before approval) with incompatible contract.
+  measured = {
+    app_id: "com.chariox.mail",
+    request_id: "store-agent-r2576-incompat",
+    step: "failed",
+    failure: "app_install_package_incompatible_contract",
+  }
+  const cardErrSel = `${mailCard} [data-store-action-error]`
+  for (let i = 0; i < 80 && !shell.doc.querySelector(cardErrSel); i++) await settle()
+  const cardErr = shell.doc.querySelector(cardErrSel)
+  assert.ok(cardErr !== null, "open Store list shows inline plain error for failed external install")
+  assert.equal(
+    cardErr.textContent,
+    "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version.",
+  )
+  assert.equal(shell.doc.querySelectorAll("[data-passkey-prompt], [data-app-install-failure]").length, 0, "no extra card or notice box")
+
+  // Opening the App's detail view keeps the same inline error on that App.
+  await shell.click(mailCard)
+  for (let i = 0; i < 20 && !shell.doc.querySelector("[data-store-detail='com.chariox.mail']"); i++) await settle()
+  const detailErr = shell.doc.querySelector("[data-store-detail='com.chariox.mail'] [data-store-action-error]")
+  assert.ok(detailErr !== null, "Store detail view also displays the inline plain error for that App")
+  assert.equal(
+    detailErr.textContent,
+    "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version.",
+  )
 })

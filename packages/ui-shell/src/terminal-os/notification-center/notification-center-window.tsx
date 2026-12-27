@@ -5,8 +5,9 @@
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
 import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
-import { navigatorOutline, personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
+import { navigatorOutline, personInboxResource, storeCatalogResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
+import { useOptionalResource } from "../data/use-resource.js"
 
 import { PersonNoticesContext } from "../data/person-notices.js"
 import { answerInboxCard, appOfferTransport, useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
@@ -132,10 +133,22 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     ? <ActionControl key="open-assistant" action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action="open-assistant" onClick={() => { close(); actionsRef.current.openTargetAndMarkRead(entry) }}>Open Assistant</button></ActionControl>
     : <ActionControl key="open-in-room" action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action="open-in-room" onClick={() => { close(); actionsRef.current.openRoom(entry) }}>Open in Room</button></ActionControl>
   const rowMenu = (items: readonly ((close: () => void) => ReactNode)[]) => <MachineRowMenu label="More for this card">{close => items.map(render => render(close))}</MachineRowMenu>
-  const originBadge = <OriginBadge origin={entry.card.origin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={entry.appIcon} showMachine={!grouped} />
+  const installAppId = entry.card.kind === "needs_you"
+    && entry.card.interaction.appInstall
+    && typeof entry.card.interaction.appInstall.review["appId"] === "string"
+    ? entry.card.interaction.appInstall.review["appId"]
+    : null
+  const storeCatalogView = useOptionalResource(storeCatalogResource, installAppId ? entry.kernel.id : null, undefined)
+  const storeMatch = installAppId && storeCatalogView.state === "data"
+    ? storeCatalogView.data.apps.find(candidate => candidate.appId === installAppId) ?? null
+    : null
+  const resolvedOrigin = storeMatch?.displayName && entry.card.origin.kind === "app"
+    ? { ...entry.card.origin, label: storeMatch.displayName, appName: storeMatch.displayName }
+    : entry.card.origin
+  const originBadge = <OriginBadge origin={resolvedOrigin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={storeMatch?.iconDataUrl ?? entry.appIcon} showMachine={!grouped} />
   // Row 2069: the opened notice detail covers/dims the group heading, so it always names its machine.
   const detailOriginBadge = grouped
-    ? <OriginBadge origin={entry.card.origin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={entry.appIcon} showMachine />
+    ? <OriginBadge origin={resolvedOrigin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={storeMatch?.iconDataUrl ?? entry.appIcon} showMachine />
     : originBadge
   if (entry.card.kind === "notice") {
     const { notice } = entry.card
@@ -215,7 +228,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
   ])
   const roomName = grouped ? undefined : (entry.roomTitle ?? undefined)
   const machineName = grouped ? undefined : entry.kernel.name
-  return <InteractionCards roomId={entry.card.roomId} interactions={[interaction]} actions={actions} roomTitle={entry.roomTitle ?? undefined} machineName={entry.kernel.name} held={!entry.answerable} renderCard={ctx => renderCenterInteractionCard(ctx, { origin: originBadge, roomName, machineName, held: !entry.answerable, actions, menu })} />
+  return <InteractionCards roomId={entry.card.roomId} interactions={[interaction]} actions={actions} roomTitle={entry.roomTitle ?? undefined} machineName={entry.kernel.name} held={!entry.answerable} renderCard={ctx => renderCenterInteractionCard(ctx, { origin: originBadge, roomName, machineName, held: !entry.answerable, actions, menu, appDisplayName: storeMatch?.displayName })} />
 })
 
 const noopOutlineSubscribe = () => () => {}

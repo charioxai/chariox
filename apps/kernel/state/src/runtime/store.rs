@@ -2000,6 +2000,294 @@ pub fn store_tool_specs() -> Vec<RuntimeToolSpec> {
     ]
 }
 
+const STORE_INSTALL_PREPARE_WAIT: Duration = Duration::from_secs(15);
+const STORE_INSTALL_PREPARE_POLL: Duration = Duration::from_millis(25);
+
+fn app_install_failure_code(code: &str) -> &'static str {
+    match code {
+        "app_install_node_runtime_unavailable" => "app_install_node_runtime_unavailable",
+        "app_install_node_configured_unusable" => "app_install_node_configured_unusable",
+        "app_wasm_runtime" => "app_wasm_runtime",
+        "app_wasm_containment" => "app_wasm_containment",
+        "app_install_node_package_requires_rebuild" => "app_install_node_package_requires_rebuild",
+        "app_install_package_incompatible_protocol" => "app_install_package_incompatible_protocol",
+        "app_install_package_incompatible_sdk" => "app_install_package_incompatible_sdk",
+        "app_install_package_incompatible_contract" => "app_install_package_incompatible_contract",
+        "app_install_package_unsupported_feature" => "app_install_package_unsupported_feature",
+        "app_aot_incompatible" => "app_aot_incompatible",
+        "app_install_package_import_not_allowed" => "app_install_package_import_not_allowed",
+        "app_install_package_incompatible_resource_policy" => {
+            "app_install_package_incompatible_resource_policy"
+        }
+        "app_install_agents_right_reserved" => "app_install_agents_right_reserved",
+        "app_install_chariox_key_unknown" => "app_install_chariox_key_unknown",
+        "app_install_package_invalid_signature" => "app_install_package_invalid_signature",
+        "app_install_package_invalid_developer_key" => "app_install_package_invalid_developer_key",
+        "app_install_publisher_not_enrolled" => "app_install_publisher_not_enrolled",
+        "app_install_package_untrusted_publisher" => "app_install_package_untrusted_publisher",
+        "app_install_publisher_revoked" | "publisher_revoked" => "app_install_publisher_revoked",
+        "app_register_publisher_conflict" => "app_register_publisher_conflict",
+        "app_register_new_version_required" => "app_register_new_version_required",
+        "app_update_schema_downgrade" => "app_update_schema_downgrade",
+        "app_install_insufficient_storage" => "app_install_insufficient_storage",
+        "app_install_cancelled" => "app_install_cancelled",
+        "app_install_session_unavailable" => "app_install_session_unavailable",
+        "app_install_busy" => "app_install_busy",
+        "app_install_limit" => "app_install_limit",
+        c if c.starts_with("app_update_migration_failed") => "app_update_migration_failed",
+        c if c.starts_with("app_lifecycle_deadline") => "app_lifecycle_deadline",
+        _ => "app_install_failed",
+    }
+}
+
+/// Plain-language failure reason with the next step, matching the Store and approval UI.
+fn app_install_failure_reason(code: &str) -> &'static str {
+    if code.starts_with("app_lifecycle_deadline_") {
+        return "The App took too long to start. Try again when the machine is less busy.";
+    }
+    if code.starts_with("app_update_migration_failed_") {
+        return "The update couldn't convert your saved data. Contact the App publisher before updating.";
+    }
+    match code {
+        "app_install_node_runtime_unavailable" => {
+            "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again."
+        }
+        "app_install_node_configured_unusable" => {
+            "Chariox is set to use a Node.js that is gone from this machine or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox."
+        }
+        "app_wasm_runtime" => {
+            "The App runtime on this machine isn't installed correctly. Reinstall Chariox."
+        }
+        "app_wasm_containment" => {
+            "This machine can't isolate the App safely. Install it on another machine."
+        }
+        "app_install_node_package_requires_rebuild" => {
+            "This App was built for an older runtime. Ask the publisher for a newer version."
+        }
+        "app_install_package_incompatible_protocol"
+        | "app_install_package_incompatible_sdk"
+        | "app_install_package_incompatible_contract"
+        | "app_install_package_unsupported_feature"
+        | "app_aot_incompatible" => {
+            "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version."
+        }
+        "app_install_package_import_not_allowed"
+        | "app_install_package_incompatible_resource_policy" => {
+            "This App needs features this machine doesn't allow. Ask the publisher for a compatible version."
+        }
+        "app_install_agents_right_reserved" => {
+            "Only Apps from Chariox can send messages to your agents. Ask the publisher for a version without this."
+        }
+        "app_install_chariox_key_unknown" => {
+            "This copy of the App doesn't carry Chariox's current signature. Update Chariox, then install the App again from the Store."
+        }
+        "app_install_package_invalid_signature" | "app_install_package_invalid_developer_key" => {
+            "Chariox couldn't verify the App's signature. Ask the publisher for a signed copy."
+        }
+        "app_install_publisher_not_enrolled" | "app_install_package_untrusted_publisher" => {
+            "This machine doesn't trust the App's publisher. Ask the machine owner to verify the publisher."
+        }
+        "app_install_publisher_revoked" | "publisher_revoked" => {
+            "This publisher is no longer trusted. Choose an App from a trusted publisher."
+        }
+        "app_register_publisher_conflict" => {
+            "This update is from a different publisher. Get the update from the original publisher."
+        }
+        "app_register_new_version_required" => {
+            "This version has already been published with different contents. Ask the publisher for a newer version."
+        }
+        "app_update_schema_downgrade" => {
+            "This App version is too old for your saved data. Choose a newer version."
+        }
+        "app_update_migration_failed" => {
+            "The update couldn't convert your saved data. Contact the App publisher before updating."
+        }
+        "app_install_upload_digest_mismatch"
+        | "app_install_release_archive_mismatch"
+        | "app_install_package_integrity_mismatch"
+        | "app_aot_integrity" => {
+            "The App files don't match the published package. Get a new copy from the publisher."
+        }
+        "app_install_package_archive_limit"
+        | "app_install_release_limit"
+        | "app_aot_limit" => {
+            "This App exceeds the machine's installation limits. Ask the publisher for a smaller package."
+        }
+        "app_install_package_invalid_manifest"
+        | "app_install_package_invalid_schema"
+        | "app_install_package_invalid_arguments"
+        | "app_install_package_invalid_archive"
+        | "app_install_package_invalid_path"
+        | "app_install_package_duplicate_path"
+        | "app_install_package_invalid_component"
+        | "app_install_package_missing_entry"
+        | "app_install_package_unexpected_entry"
+        | "app_install_release_unsafe"
+        | "app_aot_compile" => {
+            "The App package is invalid. Ask the publisher for a corrected copy."
+        }
+        "app_install_insufficient_storage" => {
+            "There isn't enough disk space for this App. Free up space on this machine."
+        }
+        "app_install_package_io"
+        | "app_view_handoff_storage_unavailable"
+        | "app_install_storage"
+        | "app_lifecycle_storage"
+        | "app_aot_store" => {
+            "Chariox couldn't access the App files. Check disk space and file permissions on this machine."
+        }
+        "app_install_upload_aborted"
+        | "app_install_upload_incomplete"
+        | "app_install_upload_missing_or_expired" => {
+            "The App upload didn't finish or has expired. Try installing the App again."
+        }
+        "app_dev_unlock_kernel_vault" => {
+            "The Vault is locked. Unlock it on this machine to install the App."
+        }
+        "app_lifecycle_live_limit" => {
+            "This machine is running as many Apps as it can. Stop an unused App to make room."
+        }
+        "app_install_limit" => {
+            "An installation limit was reached. Finish any pending installs, then try again."
+        }
+        "app_install_busy"
+        | "app_lifecycle_busy"
+        | "app_aot_busy"
+        | "app_lifecycle_restart_deferred" => {
+            "This machine is busy. Wait a moment and try again."
+        }
+        "app_lifecycle_deadline" | "app_lifecycle_registration_deadline" => {
+            "The App took too long to start. Try again when the machine is less busy."
+        }
+        "app_view_handoff_timeout" | "app_view_handoff_conflict" => {
+            "Chariox couldn't switch to the new version. Save your work and close the App before updating."
+        }
+        "app_install_commit_unknown" => {
+            "Chariox couldn't confirm the installation. Check your installed Apps before installing again."
+        }
+        "app_install_session_unavailable" => {
+            "The Room that requested the installation is unavailable. Start the installation from an active Room."
+        }
+        "app_install_cancelled"
+        | "app_install_stopped"
+        | "app_install_approval_expired"
+        | "app_install_cancelled_or_expired"
+        | "app_lifecycle_registration_cancelled"
+        | "app_lifecycle_stopped" => {
+            "The installation was cancelled or expired. Start a new installation if you still want the App."
+        }
+        "app_install_stale"
+        | "app_install_authority_changed"
+        | "app_lifecycle_authority"
+        | "app_install_conflict" => {
+            "The installation changed while it was being prepared. Check the current version before installing again."
+        }
+        "store_install_conflict" => {
+            "An install is already in progress. Wait a moment and try again."
+        }
+        "store_publisher_untrusted" => {
+            "This machine doesn't have a trusted publisher pin for this Store. Restore its built-in publisher pin, then try again."
+        }
+        "store_digest_mismatch"
+        | "store_catalog_invalid"
+        | "store_catalog_expired"
+        | "store_catalog_untrusted"
+        | "store_signature_invalid" => {
+            "The Store couldn't be verified right now. Try again later."
+        }
+        "store_download_timeout" => {
+            "The App download stalled. Check your connection and try again."
+        }
+        "store_unavailable" => {
+            "The Store isn't reachable right now. Try again in a moment."
+        }
+        "storage_unavailable" => {
+            "This machine couldn't save the App. Try again in a moment."
+        }
+        _ => "The App couldn't be installed right now. Check the App version and this machine, then try again.",
+    }
+}
+
+fn plain_store_install_error(err: DaemonError) -> DaemonError {
+    match err {
+        DaemonError::LocalTransport { operation, message }
+            if matches!(
+                operation,
+                "store_install_conflict"
+                    | "store_publisher_untrusted"
+                    | "store_digest_mismatch"
+                    | "store_catalog_invalid"
+                    | "store_catalog_expired"
+                    | "store_catalog_untrusted"
+                    | "store_signature_invalid"
+                    | "store_download_timeout"
+                    | "store_unavailable"
+                    | "store_install_failed"
+                    | "store_upload_failed"
+                    | "publisher_revoked"
+                    | "storage_unavailable"
+            ) || operation.starts_with("app_") =>
+        {
+            let _ = message;
+            store_error(operation, app_install_failure_reason(operation))
+        }
+        other => other,
+    }
+}
+
+/// Wait for package verification (`Preparing`) to settle so `chariox.store.install` reports
+/// pre-approval failures (such as an incompatible contract) directly to the agent in plain words
+/// instead of returning `ok: true` with `phase: "preparing"` when no approval card will appear.
+async fn await_store_install_preparation(
+    runtime: &KernelRuntimeState,
+    owner: &str,
+    mut operation: crate::local::AppInstallOperationSummary,
+) -> Result<crate::local::AppInstallOperationSummary, DaemonError> {
+    let deadline = Instant::now() + STORE_INSTALL_PREPARE_WAIT;
+    while (operation.phase == crate::local::AppInstallOperationPhase::Preparing
+        || (operation.phase == crate::local::AppInstallOperationPhase::AwaitingApproval
+            && operation.interaction_id.is_none()))
+        && Instant::now() < deadline
+    {
+        runtime.app_control().installs().pump(runtime).await;
+        let status_req = LocalDaemonRequest::GetAppInstallOperation(AppInstallOperationRequest {
+            request_id: operation.request_id.clone(),
+        });
+        let mut status_cmd =
+            KernelCommand::from_local_request("store-install-status", None, None, &status_req);
+        status_cmd.caller.user_id = Some(owner.to_owned());
+        if let Some(LocalDaemonResponse::AppInstallOperationStatus { operation: next }) = runtime
+            .app_control()
+            .installs()
+            .execute(runtime, &status_cmd, &status_req)
+            .await
+        {
+            operation = next;
+            if operation.phase != crate::local::AppInstallOperationPhase::Preparing
+                && !(operation.phase == crate::local::AppInstallOperationPhase::AwaitingApproval
+                    && operation.interaction_id.is_none())
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(STORE_INSTALL_PREPARE_POLL).await;
+    }
+    match operation.phase {
+        crate::local::AppInstallOperationPhase::Failed => {
+            let code = operation.failure.as_deref().unwrap_or("app_install_failed");
+            Err(store_error(
+                app_install_failure_code(code),
+                app_install_failure_reason(code),
+            ))
+        }
+        crate::local::AppInstallOperationPhase::Cancelled => Err(store_error(
+            "app_install_cancelled",
+            app_install_failure_reason("app_install_cancelled"),
+        )),
+        _ => Ok(operation),
+    }
+}
+
 pub async fn dispatch_store_tool(
     runtime: &KernelRuntimeState,
     auth_token: &str,
@@ -2104,7 +2392,7 @@ pub async fn dispatch_store_tool(
                 None,
                 &req,
             );
-            cmd.caller.user_id = Some(owner);
+            cmd.caller.user_id = Some(owner.clone());
             let config = runtime.config_snapshot().await;
             let response = execute_with_consent(
                 &config,
@@ -2116,7 +2404,22 @@ pub async fn dispatch_store_tool(
                 },
                 owner_turn_consent,
             )
-            .await?;
+            .await
+            .map_err(plain_store_install_error)?;
+            let response = match response {
+                LocalDaemonResponse::Store {
+                    result: StoreResponse::InstallStarted { operation },
+                } => {
+                    let settled =
+                        await_store_install_preparation(runtime, &owner, *operation).await?;
+                    LocalDaemonResponse::Store {
+                        result: StoreResponse::InstallStarted {
+                            operation: Box::new(settled),
+                        },
+                    }
+                }
+                other => other,
+            };
             Ok(RuntimeToolResult {
                 ok: true,
                 payload: serde_json::to_value(response).unwrap_or_default(),
@@ -4383,5 +4686,333 @@ pub mod tests {
             invalid_err.to_string().contains("InvalidRequest"),
             "unexpected invalid error: {invalid_err}"
         );
+    }
+
+    fn spawn_signed_store_server_with_package(
+        app_id: &str,
+        signing: &SigningKey,
+        package_bytes: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let now_ms = crate::session::unix_epoch_ms();
+        let pkg_sha = format!("{:x}", Sha256::digest(&package_bytes));
+        let pkg_path = format!("/v1/packages/{app_id}/1.0.0/{pkg_sha}.chariox-app");
+        let payload = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 3_600_000,
+            "publisher": { "id": "com.example", "name": "Developer", "key_id": "state-key" },
+            "apps": [{
+                "app_id": app_id,
+                "display_name": "Sheets",
+                "summary": "Test app",
+                "description": "Test app",
+                "category": "Productivity",
+                "version": "1.0.0",
+                "publisher": { "id": "com.example", "name": "Developer", "key_id": "state-key" },
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "node",
+                "package_url": pkg_path,
+                "package_sha256": format!("sha256:{pkg_sha}"),
+                "package_bytes": package_bytes.len()
+            }]
+        });
+        let catalog_bytes = serde_json::to_vec(&payload).unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let pkg_req = format!("GET {pkg_path} ");
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    break;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                if request_line.starts_with("GET /v1/catalog.json ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&catalog_bytes);
+                } else if request_line.starts_with("GET /v1/catalog.sig ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig_text.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(sig_text.as_bytes());
+                } else if request_line.starts_with(&pkg_req) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        package_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&package_bytes);
+                    break;
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn build_store_tool_test_runtime(
+        config: &DaemonConfig,
+        session: crate::session::RuntimeSession,
+        run: crate::provider::RuntimeProviderRun,
+    ) -> KernelRuntimeState {
+        let app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
+        app.sessions_mut().restore_session(session);
+        app.providers_mut().insert_run_for_test(run);
+        let cfg_store = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        KernelRuntimeState::new_with_owned_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            cfg_store,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        )
+    }
+
+    #[tokio::test]
+    async fn row_2576_store_install_tool_reports_pre_approval_failure_in_plain_words() {
+        let tmp = crate::test_support::TestTempDir::new("chariox-r2576-store-fail");
+        let signing = SigningKey::from_bytes(&[71; 32]);
+        let mut manifest: chariox_app_package::Manifest =
+            serde_json::from_value(serde_json::json!({
+                "schema": "chariox.app.v1",
+                "appId": "com.example.state",
+                "version": "1.0.0",
+                "publisher": { "id": "com.example", "keyId": "state-key", "name": "Developer" },
+                "sdkVersion": chariox_app_package::SUPPORTED_SDK_VERSION,
+                "appContractVersion": 1,
+                "minKernelProtocol": u32::MAX,
+                "resourcePolicy": "chariox.app.resources.v1",
+                "runtime": { "engine": "node", "entry": "runtime/main.js" },
+                "ui": { "entry": "ui/index.html" },
+                "capabilities": {}
+            }))
+            .unwrap();
+        manifest.min_kernel_protocol = u32::MAX;
+        let files = std::collections::BTreeMap::from([
+            (
+                "runtime/main.js".into(),
+                b"export default () => {};".to_vec(),
+            ),
+            (
+                "ui/index.html".into(),
+                b"<!doctype html><title>App</title>".to_vec(),
+            ),
+        ]);
+        let bad_pkg = chariox_app_package::pack(
+            &manifest,
+            &files,
+            &signing,
+            &chariox_app_package::Limits::default(),
+        )
+        .unwrap();
+
+        let (url, handle) =
+            spawn_signed_store_server_with_package("com.example.state", &signing, bad_pkg);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+
+        let mut config = DaemonConfig::for_tests().with_session_history_root(tmp.path().join("h"));
+        config.user_config.state.path =
+            Some(tmp.path().join("kernel.sqlite").display().to_string());
+        config.user_config.history.operational.path =
+            Some(tmp.path().join("operational.sqlite").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(tmp.path().join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path = Some(
+            tmp.path()
+                .join("artifact-index.sqlite")
+                .display()
+                .to_string(),
+        );
+        config.user_config.store.url = Some(url);
+        config.user_config.store.publisher_id = Some("com.example".into());
+        config.user_config.store.key_id = Some("state-key".into());
+        config.user_config.store.public_key_base64 = Some(pub_b64);
+
+        let mut session = crate::session::RuntimeSession::new(
+            "r2576-session",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace",
+            "worktree",
+            "machine",
+            "kernel",
+        );
+        session.add_member("alice", None, crate::session::CollaborationLevel::Full);
+        let session_id = session.id().to_owned();
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "run-r2576",
+            session_id,
+            Some("agent-r2576".into()),
+            "opencode".to_string(),
+        );
+        run.set_runtime_mcp_auth_token(Some("tok-r2576".into()));
+        let runtime = build_store_tool_test_runtime(&config, session, run);
+
+        let err = dispatch_store_tool(
+            &runtime,
+            "tok-r2576",
+            "chariox.store.install",
+            serde_json::json!({
+                "app_id": "com.example.state",
+                "request_id": "store-r2576-incompat"
+            }),
+        )
+        .await
+        .expect_err("incompatible package must fail chariox.store.install instead of returning ok/preparing");
+        let msg = crate::error::runtime_tool::message(&err);
+        assert_eq!(
+            msg,
+            "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version."
+        );
+
+        let (_, owner) = runtime
+            .store_tool_caller("tok-r2576")
+            .expect("store tool caller resolves owner");
+        let progress = runtime
+            .app_control()
+            .store_installs()
+            .read(runtime.durable_state_store(), &owner);
+        let failed = progress
+            .iter()
+            .find(|p| p.request_id == "store-r2576-incompat")
+            .expect("failed install remains readable in Store progress");
+        assert_eq!(failed.step, crate::local::StoreInstallStep::Failed);
+        assert_eq!(
+            failed.failure.as_deref(),
+            Some("app_install_package_incompatible_protocol")
+        );
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn row_2576_store_install_tool_waits_for_awaiting_approval_on_valid_package() {
+        let tmp = crate::test_support::TestTempDir::new("chariox-r2576-store-ok");
+        let signing = SigningKey::from_bytes(&[71; 32]);
+        let (valid_pkg, _) = crate::durable_state::app_state::fixture_event_package();
+
+        let (url, handle) =
+            spawn_signed_store_server_with_package("com.example.state", &signing, valid_pkg);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+
+        let mut config = DaemonConfig::for_tests().with_session_history_root(tmp.path().join("h"));
+        config.user_config.state.path =
+            Some(tmp.path().join("kernel.sqlite").display().to_string());
+        config.user_config.history.operational.path =
+            Some(tmp.path().join("operational.sqlite").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(tmp.path().join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path = Some(
+            tmp.path()
+                .join("artifact-index.sqlite")
+                .display()
+                .to_string(),
+        );
+        config.user_config.store.url = Some(url);
+        config.user_config.store.publisher_id = Some("com.example".into());
+        config.user_config.store.key_id = Some("state-key".into());
+        config.user_config.store.public_key_base64 = Some(pub_b64);
+
+        let mut session = crate::session::RuntimeSession::new(
+            "r2576-session-ok",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace",
+            "worktree",
+            "machine",
+            "kernel",
+        );
+        session.add_member("alice", None, crate::session::CollaborationLevel::Full);
+        let session_id = session.id().to_owned();
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "run-r2576-ok",
+            session_id,
+            Some("agent-r2576-ok".into()),
+            "opencode".to_string(),
+        );
+        run.set_runtime_mcp_auth_token(Some("tok-r2576-ok".into()));
+        let runtime = build_store_tool_test_runtime(&config, session, run);
+
+        let res = dispatch_store_tool(
+            &runtime,
+            "tok-r2576-ok",
+            "chariox.store.install",
+            serde_json::json!({
+                "app_id": "com.example.state",
+                "request_id": "store-r2576-valid"
+            }),
+        )
+        .await
+        .expect("valid package reaches awaiting_approval");
+        assert!(res.ok);
+        let op = &res.payload["Store"]["result"]["operation"];
+        assert_eq!(op["phase"], "awaiting_approval");
+        assert!(
+            op["interaction_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "approval interaction must already exist when chariox.store.install returns: {op}"
+        );
+        let _ = handle.join();
     }
 }
