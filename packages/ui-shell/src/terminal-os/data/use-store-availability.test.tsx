@@ -86,3 +86,80 @@ test("row 1567: Store icon stays visible on reload before listStoreApps settles 
   await settle()
   assert.equal(latest.length, 0, "authoritative unconfigured store hides Store")
 })
+
+test("row 2621: four connected machines stay quiet with no 60s poll clock and update immediately when a machine's Store setting changes", async t => {
+  const storage = memoryStorage()
+  const machines = [machine("m1"), machine("m2"), machine("m3"), machine("m4")]
+  const storeEnabled: Record<string, boolean> = { m1: true, m2: true, m3: true, m4: true }
+  const requestsByMachine: Record<string, number> = { m1: 0, m2: 0, m3: 0, m4: 0 }
+  const settingListeners = new Map<KernelId, Set<() => void>>()
+  const refreshFlags: boolean[] = []
+
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  const scheduledLongTimers: number[] = []
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+    if (typeof delay === "number" && delay >= 10_000) scheduledLongTimers.push(delay)
+    return realSetTimeout(fn, delay, ...args)
+  }) as typeof setTimeout
+  globalThis.clearTimeout = ((handle: ReturnType<typeof setTimeout>) => realClearTimeout(handle)) as typeof clearTimeout
+  t.after(() => {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+  })
+
+  const navigator = {
+    onMissedEvents: () => () => {},
+    onStoreSettingChanged: (kernelId: KernelId, listener: () => void) => {
+      const set = settingListeners.get(kernelId) ?? new Set()
+      set.add(listener)
+      settingListeners.set(kernelId, set)
+      return () => { set.delete(listener) }
+    },
+    requestKernel: async (kernelId: KernelId, req: { readonly Store?: { readonly refresh?: boolean } }) => {
+      requestsByMachine[kernelId] = (requestsByMachine[kernelId] ?? 0) + 1
+      refreshFlags.push(Boolean(req?.Store?.refresh))
+      if (!storeEnabled[kernelId]) {
+        return { Store: { result: { kind: "not_configured", message: "No Store is set up on this machine." } } }
+      }
+      return { Store: { result: { kind: "listed", store_url: "https://store.example", apps: [] } } }
+    },
+  } as never
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let latest: readonly OutlineKernel[] = []
+  function Harness() {
+    latest = useReachableStores(navigator, machines, storage, "user-2621")
+    return <span data-store-count={String(latest.length)} />
+  }
+
+  await act(async () => { root.render(<Harness />) })
+  await settle()
+  assert.deepEqual(requestsByMachine, { m1: 1, m2: 1, m3: 1, m4: 1 }, "initial open asks each connected machine exactly once")
+  assert.equal(latest.length, 4, "all four machines show Store")
+  assert.ok(refreshFlags.every(flag => !flag), "background availability check never forces a cache-bypass refresh")
+  assert.equal(scheduledLongTimers.length, 0, "no periodic polling clock is scheduled over an idle 30-minute stay")
+
+  // Switching m2's Store setting off notifies the page and hides m2's Store immediately.
+  storeEnabled.m2 = false
+  await act(async () => {
+    for (const listener of [...settingListeners.get("m2" as KernelId) ?? []]) listener()
+  })
+  await settle()
+  assert.equal(requestsByMachine.m2, 2, "Store setting change re-checks only the changed machine")
+  assert.equal(requestsByMachine.m1, 1, "unchanged machines are not re-asked")
+  assert.equal(latest.length, 3, "turning m2 Store off hides it immediately")
+
+  // Switching m2's Store setting back on shows it again immediately.
+  storeEnabled.m2 = true
+  await act(async () => {
+    for (const listener of [...settingListeners.get("m2" as KernelId) ?? []]) listener()
+  })
+  await settle()
+  assert.equal(requestsByMachine.m2, 3, "turning m2 Store back on triggers one re-check")
+  assert.equal(latest.length, 4, "m2 Store reappears immediately")
+})

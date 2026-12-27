@@ -174,13 +174,14 @@ export const storeAppDetailDecoder: ResourceDecoder<StoreAppDetail> = {
 
 export async function listStoreApps(
   request: KernelRequester,
-  options: { readonly query?: string; readonly category?: string } = {},
+  options: { readonly query?: string; readonly category?: string; readonly refresh?: boolean } = {},
 ): Promise<StoreCatalogListing> {
   const response = await request({
     Store: {
       action: "list",
       ...(options.query ? { query: options.query } : {}),
       ...(options.category ? { category: options.category } : {}),
+      ...(options.refresh ? { refresh: true } : {}),
     },
   })
   const store = isRecord(response) && isRecord(response.Store) ? response.Store : null

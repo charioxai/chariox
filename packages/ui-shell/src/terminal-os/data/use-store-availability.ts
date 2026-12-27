@@ -3,7 +3,6 @@
 import { createContext, useEffect, useRef, useState } from "react"
 import type { ClientStorage, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { reportUiError } from "../ui-error.js"
-import { pollWhileVisible } from "../visible-poll.js"
 import { askAgainWhenMissed } from "./ask-again-when-missed.js"
 
 const EMPTY_STORES: readonly OutlineKernel[] = []
@@ -45,8 +44,10 @@ function readRememberedStores(storage: ClientStorage | undefined, principal: str
 // The machine checks signatures, expiry and its own registry settings. Remember the last
 // authoritative result per machine so reloads keep the Store icon in place on frame 1 and
 // transient reconnects or RPC errors never shift Home icons mid-stay (Row 1567).
+// Ask when the page opens, when a machine connects or recovers from missed events, and
+// when its Store setting changes — never on a repeating clock (Row 2621).
 export function useReachableStores(
-  navigator: Pick<Navigator, "requestKernel" | "onMissedEvents">,
+  navigator: Pick<Navigator, "requestKernel" | "onMissedEvents"> & Partial<Pick<Navigator, "onStoreSettingChanged">>,
   machines: readonly OutlineKernel[],
   storage?: ClientStorage,
   principal?: string | null,
@@ -104,10 +105,13 @@ export function useReachableStores(
         // Transient timeout or busy machine does not prove the Store is unconfigured;
         // keep the last authoritative availability so Home icons never shift mid-stay.
         if (!closed) reportUiError("store.availability", error)
-        // The failure goes on, so that the unlock of the device's screen asks again at once and not only after the next minute.
+        // The failure goes on, so that a reconnect or unlock asks again at once.
         throw error
       }
-    }, run => pollWhileVisible(run, { intervalMs: 60_000 })))
+    }, run => {
+      void run().catch(() => {})
+      return navigator.onStoreSettingChanged?.(id, () => { void run().catch(() => {}) }) ?? (() => {})
+    }))
     return () => { closed = true; for (const stop of stops) stop() }
   }, [navigator, connected, known, storage, principal])
   const storesRef = useRef<readonly OutlineKernel[]>(EMPTY_STORES)

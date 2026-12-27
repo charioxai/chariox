@@ -11,6 +11,10 @@ pub enum StoreRequest {
         query: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         category: Option<String>,
+        /// Bypass the kernel's catalog cache TTL and revalidate with the Store (used when
+        /// opening or refreshing the Store window; background availability checks reuse the cache).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refresh: bool,
     },
     /// Fetch verified details and install state for one Store App on this kernel.
     Get { app_id: String },

@@ -1400,3 +1400,97 @@ async fn row1625_machine_rename_pushes_relay_status_and_remote_machines_without_
 
     loop_task.abort();
 }
+
+#[cfg(feature = "test-group-surface")]
+#[cfg(test)]
+#[tokio::test]
+async fn row_2621_store_setting_change_pushes_relay_status_immediately() {
+    crate::test_support::isolated_env_test!();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.store.url = None;
+    let app = Arc::new(tokio::sync::Mutex::new(
+        crate::app::DaemonApp::bootstrap(config).unwrap(),
+    ));
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::clone(&app),
+        4,
+    ));
+    let runtime = Arc::new(KernelTransportRuntime::default());
+    let (priority_tx, _priority_rx) = mpsc::channel(64);
+    let (event_tx, mut outgoing_rx) = mpsc::channel(64);
+    let outgoing_tx = KernelOutgoingSender::new(priority_tx, event_tx);
+    let (close_tx, _close_rx) = mpsc::unbounded_channel();
+    let close_requested = Arc::new(AtomicBool::new(false));
+    let loop_task = tokio::spawn(run_room_list_subscription_loop(
+        Duration::from_secs(60),
+        Arc::clone(&router),
+        Arc::clone(&runtime),
+        outgoing_tx,
+        close_tx,
+        close_requested,
+        crate::local::KernelConnectionClass::Terminal,
+    ));
+
+    // Wait for initial RelayStatusChanged with store_setting = None.
+    let initial = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = outgoing_rx.recv().await {
+            if let KernelOutgoingFrame::Event { event, .. } = frame {
+                if let KernelEvent::RelayStatusChanged { status } = *event {
+                    return status;
+                }
+            }
+        }
+        panic!("subscription closed before initial RelayStatusChanged");
+    })
+    .await
+    .expect("initial RelayStatusChanged should arrive");
+    assert_eq!(initial.store_setting, None);
+
+    // Turning Store on updates config_projection -> must push RelayStatusChanged within 2s.
+    let config_projection = app.lock().await.config_projection_store();
+    let mut next_cfg = config_projection.snapshot();
+    next_cfg.user_config.store.url = Some("https://store-2621.example.test".into());
+    config_projection.update(next_cfg);
+
+    let enabled = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = outgoing_rx.recv().await {
+            if let KernelOutgoingFrame::Event { event, .. } = frame {
+                if let KernelEvent::RelayStatusChanged { status } = *event {
+                    if status.store_setting.as_deref() == Some("https://store-2621.example.test") {
+                        return status;
+                    }
+                }
+            }
+        }
+        panic!("subscription closed before store enabled RelayStatusChanged");
+    })
+    .await
+    .expect("enabling Store must push RelayStatusChanged immediately without heartbeat");
+    assert_eq!(
+        enabled.store_setting.as_deref(),
+        Some("https://store-2621.example.test")
+    );
+
+    // Turning Store off again pushes store_setting = None immediately.
+    let mut off_cfg = config_projection.snapshot();
+    off_cfg.user_config.store.url = None;
+    config_projection.update(off_cfg);
+
+    let disabled = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = outgoing_rx.recv().await {
+            if let KernelOutgoingFrame::Event { event, .. } = frame {
+                if let KernelEvent::RelayStatusChanged { status } = *event {
+                    if status.store_setting.is_none() {
+                        return status;
+                    }
+                }
+            }
+        }
+        panic!("subscription closed before store disabled RelayStatusChanged");
+    })
+    .await
+    .expect("disabling Store must push RelayStatusChanged immediately without heartbeat");
+    assert_eq!(disabled.store_setting, None);
+
+    loop_task.abort();
+}
