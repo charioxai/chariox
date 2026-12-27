@@ -367,6 +367,9 @@ test("forgetting a kernel refreshes watched pending removals immediately without
     const view = data.view(pendingKernelRemovalsResource, null, undefined)
     assert.equal(view.state, "data")
     assert.deepEqual(view.data.map(each => each.kernelName), ["ns3042610-2"])
+    stopWatching()
+    const listedWithoutWatcher = await navigator.listPendingKernelRemovals!()
+    assert.deepEqual(listedWithoutWatcher.map(each => each.kernelName), ["ns3042610-2"])
   } finally {
     stopWatching()
     await navigator.close()

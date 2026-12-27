@@ -4,12 +4,13 @@
 // carries out the calls agents send it (UI plan part C, C0). A pop-out is part of its opener's screen and registers nothing.
 // The shell loads it as its own chunk at mount (ui-surface-chunk.tsx), not in its first paint.
 import { createElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from "react"
-import type { KernelId, Navigator, OutlineKernel, Store } from "@chariox/terminal-domain"
+import { pendingKernelRemovalsResource, type KernelId, type Navigator, type OutlineKernel, type Store } from "@chariox/terminal-domain"
 import { activeDesk, activeTabForFrame, type ShellState } from "@chariox/terminal-os-model"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
 import { createUiSurfaceHub, type UiSurfaceMismatch } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
 import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 
+import { useOptionalDataStore } from "./data-context.js"
 import { reportBackgroundReadError } from "../ui-error.js"
 import { Toast } from "../toast.js"
 import { sendMachineCommand } from "../machines/machine-commands.js"
@@ -41,7 +42,7 @@ const noLinkSnapshot = () => emptyLinkCarriers
 
 export type ShellUiSnapshot = Omit<ShellUiStateInput, "identity" | "focusedAtMs" | "viewport" | "panel"> & { readonly panel: Omit<ShellUiStateInput["panel"], "shows"> }
 
-export type ShellUiBaseContext = Omit<ShellUiContext, "reload" | "rebindShortcut" | "carry" | "origin" | "agentSetting" | "workflowCommand" | "machineCommand" | "settingsCommand" | "filesEnv" | "browserCommand" | "browserRegionCommand" | "root"> & {
+export type ShellUiBaseContext = Omit<ShellUiContext, "reload" | "rebindShortcut" | "carry" | "origin" | "agentSetting" | "workflowCommand" | "machineCommand" | "settingsCommand" | "filesEnv" | "browserCommand" | "browserRegionCommand" | "readPendingKernelRemovals" | "root"> & {
   readonly rebindRef?: { readonly current: ShellUiContext["rebindShortcut"] | null }
   readonly carryRef?: { readonly current: CarryControls | null }
 }
@@ -120,6 +121,7 @@ export interface UiSurfaceProps {
 /** Draws nothing unless a kernel refused this page's version, in which case it offers a Reload toast. */
 export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows, onReloadPage }: UiSurfaceProps): ReactElement | null {
   const view = host.ownerDocument.defaultView!
+  const data = useOptionalDataStore()
   const latest = useRef<ShellUiContext | null>(null)
   // The Room notice shows only when no other notice does, as ShellToasts draws them.
   const roomNotice = useStore(navigator.roomNotice)
@@ -135,6 +137,10 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
       workflowCommand: (command, windowId) => sendWorkflowCommand(workflowScope(host.ownerDocument, context.state, windowId), command),
       machineCommand: command => sendMachineCommand(host, command),
       settingsCommand: (selector, command) => sendSettingsCommand(host.ownerDocument, selector, command),
+      readPendingKernelRemovals: () => {
+        const current = data?.view(pendingKernelRemovalsResource, null, undefined)
+        return current?.state === "data" ? current.data : null
+      },
     } : null
   })
   const latestSurfaceOpened = useRef(onSurfaceOpened)

@@ -185,6 +185,7 @@ export interface Navigator {
   readonly canForgetKernels?: boolean
   forgetKernel(kernelId: KernelId): Promise<KernelChangeResult>
   watchKernelRemovals?(): () => void
+  listPendingKernelRemovals?(): Promise<readonly PendingKernelRemoval[]>
   undoKernelRemoval?(removal: PendingKernelRemoval): Promise<void>
   /** Registers a cleanup hook run when `close()` tears down this navigator (used by lazy extensions). */
   onClose?(listener: () => void | Promise<void>): () => void
@@ -1286,6 +1287,16 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
         kernelRemovalWatchers++
         void syncKernelRemovals()
         return () => { kernelRemovalWatchers-- }
+      },
+      async listPendingKernelRemovals() {
+        if (closed || signedOut || !deps.directory.listPendingRemovals) return []
+        const owner = ownerEpoch
+        const read = ++kernelRemovalRead
+        const pending = await deps.directory.listPendingRemovals()
+        if (!closed && !signedOut && owner === ownerEpoch && read === kernelRemovalRead && data) {
+          data.put(pendingKernelRemovalsResource, null, undefined, pending)
+        }
+        return pending
       },
       async undoKernelRemoval(removal: PendingKernelRemoval) {
         await deps.directory.undoRemoval!(removal)
