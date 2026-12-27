@@ -97,7 +97,14 @@ impl KernelRuntimeOwnedState {
         // keeps that stop as recorded, a handover a pending move will finish included.
         if let Some(task) = self
             .remote_prompt_task(room, agent, prompt)?
-            .filter(|task| !task.cancelled_on_purpose())
+            .filter(|task| {
+                !task.cancelled_on_purpose()
+                    && !task.goal.as_ref().is_some_and(|g| g.paused)
+                    && !task
+                        .pending_prompt_id
+                        .as_deref()
+                        .is_some_and(|next| next != prompt)
+            })
         {
             let initiator = task.recorded_cancel_initiator();
             self.durable_state_store

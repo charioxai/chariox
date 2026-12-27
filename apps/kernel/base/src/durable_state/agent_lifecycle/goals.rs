@@ -310,6 +310,31 @@ pub fn follow_up_prompt_ids(task: &str) -> ([String; 2], String) {
         format!("{CORRECTION_PROMPT_PREFIX}{task}"),
     )
 }
+/// Extracts the owning `task_id` from a goal continuation, owner-resume, or completion-check
+/// prompt id (`goal-continue-<task>-<seq>`, `task-resume-<task>-<rev>`, `goal-check-<task>-<rev>-<count>`).
+pub fn task_id_from_follow_up_prompt(prompt: &str) -> Option<&str> {
+    if let Some(rest) = prompt
+        .strip_prefix(GOAL_CONTINUE_PROMPT_PREFIX)
+        .or_else(|| prompt.strip_prefix(OWNER_RESUME_PROMPT_PREFIX))
+    {
+        let (task_id, suffix) = rest.rsplit_once('-')?;
+        return (!task_id.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(task_id);
+    }
+    if let Some(rest) = prompt.strip_prefix(COMPLETION_CHECK_PROMPT_PREFIX) {
+        let (rest, count) = rest.rsplit_once('-')?;
+        let (task_id, rev) = rest.rsplit_once('-')?;
+        return (!task_id.is_empty()
+            && !rev.is_empty()
+            && !count.is_empty()
+            && rev.bytes().all(|b| b.is_ascii_digit())
+            && count.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(task_id);
+    }
+    None
+}
 const CATALOG_CONTINUATION_PROMPT_PREFIX: &str = "task-catalog:";
 /// The turn that resumes a request after a tool-catalog reload replays the
 /// person's own text; the person already sees it as the loader turn's prompt.
@@ -494,9 +519,14 @@ pub fn retry_continuation(
     now: u64,
 ) -> Result<Outcome, DaemonError> {
     let mut t = load(tx, &task)?;
+    let superseded = t
+        .pending_prompt_id
+        .as_deref()
+        .is_some_and(|next| next != prompt);
     let matches_turn =
         t.prompt_id == prompt || t.pending_prompt_id.as_deref() == Some(prompt.as_str());
     if !matches_turn
+        || superseded
         || t.state != ExecutionState::Working
         || t.goal.as_ref().is_none_or(|g| g.paused)
     {

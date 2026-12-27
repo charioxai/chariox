@@ -779,7 +779,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             {
                 return Err(error("stale failed-turn intent"));
             }
-            if t.state != ExecutionState::Working {
+            if t.state != ExecutionState::Working
+                || (t.goal.is_some() && !matched_pending && t.pending_prompt_id.is_some())
+            {
                 // The turn blocked its task, or the owner already answered its question, before
                 // it failed: the block or the owner's continuation stays, and the turn still
                 // ended. If the failed prompt itself was the queued continuation, clear its
@@ -893,6 +895,11 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             let mut correction = false;
             if cancelled
                 && (t.goal.as_ref().is_some_and(|g| g.paused)
+                    || (t.goal.is_some()
+                        && t.state == ExecutionState::Working
+                        && t.pending_prompt_id
+                            .as_deref()
+                            .is_some_and(|next| next != prompt))
                     || (super::goals::is_check(&t, &prompt) && t.state == ExecutionState::Blocked))
             {
                 super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &prompt)?;
