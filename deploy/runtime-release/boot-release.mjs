@@ -9,9 +9,16 @@ import { Transform } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { execFile } from 'node:child_process'
+import { gunzipSync } from 'node:zlib'
 
 const run = promisify(execFile)
 const spki = Buffer.from('302a300506032b6570032100', 'hex')
+const GATEWAY_ARCHIVE_NAME = 'chariox-agent-trigger-gateway.tar.gz'
+const GATEWAY_PATH = '/usr/local/share/chariox/agent-trigger-gateway'
+const MAX_GATEWAY_ARCHIVE_BYTES = 32 * 1024 * 1024
+const MAX_GATEWAY_EXTRACTED_BYTES = 64 * 1024 * 1024
+const MAX_GATEWAY_FILES = 2048
+const GATEWAY_REL_PATH = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/
 export const bootArtifacts = new Map([
   ['chariox-kernel', '/usr/local/bin/chariox-kernel'],
   ['chariox-managed-bootstrap', '/usr/local/bin/chariox-managed-bootstrap'],
@@ -38,6 +45,8 @@ export const bootArtifacts = new Map([
   ['com.chariox.calendar.publisher.json', '/usr/local/share/chariox/apps/com.chariox.calendar.publisher.json'],
   ['com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app'],
   ['com.chariox.mail.publisher.json', '/usr/local/share/chariox/apps/com.chariox.mail.publisher.json'],
+  // The bundled local HTTP agent-trigger gateway extracted to /usr/local/share/chariox/agent-trigger-gateway.
+  [GATEWAY_ARCHIVE_NAME, GATEWAY_PATH],
   // The licence texts of Chariox and of every crate and package compiled into the binaries above.
   ['LICENSE', '/usr/local/share/doc/chariox/LICENSE'],
   ['THIRD_PARTY_LICENSES.md', '/usr/local/share/doc/chariox/THIRD_PARTY_LICENSES.md'],
@@ -112,6 +121,72 @@ async function downloadArtifact(fetcher, url, path, digest) {
   await pipeline(result.body, check, createWriteStream(path, { flags: 'wx', mode: 0o600 }))
   if (`sha256:${hash.digest('hex')}` !== digest) fail('release artifact digest mismatch')
 }
+function tarString(block, start, length) {
+  const slice = block.subarray(start, start + length)
+  const nul = slice.indexOf(0)
+  return slice.subarray(0, nul === -1 ? length : nul).toString('utf8')
+}
+function tarOctal(block, start, length) {
+  const text = tarString(block, start, length).trim()
+  if (!/^[0-7]+$/.test(text)) fail('gateway archive header has invalid octal field')
+  return Number.parseInt(text, 8)
+}
+async function extractGatewayArchive(archiveBytes, destDir) {
+  const tar = gunzipSync(archiveBytes, { maxOutputLength: MAX_GATEWAY_EXTRACTED_BYTES })
+  if (tar.length === 0 || tar.length % 512 !== 0) fail('gateway archive is truncated')
+  await realDirectories(destDir)
+  await chmod(destDir, 0o755)
+  const seen = new Set()
+  const files = new Set()
+  let totalBytes = 0
+  let offset = 0
+  while (offset < tar.length) {
+    const header = tar.subarray(offset, offset + 512)
+    offset += 512
+    if (header.every(byte => byte === 0)) {
+      for (let rest = offset; rest < tar.length; rest++) {
+        if (tar[rest] !== 0) fail('gateway archive has trailing data after end marker')
+      }
+      break
+    }
+    const storedSum = tarOctal(header, 148, 8)
+    let computedSum = 0
+    for (let i = 0; i < 512; i++) computedSum += i >= 148 && i < 156 ? 0x20 : header[i]
+    if (storedSum !== computedSum) fail('gateway archive header checksum mismatch')
+    const type = String.fromCharCode(header[156])
+    if (type !== '0' && type !== '\0' && type !== '5') fail('gateway archive contains unsupported entry type')
+    const prefix = tarString(header, 345, 155)
+    const rawName = tarString(header, 0, 100)
+    const combined = (prefix ? `${prefix}/${rawName}` : rawName).replace(/\/+$/, '')
+    if (!combined || !GATEWAY_REL_PATH.test(combined) || combined.split('/').some(part => part === '.' || part === '..')) {
+      fail('gateway archive contains unsafe path')
+    }
+    if (seen.has(combined)) fail('gateway archive contains duplicate path')
+    seen.add(combined)
+    const size = tarOctal(header, 124, 12)
+    if (type === '5') {
+      if (size !== 0) fail('gateway archive directory has non-zero size')
+      const dirPath = join(destDir, combined)
+      await realDirectories(dirPath)
+      await chmod(dirPath, 0o755)
+      continue
+    }
+    if (files.size >= MAX_GATEWAY_FILES) fail('gateway archive exceeds file count limit')
+    totalBytes += size
+    if (totalBytes > MAX_GATEWAY_EXTRACTED_BYTES || offset + size > tar.length) fail('gateway archive exceeds size limit')
+    const content = tar.subarray(offset, offset + size)
+    offset += Math.ceil(size / 512) * 512
+    const filePath = join(destDir, combined)
+    await realDirectories(dirname(filePath))
+    await chmod(dirname(filePath), 0o755)
+    await writeFile(filePath, content, { flag: 'wx', mode: 0o644 })
+    await chmod(filePath, 0o644)
+    files.add(combined)
+  }
+  if (!files.has('agent-trigger-main.mjs') || !files.has('agent-trigger-assets/viewer.js')) {
+    fail('gateway archive is missing required entrypoint or viewer assets')
+  }
+}
 
 export async function installBootRelease({ url, digest, root = '/', fetcher = fetch, activate }) {
   const base = releaseUrl(url)
@@ -139,12 +214,19 @@ export async function installBootRelease({ url, digest, root = '/', fetcher = fe
     staging = await mkdtemp(join(library, 'releases/.boot-'))
     for (const artifact of manifest.artifacts) {
       const path = join(staging, artifact.path)
+      if (artifact.name === GATEWAY_ARCHIVE_NAME) {
+        const archiveBytes = await bounded(fetcher, new URL(`artifacts/${artifact.name}`, base), MAX_GATEWAY_ARCHIVE_BYTES)
+        if (sha(archiveBytes) !== artifact.sha256) fail('release artifact digest mismatch')
+        await extractGatewayArchive(archiveBytes, path)
+        continue
+      }
       await downloadArtifact(fetcher, new URL(`artifacts/${artifact.name}`, base), path, artifact.sha256)
       // App workers are read-only so WasmRuntime::open / NodeRuntime::open trust them for a root or a service-user kernel.
       await chmod(path, artifact.name === 'chariox-app-wasm-worker' || artifact.name === 'chariox-app-node-worker' ? 0o555 : artifact.path.startsWith('/usr/local/bin/') ? 0o755 : 0o644)
     }
-    // Pin the built-in Apps directory mode regardless of umask so its canonical tree digest matches build-attestation.json.
+    // Pin the built-in Apps and gateway directory modes regardless of umask so their canonical tree digests match build-attestation.json.
     await chmod(join(staging, 'usr/local/share/chariox/apps'), 0o755)
+    await chmod(join(staging, 'usr/local/share/chariox/agent-trigger-gateway'), 0o755)
     const metadata = join(staging, 'usr/lib/chariox')
     await realDirectories(metadata)
     await writeFile(join(metadata, 'release-manifest.json'), bytes, { mode: 0o644 })

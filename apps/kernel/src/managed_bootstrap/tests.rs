@@ -3169,6 +3169,19 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
     .unwrap();
     }
 
+    let gateway_input = root.join("agent-trigger-gateway-input");
+    fs::create_dir_all(gateway_input.join("agent-trigger-assets")).unwrap();
+    fs::write(
+        gateway_input.join("agent-trigger-main.mjs"),
+        "export const gateway = true;\n",
+    )
+    .unwrap();
+    fs::write(
+        gateway_input.join("agent-trigger-assets/viewer.js"),
+        "export const viewer = true;\n",
+    )
+    .unwrap();
+
     let packager = repo_root.join("scripts/package-runtime-release.mjs");
     let missing_builtin = Command::new("node")
         .arg(&packager)
@@ -3254,6 +3267,8 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
             inputs.join("FFMPEG-NOTICE.txt").to_str().unwrap(),
             "--builtin-apps-dir",
             builtin_apps_input.to_str().unwrap(),
+            "--agent-trigger-gateway",
+            gateway_input.to_str().unwrap(),
             "--signing-key",
             key_pem.to_str().unwrap(),
             "--source",
@@ -3288,6 +3303,37 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
             .strip_prefix('/')
             .unwrap();
         let dest = release_root.join(rel_path);
+        if name == "chariox-agent-trigger-gateway.tar.gz" {
+            let assets_dir = dest.join("agent-trigger-assets");
+            fs::create_dir_all(&assets_dir).unwrap();
+            fs::copy(
+                gateway_input.join("agent-trigger-main.mjs"),
+                dest.join("agent-trigger-main.mjs"),
+            )
+            .unwrap();
+            fs::copy(
+                gateway_input.join("agent-trigger-assets/viewer.js"),
+                assets_dir.join("viewer.js"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::set_permissions(&assets_dir, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::set_permissions(
+                    dest.join("agent-trigger-main.mjs"),
+                    fs::Permissions::from_mode(0o644),
+                )
+                .unwrap();
+                fs::set_permissions(
+                    assets_dir.join("viewer.js"),
+                    fs::Permissions::from_mode(0o644),
+                )
+                .unwrap();
+            }
+            continue;
+        }
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::copy(packaged_dir.join("artifacts").join(name), &dest).unwrap();
         #[cfg(unix)]

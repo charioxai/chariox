@@ -19,8 +19,10 @@ async function createFixture(root, arch = 'linux-x64') {
   const source = join(root, 'source')
   const inputs = join(root, 'inputs')
   const builtinApps = join(inputs, 'builtin-apps')
+  const agentTriggerGateway = join(inputs, 'agent-trigger-gateway')
   await mkdir(source, { recursive: true })
   await mkdir(builtinApps, { recursive: true })
+  await mkdir(join(agentTriggerGateway, 'agent-trigger-assets'), { recursive: true })
   await writeFile(join(source, 'README.md'), 'synthetic boot release source\n')
   await writeFile(join(source, 'LICENSE'), 'synthetic licence\n')
   await writeFile(join(source, 'THIRD_PARTY_LICENSES.md'), 'synthetic notices\n')
@@ -74,11 +76,14 @@ async function createFixture(root, arch = 'linux-x64') {
     await writeFile(join(builtinApps, `com.chariox.${app}.chariox-app`), `synthetic-${app}-archive\n`)
     await writeFile(join(builtinApps, `com.chariox.${app}.publisher.json`), '{"id":"com.chariox"}\n')
   }
-  flags.push('--builtin-apps-dir', builtinApps, '--source', source)
+  await writeFile(join(agentTriggerGateway, 'agent-trigger-main.mjs'), 'export const gateway = true\n')
+  await writeFile(join(agentTriggerGateway, 'agent-trigger-assets', 'viewer.js'), 'export const viewer = true\n')
+  flags.push('--builtin-apps-dir', builtinApps, '--agent-trigger-gateway', agentTriggerGateway, '--source', source)
 
   return {
     source,
     builtinApps,
+    agentTriggerGateway,
     signingKeyPath,
     trustedPublicKeyPath,
     publicBase64,
@@ -325,4 +330,33 @@ test('package-runtime-release defaults to x86_64-unknown-linux-gnu, supports aar
   const badRes = runNode([packager, ...fx.sharedFlags, '--signing-key', fx.signingKeyPath, '--target', 'arm-unknown-linux-gnueabi', '--output', outBad])
   assert.notEqual(badRes.status, 0)
   assert.match(badRes.stderr, /unsupported --target/)
+})
+
+test('row 2661: package-runtime-release requires valid --agent-trigger-gateway and attests its tree digest', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'chariox-package-release-gateway-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const fx = await createFixture(root)
+
+  const withoutFlag = []
+  for (let i = 0; i < fx.sharedFlags.length; i += 2) {
+    if (fx.sharedFlags[i] !== '--agent-trigger-gateway') withoutFlag.push(fx.sharedFlags[i], fx.sharedFlags[i + 1])
+  }
+  const missingFlag = runNode([packager, ...withoutFlag, '--signing-key', fx.signingKeyPath, '--output', join(root, 'missing-flag')])
+  assert.notEqual(missingFlag.status, 0)
+  assert.match(missingFlag.stderr, /missing --agent-trigger-gateway/)
+
+  await rm(join(fx.agentTriggerGateway, 'agent-trigger-assets', 'viewer.js'))
+  const missingViewer = runNode([packager, ...fx.sharedFlags, '--signing-key', fx.signingKeyPath, '--output', join(root, 'missing-viewer')])
+  assert.notEqual(missingViewer.status, 0)
+  assert.match(missingViewer.stderr, /agent-trigger-assets\/viewer\.js/)
+  await writeFile(join(fx.agentTriggerGateway, 'agent-trigger-assets', 'viewer.js'), 'export const viewer = true\n')
+
+  const okOut = join(root, 'ok')
+  const ok = runNode([packager, ...fx.sharedFlags, '--signing-key', fx.signingKeyPath, '--output', okOut])
+  assert.equal(ok.status, 0, ok.stderr)
+  const manifest = JSON.parse(await readFile(join(okOut, 'release-manifest.json'), 'utf8'))
+  const entry = manifest.artifacts.find(a => a.name === 'chariox-agent-trigger-gateway.tar.gz')
+  assert.equal(entry?.path, '/usr/local/share/chariox/agent-trigger-gateway')
+  const att = JSON.parse(await readFile(join(okOut, 'artifacts', 'chariox-build-attestation'), 'utf8'))
+  assert.ok(att.artifacts.some(a => a.name === 'chariox-agent-trigger-gateway' && /^sha256:[0-9a-f]{64}$/.test(a.sha256)))
 })

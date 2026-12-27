@@ -28,6 +28,10 @@ const BUILD_ATTESTATION_SIGNATURE_PATH: &str = "/usr/lib/chariox/build-attestati
 const BUILDER_PUBLIC_KEY_PATH: &str = "/usr/lib/chariox/builder-public-key";
 const BUILTIN_APPS_ARTIFACT_NAME: &str = "chariox-builtin-apps";
 const BUILTIN_APPS_PATH: &str = "/usr/local/share/chariox/apps";
+const AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME: &str = "chariox-agent-trigger-gateway";
+const BOOT_AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME: &str = "chariox-agent-trigger-gateway.tar.gz";
+const AGENT_TRIGGER_GATEWAY_PATH: &str = "/usr/local/share/chariox/agent-trigger-gateway";
+const MAX_GATEWAY_FILES: usize = 2048;
 /// The built-in Apps of a managed machine, which its boot release lists file by file: exactly
 /// these, in this order (`deploy/runtime-release/boot-release.mjs` holds the same list).
 const BOOT_BUILTIN_APP_ARTIFACT_NAMES: [&str; 4] = [
@@ -386,6 +390,19 @@ pub fn verify_release_evidence_with_kernel_manifest_path(
             "release manifest must list exactly the built-in Apps com.chariox.calendar and com.chariox.mail",
         ));
     }
+    let has_gateway_tree = manifest
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.name == AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME);
+    let has_gateway_archive = manifest
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.name == BOOT_AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME);
+    if has_gateway_tree && has_gateway_archive {
+        return Err(release_error(
+            "release manifest agent trigger gateway artifact layout is ambiguous",
+        ));
+    }
     let mut expected_names = vec![
         "chariox-kernel",
         "chariox-managed-bootstrap",
@@ -405,6 +422,9 @@ pub fn verify_release_evidence_with_kernel_manifest_path(
         expected_names.extend(codec_names);
     }
     expected_names.push(BUILTIN_APPS_ARTIFACT_NAME);
+    if has_gateway_tree || has_gateway_archive {
+        expected_names.push(AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME);
+    }
     if attestation.schema_version != 1
         || !is_git_object_id(&attestation.source_commit)
         || !is_git_object_id(&attestation.source_tree)
@@ -480,6 +500,31 @@ pub fn verify_release_evidence_with_kernel_manifest_path(
             if actual_tree_digest != artifact.sha256 {
                 return Err(release_error(
                     "build attestation chariox-builtin-apps artifact does not match the signed release",
+                ));
+            }
+            continue;
+        }
+        if artifact.name == AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME {
+            let gateway_dir =
+                active_release_path.join("usr/local/share/chariox/agent-trigger-gateway");
+            let actual_tree_digest = digest_agent_trigger_gateway_tree(&gateway_dir)?;
+            if has_gateway_tree {
+                verify_pinned_release_tree_artifact(
+                    &manifest,
+                    AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME,
+                    AGENT_TRIGGER_GATEWAY_PATH,
+                    &actual_tree_digest,
+                )?;
+            } else {
+                verify_pinned_release_manifest_entry(
+                    &manifest,
+                    BOOT_AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME,
+                    AGENT_TRIGGER_GATEWAY_PATH,
+                )?;
+            }
+            if actual_tree_digest != artifact.sha256 {
+                return Err(release_error(
+                    "build attestation chariox-agent-trigger-gateway artifact does not match the signed release",
                 ));
             }
             continue;
@@ -727,6 +772,157 @@ fn verify_pinned_release_tree_artifact(
         )));
     }
     Ok(())
+}
+
+fn verify_pinned_release_manifest_entry(
+    manifest: &ReleaseManifest,
+    name: &str,
+    expected_path: &str,
+) -> Result<(), DaemonError> {
+    let mut artifacts = manifest
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.name == name);
+    let artifact = artifacts
+        .next()
+        .ok_or_else(|| release_error(&format!("release manifest does not contain {name}")))?;
+    if artifacts.next().is_some() || artifact.path != Path::new(expected_path) {
+        return Err(release_error(&format!(
+            "release manifest {name} artifact is ambiguous"
+        )));
+    }
+    validate_digest(&artifact.sha256)
+}
+
+fn is_valid_gateway_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn digest_agent_trigger_gateway_tree(dir: &Path) -> Result<String, DaemonError> {
+    let metadata = fs::symlink_metadata(dir)
+        .map_err(|error| release_io_error("agent trigger gateway tree", error))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(release_error(
+            "agent trigger gateway tree must be a directory, not a symlink",
+        ));
+    }
+    #[cfg(unix)]
+    let dir_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o7777
+    };
+    #[cfg(not(unix))]
+    let dir_mode = 0o755_u32;
+
+    let mut hash = Sha256::new();
+    hash.update(format!("directory:1:.:{dir_mode}:"));
+    let mut files = BTreeSet::new();
+    let mut buffer = [0_u8; 64 * 1024];
+
+    fn walk(
+        current: &Path,
+        prefix: &str,
+        hash: &mut Sha256,
+        files: &mut BTreeSet<String>,
+        buffer: &mut [u8; 64 * 1024],
+    ) -> Result<(), DaemonError> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(current)
+            .map_err(|error| release_io_error("agent trigger gateway tree", error))?
+        {
+            let entry =
+                entry.map_err(|error| release_io_error("agent trigger gateway tree", error))?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                release_error("agent trigger gateway tree contains a non-UTF-8 file name")
+            })?;
+            names.push(name);
+        }
+        names.sort();
+
+        for name in names {
+            if !is_valid_gateway_segment(&name) {
+                return Err(release_error(&format!(
+                    "agent trigger gateway tree contains unsupported path: {name}"
+                )));
+            }
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let path = current.join(&name);
+            let entry_meta = fs::symlink_metadata(&path)
+                .map_err(|error| release_io_error("agent trigger gateway entry", error))?;
+            if entry_meta.file_type().is_symlink() {
+                return Err(release_error(
+                    "agent trigger gateway tree contains a symbolic link",
+                ));
+            }
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                entry_meta.permissions().mode() & 0o7777
+            };
+            if entry_meta.is_dir() {
+                #[cfg(not(unix))]
+                let mode = 0o755_u32;
+                hash.update(format!("directory:{}:{rel}:{mode}:", rel.len()));
+                walk(&path, &rel, hash, files, buffer)?;
+            } else if entry_meta.is_file() {
+                #[cfg(not(unix))]
+                let mode = 0o644_u32;
+                if files.len() >= MAX_GATEWAY_FILES {
+                    return Err(release_error(
+                        "agent trigger gateway tree exceeds file count limit",
+                    ));
+                }
+                hash.update(format!(
+                    "file:{}:{rel}:{mode}:{}:",
+                    rel.len(),
+                    entry_meta.len()
+                ));
+                let mut file = File::open(&path)
+                    .map_err(|error| release_io_error("agent trigger gateway entry", error))?;
+                let mut total_read = 0_u64;
+                loop {
+                    let read = file
+                        .read(buffer)
+                        .map_err(|error| release_io_error("agent trigger gateway entry", error))?;
+                    if read == 0 {
+                        break;
+                    }
+                    total_read += read as u64;
+                    hash.update(&buffer[..read]);
+                }
+                if total_read != entry_meta.len() {
+                    return Err(release_error(
+                        "agent trigger gateway entry changed size while hashing",
+                    ));
+                }
+                files.insert(rel);
+            } else {
+                return Err(release_error(
+                    "agent trigger gateway tree contains an unsupported file type",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    walk(dir, "", &mut hash, &mut files, &mut buffer)?;
+    if !files.contains("agent-trigger-main.mjs")
+        || !files.contains("agent-trigger-assets/viewer.js")
+    {
+        return Err(release_error(
+            "agent trigger gateway tree must include agent-trigger-main.mjs and agent-trigger-assets/viewer.js",
+        ));
+    }
+    Ok(format!("sha256:{:x}", hash.finalize()))
 }
 
 fn is_valid_builtin_app_id(id: &str) -> bool {

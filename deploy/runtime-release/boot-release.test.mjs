@@ -6,11 +6,43 @@ import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
 import { createMinimalLinuxElfFixture } from '../../scripts/lib/linux-elf-fixture.mjs'
 
 const sha = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`
-const names = ['chariox-kernel', 'chariox-managed-bootstrap', 'chariox-managed-bootstrap.service', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt', 'com.chariox.calendar.chariox-app', 'com.chariox.calendar.publisher.json', 'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json', 'chariox-build-attestation', 'chariox-build-attestation-signature', 'chariox-builder-public-key', 'chariox-enrollment-observer', 'LICENSE', 'THIRD_PARTY_LICENSES.md']
-const paths = ['/usr/local/bin/chariox-kernel', '/usr/local/bin/chariox-managed-bootstrap', '/etc/systemd/system/chariox-managed-bootstrap.service', '/usr/local/bin/chariox-app-package', '/usr/local/bin/chariox-app-wasm-worker', '/usr/local/bin/chariox-app-node-worker', '/usr/local/lib/chariox/display-codecs/libavcodec.so.61', '/usr/local/lib/chariox/display-codecs/libavutil.so.59', '/usr/local/lib/chariox/display-codecs/libva.so.2', '/usr/local/lib/chariox/display-codecs/libva-drm.so.2', '/usr/local/lib/chariox/display-codecs/libdrm.so.2', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.VAAPI-MIT', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt', '/usr/local/share/chariox/apps/com.chariox.calendar.chariox-app', '/usr/local/share/chariox/apps/com.chariox.calendar.publisher.json', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.publisher.json', '/usr/lib/chariox/build-attestation.json', '/usr/lib/chariox/build-attestation.sig', '/usr/lib/chariox/builder-public-key', '/usr/lib/chariox/enrollment-evidence.mjs', '/usr/local/share/doc/chariox/LICENSE', '/usr/local/share/doc/chariox/THIRD_PARTY_LICENSES.md']
+function ustarEntry(name, body, type = '0') {
+  const header = Buffer.alloc(512)
+  const data = Buffer.isBuffer(body) ? body : Buffer.from(body)
+  header.write(name, 0, 100, 'utf8')
+  header.write(type === '5' ? '0000755\0' : '0000644\0', 100, 8, 'ascii')
+  header.write('0000000\0', 108, 8, 'ascii')
+  header.write('0000000\0', 116, 8, 'ascii')
+  header.write(`${(type === '5' ? 0 : data.length).toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii')
+  header.write('00000000000\0', 136, 12, 'ascii')
+  header.fill(0x20, 148, 156)
+  header.write(type, 156, 1, 'ascii')
+  header.write('ustar\0', 257, 6, 'ascii')
+  header.write('00', 263, 2, 'ascii')
+  let sum = 0
+  for (const byte of header) sum += byte
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii')
+  if (type === '5' || data.length === 0) return header
+  const pad = (512 - (data.length % 512)) % 512
+  return Buffer.concat([header, data, Buffer.alloc(pad)])
+}
+function gatewayArchive(entries = [
+  ['agent-trigger-assets', '', '5'],
+  ['agent-trigger-assets/viewer.js', 'export const viewer = 1\n', '0'],
+  ['agent-trigger-main.mjs', 'export const gateway = 1\n', '0'],
+]) {
+  const tar = Buffer.concat([...entries.map(([n, b, t]) => ustarEntry(n, b, t)), Buffer.alloc(1024)])
+  const gz = gzipSync(tar, { level: 9 })
+  gz[4] = gz[5] = gz[6] = gz[7] = 0
+  gz[9] = 3
+  return gz
+}
+const names = ['chariox-kernel', 'chariox-managed-bootstrap', 'chariox-managed-bootstrap.service', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt', 'com.chariox.calendar.chariox-app', 'com.chariox.calendar.publisher.json', 'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json', 'chariox-agent-trigger-gateway.tar.gz', 'chariox-build-attestation', 'chariox-build-attestation-signature', 'chariox-builder-public-key', 'chariox-enrollment-observer', 'LICENSE', 'THIRD_PARTY_LICENSES.md']
+const paths = ['/usr/local/bin/chariox-kernel', '/usr/local/bin/chariox-managed-bootstrap', '/etc/systemd/system/chariox-managed-bootstrap.service', '/usr/local/bin/chariox-app-package', '/usr/local/bin/chariox-app-wasm-worker', '/usr/local/bin/chariox-app-node-worker', '/usr/local/lib/chariox/display-codecs/libavcodec.so.61', '/usr/local/lib/chariox/display-codecs/libavutil.so.59', '/usr/local/lib/chariox/display-codecs/libva.so.2', '/usr/local/lib/chariox/display-codecs/libva-drm.so.2', '/usr/local/lib/chariox/display-codecs/libdrm.so.2', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.VAAPI-MIT', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt', '/usr/local/share/chariox/apps/com.chariox.calendar.chariox-app', '/usr/local/share/chariox/apps/com.chariox.calendar.publisher.json', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.publisher.json', '/usr/local/share/chariox/agent-trigger-gateway', '/usr/lib/chariox/build-attestation.json', '/usr/lib/chariox/build-attestation.sig', '/usr/lib/chariox/builder-public-key', '/usr/lib/chariox/enrollment-evidence.mjs', '/usr/local/share/doc/chariox/LICENSE', '/usr/local/share/doc/chariox/THIRD_PARTY_LICENSES.md']
 const { privateKey, publicKey } = generateKeyPairSync('ed25519')
 const key = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64')
 async function fixture(t, alter = () => {}) {
@@ -18,7 +50,7 @@ async function fixture(t, alter = () => {}) {
   t.after(() => rm(root, { recursive: true, force: true }))
   await mkdir(join(root, 'etc/chariox/boot'), { recursive: true })
   await writeFile(join(root, 'etc/chariox/boot/release-public-key'), key)
-  const files = new Map(names.map((name, i) => [`artifacts/${name}`, Buffer.from(i === 2 ? '[Service]\nExecStart=/usr/local/bin/chariox-managed-bootstrap\n' : `test-${name}`)]))
+  const files = new Map(names.map((name, i) => [`artifacts/${name}`, name === 'chariox-agent-trigger-gateway.tar.gz' ? gatewayArchive() : Buffer.from(i === 2 ? '[Service]\nExecStart=/usr/local/bin/chariox-managed-bootstrap\n' : `test-${name}`)]))
   const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, sourceCommit: 'a'.repeat(40), sourceTree: 'b'.repeat(40), artifacts: names.map((name, i) => ({ name, path: paths[i], sha256: sha(files.get(`artifacts/${name}`)) })) }))
   files.set('release-manifest.json', manifest)
   files.set('release-manifest.sig', Buffer.from(sign(null, manifest, privateKey).toString('base64')))
@@ -54,7 +86,11 @@ test('the WASM worker installs read-only beside the kernel and a manifest withou
     assert.equal((await stat(join(f.root, 'usr/lib/chariox/current/usr/local/share/chariox/apps', name))).mode & 0o777, 0o644)
     assert.equal(await readFile(join(f.root, 'usr/local/share/chariox/apps', name), 'utf8'), `test-${name}`)
   }
-  for (const omitted of ['chariox-app-wasm-worker', 'com.chariox.calendar.chariox-app', 'com.chariox.calendar.publisher.json', 'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json']) {
+  assert.equal((await stat(join(f.root, 'usr/lib/chariox/current/usr/local/share/chariox/agent-trigger-gateway'))).mode & 0o777, 0o755)
+  assert.equal(await readFile(join(f.root, 'usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs'), 'utf8'), 'export const gateway = 1\n')
+  assert.equal((await stat(join(f.root, 'usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs'))).mode & 0o777, 0o644)
+  assert.equal(await readFile(join(f.root, 'usr/local/share/chariox/agent-trigger-gateway/agent-trigger-assets/viewer.js'), 'utf8'), 'export const viewer = 1\n')
+  for (const omitted of ['chariox-app-wasm-worker', 'com.chariox.calendar.chariox-app', 'com.chariox.calendar.publisher.json', 'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json', 'chariox-agent-trigger-gateway.tar.gz']) {
     const without = await fixture(t, files => {
       const manifest = JSON.parse(files.get('release-manifest.json'))
       manifest.artifacts = manifest.artifacts.filter(artifact => artifact.name !== omitted)
@@ -99,18 +135,24 @@ test('a packaged release installs the licence and the notices of its own source 
   for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'app-package', 'worker', 'node-worker', 'relay', 'avcodec', 'avutil', 'libva', 'libva-drm', 'libdrm', 'ffmpeg-license', 'vaapi-license', 'ffmpeg-notice'])
     inputs.push(`--${name}`, await put(`inputs/${name}`, elf.has(name) ? createMinimalLinuxElfFixture('linux-x64', elf.get(name), `test-${name}`) : `test-${name}\n`))
   for (const name of ['com.chariox.calendar.chariox-app', 'com.chariox.calendar.publisher.json', 'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json']) await put(`apps/${name}`, name)
+  await put('gateway/agent-trigger-main.mjs', 'export const entry = "boot"\n')
+  await put('gateway/agent-trigger-assets/viewer.js', 'export const viewer = "boot"\n')
   const { digest } = JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/package-runtime-release.mjs', import.meta.url)), ...inputs,
-    '--builtin-apps-dir', join(root, 'apps'), '--signing-key', await put('signing-key.pem', privateKey.export({ type: 'pkcs8', format: 'pem' })),
+    '--builtin-apps-dir', join(root, 'apps'), '--agent-trigger-gateway', join(root, 'gateway'), '--signing-key', await put('signing-key.pem', privateKey.export({ type: 'pkcs8', format: 'pem' })),
     '--source', join(root, 'source'), '--output', join(root, 'release')], { encoding: 'utf8' }))
   const fetcher = async url => readFile(join(root, 'release', url.pathname.replace('/immutable/', ''))).then(bytes => new Response(bytes))
   await installBootRelease({ root: join(root, 'image'), url: 'https://releases.example/immutable/', digest, fetcher, activate: async () => {} })
+  assert.equal(await readFile(join(root, 'image/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs'), 'utf8'), 'export const entry = "boot"\n')
+  assert.equal(await readFile(join(root, 'image/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-assets/viewer.js'), 'utf8'), 'export const viewer = "boot"\n')
+  assert.equal((await stat(join(root, 'image/usr/lib/chariox/current/usr/local/share/chariox/agent-trigger-gateway'))).mode & 0o777, 0o755)
+  assert.equal((await stat(join(root, 'image/usr/lib/chariox/current/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs'))).mode & 0o777, 0o644)
   for (const [name, text] of [['LICENSE', 'the licence of this commit\n'], ['THIRD_PARTY_LICENSES.md', 'the notices of this commit\n']]) {
     const path = join(root, 'image/usr/local/share/doc/chariox', name)
     assert.equal(await readFile(path, 'utf8'), text)
     assert.equal((await stat(path)).mode & 0o777, 0o644)
   }
 })
-for (const target of ['release-manifest.json', 'release-manifest.sig', 'artifacts/chariox-kernel', 'artifacts/chariox-managed-bootstrap.service', 'artifacts/com.chariox.calendar.chariox-app', 'artifacts/com.chariox.mail.chariox-app']) {
+for (const target of ['release-manifest.json', 'release-manifest.sig', 'artifacts/chariox-kernel', 'artifacts/chariox-managed-bootstrap.service', 'artifacts/com.chariox.calendar.chariox-app', 'artifacts/com.chariox.mail.chariox-app', 'artifacts/chariox-agent-trigger-gateway.tar.gz']) {
   test(`tampered ${target} cannot install or activate`, async t => {
     const { installBootRelease } = await import('./boot-release.mjs')
     const f = await fixture(t, files => files.set(target, Buffer.from('tampered')))
@@ -119,6 +161,26 @@ for (const target of ['release-manifest.json', 'release-manifest.sig', 'artifact
     await assert.rejects(readFile(join(f.root, 'usr/local/bin/chariox-kernel')))
   })
 }
+test('malformed, symlinked, escaping, or incomplete agent-trigger-gateway archive is refused before activation', async t => {
+  const { installBootRelease } = await import('./boot-release.mjs')
+  const badArchives = [
+    gatewayArchive([['agent-trigger-main.mjs', 'export {}\n', '0']]),
+    gatewayArchive([['../escape.mjs', 'export {}\n', '0'], ['agent-trigger-main.mjs', 'export {}\n', '0'], ['agent-trigger-assets/viewer.js', 'export {}\n', '0']]),
+    gatewayArchive([['agent-trigger-main.mjs', 'export {}\n', '2'], ['agent-trigger-assets/viewer.js', 'export {}\n', '0']]),
+  ]
+  for (const archive of badArchives) {
+    const f = await fixture(t, files => {
+      files.set('artifacts/chariox-agent-trigger-gateway.tar.gz', archive)
+      const manifest = JSON.parse(files.get('release-manifest.json'))
+      manifest.artifacts = manifest.artifacts.map(a => a.name === 'chariox-agent-trigger-gateway.tar.gz' ? { ...a, sha256: sha(archive) } : a)
+      const bytes = Buffer.from(JSON.stringify(manifest))
+      files.set('release-manifest.json', bytes)
+      files.set('release-manifest.sig', Buffer.from(sign(null, bytes, privateKey).toString('base64')))
+    })
+    await assert.rejects(installBootRelease({ ...f.options, digest: sha(f.files.get('release-manifest.json')) }))
+    assert.equal(f.activated(), 0)
+  }
+})
 test('HTTP, credentials, fragments, mutable redirects and excessive bodies are refused', async t => {
   const { installBootRelease } = await import('./boot-release.mjs')
   for (const url of ['http://releases.example/immutable/', 'https://user:pass@releases.example/', 'https://releases.example/#latest']) {

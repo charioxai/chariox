@@ -253,6 +253,9 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
     await put(join(builtinApps, `com.chariox.${app}.chariox-app`), `${app}\n`);
     await put(join(builtinApps, `com.chariox.${app}.publisher.json`), '{}\n');
   }
+  const gateway = join(root, 'agent-trigger-gateway');
+  await put(join(gateway, 'agent-trigger-main.mjs'), 'export {};\n');
+  await put(join(gateway, 'agent-trigger-assets/viewer.js'), 'export {};\n');
   const { privateKey } = generateKeyPairSync('ed25519');
   const keyPem = join(root, 'key.pem');
   await put(keyPem, privateKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);
@@ -285,6 +288,7 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
       '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'),
       '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
       '--builtin-apps-dir', builtinApps,
+      '--agent-trigger-gateway', gateway,
       '--signing-key', keyPem,
       '--source', srcRepo,
       '--output', join(root, 'out'),
@@ -317,6 +321,7 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
       '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'),
       '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
       '--builtin-apps-dir', builtinApps,
+      '--agent-trigger-gateway', gateway,
       '--signing-key', keyPem,
       '--source', srcRepo,
       '--output', join(root, 'out-macho'),
