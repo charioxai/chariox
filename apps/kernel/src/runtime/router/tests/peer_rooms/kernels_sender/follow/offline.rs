@@ -792,8 +792,8 @@ fn a_spawn_follow_whose_answer_was_lost_is_dropped_when_no_retry_comes_in_ten_mi
 
 /// One request of every kind the peer link carries, from `a` to `b`'s worker, each worded as an
 /// answer to the card the worker holds.
-fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest> {
-    let v = RELAY_PEER_PROTOCOL_VERSION;
+pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest> {
+    let v = PEER_AGENT_PROTOCOL_VERSION;
     let sender = PeerAgentStamp {
         kernel_id: a.id.clone(),
         room_id: a.room.clone(),

@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub use super::relay_peer_agents::{
     PeerAgentAddress, PeerAgentOutcome, PeerAgentRefusal, PeerAgentStamp, PeerAppStamp,
-    PeerCallerAuthority, PeerFollow, PeerOutcomeAck,
+    PeerCallerAuthority, PeerFollow, PeerOutcomeAck, PEER_AGENT_PROTOCOL_VERSION,
+    PEER_AGENT_VERSION_MISMATCH,
 };
 use crate::agent::GitWorktreePlacement;
 use crate::durable_state::person_contacts::ReadUpTo;
@@ -3329,28 +3330,28 @@ mod workflow_notification_shapes {
         };
         let requests = vec![
             RelayPeerRequest::ListWorkflowNotificationSources {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             },
             RelayPeerRequest::SubscribeWorkflowNotifications {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 source_id: "source".into(),
                 target_ref: sub.clone(),
                 generation: 3,
             },
             RelayPeerRequest::DeliverWorkflowNotification {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 subscription_id: "sub".into(),
                 envelope: env,
             },
             RelayPeerRequest::UnsubscribeWorkflowNotifications {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 subscription_id: "sub".into(),
                 generation: 4,
             },
         ];
         let responses = vec![
             RelayPeerResponse::WorkflowNotificationSources {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 sources: vec![WorkflowNotificationSourceSummary {
                     kind: crate::local::NotificationSourceKind::WorkflowExit,
                     source_id: "source".into(),
@@ -3377,7 +3378,7 @@ mod workflow_notification_shapes {
         for collection in ["requests", "responses"] {
             for message in wire[collection].as_array_mut().unwrap() {
                 if let Some(version) = message.get_mut("protocol_version") {
-                    assert_eq!(*version, RELAY_PEER_PROTOCOL_VERSION);
+                    assert_eq!(*version, PEER_AGENT_PROTOCOL_VERSION);
                     *version = serde_json::json!(0);
                 }
             }

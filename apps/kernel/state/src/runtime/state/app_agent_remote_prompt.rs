@@ -11,7 +11,7 @@ use crate::durable_state::app_agent_permissions::{
 use crate::local::{AppAgentMachine, AppRequestErrorCode};
 use crate::transport::relay_peer::{
     PeerAgentAddress, PeerAgentRefusal, PeerAppStamp, RelayPeerRequest, RelayPeerResponse,
-    RELAY_PEER_PROTOCOL_VERSION,
+    PEER_AGENT_PROTOCOL_VERSION,
 };
 use crate::DaemonError;
 use sha2::{Digest, Sha256};
@@ -150,7 +150,7 @@ impl KernelRuntimeState {
             .shared_owner(&sender.owner)
             .ok_or(RemotePromptFailure::NotSignedIn)?;
         let request = RelayPeerRequest::PeerAppMessage {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id: request_id(&sender.installation, &target.agent, key.as_deref()),
             sender: PeerAppStamp {
                 kernel_id: self.owned.config_projection.snapshot().daemon_id,
@@ -273,7 +273,7 @@ impl KernelRuntimeState {
 
 fn accepted(duplicate: bool, prompt_id: String) -> RelayPeerResponse {
     RelayPeerResponse::PeerAppMessageAccepted {
-        protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
         duplicate,
         prompt_id,
     }
@@ -281,7 +281,7 @@ fn accepted(duplicate: bool, prompt_id: String) -> RelayPeerResponse {
 
 fn refused(refusal: PeerAgentRefusal) -> RelayPeerResponse {
     RelayPeerResponse::PeerAgentRefused {
-        protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
         refusal,
     }
 }

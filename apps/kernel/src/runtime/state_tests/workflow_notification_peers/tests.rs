@@ -234,6 +234,14 @@ fn a_peer_on_the_protocol_before_the_run_source_kind_is_refused() {
         Ok(RelayPeerResponse::WorkflowNotificationSources { protocol_version, .. })
             if protocol_version == VERSION && protocol_version >= 440
     ));
+    // Written out: installed kernels of v0.1.1 and v0.1.2 ask at 481 and read only an answer at 481.
+    assert!(matches!(
+        ask(481),
+        Ok(RelayPeerResponse::WorkflowNotificationSources {
+            protocol_version: 481,
+            ..
+        })
+    ));
 }
 
 // The kernel registers a Room's owner-action source while listing; an owner at the user-source

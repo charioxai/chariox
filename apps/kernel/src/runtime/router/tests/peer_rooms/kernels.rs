@@ -4,7 +4,7 @@ use super::*;
 use crate::provider::AgentExecutionMode;
 use crate::transport::relay_peer::{
     PeerAgentAddress, PeerAgentRefusal, PeerAgentStamp, PeerCallerAuthority, RelayPeerRequest,
-    RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION,
+    RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION,
 };
 
 const KERNEL_A: &str = "kernel-a";
@@ -36,7 +36,7 @@ fn message_as(
     level: AgentPermissionLevel,
 ) -> RelayPeerRequest {
     RelayPeerRequest::PeerAgentMessage {
-        protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
         request_id: request_id.into(),
         sender: stamp(),
         target: PeerAgentAddress {
@@ -52,7 +52,7 @@ fn message_as(
 
 fn cancel(rooms: &Rooms, mode: AgentExecutionMode) -> RelayPeerRequest {
     RelayPeerRequest::PeerAgentCancel {
-        protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
         request_id: "cancel-1".into(),
         sender: stamp(),
         target: PeerAgentAddress {
@@ -379,7 +379,7 @@ fn a_message_from_another_kernel_after_its_cancel_runs_on_the_cancelled_agent() 
 
 fn spawn(request_id: &str, room: &str) -> RelayPeerRequest {
     RelayPeerRequest::SpawnRoomPeer {
-        protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
         request_id: request_id.into(),
         sender: stamp(),
         sender_name: "Lead".into(),

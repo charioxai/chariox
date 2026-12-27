@@ -3,6 +3,17 @@
 use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
 use serde::{Deserialize, Serialize};
 
+/// The number in every `protocol_version` field: what agents, Apps and workflows on two kernels of one
+/// owner say to each other. Both sides take only this exact number, and installed kernels of v0.1.1 and
+/// v0.1.2 send and demand 481, so a rise separates every updated kernel from every older one until
+/// both are updated. It therefore does not follow `RELAY_PEER_PROTOCOL_VERSION`. Raise it only when an
+/// older kernel really cannot read these messages; an optional field it skips is no reason.
+/// This is no version-gated fallback: there is one message shape and one path, unchanged since 481.
+pub const PEER_AGENT_PROTOCOL_VERSION: u32 = 481;
+
+/// The answer to such a message at any other number.
+pub const PEER_AGENT_VERSION_MISMATCH: &str = "peer agent protocol version mismatch: the kernels on the two machines are too far apart to exchange agent messages; update Chariox on the older machine";
+
 /// Who acts, as the sending kernel fills it. The receiving kernel checks `kernel_id` against
 /// the authenticated link before it trusts the rest.
 /// The recipient records this disposition with its durable inbox message.
@@ -131,6 +142,8 @@ mod shapes {
         ))
         .unwrap();
         assert_eq!(fixture["peer"], RELAY_PEER_PROTOCOL_VERSION);
+        // Installed kernels take only 481: see the constant before you change this line.
+        assert_eq!(PEER_AGENT_PROTOCOL_VERSION, 481);
         let a = PeerAgentStamp {
             kernel_id: "kernel-a".into(),
             room_id: "room-a".into(),
@@ -150,7 +163,7 @@ mod shapes {
             mode: AgentExecutionMode::Build,
             permission_level: AgentPermissionLevel::Required,
         };
-        let v = RELAY_PEER_PROTOCOL_VERSION;
+        let v = PEER_AGENT_PROTOCOL_VERSION;
         let requests = vec![
             RelayPeerRequest::PeerAgentMessage {
                 protocol_version: v,

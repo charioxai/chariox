@@ -9,7 +9,7 @@ use crate::durable_state::{
     workflow_notifications::{self as store, NotificationOperation, NotificationOutcome},
 };
 use crate::local::*;
-pub const VERSION: u32 = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+pub const VERSION: u32 = crate::transport::relay_peer::PEER_AGENT_PROTOCOL_VERSION;
 pub const TIMEOUT: Duration = Duration::from_secs(3);
 
 impl KernelRuntimeState {

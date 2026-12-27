@@ -4,11 +4,12 @@ use super::*;
 use crate::durable_state::agent_lifecycle::{InboxEvent, Operation};
 use crate::transport::relay_peer::{
     PeerAgentAddress, PeerAgentOutcome, PeerAgentStamp, PeerOutcomeAck, RelayPeerResponse,
-    RELAY_PEER_PROTOCOL_VERSION,
+    PEER_AGENT_PROTOCOL_VERSION,
 };
 use crate::transport::relay_peer_agents::PeerEventKind;
 
 mod creator;
+mod installed;
 pub(super) mod offline;
 mod pre_enrollment;
 
@@ -154,7 +155,7 @@ fn source_of(b: &Kernel) -> String {
 
 fn subscribe_request(subscription: &str, generation: u64, room: &str) -> RelayPeerRequest {
     RelayPeerRequest::SubscribePeerAgent {
-        protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
         request_id: format!("{subscription}-{generation}"),
         sender: PeerAgentStamp {
             kernel_id: "follower".into(),
@@ -525,7 +526,7 @@ fn the_same_peer_outcome_delivered_twice_is_one_inbox_row() {
         let owed = b.outbox().await;
         assert_eq!(owed.len(), 1, "{owed:?}");
         let deliver = RelayPeerRequest::DeliverPeerAgentOutcome {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             delivery_id: owed[0].delivery_id.clone(),
             outcome: PeerAgentOutcome::Event {
                 subscription_id: follow["registration_id"].as_str().unwrap().into(),
@@ -583,7 +584,7 @@ fn an_older_generation_of_a_follow_changes_nothing() {
         b.peer_request(
             &a.id,
             RelayPeerRequest::UnsubscribePeerAgent {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 subscription_id: "follow-g".into(),
                 generation: 2,
             },
@@ -616,7 +617,7 @@ fn another_kernel_of_the_owner_cannot_end_someone_elses_follow() {
         b.peer_request(
             "peer-follow-intruder-c",
             RelayPeerRequest::UnsubscribePeerAgent {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 subscription_id: "follow-i".into(),
                 generation: 9,
             },
@@ -643,7 +644,7 @@ fn another_kernel_of_the_owner_cannot_end_someone_elses_follow() {
         b.peer_request(
             &a.id,
             RelayPeerRequest::UnsubscribePeerAgent {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 subscription_id: "follow-i".into(),
                 generation: 1,
             },

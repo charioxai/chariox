@@ -11,7 +11,7 @@ use crate::transport::relay_discovery::authorization::{
 };
 use crate::transport::relay_peer::{
     PeerAgentAddress, PeerAgentOutcome, PeerAgentStamp, PeerOutcomeAck, RelayPeerRequest,
-    RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION as VERSION,
+    RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION as VERSION,
 };
 
 /// The first retry of an outcome the other kernel did not take, doubled up to the ceiling.
@@ -125,7 +125,9 @@ impl KernelRuntimeState {
                     })?;
                 Ok(ack(PeerOutcomeAck::Accepted))
             }
-            _ => Err(ledger::error("peer agent protocol version mismatch")),
+            _ => Err(ledger::error(
+                crate::transport::relay_peer::PEER_AGENT_VERSION_MISMATCH,
+            )),
         }
     }
 
@@ -137,6 +139,12 @@ impl KernelRuntimeState {
         owner: &str,
         request: RelayPeerRequest,
     ) -> Result<RelayPeerResponse, DaemonError> {
+        if matches!(&request, RelayPeerRequest::DeliverPeerAgentOutcome { protocol_version, .. } if *protocol_version != VERSION)
+        {
+            return Err(ledger::error(
+                crate::transport::relay_peer::PEER_AGENT_VERSION_MISMATCH,
+            ));
+        }
         let RelayPeerRequest::DeliverPeerAgentOutcome {
             protocol_version: VERSION,
             delivery_id: _,
