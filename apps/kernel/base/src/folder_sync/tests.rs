@@ -372,6 +372,35 @@ async fn offline_edit_vs_delete_preserves_edited_file_and_pause_remove_are_non_d
 }
 
 #[tokio::test]
+async fn same_size_edit_with_the_pulled_timestamp_reaches_the_other_machine() {
+    let (_tmp, svc_a, svc_b, _online, dir_a, dir_b, sync_id) = setup_pair();
+    fs::write(dir_a.join("same.md"), b"before").unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    let path = dir_b.join("same.md");
+    assert_eq!(fs::read(&path).unwrap(), b"before");
+    let pulled = fs::metadata(&path).unwrap().modified().unwrap();
+
+    // Reproduce two saves in one filesystem clock tick without racing the clock.
+    fs::write(&path, b"edited").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(pulled)
+        .unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(fs::read(dir_a.join("same.md")).unwrap(), b"edited");
+    assert!(svc_a
+        .get_sync_status(&sync_id)
+        .unwrap()
+        .conflicts
+        .is_empty());
+    svc_a.shutdown();
+    svc_b.shutdown();
+}
+
+#[tokio::test]
 async fn immediate_edit_after_initial_pull_fast_forwards_without_false_conflict() {
     let (_tmp, svc_a, svc_b, _online, dir_a, dir_b, sync_id) = setup_pair();
 
