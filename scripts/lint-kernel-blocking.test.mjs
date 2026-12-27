@@ -215,7 +215,7 @@ const sweptEntryPoints = [
   { call: 'hand_over_released', defined: handover, via: 'registry()', plant: viaPath('hand_over_released', '') },
   { call: 'adopt_released', defined: handover, via: 'start_released(', plant: viaPath('adopt_released', 'jobs') },
   { call: 'bind_terminal_for_key', defined: processResources, via: 'with_submissions_for_key(', plant: viaPath('bind_terminal_for_key', 'key, true') },
-  { call: 'line_started_for_key', defined: processResources, via: 'with_submissions_for_key(', plant: viaPath('line_started_for_key', 'key') },
+  { call: 'line_started_for_key', defined: processResources, via: 'observation_for_key(', plant: viaPath('line_started_for_key', 'key') },
   { call: 'line_finished_for_key', defined: processResources, via: 'with_submissions_for_key(', plant: viaPath('line_finished_for_key', 'key, &jobs') },
   { call: 'release', defined: processResources, via: 'registry()', plant: 'self.resources.release(id, owner, None)' },
   { call: 'observe', defined: launch, via: 'samples_for_key(', plant: 'permit.observe()' },
