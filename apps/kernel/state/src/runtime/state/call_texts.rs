@@ -200,6 +200,23 @@ impl KernelRuntimeState {
             })
     }
 
+    pub fn is_live_owner_agent_for_slices(&self, agent_id: &str) -> bool {
+        let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
+            return false;
+        };
+        if agent.archived()
+            || agent.works_for_a_guest()
+            || agent.remote_execution().is_some()
+            || !self.acts_for_kernel_owner(agent.owner_user_id())
+        {
+            return false;
+        }
+        let Ok(session) = self.owned.session_store.get_session(agent.session_id()) else {
+            return false;
+        };
+        !self.sends_for_a_guest(&session, &agent)
+    }
+
     /// Whether an elevated request of an agent that sends for a guest is carried out now: what it starts is the guest's.
     /// Such a request names no agent as the parent of the new one, so the usual check does not see it.
     pub fn is_carried_out_elevated_for_a_guest(&self) -> bool {

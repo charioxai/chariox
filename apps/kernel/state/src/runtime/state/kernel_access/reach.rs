@@ -64,9 +64,13 @@ pub fn reach_need(request: &LocalDaemonRequest) -> ReachNeed {
             request,
             LocalDaemonRequest::RespondToInteraction(_)
                 | LocalDaemonRequest::StartProviderLogin(_)
+                | LocalDaemonRequest::StartSliceProviderLogin(_)
                 | LocalDaemonRequest::SendProviderLoginVaultEntry(_)
         )
     {
+        return ReachNeed::Owner;
+    }
+    if matches!(request, LocalDaemonRequest::ImportSliceProviderAuth(_)) {
         return ReachNeed::Owner;
     }
     if sudo_request_forbidden(request) {

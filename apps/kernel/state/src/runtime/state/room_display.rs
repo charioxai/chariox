@@ -141,8 +141,9 @@ impl KernelRuntimeState {
         let binding = self
             .room_environment_slice(session_id)?
             .ok_or_else(|| display_error("Room has no bound Environment slice"))?;
-        let slice = self.resolve_slice(slice_ref)?;
-        if binding.slice_id != slice.id {
+        let slice = self.resolve_slice(&binding.slice_id)?;
+        let requested = slice_ref.trim();
+        if requested != slice.id && requested != slice.name {
             return Err(display_error(
                 "requested slice is not the Room Environment slice",
             ));
