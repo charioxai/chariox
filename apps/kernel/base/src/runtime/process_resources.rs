@@ -108,6 +108,8 @@ mod projection;
 mod sampling;
 mod session_sweep;
 mod still;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub use still::hold_ticking_command_at_for_test;
 pub use still::{
     still_command_for_key, still_command_for_key_with_output, StillCommand, QUIET_AFTER_MS,
     STILL_AFTER_MS,

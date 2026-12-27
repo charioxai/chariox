@@ -491,6 +491,17 @@ async fn row2548_low_cpu_hung_command_reports_name_age_and_last_output_and_ends_
     // At 11 min (past STALLED_AFTER_MS but before QUIET_AFTER_MS), a ticking low-CPU command
     // does not fire yet (protecting 12-minute silent remote builds, row 2252).
     let at_eleven = crate::session::unix_epoch_ms() + STALLED_AFTER_MS + 60_000;
+    // Advancing just the sweep would make even a fresh sample look eleven minutes dead.
+    let mut sampling = None;
+    for _ in 0..10 {
+        sampling =
+            crate::runtime::process_resources::hold_ticking_command_at_for_test(&run, at_eleven);
+        if sampling.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    let sampling = sampling.expect("the command must wake without doing sustained work");
     for _ in 0..10 {
         step.runtime
             .reconcile_provider_stalls(at_eleven)
@@ -539,6 +550,7 @@ async fn row2548_low_cpu_hung_command_reports_name_age_and_last_output_and_ends_
     assert_eq!(still_raised.len(), 1);
     assert_eq!(still_raised[0].id(), first_card_id);
 
+    drop(sampling);
     // Ending the command terminates only the hung command while the provider and turn continue.
     let notice = owned.provider_stalls.lock().unwrap()[&step.agent]
         .notice

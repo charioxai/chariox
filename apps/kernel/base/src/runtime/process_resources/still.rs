@@ -299,6 +299,21 @@ pub struct StillCommand {
     pub last_output_line: Option<String>,
 }
 
+/// Keep the last real tick on the test clock while the stall sweeps advance.
+/// Only a command that has actually woken without resetting its quiet period qualifies.
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub fn hold_ticking_command_at_for_test(key: &str, at: u64) -> Option<std::sync::mpsc::Sender<()>> {
+    let state = observation_for_key(key)?;
+    let resume = super::pause_sampling_for_key(key);
+    let mut observation = state.lock().unwrap();
+    let seen = observation
+        .still
+        .values_mut()
+        .find(|seen| seen.since_ms > seen.quiet_since_ms)?;
+    seen.since_ms = at;
+    Some(resume)
+}
+
 /// The longest standing command of `key` that began at or after `started_after_ms`.
 pub fn still_command_for_key(
     key: &str,
