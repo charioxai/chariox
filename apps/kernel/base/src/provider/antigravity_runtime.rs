@@ -3471,6 +3471,9 @@ for line in sys.stdin:
     #[test]
     fn antigravity_mid_turn_handover_adopts_live_child_and_continues_turn_without_resending_prompt()
     {
+        // Handover keeps the old process monitor alive until exec. This test
+        // adopts in place, so exiting the test process must release it.
+        crate::test_support::isolated_env_test!();
         let tag = format!("{}-{:08x}", std::process::id(), rand::random::<u32>());
         let gate_path = std::env::temp_dir().join(format!("chariox-ag-handover-gate-{tag}"));
         let count_path = std::env::temp_dir().join(format!("chariox-ag-handover-count-{tag}"));

@@ -1780,6 +1780,9 @@ cat >/dev/null
     // start phase: no early restart and no fresh start budget.
     #[test]
     fn a_hot_reload_keeps_a_starting_turn_s_start_deadline() {
+        // Handover keeps the old process monitor alive until exec. This test
+        // adopts in place, so exiting the test process must release it.
+        crate::test_support::isolated_env_test!();
         let worktree = crate::test_support::TestWorktree::new("claude-reload-start");
         let run = RuntimeProviderRun::new(
             "provider-run-reload-start",
@@ -1851,6 +1854,9 @@ cat >/dev/null
     #[cfg(unix)]
     #[test]
     fn a_predecessor_handover_without_own_turn_state_is_adopted() {
+        // Handover keeps the old process monitor alive until exec. This test
+        // adopts in place, so exiting the test process must release it.
+        crate::test_support::isolated_env_test!();
         let worktree = crate::test_support::TestWorktree::new("claude-reload-predecessor");
         let run = RuntimeProviderRun::new(
             "provider-run-reload-predecessor",
