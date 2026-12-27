@@ -1353,9 +1353,11 @@ other `session_id` is denied before lookup. The room history tools
 (`chariox.history.search`, `chariox.history.read`) follow the same rule.
 `chariox.history.read` returns up to 65,536 Unicode characters from a protected
 public message. Start with its `event_ref` alone. While `next_offset` is a number,
-pass it as `offset` with that same reference. A null `next_offset` ends the message.
+pass it as `offset` with that same reference. A null `next_offset` ends what is kept:
+the first 65,536 characters of a message. `event.truncated` stays true on that last page
+when the message was longer; the person's view of the conversation shows all of it.
 Every page checks the caller's current access and protection rules. Search indexes
-the first page and reports messages with longer text in `coverage.truncated_events`.
+the same characters and reports longer messages in `coverage.truncated_events`.
 `chariox.history.turn` also reads one turn in another room of the same owner: its answer and, when
 it failed, its `outcome` and `failure_reason`, and nothing else. The caller names the exact
 `agent_ref` (agent id) and `turn_ref`, and either is above that agent or was told that turn's answer

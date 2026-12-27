@@ -64,12 +64,16 @@ pub struct PublicHistoryDocument {
 const PUBLIC_HISTORY_PAGE_CHARS: usize = 64 * 1024;
 
 impl PublicHistoryDocument {
-    // The full sanitized message stays in document_json, where registry updates
-    // can invalidate it. Only its first page belongs in the search index.
-    fn index_length(&mut self) -> usize {
-        let end = self.text.char_indices().nth(PUBLIC_HISTORY_PAGE_CHARS);
-        self.truncated = end.is_some();
-        end.map_or(self.text.len(), |(i, _)| i)
+    /// Keeps the first page. The whole message is in `history_events`; a second full copy here
+    /// would be rewritten with every piece of a streamed answer. Never clears the mark: a
+    /// message stored without its rest says so on each page that is read from it.
+    fn keep_first_page(&mut self) -> bool {
+        let Some((end, _)) = self.text.char_indices().nth(PUBLIC_HISTORY_PAGE_CHARS) else {
+            return false;
+        };
+        self.text.truncate(end);
+        self.truncated = true;
+        true
     }
 
     /// Take one page in Unicode characters after protection has covered the entire message.
@@ -80,10 +84,9 @@ impl PublicHistoryDocument {
             .nth(offset)
             .map_or(self.text.len(), |(i, _)| i);
         self.text.drain(..start);
-        let end = self.index_length();
-        self.text.truncate(end);
+        let more = self.keep_first_page();
         self.text.shrink_to_fit();
-        self.truncated.then(|| offset + PUBLIC_HISTORY_PAGE_CHARS)
+        more.then(|| offset + PUBLIC_HISTORY_PAGE_CHARS)
     }
 
     fn preview(mut self) -> Self {
@@ -475,7 +478,18 @@ impl OperationalHistoryStore {
             return Err(invalid_search());
         }
         let connection = self.lock_read_connection(Some(room))?;
-        read_public_document(&connection, owner, room, event_ref)
+        let mut message = read_public_document(&connection, owner, room, event_ref)?;
+        // Kernels before v0.1.3 was released stored some messages whole, and marked those too.
+        if let Some(whole) = message.as_mut().filter(|message| {
+            message
+                .text
+                .char_indices()
+                .nth(PUBLIC_HISTORY_PAGE_CHARS)
+                .is_some()
+        }) {
+            whole.truncated = false;
+        }
+        Ok(message)
     }
 
     pub fn public_history_turn_locked(
@@ -858,19 +872,20 @@ pub fn write_public_document(
         }
         message.text.truncate(boundary);
         message.text.push_str(&projected.text);
-        let end = message.index_length();
+        message.truncated |= projected.truncated;
+        message.keep_first_page();
         connection.execute(
             "UPDATE public_history SET text=?2,document_json=?3 WHERE sequence=?1",
-            params![sequence, &message.text[..end], encode(&message)?],
+            params![sequence, message.text, encode(&message)?],
         )?;
         sequence
     } else {
         let Some(mut doc) = projector.project(event) else {
             return Ok(());
         };
-        let end = doc.index_length();
+        doc.keep_first_page();
         connection.execute("INSERT INTO public_history(sequence,event_ref,owner_user_id,session_id,agent_id,kind,text,document_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![doc.sequence as i64,doc.event_ref,doc.owner_user_id,doc.session_id,doc.agent_id,history_event_kind_key(doc.kind),&doc.text[..end],encode(&doc)?])?;
+            params![doc.sequence as i64,doc.event_ref,doc.owner_user_id,doc.session_id,doc.agent_id,history_event_kind_key(doc.kind),doc.text,encode(&doc)?])?;
         doc.sequence as i64
     };
     connection.execute(

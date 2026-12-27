@@ -945,9 +945,17 @@ fn public_history_assembled_answer_is_bounded_and_uses_only_retained_public_part
         .read_public_message_locked("owner", "room", &second.event_id)
         .unwrap()
         .unwrap();
-    assert_eq!(tail.take_page(64 * 1024), None);
-    assert_eq!(tail.text, "界".repeat(80_000 - 64 * 1024));
-    assert!(!tail.truncated);
+    assert_eq!(
+        tail.text.chars().count(),
+        64 * 1024,
+        "only the first page is stored"
+    );
+    assert_eq!(tail.take_page(60_000), None);
+    assert_eq!(tail.text.chars().count(), 64 * 1024 - 60_000);
+    assert!(
+        tail.truncated,
+        "the last page of a cut message says that it was cut"
+    );
     f.store
         .connection
         .lock()
@@ -980,6 +988,101 @@ fn public_history_assembled_answer_is_bounded_and_uses_only_retained_public_part
             .truncated,
         "a full buffer must report an omitted later delta"
     );
+}
+
+#[test]
+fn a_streamed_answer_never_rewrites_more_than_its_first_page() {
+    // The record of a long answer stays one page, whatever number of pieces follows, and a
+    // record that a test kernel before v0.1.3 stored whole still opens and reads to its end.
+    let f = Fixture::new();
+    let append = |text: String| {
+        f.store
+            .append_transcript(
+                &SessionHistoryEntry::provider_output(
+                    "room",
+                    "run",
+                    Some("peer"),
+                    crate::terminal::TerminalOutputKind::ProviderOutput,
+                    Some("message".into()),
+                    text,
+                ),
+                HistoryEventTurnContext {
+                    public_history_owner_user_id: Some("owner".into()),
+                    session_id: Some("room".into()),
+                    agent_id: Some("peer".into()),
+                    provider_run_id: Some("run".into()),
+                    prompt_id: Some("prompt".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let stored = |store: &OperationalHistoryStore| {
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*),sum(length(text)),sum(length(document_json)) FROM public_history",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let first = append("a".repeat(10_000));
+    for _ in 1..200 {
+        append("a".repeat(10_000));
+    }
+    let (rows, text, document) = stored(&f.store);
+    assert_eq!((rows, text), (1, 64 * 1024));
+    assert!(document < 64 * 1024 + 1_000, "the record holds {document}");
+
+    // What such a kernel wrote: the first page to search, the whole message beside it.
+    let whole = format!("{}last word", "b".repeat(200_000));
+    f.store
+        .connection
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE public_history SET text=?1,
+             document_json=json_set(document_json,'$.text',?2,'$.truncated',json('true'))",
+            params!["b".repeat(64 * 1024), whole],
+        )
+        .unwrap();
+    let reopened = OperationalHistoryStore::open(f.store.path().to_path_buf()).unwrap();
+    let (mut read, mut offset) = (String::new(), 0);
+    loop {
+        let _guard = reopened.lock_public_history().unwrap();
+        let mut page = reopened
+            .read_public_message_locked("owner", "room", &first.event_id)
+            .unwrap()
+            .unwrap();
+        let next = page.take_page(offset);
+        read.push_str(&page.text);
+        assert_eq!(page.truncated, next.is_some(), "nothing is missing here");
+        let Some(next) = next else { break };
+        offset = next;
+    }
+    assert!(read == whole);
+    // The next piece brings the record back to one page, and it says so.
+    append("a later piece".into());
+    let (rows, text, document) = stored(&f.store);
+    assert_eq!((rows, text), (1, 64 * 1024));
+    assert!(document < 64 * 1024 + 1_000, "the record holds {document}");
+    let _guard = f.store.lock_public_history().unwrap();
+    let mut page = f
+        .store
+        .read_public_message_locked("owner", "room", &first.event_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.take_page(0), None);
+    assert!(page.truncated);
 }
 
 #[test]
