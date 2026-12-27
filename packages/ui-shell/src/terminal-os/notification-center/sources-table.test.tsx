@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
+import { notificationCenterStyles } from "./notification-center-styles.js"
 import { SourcesTable } from "./sources-table.js"
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -49,5 +50,18 @@ test("Row 1648: Notification Center > Sources gives Last fired enough shared Dat
   assert.ok(
     lastFiredPct >= 10 && lastFiredPct >= checkedPct,
     `Last fired column width (${byLabel.get("Last fired")}) must be >= 10% and >= Checked (${byLabel.get("Checked")}) so "Last fired" does not truncate`,
+  )
+})
+
+test("Row 2115: phone Sources rows flush-align the ServiceSection title button and keep a gap between machine name and status dot", () => {
+  assert.match(
+    notificationCenterStyles,
+    /\.center-view\s+\[data-inventory-table\]\s*>\s*tbody\s*>\s*tr\s*>\s*th\s*>\s*\.phone-service-row\s*\{\s*padding:\s*0;\s*\}/,
+    "phone ServiceSection title button inside Sources table th must reset UA button padding so the title aligns flush with the lines below",
+  )
+  assert.match(
+    notificationCenterStyles,
+    /\.center-view\s+\[data-inventory-table\]\s*>\s*tbody\s*>\s*tr\s*>\s*td:nth-child\(n\+3\):not\(:last-child\)\s*\{[^}]*display:\s*inline-flex;[^}]*gap:\s*var\(--density-gap\);/,
+    "phone Sources metadata cells must gap their inline-flex children so the machine name does not touch the green KernelStatusLine dot",
   )
 })
