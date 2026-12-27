@@ -1038,3 +1038,148 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
         .unwrap();
     runner.abort();
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn unlocked_no_agent_dismiss_clears_talk_and_resumes_paused_read_aloud() {
+    use crate::local::{
+        DeviceCommand, LockCommand, VoiceConversationFeedEvent, VoiceConversationTarget,
+    };
+    use crate::voice::conversation::NewReadAloud;
+
+    let f = Fixture::with_child_provider("dev-stub");
+    let state = f.runtime.clone();
+    let owner = state.kernel_owner_user_id();
+    let device = state.device_services_arc();
+    assert!(!device.is_locked());
+    assert!(
+        state.talk_agent(&owner).is_none(),
+        "test requires unlocked phone with no assistant and no talk_to target"
+    );
+
+    let read_aloud = state
+        .voice_conversations()
+        .start_read_aloud(NewReadAloud {
+            owner_id: owner.clone(),
+            from_device_screen: true,
+            target: VoiceConversationTarget {
+                session_id: f.room.clone(),
+                agent_id: f.child.clone(),
+            },
+            agent_name: "Assistant".to_owned(),
+            voice: state.voice_service(),
+            vault: None,
+            vault_open: None,
+        })
+        .await
+        .unwrap();
+    let mut ra_watch = state
+        .voice_conversations()
+        .watch(&owner, &read_aloud.conversation_id)
+        .unwrap();
+
+    let state_task = state.clone();
+    let runner = tokio::spawn(async move {
+        state_task.run_press_to_talk().await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    async fn recv_stop_playback(watch: &mut crate::voice::conversation::ConversationWatch) -> bool {
+        tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if matches!(
+                    watch.events.recv().await,
+                    Ok(VoiceConversationFeedEvent::StopPlayback)
+                ) {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    // Double press unlocked with no assistant -> shows NoAgent and pauses ReadAloud.
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Talk { on: true }))
+        .await
+        .unwrap();
+    let shown = wait_talk_state(
+        &device,
+        "unlocked NoAgent banner",
+        Duration::from_secs(2),
+        |t| {
+            t.as_ref()
+                .is_some_and(|talk| talk.state == LockTalkState::NoAgent)
+        },
+    )
+    .await
+    .expect("unlocked press without assistant must show NoAgent");
+    assert_eq!(shown.state, LockTalkState::NoAgent);
+    assert!(
+        recv_stop_playback(&mut ra_watch).await,
+        "NoAgent press must pause active ReadAloud via StopPlayback"
+    );
+
+    // Dismissing Talk while unlocked must clear the banner and release the ReadAloud pause.
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Talk { on: false }))
+        .await
+        .unwrap();
+    wait_talk_state(
+        &device,
+        "clear unlocked NoAgent banner on dismiss",
+        Duration::from_secs(2),
+        |t| t.is_none(),
+    )
+    .await;
+    assert!(
+        !device.is_locked(),
+        "dismissing unlocked NoAgent must keep the phone unlocked"
+    );
+    // Re-suspending ReadAloud emits StopPlayback only if the prior ReadAloudPause was dropped (count back to 0).
+    {
+        let _resume_probe = state.voice_conversations().suspend_read_aloud(&owner);
+        assert!(
+            recv_stop_playback(&mut ra_watch).await,
+            "ReadAloud pause must be released on NoAgent dismissal so playback resumes"
+        );
+    }
+
+    // A follow-up double press must work cleanly rather than getting stuck on a stopping guard.
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Talk { on: true }))
+        .await
+        .unwrap();
+    let shown_again = wait_talk_state(
+        &device,
+        "second unlocked NoAgent banner after dismiss",
+        Duration::from_secs(2),
+        |t| {
+            t.as_ref()
+                .is_some_and(|talk| talk.state == LockTalkState::NoAgent)
+        },
+    )
+    .await
+    .expect("follow-up unlocked press must show NoAgent again");
+    assert_eq!(shown_again.state, LockTalkState::NoAgent);
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Talk { on: false }))
+        .await
+        .unwrap();
+    wait_talk_state(
+        &device,
+        "clear second unlocked NoAgent banner",
+        Duration::from_secs(2),
+        |t| t.is_none(),
+    )
+    .await;
+
+    drop(ra_watch);
+    state
+        .voice_conversations()
+        .end(&owner, &read_aloud.conversation_id, "done")
+        .await
+        .unwrap();
+    runner.abort();
+}
