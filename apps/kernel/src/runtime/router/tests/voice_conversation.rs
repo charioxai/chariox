@@ -983,18 +983,17 @@ impl ScriptedTalkHarness {
 
     fn start_with_config(
         temp: crate::test_temp_dir::TestTempDir,
-        config: crate::config::DaemonConfig,
+        mut config: crate::config::DaemonConfig,
     ) -> Self {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
         let stand_in = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        std::env::set_var(
-            "CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI",
+        config.duplex_voice_endpoint_overrides_for_tests.insert(
+            crate::voice_capabilities::DuplexFront::OpenAiRealtime,
             format!("ws://{}/v1/realtime", stand_in.local_addr().unwrap()),
         );
         let harness = LocalRouterTestHarness::with_config(config);
-        std::env::remove_var("CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI");
         let vault = harness.runtime_state().credential_vault_config();
         crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault)
             .unwrap()
