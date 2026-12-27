@@ -30,10 +30,17 @@ function layoutFor({layout_width:width,layout_height:height},viewport) {
 }
 const MAX_COPIES=8;
 export class MirrorService {
-  constructor(host) {this.host=host;this.v2=new Mirror2(this);this.now=()=>performance.now();this.streams=new Map();this.expiry=setInterval(()=>this.expire(),5000);this.expiry.unref?.();}
+  constructor(host) {this.host=host;this.v2=new Mirror2(this);this.now=()=>performance.now();this.streams=new Map();this.expiry=null;}
+  syncExpiry() {
+    if (this.streams.size > 0) {
+      if (!this.expiry) { this.expiry = setInterval(() => this.expire(), 5000); this.expiry.unref?.(); }
+    } else if (this.expiry) {
+      clearInterval(this.expiry); this.expiry = null;
+    }
+  }
   invalidate() {for(const stream of this.streams.values()){if(stream.wire===2){this.v2.invalidate(stream);continue;}stream.previous=null;stream.observed=null;stream.resources.clear();stream.cache.clear();stream.policy=null;stream.epochs=[];stream.refinePending=false;}}
-  clear() {this.initialStyles=null;for(const id of [...this.streams.keys()])this.drop(id);}
-  drop(id,{releaseBackground=true}={}) {const stream=this.streams.get(id);this.streams.delete(id);if(stream){this.host.noteMirrorDropped?.(stream);this.host.releaseLayout?.(stream.tab_id,id);if(releaseBackground)void this.host.releaseUnwatchedBackground?.(stream.tab_id)?.catch?.(()=>{});}if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
+  clear() {this.initialStyles=null;for(const id of [...this.streams.keys()])this.drop(id);this.syncExpiry();}
+  drop(id,{releaseBackground=true}={}) {const stream=this.streams.get(id);this.streams.delete(id);this.syncExpiry();if(stream){this.host.noteMirrorDropped?.(stream);this.host.releaseLayout?.(stream.tab_id,id);if(releaseBackground)void this.host.releaseUnwatchedBackground?.(stream.tab_id)?.catch?.(()=>{});}if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
   // The kernel needs the browser to itself for a moment: every waiting credit answers now and its viewer asks again.
   endWaits() {for(const stream of this.streams.values())if(stream.wire===2)this.v2.hurry(stream);}
   canResolveLeaving(command) {return this.v2.canResolveLeaving(command);}
@@ -175,7 +182,7 @@ export class MirrorService {
       };
       await current();
       const releaseRender=await this.host.browser.inputCapture.hold(connection,sessionId,{knownVisible:command._known_visible===true||tab.target_id===this.host.activeTarget});
-      try{const initialDocument=await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,childSplice:command.child_splice===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));}
+      try{const initialDocument=await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,childSplice:command.child_splice===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));this.syncExpiry();}
 
       catch(error){await releaseRender().catch(()=>{});throw error;}
       const stream=this.streams.get(subscription_id);
@@ -200,6 +207,7 @@ export class MirrorService {
       if(this.streams.get(subscription_id)!==stream)throw new UserDomainRefusal('stale_reference','mirror_retired');
       return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{}),...(command.child_splice===true?{child_splice:true}:{}),...(initial_packet?{initial_packet}:{})};}
     this.streams.set(subscription_id,{scope,audience,tab_id:tab.tab_id,sequence:0,epochs:[],previous:null,resources:new Map(),cache:new Map(),hasher:new MirrorTreeHasher(),fallback:new Set(),expires:Date.now()+lifetime,policy:null});
+    this.syncExpiry();
     return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale};
     } catch(error) {await this.host.releaseLayout?.(tab.tab_id,subscription_id);throw error;}
   }

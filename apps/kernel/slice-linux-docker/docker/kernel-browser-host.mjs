@@ -321,8 +321,7 @@ export class KernelBrowserHost {
     this.commitsToRead = new Set(); this.frozenTargets = new Map(); this.freezingTargets = new Set(); this.mediaPausedTargets = new Set(); this.pausedMedia = new Map(); this.mediaCheckedTargets = new Set(); this.audioPlayingTargets = new Set(); this.domAudioTargets = new Set(); this.silentSince = new Map();
     this.activeUploads = new Set();
     this.unwatchedTimer = null; this.unwatchedTimerAt = Infinity;
-    this.shownTimer = setInterval(() => { this.freezing ??= this.freezeIdleShown().catch(() => {}).finally(() => { this.freezing = null; }); }, SHOWN_IDLE_CHECK_MS);
-    this.shownTimer.unref?.();
+    this.shownTimer = null;
     this.timing = displayTiming(root);
     this.visitedLinks = new VisitedLinks();
     this.stalls = stallWatch(this.timing);
@@ -851,6 +850,7 @@ export class KernelBrowserHost {
         }, () => {});
       }
       this.stateSignal.notify();
+      this.syncShownTimer();
     } catch (error) {
       deferredTabGroups?.close?.();
       await this.stopNow({ recovering: true, preserveDesktop });
@@ -1635,6 +1635,8 @@ export class KernelBrowserHost {
       this.keepaliveTarget = null;
       this.replacingKeepalive = null;
       this.keepaliveReplacements = 0;
+      clearTimeout(this.unwatchedTimer); this.unwatchedTimer = null; this.unwatchedTimerAt = Infinity;
+      this.syncShownTimer();
       this.timing.flush?.();
       const errors=this.displayTeardownErrors.splice(0);
       if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: owned display teardown failed');
@@ -2011,6 +2013,7 @@ export class KernelBrowserHost {
     if (history) await withinMs(history, 10);
     const result = this.tabState();
     if (!this.restoring && !this.stopping) await this.save();
+    this.syncShownTimer();
     return result;
   }
   /** Review #1016 P1: whether `tab` is Chrome's active Tab right now (live, not the last observation). */
@@ -2481,6 +2484,7 @@ export class KernelBrowserHost {
       if (committed) {
         this.deferredRestoreTabs.delete(tabId);
         this.header.invalidate(tabId);
+        this.syncShownTimer();
       } else {
         deferred.navigated = true;
       }
@@ -2936,6 +2940,7 @@ export class KernelBrowserHost {
     this.tabUnwatchedAt.delete(tab.tab_id);
     this.mediaPausedTargets.delete(tab.target_id);
     this.mediaCheckedTargets.delete(tab.target_id);
+    this.syncShownTimer();
   }
   noteTabUnwatched(tabId, now = Date.now()) {
     if (!tabId) return;
@@ -2943,6 +2948,28 @@ export class KernelBrowserHost {
     if (!tab || this.isTabActiveOrProtected(tab, now)) return;
     if (!this.tabUnwatchedAt.has(tabId)) this.tabUnwatchedAt.set(tabId, now);
     this.scheduleUnwatchedCheck(undefined, now);
+    this.syncShownTimer();
+  }
+  needsShownTimer() {
+    if (!this.browser || this.stopped || this.stopping) return false;
+    if (this.audio.size > 0) return true;
+    for (const tab of this.tabs.values()) {
+      if (!this.isDeferredUnloaded(tab.tab_id) && !this.frozenTargets.has(tab.target_id)) return true;
+    }
+    return false;
+  }
+  syncShownTimer() {
+    if (this.needsShownTimer()) {
+      if (!this.shownTimer) {
+        this.shownTimer = setInterval(() => {
+          this.freezing ??= this.freezeIdleShown().catch(() => {}).finally(() => { this.freezing = null; });
+        }, SHOWN_IDLE_CHECK_MS);
+        this.shownTimer.unref?.();
+      }
+    } else if (this.shownTimer) {
+      clearInterval(this.shownTimer);
+      this.shownTimer = null;
+    }
   }
   scheduleUnwatchedCheck(explicitDelayMs, now = Date.now()) {
     if (!this.browser || this.stopping || this.stopped) return;
@@ -3060,6 +3087,7 @@ export class KernelBrowserHost {
       await frozen.connection.send('Page.setWebLifecycleState', { state: 'active' }, frozen.sessionId).catch(() => {});
       this.mirror.wakeTarget?.(targetId);
     }
+    this.syncShownTimer();
   }
   shouldKeepBackgroundAudio(tab, { audioPlaying = 0, liveStreamPlaying = 0, pausedAudibleCount = 0, timedOut = false } = {}) {
     if (liveStreamPlaying > 0) return true;
@@ -3422,6 +3450,7 @@ export class KernelBrowserHost {
     const shown = freezeActive().catch(() => {}).finally(() => { if (this.freezingShown === shown) this.freezingShown = null; });
     this.freezingShown = shown;
     await shown;
+    this.syncShownTimer();
   }
   async wakeShown() {
     await this.freezingShown?.catch?.(() => {});
@@ -3436,6 +3465,7 @@ export class KernelBrowserHost {
     }
     await frozen.connection.send('Page.setWebLifecycleState', { state: 'active' }, frozen.sessionId).catch(() => {});
     if (frozen.targetId) this.mirror.wakeTarget?.(frozen.targetId);
+    this.syncShownTimer();
   }
   async releaseBackground(targetId) {
     const hold = this.backgroundHolds.get(targetId);
@@ -3962,12 +3992,14 @@ export class KernelBrowserHost {
     // host speakers stay silent when speaker === false (no same-computer viewer on this tab).
     if (command.op === "audio_subscribe") {
       if (agentRequest) throw new UserDomainRefusal("not_granted", "browser audio is for remote viewers");
-      return this.audio.subscribe({
+      const sub = await this.audio.subscribe({
         tab_id: tab.tab_id,
         target_id: tab.target_id,
         generation: this.generation,
         speaker: command.speaker !== false,
       });
+      this.syncShownTimer();
+      return sub;
     }
     if (command.op === "audio_set_speaker") {
       if (agentRequest) throw new UserDomainRefusal("not_granted", "browser audio is for remote viewers");
@@ -4647,6 +4679,7 @@ export class KernelBrowserHost {
       if (request.method === "host.browser" && request.params?.op === "audio_unsubscribe") {
         const { unsubscribed, tab_id } = await this.audio.unsubscribe(request.params?.subscription_id);
         if (tab_id) { this.releaseViewerBackgroundHold(tab_id); this.noteTabUnwatched(tab_id); }
+        this.syncShownTimer();
         return { id: request.id, ok: true, result: { unsubscribed } };
       }
       if (request.method === "host.browser") {
