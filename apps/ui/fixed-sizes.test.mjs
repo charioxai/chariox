@@ -56,3 +56,106 @@ test("Files keeps the path's row while the folder is still being asked for", { t
   assert.ok(before > 20)
   assert.equal(before, after)
 })
+
+test("row 2724: phone incoming/active call prompt composer and call banner controls meet 44px touch targets while desktop stays compact", { timeout: 60_000 }, async t => {
+  const opened = await openPage(t)
+  if (!opened) return
+  const bundle = await build({
+    stdin: {
+      contents: `
+        import { incomingCallStyles } from "./incoming-call-surface.js"
+        export const styles = incomingCallStyles
+      `,
+      resolveDir: join(import.meta.dirname, "../../packages/ui-shell/dist/terminal-os/programs/phone"),
+    },
+    bundle: true,
+    write: false,
+    format: "iife",
+    globalName: "callSurfaceFixture",
+    platform: "browser",
+    define: { "process.env.NODE_ENV": '"production"', "import.meta.url": '"https://chariox.local/app.js"' },
+  })
+
+  const html = `
+    <div class="shell">
+      <div class="incoming-call-screen">
+        <div class="incoming-call-screen-bottom">
+          <div class="prompt-bar call-phone-prompt" data-phone-call-prompt>
+            <form class="prompt-box">
+              <input type="text" class="call-prompt-input" placeholder="Guide the call agent" />
+              <span class="prompt-toolbar">
+                <button type="button" class="prompt-icon-button" data-action="call-mic" aria-label="Dictate">M</button>
+                <button type="submit" class="send-button" data-action="send-call-guidance" aria-label="Send">S</button>
+              </span>
+            </form>
+          </div>
+        </div>
+      </div>
+      <div class="center-view incoming-call-banners">
+        <article class="center-card">
+          <div data-call-actions>
+            <button type="button" class="button-inverted" data-choice-id="take_over">Take over</button>
+            <button type="button" class="button-danger" data-solid="true" data-choice-id="hang_up">Hang up</button>
+            <button type="button" class="button-secondary" data-choice-id="mute">Mute</button>
+          </div>
+          <div class="call-banner-guidance-wrap">
+            <form class="call-banner-guidance">
+              <input type="text" data-action="banner-guidance-input" placeholder="Guide the call agent" />
+              <button type="button" class="prompt-icon-button" data-action="banner-mic" aria-label="Dictate">M</button>
+              <button type="submit" class="send-button" data-action="banner-send" aria-label="Send">S</button>
+            </form>
+          </div>
+        </article>
+      </div>
+    </div>
+  `
+
+  await opened.page.setViewportSize({ width: 390, height: 844 })
+  await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}</style><div class="terminal-os">${html}</div>`)
+  await opened.page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await opened.page.evaluate(() => {
+    const s = document.createElement("style")
+    s.textContent = globalThis.callSurfaceFixture.styles
+    document.head.append(s)
+  })
+
+  const phone = await opened.page.evaluate(() => {
+    const rect = sel => {
+      const el = document.querySelector(sel)
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 }
+    }
+    return {
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      callInput: rect(".call-prompt-input"),
+      callMic: rect('[data-action="call-mic"]'),
+      callSend: rect('[data-action="send-call-guidance"]'),
+      bannerTakeOver: rect('[data-choice-id="take_over"]'),
+      bannerHangUp: rect('[data-choice-id="hang_up"]'),
+      bannerMute: rect('[data-choice-id="mute"]'),
+      bannerInput: rect('[data-action="banner-guidance-input"]'),
+      bannerMic: rect('[data-action="banner-mic"]'),
+      bannerSend: rect('[data-action="banner-send"]'),
+    }
+  })
+  assert.equal(phone.overflowX, false, "phone call surface controls must not overflow horizontally")
+  for (const [name, box] of Object.entries(phone)) {
+    if (name === "overflowX") continue
+    assert.ok(box, `expected rendered call control ${name}`)
+    assert.ok(box.h >= 44, `phone call ${name} height ${box.h} < 44`)
+    if (["callMic", "callSend", "bannerMic", "bannerSend"].includes(name)) {
+      assert.ok(box.w >= 44, `phone call ${name} width ${box.w} < 44`)
+    }
+  }
+
+  await opened.page.setViewportSize({ width: 1440, height: 900 })
+  const desktop = await opened.page.evaluate(() => ({
+    bannerTakeOverH: Math.round(document.querySelector('[data-choice-id="take_over"]').getBoundingClientRect().height),
+    bannerMicH: Math.round(document.querySelector('[data-action="banner-mic"]').getBoundingClientRect().height),
+    callMicH: Math.round(document.querySelector('[data-action="call-mic"]').getBoundingClientRect().height),
+  }))
+  assert.ok(desktop.bannerTakeOverH <= 32, `desktop banner Take over should stay compact, got ${desktop.bannerTakeOverH}`)
+  assert.ok(desktop.bannerMicH <= 32, `desktop banner mic should stay compact, got ${desktop.bannerMicH}`)
+  assert.ok(desktop.callMicH <= 34, `desktop call prompt mic should stay compact, got ${desktop.callMicH}`)
+})
