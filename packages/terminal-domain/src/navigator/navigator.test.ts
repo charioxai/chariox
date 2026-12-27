@@ -2151,28 +2151,20 @@ test("row 2568: remembered launch seeds missing providers on cold start but neve
   const link = latest("k1")!
   link.answer = request => {
     if ("GetClientCatalogSnapshot" in request) {
-      return {
-        ClientCatalogSnapshot: {
-          snapshot: {
-            revisions: {
-              provider_accounts: "rev-1",
-              provider_catalog: "rev-1",
-              provider_commands: "rev-1",
-              terminal_commands: "rev-1",
-            },
-            provider_catalog: minimalCatalog,
-            provider_accounts: [],
-            provider_commands: {
-              codex: {
-                provider: "codex",
-                display_name: "Codex Live",
-                backends: [{ id: "codex", label: "Codex Live" }],
-                hosts_third_party_models: false,
-              },
-            },
-          },
+      const reply = recordedKernelReply("client-catalog-snapshot")
+      const { snapshot } = reply.ClientCatalogSnapshot
+      snapshot.revisions = { provider_accounts: "rev-1", provider_catalog: "rev-1", provider_commands: "rev-1", terminal_commands: "rev-1" }
+      snapshot.provider_catalog = minimalCatalog
+      snapshot.provider_accounts = []
+      snapshot.provider_commands = {
+        codex: {
+          provider: "codex",
+          display_name: "Codex Live",
+          backends: [{ id: "codex", label: "Codex Live" }],
+          hosts_third_party_models: false,
         },
       }
+      return reply
     }
     return {}
   }

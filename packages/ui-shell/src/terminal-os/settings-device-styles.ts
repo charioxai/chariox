@@ -24,7 +24,7 @@ export const settingsDeviceStyles = `
 .terminal-os .software-update-row[data-update-status="manual"] .kernel-choice-name > small { white-space: normal; overflow-wrap: anywhere; }
 .terminal-os .software-update-row[data-update-status="manual"] .kernel-choice-name { flex: 1 1 auto; }
 .terminal-os .software-update-manual { color: var(--muted); line-height: 1.35; }
-.terminal-os .software-update-manual code { font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); color: var(--fg); overflow-wrap: anywhere; }
+.terminal-os .software-update-manual code { font-family: var(--update-code-font); color: inherit; overflow-wrap: anywhere; }
 .terminal-os .software-update-status { flex: 0 0 auto; color: var(--muted); white-space: nowrap; }
 .terminal-os .wifi-section-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); margin-top: var(--density-gap); }
 .terminal-os [data-wifi-settings] .nav-row-compact { min-height: var(--density-row); padding-inline: 0; border-radius: 0; border-bottom: var(--rule); }

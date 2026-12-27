@@ -13,7 +13,6 @@ import {
   type BrowserKeyboardTarget,
 } from "../kernel-browser/phone-keyboard-sink.js"
 import { bindBrowserCanvasInput } from "../kernel-browser/canvas-text-input.js"
-import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import { isDictatableField, PhoneFieldDictation } from "./phone-field-dictation.js"
 import { computeKeyRects } from "./phone-keyboard/hit-resolver.js"
 import PhoneKeyboardHost from "./phone-keyboard/keyboard-view.js"
@@ -231,7 +230,8 @@ test("Row 2430: Browser page fields dictate via phone keyboard mic -> BrowserKey
   const canvas = doc.createElement("canvas")
   shellEl.append(address, email, password, canvas)
 
-  const canvasSent: KernelBrowserInput[] = []
+  type SendCanvasInput = Parameters<typeof bindBrowserCanvasInput>[1]
+  const canvasSent: Parameters<SendCanvasInput>[0][] = []
   const unbindCanvas = bindBrowserCanvasInput(canvas, input => { canvasSent.push(input) })
   t.after(unbindCanvas)
   const canvasSink = canvas.nextElementSibling as HTMLTextAreaElement

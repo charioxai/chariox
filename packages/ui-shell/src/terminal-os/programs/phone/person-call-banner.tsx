@@ -66,14 +66,14 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-lead > button.call-agent-why:hover { background: linear-gradient(var(--surface-hover), var(--surface-hover)), var(--panel); }
 @container person-call-row (max-width: 870px) { .terminal-os .person-call-banner-lead > .call-agent-why { position: absolute; top: calc(100% + var(--density-gap) * 0.6 + var(--px) * 2); right: 0; } }
 .terminal-os .person-call-banner-actions > .person-call-control:disabled:not([aria-busy="true"]) { opacity: 0.5; cursor: var(--cursor-default); }
-.terminal-os .person-call-banner-actions > .person-call-control[aria-busy="true"] { cursor: progress; border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.terminal-os .person-call-banner-actions > .person-call-control[aria-busy="true"] { cursor: var(--cursor-progress); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
 .terminal-os .person-call-banner-actions > .person-call-control[aria-busy="true"]::after,
 .terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"][aria-busy="true"]::after {
   content: ""; display: inline-block; width: calc(var(--px) * 12); height: calc(var(--px) * 12); flex: 0 0 auto; border-radius: 50%;
   border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 25%, transparent); border-top-color: currentColor;
   animation: phone-control-spin calc(var(--ms) * 900) linear infinite; will-change: transform;
 }
-.terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"][aria-busy="true"] { opacity: 1; cursor: progress; }
+.terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"][aria-busy="true"] { opacity: 1; cursor: var(--cursor-progress); }
 @media (prefers-reduced-motion: reduce) {
   .terminal-os .person-call-banner-actions > .person-call-control[aria-busy="true"]::after,
   .terminal-os .person-call-banner-actions > .button-danger[data-action="phone-hangup"][aria-busy="true"]::after {

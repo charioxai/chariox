@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { structure } from "@chariox/terminal-os-model"
+
 // The room a page's own scrollbar takes beside its document. The kernel measures it on the real page and reports it with the
 // `gutter` operation, zero in its Chrome unless a page asks for `scrollbar-gutter: stable` or a skin on a kernel that shows bars.
 // The copy lays the document out beside an invisible bar of exactly that width, so its text wraps where the page's does. No other
@@ -16,8 +18,8 @@ const parts = ':root::-webkit-scrollbar-thumb,:root::-webkit-scrollbar-track,:ro
 const fullscreenUaLayer = `@layer chariox-native-fullscreen{
 :where(:not(:root)[chariox-fullscreen]){position:fixed!important;inset:0!important;margin:0!important;box-sizing:border-box!important;min-width:0!important;max-width:none!important;min-height:0!important;max-height:none!important;width:100%!important;height:100%!important;transform:none!important;border:0;padding:0;background:transparent;overflow:visible;color:inherit}
 :where(iframe[chariox-fullscreen]){border:0!important;padding:0!important}
-:where(video[chariox-fullscreen],img[chariox-fullscreen],canvas[chariox-fullscreen]){object-fit:contain;background:#000}
-:where([chariox-fullscreen])::backdrop{position:fixed;inset:0;background:#000}
+:where(video[chariox-fullscreen],img[chariox-fullscreen],canvas[chariox-fullscreen]){object-fit:contain;background:${structure["fullscreen-backdrop"]}}
+:where([chariox-fullscreen])::backdrop{position:fixed;inset:0;background:${structure["fullscreen-backdrop"]}}
 }`
 
 /** Chrome and Safari lay a styled bar out at its own width on every platform, overlay scrollbars included. */

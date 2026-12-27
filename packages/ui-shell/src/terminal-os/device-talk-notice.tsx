@@ -11,21 +11,21 @@ export const deviceTalkNoticeStyles = `
 .terminal-os .device-talk-notice {
   position: fixed;
   inset: auto;
-  top: calc(var(--system-row-h, 28px) + var(--density-gap, 8px) * 1.5);
+  top: calc(var(--system-row-h, var(--size-28)) + var(--density-gap, var(--size-8)) * 1.5);
   left: 50%;
   transform: translateX(-50%);
   margin: 0;
-  padding: calc(var(--density-gap, 8px) * 1.1) calc(var(--density-gap, 8px) * 2);
+  padding: calc(var(--density-gap, var(--size-8)) * 1.1) calc(var(--density-gap, var(--size-8)) * 2);
   width: max-content;
-  max-width: min(calc(var(--px, 1px) * 340), calc(100vw - var(--density-gap, 8px) * 4));
-  border-radius: 999px;
-  border: 1px solid var(--line, rgba(255, 255, 255, 0.18));
-  background: var(--panel, #1b1d22);
-  color: var(--ink, #f5f5f7);
+  max-width: min(calc(var(--px) * 340), calc(100vw - var(--density-gap, var(--size-8)) * 4));
+  border-radius: var(--radius-999);
+  border: var(--px) solid var(--line, var(--talk-notice-line));
+  background: var(--panel, var(--talk-notice-panel));
+  color: var(--ink, var(--talk-notice-ink));
   font-weight: 600;
   line-height: 1.3;
   text-align: center;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--talk-notice-shadow);
   z-index: calc(var(--z-toast, 900) * 10);
   pointer-events: none;
 }

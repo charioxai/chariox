@@ -181,7 +181,7 @@ export const incomingCallStyles = `
 .terminal-os .center-view.incoming-call-banners [data-call-actions] { display: flex; align-items: center; gap: var(--density-gap); flex-wrap: wrap; }
 .terminal-os .center-view.incoming-call-banners :is(.center-card-actions, [data-call-actions]) > :is(.button-inverted, .button-danger, .button-success) { height: var(--density-row-compact); min-height: var(--density-row-compact); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block) / 4); border-radius: calc(var(--density-radius) * 0.75); }
 .terminal-os .center-view.incoming-call-banners .center-card-actions > .button-danger[aria-busy="true"],
-.terminal-os .center-view.incoming-call-banners .call-banner-actions > .button-danger[aria-busy="true"] { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); opacity: 1; cursor: progress; }
+.terminal-os .center-view.incoming-call-banners .call-banner-actions > .button-danger[aria-busy="true"] { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); opacity: 1; cursor: var(--cursor-progress); }
 .terminal-os .center-view.incoming-call-banners .center-card-actions > .button-danger[aria-busy="true"]::after,
 .terminal-os .center-view.incoming-call-banners .call-banner-actions > .button-danger[aria-busy="true"]::after {
   content: ""; display: inline-block; width: calc(var(--px) * 12); height: calc(var(--px) * 12); flex: 0 0 auto; border-radius: 50%;
