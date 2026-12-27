@@ -288,7 +288,12 @@ async fn row2208_room_collaborator_with_full_collaboration_cannot_update_owners_
         matches!(renew_err, DaemonError::OwnershipAccessDenied { .. }),
         "expected OwnershipAccessDenied, got {renew_err:?}"
     );
-    let stored = runtime.owned.session_snapshot(&room).unwrap().agent_triggers()[0].clone();
+    let stored = runtime
+        .owned
+        .session_snapshot(&room)
+        .unwrap()
+        .agent_triggers()[0]
+        .clone();
     assert_eq!(key(&stored), key(&made));
     assert!(stored.enabled());
     assert!(

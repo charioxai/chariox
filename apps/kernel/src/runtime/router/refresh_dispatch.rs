@@ -92,11 +92,9 @@ impl CommandRouter {
             | LocalDaemonRequest::UpdatePromptSetting(_)
             | LocalDaemonRequest::PreviewPromptSetting(_)
             | LocalDaemonRequest::ResetPromptSetting(_)
-            | LocalDaemonRequest::ResetAllPromptSettings(_)) => {
-                boxed_handler(
-                    || async move { execute_prompt_settings_request(&self.config_projection, &command, request).await },
-                )
-            }
+            | LocalDaemonRequest::ResetAllPromptSettings(_)) => boxed_handler(|| async move {
+                execute_prompt_settings_request(&self.config_projection, &command, request).await
+            }),
             request if super::slice_authorization::is_slice_request(&request) => {
                 boxed_handler(|| async move {
                     execute_slice_request(

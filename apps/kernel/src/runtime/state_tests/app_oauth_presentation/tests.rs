@@ -916,7 +916,12 @@ done
     state.device_services().set_shell_lock_for_test(false);
     let registrations: Vec<_> = crate::runtime::ui_surface::catalogue()
         .iter()
-        .filter(|a| matches!(a.name.as_str(), "browser.tab_show" | "app.open" | "app.open_installed"))
+        .filter(|a| {
+            matches!(
+                a.name.as_str(),
+                "browser.tab_show" | "app.open" | "app.open_installed"
+            )
+        })
         .cloned()
         .collect();
     let mut stream1 = state
@@ -938,7 +943,9 @@ done
         )
         .expect("register phone ui surface 1");
 
-    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let seen = Arc::new(std::sync::Mutex::new(
+        Vec::<(String, serde_json::Value)>::new(),
+    ));
     let first_event = tokio::time::timeout(Duration::from_secs(5), stream1.events.recv())
         .await
         .expect("unlocking phone must front the OAuth Browser tab promptly")
@@ -979,7 +986,10 @@ done
     );
 
     // Re-locking and unlocking a second time while the tab is still open must NOT front Browser again.
-    state.ui_surfaces.unregister(&client, &surface1).expect("unregister 1");
+    state
+        .ui_surfaces
+        .unregister(&client, &surface1)
+        .expect("unregister 1");
     drop(stream1);
     let mut stream2 = state
         .ui_surfaces
@@ -1063,7 +1073,8 @@ done
 ///     closes the OAuth tab instead of hanging on unlock.
 /// (2) When the phone screen is locked, a live remote Desktop client still fronts Browser at once.
 #[tokio::test]
-async fn row_2493_oauth_cancelled_while_locked_ends_promptly_and_remote_client_fronts_while_phone_locked() {
+async fn row_2493_oauth_cancelled_while_locked_ends_promptly_and_remote_client_fronts_while_phone_locked(
+) {
     let worktree = crate::test_support::TestWorktree::new("oauth-r2493-p2");
     let config = crate::config::DaemonConfig::for_tests()
         .with_session_history_root(worktree.path().join("history"));
@@ -1161,7 +1172,12 @@ done
     };
     let registrations: Vec<_> = crate::runtime::ui_surface::catalogue()
         .iter()
-        .filter(|a| matches!(a.name.as_str(), "browser.tab_show" | "app.open" | "app.open_installed"))
+        .filter(|a| {
+            matches!(
+                a.name.as_str(),
+                "browser.tab_show" | "app.open" | "app.open_installed"
+            )
+        })
         .cloned()
         .collect();
     let mut desktop_stream = state
@@ -1243,7 +1259,11 @@ done
     let answering = desktop.clone();
     let responder = tokio::spawn(async move {
         while let Some(ev) = desktop_stream.events.recv().await {
-            if let crate::transport::kernel_protocol::KernelEvent::UiActionRequested { call_id, .. } = ev {
+            if let crate::transport::kernel_protocol::KernelEvent::UiActionRequested {
+                call_id,
+                ..
+            } = ev
+            {
                 let _ = surfaces.answer(
                     &answering,
                     crate::local::AnswerUiActionRequest {

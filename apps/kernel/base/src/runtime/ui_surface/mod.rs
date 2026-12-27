@@ -583,7 +583,8 @@ impl UiSurfaces {
                     let _ = notify.send(ReattachState::Attached);
                 }
                 drop(registry);
-                self.registered.send_modify(|seq| *seq = seq.wrapping_add(1));
+                self.registered
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
                 return Ok(resumed_id);
             }
         }
@@ -607,7 +608,8 @@ impl UiSurfaces {
         });
         registry.end_surface(previous);
         drop(registry);
-        self.registered.send_modify(|seq| *seq = seq.wrapping_add(1));
+        self.registered
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
         Ok(id)
     }
 

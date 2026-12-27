@@ -731,7 +731,10 @@ impl KernelRuntimeState {
                 .pending_person_pages
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slots.get(&owner_slot).is_some_and(|(id, _)| *id == reveal_id) {
+            if slots
+                .get(&owner_slot)
+                .is_some_and(|(id, _)| *id == reveal_id)
+            {
                 slots.remove(&owner_slot);
             }
         });

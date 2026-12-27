@@ -2801,7 +2801,10 @@ fn row_2493_locked_phone_shows_page_opened_for_person_once_and_keeps_own_work_in
                 json!({"command": {"op": "open", "url": "https://own-work.example/"}}),
             )
             .await;
-        assert!(own_ok, "direct kernel_browser open succeeds while locked: {own_payload}");
+        assert!(
+            own_ok,
+            "direct kernel_browser open succeeds while locked: {own_payload}"
+        );
         assert_eq!(own_payload["shown_on_screen"], false, "{own_payload}");
 
         state.device_services().set_shell_lock_for_test(false);
@@ -2972,7 +2975,9 @@ fn row_2493_open_page_for_person_after_locked_own_work_in_same_turn_shows_once_u
         let answer = async {
             let event = tokio::time::timeout(Duration::from_secs(5), unlocked.events.recv())
                 .await
-                .expect("unlocked phone must receive browser.tab_show even after earlier cached false")
+                .expect(
+                    "unlocked phone must receive browser.tab_show even after earlier cached false",
+                )
                 .expect("stream event");
             let (call_id, action, input) = match event {
                 KernelEvent::UiActionRequested {
@@ -3000,7 +3005,10 @@ fn row_2493_open_page_for_person_after_locked_own_work_in_same_turn_shows_once_u
                 .unwrap();
         };
         let ((ok, payload), ()) = tokio::join!(assistant_asks_for_a_page(&world), answer);
-        assert!(ok, "same-turn open_page_for_person after unlock must succeed: {payload}");
+        assert!(
+            ok,
+            "same-turn open_page_for_person after unlock must succeed: {payload}"
+        );
         assert_eq!(payload["value"]["shown_on_screen"], true, "{payload}");
     });
 }

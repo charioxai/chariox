@@ -400,7 +400,9 @@ impl KernelRuntimeState {
                     NoScreenOutcome::Ended(state) => early_outcome = Some((state, false)),
                     NoScreenOutcome::TabClosed => {
                         tab_closed = true;
-                        let ended = self.end_oauth_flow_of_closed_tab(&spec, &mut watch_rx).await;
+                        let ended = self
+                            .end_oauth_flow_of_closed_tab(&spec, &mut watch_rx)
+                            .await;
                         early_outcome = Some((ended.state, false));
                     }
                     NoScreenOutcome::BrowserFronted => {
