@@ -1235,10 +1235,9 @@ pub async fn auto_update_incompatible_apps(
         let lookup_owner = owner.to_owned();
         let lookup_req_id = request_id.clone();
         let already_started = tokio::task::spawn_blocking(move || {
-            matches!(
-                lookup_store.first_app_install_status(&lookup_owner, &lookup_req_id),
-                Ok(_)
-            )
+            lookup_store
+                .first_app_install_status(&lookup_owner, &lookup_req_id)
+                .is_ok()
         })
         .await
         .unwrap_or(false);
