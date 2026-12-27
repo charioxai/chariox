@@ -202,6 +202,19 @@ impl TestPeer {
             task: Some(task),
         }
     }
+    /// Keep a supervisor invocation in flight while the worker calls back through the SDK.
+    pub async fn begin_invocation(&mut self, actor: Value) {
+        let slot = self.peer.reserve(WAIT).unwrap();
+        tokio::spawn(slot.request(
+            "tools.invoke",
+            serde_json::json!({}),
+            Some(serde_json::json!({"room_id": "room", "operation_id": "op", "actor": actor})),
+        ));
+        assert!(matches!(
+            timeout(WAIT, self.worker.receive(WAIT)).await.unwrap().unwrap(),
+            Message::Request { method, .. } if method == "tools.invoke"
+        ));
+    }
     pub async fn send(&mut self, id: &str, method: &str, params: Value) {
         let message = Message::Request {
             version: WIRE_VERSION,
