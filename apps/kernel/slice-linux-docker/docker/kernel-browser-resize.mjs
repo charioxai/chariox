@@ -111,7 +111,7 @@ export async function resizeBrowserPage(host,tab,command,signal){
  await connection.send('Browser.setWindowBounds',{windowId,bounds:outer});current();
  // Every Tab shares the one window: all of them, and Tabs opened later, are laid out at its size.
  const layout=host.windowLayout={width,height};
- await Promise.all([...host.tabs.values()].map(other=>desktopBound?host.setLayout(other,'resize',{width,height},Promise.resolve({target_id:other.target_id,width,height})):host.setLayout(other,'resize',{width,height})));current();
+ await Promise.all([...host.tabs.values()].filter(other=>other.tab_id===tab.tab_id||!host.isDeferredUnloaded?.(other.tab_id)).map(other=>desktopBound?host.setLayout(other,'resize',{width,height},Promise.resolve({target_id:other.target_id,width,height})):host.setLayout(other,'resize',{width,height})));current();
  for(const stream of host.displays.values())if(!stream.regionTarget){stream.css_width=width;stream.css_height=height;stream.invalidate(true,'resize');}
  host.stateSignal.notify();
  const rebindAfterResize=async()=>{

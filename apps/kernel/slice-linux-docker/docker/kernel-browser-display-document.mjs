@@ -108,9 +108,11 @@ export async function resolveDisplayTarget(host, command, native = false, wait =
  // BROWSER-UX-05: a newly attached page may have a loader event before its
  // full frame owner exists. Reuse that event only in this live session;
  // input admission (fresh) proves the active document from its renderer.
- const cachedDocument=frame||command.fresh?null:browser.documentIdsByTarget?.get(target);
+ const rawCached=frame||command.fresh?null:browser.documentIdsByTarget?.get(target);
+ const cachedDocument=typeof rawCached==='string'&&!rawCached.startsWith('deferred:')?rawCached:null;
  const document_id=frame?.frame.loaderId??cachedDocument??(await connection.send('Page.getFrameTree',{},sessionId)).frameTree?.frame?.loaderId;
  if(typeof document_id!=='string'||!document_id)throw Error('MD-DISPLAY: document unavailable');
+ if(browser.documentIdsByTarget?.get(target)?.startsWith('deferred:'))browser.documentIdsByTarget.set(target,document_id);
  const current=()=>{
   if(host.browser!==browser||host.generation!==generation||host.tabs.get(command.tab_id)?.target_id!==target)throw new UserDomainRefusal('stale_reference','display_retired');
   if(cachedDocument&&(connection.isOpen?.()===false||'connection' in browser&&browser.connection!==connection||browser.sessionsByTarget&&browser.sessionsByTarget.get(target)!==sessionId||browser.documentIdsByTarget?.get(target)!==document_id))throw new UserDomainRefusal('stale_reference','display_retired');
@@ -120,7 +122,11 @@ export async function resolveDisplayTarget(host, command, native = false, wait =
  if(host.tabs.get(command.tab_id).document_id!==document_id){
   const {targetInfo}=await connection.send('Target.getTargetInfo',{targetId:target});current();
   const url=targetInfo.url||frame?.frame?.url||'';
-  Object.assign(host.tabs.get(command.tab_id),{document_id,url,title:targetInfo.title});await host.save();
+  if(host.deferredRestoreTabs?.has(command.tab_id)&&(!url||url==='about:blank')){
+   host.tabs.get(command.tab_id).document_id=document_id;
+  }else{
+   Object.assign(host.tabs.get(command.tab_id),{document_id,url,title:targetInfo.title});await host.save();
+  }
  }
  current();return {...host.tabs.get(command.tab_id),document_id};
 }
