@@ -101,16 +101,18 @@ export function SlicesWindow({
     ? (selectedPending === "starting" || selectedPending === "stopping" ? selectedPending : selected.status)
     : null
   const isEmpty = loaded && ordered.length === 0
+  const summaryText = ordered.length === 0
+    ? loadError ? "Could not load slices" : loaded ? "" : "Loading slices…"
+    : `${ordered.length} ${ordered.length === 1 ? "slice" : "slices"}`
 
   return (
     <div className="slices-window" data-slices-window data-slices-ready={loaded ? "true" : "false"} {...(cachedKind ? cachedViewMarks(cachedKind, loaded || loadError !== null) : {})} aria-label={title}>
       <style>{slicesStyles}</style>
       <div className="slices-toolbar">
-        <span className="slices-summary slices-sub">
-          {ordered.length === 0
-            ? loadError ? "Could not load slices" : loaded ? "" : "Loading slices…"
-            : `${ordered.length} ${ordered.length === 1 ? "slice" : "slices"}`}
-        </span>
+        <div className="slices-toolbar-head">
+          {cachedKind === "settings" ? <h3 className="settings-window-section">{title}</h3> : null}
+          {summaryText ? <span className="slices-summary slices-sub">{summaryText}</span> : null}
+        </div>
         <button
           type="button"
           className="slices-button"

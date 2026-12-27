@@ -202,14 +202,20 @@ test("row 2648: empty Slices toolbar does not repeat 'No slices yet' above the e
     root.render(
       <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
         <ActionNoticeProvider notify={() => {}}>
-          <SlicesWindow navigator={navigator} kernelId={"kernel-1" as KernelId} title="Slices" current />
+          <SlicesWindow navigator={navigator} kernelId={"kernel-1" as KernelId} title="Slices" current cachedKind="settings" />
         </ActionNoticeProvider>
       </DataProvider>,
     )
   })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  const toolbar = dom.window.document.querySelector(".slices-toolbar")
+  const heading = toolbar?.querySelector("h3.settings-window-section")
+  const refreshBtn = toolbar?.querySelector("[data-slices-refresh]")
   const summary = dom.window.document.querySelector(".slices-summary")
   const placeholder = dom.window.document.querySelector("[data-slices-empty]")
+  assert.ok(heading, "Settings > Slices renders the section heading inside the toolbar row")
+  assert.equal(heading.textContent, "Slices")
+  assert.ok(refreshBtn, "Refresh button sits in the same toolbar row as the Slices heading")
   assert.ok(placeholder, "empty placeholder renders when there are no slices")
   assert.match(placeholder.textContent ?? "", /No slices yet/)
   assert.equal((summary?.textContent ?? "").trim(), "", "toolbar summary does not repeat 'No slices yet' above PlaceholderView")
