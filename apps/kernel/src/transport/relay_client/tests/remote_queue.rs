@@ -224,10 +224,11 @@ impl RemoteQueueFixture {
     }
 
     async fn worker_active_home_prompt_id(&self) -> Option<String> {
+        // A restart can replace the lease created by the fixture.
+        let binding = self.binding().await;
         let mut worker = self.app_worker.lock().await;
         RemoteLeaseRuntime::new(&mut worker)
-            .leased_agent_snapshot_for_test(&self.leased_agent_id)
-            .expect("worker leased agent should exist")
+            .leased_agent_snapshot_for_test(&binding.leased_agent_id)?
             .active_home_prompt_id
     }
 
