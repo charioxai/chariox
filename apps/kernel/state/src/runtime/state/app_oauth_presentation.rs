@@ -323,9 +323,96 @@ impl KernelRuntimeState {
         ) {
             (flow_rx.borrow().state, false)
         } else {
-            let browser_fronted = self.bring_oauth_browser_to_front(&spec).await;
+            let mut surface_rx = self.ui_surfaces.subscribe_registered();
+            // Do not gate on global `is_locked()`: a remote owner client may still be live while
+            // the phone's own screen is locked (the locked phone's own surface is already torn down).
+            let mut browser_fronted = self.bring_oauth_browser_tab_to_front(&spec, &tab_id).await;
+            let mut early_outcome: Option<(OAuthFlowState, bool)> = None;
 
-            if browser_fronted {
+            if !browser_fronted {
+                // Row 1379 / Row 2493: with no live screen yet, keep the consent card fallback
+                // while watching for a screen to unlock/register so the sign-in tab opens in
+                // Browser ONCE after unlocking. Closing the tab or ending the flow finishes at once.
+                let mut watch_rx = flow_rx.clone();
+                let mut card_flow_rx = flow_rx.clone();
+                let unlock_flow_rx = flow_rx.clone();
+                let card = async {
+                    if self.device_services().is_locked() {
+                        let mut lock_rx = self.device_services().subscribe_lock_changes();
+                        tokio::select! {
+                            _ = lock_rx.wait_for(|locked| !locked) => {}
+                            ended = wait_for_oauth_flow_end(&mut card_flow_rx) => return ended.state,
+                        }
+                        // Give the just-unlocked phone's UI surface a short window to register
+                        // before falling back to the consent card.
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            ended = wait_for_oauth_flow_end(&mut card_flow_rx) => return ended.state,
+                        }
+                    }
+                    match self
+                        .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut card_flow_rx)
+                        .await
+                    {
+                        Ok(region) => {
+                            self.present_oauth_consent_card(
+                                &spec,
+                                &card_id,
+                                &tab_id,
+                                region,
+                                &mut card_flow_rx,
+                            )
+                            .await
+                        }
+                        Err(state) => state,
+                    }
+                };
+                let front_on_surface = async {
+                    loop {
+                        if surface_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                        if matches!(
+                            unlock_flow_rx.borrow().state,
+                            OAuthFlowState::Completed | OAuthFlowState::Failed
+                        ) {
+                            std::future::pending::<()>().await;
+                        }
+                        if self.bring_oauth_browser_tab_to_front(&spec, &tab_id).await {
+                            break;
+                        }
+                    }
+                };
+                enum NoScreenOutcome {
+                    Ended(OAuthFlowState),
+                    TabClosed,
+                    BrowserFronted,
+                }
+                let outcome = tokio::select! {
+                    state = card => NoScreenOutcome::Ended(state),
+                    result = self.wait_while_oauth_tab_open(&spec, &tab_id, &mut watch_rx) => match result {
+                        Some(snapshot) => NoScreenOutcome::Ended(snapshot.state),
+                        None => NoScreenOutcome::TabClosed,
+                    },
+                    () = front_on_surface => NoScreenOutcome::BrowserFronted,
+                };
+                match outcome {
+                    NoScreenOutcome::Ended(state) => early_outcome = Some((state, false)),
+                    NoScreenOutcome::TabClosed => {
+                        tab_closed = true;
+                        let ended = self.end_oauth_flow_of_closed_tab(&spec, &mut watch_rx).await;
+                        early_outcome = Some((ended.state, false));
+                    }
+                    NoScreenOutcome::BrowserFronted => {
+                        browser_fronted = true;
+                    }
+                }
+            }
+
+            if let Some(done) = early_outcome {
+                done
+            } else {
+                debug_assert!(browser_fronted);
                 let final_snapshot = match self
                     .wait_while_oauth_tab_open(&spec, &tab_id, &mut flow_rx)
                     .await
@@ -338,36 +425,6 @@ impl KernelRuntimeState {
                 };
                 let should_return = should_return_to_calling_app(&final_snapshot);
                 (final_snapshot.state, should_return)
-            } else {
-                // Row 1379: with no screen to bring Browser forward, the consent card shows the page;
-                // closing its tab in Browser ends the card and the flow the same way.
-                let mut watch_rx = flow_rx.clone();
-                let card = async {
-                    match self
-                        .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
-                        .await
-                    {
-                        Ok(region) => {
-                            self.present_oauth_consent_card(
-                                &spec,
-                                &card_id,
-                                &tab_id,
-                                region,
-                                &mut flow_rx,
-                            )
-                            .await
-                        }
-                        Err(state) => state,
-                    }
-                };
-                let state = tokio::select! {
-                    state = card => state,
-                    None = self.wait_while_oauth_tab_open(&spec, &tab_id, &mut watch_rx) => {
-                        tab_closed = true;
-                        self.end_oauth_flow_of_closed_tab(&spec, &mut watch_rx).await.state
-                    }
-                };
-                (state, false)
             }
         };
 
@@ -501,6 +558,30 @@ impl KernelRuntimeState {
     pub async fn bring_oauth_browser_to_front(&self, spec: &AppOAuthPresentationSpec) -> bool {
         self.invoke_oauth_ui_action(spec, "app.open", serde_json::json!({ "app": "browser" }))
             .await
+    }
+
+    /// Row 2493: prefer revealing the exact OAuth `tab_id` via `browser.tab_show` when the screen
+    /// supports it, falling back to `app.open` (`{"app":"browser"}`) on minimal surfaces.
+    pub async fn bring_oauth_browser_tab_to_front(
+        &self,
+        spec: &AppOAuthPresentationSpec,
+        tab_id: &str,
+    ) -> bool {
+        if !tab_id.trim().is_empty() {
+            let daemon_id = self.owned.config_projection.snapshot().daemon_id;
+            let input = if daemon_id.trim().is_empty() {
+                serde_json::json!({ "tab_id": tab_id })
+            } else {
+                serde_json::json!({ "tab_id": tab_id, "machine": daemon_id })
+            };
+            if self
+                .invoke_oauth_ui_action(spec, "browser.tab_show", input)
+                .await
+            {
+                return true;
+            }
+        }
+        self.bring_oauth_browser_to_front(spec).await
     }
 
     pub async fn return_to_calling_app(&self, spec: &AppOAuthPresentationSpec) -> bool {
