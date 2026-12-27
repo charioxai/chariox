@@ -291,7 +291,7 @@ async fn a_visitors_agent_has_no_tool_of_this_computer() {
         )));
         sessions.restore_session(room);
     }
-    assert!(owned.is_assistant_agent(&agent(&desk, &id)));
+    assert!(!owned.is_assistant_agent(&agent(&desk, &id)));
     let refused = desk
         .runtime
         .authorize_room_agent_request(&id, &request)
