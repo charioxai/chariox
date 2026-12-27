@@ -329,6 +329,23 @@ impl KernelRuntimeState {
     }
 }
 
+/// The search for the worker found no such machine or could not ask; nothing was sent.
+fn worker_was_not_found(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::NoRemoteKernelAvailable { message, .. } => {
+            message.starts_with(crate::app::remote_kernel_selection::NO_LIVE_KERNEL_FOUND)
+        }
+        DaemonError::CloudDiscoveryLimited { .. } => true,
+        DaemonError::LocalTransport { operation, .. } => {
+            matches!(
+                *operation,
+                "get_live_kernel" | "connect relay metadata socket"
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Why a remote prompt could not start, in words for the person looking at the
 /// agent: the card and the turn carry this instead of a bare Error.
 pub fn remote_dispatch_failure_outcome(
@@ -362,6 +379,13 @@ pub fn remote_dispatch_failure_outcome(
                 == super::remote_prompt_stop_runtime::EARLIER_RUN_NOT_STOPPED_OPERATION =>
         {
             return crate::provider::TurnOutcome::new(TurnOutcomeKind::Network, true, message);
+        }
+        error if worker_was_not_found(error) => {
+            return crate::provider::TurnOutcome::new(
+                TurnOutcomeKind::Network,
+                true,
+                &format!("The other machine (worker kernel {worker_kernel_id}) cannot be reached right now, so the message was not sent. It connects again by itself once Chariox is running there and the machine is online."),
+            );
         }
         DaemonError::RemotePromptRejected { reason } => *reason,
         DaemonError::RelayTransport { code, .. } => match code.as_str() {

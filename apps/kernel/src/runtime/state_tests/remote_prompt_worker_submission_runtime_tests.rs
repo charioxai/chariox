@@ -2303,6 +2303,42 @@ fn a_prompt_that_cannot_start_on_a_worker_says_why() {
     assert!(unreachable.retryable);
     assert!(unreachable.reason.contains("is not connected"));
 
+    // The machine restarted and is not listed yet, or it is off: no word about its provider.
+    let not_found = |message: String| DaemonError::NoRemoteKernelAvailable {
+        machine_ref: "machine-lab".to_string(),
+        provider: "claude".to_string(),
+        message,
+    };
+    for error in [
+        not_found(
+            crate::app::remote_kernel_selection::no_remote_kernel_available_message(
+                &[],
+                "machine-lab",
+                "claude",
+            ),
+        ),
+        DaemonError::LocalTransport {
+            operation: "get_live_kernel",
+            message: "kernel `kernel-lab` is not currently visible on relay".to_string(),
+        },
+    ] {
+        let not_listed = remote_dispatch_failure_outcome(&error, "kernel-lab");
+        assert!(not_listed.retryable);
+        assert_eq!(
+            not_listed.notice(),
+            "The other machine (worker kernel kernel-lab) cannot be reached right now, so the message was not sent. It connects again by itself once Chariox is running there and the machine is online. Send the request again."
+        );
+    }
+    let provider_failed = remote_dispatch_failure_outcome(
+        &DaemonError::RemotePromptRejected {
+            reason: crate::transport::relay_peer::LeasedPromptRejection::Other,
+        },
+        "kernel-lab",
+    );
+    assert!(provider_failed
+        .reason
+        .contains("Check the provider setup on that machine"));
+
     let no_answer = remote_dispatch_failure_outcome(
         &DaemonError::LocalTransport {
             operation: "reach the worker before sending",
