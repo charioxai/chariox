@@ -4465,3 +4465,304 @@ fn row_2563_live_silent_frames_still_trigger_recovery_and_alert_after_300ms() {
         "expected 'the other side cannot hear' with non-zero uplink_frames: {records:?}"
     );
 }
+
+/// Row 2563 (second-reader finding on b6290f169977):
+/// 1) After an earpiece reply and mid-call recorder exit, muting, toggling speaker ON then OFF
+///    (with zero outbound writes while muted) reopens the voice path twice while returning the
+///    speaker bit to `false`. Unmuting and speaking MUST still restart the stopped reader once
+///    and detect real live silence after 300 ms.
+/// 2) When the recorder exits immediately before the first outbound write and a voice-path reopen
+///    occurs before that first write, the first write MUST still restart the stopped reader once.
+#[test]
+fn row_2563_muted_speaker_round_trip_and_pre_first_write_reopen_restart_stopped_reader() {
+    use super::agent_loop::{BufferCallAudioSink, CallAudioSink};
+    use super::uplink_proof::{wrap_with_alsa_tap, UplinkRecoverFn, MAX_UPLINK_RECOVERY_ATTEMPTS};
+
+    // --- Sub-case 1: muted speaker ON -> OFF round trip after earpiece reply ---
+    {
+        let mut phone = phone_with_two_outputs("r2563-muted-round-trip");
+        let (owner, listener) = VoiceOwner::bind(&phone);
+        phone.socket = Some(owner.path.clone());
+        let bench = Q6VoiceDriverBench::new(&phone);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+        let fake_arecord = phone.dir.path().join("fake-arecord-roundtrip");
+        let launches = phone.dir.path().join("launches-roundtrip.txt");
+        // Launch 1: emit 15 loud frames then exit rc=1 (simulates mid-call recorder exit).
+        // Launch 2 (after muted speaker ON -> OFF reopens): stream live silent frames.
+        std::fs::write(
+            &fake_arecord,
+            format!(
+                concat!(
+                    "#!/usr/bin/python3\n",
+                    "import sys, time\n",
+                    "lf = {:?}\n",
+                    "with open(lf, 'a') as f:\n",
+                    "    f.write('1\\n')\n",
+                    "n = len(open(lf).read().splitlines())\n",
+                    "loud = (2500).to_bytes(2, 'little', signed=True) * 320\n",
+                    "quiet = b'\\x00' * 640\n",
+                    "try:\n",
+                    "    if n == 1:\n",
+                    "        for _ in range(15):\n",
+                    "            sys.stdout.buffer.write(loud)\n",
+                    "            sys.stdout.buffer.flush()\n",
+                    "            time.sleep(0.01)\n",
+                    "        sys.stderr.write('arecord: read error: Input/output error\\n')\n",
+                    "        sys.stderr.flush()\n",
+                    "        sys.exit(1)\n",
+                    "    else:\n",
+                    "        while True:\n",
+                    "            sys.stdout.buffer.write(quiet)\n",
+                    "            sys.stdout.buffer.flush()\n",
+                    "            time.sleep(0.01)\n",
+                    "except (BrokenPipeError, KeyboardInterrupt):\n",
+                    "    sys.exit(0)\n",
+                ),
+                launches.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_arecord, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let bridge: Arc<dyn CallAudioBridge> = Arc::new(bench_agent_bridge(&phone));
+        bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
+        bridge.on_call_active("1").unwrap();
+
+        let recover_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dead_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recover_count = Arc::clone(&recover_calls);
+        let recover_bridge = Arc::clone(&bridge);
+        let recover: UplinkRecoverFn = Arc::new(move |_attempt, on_done| {
+            recover_count.fetch_add(1, Ordering::SeqCst);
+            let reopened = recover_bridge.recover_silent_uplink("1").unwrap_or(false);
+            on_done(reopened, 15);
+        });
+        let dead_count = Arc::clone(&dead_calls);
+        let inner = Arc::new(BufferCallAudioSink::new());
+        let sink = wrap_with_alsa_tap(
+            "call-muted-round-trip".to_string(),
+            "1".to_string(),
+            Arc::clone(&inner) as Arc<dyn CallAudioSink>,
+            &fake_arecord.to_string_lossy(),
+            "hw:0,4",
+            16_000,
+            1,
+            Arc::clone(&bridge),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            recover,
+            Arc::new(move |_| {
+                dead_count.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let mut frame = Vec::with_capacity(640);
+        for _ in 0..320 {
+            frame.extend_from_slice(&4000_i16.to_le_bytes());
+        }
+
+        // Phase 1: reply 1 on earpiece (speaker=false) while Launch 1 streams loud frames.
+        wait_until("round-trip launch 1 started", || {
+            std::fs::read_to_string(&launches)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                >= 1
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        for _ in 0..5 {
+            sink.write_16khz_pcm(&frame).unwrap();
+        }
+
+        // Phase 2: Launch 1 exits mid-call and freshness expires -> no false alarm, no retry loop.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for _ in 0..40 {
+            sink.write_16khz_pcm(&frame).unwrap();
+        }
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(dead_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            std::fs::read_to_string(&launches)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+
+        // Phase 3: mute, toggle speaker ON then OFF (two real reopens, NO outbound writes while
+        // muted), then unmute back on earpiece (speaker bit unchanged at false).
+        bridge.set_audio_route("1", true, false).unwrap();
+        bridge.set_audio_route("1", true, true).unwrap();
+        bridge.set_audio_route("1", true, false).unwrap();
+        bridge.set_audio_route("1", false, false).unwrap();
+
+        // Phase 4: reply 2 writes on earpiece -> stopped reader MUST restart once and catch live
+        // silence after 300 ms, running bounded recovery (2 attempts) then dead alert (1).
+        sink.write_16khz_pcm(&frame).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+        while std::time::Instant::now() < deadline
+            && std::fs::read_to_string(&launches)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                < 2
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let launches_after_round_trip = std::fs::read_to_string(&launches)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            launches_after_round_trip, 2,
+            "muted speaker ON->OFF round trip reopened voice path twice and MUST restart stopped reader once"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        for _ in 0..55 {
+            sink.write_16khz_pcm(&frame).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(sink);
+        bridge.stop_bridge("1").unwrap();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+
+        assert_eq!(
+            recover_calls.load(Ordering::SeqCst),
+            MAX_UPLINK_RECOVERY_ATTEMPTS as usize,
+            "after muted round-trip restart, bounded recovery must run exactly MAX_UPLINK_RECOVERY_ATTEMPTS times without looping"
+        );
+        assert_eq!(
+            dead_calls.load(Ordering::SeqCst),
+            1,
+            "after muted round-trip restart and exhausted recovery, 'the other side cannot hear' must fire once"
+        );
+    }
+
+    // --- Sub-case 2: voice-path reopen before the very first outbound write ---
+    {
+        let mut phone = phone_with_two_outputs("r2563-pre-first-write-reopen");
+        let (owner, listener) = VoiceOwner::bind(&phone);
+        phone.socket = Some(owner.path.clone());
+        let bench = Q6VoiceDriverBench::new(&phone);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+        let fake_arecord = phone.dir.path().join("fake-arecord-prefirst");
+        let launches = phone.dir.path().join("launches-prefirst.txt");
+        // Launch 1 exits immediately (EBUSY); Launch 2 streams live silent frames.
+        std::fs::write(
+            &fake_arecord,
+            format!(
+                concat!(
+                    "#!/usr/bin/python3\n",
+                    "import sys, time\n",
+                    "lf = {:?}\n",
+                    "with open(lf, 'a') as f:\n",
+                    "    f.write('1\\n')\n",
+                    "n = len(open(lf).read().splitlines())\n",
+                    "quiet = b'\\x00' * 640\n",
+                    "try:\n",
+                    "    if n == 1:\n",
+                    "        sys.stderr.write('arecord: audio open error: Device or resource busy\\n')\n",
+                    "        sys.stderr.flush()\n",
+                    "        sys.exit(1)\n",
+                    "    else:\n",
+                    "        while True:\n",
+                    "            sys.stdout.buffer.write(quiet)\n",
+                    "            sys.stdout.buffer.flush()\n",
+                    "            time.sleep(0.01)\n",
+                    "except (BrokenPipeError, KeyboardInterrupt):\n",
+                    "    sys.exit(0)\n",
+                ),
+                launches.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_arecord, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let bridge: Arc<dyn CallAudioBridge> = Arc::new(bench_agent_bridge(&phone));
+        bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
+        bridge.on_call_active("1").unwrap();
+
+        let recover_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dead_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recover_count = Arc::clone(&recover_calls);
+        let recover_bridge = Arc::clone(&bridge);
+        let recover: UplinkRecoverFn = Arc::new(move |_attempt, on_done| {
+            recover_count.fetch_add(1, Ordering::SeqCst);
+            let reopened = recover_bridge.recover_silent_uplink("1").unwrap_or(false);
+            on_done(reopened, 15);
+        });
+        let dead_count = Arc::clone(&dead_calls);
+        let inner = Arc::new(BufferCallAudioSink::new());
+        let sink = wrap_with_alsa_tap(
+            "call-pre-first-write".to_string(),
+            "1".to_string(),
+            Arc::clone(&inner) as Arc<dyn CallAudioSink>,
+            &fake_arecord.to_string_lossy(),
+            "hw:0,4",
+            16_000,
+            1,
+            Arc::clone(&bridge),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            recover,
+            Arc::new(move |_| {
+                dead_count.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        // Wait for Launch 1 to exit immediately (EBUSY) before any outbound write.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(
+            std::fs::read_to_string(&launches)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+
+        // Reopen voice path via speaker switch BEFORE the very first outbound write.
+        bridge.set_audio_route("1", false, true).unwrap();
+
+        let mut frame = Vec::with_capacity(640);
+        for _ in 0..320 {
+            frame.extend_from_slice(&4000_i16.to_le_bytes());
+        }
+        sink.write_16khz_pcm(&frame).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+        while std::time::Instant::now() < deadline
+            && std::fs::read_to_string(&launches)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                < 2
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let launches_after_prefirst = std::fs::read_to_string(&launches)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            launches_after_prefirst, 2,
+            "voice-path reopen before the very first outbound write MUST restart stopped reader once"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        for _ in 0..55 {
+            sink.write_16khz_pcm(&frame).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(sink);
+        bridge.stop_bridge("1").unwrap();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+
+        assert_eq!(
+            recover_calls.load(Ordering::SeqCst),
+            MAX_UPLINK_RECOVERY_ATTEMPTS as usize
+        );
+        assert_eq!(dead_calls.load(Ordering::SeqCst), 1);
+    }
+}

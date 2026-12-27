@@ -17,6 +17,7 @@
 //! each with its own front end, and everything there follows the call by the default output ([`super::call_output`]). It
 //! writes no level either: that is the phone's volume program's (rows 2267 and 2270).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::alsa_bridge::AlsaCallBridge;
@@ -193,6 +194,9 @@ pub struct DspCallBridge {
     /// Latest committed `(call_id, route)` readable without waiting on `active` during I/O
     /// (such as `reopen_voice()` in `recover_silent_uplink`, `on_call_active`, or `set_audio_route`).
     route_snapshot: Mutex<Option<(String, CallAudioRoute)>>,
+    /// Monotonic count of successful `voice_stream::reopen` calls so uplink proof detects every
+    /// real voice-path reopen even when the speaker bit flips on and back off while muted.
+    voice_reopens: AtomicU64,
 }
 
 impl Default for DspCallBridge {
@@ -243,6 +247,7 @@ impl DspCallBridge {
             players: AlsaCallBridge::new(),
             active: Mutex::new(None),
             route_snapshot: Mutex::new(None),
+            voice_reopens: AtomicU64::new(0),
         }
     }
 
@@ -449,7 +454,10 @@ impl DspCallBridge {
             return Ok(());
         };
         match super::voice_stream::reopen(socket, super::voice_stream::REOPEN_LIMIT) {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                self.voice_reopens.fetch_add(1, Ordering::Release);
+                Ok(())
+            }
             outcome => {
                 crate::logging::warn_with_fields(
                     "calls.audio",
@@ -994,6 +1002,10 @@ impl CallAudioBridge for DspCallBridge {
         }
         let uplink_pcm = format!("hw:{},4", self.profile.card);
         Some((self.players.arecord_binary().to_string(), uplink_pcm))
+    }
+
+    fn voice_reopen_count(&self, _call_id: &str) -> u64 {
+        self.voice_reopens.load(Ordering::Acquire)
     }
 
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {
