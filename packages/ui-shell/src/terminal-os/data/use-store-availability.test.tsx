@@ -163,3 +163,68 @@ test("row 2621: four connected machines stay quiet with no 60s poll clock and up
   assert.equal(requestsByMachine.m2, 3, "turning m2 Store back on triggers one re-check")
   assert.equal(latest.length, 4, "m2 Store reappears immediately")
 })
+
+test("row 2621: a failed initial availability read retries with backoff without reconnect or setting change, then stops once authoritative", async t => {
+  const storage = memoryStorage()
+  const k1 = machine("m-retry")
+  let calls = 0
+  let shouldFail = true
+
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  const pendingRetries: { delay: number; fn: () => void }[] = []
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+    if (typeof delay === "number" && delay >= 1_000) {
+      const entry = { delay, fn: () => fn(...args) }
+      pendingRetries.push(entry)
+      return entry as unknown as ReturnType<typeof setTimeout>
+    }
+    return realSetTimeout(fn, delay, ...args)
+  }) as typeof setTimeout
+  globalThis.clearTimeout = ((handle: ReturnType<typeof setTimeout>) => {
+    const idx = pendingRetries.indexOf(handle as unknown as { delay: number; fn: () => void })
+    if (idx >= 0) { pendingRetries.splice(idx, 1); return }
+    return realClearTimeout(handle)
+  }) as typeof clearTimeout
+  t.after(() => {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+  })
+
+  const navigator = {
+    onMissedEvents: () => () => {},
+    onStoreSettingChanged: () => () => {},
+    requestKernel: async () => {
+      calls += 1
+      if (shouldFail) throw new Error("Temporary Store HTTP 503")
+      return { Store: { result: { kind: "listed", store_url: "https://store.example", apps: [] } } }
+    },
+  } as never
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let latest: readonly OutlineKernel[] = []
+  function Harness() {
+    latest = useReachableStores(navigator, [k1], storage, "user-retry")
+    return <span data-store-count={String(latest.length)} />
+  }
+
+  // 1. Initial read fails: Store stays hidden, and a failure-only backoff retry is scheduled.
+  await act(async () => { root.render(<Harness />) })
+  await settle()
+  assert.equal(calls, 1)
+  assert.equal(latest.length, 0)
+  assert.equal(pendingRetries.length, 1, "failed initial read must schedule a backoff retry")
+
+  // 2. Retry succeeds without reconnect or Store setting change: Store appears and no further retry/poll timer is scheduled.
+  shouldFail = false
+  const retry = pendingRetries.shift()!
+  await act(async () => { retry.fn() })
+  await settle()
+  assert.equal(calls, 2, "scheduled backoff retry re-checked Store availability")
+  assert.equal(latest.length, 1, "Store becomes visible once retry gets an authoritative response")
+  assert.equal(pendingRetries.length, 0, "no further timer is scheduled once an authoritative result arrives")
+})

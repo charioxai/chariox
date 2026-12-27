@@ -3,9 +3,12 @@
 import { createContext, useEffect, useRef, useState } from "react"
 import type { ClientStorage, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { reportUiError } from "../ui-error.js"
+import { pollDone, pollWhileVisible } from "../visible-poll.js"
 import { askAgainWhenMissed } from "./ask-again-when-missed.js"
 
 const EMPTY_STORES: readonly OutlineKernel[] = []
+// Minimum backoff floor for retrying a failed availability check; successful reads return pollDone and stop immediately.
+const STORE_RETRY_FLOOR_MS = 5_000
 
 export const StoreAvailable = createContext(false)
 
@@ -84,9 +87,9 @@ export function useReachableStores(
     const stops = connectedIds.map(id => askAgainWhenMissed(navigator, id, async () => {
       try {
         const { listStoreApps } = await import("@chariox/terminal-domain/app-store")
-        if (closed) return
+        if (closed) return pollDone
         const catalog = await listStoreApps(request => navigator.requestKernel(id, request))
-        if (closed) return
+        if (closed) return pollDone
         const reachable = Boolean(catalog.storeUrl && !catalog.notConfiguredMessage)
         setAvailable(previous => {
           if (previous.has(id) === reachable) return previous
@@ -101,16 +104,21 @@ export function useReachableStores(
             storage.write(storageKey(principal), { ...current, [id]: reachable })
           }
         }
+        return pollDone
       } catch (error) {
         // Transient timeout or busy machine does not prove the Store is unconfigured;
         // keep the last authoritative availability so Home icons never shift mid-stay.
         if (!closed) reportUiError("store.availability", error)
-        // The failure goes on, so that a reconnect or unlock asks again at once.
+        // The failure goes on, so that backoff retries, reconnects or unlocks ask again.
         throw error
       }
     }, run => {
-      void run().catch(() => {})
-      return navigator.onStoreSettingChanged?.(id, () => { void run().catch(() => {}) }) ?? (() => {})
+      let stopRetry = pollWhileVisible(run, { intervalMs: STORE_RETRY_FLOOR_MS })
+      const stopSetting = navigator.onStoreSettingChanged?.(id, () => {
+        stopRetry()
+        stopRetry = pollWhileVisible(run, { intervalMs: STORE_RETRY_FLOOR_MS })
+      }) ?? (() => {})
+      return () => { stopSetting(); stopRetry() }
     }))
     return () => { closed = true; for (const stop of stops) stop() }
   }, [navigator, connected, known, storage, principal])
