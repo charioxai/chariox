@@ -304,24 +304,41 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     row => row.room.kernelId === kernelId && row.room.sessionId === roomId,
   )
   const failedSpawn = spawns.find(row => row.failed)
+  const observedSpawns = useRef<Map<string, string>>(new Map())
+  useLayoutEffect(() => {
+    const record = () => {
+      for (const row of navigator.prompts.pendingSpawns.get()) {
+        if (row.room.kernelId === kernelId && row.room.sessionId === roomId && row.agentId) {
+          observedSpawns.current.set(standInId(row.seq), row.agentId)
+        }
+      }
+    }
+    record()
+    return navigator.prompts.pendingSpawns.subscribe(record)
+  }, [navigator, kernelId, roomId])
   const listedAgents = useMemo(() => roomAgents.map(agent => agent.id), [roomAgents])
-  const standIns = useStandIns(spawns, listedAgents, state.phase === "ready")
+  const standIns = useStandIns(spawns, listedAgents, state.phase === "ready", observedSpawns.current)
   // One answer for the panes, the list and the selection: an agent whose pane waits behind its stand-in cannot be chosen either.
   const isShown = useCallback((agent: RoomAgent) => !isHidden(agent) && !standIns.waiting.has(agent.id), [isHidden, standIns])
   const shownAgents = useMemo(() => roomAgents.filter(isShown), [roomAgents, isShown])
   const templateAgent = shownAgents[0] ?? roomAgents[0]
-  const pendingAgents: readonly RoomAgent[] = useMemo(() => spawns
-    .filter(row => !row.failed && !(row.agentId && shownAgents.some(agent => agent.id === row.agentId)))
-    .map(row => ({ ...(templateAgent ?? { provider: "", model: "" }), id: standInId(row.seq), name: "", status: "idle" as const, unread: false, banners: [] })),
-  [spawns, shownAgents, templateAgent])
   const [selectedPending, setSelectedPending] = useState<string | null>(null)
+  // Keep the selected stand-in alive across a render where prompt-service already pruned pendingSpawns after
+  // recording agentId, while useRoomState's startTransition has not committed the new agent into shownAgents yet.
+  const pendingAgents: readonly RoomAgent[] = useMemo(() => {
+    const active = spawns
+      .filter(row => !row.failed && !(row.agentId && shownAgents.some(agent => agent.id === row.agentId)))
+      .map(row => ({ ...(templateAgent ?? { provider: "", model: "" }), id: standInId(row.seq), name: "", status: "idle" as const, unread: false, banners: [] }))
+    if (selectedPending && !active.some(agent => agent.id === selectedPending)) {
+      const targetId = standIns.became.get(selectedPending)
+      if (targetId && !shownAgents.some(agent => agent.id === targetId)) {
+        return [...active, { ...(templateAgent ?? { provider: "", model: "" }), id: selectedPending, name: "", status: "idle" as const, unread: false, banners: [] }]
+      }
+    }
+    return active
+  }, [spawns, shownAgents, templateAgent, selectedPending, standIns.became])
   const latestPendingId = pendingAgents.at(-1)?.id ?? null
   const lastPendingId = useRef<string | null>(null)
-  useLayoutEffect(() => {
-    if (latestPendingId && latestPendingId !== lastPendingId.current) setSelectedPending(latestPendingId)
-    else if (!latestPendingId && selectedPending !== null) setSelectedPending(null)
-    lastPendingId.current = latestPendingId
-  }, [latestPendingId, selectedPending])
   // An agent that came back from hidden shows its done mark until the person touches its pane; the pane would otherwise clear it the moment it appears.
   const [unseen, setUnseen] = useState<ReadonlySet<string>>(new Set())
   const wasHidden = useRef<ReadonlySet<string>>(hiddenNow)
@@ -362,7 +379,27 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     }
     onTarget(agentId)
   }
-  useLayoutEffect(() => { if (handedOff) { setSelectedPending(null); target(handedOff) } }, [handedOff])
+  const handedOffTarget = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    if (latestPendingId && latestPendingId !== lastPendingId.current) {
+      handedOffTarget.current = null
+      setSelectedPending(latestPendingId)
+    } else if (!latestPendingId && selectedPending !== null && (!handedOff || realSelected === handedOff)) {
+      handedOffTarget.current = null
+      setSelectedPending(null)
+    }
+    lastPendingId.current = latestPendingId
+  }, [latestPendingId, selectedPending, handedOff, realSelected])
+  useLayoutEffect(() => {
+    if (!handedOff) { handedOffTarget.current = null; return }
+    if (realSelected === handedOff) {
+      handedOffTarget.current = null
+      setSelectedPending(null)
+    } else if (handedOffTarget.current !== handedOff) {
+      handedOffTarget.current = handedOff
+      target(handedOff)
+    }
+  }, [handedOff, realSelected])
   const chooseAgent = (agentId: string) => {
     if (isPendingSpawn(agentId)) { setSelectedPending(agentId); return }
     setSelectedPending(null)
