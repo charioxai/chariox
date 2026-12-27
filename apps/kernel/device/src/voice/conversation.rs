@@ -1079,6 +1079,13 @@ async fn pump_actions_with_session(
                             deferred_user_reply = None;
                             pending_turns.on_response_started();
                         }
+                        DuplexMark::OutOfBandResponseStarted => {
+                            // Out-of-band speech (handover ack or streamed answer sentence) does
+                            // not serve pending caller follow-ups; pause the follow-up timer
+                            // without clearing them.
+                            response_active = true;
+                            deferred_user_reply = None;
+                        }
                         DuplexMark::ResponseFinished => {
                             response_active = false;
                             captions.close_line();

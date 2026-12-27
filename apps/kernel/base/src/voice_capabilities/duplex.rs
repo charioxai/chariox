@@ -149,6 +149,10 @@ impl std::ops::AddAssign for ReplyUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DuplexEvent {
     ResponseStarted,
+    /// `response.created` carrying a non-empty `response.conversation_id` (in-band answer).
+    InBandResponseStarted,
+    /// `response.created` carrying `response.conversation_id: null` (`conversation: "none"`).
+    OutOfBandResponseStarted,
     ResponseFinished(ReplyUsage),
     AudioDelta {
         pcm: Vec<u8>,
@@ -363,6 +367,9 @@ pub enum DuplexMark {
     /// answer to it starts.
     CallerWords,
     ResponseStarted,
+    /// An out-of-band spoken update (`conversation: "none"`, e.g. handover ack or streamed answer
+    /// sentence) started; it does not serve pending caller follow-ups.
+    OutOfBandResponseStarted,
     ResponseFinished,
 }
 
@@ -625,7 +632,16 @@ impl OpenAiRealtimeCodec {
         let value: Value = serde_json::from_str(text).ok()?;
         let kind = value.get("type")?.as_str()?;
         match kind {
-            "response.created" => Some(DuplexEvent::ResponseStarted),
+            "response.created" => match value
+                .get("response")
+                .and_then(|response| response.get("conversation_id"))
+            {
+                Some(Value::Null) => Some(DuplexEvent::OutOfBandResponseStarted),
+                Some(Value::String(id)) if !id.is_empty() => {
+                    Some(DuplexEvent::InBandResponseStarted)
+                }
+                _ => Some(DuplexEvent::ResponseStarted),
+            },
             "response.done" => Some(DuplexEvent::ResponseFinished(reply_usage(&value))),
             "response.output_audio.delta" => {
                 let encoded = value.get("delta")?.as_str()?;

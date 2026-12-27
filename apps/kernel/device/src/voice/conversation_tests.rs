@@ -1042,3 +1042,252 @@ fn row2505_conversation_instructions_keep_simple_questions_on_voice_and_preserve
         "must preserve #4661 no-barge-in instruction: {instructions}"
     );
 }
+
+#[tokio::test]
+async fn row2505_talk_out_of_band_streamed_sentences_preserve_pending_user_followup() {
+    use base64::Engine as _;
+    use serde_json::{json, Value};
+
+    use super::{NewConversation, VoiceConversations};
+    use crate::device::{DeviceEnvironment, DeviceServices};
+    use crate::voice_capabilities::duplex::{
+        AgentToolInvoker, BoxFuture, ToolInvocationOutcome, DUPLEX_AGENT_TOOL_NAME,
+    };
+    use crate::voice_capabilities::DuplexSessionManager;
+
+    struct Row2505StreamingAgent {
+        sentences: Vec<String>,
+        release_tail: Arc<tokio::sync::Notify>,
+    }
+
+    impl AgentToolInvoker for Row2505StreamingAgent {
+        fn invoke_agent<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent_id: &'a str,
+            _prompt: &'a str,
+        ) -> BoxFuture<'a, Result<String, DaemonError>> {
+            let reply = self.sentences.join(" ");
+            Box::pin(async move { Ok(reply) })
+        }
+
+        fn invoke_agent_streaming<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent_id: &'a str,
+            _prompt: &'a str,
+            on_sentence: tokio::sync::mpsc::UnboundedSender<String>,
+        ) -> BoxFuture<'a, Result<ToolInvocationOutcome, DaemonError>> {
+            let sentences = self.sentences.clone();
+            let release_tail = Arc::clone(&self.release_tail);
+            Box::pin(async move {
+                if let Some(first) = sentences.first() {
+                    let _ = on_sentence.send(first.clone());
+                }
+                release_tail.notified().await;
+                for sentence in sentences.iter().skip(1) {
+                    let _ = on_sentence.send(sentence.clone());
+                }
+                Ok(ToolInvocationOutcome {
+                    reply: sentences.join(" "),
+                    streamed_all: true,
+                })
+            })
+        }
+    }
+
+    let is_out_of_band = |frame: &Value| {
+        frame
+            .get("response")
+            .and_then(|r| r.get("conversation"))
+            .and_then(Value::as_str)
+            == Some("none")
+    };
+
+    let dir = TestTempDir::new("conv-row2505-oob-followup");
+    let standin = Row2567StandInRealtime::start().await;
+    let release_tail = Arc::new(tokio::sync::Notify::new());
+    let invoker = Arc::new(Row2505StreamingAgent {
+        sentences: vec![
+            "Your dentist appointment is at nine in the morning.".to_owned(),
+            "Your afternoon is open after two.".to_owned(),
+        ],
+        release_tail: Arc::clone(&release_tail),
+    });
+    let sessions = DuplexSessionManager::with_test_config(
+        Arc::new(Row2567TestKeys),
+        Some(standin.url.clone()),
+        2,
+        4,
+    );
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    device.set_own_screen_for_test();
+    let conversations = VoiceConversations::new(sessions, Arc::clone(&device));
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: true,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Sol".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let mut watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    wait_until("session.update received", || {
+        !standin.received_type("session.update").is_empty()
+    })
+    .await;
+
+    let chunk_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x10u8; 4_800]);
+
+    // 1. Live voice speaks a brief handover and calls ask_chariox_agent.
+    let _ = standin.send.send(json!({
+        "type": "response.created",
+        "response": { "id": "resp_handover", "conversation_id": "conv_1" }
+    }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": chunk_b64 }));
+    let _ = standin.send.send(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_r2505_1",
+        "name": DUPLEX_AGENT_TOOL_NAME,
+        "arguments": r#"{"prompt":"Check my appointments for tomorrow."}"#,
+    }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+
+    // 2. Out-of-band sentence 1 starts speaking.
+    wait_until("out-of-band sentence 1 requested", || {
+        standin.received_type("response.create").iter().any(|f| {
+            is_out_of_band(f)
+                && f["response"]["instructions"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Your dentist appointment is at nine in the morning.")
+        })
+    })
+    .await;
+    let _ = standin.send.send(json!({
+        "type": "response.created",
+        "response": { "id": "resp_oob_s1", "conversation_id": null }
+    }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": chunk_b64 }));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 3. While sentence 1 is speaking:
+    //    (a) sentence 2 arrives and the tool completes with streamed_all = true, and
+    //    (b) the person speaks a new follow-up request ("Also check the evening train to Lyon.").
+    release_tail.notify_one();
+    wait_until("tool output recorded without extra response.create", || {
+        standin
+            .received_type("conversation.item.create")
+            .iter()
+            .any(|f| f["item"]["call_id"] == "call_r2505_1")
+    })
+    .await;
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({
+        "type": "input_audio_buffer.committed",
+        "item_id": "item_followup_train",
+    }));
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item_followup_train",
+        "transcript": "Also check the evening train to Lyon.",
+    }));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 4. Sentence 1 finishes and the manager immediately starts queued out-of-band sentence 2.
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    wait_until("out-of-band sentence 2 requested", || {
+        standin.received_type("response.create").iter().any(|f| {
+            is_out_of_band(f)
+                && f["response"]["instructions"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Your afternoon is open after two.")
+        })
+    })
+    .await;
+    let _ = standin.send.send(json!({
+        "type": "response.created",
+        "response": { "id": "resp_oob_s2", "conversation_id": null }
+    }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": chunk_b64 }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+
+    // 5. Out-of-band sentence 2 only read the previous answer; it MUST NOT clear the pending
+    //    follow-up turn. After sentence 2 finishes and the quiet grace elapses, the kernel must
+    //    send exactly one in-band response.create to answer "Also check the evening train to Lyon.".
+    wait_until(
+        "in-band response.create requested after out-of-band sentence 2 for pending user follow-up",
+        || {
+            standin
+                .received_type("response.create")
+                .iter()
+                .filter(|f| !is_out_of_band(f))
+                .count()
+                == 1
+        },
+    )
+    .await;
+
+    let mut stop_count = 0usize;
+    while let Ok(ev) = watch.events.try_recv() {
+        if matches!(ev, VoiceConversationFeedEvent::StopPlayback) {
+            stop_count += 1;
+        }
+    }
+    assert_eq!(
+        stop_count, 0,
+        "speech during streamed sentence 1 must not interrupt playback"
+    );
+    assert!(
+        standin.received_type("response.cancel").is_empty(),
+        "speech during streamed sentence 1 must not cancel streamed playback"
+    );
+
+    // 6. Once the real in-band follow-up response starts and finishes, it MUST mark the follow-up
+    //    served so no duplicate in-band response.create is sent.
+    let _ = standin.send.send(json!({
+        "type": "response.created",
+        "response": { "id": "resp_inband_followup", "conversation_id": "conv_1" }
+    }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        standin
+            .received_type("response.create")
+            .iter()
+            .filter(|f| !is_out_of_band(f))
+            .count(),
+        1,
+        "in-band follow-up response must settle the pending turn without triggering a second response.create"
+    );
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}

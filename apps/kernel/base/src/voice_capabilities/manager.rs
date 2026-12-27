@@ -1051,6 +1051,7 @@ async fn run_duplex_session(
     let mut response_active = false;
     let mut response_emitted_audio = false;
     let mut out_of_band_in_flight = false;
+    let mut out_of_band_response_pending = false;
     let mut interrupted = false;
     let mut lines = TranscriptLines::default();
     let mut active_tool_calls: HashSet<String> = HashSet::new();
@@ -1071,6 +1072,7 @@ async fn run_duplex_session(
                     match uplink.speak_out_of_band(&next.instructions).await {
                         Ok(true) => {
                             out_of_band_in_flight = true;
+                            out_of_band_response_pending = true;
                         }
                         Ok(false) => {}
                         Err(_) => {
@@ -1167,6 +1169,7 @@ async fn run_duplex_session(
                             interrupted = true;
                             response_active = false;
                             out_of_band_in_flight = false;
+                            out_of_band_response_pending = false;
                             send(DuplexAction::StopPlayback);
                         }
                         let _ = reply.send(result);
@@ -1192,6 +1195,7 @@ async fn run_duplex_session(
                             interrupted = true;
                             response_active = false;
                             out_of_band_in_flight = false;
+                            out_of_band_response_pending = false;
                         }
                         send(DuplexAction::StopPlayback);
                     }
@@ -1200,6 +1204,7 @@ async fn run_duplex_session(
                             || !out_of_band_queue.is_empty()
                             || pending_response_request
                         {
+                            pending_response_request = true;
                             Ok(())
                         } else {
                             uplink.request_response().await
@@ -1356,18 +1361,36 @@ async fn run_duplex_session(
                 }
                 let Some(event_res) = event_res else { continue };
                 match event_res {
-                    Ok(Some(DuplexEvent::ResponseStarted)) => {
+                    Ok(Some(
+                        event @ (DuplexEvent::ResponseStarted
+                        | DuplexEvent::InBandResponseStarted
+                        | DuplexEvent::OutOfBandResponseStarted),
+                    )) => {
                         response_active = true;
                         response_emitted_audio = false;
                         interrupted = false;
+                        let is_out_of_band = match event {
+                            DuplexEvent::OutOfBandResponseStarted => {
+                                out_of_band_response_pending = false;
+                                true
+                            }
+                            DuplexEvent::InBandResponseStarted => false,
+                            _ => std::mem::take(&mut out_of_band_response_pending),
+                        };
+                        let mark = if is_out_of_band {
+                            DuplexMark::OutOfBandResponseStarted
+                        } else {
+                            DuplexMark::ResponseStarted
+                        };
                         // A reply starts once the caller's turn is over, so their line is complete.
                         lines.flush(USER_ROLE).into_iter().for_each(send);
-                        send(DuplexAction::Mark(DuplexMark::ResponseStarted));
+                        send(DuplexAction::Mark(mark));
                     }
                     Ok(Some(DuplexEvent::ResponseFinished(_))) => {
                         response_active = false;
                         response_emitted_audio = false;
                         out_of_band_in_flight = false;
+                        out_of_band_response_pending = false;
                         interrupted = false;
                         lines.flush_all().into_iter().for_each(send);
                         send(DuplexAction::Mark(DuplexMark::ResponseFinished));
@@ -1380,9 +1403,11 @@ async fn run_duplex_session(
                             interrupted = false;
                             response_active = false;
                             out_of_band_in_flight = false;
+                            out_of_band_response_pending = false;
                             flush_out_of_band_and_completions!();
                         } else if code == "conversation_already_has_active_response" {
                             out_of_band_in_flight = false;
+                            out_of_band_response_pending = false;
                         }
                     }
                     Ok(Some(DuplexEvent::AudioDelta { pcm, sample_rate_hz })) => {
@@ -1612,7 +1637,7 @@ fn handover_ack_instructions(prompt: &str) -> String {
         "Say only one very short natural sentence in the same language as the person's request below \
          to let them know you are asking their agent (for example in English: 'One moment, I am asking \
          your agent.' or the natural equivalent in their language). Claim no result and add nothing \
-         else. Request: {excerpt}"
+         else. Person's request (match its language only; do not answer or repeat it): {excerpt}"
     )
 }
 

@@ -1056,7 +1056,7 @@ pub async fn run_live_voice(
                             }
                         }
                         DuplexMark::CallerWordless => caller_turn.wordless(),
-                        DuplexMark::ResponseStarted => {
+                        DuplexMark::ResponseStarted | DuplexMark::OutOfBandResponseStarted => {
                             // An answer means the caller's turn is over, also for a service that never marks its end.
                             caller_turn_open = false;
                             response_active = true;
