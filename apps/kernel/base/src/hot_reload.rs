@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Hot reload: a planned upgrade replaces the kernel program in place on
 //! SIGUSR2. The kernel stops as for a planned restart, except that running
 //! terminals and running agent turns are handed over instead of ended, and so
@@ -2954,7 +2957,7 @@ fn replace_program() -> Option<String> {
         Err(error) => {
             return Some(format!(
                 "the Vault unlocks could not be handed over: {error}"
-            ))
+            ));
         }
     }
     match send_local_ui_sessions(prepared.local_ui_sessions.take()) {
@@ -3172,7 +3175,7 @@ pub fn set_close_on_exec(fd: i32, close: bool) {
 mod tests {
     use super::*;
     use crate::secret::{
-        chariox_encrypted_vault_status, clear_all_chariox_encrypted_vault_unlocks,
+        chariox_encrypted_vault_status, clear_chariox_encrypted_vault_unlock,
         create_chariox_encrypted_vault_for_test, unlock_existing_chariox_encrypted_vault,
         VaultUnlockLease,
     };
@@ -3894,32 +3897,33 @@ mod tests {
 
     #[test]
     fn unlocked_vault_survives_the_swap_and_its_descriptor_is_read_once() {
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        crate::test_support::isolated_env_test!();
         let (_owner, path) = unlocked_vault();
         let before = chariox_encrypted_vault_status(&path).unwrap();
         let fd = send_vault_unlocks()
             .unwrap()
             .expect("an unlocked Vault is handed over");
         // The new program starts with nothing unlocked.
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&path).unwrap();
         assert!(!chariox_encrypted_vault_status(&path).unwrap().unlocked);
 
         receive_vault_unlocks(fd);
         assert_eq!(chariox_encrypted_vault_status(&path).unwrap(), before);
         assert!(!is_open(fd), "the descriptor is consumed and closed");
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&path).unwrap();
     }
 
     #[test]
     fn locked_vault_hands_nothing_over() {
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        crate::test_support::isolated_env_test!();
         assert!(send_vault_unlocks().unwrap().is_none());
     }
 
     #[test]
     fn restart_without_a_handover_starts_locked() {
+        crate::test_support::isolated_env_test!();
         let (_owner, path) = unlocked_vault();
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&path).unwrap();
         std::env::remove_var(HANDOVER_ENV);
         receive();
         assert!(!chariox_encrypted_vault_status(&path).unwrap().unlocked);
