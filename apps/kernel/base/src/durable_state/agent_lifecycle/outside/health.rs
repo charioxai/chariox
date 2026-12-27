@@ -47,3 +47,43 @@ pub fn record(
     }
     put(tx, &part)
 }
+
+/// Retire only this kernel's part. An ended grant has no reader left, but
+/// the cleanup it owes must still stop keeping its inbox alive.
+pub(super) fn gone(tx: &Transaction<'_>, id: &str, kernel: &str) -> Result<(), DaemonError> {
+    let Some(mut part) = read(tx, id)? else {
+        return Ok(());
+    };
+    if !part.home {
+        return Ok(());
+    }
+    part.cleanup_targets.retain(|t| t.kernel != kernel);
+    if part.targets.iter().any(|t| t.kernel == kernel) {
+        let event = OutsideEvent {
+            cursor: 0,
+            kernel: kernel.into(),
+            machine: String::new(),
+            session_id: String::new(),
+            agent_id: None,
+            value: OutsideEventValue::KernelHealth {
+                online: false,
+                reason: "kernel_unpaired".into(),
+            },
+            summary: "This kernel is no longer linked to your account.".into(),
+            at_ms: outside_now_ms()?,
+            refs: Default::default(),
+        };
+        append(
+            tx,
+            &mut part,
+            &format!("unlinked-{:032x}", rand::random::<u128>()),
+            &event,
+        )?;
+        part.targets.retain(|t| t.kernel != kernel);
+        prune_target_state(&mut part)?;
+        bound(tx, &mut part, inbox_limit()?)?;
+    }
+    part.remote_cursors.remove(kernel);
+    part.remote_acks.remove(kernel);
+    put(tx, &part)
+}

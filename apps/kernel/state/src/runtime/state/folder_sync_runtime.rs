@@ -1,11 +1,11 @@
 //! Runtime wiring for generic plain-folder synchronization between paired kernels of one owner.
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::*;
 use crate::folder_sync::{
     validate_sync_root, FolderSyncPeerBridge, FolderSyncPeerRecord, FolderSyncRecord, PeerFuture,
+    FOLDER_SYNC_PEER_TIMEOUT,
 };
 use crate::local::{
     CreateFolderSyncRequest, FolderSyncState, FolderSyncSummary, GetFolderSyncStatusRequest,
@@ -13,8 +13,6 @@ use crate::local::{
 };
 use crate::machine_files::{Machine, PeerFiles};
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
-
-const FOLDER_SYNC_PEER_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn sync_refusal(message: impl Into<String>) -> DaemonError {
     DaemonError::MachineRequest {
@@ -301,7 +299,7 @@ impl KernelRuntimeState {
                     pending_files: 0,
                     last_synced_ms: None,
                 };
-                match self.folder_syncs.register_sync(record, true) {
+                match self.folder_syncs.register_joined_sync(record) {
                     Ok(summary) => Ok(RelayPeerResponse::FolderSyncPeerJoined {
                         sync_id,
                         machine_name: self.local_folder_sync_machine_name(),
@@ -313,10 +311,10 @@ impl KernelRuntimeState {
             RelayPeerRequest::GetFolderSyncManifest { sync_id } => {
                 if !self
                     .folder_syncs
-                    .is_enrolled_peer(&sync_id, sender_kernel_id)
+                    .accept_peer_request(&sync_id, sender_kernel_id)
                 {
                     return Ok(RelayPeerResponse::FileRefused {
-                        reason: format!("peer is not enrolled in synced folder `{sync_id}`"),
+                        reason: crate::folder_sync::not_enrolled_reason(&sync_id),
                     });
                 }
                 let svc = Arc::clone(&self.folder_syncs);
@@ -339,10 +337,10 @@ impl KernelRuntimeState {
             RelayPeerRequest::FolderSyncNotify { sync_id } => {
                 if !self
                     .folder_syncs
-                    .is_enrolled_peer(&sync_id, sender_kernel_id)
+                    .accept_peer_request(&sync_id, sender_kernel_id)
                 {
                     return Ok(RelayPeerResponse::FileRefused {
-                        reason: format!("peer is not enrolled in synced folder `{sync_id}`"),
+                        reason: crate::folder_sync::not_enrolled_reason(&sync_id),
                     });
                 }
                 Ok(match self.folder_syncs.notify_from_peer(&sync_id) {

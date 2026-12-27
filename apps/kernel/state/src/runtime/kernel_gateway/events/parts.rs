@@ -1,7 +1,64 @@
 //! MP-08 / MP-09 / MP-10 / MP-11: reconnect and clean each kernel part independently.
 use super::*;
 use std::future::Future;
+
+enum Pump {
+    Ended,
+    Following,
+    Retry,
+}
+
+fn next_retry(previous: Duration) -> Duration {
+    (previous * 2).min(Duration::from_secs(60))
+}
+
+fn event_directory(config: &crate::config::DaemonConfig) -> Option<String> {
+    crate::runtime::cloud_relay_control::active_cloud_profile(config)
+        .filter(|profile| profile.kernel_credential.is_some() && !profile.kernel_unlinked)
+        .map(crate::transport::relay_discovery::authorization::cloud_directory_key)
+}
+
 impl KernelGateway {
+    fn retire_unlinked_part(&self, origin: &Origin, kernel: &str, directory: Option<&str>) -> bool {
+        let Some(directory) = directory else {
+            return false;
+        };
+        let config = self.config.snapshot();
+        let inventory = &self.runtime_state.owned.notification_inventory_projection;
+        if event_directory(&config).as_deref() != Some(directory)
+            || self.job_targets.get(kernel).is_some()
+            || !inventory.is_fresh(
+                crate::session::unix_epoch_ms(),
+                config.relay_heartbeat_ms.saturating_mul(2),
+            )
+            || !inventory.confirms_unlink(directory, &config.daemon_id, kernel)
+            || self.paired.all().map_or(true, |paired| {
+                paired
+                    .iter()
+                    .any(|entry| entry.presence.kernel_id == kernel)
+            })
+        {
+            return false;
+        }
+        if self
+            .runtime_state
+            .outside_store()
+            .outside_mutate(Mutation::KernelGone {
+                id: origin.grant_id.clone(),
+                kernel: kernel.into(),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        crate::logging::info_with_fields(
+            "kernel_gateway.events",
+            "Ended event follow or cleanup for unlinked kernel",
+            serde_json::json!({"kernel":kernel,"grant":origin.grant_id}),
+        );
+        true
+    }
+
     pub fn resume_event_parts(self: &Arc<Self>) {
         match self.runtime_state.outside_store().outside_parts() {
             Ok(parts) => {
@@ -55,20 +112,58 @@ impl KernelGateway {
                 grant_id: origin.grant_id.clone(),
                 harness: origin.harness.clone(),
             };
+            let mut directory = event_directory(&self.config.snapshot());
+            let inventory = self
+                .runtime_state
+                .owned
+                .notification_inventory_projection
+                .clone();
             tokio::spawn(async move {
+                let interval = Duration::from_millis(250);
+                let mut delay = interval;
                 let mut subscribed = Vec::new();
                 loop {
                     let Some(gateway) = weak.upgrade() else {
                         return;
                     };
-                    let keep = gateway
+                    // On restart the grant may be restored before its Cloud profile.
+                    // Once bound, a change of account cannot retire these targets.
+                    if directory.is_none() {
+                        directory = event_directory(&gateway.config.snapshot());
+                    }
+                    let sequence = inventory.change_sequence();
+                    let online = inventory.kernel_online(&kernel);
+                    let mut outcome = gateway
                         .pump_event_part(&origin, &kernel, &mut subscribed)
                         .await;
-                    if !keep && gateway.finish_event_part(&origin, &kernel, &key) {
+                    if matches!(outcome, Pump::Retry)
+                        && gateway.retire_unlinked_part(&origin, &kernel, directory.as_deref())
+                    {
+                        outcome = Pump::Ended;
+                    }
+                    if matches!(outcome, Pump::Ended)
+                        && gateway.finish_event_part(&origin, &kernel, &key)
+                    {
                         return;
                     }
                     drop(gateway);
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if matches!(outcome, Pump::Retry) {
+                        // Re-establish the target subscription through normal discovery.
+                        subscribed.clear();
+                        delay = next_retry(delay);
+                        if tokio::time::timeout(
+                            delay,
+                            inventory.wait_for_reappearance(&kernel, sequence, online),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            delay = interval;
+                        }
+                    } else {
+                        delay = interval;
+                        tokio::time::sleep(delay).await;
+                    }
                 }
             });
         }
@@ -89,7 +184,8 @@ impl KernelGateway {
             .outside_part(&origin.grant_id)
             .map_or(true, |part| {
                 part.is_some_and(|part| {
-                    part.ended.is_none() && part.targets.iter().any(|t| t.kernel == kernel)
+                    (part.ended.is_none() && part.targets.iter().any(|t| t.kernel == kernel))
+                        || part.cleanup_targets.iter().any(|t| t.kernel == kernel)
                 })
             });
         if !wanted {
@@ -102,11 +198,12 @@ impl KernelGateway {
         origin: &Origin,
         kernel: &str,
         subscribed: &mut Vec<EventTarget>,
-    ) -> bool {
+    ) -> Pump {
         let store = self.runtime_state.outside_store();
         let part = match store.outside_part(&origin.grant_id) {
             Ok(Some(part)) => part,
-            _ => return false,
+            Ok(None) => return Pump::Ended,
+            Err(_) => return Pump::Retry,
         };
         if part.ended.is_none() && !self.runtime_state.event_source_alive(&origin.grant_id) {
             if store
@@ -118,9 +215,9 @@ impl KernelGateway {
                 })
                 .is_err()
             {
-                return true;
+                return Pump::Retry;
             }
-            return true;
+            return Pump::Following;
         }
         let removed: Vec<_> = part
             .cleanup_targets
@@ -147,7 +244,7 @@ impl KernelGateway {
                 .await;
             if let Err(error) = cleaned {
                 self.record_event_health(origin, kernel, Err(error));
-                return true;
+                return Pump::Retry;
             }
             subscribed.retain(|t| !removed.contains(t));
         }
@@ -158,13 +255,18 @@ impl KernelGateway {
             .cloned()
             .collect();
         if part.ended.is_some() || targets.is_empty() {
-            return false;
+            return Pump::Ended;
         }
         let result = self
             .pull_event_part(origin, kernel, &targets, subscribed, &part)
             .await;
+        let outcome = if result.is_ok() {
+            Pump::Following
+        } else {
+            Pump::Retry
+        };
         self.record_event_health(origin, kernel, result);
-        true
+        outcome
     }
     /// Asks the target to drop `removed` (the whole part once `all`), then commits that the
     /// cleanup is done.
@@ -366,4 +468,23 @@ where
     .await?;
     serde_json::from_value(response)
         .map_err(|_| part_error(kernel, "kernel event response is invalid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_private_kernel_has_no_directory_for_retiring_follows() {
+        let config = crate::config::DaemonConfig::for_tests();
+        assert_eq!(event_directory(&config), None);
+    }
+
+    #[test]
+    fn failed_event_pulls_back_off_until_a_minute() {
+        let mut pause = Duration::from_millis(250);
+        for expected in [500, 1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000] {
+            pause = next_retry(pause);
+            assert_eq!(pause.as_millis(), expected);
+        }
+    }
 }

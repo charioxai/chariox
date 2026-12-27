@@ -98,6 +98,10 @@ impl Part {
 
 #[derive(Debug, Clone)]
 pub enum Mutation {
+    KernelGone {
+        id: String,
+        kernel: String,
+    },
     KernelHealth {
         id: String,
         kernel: String,
@@ -164,7 +168,10 @@ impl Mutation {
     /// Whether committing this changes which sessions and agents the subscriptions follow.
     pub fn changes_targets(&self) -> bool {
         match self {
-            Self::Subscribe { .. } | Self::Unsubscribe { .. } | Self::Restart { .. } => true,
+            Self::KernelGone { .. }
+            | Self::Subscribe { .. }
+            | Self::Unsubscribe { .. }
+            | Self::Restart { .. } => true,
             Self::Publish { event, .. } => super::followed::removes_target(event),
             Self::Import { events, .. } => events.iter().any(super::followed::removes_target),
             Self::KernelHealth { .. }
