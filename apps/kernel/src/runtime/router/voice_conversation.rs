@@ -19,7 +19,8 @@ use crate::runtime::state::PromptAnswer;
 use crate::session::PromptSubmissionOutcome;
 use crate::voice::conversation::{conversation_error, NewConversation, NewReadAloud};
 use crate::voice_capabilities::{
-    AgentPromptHandler, AgentToolInvocation, LiveVoiceMode, LiveVoicePick, SpokenAgentToolBridge,
+    AgentPromptOutcomeHandler, AgentToolInvocation, AgentToolOutcome, LiveVoiceMode, LiveVoicePick,
+    SpokenAgentToolBridge,
 };
 
 /// How long the live model waits for one agent turn before it tells the person the agent is still working.
@@ -183,21 +184,22 @@ impl CommandRouter {
             command: command.clone(),
             attachment_id: attachment.id().to_owned(),
         });
-        let handler: AgentPromptHandler = Arc::new(move |invocation: AgentToolInvocation| {
-            let asker = Arc::clone(&asker);
-            Box::pin(async move {
-                asker
-                    .ask(
-                        &invocation.room_session_id,
-                        &invocation.agent_id,
-                        &invocation.prompt,
-                    )
-                    .await
-            })
-        });
+        let handler: AgentPromptOutcomeHandler =
+            Arc::new(move |invocation: AgentToolInvocation| {
+                let asker = Arc::clone(&asker);
+                Box::pin(async move {
+                    asker
+                        .ask(
+                            &invocation.room_session_id,
+                            &invocation.agent_id,
+                            &invocation.prompt,
+                        )
+                        .await
+                })
+            });
         // The bridge keeps code, diffs and logs out of what is read aloud; `ask` ends its own wait first.
         let invoker = Arc::new(
-            SpokenAgentToolBridge::new(handler)
+            SpokenAgentToolBridge::from_outcome(handler)
                 .with_timeout(AGENT_ANSWER_TIMEOUT + Duration::from_secs(5)),
         );
         let voice_service = self.runtime_state.voice_service();
@@ -244,7 +246,9 @@ impl CommandRouter {
             view.engine,
             crate::local::VoiceConversationEngine::Live { .. }
         ) {
-            if let Some(mut events) = conversations.subscribe_feed(owner, &view.conversation_id) {
+            if let Some(mut events) =
+                conversations.subscribe_history_mirror(owner, &view.conversation_id)
+            {
                 let state = self.runtime_state.clone();
                 let session_id = view.target.session_id.clone();
                 let agent_id = view.target.agent_id.clone();
@@ -321,7 +325,7 @@ impl CommandRouter {
                             Ok(crate::local::VoiceConversationFeedEvent::State {
                                 state: crate::local::VoiceConversationState::Listening,
                                 ..
-                            }) if voice_spoke => {
+                            }) if active_turn_prompt_id.is_some() => {
                                 settle_open(&mut active_turn_prompt_id, &mut voice_spoke);
                             }
                             Ok(crate::local::VoiceConversationFeedEvent::Ended { .. })
@@ -365,11 +369,11 @@ impl CommandRouter {
 /// `ask_chariox_agent` of a conversation: the request becomes the person's prompt to the agent from the
 /// conversation's attachment, and the agent's answer to that prompt is what the live model hears back. Dropped with
 /// the live session, it leaves the Room.
-struct PromptTheAgent {
-    router: CommandRouter,
+pub(super) struct PromptTheAgent {
+    pub(super) router: CommandRouter,
     /// The person's Start request: who they are.
-    command: KernelCommand,
-    attachment_id: String,
+    pub(super) command: KernelCommand,
+    pub(super) attachment_id: String,
 }
 
 impl Drop for PromptTheAgent {
@@ -396,12 +400,23 @@ impl Drop for PromptTheAgent {
 }
 
 impl PromptTheAgent {
-    async fn ask(
+    pub(super) async fn ask(
         &self,
         session_id: &str,
         agent_id: &str,
         prompt: &str,
-    ) -> Result<String, DaemonError> {
+    ) -> Result<AgentToolOutcome, DaemonError> {
+        self.ask_with_timeout(session_id, agent_id, prompt, AGENT_ANSWER_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn ask_with_timeout(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<AgentToolOutcome, DaemonError> {
         let state = self.router.runtime_state();
         // Subscribe before submitting so the completion of a fast turn cannot be missed.
         let mut appended = state.durable_state_store().subscribe_appended_events();
@@ -432,14 +447,18 @@ impl PromptTheAgent {
                 ))
             }
         };
-        let deadline = tokio::time::Instant::now() + AGENT_ANSWER_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             match state.completed_prompt_answer(session_id, agent_id, &prompt_id)? {
-                PromptAnswer::Answered(text) => return Ok(text),
+                PromptAnswer::Answered(text) => return Ok(AgentToolOutcome::in_pane(text)),
                 PromptAnswer::EndedWithoutAnswer { last_words } => {
                     return Ok(match last_words {
-                        Some(words) => format!("The agent stopped before answering: {words}"),
-                        None => "The agent stopped without an answer.".to_owned(),
+                        Some(words) => AgentToolOutcome::in_pane(format!(
+                            "The agent stopped before answering: {words}"
+                        )),
+                        None => {
+                            AgentToolOutcome::spoken_only("The agent stopped without an answer.")
+                        }
                     })
                 }
                 PromptAnswer::Pending => {}
@@ -447,10 +466,9 @@ impl PromptTheAgent {
             // Any durable write may be the settlement of this turn; check again after each.
             match tokio::time::timeout_at(deadline, appended.recv()).await {
                 Err(_) => {
-                    return Ok(
-                        "The agent is still working on it; the answer will be in its pane."
-                            .to_owned(),
-                    )
+                    return Ok(AgentToolOutcome::spoken_only(
+                        "The agent is still working on it; the answer will be in its pane.",
+                    ))
                 }
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                     return Err(conversation_error(
