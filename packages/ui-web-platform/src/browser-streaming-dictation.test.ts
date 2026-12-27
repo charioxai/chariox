@@ -754,6 +754,45 @@ test("row 2530: Stop between first and second Chrome AUDIO_FAKE beep discards un
     }
     return out
   }
+  const makeVoicedNo = (rate = sampleRate): Float32Array => {
+    const out = new Float32Array(Math.round(rate * 0.7))
+    for (let i = 0; i < out.length; i++) out[i] = 0.0005 * Math.sin(i * 1.73205)
+    const s0 = Math.round(rate * 0.2)
+    const s1 = Math.round(rate * 0.39)
+    let phase = 0
+    for (let i = s0; i < s1; i++) {
+      const frac = (i - s0) / Math.max(1, s1 - s0)
+      const f0 = 225 + 25 * frac
+      phase += (2 * Math.PI * f0) / rate
+      const env = Math.sin(Math.PI * frac)
+      out[i] += env * (
+        0.22 * Math.sin(phase)
+        + 0.14 * Math.sin(2 * phase + 0.3)
+        + 0.09 * Math.sin((2 * Math.PI * 1150 * (i - s0)) / rate)
+      )
+    }
+    return out
+  }
+  const makeHum260 = (rate = sampleRate): Float32Array => {
+    const out = new Float32Array(Math.round(rate * 0.65))
+    for (let i = 0; i < out.length; i++) out[i] = 0.001 * Math.sin(i * 1.41421)
+    const s0 = Math.round(rate * 0.2)
+    const s1 = Math.round(rate * 0.38)
+    for (let i = s0; i < s1; i++) {
+      out[i] += 0.25 * Math.sin((2 * Math.PI * 260 * (i - s0)) / rate)
+    }
+    return out
+  }
+  const makeWhistle500 = (rate = sampleRate): Float32Array => {
+    const out = new Float32Array(Math.round(rate * 0.65))
+    const s0 = Math.round(rate * 0.2)
+    const s1 = Math.round(rate * 0.35)
+    for (let i = s0; i < s1; i++) {
+      const frac = (i - s0) / Math.max(1, s1 - s0)
+      out[i] = Math.sin(Math.PI * frac) * 0.25 * Math.sin((2 * Math.PI * 500 * (i - s0)) / rate)
+    }
+    return out
+  }
 
   const linuxDevices = [
     { kind: "audioinput", deviceId: "default", groupId: "grp-default-hash", label: "Default" },
@@ -878,8 +917,11 @@ test("row 2530: Stop between first and second Chrome AUDIO_FAKE beep discards un
     assert.equal(defaultStopped, 1, "default stream must be stopped on batch Stop")
   }
 
-  // 3. Live dictation: genuinely short real speech (160 ms formant syllable and soft 180 ms speech) stopped quickly (< 600 ms) IS KEPT!
+  // 3. Live dictation: genuinely short real speech (voiced "no" 190ms, 260Hz hum 180ms, 500Hz whistle 150ms, formant syllable, soft speech) stopped quickly (< 700 ms) IS KEPT!
   for (const [label, speech] of [
+    ["voiced-no-190ms", makeVoicedNo(sampleRate)],
+    ["hum-260hz-180ms", makeHum260(sampleRate)],
+    ["whistle-500hz-150ms", makeWhistle500(sampleRate)],
     ["voiced-formant-160ms", makeShortRealSpeech(550, 150, 160)],
     ["soft-speech-180ms", makeSoftShortSpeech(500, 120, 180)],
   ] as const) {
@@ -926,8 +968,11 @@ test("row 2530: Stop between first and second Chrome AUDIO_FAKE beep discards un
     assert.equal(defaultStopped, 1)
   }
 
-  // 4. Batch dictation: genuinely short real speech stopped quickly (< 600 ms) IS KEPT!
+  // 4. Batch dictation: genuinely short real speech (voiced "no" 190ms, 260Hz hum 180ms, 500Hz whistle 150ms, formant syllable, soft speech) stopped quickly (< 700 ms) IS KEPT!
   for (const [label, speech] of [
+    ["voiced-no-190ms", makeVoicedNo(sampleRate)],
+    ["hum-260hz-180ms", makeHum260(sampleRate)],
+    ["whistle-500hz-150ms", makeWhistle500(sampleRate)],
     ["voiced-formant-160ms", makeShortRealSpeech(550, 150, 160)],
     ["soft-speech-180ms", makeSoftShortSpeech(500, 120, 180)],
   ] as const) {

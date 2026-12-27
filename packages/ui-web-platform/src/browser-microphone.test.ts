@@ -350,11 +350,89 @@ test("row 2530: createChromeFakeBeepDetector distinguishes Chrome AUDIO_FAKE 500
     assert.equal(det.push(new Float32Array(Math.round(sr * 0.9))), "real")
   }
 
-  // Stop between 1st and 2nd simulated beep -> finish() classifies undecided beep as fakeBeep.
-  {
-    const det = createChromeFakeBeepDetector(sr)
-    assert.equal(det.push(makeBeep([480], 325, 750)), "pending")
-    assert.equal(det.finish(), "fakeBeep")
+  // Stop between 1st and 2nd simulated beep at 16, 44.1, and 48 kHz (25 ms and 100 ms, exact digital zero around flat pure sine) -> fakeBeep.
+  for (const rate of [16_000, 44_100, 48_000]) {
+    for (const freq of [325, 400]) {
+      for (const durMs of [25, 100]) {
+        for (const phaseMs of [0, 3, 7, 11, 13, 17, 19]) {
+          const buf = new Float32Array(Math.round((rate * 750) / 1000))
+          const s0 = Math.round((rate * (480 + phaseMs)) / 1000)
+          const s1 = Math.round((rate * (480 + phaseMs + durMs)) / 1000)
+          for (let i = s0; i < s1; i++) buf[i] = 0.55 * Math.sin((2 * Math.PI * freq * (i - s0)) / rate)
+          const det = createChromeFakeBeepDetector(rate)
+          assert.equal(det.push(buf), "pending", `single fake beep ${rate}Hz ${freq}Hz ${durMs}ms phase=${phaseMs}ms stays pending`)
+          assert.equal(det.finish(), "fakeBeep", `single fake beep ${rate}Hz ${freq}Hz ${durMs}ms phase=${phaseMs}ms must drop at Stop`)
+        }
+      }
+    }
+  }
+
+  // Stop after a 190 ms voiced "no" (F0 225->250 Hz + 2nd harmonic + F2, quiet room floor 0.0005) -> MUST KEEP ("real").
+  for (const rate of [16_000, 44_100, 48_000]) {
+    const det = createChromeFakeBeepDetector(rate)
+    const buf = new Float32Array(Math.round(rate * 0.7))
+    for (let i = 0; i < buf.length; i++) {
+      // Deterministic quiet room floor ~0.0005
+      buf[i] = 0.0005 * Math.sin(i * 1.73205)
+    }
+    const s0 = Math.round(rate * 0.2)
+    const s1 = Math.round(rate * 0.39)
+    let phase = 0
+    for (let i = s0; i < s1; i++) {
+      const frac = (i - s0) / Math.max(1, s1 - s0)
+      const f0 = 225 + 25 * frac
+      phase += (2 * Math.PI * f0) / rate
+      const env = Math.sin(Math.PI * frac)
+      buf[i] += env * (
+        0.22 * Math.sin(phase)
+        + 0.14 * Math.sin(2 * phase + 0.3)
+        + 0.09 * Math.sin((2 * Math.PI * 1150 * (i - s0)) / rate)
+      )
+    }
+    det.push(buf)
+    assert.equal(det.finish(), "real", `190 ms voiced "no" at ${rate} Hz must be kept at Stop`)
+  }
+
+  // Stop after a 180 ms hum at 260 Hz (quiet room floor 0.001, and also zero-floor tapered hum) -> MUST KEEP ("real").
+  for (const [label, floorAmp, tapered] of [
+    ["room-floor-0.001-flat", 0.001, false],
+    ["zero-floor-tapered", 0, true],
+  ] as const) {
+    const det = createChromeFakeBeepDetector(48_000)
+    const buf = new Float32Array(Math.round(48_000 * 0.65))
+    if (floorAmp > 0) {
+      for (let i = 0; i < buf.length; i++) buf[i] = floorAmp * Math.sin(i * 1.41421)
+    }
+    const s0 = Math.round(48_000 * 0.2)
+    const s1 = Math.round(48_000 * 0.38)
+    for (let i = s0; i < s1; i++) {
+      const frac = (i - s0) / Math.max(1, s1 - s0)
+      const env = tapered ? Math.sin(Math.PI * frac) : 1
+      buf[i] += env * 0.25 * Math.sin((2 * Math.PI * 260 * (i - s0)) / 48_000)
+    }
+    det.push(buf)
+    assert.equal(det.finish(), "real", `180 ms 260 Hz hum (${label}) must be kept at Stop`)
+  }
+
+  // Stop after a 150 ms whistle at 500 Hz (room floor 0.0005, and also zero-floor tapered whistle) -> MUST KEEP ("real").
+  for (const [label, floorAmp, tapered] of [
+    ["room-floor-0.0005-flat", 0.0005, false],
+    ["zero-floor-tapered", 0, true],
+  ] as const) {
+    const det = createChromeFakeBeepDetector(48_000)
+    const buf = new Float32Array(Math.round(48_000 * 0.65))
+    if (floorAmp > 0) {
+      for (let i = 0; i < buf.length; i++) buf[i] = floorAmp * Math.sin(i * 1.61803)
+    }
+    const s0 = Math.round(48_000 * 0.2)
+    const s1 = Math.round(48_000 * 0.35)
+    for (let i = s0; i < s1; i++) {
+      const frac = (i - s0) / Math.max(1, s1 - s0)
+      const env = tapered ? Math.sin(Math.PI * frac) : 1
+      buf[i] += env * 0.25 * Math.sin((2 * Math.PI * 500 * (i - s0)) / 48_000)
+    }
+    det.push(buf)
+    assert.equal(det.finish(), "real", `150 ms 500 Hz whistle (${label}) must be kept at Stop`)
   }
 
   // Stop during short 160 ms voiced speech with formants/pitch glide -> classified real, never discarded.
