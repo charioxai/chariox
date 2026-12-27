@@ -11,6 +11,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { constants, inflateRawSync } from 'node:zlib';
 import { KernelBrowserHost } from './kernel-browser-host.mjs';
 import { createRegionDisplay } from './kernel-browser-region-display.mjs';
 import { connectCdpPipe } from './kernel-browser-cdp-pipe.mjs';
@@ -541,5 +542,52 @@ test('a late change during navigation reaches the next mirror packet without ano
     const delta = await next(reset.sequence);
     assert.ok(!delta.reset);
     assert.match(JSON.stringify(delta.ops), /late consent/);
+  },
+));
+
+for (const kind of ['order', 'failed_credit']) test(`a late page change is neither overtaken nor lost: ${kind}`, () => withHost(
+  { shownIdleMs: 60_000 },
+  async ({ host, call, evaluate, waitFor, origin }) => {
+    const { tab_id, generation } = await call({ op: 'open', url: origin + '/before' });
+    assert.ok(await waitFor(() => evaluate(tab_id, "document.readyState === 'complete'").catch(() => false)));
+    const { subscription_id } = await call({ op: 'mirror_subscribe', tab_id, generation, device_scale_factor: 1, wire: 2 });
+    const packets = []; let sent = Buffer.alloc(0);
+    const next = async (after_sequence, extra = {}) => {
+      let packet = await call({ op: 'mirror_next', subscription_id, generation, after_sequence, drift_nodes: [], wait_ms: 0, ...extra });
+      if (packet.reset) sent = Buffer.alloc(0);
+      if (packet.encoding === 'deflate') {
+        sent = Buffer.concat([sent, Buffer.from(packet.packet_base64, 'base64')]);
+        const text = inflateRawSync(sent, { finishFlush: constants.Z_SYNC_FLUSH });
+        packet = JSON.parse(text.subarray(text.length - packet.packet_bytes));
+      }
+      packets.push(packet); return packet;
+    };
+    let packet = await next(0);
+    for (let i = 0; i < 5 && packet.snapshot_complete !== true; i++) packet = await next(packet.sequence);
+    const mirror = host.mirror.v2, evaluatePage = mirror.evaluate.bind(mirror), binding = mirror.onPushBinding.bind(mirror), late = [], marked = mirror.lateChange?.bind(mirror);
+    if (marked) mirror.lateChange = (stream, name) => { late.push(name); marked(stream, name); };
+    const write = value => evaluate(tab_id, `document.querySelector('h1').tabIndex=0; document.querySelector('h1').focus(); document.querySelector('h1').setAttribute('title', '${value}')`);
+    if (kind === 'order') {
+      let pushed = false;
+      mirror.onPushBinding = (connection, message) => { binding(connection, message); if (message.params?.payload?.includes?.('late one')) pushed = true; };
+      // The page pushes one change and makes a second one before the read that is already on its way.
+      mirror.evaluate = async (world, expression, ...rest) => {
+        if (!expression.includes('.drain(')) return evaluatePage(world, expression, ...rest);
+        mirror.evaluate = evaluatePage;
+        await write('late one'); await waitFor(() => pushed, 2000, 10); await write('late two');
+        return evaluatePage(world, expression, ...rest);
+      };
+      packet = await next(packet.sequence);
+      assert.ok(pushed, 'the page pushed the first change');
+    } else {
+      await write('late two');
+      const tiles = mirror.tiles.bind(mirror);
+      mirror.tiles = async () => { mirror.tiles = tiles; throw new Error('a later step failed'); };
+      await assert.rejects(next(packet.sequence), /a later step failed|unavailable|failed/);
+    }
+    for (let i = 0; i < 3; i++) packet = await next(packet.sequence, i === 0 && kind === 'failed_credit' ? { resend: true } : {});
+    const values = JSON.stringify(packets).match(/late (one|two)/g) ?? [];
+    assert.equal(values.at(-1), 'late two', 'the viewer ends with the newest value');
+    assert.ok(late.includes(kind), 'the late change is named');
   },
 ));

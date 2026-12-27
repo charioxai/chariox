@@ -10111,3 +10111,90 @@ test('a new document can push while the previous document is still the last one 
   assert.deepEqual(mirror.takePushedDeltas(stream)?.ops.map(op => op.text), ['first', 'second']);
   assert.equal(mirror.takePushedDeltas(stream), null);
 });
+
+// A small page: one value the page changes, and a viewer that applies every packet. Whatever happens to a change on its
+// way, the viewer ends with the page's value.
+for (const [kind, name] of [['kept_snapshot', 'pushed after a snapshot whose credit gave up'], ['cancelled', 'read by a credit that is then cancelled'],
+  ['failed_credit', 'read by a credit that then fails'], ['order', 'pushed while the next read is asked'], ['order_waiting', 'pushed before the answer a waiting credit gets'],
+  ['child_only', 'read from a nested page by a credit that then fails'], ['encoding', 'in a packet that cannot be encoded'], ['encoding_empty', 'after an empty packet that cannot be encoded']]) {
+  test(`a page change reaches the viewer: ${name}`, async () => {
+    const policy = { id: 'p1' }, tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+    const page = { value: 'v0', pending: [], copy: 0, turn: 0, snapshots: 0 }, hook = {}, lines = [];
+    const set = value => { page.value = value; page.pending.push({ op: 'attr', id: 'n2', name: 'title', value }); };
+    const state = { scroll: [0, 0], resources: [], sheets: [], focused: null, focus_visible: false, selection: null, media_playing: false, opaque: false, revision: 1, snapshot_complete: true, snapshot_viewport_complete: true };
+    const take = () => ({ ...state, turn: ++page.turn, changed: [], loaded: 0, ops: page.pending.splice(0) });
+    const snapshot = () => {
+      page.snapshots++; page.copy++; page.pending = [];
+      return { ...state, root: 'n1', copy: page.copy, ops: [], title: 'x', font_failures: [], fragment: null, closed_candidates: false, full_pending: 0,
+        nodes: [{ id: 'n1', parent: null, kind: 'document' }, { id: 'n2', parent: 'n1', kind: 'element', tag: 'html', attrs: { title: page.value } }] };
+    };
+    const once = async (key, otherwise) => { const run = hook[key]; hook[key] = null; return run ? run() : otherwise(); };
+    const send = async (method, { expression = '' }) => {
+      if (expression.includes('.snapshot(')) { const value = JSON.stringify(snapshot()); await once('snapshot', () => {}); return { result: { value } }; }
+      if (expression.includes('.waitDrain(')) return { result: { value: await once('wait', take) } };
+      if (expression.includes('.drain(')) return { result: { value: JSON.stringify(await once('drain', take)) } };
+      return { result: { value: expression.includes('.opaqueBoxes()') ? [] : null } };
+    };
+    const connection = { isOpen: () => true, send };
+    const world = { connection, sessionId: 'S1', contextId: 7, frame: { loaderId: 'D1', url: tab.url }, ref: 'obs' };
+    const stream = { id: 's', wire: 2, chain: Promise.resolve(), tab_id: 't', scope: 'viewer', issued: 0, resetAt: 0, acked: 0, document_id: null, policy, fallback: null, viewportFirst: true, header: {},
+      resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '' };
+    const host = { generation: 1, pageSize: () => ({ width: 768, height: 842 }), scales: new Map([['t', 1]]), protection: policy, tabs: new Map([['t', tab]]), mirrorTarget: async () => tab,
+      browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S1']]), appTabs: { flushDrafts: async () => { await once('later', () => {}); return false; } } },
+      timing: Object.assign(line => { if (line.startsWith('mirror2_late_change')) lines.push(line); }, { event() {} }) };
+    const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+    Object.assign(mirror, { world: async () => world, syncScriptFonts: async () => false, protectTargets: async () => {}, askWheelBackground() {}, askWheel: async () => {}, askBehindRead() {}, refreshFonts: async () => {}, prefetchSheets() {}, sheetOps: async () => [],
+      frames: { attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }), project: (_stream, source) => source, drain: async () => ({ ops: await once('child', () => []), resources: [], sheetOps: [], changed: [] }), hasPendingSheets: () => false } });
+    const push = () => mirror.onPushBinding(connection, { method: 'Runtime.bindingCalled', sessionId: 'S1', params: { name: '__charioxMirror2Push', executionContextId: 7, payload: JSON.stringify({ id: 's', copy: page.copy, delta: take() }) } });
+    const viewer = { value: null, sequence: 0 };
+    const ask = async (extra = {}, options) => {
+      const reply = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: viewer.sequence, wait_ms: 0, ...extra }, 'viewer', options);
+      const packet = reply.encoding === 'deflate' ? JSON.parse(inflateRawSync(Buffer.from(reply.packet_base64, 'base64'), { finishFlush: zlib.Z_SYNC_FLUSH }).toString('utf8')) : reply;
+      assert.equal(packet.fallback ?? null, null);
+      if (packet.reset) viewer.value = /v\d/.exec(JSON.stringify(packet.nodes))?.[0] ?? null;
+      for (const op of packet.ops ?? []) if (op.op === 'attr' && op.name === 'title') viewer.value = op.value;
+      viewer.sequence = Math.max(viewer.sequence, packet.sequence);
+    };
+    let failed = false;
+    if (kind === 'kept_snapshot') {
+      let answer; const gate = new Promise(resolve => { answer = resolve; }); hook.snapshot = () => gate;
+      mirror.busyMs = 60; await assert.rejects(ask(), { code: 'browser_cdp_timeout' }); mirror.busyMs = undefined;
+      set('v1'); push(); answer(); failed = true;
+    } else {
+      await ask();
+      if (kind === 'cancelled') { set('v1'); const abort = new AbortController(); hook.later = () => abort.abort(); await assert.rejects(ask({}, { signal: abort.signal })); failed = true; }
+      if (kind === 'failed_credit') { set('v1'); hook.later = () => { throw new Error('a later step failed'); }; await assert.rejects(ask(), /a later step failed/); failed = true; }
+      if (kind === 'child_only') { set('v1'); const nested = page.pending.splice(0); hook.child = () => nested; hook.later = () => { throw new Error('a later step failed'); }; }
+      if (kind.startsWith('encoding')) {
+        if (kind === 'encoding') set('v1');
+        const encode = mirror.encode.bind(mirror); mirror.encode = async () => { mirror.encode = encode; throw new Error('encoding failed'); };
+      }
+      if (kind === 'child_only' || kind.startsWith('encoding')) { await assert.rejects(ask(), /failed/); failed = true; if (kind === 'encoding_empty') set('v1'); }
+      if (kind === 'order') { set('v1'); hook.drain = () => { push(); set('v2'); return take(); }; }
+      if (kind === 'order_waiting') { hook.wait = () => { set('v1'); push(); set('v2'); return take(); }; await ask({ wait_ms: 200 }); }
+    }
+    for (let i = 0; i < 4; i++) await ask(i === 0 && failed ? { resend: true } : {});
+    assert.equal(viewer.value, page.value);
+    assert.deepEqual(lines, [`mirror2_late_change ${kind === 'order_waiting' ? 'order' : ['order', 'kept_snapshot'].includes(kind) ? kind : 'failed_credit'}`], 'one line for the one change');
+    assert.equal(page.snapshots, ['order', 'order_waiting', 'kept_snapshot'].includes(kind) ? 1 : 2, 'only a failed credit takes the page again');
+  });
+}
+
+test('a pushed change newer than the answer waits for the next packet', () => {
+  const mirror = new Mirror2({ host: {}, streams: new Map() }), op = text => ({ op: 'text', id: 'n2', text });
+  const stream = { pushedDeltas: [{ copy: 1, delta: { turn: 1, ops: [op('first')] } }, { copy: 1, delta: { turn: 3, ops: [op('third')] } }] };
+  assert.deepEqual(mirror.received(stream, { turn: 2, ops: [op('second')] }, 2, false).ops.map(entry => entry.text), ['first', 'second']);
+  assert.deepEqual(mirror.received(stream, { turn: 4, ops: [] }, 1, false).ops.map(entry => entry.text), ['third']);
+});
+
+test('a failed credit without changes, or on a page that is leaving, asks for no snapshot at once', () => {
+  const lines = [], leaving = { now: false }, tab = { tab_id: 't', target_id: 'T' };
+  const host = { tabs: new Map([['t', tab]]), browser: { documentIdsByTarget: new Map([['T', 'D1']]), leavingPage: () => leaving.now }, timing: line => lines.push(line) };
+  const mirror = new Mirror2({ host, streams: new Map() }), stream = { tab_id: 't', document_id: 'D1', issued: 4, resetAt: 1, world: {} };
+  mirror.received(stream, { turn: 1, ops: [] }, 0, false); mirror.creditFailed(stream);
+  assert.deepEqual([stream.resetAt, lines.length], [1, 0]);
+  leaving.now = true; mirror.received(stream, { turn: 2, ops: [{ op: 'text', id: 'n2', text: 'a' }] }, 0, false); mirror.creditFailed(stream);
+  assert.deepEqual([stream.resetAt, stream.leavingNeedsResync], [1, true]);
+  leaving.now = false; host.browser.documentIdsByTarget.set('T', 'D2'); mirror.received(stream, { turn: 3, ops: [{ op: 'text', id: 'n2', text: 'b' }] }, 0, false); mirror.creditFailed(stream);
+  assert.equal(stream.resetAt, 1, 'a new document starts with a snapshot anyway');
+});

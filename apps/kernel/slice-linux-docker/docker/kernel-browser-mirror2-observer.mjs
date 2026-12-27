@@ -651,7 +651,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (frameWakeTimer) { clearTimeout(frameWakeTimer); frameWakeTimer = 0; }
       if (frameWakePost) { clearTimeout(frameWakePost); frameWakePost = 0; }
     };
-    let waiters = [], pushTimer = 0, lastInteractiveAt = -Infinity;
+    let waiters = [], pushTimer = 0, lastInteractiveAt = -Infinity, turn = 0; // `turn`: reads and pushes of this copy's changes, in order
     const wakeWaiters = () => {
       const list = waiters; waiters = [];
       for (const resolve of list) resolve(true);
@@ -3231,7 +3231,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (finalOps.length > 0) { clickedAt = -Infinity; clearTimeout(clickFocusTimer); clickFocusTimer = 0; }
       const addedIds = finalOps.flatMap(op => op.op === 'children' ? op.nodes.map(record => record.id) : []);
       const boxes = addedIds.length ? collectBoxes(addedIds) : undefined;
-      return packRepeatedSheets({ ops: finalOps, changed: rebound, ...(boxes ? { boxes } : {}), ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: finalOps.length > 0 ? 0 : clickHoldMs(), loaded: loadedCount() });
+      return packRepeatedSheets({ turn: ++turn, ops: finalOps, changed: rebound, ...(boxes ? { boxes } : {}), ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: finalOps.length > 0 ? 0 : clickHoldMs(), loaded: loadedCount() });
       });
     };
     const topBox = node => {
