@@ -131,7 +131,7 @@ test("row 2409: OpenCode window POST /form/:formId/reply forwards whole answer b
     { answer: {} },
     { answer: { q0: ["my text", "Mango"] } },
   ]) {
-    const res = await fetch(`http://127.0.0.1:${proxyAddress.port}/api/session/provider-session/form/frm-1/reply`, {
+    const res: Response = await fetch(`http://127.0.0.1:${proxyAddress.port}/api/session/provider-session/form/frm-1/reply`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: auth },
       body: JSON.stringify(payload),
