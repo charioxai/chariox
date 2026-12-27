@@ -20,6 +20,7 @@ test("a press elsewhere while the month loads closes it, so it never opens after
   assert.ok(!screen.queryByRole("dialog"), "the month is still loading")
   assert.equal(clock.getAttribute("aria-expanded"), "true")
   fireEvent.pointerDown(document.body)
+  fireEvent.click(document.body)
   assert.equal(clock.getAttribute("aria-expanded"), "false")
   await act(async () => { await import("./calendar-popover.js"); await new Promise(resolve => setTimeout(resolve, 0)) })
   assert.ok(!screen.queryByRole("dialog"))

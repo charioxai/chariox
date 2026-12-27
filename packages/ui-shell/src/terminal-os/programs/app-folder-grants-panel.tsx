@@ -9,6 +9,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react"
 import type { AppFolderAccessMode, KernelId, Navigator, RoomInteraction } from "@chariox/terminal-domain"
 
 import { useAppFolderGrants } from "../data/use-app-folder-grants.js"
+import { useOutsidePressDismiss } from "../dismiss-gesture.js"
 import { InteractionCards } from "../interaction-cards.js"
 import type { InteractionActions } from "../interaction-stripes.js"
 
@@ -53,6 +54,12 @@ export const AppFolderGrantsPanel = memo(function AppFolderGrantsPanel({
   }, [kernelId, installationId])
 
   // Headerless popup rule (UI rule 2): Esc and outside click close the panel; Esc inside a text field clears only focus.
+  useOutsidePressDismiss(
+    () => panelRef.current?.ownerDocument ?? document,
+    true,
+    target => Boolean(panelRef.current?.contains(target)),
+    onClose,
+  )
   useEffect(() => {
     const doc = panelRef.current?.ownerDocument ?? document
     const onKeyDown = (event: KeyboardEvent) => {
@@ -66,15 +73,9 @@ export const AppFolderGrantsPanel = memo(function AppFolderGrantsPanel({
       event.stopPropagation()
       onClose()
     }
-    const onPointerDown = (event: PointerEvent | MouseEvent) => {
-      const target = event.target as Node | null
-      if (target && panelRef.current && !panelRef.current.contains(target)) onClose()
-    }
     doc.addEventListener("keydown", onKeyDown, true)
-    doc.addEventListener("mousedown", onPointerDown, { capture: true, passive: true })
     return () => {
       doc.removeEventListener("keydown", onKeyDown, true)
-      doc.removeEventListener("mousedown", onPointerDown, true)
     }
   }, [onClose])
 

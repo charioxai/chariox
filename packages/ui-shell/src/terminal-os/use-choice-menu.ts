@@ -5,6 +5,7 @@ import { useEffect, useLayoutEffect, useRef, type RefObject } from "react"
 import { acquirePhoneOverlay } from "./phone-overlay.js"
 import { useCompact } from "./use-compact.js"
 import { outOfReach } from "./out-of-reach.js"
+import { useOutsidePressDismiss } from "./dismiss-gesture.js"
 
 const isInert = (node: HTMLElement) => {
   for (let at: HTMLElement | null = node; at; at = at.parentElement) if (at.inert) return true
@@ -38,7 +39,7 @@ function markHolder(menu: HTMLElement): () => void {
 }
 
 /** The prototype's flyout, anchored to its control (its start edge, or its end edge with `alignEnd`) and flipped at the viewport edge; "above" always draws it over the control, and "beside" puts it at the side of the menu that holds the control. */
-export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, revision: unknown = null, placement: "auto" | "above" | "beside" | "beside-bottom" = "auto", takeFocus = true, alignEnd = false, returnFocus: HTMLElement | null = null, onHome?: () => void) {
+export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, revision: unknown = null, placement: "auto" | "above" | "beside" | "beside-bottom" = "auto", takeFocus = true, alignEnd = false, returnFocus: HTMLElement | null = null, onHome?: () => void, outsideIgnoreSelector?: string) {
   const compact = useCompact()
   const homeCloseRef = useRef<() => void>(onHome ?? close)
   homeCloseRef.current = onHome ?? close
@@ -119,24 +120,34 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
     view.addEventListener("resize", onResize)
     return () => { releasePhoneOverlay?.(); unmark?.(); detachDesktop(); view.removeEventListener("resize", onResize) }
   }, [anchor, panel, revision, placement, takeFocus, alignEnd, compact])
-  useMenuKeys(anchor, panel, close, true, returnFocus)
+  useMenuKeys(anchor, panel, close, true, returnFocus, outsideIgnoreSelector)
 }
 
 /** Shared dismissal and keyboard behavior for choice lists and their parent menus. */
-export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, navigation = true, returnFocus: HTMLElement | null = null) {
+export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, navigation = true, returnFocus: HTMLElement | null = null, outsideIgnoreSelector?: string) {
+  const dismissedOutsideRef = useRef(false)
+  useOutsidePressDismiss(
+    () => anchor?.ownerDocument,
+    Boolean(anchor),
+    target => {
+      // A phone bottom-sheet scrim dismisses on click so touch taps are absorbed and never tap through to underlying controls.
+      if (target?.closest?.("[data-appearance-scrim], [data-phone-menu-scrim]")) { dismissedOutsideRef.current = true; return true }
+      // The bottom home edge owns the phone home swipe and dismisses overlays on commit via acquirePhoneOverlay; do not close before touchstart runs.
+      if (target?.closest?.(".phone-home-edge")) return true
+      return Boolean(
+        panel.current?.contains(target)
+        || anchor?.contains(target)
+        || (outsideIgnoreSelector && target?.closest?.(outsideIgnoreSelector)),
+      )
+    },
+    () => { dismissedOutsideRef.current = true; close() },
+  )
   useEffect(() => {
     if (!anchor) return
     const doc = anchor.ownerDocument
     const opener = returnFocus ?? anchor
     const dismiss = () => { opener.focus(); close() }
-    let dismissedOutside = false
-    const outside = (event: PointerEvent) => {
-      // A phone bottom-sheet scrim dismisses on click so touch taps are absorbed and never tap through to underlying controls.
-      if ((event.target as Element | null)?.closest?.("[data-appearance-scrim], [data-phone-menu-scrim]")) { dismissedOutside = true; return }
-      // The bottom home edge owns the phone home swipe and dismisses overlays on commit via acquirePhoneOverlay; do not close on pointerdown before touchstart runs.
-      if ((event.target as Element | null)?.closest?.(".phone-home-edge")) return
-      if (!panel.current?.contains(event.target as Node) && !anchor.contains(event.target as Node)) { dismissedOutside = true; close() }
-    }
+    dismissedOutsideRef.current = false
     let typed = "", typedAt = 0
     const key = (event: KeyboardEvent) => {
       if (event.defaultPrevented || ((event.key === "Escape" || event.key === "Tab") && anchor.contains(doc.activeElement) && (doc.activeElement as Element)?.matches("input, textarea, select, [contenteditable=true]"))) return
@@ -185,11 +196,11 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
         if (match) { event.preventDefault(); event.stopPropagation(); match.focus() }
       }
     }
-    doc.addEventListener("pointerdown", outside, { passive: true }); doc.addEventListener("keydown", key, true)
+    doc.addEventListener("keydown", key, true)
     return () => {
-      doc.removeEventListener("pointerdown", outside); doc.removeEventListener("keydown", key, true)
+      doc.removeEventListener("keydown", key, true)
       const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true'], [data-phone-sheet]")].filter(isActiveModal).at(-1)
-      if (!dismissedOutside && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock") && !opener.closest(outOfReach) && !isInert(opener) && (!modal || modal.contains(opener))) opener.focus({ preventScroll: true })
+      if (!dismissedOutsideRef.current && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock") && !opener.closest(outOfReach) && !isInert(opener) && (!modal || modal.contains(opener))) opener.focus({ preventScroll: true })
     }
   }, [anchor, panel, close, navigation, returnFocus])
 }
