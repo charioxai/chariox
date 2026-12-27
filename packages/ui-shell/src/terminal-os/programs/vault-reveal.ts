@@ -35,14 +35,14 @@ export function useVaultReveal(model: VaultEntriesModel, id: string, enabled: bo
     else setRetry(action)
     return null
   }
+  const isUnseen = () => field.current?.ownerDocument.visibilityState === "hidden" || pageScreenIsBlanked()
   const toggle = async () => {
     if (active.current) { hide(); return }
-    const doc = field.current?.ownerDocument
-    if (!enabled || doc?.visibilityState === "hidden" || pageScreenIsBlanked()) return
+    if (!enabled || isUnseen()) return
     active.current = true
     const request = ++sequence.current
     const value = await read(request, "reveal")
-    if (value === null || doc?.visibilityState === "hidden" || pageScreenIsBlanked()) {
+    if (value === null || isUnseen()) {
       if (request === sequence.current) active.current = false
       return
     }
