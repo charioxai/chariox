@@ -206,3 +206,57 @@ test('Row 2564: wheel scrolling without prior pointermove re-hit-tests at wheel 
   await pause(30)
   assert.deepEqual(sent.map(a => a.kind), ['scroll_to'], 'scroll after mouseleave must not re-hover')
 })
+
+test('Row 2564 settle: continuous wheel scrolling with an already-reported pointer emits zero move actions during N scroll flushes and pointerover events', async () => {
+  const { internal, doc, sent, makeEl, emit, setScrollY, setHitAtPoint } = makeHoverEnv()
+  const card1 = makeEl('n1', 'element', { left: 0, top: 0, width: 400, height: 300 })
+  const card2 = makeEl('n2', 'element', { left: 0, top: 0, width: 400, height: 300 })
+
+  // Initial real pointermove establishes the resting pointer on the kernel.
+  emit('pointermove', {
+    target: card1,
+    composedPath: () => [card1],
+    clientX: 120,
+    clientY: 140,
+    buttons: 0,
+    pointerType: 'mouse',
+    pointerId: 1,
+  })
+  await pause(25)
+  assert.deepEqual(sent.map(a => a.kind), ['move'], 'initial pointermove reports pointer once')
+  sent.length = 0
+
+  // N = 8 consecutive wheel + flush + pointerover steps emit ONLY scroll_to, zero hover moves.
+  setHitAtPoint(card2)
+  for (let i = 1; i <= 8; i++) {
+    emit('wheel', {
+      target: card1,
+      composedPath: () => [card1],
+      clientX: 120,
+      clientY: 140,
+      deltaX: 0,
+      deltaY: 40,
+      deltaMode: 0,
+      buttons: 0,
+      ctrlKey: false,
+      shiftKey: false,
+      preventDefault: () => {},
+    })
+    setScrollY(i * 40)
+    internal.scrollTargets.add(doc as unknown as Node)
+    internal.flushScrollTargets()
+    emit('pointerover', {
+      target: card2,
+      composedPath: () => [card2],
+      clientX: 120,
+      clientY: 140,
+      buttons: 0,
+      pointerType: 'mouse',
+      pointerId: 1,
+    })
+    await pause(15)
+  }
+  await pause(30)
+  assert.equal(sent.length, 8, `expected only 8 scroll_to actions during continuous scroll, got ${JSON.stringify(sent)}`)
+  assert.ok(sent.every(a => a.kind === 'scroll_to'), `expected zero move actions during scroll, got ${JSON.stringify(sent.map(a => a.kind))}`)
+})

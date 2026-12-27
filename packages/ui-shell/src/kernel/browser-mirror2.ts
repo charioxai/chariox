@@ -2425,6 +2425,7 @@ export class BrowserMirror2Renderer {
       const e = event as PointerEvent, pid = e.pointerId ?? 0
       if (isPhoneKeyboardActive()) { const ed = this.editableMirrorControl(target(event)); if (ed) { this.suppressMirrorSystemKeyboard(ed); notifyBrowserKeyboardTap(this.phoneKeyboardTarget?.element === ed ? this.phoneKeyboardTarget : null) } }
       if (e.pointerType === 'touch') this.wheel.cancel()
+      this.unreportedWheelPoint = null
       this.cancelPendingMove()
       if (this.queue.length) this.queue = this.queue.filter(entry => !pointerOnly(entry.action))
       // A secondary or middle press never starts or ends the tracked primary gesture.
@@ -2445,7 +2446,7 @@ export class BrowserMirror2Renderer {
       // Row 1448: the button is down and a click may follow. The kernel's page gets the pointer's place now, as an ordinary
       // hover, so the place is looked up and the page's hover is drawn before the release. Nothing is pressed here.
       // Buttons too: a press on one may become a drag, which is sent at the release.
-      if (hit && e.pointerType === 'mouse') this.enqueue({ kind: 'move', node_id: hit.id, ...offset(hit.el, e) })
+      if (hit && e.pointerType === 'mouse') { this.pointerReported = true; this.enqueue({ kind: 'move', node_id: hit.id, ...offset(hit.el, e) }) }
       if (nativePress) {
         e.preventDefault()
         this.arrestLocalScroll()
@@ -2488,7 +2489,7 @@ export class BrowserMirror2Renderer {
       if (e.pointerType === 'touch') return
       if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
       if (!e.buttons && hit) {
-        this.lastHoverPoint = { doc, x: e.clientX, y: e.clientY }
+        this.unreportedWheelPoint = null
         this.queueHoverMove(hit, { clientX: e.clientX, clientY: e.clientY })
       }
     }
@@ -2500,17 +2501,19 @@ export class BrowserMirror2Renderer {
       if (activePointerId !== null && pid === activePointerId && origin && (e.buttons & 1) && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) dragged = true
       hover(e, hit)
     })
-    // Row 2564: the page moved under a resting pointer (a scroll): Chrome reports pointerover without a pointermove.
+    // Row 2564: when the page changes under a resting pointer outside active local wheel scrolling, Chrome reports pointerover without pointermove.
     on('pointerover', event => {
       const e = event as PointerEvent, hit = element(event)
       frameCursor(e, hit)
+      if ((this.pointerReported || this.pendingMove !== null) && performance.now() - this.localScrollAt < 150) return
       hover(e, hit)
     })
     // B3: the pointer left this document with no button held: the kernel's mouse leaves the page too (mouseleave runs, :hover
     // ends), unless a move inside the copy follows in the same input (from a nested document back to its parent).
     on('mouseleave', event => {
       if (event.target !== doc || (event as MouseEvent).buttons) return
-      if (this.lastHoverPoint?.doc === doc) this.lastHoverPoint = null
+      if (this.unreportedWheelPoint?.doc === doc) this.unreportedWheelPoint = null
+      this.pointerReported = false
       this.clearFrameCursor()
       if (this.leaveTimer !== undefined) return
       this.cancelPendingMove()
@@ -2726,7 +2729,7 @@ export class BrowserMirror2Renderer {
         this.localScrollAt = performance.now(); this.scrollCooldownSuppressed = false
         if (rootDoc && (this.wheel.rootTarget(rootDoc) || Boolean(rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry)))) this.localRootScrollAt = this.localScrollAt
         if (taken !== 'page' && !wheel.ctrlKey) {
-          if (!wheel.buttons) this.lastHoverPoint = { doc, x: wheel.clientX, y: wheel.clientY }
+          if (!wheel.buttons && !this.pointerReported && this.pendingMove === null) this.unreportedWheelPoint = { doc, x: wheel.clientX, y: wheel.clientY }
           const moved = candidates.find(c => c.el.scrollLeft !== c.left || c.el.scrollTop !== c.top)?.el
           const rootMoved = (doc === this.doc && this.wheel.rootTarget(doc) !== null) || view.scrollX !== x || view.scrollY !== y
           const dx = wheel.shiftKey && !wheel.deltaX ? wheel.deltaY : wheel.deltaX
@@ -2974,7 +2977,8 @@ export class BrowserMirror2Renderer {
   private scrollTargets = new Set<Node>()
   private scrollFrame = 0
   private scrollFlushQueued = false
-  private lastHoverPoint: { doc: Document; x: number; y: number } | null = null
+  private pointerReported = false
+  private unreportedWheelPoint: { doc: Document; x: number; y: number } | null = null
   private queueHoverMove(hit: { id: string; el: Element }, point: { clientX: number; clientY: number }): void {
     const r = hit.el.getBoundingClientRect()
     this.pendingMove = { kind: 'move', node_id: hit.id, x: point.clientX - r.left, y: point.clientY - r.top }
@@ -2983,17 +2987,18 @@ export class BrowserMirror2Renderer {
       const move = this.pendingMove; this.pendingMove = null
       if (!move || this.disposed || this.pointerDown) return
       // Row 2564: the scroll that brought this element under the pointer goes first: the kernel drops a move to one out of view.
-      if (this.scrollTargets.size) this.flushScrollTargets({ rehover: false })
+      if (this.scrollTargets.size) this.flushScrollTargets()
+      this.pointerReported = true
       this.enqueue(move)
     }, 12)
   }
-  private schedulePostScrollHover(): void {
-    const pt = this.lastHoverPoint
-    if (!pt || this.disposed || this.pointerDown) return
-    if (pt.doc !== this.doc && !pt.doc.defaultView?.frameElement?.isConnected) {
-      this.lastHoverPoint = null
-      return
-    }
+  // Row 2564: if the first interaction is a wheel without a prior pointermove, report the resting pointer once so the
+  // kernel can refresh hover after scrolling settles; subsequent scroll frames emit no viewer hover moves.
+  private seedHoverFromWheel(): void {
+    const pt = this.unreportedWheelPoint
+    this.unreportedWheelPoint = null
+    if (!pt || this.pointerReported || this.disposed || this.pointerDown) return
+    if (pt.doc !== this.doc && !pt.doc.defaultView?.frameElement?.isConnected) return
     let hitEl: Element | null = pt.doc.elementFromPoint?.(pt.x, pt.y) ?? null
     for (let depth = 0; hitEl?.shadowRoot?.elementFromPoint && depth < 32; depth++) {
       const inner = hitEl.shadowRoot.elementFromPoint(pt.x, pt.y)
@@ -3013,10 +3018,10 @@ export class BrowserMirror2Renderer {
     if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.queueHoverMove(found, { clientX: pt.x, clientY: pt.y })
   }
-  private flushScrollTargets({ rehover = true }: { rehover?: boolean } = {}): void {
+  private flushScrollTargets(): void {
     const targets = this.scrollTargets; this.scrollTargets = new Set()
     for (const target of targets) this.sendScrollPosition(target)
-    if (rehover && targets.size) this.schedulePostScrollHover()
+    if (targets.size && this.unreportedWheelPoint && !this.pointerReported) this.seedHoverFromWheel()
     if (!this.scrollSyncPending()) this.regionSlots?.scrollSynced?.()
   }
   private wheelWritten(el: Element): void {
@@ -4038,7 +4043,7 @@ export class BrowserMirror2Renderer {
       // A new document retires every video. Ordinary mutations keep them: the kernel re-measures each lease and
       // retires it when its region's identity or geometry changed, and a dropped tile closes its own slot.
       if (packet.reset) this.regionSlots?.retire()
-      if (packet.reset) { this.resetSerial++; this.materializeRequested = false; this.pendingSelectAll = null; this.lastHoverPoint = null; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
+      if (packet.reset) { this.resetSerial++; this.materializeRequested = false; this.pendingSelectAll = null; this.pointerReported = false; this.unreportedWheelPoint = null; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
       const hasDomLayoutOps = !packet.reset && (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text')
       const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
@@ -4497,7 +4502,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.lastHoverPoint = null; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.pointerReported = false; this.unreportedWheelPoint = null; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)

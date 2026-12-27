@@ -9079,10 +9079,13 @@ test('Row 2564: scroll_to refreshes kernel pointer hover via 1px nudge+return wh
   assert.deepEqual(moveRes.input, { kind: 'move', x: 200, y: 150 });
   await moveRes.guard();
 
-  // 2. scroll_to that actually moves the page refreshes hover with 1px step and return.
+  // 2. scroll_to that actually moves the page does not block on or emit mouseMoved synchronously,
+  // and refreshes hover once after scrolling settles via 1px step and return.
   const scrollRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 400 } }, 'viewer');
   await scrollRes.perform();
-  assert.deepEqual(mouseMoves, [[201, 150], [200, 150]], 'scroll_to nudges 1px and returns to refresh Blink hover');
+  assert.deepEqual(mouseMoves, [], 'scroll_to must not synchronously dispatch mouseMoved');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [[201, 150], [200, 150]], 'scroll_to nudges 1px and returns once scrolling settles');
 
   // 3. A follow-up move at the exact same (200, 150) at the same hoverScrollEpoch does NOT double-nudge.
   mouseMoves.length = 0;
@@ -9093,6 +9096,7 @@ test('Row 2564: scroll_to refreshes kernel pointer hover via 1px nudge+return wh
   // 4. No-op scroll_to to the same position [0, 400] does NOT emit redundant mouseMoved nudges.
   const noopScroll = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 400 } }, 'viewer');
   await noopScroll.perform();
+  await new Promise(resolve => setTimeout(resolve, 120));
   assert.deepEqual(mouseMoves, [], 'no-op scroll_to does not emit spurious mouseMoved');
 
   // 5. Script/page scroll bumps hoverScrollEpoch; a viewer move at the same viewport coords (200, 150) sets nudge: true
@@ -9119,7 +9123,114 @@ test('Row 2564: scroll_to refreshes kernel pointer hover via 1px nudge+return wh
   await leaveRes.guard();
   const afterLeaveScroll = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 800 } }, 'viewer');
   await afterLeaveScroll.perform();
+  await new Promise(resolve => setTimeout(resolve, 120));
   assert.deepEqual(mouseMoves, [], 'scroll_to after leave must not re-hover');
+});
+
+test('Row 2564 settle: N scroll_to steps emit zero mouseMoved during scrolling, at most one refresh after settling, and cancel on wheel, move, press, leave, document change, and close', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const mouseMoves = [];
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseMoved') {
+        mouseMoves.push([params.x, params.y]);
+      }
+      return {};
+    },
+  };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+  const makeStream = () => ({
+    id: 's', tab_id: 't', world, issued: 5, acked: 5, resetAt: 1, document_id: 'D1', policy,
+    resources: new Map(), attrSequence: new Map(), identity: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    pageScroll: JSON.stringify([0, 0]), scrollEpoch: 0,
+  });
+  const stream = makeStream();
+  const host = {
+    protection: policy, generation: 1, pageSize: () => ({ width: 800, height: 600 }),
+    scales: new Map(), tabs: new Map([['t', tab]]),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) },
+  };
+  const streams = new Map([['s', stream]]);
+  const mirror = new Mirror2({ host, require: () => stream, streams });
+  mirror.world = async () => world;
+  let scrollPos = [0, 0];
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.point(')) return { x: 200, y: 150, visible: true };
+    if (expr.includes('.hitCheck(')) return true;
+    if (expr.includes('.scrollTo(')) {
+      const m = /\.scrollTo\((\{.*\})\)/.exec(expr);
+      const arg = m ? JSON.parse(m[1]) : { x: 0, y: 0 };
+      scrollPos = [arg.x, arg.y];
+      return { pos: scrollPos };
+    }
+    return null;
+  };
+  const seedPointer = async () => {
+    const moveRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'move', node_id: 'n1', x: 10, y: 10 } }, 'viewer');
+    await moveRes.guard();
+  };
+  const scrollToY = async y => {
+    const r = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y } }, 'viewer');
+    await r.perform();
+  };
+
+  // N = 8 consecutive scroll_to steps at 15ms cadence: ZERO mouseMoved during all 8 steps, ONE refresh after settle.
+  await seedPointer();
+  for (let i = 1; i <= 8; i++) {
+    await scrollToY(i * 40);
+    assert.deepEqual(mouseMoves, [], `step ${i} of 8 must emit zero mouseMoved while scrolling`);
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.deepEqual(mouseMoves, [], 'still zero mouseMoved immediately after the 8th scroll step');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [[201, 150], [200, 150]], 'exactly one 1px nudge+return refresh after scrolling settles');
+
+  // Cancellation 1: a new wheel (scroll) input cancels a pending refresh.
+  mouseMoves.length = 0;
+  await scrollToY(400);
+  const wheelRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll', node_id: 'n1', x: 10, y: 10, delta_x: 0, delta_y: 40 } }, 'viewer');
+  await wheelRes.guard();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'wheel step cancels pending post-scroll refresh');
+
+  // Cancellation 2: a real pointer move cancels a pending refresh.
+  await scrollToY(460);
+  const realMove = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'move', node_id: 'n1', x: 12, y: 14 } }, 'viewer');
+  await realMove.guard();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'real pointer move cancels pending post-scroll refresh');
+
+  // Cancellation 3: a press (click) cancels a pending refresh.
+  await scrollToY(520);
+  const clickRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'click', node_id: 'n1', x: 10, y: 10 } }, 'viewer');
+  await clickRes.guard();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'click/press cancels pending post-scroll refresh');
+
+  // Cancellation 4: leave cancels a pending refresh.
+  await scrollToY(580);
+  const leaveRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'leave' } }, 'viewer');
+  await leaveRes.guard();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'leave cancels pending post-scroll refresh');
+
+  // Cancellation 5: another document cancels a pending refresh.
+  await seedPointer();
+  await scrollToY(640);
+  tab.document_id = 'D2';
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'document change cancels pending post-scroll refresh');
+  tab.document_id = 'D1';
+
+  // Cancellation 6: stream close/dispose cancels a pending refresh.
+  await seedPointer();
+  await scrollToY(700);
+  mirror.dispose(stream);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(mouseMoves, [], 'stream dispose cancels pending post-scroll refresh');
 });
 
 test('materialize waits while an image request is in-flight instead of caching partial Page.getResourceContent bytes', async () => {

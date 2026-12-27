@@ -8208,21 +8208,24 @@ test("Row 2564: scrolling a new card under a stationary pointer refreshes both J
     await input(snapshot.sequence, { kind: "move", node_id: c1, x: 80, y: 100 });
     assert.equal(await evaluate("document.getElementById('c2').classList.contains('js-hover')"), false);
 
-    // Scroll MIT card (#c2, top=420) under (100, 120) -> JS mouseenter fires (.js-hover + scale(1.1)).
+    // Scroll MIT card (#c2, top=420) under (100, 120) -> JS mouseenter fires once scrolling settles (.js-hover + scale(1.1)).
     await input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 400 });
-    assert.equal(await evaluate("document.getElementById('c2').classList.contains('js-hover')"), true, "MIT pattern: mouseenter adds .js-hover after scroll_to");
+    for (let i = 0; i < 40 && !(await evaluate("document.getElementById('c2').classList.contains('js-hover')")); i++) await settle(15);
+    assert.equal(await evaluate("document.getElementById('c2').classList.contains('js-hover')"), true, "MIT pattern: mouseenter adds .js-hover after scroll_to settles");
     assert.equal(await evaluate("getComputedStyle(document.querySelector('#c2 .img')).transform"), "matrix(1.1, 0, 0, 1.1, 0, 0)");
 
-    // Scroll TechCrunch card (#c3, top=840) under (100, 120) -> #c2 leaves and #c3 matches CSS :hover (scale(1.03) + underline).
+    // Scroll TechCrunch card (#c3, top=840) under (100, 120) -> #c2 leaves and #c3 matches CSS :hover once scrolling settles (scale(1.03) + underline).
     await input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 820 });
+    for (let i = 0; i < 40 && !(await evaluate("document.getElementById('c3').matches(':hover')")); i++) await settle(15);
     assert.equal(await evaluate("document.getElementById('c2').classList.contains('js-hover')"), false, "mouseleave clears previous card on scroll_to");
-    assert.equal(await evaluate("document.getElementById('c3').matches(':hover')"), true, "TechCrunch pattern: :hover matches newly arrived card after scroll_to");
+    assert.equal(await evaluate("document.getElementById('c3').matches(':hover')"), true, "TechCrunch pattern: :hover matches newly arrived card after scroll_to settles");
     assert.equal(await evaluate("getComputedStyle(document.querySelector('#c3 .img')).transform"), "matrix(1.03, 0, 0, 1.03, 0, 0)");
     assert.match(await evaluate("getComputedStyle(document.querySelector('#c3 .title')).textDecorationLine"), /underline/);
 
     // After pointer leaves, scrolling #c4 under that point must NOT hover #c4.
     await input(snapshot.sequence, { kind: "leave" });
     await input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 1240 });
+    await settle(150);
     assert.equal(await evaluate("document.getElementById('c4').matches(':hover')"), false, "scroll_to after leave must not hover");
   }));
 
