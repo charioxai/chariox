@@ -459,6 +459,7 @@ export async function beginBrowserBatchDictation(
   let stopBeepProbe = () => {}
   let released = false
   let stopped = false
+  let switchingToFallback = false
   let trackEnded = false
   let readyForEvents = false
   let sawBufferedPiece = false
@@ -544,7 +545,6 @@ export async function beginBrowserBatchDictation(
   let recorderGeneration = 0
   let beepClassificationPending = false
   let beepDetector: ChromeFakeBeepDetector | null = null
-  let switchingToFallback = false
 
   // The recorder can end by itself (the microphone was unplugged or its track ended); what it recorded still counts.
   let settled = false

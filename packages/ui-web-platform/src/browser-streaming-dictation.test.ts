@@ -1070,4 +1070,31 @@ test("row 2530: Stop between first and second Chrome AUDIO_FAKE beep discards un
     assert.equal(defaultStopped, 1)
     assert.equal(replacementStopped, 1, "late fallback stream resolving after Stop must be stopped immediately")
   }
+
+  // 6. Batch dictation: throwing MediaRecorder constructor must stop the opened mic stream and preserve microphoneUnavailable (no TDZ ReferenceError).
+  {
+    let streamStopped = 0
+    const openedStream = {
+      id: "batch-throwing-ctor",
+      getTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { streamStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { streamStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+    class ThrowingRecorder {
+      constructor() {
+        throw new Error("encoder init failed")
+      }
+    }
+    await assert.rejects(
+      () => beginBrowserBatchDictation({
+        enumerateDevices: async () => linuxDevices,
+        getUserMedia: async () => openedStream,
+        MediaRecorder: ThrowingRecorder as unknown as Parameters<typeof beginBrowserBatchDictation>[0]["MediaRecorder"],
+        AudioContext: (class {}) as unknown as new () => AudioContext,
+        OfflineAudioContext: (class {}) as unknown as new (c: number, l: number, r: number) => OfflineAudioContext,
+      }),
+      (err: unknown) => (err as { failure?: string })?.failure === "microphoneUnavailable",
+      "throwing MediaRecorder constructor must still reject with DictationRecorderError('microphoneUnavailable')",
+    )
+    assert.equal(streamStopped, 1, "throwing MediaRecorder constructor must stop already-opened microphone tracks")
+  }
 })
