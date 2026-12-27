@@ -154,6 +154,8 @@ export const isRegionOverlay = (node: Node) => (node as Element).hasAttribute?.(
 const PATCH_STYLE_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['all', 'initial'],
   ['position', 'absolute'],
+  ['left', '0px'],
+  ['top', '0px'],
   ['z-index', '2147483647'],
   ['pointer-events', 'none'],
   ['max-width', 'none'],
@@ -181,9 +183,13 @@ const patchBox = (element: Element, owner: Document, root: HTMLElement, view: Wi
   const key = `${Math.round(docX * 100)},${Math.round(docY * 100)},${width},${height},${zoom},${cut.css}`
   return { x, y, width, height, docX, docY, zoom, clipPath: cut.css, shown: cut.visible && !offViewport, key }
 }
+// Row 2687: keep layout origin pinned at (0, 0) and position via transform so moving or growing
+// overlays and held retirement stills never emit synthetic Chrome layout shifts while scrolling.
 const writePatchBox = (patch: HTMLElement, { width, height, docX, docY, zoom, clipPath }: PatchBox): void => {
   patch.style.setProperty('width', `${width / zoom}px`, 'important'); patch.style.setProperty('height', `${height / zoom}px`, 'important')
-  patch.style.setProperty('left', `${docX / zoom}px`, 'important'); patch.style.setProperty('top', `${docY / zoom}px`, 'important')
+  if (patch.style.getPropertyValue('left') !== '0px') patch.style.setProperty('left', '0px', 'important')
+  if (patch.style.getPropertyValue('top') !== '0px') patch.style.setProperty('top', '0px', 'important')
+  patch.style.setProperty('transform', `translate(${docX / zoom}px, ${docY / zoom}px)`, 'important')
   if (clipPath) patch.style.setProperty('clip-path', clipPath, 'important')
   else patch.style.removeProperty('clip-path')
 }
@@ -192,7 +198,7 @@ const correctPatchBox = (patch: HTMLElement, { x, y, docX, docY, zoom }: PatchBo
   try { if (patch.matches?.(':popover-open')) return } catch { /* no top layer here */ }
   const at = patch.getBoundingClientRect()
   if (Math.abs(at.x - x) <= 0.5 && Math.abs(at.y - y) <= 0.5) return
-  patch.style.setProperty('left', `${(docX + x - at.x) / zoom}px`, 'important'); patch.style.setProperty('top', `${(docY + y - at.y) / zoom}px`, 'important')
+  patch.style.setProperty('transform', `translate(${(docX + x - at.x) / zoom}px, ${(docY + y - at.y) / zoom}px)`, 'important')
 }
 /**
  * Row 497: a root patch shows the kernel's composited pixels of its rect, so nothing of the mirrored page may paint over it.
