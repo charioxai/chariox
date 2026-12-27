@@ -1,5 +1,5 @@
 //! One Cloud discovery flight per enrollment. Only the short map lookup is global.
-use super::authorization::{cloud_directory_key, VisibleDirectory};
+use super::authorization::{cloud_directory_key, DirectoryMembership, VisibleDirectory};
 use crate::config::PersistedCloudRelayProfile;
 use crate::error::DaemonError;
 use crate::runtime::cloud_api_client::issue_cloud_relay_inventory_discovery_token;
@@ -63,6 +63,7 @@ type Grant = (String, Option<BTreeSet<String>>);
 #[derive(Default)]
 pub(super) struct Discovery {
     pub directory: Option<(Instant, VisibleDirectory)>,
+    pub pending_membership: Option<DirectoryMembership>,
     grants: BTreeMap<Grant, (i64, String)>,
     retry_at: Option<Instant>,
 }
@@ -112,7 +113,9 @@ impl Discovery {
         targets: Option<BTreeSet<String>>,
     ) -> Result<String, DaemonError> {
         let now = chrono::Utc::now().timestamp_millis();
-        self.grants.retain(|_, (until, _)| *until > now);
+        // Leave one heartbeat for clock skew and admission at the relay.
+        let admit_by = now + crate::config::DEFAULT_RELAY_HEARTBEAT_MS as i64;
+        self.grants.retain(|_, (until, _)| *until > admit_by);
         let scope = (daemon.to_owned(), targets);
         if let Some((_, token)) = self.grants.get(&scope) {
             return Ok(token.clone());

@@ -85,7 +85,7 @@ pub async fn granted_targets(
     profile: &crate::config::PersistedCloudRelayProfile,
     granted: GrantedKernels,
 ) -> Result<Option<std::collections::BTreeSet<String>>, DaemonError> {
-    Ok(visible_directory(profile)
+    Ok(routing_directory(profile)
         .await?
         .map(|directory| match granted {
             GrantedKernels::Online => directory.online,
@@ -114,8 +114,27 @@ pub struct DirectoryMembership {
     pub linked_machines: Option<std::collections::BTreeSet<String>>,
 }
 
+/// Only an inventory pass can count a Cloud answer toward unlink confirmation.
 pub async fn visible_directory(
     profile: &crate::config::PersistedCloudRelayProfile,
+) -> Result<Option<VisibleDirectory>, DaemonError> {
+    read_directory(profile, DirectoryUse::Inventory).await
+}
+
+pub async fn routing_directory(
+    profile: &crate::config::PersistedCloudRelayProfile,
+) -> Result<Option<VisibleDirectory>, DaemonError> {
+    read_directory(profile, DirectoryUse::Routing).await
+}
+
+enum DirectoryUse {
+    Inventory,
+    Routing,
+}
+
+async fn read_directory(
+    profile: &crate::config::PersistedCloudRelayProfile,
+    usage: DirectoryUse,
 ) -> Result<Option<VisibleDirectory>, DaemonError> {
     if profile.kernel_credential.is_none() {
         return Ok(None);
@@ -124,7 +143,11 @@ pub async fn visible_directory(
     let mut cache = shared.lock().await;
     if let Some((until, directory)) = &cache.directory {
         if *until > tokio::time::Instant::now() {
-            return Ok(Some(directory.clone()));
+            let mut answer = directory.clone();
+            if matches!(usage, DirectoryUse::Inventory) {
+                answer.fresh_membership = cache.pending_membership.take();
+            }
+            return Ok(Some(answer));
         }
     }
     cache.admit()?;
@@ -162,10 +185,13 @@ pub async fn visible_directory(
     let until = tokio::time::Instant::now()
         + std::time::Duration::from_millis(crate::config::DEFAULT_RELAY_HEARTBEAT_MS);
     cache.directory = Some((until, visible.clone()));
-    visible.fresh_membership = Some(DirectoryMembership {
+    cache.pending_membership = Some(DirectoryMembership {
         linked,
         linked_machines: cloud_directory_linked_machines(&directory),
     });
+    if matches!(usage, DirectoryUse::Inventory) {
+        visible.fresh_membership = cache.pending_membership.take();
+    }
     Ok(Some(visible))
 }
 

@@ -1,11 +1,11 @@
 //! Runtime wiring for generic plain-folder synchronization between paired kernels of one owner.
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::*;
 use crate::folder_sync::{
     validate_sync_root, FolderSyncPeerBridge, FolderSyncPeerRecord, FolderSyncRecord, PeerFuture,
+    FOLDER_SYNC_PEER_TIMEOUT,
 };
 use crate::local::{
     CreateFolderSyncRequest, FolderSyncState, FolderSyncSummary, GetFolderSyncStatusRequest,
@@ -13,8 +13,6 @@ use crate::local::{
 };
 use crate::machine_files::{Machine, PeerFiles};
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
-
-const FOLDER_SYNC_PEER_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn sync_refusal(message: impl Into<String>) -> DaemonError {
     DaemonError::MachineRequest {

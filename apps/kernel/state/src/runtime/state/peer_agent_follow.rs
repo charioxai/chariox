@@ -610,7 +610,7 @@ impl KernelRuntimeState {
             return BTreeSet::new();
         };
         let unlinked =
-            match crate::transport::relay_discovery::authorization::visible_directory(&profile)
+            match crate::transport::relay_discovery::authorization::routing_directory(&profile)
                 .await
             {
                 Ok(Some(directory)) => directory.revoked,

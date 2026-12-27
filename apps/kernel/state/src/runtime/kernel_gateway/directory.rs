@@ -89,11 +89,13 @@ impl Directory {
         let seen = self.seen.lock().expect("directory poisoned");
         let refused = self.refused.lock().expect("directory poisoned");
         let now_ms = crate::session::unix_epoch_ms();
+        // A cached route is still worth trying during a limit. It does not confirm presence.
+        let online = |seen: &Seen| seen.online && limited.is_none();
         let listed = names::grouped(
             seen.values()
                 .chain(refused.values())
                 .filter(|seen| {
-                    seen.online
+                    online(seen)
                         || crate::runtime::machine_presence::still_reconnecting(
                             seen.last_seen_ms,
                             now_ms,
@@ -105,7 +107,7 @@ impl Directory {
                     kernel_id: seen.kernel.kernel_id.clone(),
                     machine_id: seen.kernel.machine_id.clone(),
                     machine_alias: seen.kernel.machine_alias.clone(),
-                    status: if seen.online {
+                    status: if online(seen) {
                         GatewayKernelStatus::Online
                     } else {
                         GatewayKernelStatus::Offline
@@ -234,9 +236,16 @@ impl Directory {
         Ok(())
     }
 
-    /// Takes the source's latest list as what is live now.
+    /// Reading the same snapshot again must not extend the reconnect window.
     fn merge(&self) {
         let now = crate::session::unix_epoch_ms();
+        let refreshed = self.source.refreshed_at_ms();
+        let sighting = |previous: Option<&Seen>| {
+            refreshed
+                .or_else(|| previous.map(|entry| entry.last_seen_ms))
+                .unwrap_or(now)
+                .min(now)
+        };
         let live = self.source.kernels();
         let linked = self.source.linked_kernels();
         let mut seen = self.seen.lock().expect("directory poisoned");
@@ -244,11 +253,12 @@ impl Directory {
             seen.online = false;
         }
         for kernel in live {
+            let last_seen_ms = sighting(seen.get(&kernel.kernel_id));
             seen.insert(
                 kernel.kernel_id.clone(),
                 Seen {
                     kernel,
-                    last_seen_ms: now,
+                    last_seen_ms,
                     online: true,
                 },
             );
@@ -275,11 +285,15 @@ impl Directory {
             }
             // One entry per kernel: the refusal is the newer word than an earlier live sighting.
             seen.remove(&kernel.kernel_id);
+            let last_seen_ms = sighting(refused.get(&kernel.kernel_id));
+            if !crate::runtime::machine_presence::still_reconnecting(last_seen_ms, now) {
+                continue;
+            }
             refused.insert(
                 kernel.kernel_id.clone(),
                 Seen {
                     kernel: stub(&kernel),
-                    last_seen_ms: now,
+                    last_seen_ms,
                     online: false,
                 },
             );
@@ -633,6 +647,45 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn row2596_limited_refresh_cannot_renew_a_stale_live_sighting() {
+        let (mut directory, _) = directory(vec![kernel("k-b3", Some("b3"), "ovh-b3", true)]);
+        let live = directory.kernels().await.unwrap();
+        assert_eq!(live[0].status, GatewayKernelStatus::Online);
+        directory.source = Arc::new(Failing {
+            limited: true,
+            listed: Mutex::new(vec![kernel("k-b3", Some("b3"), "ovh-b3", true)]),
+            refreshes: std::sync::atomic::AtomicU32::new(0),
+        });
+        let previous = crate::session::unix_epoch_ms() - 15_000;
+        directory
+            .seen
+            .lock()
+            .unwrap()
+            .get_mut("k-b3")
+            .unwrap()
+            .last_seen_ms = previous;
+        let retained = directory.kernels().await.unwrap();
+        assert_eq!(retained[0].last_seen_ms, previous);
+        assert_eq!(retained[0].status, GatewayKernelStatus::Offline);
+        assert_eq!(directory.resolve("b3").await.unwrap().kernel_id, "k-b3");
+        let expired = crate::session::unix_epoch_ms()
+            - crate::runtime::machine_presence::RECONNECTING_WINDOW_MS
+            - 1;
+        directory
+            .seen
+            .lock()
+            .unwrap()
+            .get_mut("k-b3")
+            .unwrap()
+            .last_seen_ms = expired;
+        directory.resolve("b3").await.unwrap();
+        assert!(matches!(
+            directory.kernels().await,
+            Err(GatewayError::DirectoryLimited { .. })
+        ));
     }
 
     #[tokio::test]

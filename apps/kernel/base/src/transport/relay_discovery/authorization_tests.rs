@@ -461,7 +461,15 @@ async fn counted_directory(
                     r#"{"token":"synthetic-grant","expiresAt":"2099-01-01T00:00:00Z"}"#,
                 )
             };
-            let (status, body) = if refuse == "expired" && method == "POST" {
+            let short_grant;
+            let (status, body) = if refuse == "expiring" && method == "POST" {
+                short_grant = serde_json::json!({
+                    "token":"expiring-grant",
+                    "expiresAt":(chrono::Utc::now()+chrono::Duration::seconds(3)).to_rfc3339(),
+                })
+                .to_string();
+                ("200 OK", short_grant.as_str())
+            } else if refuse == "expired" && method == "POST" {
                 (
                     "200 OK",
                     r#"{"token":"expired-grant","expiresAt":"2000-01-01T00:00:00Z"}"#,
@@ -574,5 +582,44 @@ async fn row2596_directory_and_grant_expire_independently() {
         metadata_discovery_config(&config).await.unwrap();
     }
     assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(grants.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn row2596_grants_do_not_consume_the_inventory_membership_read() {
+    let (config, reads, _) = counted_directory("").await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    metadata_discovery_config(&config).await.unwrap();
+    let follow = authorization::routing_directory(profile)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(follow.fresh_membership.is_none());
+    let inventory = authorization::visible_directory(profile)
+        .await
+        .unwrap()
+        .unwrap();
+    let membership = inventory
+        .fresh_membership
+        .expect("the first inventory pass must receive the Cloud read");
+    assert_eq!(membership.linked, inventory.linked);
+    let next = authorization::visible_directory(profile)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        next.fresh_membership.is_none(),
+        "one answer cannot count as two confirmations"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn row2596_does_not_reuse_a_grant_expiring_during_admission() {
+    let (mut config, _, grants) = counted_directory("expiring").await;
+    config.relay_request_timeout_ms = 10_000;
+    for _ in 0..2 {
+        metadata_discovery_config(&config).await.unwrap();
+    }
     assert_eq!(grants.load(Ordering::SeqCst), 2);
 }

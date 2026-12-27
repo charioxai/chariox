@@ -17,6 +17,7 @@ use super::state::{
     delete_record, load_records, now_ms, save_record, validate_sync_root, BaselineEntry,
     FolderSyncEntryRecord, FolderSyncRecord,
 };
+use super::FOLDER_SYNC_PEER_TIMEOUT;
 use crate::agent_file_copy::{pull, Control, CopyOptions};
 use crate::local::{FolderSyncState, FolderSyncSummary};
 use crate::machine_files::{FileSource, Machine, PeerFiles};
@@ -400,14 +401,6 @@ impl FolderSyncService {
             let Some(bridge) = service.current_bridge() else {
                 return;
             };
-            // The joining machine replies before the creator can register its own folder.
-            // Asking it immediately would turn a normal join into a permanent refusal.
-            if wait_for_creator {
-                tokio::select! {
-                    _ = stop_rx.changed() => return,
-                    _ = worker_slot.creator_ready.notified() => {}
-                }
-            }
             let local_root = PathBuf::from(
                 worker_slot
                     .record
@@ -418,11 +411,51 @@ impl FolderSyncService {
             );
             let _watcher = start_folder_watcher(&local_root, Arc::clone(&worker_slot));
 
-            // Initial reconcile pass right after spawn.
+            // The creator registers after the join reply. Give it one peer timeout,
+            // then check the folder even if the creator never makes a request.
+            let mut late_creator = false;
+            if wait_for_creator {
+                tokio::select! {
+                    _ = stop_rx.changed() => return,
+                    _ = worker_slot.creator_ready.notified() => {}
+                    _ = tokio::time::sleep(FOLDER_SYNC_PEER_TIMEOUT) => late_creator = true,
+                }
+            }
             service.reconcile_slot(&worker_slot, &bridge).await;
 
+            let mut retry = FOLDER_SYNC_PEER_TIMEOUT;
             loop {
+                let offline = {
+                    let record = worker_slot.record.lock().expect("sync record");
+                    !record.paused
+                        && record
+                            .peers
+                            .iter()
+                            .any(|peer| peer.state == FolderSyncState::Offline)
+                };
+                if !offline {
+                    retry = FOLDER_SYNC_PEER_TIMEOUT;
+                }
                 tokio::select! {
+                    // A timed-out RPC need not cause a reconnect event. Back off while
+                    // the peer is away, but let a real link or file event wake us sooner.
+                    _ = tokio::time::sleep(retry), if offline => {
+                        retry = retry.saturating_mul(2).min(Duration::from_millis(
+                            crate::runtime::machine_presence::RECONNECTING_WINDOW_MS,
+                        ));
+                    }
+                    _ = worker_slot.creator_ready.notified(), if late_creator => {
+                        late_creator = false;
+                        // A creator enrolling several machines may finish after our first probe.
+                        let mut record = worker_slot.record.lock().expect("sync record");
+                        if let [peer] = record.peers.as_mut_slice() {
+                            if peer.state == FolderSyncState::Paused && peer.last_synced_ms.is_none() {
+                                peer.state = FolderSyncState::Syncing;
+                                peer.error = None;
+                                record.paused = false;
+                            }
+                        }
+                    }
                     _ = stop_rx.changed() => {
                         if *stop_rx.borrow() {
                             break;
