@@ -8,6 +8,7 @@ use tokio::io::DuplexStream;
 
 use super::*;
 use crate::calls::CallFuture;
+use crate::dictation::streaming::pcm16_rms_dbfs;
 
 /// Hears one word for each half second of sound.
 struct Words;
@@ -1808,4 +1809,100 @@ async fn row_2557_discards_early_decoded_pre_owner_chatter_and_keeps_fading_tail
     });
     let (last_quiet, _, _) = hear(&[(ROOM, 500), (184, 2_000), (ROOM, 3_000)], stt_quiet).await;
     assert_eq!(last_quiet.state, LockTalkState::Heard);
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_2557_trims_background_chatter_and_skips_hum_redecode_under_low_frequency_mic_hum() {
+    struct CaptureStt {
+        seen_pcm: Mutex<Vec<Vec<u8>>>,
+    }
+    impl CallTranscriber for CaptureStt {
+        fn early_decode(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            self.seen_pcm.lock().unwrap().push(sound.to_vec());
+            Box::pin(async { Ok("What is the capital of Norway?".to_owned()) })
+        }
+    }
+
+    struct CaptureVoice {
+        seen_pcm: Mutex<Vec<Vec<u8>>>,
+    }
+    impl CallerVoiceCheck for CaptureVoice {
+        fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            self.seen_pcm.lock().unwrap().push(speech);
+            Box::pin(async { Ok(VoiceMatch::Fits) })
+        }
+    }
+
+    // Continuous -28 dBFS DC + 50 Hz phone-mic hum (~-29.3 dBFS unfiltered RMS on every frame,
+    // well above the ~-41 dBFS foreground trim threshold), with quiet -71 dBFS voice-band noise:
+    // 0.6 s room -> 1.6 s leading background chatter (-41 dBFS) -> 2.0 s foreground owner
+    // (-27 dBFS) -> 6.0 s trailing background chatter (-41 dBFS).
+    let total_samples = (600 + 1_600 + 2_000 + 6_000) * 16;
+    let mut samples = mic1_room_samples(total_samples, -28.0, -71.0, 0x2557);
+    let bg_lead = modulated_speech_samples(1_600, -41.0, 4.5);
+    let owner_fg = modulated_speech_samples(2_000, -27.0, 4.0);
+    let bg_tail = modulated_speech_samples(6_000, -41.0, 4.5);
+    for (i, &s) in bg_lead.iter().enumerate() {
+        samples[600 * 16 + i] += s;
+    }
+    for (i, &s) in owner_fg.iter().enumerate() {
+        samples[2_200 * 16 + i] += s;
+    }
+    for (i, &s) in bg_tail.iter().enumerate() {
+        samples[4_200 * 16 + i] += s;
+    }
+
+    let stt = Arc::new(CaptureStt {
+        seen_pcm: Mutex::new(Vec::new()),
+    });
+    let voice = Arc::new(CaptureVoice {
+        seen_pcm: Mutex::new(Vec::new()),
+    });
+    let started = Instant::now();
+    let last = listen(
+        stream_pcm(samples_to_pcm16(&samples)),
+        stt.clone(),
+        Some(voice.clone()),
+        |_| {},
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert!(
+        elapsed < Duration::from_secs(7),
+        "listening must end promptly after foreground owner stops under DC+50 Hz hum (elapsed={elapsed:?})"
+    );
+
+    let captured_stt = stt.seen_pcm.lock().unwrap();
+    let final_pcm = captured_stt.last().expect("final STT pass must run");
+    let stt_secs = final_pcm.len() as f64 / SECOND_OF_SOUND as f64;
+    assert!(
+        (1.9..=3.1).contains(&stt_secs),
+        "voice-band trim must keep the 2.0 s foreground owner and drop leading/trailing chatter despite -29 dBFS DC+50 Hz hum (got {stt_secs:.2}s)"
+    );
+
+    let captured_voice = voice.seen_pcm.lock().unwrap();
+    let final_voice_pcm = captured_voice.last().expect("owner voice check must run");
+    let voice_secs = final_voice_pcm.len() as f64 / SECOND_OF_SOUND as f64;
+    assert!(
+        (1.9..=3.1).contains(&voice_secs),
+        "voice-band trim must also keep only the foreground owner for speaker comparison despite -29 dBFS DC+50 Hz hum (got {voice_secs:.2}s)"
+    );
+
+    // Pure DC + 50 Hz mic hum at -28 dBFS must NOT look like background chatter in the voice band.
+    let hum_only_pcm = samples_to_pcm16(&mic1_room_samples(16_000, -28.0, -71.0, 0x2559));
+    assert!(
+        pcm16_rms_dbfs(&hum_only_pcm[..VAD_FRAME_BYTES]) > -33.0,
+        "fixture hum must exceed -33 dBFS in raw unfiltered RMS"
+    );
+    let detector = BargeInDetector::for_phone_mic().tracking_foreground_voice();
+    let hum_levels = detector.frame_levels_dbfs(&hum_only_pcm);
+    assert!(
+        !has_background_energy(&hum_levels, 0, hum_only_pcm.len(), -52.0),
+        "voice-band background check must ignore pure low-frequency mic hum"
+    );
 }

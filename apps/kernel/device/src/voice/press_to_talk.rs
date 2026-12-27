@@ -17,8 +17,8 @@ use tokio::time::Instant;
 use crate::calls::caller_voice::{CallerVoiceCheck, VoiceMatch};
 use crate::calls::CallTranscriber;
 use crate::dictation::streaming::{
-    pcm16_rms_dbfs, BargeInDetector, BargeInEvent, CALL_MIN_UTTERANCE_SPEECH_FRAMES,
-    FOREGROUND_LEAD_FRAMES, FOREGROUND_RESUME_FRAMES, FOREGROUND_TAIL_FRAMES, VAD_FRAME_BYTES,
+    BargeInDetector, BargeInEvent, CALL_MIN_UTTERANCE_SPEECH_FRAMES, FOREGROUND_LEAD_FRAMES,
+    FOREGROUND_RESUME_FRAMES, FOREGROUND_TAIL_FRAMES, VAD_FRAME_BYTES,
 };
 use crate::error::DaemonError;
 use crate::local::{LockTalk, LockTalkState};
@@ -183,21 +183,25 @@ fn piece_of(heard: &[u8], from: usize, to: usize, cuts: &[usize]) -> Vec<u8> {
     [silence(from), heard[from..to].to_vec(), silence(to)].concat()
 }
 
-/// Computes the byte range `[start, end)` containing the foreground speaker when `trim_threshold`
-/// is active (leaving quiet / 1 m speakers completely untouched when `None`). Cuts both leading
-/// pre-owner background chatter and trailing chatter captured during the end-of-sentence pause.
-fn foreground_bounds(pcm: &[u8], trim_threshold: Option<f32>) -> (usize, usize) {
+/// Computes the byte range `[start, end)` containing the foreground speaker from precomputed
+/// voice-band 20 ms frame levels when `trim_threshold` is active (leaving quiet / 1 m speakers
+/// completely untouched when `None`). Cuts both leading pre-owner background chatter and trailing
+/// chatter captured during the end-of-sentence pause.
+fn foreground_bounds_from_levels(
+    pcm_len: usize,
+    levels: &[f32],
+    trim_threshold: Option<f32>,
+) -> (usize, usize) {
     let Some(threshold) = trim_threshold else {
-        return (0, pcm.len());
+        return (0, pcm_len);
     };
-    let (frames, _) = pcm.as_chunks::<VAD_FRAME_BYTES>();
-    if frames.len() < FOREGROUND_RESUME_FRAMES {
-        return (0, pcm.len());
+    if levels.len() < FOREGROUND_RESUME_FRAMES {
+        return (0, pcm_len);
     }
     let mut first = None;
     let mut run = 0usize;
-    for (idx, frame) in frames.iter().enumerate() {
-        if pcm16_rms_dbfs(frame) >= threshold {
+    for (idx, &level) in levels.iter().enumerate() {
+        if level >= threshold {
             run += 1;
             if run >= FOREGROUND_RESUME_FRAMES {
                 first = Some(idx + 1 - FOREGROUND_RESUME_FRAMES);
@@ -208,12 +212,12 @@ fn foreground_bounds(pcm: &[u8], trim_threshold: Option<f32>) -> (usize, usize) 
         }
     }
     let Some(first_fg) = first else {
-        return (0, pcm.len());
+        return (0, pcm_len);
     };
     let mut last = first_fg;
     run = 0;
-    for (idx, frame) in frames.iter().enumerate().rev() {
-        if pcm16_rms_dbfs(frame) >= threshold {
+    for (idx, &level) in levels.iter().enumerate().rev() {
+        if level >= threshold {
             run += 1;
             if run >= FOREGROUND_RESUME_FRAMES {
                 last = idx + FOREGROUND_RESUME_FRAMES - 1;
@@ -224,33 +228,58 @@ fn foreground_bounds(pcm: &[u8], trim_threshold: Option<f32>) -> (usize, usize) 
         }
     }
     let start = first_fg.saturating_sub(FOREGROUND_LEAD_FRAMES) * VAD_FRAME_BYTES;
-    let end = ((last + 1 + FOREGROUND_TAIL_FRAMES) * VAD_FRAME_BYTES).min(pcm.len());
+    let end = ((last + 1 + FOREGROUND_TAIL_FRAMES) * VAD_FRAME_BYTES).min(pcm_len);
     if end <= start {
-        (0, pcm.len())
+        (0, pcm_len)
     } else {
         (start, end)
     }
 }
 
-/// True when `pcm` contains at least one 20 ms frame above `base_continue_dbfs`, distinguishing
-/// real background talkers from quiet room silence so quiet-room turns never trigger extra decodes.
-fn has_background_energy(pcm: &[u8], base_continue_dbfs: f32) -> bool {
-    pcm.as_chunks::<VAD_FRAME_BYTES>()
-        .0
-        .iter()
-        .any(|frame| pcm16_rms_dbfs(frame) >= base_continue_dbfs)
+/// Computes the byte range `[start, end)` containing the foreground speaker using `detector`'s
+/// voice-band frame loudness so low-frequency mic hum cannot defeat chatter trimming.
+fn foreground_bounds(
+    pcm: &[u8],
+    detector: &BargeInDetector,
+    trim_threshold: Option<f32>,
+) -> (usize, usize) {
+    if trim_threshold.is_none() {
+        return (0, pcm.len());
+    }
+    let levels = detector.frame_levels_dbfs(pcm);
+    foreground_bounds_from_levels(pcm.len(), &levels, trim_threshold)
+}
+
+/// True when `[from_byte, to_byte)` contains at least one voice-band 20 ms frame above
+/// `base_continue_dbfs`, distinguishing real background talkers from quiet room silence or
+/// low-frequency mic hum so quiet-room turns never trigger extra decodes.
+fn has_background_energy(
+    levels: &[f32],
+    from_byte: usize,
+    to_byte: usize,
+    base_continue_dbfs: f32,
+) -> bool {
+    if to_byte <= from_byte {
+        return false;
+    }
+    let start = from_byte / VAD_FRAME_BYTES;
+    let end = (to_byte / VAD_FRAME_BYTES).min(levels.len());
+    start < end
+        && levels[start..end]
+            .iter()
+            .any(|&db| db >= base_continue_dbfs)
 }
 
 /// Like [`piece_of`], trimming leading pre-owner chatter (when starting from 0) and trailing
-/// background chatter once a louder foreground speaker has established `trim_threshold`.
-fn foreground_piece_of(
+/// background chatter using precomputed foreground byte bounds `fg_bounds`.
+fn bounded_piece_of(
     heard: &[u8],
     from: usize,
     to: usize,
     cuts: &[usize],
-    trim_threshold: Option<f32>,
+    fg_bounds: (usize, usize),
 ) -> Vec<u8> {
-    let (fg_start, fg_end) = foreground_bounds(&heard[..to], trim_threshold);
+    let (fg_start, fg_end) = fg_bounds;
     let effective_from = if from == 0 {
         fg_start.min(to)
     } else {
@@ -617,18 +646,19 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
         if let Some(owner) = owner.as_ref().filter(|_| voice_is_due) {
             compared = heard.len();
             let voice_end = whose.unwrap_or(compared);
-            let (fg_start, fg_end) = foreground_bounds(&heard[..voice_end], trim_threshold);
+            let (fg_start, fg_end) =
+                foreground_bounds(&heard[..voice_end], &detector, trim_threshold);
             recognise = Some(compare_voice(owner, &heard[fg_start..fg_end]));
         }
         let paused = pause && voiced_until > decoded && (!slow || silence >= BREATH);
         let in_between = !slow && heard.len() - decoded >= SECOND_OF_SOUND;
         if decode.is_none() && transcriber.early_decode() && (paused || in_between) {
             decoded = heard.len();
-            let (fg_start, _) = foreground_bounds(&heard, trim_threshold);
-            decoded_from = if piece == 0 { fg_start } else { piece };
+            let bounds = foreground_bounds(&heard, &detector, trim_threshold);
+            decoded_from = if piece == 0 { bounds.0 } else { piece };
             decode = Some(decode_words(
                 &transcriber,
-                foreground_piece_of(&heard, piece, heard.len(), &cuts, trim_threshold),
+                bounded_piece_of(&heard, piece, heard.len(), &cuts, bounds),
             ));
         } else if slow
             && transcriber.early_decode()
@@ -639,7 +669,8 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
             decoded = piece + quietest(&heard[piece..]);
             keep = Some(decoded);
             cuts.push(decoded);
-            let sound = foreground_piece_of(&heard, piece, decoded, &cuts, trim_threshold);
+            let bounds = foreground_bounds(&heard[..decoded], &detector, trim_threshold);
+            let sound = bounded_piece_of(&heard, piece, decoded, &cuts, bounds);
             decode = Some(decode_words(&transcriber, sound));
         }
     };
@@ -690,21 +721,25 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
         .foreground_trim_threshold_dbfs()
         .or_else(|| detector.last_foreground_trim_threshold_dbfs());
     let base_continue = detector.base_continue_threshold_dbfs();
-    let (final_fg_start, final_fg_end) = foreground_bounds(&heard, final_trim);
-    // If an earlier decode ran on pre-owner or trailing background chatter (above the room noise
-    // floor, not quiet silence) before `final_trim` excluded it, re-decode only the clean
-    // foreground slice.
-    let leading_chatter_was_included = final_trim.is_some()
-        && final_fg_start > decoded_from
-        && final_fg_start < final_fg_end
-        && has_background_energy(&heard[decoded_from..final_fg_start], base_continue);
-    let trailing_chatter_was_included = final_trim.is_some()
-        && decoded > final_fg_end
-        && final_fg_end > final_fg_start
-        && has_background_energy(
-            &heard[final_fg_end..decoded.min(heard.len())],
-            base_continue,
-        );
+    let (final_bounds, leading_chatter_was_included, trailing_chatter_was_included) = if final_trim
+        .is_some()
+    {
+        let levels = detector.frame_levels_dbfs(&heard);
+        let (fg_start, fg_end) = foreground_bounds_from_levels(heard.len(), &levels, final_trim);
+        // If an earlier decode ran on pre-owner or trailing background chatter (above the room
+        // noise floor in the voice band, not quiet silence or low-frequency hum) before
+        // `final_trim` excluded it, re-decode only the clean foreground slice.
+        let leading = fg_start > decoded_from
+            && fg_start < fg_end
+            && has_background_energy(&levels, decoded_from, fg_start, base_continue);
+        let trailing = decoded > fg_end
+            && fg_end > fg_start
+            && has_background_energy(&levels, fg_end, decoded.min(heard.len()), base_continue);
+        ((fg_start, fg_end), leading, trailing)
+    } else {
+        ((0, heard.len()), false, false)
+    };
+    let (final_fg_start, final_fg_end) = final_bounds;
     if leading_chatter_was_included {
         kept.clear();
         before = None;
@@ -758,7 +793,7 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
             }
             decode = Some(decode_words(
                 &transcriber,
-                foreground_piece_of(&heard, piece, heard.len(), &cuts, final_trim),
+                bounded_piece_of(&heard, piece, heard.len(), &cuts, final_bounds),
             ));
         }
         let said = match decode {
@@ -770,7 +805,7 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
         if slow && first_try && cuts.contains(&piece) && said.as_ref().is_ok_and(String::is_empty) {
             let short = |(_, from): &(String, usize)| voiced_until - from <= MOST_AGAIN;
             if let Some((earlier, from)) = before.filter(short) {
-                let sound = foreground_piece_of(&heard, from, heard.len(), &cuts, final_trim);
+                let sound = bounded_piece_of(&heard, from, heard.len(), &cuts, final_bounds);
                 let again = decode_words(&transcriber, sound).result().await;
                 // Without an answer, the words that were understood before stay.
                 if let Some(again) = again.ok().filter(|words| !words.is_empty()) {

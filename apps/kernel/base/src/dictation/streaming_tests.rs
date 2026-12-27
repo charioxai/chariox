@@ -2566,3 +2566,65 @@ fn hey_phone_seeded_detector_hears_quiet_54db_speech_while_calls_keep_48db_floor
         "seeded phone-mic detector must detect -54 dBFS speech starting at byte 0 without startup warmup loss"
     );
 }
+
+#[test]
+fn phone_mic_frame_levels_strip_low_frequency_hum_to_match_foreground_threshold() {
+    let mut detector = BargeInDetector::for_phone_mic().tracking_foreground_voice();
+    let mut combined = phone_mic_room_pcm(90, -28.0, -71.0, 0x2557);
+    let voice_frame = phone_mic_tone_frame(900.0, -27.0);
+    for frame_idx in 30..60 {
+        let base = frame_idx * VAD_FRAME_BYTES;
+        for sample_idx in 0..(VAD_FRAME_BYTES / 2) {
+            let off = base + sample_idx * 2;
+            let room = i16::from_le_bytes([combined[off], combined[off + 1]]);
+            let tone =
+                i16::from_le_bytes([voice_frame[sample_idx * 2], voice_frame[sample_idx * 2 + 1]]);
+            let mixed = room.saturating_add(tone).to_le_bytes();
+            combined[off] = mixed[0];
+            combined[off + 1] = mixed[1];
+        }
+    }
+
+    let _ = detector.feed_pcm_events(&combined[..60 * VAD_FRAME_BYTES]);
+    let trim_threshold = detector
+        .foreground_trim_threshold_dbfs()
+        .expect("foreground speaker above room floor must establish a trim threshold");
+    assert!(
+        trim_threshold < -33.0,
+        "expected trim threshold below -33 dBFS, got {trim_threshold}"
+    );
+
+    // Raw RMS of the -28 dBFS DC+50 Hz hum exceeds `trim_threshold`, which would defeat trimming.
+    assert!(
+        pcm16_rms_dbfs(&combined[..VAD_FRAME_BYTES]) >= trim_threshold,
+        "test fixture hum must sit above trim_threshold in unfiltered RMS"
+    );
+
+    // Voice-band frame levels from the detector strip the hum (including frame 0 with zero DC step).
+    let levels = detector.frame_levels_dbfs(&combined);
+    assert_eq!(levels.len(), 90);
+    for (idx, &db) in levels[..30].iter().enumerate() {
+        assert!(
+            db < -45.0 && db < trim_threshold,
+            "leading hum frame {idx} must stay far below trim_threshold ({trim_threshold}), got {db}"
+        );
+    }
+    for (idx, &db) in levels[30..60].iter().enumerate() {
+        assert!(
+            db >= trim_threshold,
+            "foreground voice frame {idx} must meet trim_threshold ({trim_threshold}), got {db}"
+        );
+    }
+    for (idx, &db) in levels[60..90].iter().enumerate() {
+        assert!(
+            db < -45.0 && db < trim_threshold,
+            "trailing hum frame {idx} must stay far below trim_threshold ({trim_threshold}), got {db}"
+        );
+    }
+
+    // Detectors without a high-pass profile report raw per-frame RMS unchanged.
+    let call_levels =
+        BargeInDetector::for_phone_call().frame_levels_dbfs(&combined[..30 * VAD_FRAME_BYTES]);
+    assert_eq!(call_levels.len(), 30);
+    assert!((call_levels[0] - pcm16_rms_dbfs(&combined[..VAD_FRAME_BYTES])).abs() < 0.01);
+}

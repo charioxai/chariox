@@ -1047,6 +1047,33 @@ impl BargeInDetector {
         }
     }
 
+    /// Measures per-20 ms frame loudness in dBFS using the same frequency band (2-stage
+    /// high-pass filter when configured, raw PCM RMS otherwise) as [`Self::step_frame`].
+    pub fn frame_levels_dbfs(&self, pcm: &[u8]) -> Vec<f32> {
+        let (frames, _) = pcm.as_chunks::<VAD_FRAME_BYTES>();
+        let mut levels = Vec::with_capacity(frames.len());
+        match self.adaptive.and_then(|profile| profile.high_pass_alpha) {
+            Some(alpha) => {
+                // Seed stage-1 input memory from sample 0 so a steady DC offset at the start
+                // of a pre-rolled slice does not create a false step impulse on frame 0.
+                let first_x = frames
+                    .first()
+                    .and_then(|frame| frame.as_chunks::<2>().0.first())
+                    .map_or(0.0, |pair| f64::from(i16::from_le_bytes(*pair)) / 32768.0);
+                let mut state = (first_x, 0.0, 0.0, 0.0);
+                for frame in frames {
+                    levels.push(pcm16_high_pass_rms_dbfs(frame, alpha, &mut state));
+                }
+            }
+            None => {
+                for frame in frames {
+                    levels.push(pcm16_rms_dbfs(frame));
+                }
+            }
+        }
+        levels
+    }
+
     /// How many 20 ms frames the pause within the current utterance has lasted.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn pause_frames(&self) -> usize {
