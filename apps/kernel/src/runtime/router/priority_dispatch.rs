@@ -694,11 +694,9 @@ impl CommandRouter {
             | LocalDaemonRequest::UpdatePromptSetting(_)
             | LocalDaemonRequest::PreviewPromptSetting(_)
             | LocalDaemonRequest::ResetPromptSetting(_)
-            | LocalDaemonRequest::ResetAllPromptSettings(_)) => {
-                boxed_handler(
-                    || async move { execute_prompt_settings_request(&command, request).await },
-                )
-            }
+            | LocalDaemonRequest::ResetAllPromptSettings(_)) => boxed_handler(|| async move {
+                execute_prompt_settings_request(&self.config_projection, &command, request).await
+            }),
             request @ LocalDaemonRequest::DeleteKernel(_) => boxed_handler(|| async move {
                 execute_kernel_lifecycle_request(
                     &self.config_projection,

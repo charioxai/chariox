@@ -183,6 +183,7 @@ mod tests {
     mod person_contacts;
     mod person_doc;
     mod prompt_input_history_owner;
+    mod prompt_settings_owner;
     mod provider_run_read_owner;
     mod provider_run_selection_owner;
     mod recall_owner;
