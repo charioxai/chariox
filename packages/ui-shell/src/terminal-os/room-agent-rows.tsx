@@ -7,7 +7,7 @@ import { ActionControl } from "./action-control.js"
 import { AgentDot } from "./agent-pane.js"
 import { RoomAgentMenu } from "./lazy-surfaces.js"
 import { Icon } from "./icon.js"
-import { ProviderIcon } from "./provider-icon.js"
+import { hasProviderIcon, ProviderIcon } from "./provider-icon.js"
 import { RoomRoute } from "./room-machine.js"
 import { useHalfMinuteNow } from "./minute-tick.js"
 
@@ -43,6 +43,10 @@ const RoomAgentRow = memo(function RoomAgentRow({
   readonly onReveal: (agentId: string) => void
   readonly onToggleMenu: (agentId: string, anchor: HTMLElement) => void
 }) {
+  const hasWorktree = Boolean(locationKind && locationLabel)
+  const showProviderIcon = provider !== "" && hasProviderIcon(provider)
+  // Collapsed rail hides worktree text; omit the secondary row unless a real provider mark will occupy row 2.
+  const showSecondary = collapsed ? showProviderIcon : hasWorktree || showProviderIcon
   return (
     <div className={`room-agent-item${name !== "" ? " has-agent-menu" : ""}${menuOpen ? " menu-open" : ""}`}>
       <ActionControl action="room.agent_select"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row${selected ? " active" : ""}`} data-room-agent={id} data-status={status} aria-pressed={selected} title={collapsed ? name : undefined} aria-label={collapsed ? name : undefined} onClick={() => onReveal(id)}>
@@ -50,10 +54,12 @@ const RoomAgentRow = memo(function RoomAgentRow({
         <span className="room-agent-content">
           <span className="room-agent-primary" data-active-dot={status !== "idle" ? "true" : undefined}>{name === "" ? <strong className="agent-inline-pending" aria-hidden="true">{provider || "agent"} 00000000</strong> : <strong>{name}</strong>}<span className="room-agent-state" data-has-time={elapsed !== null && settled !== null ? "true" : undefined}>{elapsed === null || settled === null ? null : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={status} /></span></span>
           {waitText ? <small className="agents-wait-line" data-agent-wait={id} data-tooltip={waitText} data-tooltip-overflow>{waitText}</small> : null}
-          <span className="room-agent-secondary">
-            {locationKind && locationLabel ? <span className="room-agent-worktree"><Icon name={locationKind === "branch" ? "branch" : "folder"} /><span>{locationLabel}</span></span> : <span />}
-            {provider ? <span className="room-agent-provider" aria-label={provider}><ProviderIcon provider={provider} /></span> : null}
-          </span>
+          {showSecondary ? (
+            <span className="room-agent-secondary">
+              {hasWorktree ? <span className="room-agent-worktree"><Icon name={locationKind === "branch" ? "branch" : "folder"} /><span>{locationLabel}</span></span> : <span />}
+              {showProviderIcon ? <span className="room-agent-provider" aria-label={provider}><ProviderIcon provider={provider} /></span> : null}
+            </span>
+          ) : null}
           {slice ? <RoomRoute machine={{ kind: "slice", name: slice, reachable: true }} /> : null}
           {elsewhereName !== null ? <RoomRoute machine={{ kind: "kernel", name: elsewhereName, reachable: elsewhereReachable }} /> : null}
         </span>
