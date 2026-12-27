@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { flushSync } from "react-dom"
-import { useEffect, useLayoutEffect, type RefObject } from "react"
+import { useEffect, useLayoutEffect, useRef, type RefObject } from "react"
+import { acquirePhoneOverlay } from "./phone-overlay.js"
+import { useCompact } from "./use-compact.js"
 import { outOfReach } from "./out-of-reach.js"
 
 const isInert = (node: HTMLElement) => {
@@ -36,7 +38,10 @@ function markHolder(menu: HTMLElement): () => void {
 }
 
 /** The prototype's flyout, anchored to its control (its start edge, or its end edge with `alignEnd`) and flipped at the viewport edge; "above" always draws it over the control, and "beside" puts it at the side of the menu that holds the control. */
-export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, revision: unknown = null, placement: "auto" | "above" | "beside" | "beside-bottom" = "auto", takeFocus = true, alignEnd = false, returnFocus: HTMLElement | null = null) {
+export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, revision: unknown = null, placement: "auto" | "above" | "beside" | "beside-bottom" = "auto", takeFocus = true, alignEnd = false, returnFocus: HTMLElement | null = null, onHome?: () => void) {
+  const compact = useCompact()
+  const homeCloseRef = useRef<() => void>(onHome ?? close)
+  homeCloseRef.current = onHome ?? close
   useLayoutEffect(() => {
     const menu = panel.current, view = anchor?.ownerDocument.defaultView
     if (!anchor || !menu || !view) return
@@ -95,6 +100,12 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
       position()
     }
     const phoneSheet = isPhoneSheetMenu(menu)
+    // Compact choice dropdowns without a PhoneSheet (e.g. PhoneBar window/more, BrowserAudioPill)
+    // register as phone overlays so home swipe lifts over them and dismisses them cleanly.
+    const terminalHost = compact && !phoneSheet
+      ? (menu.closest<HTMLElement>(".terminal-os") ?? anchor.closest<HTMLElement>(".terminal-os"))
+      : null
+    const releasePhoneOverlay = terminalHost ? acquirePhoneOverlay(terminalHost, () => { homeCloseRef.current() }) : null
     const unmark = phoneSheet ? null : markHolder(menu)
     if (!phoneSheet) {
       position()
@@ -106,8 +117,8 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
       ;(current ?? menu).focus()
     }
     view.addEventListener("resize", onResize)
-    return () => { unmark?.(); detachDesktop(); view.removeEventListener("resize", onResize) }
-  }, [anchor, panel, revision, placement, takeFocus, alignEnd])
+    return () => { releasePhoneOverlay?.(); unmark?.(); detachDesktop(); view.removeEventListener("resize", onResize) }
+  }, [anchor, panel, revision, placement, takeFocus, alignEnd, compact])
   useMenuKeys(anchor, panel, close, true, returnFocus)
 }
 
@@ -122,6 +133,8 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
     const outside = (event: PointerEvent) => {
       // A phone bottom-sheet scrim dismisses on click so touch taps are absorbed and never tap through to underlying controls.
       if ((event.target as Element | null)?.closest?.("[data-appearance-scrim], [data-phone-menu-scrim]")) { dismissedOutside = true; return }
+      // The bottom home edge owns the phone home swipe and dismisses overlays on commit via acquirePhoneOverlay; do not close on pointerdown before touchstart runs.
+      if ((event.target as Element | null)?.closest?.(".phone-home-edge")) return
       if (!panel.current?.contains(event.target as Node) && !anchor.contains(event.target as Node)) { dismissedOutside = true; close() }
     }
     let typed = "", typedAt = 0
