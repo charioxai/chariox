@@ -73,10 +73,21 @@ export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { re
     <div className="settings-window" data-device-panel="power">
       <h2 className="settings-window-title" data-owner-view-row>Battery</h2>
       {!state ? (
-        <SettingsRow
-          label="Loading battery state…"
-          action={<button type="button" className="button-secondary" data-action="power-refresh" disabled={power.busy} onClick={() => { void power.refresh() }}>Try again</button>}
-        />
+        power.absent ? (
+          <div className="status-row settings-kernel settings-row-wraps" role="status" data-readout data-power-absent="true">
+            <span>{power.absentReason || "This machine has no battery."}</span>
+          </div>
+        ) : power.unavailable ? (
+          <div className="status-row settings-kernel settings-row-wraps" role="status" data-readout>
+            <span>Battery state isn’t available right now.</span>
+            <button type="button" className="button-secondary" data-action="power-refresh" disabled={power.busy} onClick={() => { void power.refresh() }}>Try again</button>
+          </div>
+        ) : (
+          <SettingsRow
+            data-readout
+            label="Loading battery state…"
+          />
+        )
       ) : (
         <div className="settings-kernels" aria-label="Battery status">
           {warning ? <SettingsRow data-readout label={warning} data-power-warning={state.warning} /> : null}
