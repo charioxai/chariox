@@ -169,7 +169,7 @@ export { DictationSettings as VoiceSettings }
 
 const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, kernel, focus }: { readonly root: RefObject<HTMLDivElement | null>; readonly dictation: KernelDictation; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel; readonly focus: boolean }) {
   const kernelId = kernel.id
-  const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus(dictation, kernelId, "dictation.status")
+  const { status, unreadable, setStatus, captureEpoch, pause, refresh } = useSpeechStatus(dictation, kernelId, "dictation.status")
   const [predictedService, setPredictedService] = useState<{ readonly configured: boolean; readonly service: DictationProvider | null } | null>(null)
   const [predictedLanguages, setPredictedLanguages] = useState<{ readonly languages: readonly string[]; readonly autoDetect: boolean; readonly languagesChosen: boolean } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -182,7 +182,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
   useEffect(() => { if (focus && status) select.current?.focus() }, [focus, status !== null])
   const statusRef = useRef(status)
   statusRef.current = status
-  const chooseService = useOptimisticAction<[DictationProvider | null], DictationStatus>("dictation.setup", {
+  const chooseService = useOptimisticAction<[DictationProvider | null], { readonly confirmed: DictationStatus; readonly epoch: number }>("dictation.setup", {
     apply: next => {
       pause()
       setPredictedService({ configured: next !== null, service: next })
@@ -190,9 +190,12 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
         if (alive.current) { setPredictedService(null); refresh() }
       }
     },
-    send: next => dictation.setService(kernelId, next),
-    onConfirmed: confirmed => {
-      setStatus(confirmed)
+    send: async next => {
+      const epoch = captureEpoch()
+      return { confirmed: await dictation.setService(kernelId, next), epoch }
+    },
+    onConfirmed: ({ confirmed, epoch }) => {
+      setStatus(confirmed, epoch)
       if (!alive.current) return
       setReplace(false)
       setPredictedService(null)
@@ -201,7 +204,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
     failureMessage: "Couldn’t change dictation provider",
     failureDetails: () => ({ machineName: kernel.name, revertedTo: dictationLabel(statusRef.current) }),
   })
-  const chooseLanguages = useOptimisticAction<[{ readonly languages: readonly string[]; readonly autoDetect: boolean }], DictationStatus>("dictation.languages", {
+  const chooseLanguages = useOptimisticAction<[{ readonly languages: readonly string[]; readonly autoDetect: boolean }], { readonly confirmed: DictationStatus; readonly epoch: number }>("dictation.languages", {
     apply: next => {
       pause()
       setPredictedLanguages({ languages: next.languages, autoDetect: next.autoDetect, languagesChosen: true })
@@ -209,9 +212,12 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
         if (alive.current) { setPredictedLanguages(null); refresh() }
       }
     },
-    send: next => dictation.setLanguages(kernelId, next.languages, next.autoDetect),
-    onConfirmed: confirmed => {
-      setStatus(confirmed)
+    send: async next => {
+      const epoch = captureEpoch()
+      return { confirmed: await dictation.setLanguages(kernelId, next.languages, next.autoDetect), epoch }
+    },
+    onConfirmed: ({ confirmed, epoch }) => {
+      setStatus(confirmed, epoch)
       if (!alive.current) return
       setPredictedLanguages(null)
       refresh()
@@ -226,9 +232,10 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
   /** Resolves with true when it failed with `asks`: that is a question to the person and not a failure. */
   const perform = async (work: () => Promise<DictationStatus>, failureMessage: string, asks?: DictationServiceFailure): Promise<boolean> => {
     if (busy) return false
+    const epoch = captureEpoch()
     pause()
     setBusy(true)
-    try { const next = await work(); setStatus(next); if (alive.current) setReplace(false) }
+    try { const next = await work(); setStatus(next, epoch); if (alive.current) setReplace(false) }
     catch (error) {
       if (asks && error instanceof DictationServiceError && error.failure === asks) return true
       reportUiError("dictation.setup", error)
@@ -307,7 +314,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
 
 const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphone, vaults, kernel }: { readonly voice: KernelVoice; readonly microphone: DictationRecorder | undefined; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel }) {
   const kernelId = kernel.id
-  const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus(voice, kernelId, "voice.status")
+  const { status, unreadable, setStatus, captureEpoch, pause, refresh } = useSpeechStatus(voice, kernelId, "voice.status")
   const [predictedService, setPredictedService] = useState<{ readonly configured: boolean; readonly service: VoiceProvider | null } | null>(null)
   const [busy, setBusy] = useState(false)
   const [replace, setReplace] = useState(false)
@@ -317,7 +324,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
   const statusRef = useRef(status)
   statusRef.current = status
-  const chooseService = useOptimisticAction<[VoiceProvider | null], VoiceStatus>("voice.setup", {
+  const chooseService = useOptimisticAction<[VoiceProvider | null], { readonly confirmed: VoiceStatus; readonly epoch: number }>("voice.setup", {
     apply: next => {
       pause()
       setPredictedService({ configured: next !== null, service: next })
@@ -325,9 +332,12 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
         if (alive.current) { setPredictedService(null); refresh() }
       }
     },
-    send: next => voice.setService(kernelId, next),
-    onConfirmed: confirmed => {
-      setStatus(confirmed)
+    send: async next => {
+      const epoch = captureEpoch()
+      return { confirmed: await voice.setService(kernelId, next), epoch }
+    },
+    onConfirmed: ({ confirmed, epoch }) => {
+      setStatus(confirmed, epoch)
       if (!alive.current) return
       setReplace(false)
       setPredictedService(null)
@@ -340,9 +350,10 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
   const voiceKeyId = useId()
   const perform = async (work: () => Promise<VoiceStatus>, failureMessage: string) => {
     if (busy) return
+    const epoch = captureEpoch()
     pause()
     setBusy(true)
-    try { const next = await work(); setStatus(next); if (alive.current) setReplace(false) }
+    try { const next = await work(); setStatus(next, epoch); if (alive.current) setReplace(false) }
     catch (error) { reportUiError("voice.setup", error); notifyFailure?.(formatRollbackReason(failureMessage, error, { machineName: kernel.name })) }
     finally { if (alive.current) { setBusy(false); refresh() } }
   }

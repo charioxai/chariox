@@ -8,18 +8,20 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import type {
-  DictationStatus,
-  KernelDictation,
-  KernelId,
-  KernelRequest,
-  OutlineKernel,
-  ProviderAccountsRegistry,
+import {
+  createDataStore,
+  type DictationStatus,
+  type KernelDictation,
+  type KernelId,
+  type KernelRequest,
+  type OutlineKernel,
+  type ProviderAccountsRegistry,
 } from "@chariox/terminal-domain"
 import type { KernelVoice, VoiceStatus } from "@chariox/terminal-domain/voice"
 import { SelectedMachineContext } from "../selected-machine.js"
 import { DictationSettings } from "../dictation-settings.js"
 import { CallVoiceRow } from "../programs/phone/call-voice-row.js"
+import { DataProvider } from "./data-context.js"
 import { readLiveVoice, type LiveVoiceChoice } from "./live-voice.js"
 
 const k1 = "k-voice-1" as KernelId
@@ -217,5 +219,155 @@ test("row 1600: CallVoiceRow renders cached mode and last-call failure on Frame 
   const otherNav = { requestKernel: () => new Promise(() => {}) } as unknown as Parameters<typeof readLiveVoice>[0]
   await act(async () => root.render(<div />))
   await act(async () => root.render(<CallVoiceRow navigator={otherNav} kernelId={k1} machineName="Phone" openCalls={0} />))
-  assert.equal(el.querySelector("[data-call-agent-voice]"), null, "separate navigator must not inherit cached CallVoiceRow")
+  assert.equal(el.querySelector("[data-call-agent-voice]")?.textContent ?? null, null, "separate navigator must not inherit cached CallVoiceRow")
+})
+
+test("row 1600: DataStore.purge and settlePrincipal clear speech & CallVoiceRow caches on the same service/navigator and drop late Account A saves", async t => {
+  const store = createDataStore({ principal: "user-a", persistence: null })
+  let stallReads = false
+  let currentDictation: DictationStatus = {
+    configured: true,
+    service: "local",
+    model: { state: "ready" },
+    modelSizeBytes: 50_000_000,
+    languages: ["en"],
+    autoDetect: false,
+    languagesChosen: true,
+    vaultKey: null,
+    keyState: "missing",
+  } as unknown as DictationStatus
+  let currentVoice: VoiceStatus = {
+    configured: true,
+    service: "local",
+    localSupported: true,
+    model: { state: "ready" },
+    modelSizeBytes: 30_000_000,
+    vaultKey: null,
+    keyState: "missing",
+  } as unknown as VoiceStatus
+  let resolveLateDictationSave!: (next: DictationStatus) => void
+  const dictation = {
+    status: async () => (stallReads ? new Promise<DictationStatus>(() => {}) : currentDictation),
+    setService: async () => new Promise<DictationStatus>(resolve => { resolveLateDictationSave = resolve }),
+    setLanguages: async () => currentDictation,
+    downloadModel: async () => currentDictation,
+    downloadBetterModel: async () => currentDictation,
+    useBetterModel: async () => currentDictation,
+    saveKey: async () => currentDictation,
+  } as unknown as KernelDictation
+  const voice = {
+    status: async () => (stallReads ? new Promise<VoiceStatus>(() => {}) : currentVoice),
+    setService: async () => currentVoice,
+    downloadModel: async () => currentVoice,
+    saveKey: async () => currentVoice,
+    recordOwnerVoice: async () => currentVoice,
+    deleteOwnerVoice: async () => currentVoice,
+  } as unknown as KernelVoice
+
+  let resolveLateCallHistory!: (v: unknown) => void
+  let stallHistory = false
+  const noCredit = "Live voice was unavailable: No API credit."
+  const navigator = {
+    data: store,
+    requestKernel: async (_: unknown, request: KernelRequest) => {
+      if ("Voice" in request) {
+        if (stallReads) return new Promise(() => {})
+        const command = (request.Voice as { command: { op: string } }).command
+        if (command.op === "status") {
+          return { Voice: { result: { event: "status", status: { configured: true, live_voice: { mode: "auto", provider: "openai", voice: "marin" } } } } }
+        }
+        return { Voice: { result: { event: "capabilities", providers: [{ id: "openai", display_name: "OpenAI", capabilities: ["listen", "speak", "duplex"], configured: true }] } } }
+      }
+      if ("GetCredentialVaultStatus" in request) {
+        if (stallReads) return new Promise(() => {})
+        return { CredentialVaultStatus: { status: { unlocked: true, path: "/vault", awaiting_passphrase: false } } }
+      }
+      if (stallHistory) return new Promise(resolve => { resolveLateCallHistory = resolve })
+      return {
+        Call: {
+          result: {
+            event: "history",
+            calls: [{
+              call_id: "call-a",
+              direction: "incoming",
+              number: "+10000000000",
+              state: "ended",
+              handler: { kind: "agent", instruction: "Answer" },
+              started_at_ms: 2000,
+              answered_at_ms: 2001,
+              audit: { voice_mode: "cascade", voice_fallback: noCredit },
+            }],
+          },
+        },
+      }
+    },
+  } as unknown as Parameters<typeof readLiveVoice>[0]
+
+  const el = document.createElement("div")
+  document.body.append(el)
+  const root = createRoot(el)
+  t.after(async () => { await act(async () => root.unmount()); el.remove() })
+
+  const renderBoth = (openCalls = 0) => (
+    <DataProvider store={store}>
+      <SelectedMachineContext.Provider value={{ kernel, select: () => {} }}>
+        <DictationSettings dictation={dictation} voice={voice} vaults={vaults} kernels={[kernel]} focus={false} />
+        <CallVoiceRow navigator={navigator} kernelId={k1} machineName="Phone" openCalls={openCalls} />
+      </SelectedMachineContext.Provider>
+    </DataProvider>
+  )
+
+  // 1. Account A populates dictation, voice, and CallVoiceRow (with last-call failure note).
+  await act(async () => root.render(renderBoth(0)))
+  await flush()
+  assert.match(el.textContent ?? "", /On this machine/)
+  assert.equal(el.querySelector("[data-call-agent-voice] .nav-row-count")?.textContent, "Live")
+  assert.equal(el.querySelector("[data-call-agent-voice-note]")?.textContent, `Last call: ${noCredit}`)
+
+  // 2. Call transition 0 -> 1 -> 0 invalidates the pre-call failure note so it never flashes when the new call ends.
+  stallHistory = true
+  await act(async () => root.render(renderBoth(1)))
+  assert.equal(el.querySelector("[data-call-agent-voice-note]")?.textContent ?? null, null, "moving openCalls 0->1 must clear pre-call failure")
+  await act(async () => root.render(renderBoth(0)))
+  assert.equal(el.querySelector("[data-call-agent-voice-note]")?.textContent ?? null, null, "returning openCalls 1->0 must not flash old pre-call failure before fresh history settles")
+
+  // 3. Start a dictation save under Account A, unmount, then sign out (store.purge) and switch to Account B (settlePrincipal).
+  //    Late Account A save & late callHistoryRequest resolving AFTER retirement must NOT repopulate Account B's cache.
+  await act(async () => el.querySelector<HTMLButtonElement>("[data-dictation-service]")!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>("[data-choice='openai']")!.click())
+  await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
+
+  stallReads = true
+  await act(async () => { await store.purge() })
+  await act(async () => { await store.settlePrincipal("user-b") })
+
+  await act(async () => {
+    resolveLateDictationSave({ ...currentDictation, configured: true, service: "openai" } as unknown as DictationStatus)
+    resolveLateCallHistory({
+      Call: {
+        result: {
+          event: "history",
+          calls: [{
+            call_id: "call-a",
+            direction: "incoming",
+            number: "+10000000000",
+            state: "ended",
+            handler: { kind: "agent", instruction: "Answer" },
+            started_at_ms: 2000,
+            answered_at_ms: 2001,
+            audit: { voice_mode: "cascade", voice_fallback: noCredit },
+          }],
+        },
+      },
+    })
+    await new Promise(done => setTimeout(done, 15))
+  })
+
+  // Account B opens Settings > Voice + CallVoiceRow on the SAME reused dictation/voice/navigator instances:
+  // zero Account A data may appear on Frame 1.
+  await act(async () => root.render(renderBoth(0)))
+  assert.match(el.textContent ?? "", /Checking dictation/, "Account B must not inherit Account A's dictation cache on same service instance")
+  assert.match(el.textContent ?? "", /Checking speech output/, "Account B must not inherit Account A's speech cache on same service instance")
+  assert.equal(el.querySelector("[data-call-agent-voice]")?.textContent ?? null, null, "Account B must not inherit Account A's CallVoiceRow on same navigator")
+  assert.equal(el.querySelector("[data-call-agent-voice-note]")?.textContent ?? null, null, "Account B must not inherit Account A's last-call failure")
 })
