@@ -8,6 +8,7 @@ import { JSDOM } from "jsdom"
 import { createStore, type KernelId, type KernelLink, type OutlineKernel } from "@chariox/terminal-domain"
 import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 
+import { ReloadNotice } from "../shell-toasts.js"
 import { UiSurface, uiSurfaceKernels } from "./ui-surface.js"
 import { noPresence, type UiPresence } from "../ui-actions/ui-presence.js"
 
@@ -215,6 +216,7 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
     await act(async () => {
       root.render(
         <UiSurface
+          ReloadNotice={ReloadNotice}
           panelShows={createStore(null)}
           host={host}
           navigator={navigator}

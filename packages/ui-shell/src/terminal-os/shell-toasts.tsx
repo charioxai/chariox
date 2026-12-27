@@ -1,107 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shell-level toast and delete-Undo subscriptions isolated from the root shell component.
-import { memo, useLayoutEffect, useRef, useState, type FocusEventHandler } from "react"
+import { memo, useLayoutEffect, useRef } from "react"
 import { agentsOfRoom, createStore, type Navigator } from "@chariox/terminal-domain"
+import type { ReloadNoticeProps } from "./data/ui-surface.js"
 import type { DownloadAnnouncement } from "./download-announcement.js"
 import type { ShellNotice } from "./shell-notice.js"
 import { ActionControl } from "./action-control.js"
-import type { ShellUiActionName } from "./ui-actions/shell-ui-catalogue.js"
+import { FloatingUndoToast } from "./floating-undo-toast.js"
 import { useMessagePlace } from "./message-place.js"
 import { Toast } from "./toast.js"
 import { useStore } from "./use-store.js"
 
 const emptyAgentDeletes = createStore<ReturnType<Navigator["prompts"]["pendingDeletes"]["get"]>>([])
 
-function floatingUndoBottom(doc: Document): string | undefined {
-  const view = doc.defaultView
-  if (!view) return undefined
-  let highestTop = view.innerHeight
-  for (const el of doc.querySelectorAll<HTMLElement>(".prompt-bar, .room-window-footer")) {
-    const box = el.getBoundingClientRect()
-    if (box.height > 0 && box.width > 0 && box.top < highestTop && box.top > view.innerHeight * 0.4) {
-      highestTop = box.top
-    }
-  }
-  const clearance = Math.max(0, Math.ceil(view.innerHeight - highestTop))
-  return clearance > 0 ? `calc(${clearance}px + var(--density-gap))` : undefined
-}
-
-export interface FloatingUndoToastProps {
-  readonly host: HTMLElement
-  readonly toastKey: string
-  readonly undoId: string
-  readonly message: string
-  readonly action: ShellUiActionName
-  readonly buttonAction: string
-  readonly buttonAriaLabel?: string
-  readonly onUndo: () => void
-  readonly onPointerEnter?: () => void
-  readonly onPointerLeave?: () => void
-  readonly onFocus?: FocusEventHandler<HTMLDivElement>
-  readonly onBlur?: FocusEventHandler<HTMLDivElement>
-}
-
-/** Shared floating Undo toast overlay used across delete/remove actions so Undo never shifts or shrinks a list. */
-export const FloatingUndoToast = memo(function FloatingUndoToast({
-  host,
-  toastKey,
-  undoId,
-  message,
-  action,
-  buttonAction,
-  buttonAriaLabel,
-  onUndo,
-  onPointerEnter,
-  onPointerLeave,
-  onFocus,
-  onBlur,
-}: FloatingUndoToastProps) {
-  const [undoBottom, setUndoBottom] = useState<string | undefined>(undefined)
-  useLayoutEffect(() => {
-    const doc = host.ownerDocument
-    const update = () => setUndoBottom(floatingUndoBottom(doc))
-    update()
-    const view = doc.defaultView
-    if (!view) return
-    const ResizeObs = view.ResizeObserver
-    const observer = ResizeObs ? new ResizeObs(update) : null
-    if (observer) {
-      for (const el of doc.querySelectorAll<HTMLElement>(".prompt-bar, .room-window-footer")) observer.observe(el)
-    }
-    view.addEventListener("resize", update)
-    return () => {
-      observer?.disconnect()
-      view.removeEventListener("resize", update)
-    }
-  }, [host, toastKey])
-
+export function ReloadNotice({ names, onReload, onDismiss }: ReloadNoticeProps) {
   return (
-    <div
-      className="ds-toast-region"
-      style={undoBottom ? { bottom: undoBottom } : undefined}
-      onKeyDown={event => event.stopPropagation()}
-      onPointerEnter={onPointerEnter}
-      onPointerLeave={onPointerLeave}
-      onFocus={onFocus}
-      onBlur={onBlur}
-    >
-      <div key={toastKey} className="ds-toast" role="status" data-undo-delete={undoId}>
-        <span className="ds-toast-message">{message}</span>
-        <ActionControl action={action}>
-          <button
-            type="button"
-            className="window-tab-action"
-            data-action={buttonAction}
-            aria-label={buttonAriaLabel}
-            onClick={onUndo}
-          >
-            Undo
-          </button>
-        </ActionControl>
-      </div>
-    </div>
+    <Toast
+      message={`This page and ${names} are on different versions. Reload the page so agents can open Apps here.`}
+      persistent
+      action={{ label: "Reload", onClick: onReload, actionId: "shell.reload" }}
+      onDismiss={onDismiss}
+    />
   )
-})
+}
 
 export interface ShellToastsProps {
   readonly host: HTMLElement

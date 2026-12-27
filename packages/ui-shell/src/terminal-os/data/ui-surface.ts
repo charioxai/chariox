@@ -12,7 +12,6 @@ import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/u
 
 import { useOptionalDataStore } from "./data-context.js"
 import { reportBackgroundReadError } from "../ui-error.js"
-import { Toast } from "../toast.js"
 import { sendMachineCommand } from "../machines/machine-commands.js"
 import { getBrowserChromeState, subscribeBrowserChrome } from "../ui-actions/browser-commands.js"
 import { setAgentSetting } from "../ui-actions/agent-setting-action.js"
@@ -100,6 +99,12 @@ function tryAutoReloadOnce(view: Window, host: HTMLElement, reloadKey: string, r
   return true
 }
 
+export interface ReloadNoticeProps {
+  readonly names: string
+  readonly onReload: () => void
+  readonly onDismiss: () => void
+}
+
 export interface UiSurfaceProps {
   readonly host: HTMLElement
   readonly navigator: Pick<Navigator, "openViewLink" | "roomNotice">
@@ -115,11 +120,13 @@ export interface UiSurfaceProps {
   /** The agents panel's filters, grouping and search, kept apart so that the panel's keystrokes redraw only this component. */
   readonly panelShows: Store<PanelShows | null>
   /** Override for reloading the page after a version mismatch (defaults to `view.location.reload()`). */
+  /** Only a mounted shell presents notices. Headless registration and snapshot readers omit this. */
+  readonly ReloadNotice?: (props: ReloadNoticeProps) => ReactElement
   readonly onReloadPage?: () => void
 }
 
 /** Draws nothing unless a kernel refused this page's version, in which case it offers a Reload toast. */
-export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows, onReloadPage }: UiSurfaceProps): ReactElement | null {
+export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows, ReloadNotice, onReloadPage }: UiSurfaceProps): ReactElement | null {
   const view = host.ownerDocument.defaultView!
   const data = useOptionalDataStore()
   const latest = useRef<ShellUiContext | null>(null)
@@ -319,15 +326,13 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
     hub.setState(uiState)
   }, [hub, snapshot, roomNotice, shows, browserChrome, links, identity, focusedAtMs, viewport, visibleRev, view])
   const visibleMismatches = [...mismatches.values()].filter(entry => !dismissedMismatchKeys.has(entry.key))
-  if (visibleMismatches.length === 0) return null
+  if (!ReloadNotice || visibleMismatches.length === 0) return null
   const names = visibleMismatches.map(entry => entry.kernelName).join(", ")
   const mismatchKey = visibleMismatches.map(entry => entry.key).join("\n")
-  const message = `This page and ${names} are on different versions. Reload the page so agents can open Apps here.`
-  return createElement(Toast, {
+  return createElement(ReloadNotice, {
     key: mismatchKey,
-    message,
-    persistent: true,
-    action: { label: "Reload", onClick: () => latestReloadPage.current(), actionId: "shell.reload" },
+    names,
+    onReload: () => latestReloadPage.current(),
     onDismiss: () => {
       setDismissedMismatchKeys(current => {
         const next = new Set(current)

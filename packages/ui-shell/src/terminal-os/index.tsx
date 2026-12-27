@@ -114,7 +114,7 @@ import type { PanelChoice } from "./ui-actions/shell-ui-actions.js"
 import type { PanelShows } from "./ui-actions/shell-ui-state.js"
 import { UiSurface } from "./data/ui-surface-chunk.js"
 import { Tooltip } from "./tooltip.js"
-import { ShellToasts } from "./shell-toasts.js"
+import { ReloadNotice, ShellToasts } from "./shell-toasts.js"
 import { reportGlassIn } from "./glass-mark.js"
 import { isUnlockedTalkRunning, UnlockedTalkGlassMark, useUnlockedTalk } from "./unlocked-talk-state.js"
 import { keepLinksInKiosk, useKioskPhone, kioskWindow, openKioskLink } from "./kiosk-links.js"
@@ -879,7 +879,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     notice: shownNotice,
     desktopApps: machineApps,
   } : null, [readyState, uiSurfaceOutline, dock.preferences.kept, dock.preferences.hidden, dock.reveal.revealed, badges, agentsPanel.open, agentsPanel.controls.pinned, agentsPanel.controls.width, uiSurfaceTheme, compact, totals, topBarAutoHide, headersHidden, fullscreen.active, shownNotice, machineApps])
-  const uiSurface = <UiSurface host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence} panelShows={panelShows}
+  const uiSurface = <UiSurface ReloadNotice={ReloadNotice} host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence} panelShows={panelShows}
     onSurfaceOpened={floating ? parkPhoneAssistant : undefined}
     context={session.status === "ready" && change ? {
       state: session.state, change: edit => flushSync(() => change(edit)), outline, currentKernel: selectedMachine.kernel, openers: actions,

@@ -5,7 +5,7 @@ import { createPortal } from "react-dom"
 import { deleteUndoMs, pendingKernelRemovalsResource, type Navigator, type PendingKernelRemoval } from "@chariox/terminal-domain"
 import { useKeyedAction } from "../data/use-action.js"
 import { useResource } from "../data/use-resource.js"
-import { FloatingUndoToast } from "../shell-toasts.js"
+import { FloatingUndoToast } from "../floating-undo-toast.js"
 
 /**
  * Row 2388: shows a brief floating Undo toast (the same FloatingUndoToast used for agent deletes) when a machine is
