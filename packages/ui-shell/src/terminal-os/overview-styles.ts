@@ -38,7 +38,7 @@ export const overviewStyles = `
 .terminal-os .desk-preview-window > header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .desk-preview-window-body { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
 .terminal-os .desk-preview-window-body > div { position: absolute; top: 0; left: 0; width: 300%; height: 300%; overflow: hidden; transform: scale(.333333); transform-origin: top left; }
-.terminal-os .desk-preview-empty { position: absolute; top: 50%; left: 50%; color: var(--muted); transform: translate(-50%, -50%); }
+.terminal-os .desk-preview-empty { position: absolute; top: 50%; left: 50%; padding: calc(var(--density-pad-block) / 2) var(--density-pad-inline); border-radius: calc(var(--px) * 999); background: var(--caption-wash, color-mix(in srgb, var(--paper) 78%, transparent)); color: var(--ink); white-space: nowrap; transform: translate(-50%, -50%); }
 .terminal-os .desk-card-footer { display: flex; min-width: 0; min-height: var(--density-row-compact); align-items: center; justify-content: space-between; gap: var(--density-gap); padding: calc(var(--density-pad-block) / 4) calc(var(--density-pad-block) / 2) 0 var(--tooltip-offset); }
 .terminal-os .desk-card-footer > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .desk-delete-button { display: grid; width: calc(var(--density-row-compact) - var(--density-pad-block) * 0.75); height: calc(var(--density-row-compact) - var(--density-pad-block) * 0.75); flex: 0 0 auto; padding: 0; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--danger); place-items: center; }
@@ -60,4 +60,9 @@ export const overviewStyles = `
 .terminal-os .shortcut-help { line-height: normal; margin: 0; padding: var(--text-fade-width) var(--nav-icon-size) var(--nav-icon-size); color: var(--muted); flex: none; border-top: var(--rule); }
 .terminal-os .shortcut-sheet [role="alert"] { color: var(--danger); }
 @media (max-width: 42.5rem) { .terminal-os .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 700px) {
+  .terminal-os .desk-delete-button { width: var(--touch-target); height: var(--touch-target); }
+  .terminal-os .desk-delete-confirmation { flex-wrap: wrap; }
+  .terminal-os .desk-delete-actions button { height: auto; min-height: var(--touch-target); }
+}
 `

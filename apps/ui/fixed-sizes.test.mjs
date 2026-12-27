@@ -9,6 +9,7 @@ import { build } from "esbuild"
 import { chromium } from "playwright-core"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 import { filesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
+import { overviewStyles } from "@chariox/ui-shell/terminal-os/overview-styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 
@@ -55,4 +56,37 @@ test("Files keeps the path's row while the folder is still being asked for", { t
   const [before, after] = await opened.heights(waiting + known, ".files-path")
   assert.ok(before > 20)
   assert.equal(before, after)
+})
+
+test("Desks overview Empty desk pill has readable wash and phone delete controls meet 44px", { timeout: 60_000 }, async t => {
+  const opened = await openPage(t)
+  if (!opened) return
+  await opened.page.setViewportSize({ width: 390, height: 844 })
+  await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}${overviewStyles}</style>
+    <div class="terminal-os"><div class="shell"><div class="overview-sheet desk-overview-sheet"><div class="overview-grid desk-overview-grid">
+      <div class="window-card desk-card">
+        <button type="button" class="desk-card-preview"><span class="desk-preview-empty">Empty desk</span></button>
+        <div class="desk-card-footer"><strong>Desk 1</strong><button type="button" class="desk-delete-button" aria-label="Delete Desk 1">🗑</button></div>
+        <div class="desk-delete-confirmation"><span><strong>Delete Desk 1?</strong></span><div class="desk-delete-actions"><button type="button">Cancel</button><button type="button" class="danger">Delete</button></div></div>
+      </div>
+    </div></div></div></div>`)
+  const m = await opened.page.evaluate(() => {
+    const empty = document.querySelector(".desk-preview-empty")
+    const emptyCs = getComputedStyle(empty)
+    const del = document.querySelector(".desk-delete-button").getBoundingClientRect()
+    const actions = [...document.querySelectorAll(".desk-delete-actions button")].map(b => Math.round(b.getBoundingClientRect().height))
+    return {
+      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      emptyBg: emptyCs.backgroundColor,
+      emptyPadL: parseFloat(emptyCs.paddingLeft),
+      delW: Math.round(del.width),
+      delH: Math.round(del.height),
+      actionHeights: actions,
+    }
+  })
+  assert.equal(m.overflowX, 0)
+  assert.notEqual(m.emptyBg, "rgba(0, 0, 0, 0)", `Empty desk pill needs visible backdrop wash: ${JSON.stringify(m)}`)
+  assert.ok(m.emptyPadL >= 8, `Empty desk pill needs horizontal padding: ${m.emptyPadL}`)
+  assert.ok(m.delW >= 44 && m.delH >= 44, `Desk delete button >=44x44: ${m.delW}x${m.delH}`)
+  for (const h of m.actionHeights) assert.ok(h >= 44, `Desk delete confirmation action >=44px: ${h}`)
 })
