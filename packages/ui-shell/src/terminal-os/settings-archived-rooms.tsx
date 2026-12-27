@@ -6,6 +6,7 @@ import { formatElapsed } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
 import type { ArchivedRoomRow, useArchivedRooms } from "./data/use-archived-rooms.js"
+import { LoadingMark } from "./loading-mark.js"
 
 const week = 7 * 24 * 60 * 60 * 1000
 
@@ -14,13 +15,15 @@ export function archivedWhen(at: number | null, now: number): string | null {
   return now - at < week ? `archived ${formatElapsed(at, now)} ago` : `archived ${new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`
 }
 
-export function ArchivedRooms({ archived: { rows, restore } }: { readonly archived: ReturnType<typeof useArchivedRooms> }) {
+export function ArchivedRooms({ archived: { rows, loading, restore } }: { readonly archived: ReturnType<typeof useArchivedRooms> }) {
   const now = Date.now()
   const sub = (row: ArchivedRoomRow) => [row.kernelName, row.projectName ?? "No project", archivedWhen(row.room.archived_at_ms, now)].filter(Boolean).join(" · ")
   return (
     <div className="settings-window" data-archived-rooms>
       <h3 className="settings-window-section" data-owner-view-row>Archived Rooms</h3>
-      {rows.length === 0 ? (
+      {loading && rows.length === 0 ? (
+        <LoadingMark />
+      ) : rows.length === 0 ? (
         <p className="settings-accounts-note" data-archived-rooms-empty>No archived Rooms yet.</p>
       ) : (
         <div className="settings-kernel-inventory">
