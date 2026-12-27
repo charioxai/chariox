@@ -6,6 +6,7 @@ import type { DownloadAnnouncement } from "./download-announcement.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { useMessagePlace } from "./message-place.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "./page-screen-blank.js"
 
 /** Time to read a message before it closes by itself. A pointer or the keyboard on it holds it open; time in which nobody can see it does not count. */
 const readingTime = (message: string): number => 6000 + message.length * 50
@@ -14,7 +15,7 @@ const COUNT_MS = 500
 /** Whether the message is in sight: the page is shown, and no panel, call or lock screen lies over the message. */
 function inSight(message: HTMLElement | null): boolean {
   const doc = message?.ownerDocument
-  if (!message || !doc || doc.visibilityState === "hidden") return false
+  if (!message || !doc || doc.visibilityState === "hidden" || pageScreenIsBlanked()) return false
   if (!doc.elementFromPoint) return true
   const { left, top, width, height } = message.getBoundingClientRect(), on = doc.elementFromPoint(left + width / 2, top + height / 2)
   return on !== null && message.contains(on)
@@ -41,11 +42,34 @@ export const Toast = memo(function Toast({ message, onDismiss, download }: { rea
   useEffect(() => {
     if (!visible || held || !message) return
     let left = readingTime(message)
-    const timer = setInterval(() => {
-      if (!inSight(toastRef.current) || (left -= COUNT_MS) > 0) return
-      clearInterval(timer); dismiss.current()
-    }, COUNT_MS)
-    return () => clearInterval(timer)
+    const doc = toastRef.current?.ownerDocument ?? (typeof document !== "undefined" ? document : null)
+    let timer: ReturnType<typeof setInterval> | undefined
+    const pageUnseen = () => doc?.visibilityState === "hidden" || pageScreenIsBlanked()
+    const stop = () => {
+      if (timer === undefined) return
+      clearInterval(timer)
+      timer = undefined
+    }
+    const start = () => {
+      if (timer !== undefined || pageUnseen()) return
+      timer = setInterval(() => {
+        if (!inSight(toastRef.current) || (left -= COUNT_MS) > 0) return
+        stop()
+        dismiss.current()
+      }, COUNT_MS)
+    }
+    const onVisibility = () => {
+      if (pageUnseen()) stop()
+      else start()
+    }
+    doc?.addEventListener("visibilitychange", onVisibility)
+    const stopBlanked = onPageScreenBlanked(onVisibility)
+    start()
+    return () => {
+      doc?.removeEventListener("visibilitychange", onVisibility)
+      stopBlanked()
+      stop()
+    }
   }, [visible, held, message])
   if (!visible) return null
   return <div ref={toastRef} className={download ? "toast toast-download" : "toast"} role="status" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)} onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>

@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { useDownloadQueue } from "./download-announcement.js"
+import { setPageScreenBlanked } from "./page-screen-blank.js"
 import { Toast } from "./toast.js"
 
 const words = "This Room could not be opened."
@@ -57,4 +58,44 @@ test("the keyboard on a download's message holds it open, and the next one comes
   await act(async () => { (document.activeElement as HTMLElement).blur() })
   await at.pass(7000); assert.match(at.toast()!.textContent!, /two\.pdf/)
   await at.pass(7000); assert.equal(at.toast(), null)
+})
+
+test("row 2699: a message on a blanked phone screen waits until the screen wakes and pauses its 2 Hz timer while hidden or blanked", async t => {
+  setPageScreenBlanked(false)
+  t.after(() => setPageScreenBlanked(false))
+  const at = await page(t, <Toast message={words} />)
+  let visReads = 0
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => {
+      visReads += 1
+      return at.screen.hidden ? "hidden" : "visible"
+    },
+  })
+
+  // Blank the phone screen while document.visibilityState remains "visible": toast must stay open AND stop 2 Hz polling.
+  await act(async () => { setPageScreenBlanked(true) })
+  const readsBeforeBlank = visReads
+  await at.pass(60_000)
+  assert.ok(at.toast(), "toast must not auto-dismiss while the phone screen is blanked")
+  assert.equal(visReads - readsBeforeBlank, 0, "blanked screen must pause the 2 Hz Toast interval")
+
+  // Hide the tab via visibilitychange: must also pause the 2 Hz interval.
+  await act(async () => {
+    at.screen.hidden = true
+    document.dispatchEvent(new window.Event("visibilitychange"))
+    setPageScreenBlanked(false)
+  })
+  const readsBeforeHidden = visReads
+  await at.pass(30_000)
+  assert.ok(at.toast(), "toast must not auto-dismiss while tab is hidden")
+  assert.equal(visReads - readsBeforeHidden, 0, "hidden tab must pause the 2 Hz Toast interval")
+
+  // Return to visible: full reading time remains, then it dismisses cleanly.
+  await act(async () => {
+    at.screen.hidden = false
+    document.dispatchEvent(new window.Event("visibilitychange"))
+  })
+  await at.pass(7000); assert.ok(at.toast(), "full reading time remains after waking")
+  await at.pass(1000); assert.equal(at.toast(), null, "toast dismisses once reading time elapses")
 })
