@@ -1981,7 +1981,13 @@ impl KernelRuntimeState {
                 }
                 Ok(KioskPress::Answer(call_id)) => self.choose_on_ringing_card(&call_id, "answer"),
                 Ok(KioskPress::Decline(call_id)) => {
-                    self.choose_on_ringing_card(&call_id, "decline")
+                    if self.choose_on_ringing_card(&call_id, "decline").is_err() {
+                        let state = self.clone();
+                        hang_ups
+                            .spawn(async move { state.hang_up_on_display_program(&call_id).await });
+                        continue;
+                    }
+                    Ok(())
                 }
                 Ok(KioskPress::HangUp(call_id)) => {
                     let state = self.clone();
@@ -2051,7 +2057,13 @@ impl KernelRuntimeState {
         let actor = CallActor::Person {
             client: DISPLAY_PROGRAM_CLIENT.into(),
         };
-        match self.owned.calls.hangup(call_id, actor).await {
+        let ended = match self.owned.calls.hangup(call_id, actor.clone()).await {
+            Err(DaemonError::RelayTransport { code, .. }) if code == "call_not_active" => {
+                self.owned.calls.decline(call_id, actor).await
+            }
+            other => other,
+        };
+        match ended {
             Ok(call) => self.publish_calls(vec![call]).await,
             Err(error) => {
                 crate::logging::warn_with_fields(

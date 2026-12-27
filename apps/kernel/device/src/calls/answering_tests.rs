@@ -400,6 +400,100 @@ async fn a_decline_while_the_answer_looks_wins_and_ends_the_call_that_rings() {
 }
 
 #[tokio::test]
+async fn row_2352_hangup_interrupts_answer_at_all_three_moments_and_ends_call_at_modem() {
+    // Moment 1: hang-up arrives BEFORE the modem took the answer (while the answer waits after a refusal).
+    {
+        let phone = Phone::new("hangup-before-modem-accept").await;
+        let (ringing, first) = phone.ring(CALLER).await;
+        phone.modem.refuse_accepts([listed_again_as(&[])]);
+
+        let (answered, hung_up, _) = tokio::join!(
+            phone.answer(&ringing),
+            async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                phone
+                    .service
+                    .hangup(&ringing.call_id, person("phone"))
+                    .await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                phone.modem.simulate_incoming_call("0", CALLER).unwrap();
+            }
+        );
+
+        answered.unwrap_err();
+        let ended = hung_up.expect("hangup before modem accept must succeed");
+        assert!(matches!(ended.state, CallState::Ended { .. }));
+        assert_eq!(phone.state_of(&next(&first)), ModemCallState::Terminated);
+        assert!(phone.service.open_calls().is_empty());
+    }
+
+    // Moment 2: hang-up arrives WHILE the modem is taking the answer (accept_call in flight).
+    {
+        let phone = Phone::new("hangup-during-modem-accept").await;
+        let (ringing, modem_call) = phone.ring(CALLER).await;
+        let (entered, release) = phone.modem.hold_next_accept();
+
+        let (answered, hung_up) = tokio::join!(phone.answer(&ringing), async {
+            entered.notified().await;
+            let h = tokio::spawn({
+                let service = Arc::clone(&phone.service);
+                let id = ringing.call_id.clone();
+                async move { service.hangup(&id, person("phone")).await }
+            });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            release.notify_one();
+            h.await.unwrap()
+        });
+
+        assert_eq!(answered.unwrap().state, CallState::Active);
+        let ended = hung_up.expect("hangup while modem accepts must end the call");
+        assert_eq!(
+            ended.state,
+            CallState::Ended {
+                reason: CallEndReason::HungUp
+            }
+        );
+        assert_eq!(phone.state_of(&modem_call), ModemCallState::Terminated);
+        assert!(phone
+            .modem
+            .hangup_history()
+            .iter()
+            .any(|(_, id)| id == &modem_call));
+        assert!(phone.service.open_calls().is_empty());
+    }
+
+    // Moment 3: hang-up arrives JUST AFTER the modem took the answer.
+    {
+        let phone = Phone::new("hangup-just-after-modem-accept").await;
+        let (ringing, modem_call) = phone.ring(CALLER).await;
+        assert_eq!(
+            phone.answer(&ringing).await.unwrap().state,
+            CallState::Active
+        );
+        let ended = phone
+            .service
+            .hangup(&ringing.call_id, person("phone"))
+            .await
+            .expect("hangup just after answer must succeed");
+        assert_eq!(
+            ended.state,
+            CallState::Ended {
+                reason: CallEndReason::HungUp
+            }
+        );
+        assert_eq!(phone.state_of(&modem_call), ModemCallState::Terminated);
+        assert!(phone
+            .modem
+            .hangup_history()
+            .iter()
+            .any(|(_, id)| id == &modem_call));
+        assert!(phone.service.open_calls().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_remote_answer_also_takes_the_call_listed_again() {
     let phone = Phone::new("answer-again-remote").await;
     let (ringing, first) = phone.ring(CALLER).await;

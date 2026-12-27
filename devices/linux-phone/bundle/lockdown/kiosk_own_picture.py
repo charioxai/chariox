@@ -11,8 +11,9 @@ from pathlib import Path
 
 LOOK_PATH = Path(__file__).with_name("call-look.json")
 FONT = '"Instrument Sans", sans-serif'
-# "Hang up" stands where "Answer" was: a second tap on "Answer" must not end the call.
-HANG_UP_AFTER_SECS = 0.6
+# Auto-retry interval while ending a call if the first press did not finish it.
+ENDING_RETRY_SECS = 0.6
+ENDING_CALL = "Ending call…"
 NO_KERNEL = "Chariox is starting again. Try again in a moment."
 
 
@@ -64,6 +65,9 @@ class OwnPicture:
         self._buttons = {}
         # A press waits for the kernel's next word.
         self._pressed_last = False
+        self._answer_pressed = None
+        self._ending_call_id = None
+        self._retry_source = None
         self._tick = None
 
     @property
@@ -80,12 +84,23 @@ class OwnPicture:
             screen = "answered"
         else:
             screen, call = "locked", None
+        call_id = call["id"] if call else None
+        if call_id != self._ending_call_id:
+            self._clear_ending()
+        if call_id != self._answer_pressed or (call and call["card"] is not None and not self._pressed_last):
+            self._answer_pressed = None
+        prev_screen = self._shown[0] if self._shown else None
         size = self._window.get_allocated_width(), self._window.get_allocated_height()
         if (screen, call, dark, size) != self._shown:
             self._shown = (screen, call, dark, size)
             self._draw(screen, call, "dark" if dark else "light", size)
+            if self._ending_call_id == call_id and call_id is not None and screen == "answered" and prev_screen != "answered":
+                self._send_hang_up(call_id)
+        elif self._ending_call_id == call_id and call_id is not None:
+            self._labels["status"].set_text(ENDING_CALL)
         elif self._pressed_last:
             # The kernel has nothing new to say about the call: the choice did not go through.
+            self._answer_pressed = None
             for action, button in self._buttons.items():
                 button.set_sensitive(self._ready(action, call))
             self._labels["status"].set_text(self._status(call))
@@ -93,7 +108,15 @@ class OwnPicture:
         if self._tick is None:
             self._tick = self._GLib.timeout_add(1000, self._write_time)
 
+    def _clear_ending(self):
+        self._ending_call_id = None
+        if self._retry_source is not None:
+            self._GLib.source_remove(self._retry_source)
+            self._retry_source = None
+
     def hide(self):
+        self._clear_ending()
+        self._answer_pressed = None
         if self._tick is not None:
             self._GLib.source_remove(self._tick)
             self._tick = None
@@ -106,13 +129,17 @@ class OwnPicture:
         self._buttons = {}
         self._pressed_last = False
 
-    @staticmethod
-    def _status(call):
+    def _status(self, call):
+        if call and self._ending_call_id == call["id"]:
+            return ENDING_CALL
         return call_time(call["answered_at_ms"], time.time()) if call["answered_at_ms"] else call["card"] or "Incoming call"
 
-    @staticmethod
-    def _ready(action, call):
-        return action == "hang_up" or call["card"] is not None
+    def _ready(self, action, call):
+        if call and self._ending_call_id == call["id"]:
+            return False
+        if action in ("hang_up", "decline"):
+            return True
+        return call["card"] is not None and self._answer_pressed != call["id"]
 
     def _draw(self, screen, call, base, size):
         Gtk = self._Gtk
@@ -232,17 +259,52 @@ class OwnPicture:
         button.set_can_focus(False)
         button.get_accessible().set_name(text or "Hang up")
         button.set_sensitive(self._ready(action, call))
-        if action == "hang_up":
-            button.set_sensitive(False)
-            self._GLib.timeout_add(int(HANG_UP_AFTER_SECS * 1000), lambda: button.set_sensitive(True) or False)
         button.connect("clicked", self._pressed, action, call["id"])
         return button
 
+    def _send_hang_up(self, call_id):
+        if self._press("hang_up", call_id):
+            if "status" in self._labels:
+                self._labels["status"].set_text(ENDING_CALL)
+            return True
+        if "status" in self._labels:
+            self._labels["status"].set_text(NO_KERNEL)
+        return False
+
+    def _retry_ending(self):
+        call = self._shown[1] if self._shown else None
+        if not call or self._ending_call_id != call["id"]:
+            self._retry_source = None
+            return False
+        self._send_hang_up(call["id"])
+        return True
+
+    def _start_ending(self, call_id):
+        self._ending_call_id = call_id
+        for button in self._buttons.values():
+            button.set_sensitive(False)
+        self._send_hang_up(call_id)
+        if self._retry_source is None:
+            self._retry_source = self._GLib.timeout_add(int(ENDING_RETRY_SECS * 1000), self._retry_ending)
+
     def _pressed(self, _button, action, call_id):
+        call = self._shown[1] if self._shown else None
+        if action == "hang_up" or (
+            action == "decline" and (self._answer_pressed == call_id or (call and call["card"] is None))
+        ):
+            self._start_ending(call_id)
+            return
         self._pressed_last = True
         if self._press(action, call_id):
-            for button in self._buttons.values():
-                button.set_sensitive(False)
+            if action == "answer":
+                self._answer_pressed = call_id
+                if "answer" in self._buttons:
+                    self._buttons["answer"].set_sensitive(False)
+                if "decline" in self._buttons:
+                    self._buttons["decline"].set_sensitive(True)
+            else:
+                for button in self._buttons.values():
+                    button.set_sensitive(False)
         else:
             self._labels["status"].set_text(NO_KERNEL)
 
@@ -250,6 +312,6 @@ class OwnPicture:
         for part in {"time", "clock"} & self._labels.keys():
             self._labels[part].set_text(time.strftime("%H:%M"))
         screen, call, _dark, _size = self._shown
-        if screen == "answered" and self._labels["status"].get_text() != NO_KERNEL:
+        if screen == "answered" and self._labels["status"].get_text() not in (NO_KERNEL, ENDING_CALL):
             self._labels["status"].set_text(self._status(call))
         return True

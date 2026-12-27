@@ -1102,6 +1102,95 @@ fn row_2352_the_display_programs_own_picture_knows_the_caller_and_its_buttons_do
     assert_eq!(ended_calls(&harness, CallEndReason::Declined).len(), 1);
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn row_2352_display_program_hangup_while_connecting_ends_call_at_modem() {
+    crate::test_support::isolated_env_test!();
+    let session = tempfile::tempdir().unwrap();
+    let directory = std::fs::File::open(session.path()).unwrap();
+    let runtime = std::path::PathBuf::from(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&directory)
+    ));
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+    let display_program = std::os::unix::net::UnixDatagram::bind(
+        runtime.join(crate::calls::kiosk_screen::KIOSK_SCREEN_SOCKET),
+    )
+    .unwrap();
+    display_program.set_nonblocking(true).unwrap();
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let (modem, _) = state.calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let follower = state.clone();
+    let _following =
+        harness.spawn_test_task(async move { follower.follow_display_program().await });
+    let told = |what: &str, wanted: &dyn Fn(&serde_json::Value) -> bool| {
+        let mut calls = serde_json::Value::Null;
+        wait_until(&harness, what, || {
+            let mut message = [0; 1024];
+            while let Ok(length) = display_program.recv(&mut message) {
+                let word: serde_json::Value = serde_json::from_slice(&message[..length]).unwrap();
+                calls = word["calls"].clone();
+            }
+            calls.is_array() && wanted(&calls)
+        });
+        calls
+    };
+    let press = |word: serde_json::Value| {
+        display_program
+            .send_to(
+                word.to_string().as_bytes(),
+                runtime.join(crate::calls::kiosk_screen::KIOSK_PRESS_SOCKET),
+            )
+            .unwrap();
+    };
+
+    told("initially empty", &|calls| {
+        calls.as_array().unwrap().is_empty()
+    });
+
+    // Case A: KioskPress::HangUp arrives while accept_call is in flight on the modem.
+    let (modem_call_a, _, _) = ring(&harness, "+491705550111");
+    let call_a = told("ringing A", &|calls| calls[0]["card"].is_string())[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (entered_a, release_a) = modem.hold_next_accept();
+    press(serde_json::json!({ "answer": call_a }));
+    harness.block_on(entered_a.notified());
+    press(serde_json::json!({ "hang_up": call_a }));
+    std::thread::sleep(Duration::from_millis(40));
+    release_a.notify_one();
+    told("call A gone after hang_up during connecting", &|calls| {
+        calls.as_array().unwrap().is_empty()
+    });
+    assert_eq!(
+        modem.get_call("0", &modem_call_a).unwrap().state,
+        crate::calls::ModemCallState::Terminated
+    );
+
+    // Case B: KioskPress::Decline arrives after Answer already closed the card while accept_call is in flight.
+    let (modem_call_b, _, _) = ring(&harness, "+491705550112");
+    let call_b = told("ringing B", &|calls| calls[0]["card"].is_string())[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (entered_b, release_b) = modem.hold_next_accept();
+    press(serde_json::json!({ "answer": call_b }));
+    harness.block_on(entered_b.notified());
+    press(serde_json::json!({ "decline": call_b }));
+    std::thread::sleep(Duration::from_millis(40));
+    release_b.notify_one();
+    told("call B gone after decline during connecting", &|calls| {
+        calls.as_array().unwrap().is_empty()
+    });
+    assert_eq!(
+        modem.get_call("0", &modem_call_b).unwrap().state,
+        crate::calls::ModemCallState::Terminated
+    );
+}
+
 #[test]
 fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_any_with_the_history_right(
 ) {
