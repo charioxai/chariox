@@ -843,6 +843,20 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
     )
     .await;
 
+    // This Room has no Assistant. The locked screen shows how to set one
+    // up and offers Unlock. The microphone button is disabled on that notice.
+    let unlock = || {
+        let device = device.clone();
+        async move {
+            device
+                .handle(DeviceCommand::Lock(LockCommand::Unlock {
+                    pin: DevicePin::new(""),
+                }))
+                .await
+                .unwrap();
+        }
+    };
+
     // --- LOCKED SCREEN ---
     device
         .handle(DeviceCommand::Lock(LockCommand::Lock))
@@ -850,7 +864,7 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
         .unwrap();
     assert!(device.is_locked());
 
-    // 5. Locked + remote ReadAloud open (from_device_screen=false): listens and sends StopPlayback.
+    // 5. Locked + remote ReadAloud open (from_device_screen=false): shows the setup notice and sends StopPlayback.
     let remote_ra = state
         .voice_conversations()
         .start_read_aloud(NewReadAloud {
@@ -877,7 +891,7 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
     )
     .await
     .unwrap();
-    assert_ne!(shown.state, LockTalkState::Failed);
+    assert_eq!(shown.state, LockTalkState::NoAgent);
     let saw_stop = tokio::time::timeout(Duration::from_millis(500), async {
         loop {
             if matches!(
@@ -894,7 +908,7 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
         saw_stop,
         "locked press with ReadAloud open must send StopPlayback"
     );
-    stop().await;
+    unlock().await;
     wait_talk_state(
         &device,
         "clear after locked speaker ON",
@@ -902,6 +916,11 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
         |t| t.is_none(),
     )
     .await;
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Lock))
+        .await
+        .unwrap();
+    assert!(device.is_locked());
     drop(remote_ra_watch);
     state
         .voice_conversations()
@@ -909,7 +928,7 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
         .await
         .unwrap();
 
-    // 6. Locked + speaker OFF: listens normally.
+    // 6. Locked + speaker OFF: shows the same setup notice.
     trigger().await;
     let shown = wait_talk_state(
         &device,
@@ -919,8 +938,8 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
     )
     .await
     .unwrap();
-    assert_ne!(shown.state, LockTalkState::Failed);
-    stop().await;
+    assert_eq!(shown.state, LockTalkState::NoAgent);
+    unlock().await;
     wait_talk_state(
         &device,
         "clear after locked speaker OFF",
@@ -928,6 +947,11 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
         |t| t.is_none(),
     )
     .await;
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Lock))
+        .await
+        .unwrap();
+    assert!(device.is_locked());
 
     // 7. Locked + live Talk open (from_device_screen=false): shows "Talk is already open."
     let remote_talk = state
@@ -987,7 +1011,7 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
         .await
         .unwrap();
 
-    // 8. Locked + during and after a phone call: shows sign during call, listens after call.
+    // 8. Locked + during and after a phone call: the call notice takes precedence until hangup.
     let locked_call = modem.simulate_incoming_call("0", "+491709998877").unwrap();
     state.reconcile_calls(ModemSignal::Calls).await;
     assert!(state.calls().call_open());
@@ -1027,14 +1051,14 @@ async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_
     )
     .await
     .unwrap();
-    assert_ne!(shown.state, LockTalkState::Failed);
-    stop().await;
-
-    device
-        .handle(DeviceCommand::Lock(LockCommand::Unlock {
-            pin: DevicePin::new(""),
-        }))
-        .await
-        .unwrap();
+    assert_eq!(shown.state, LockTalkState::NoAgent);
+    unlock().await;
+    wait_talk_state(
+        &device,
+        "clear locked setup notice after call",
+        Duration::from_secs(2),
+        |t| t.is_none(),
+    )
+    .await;
     runner.abort();
 }
