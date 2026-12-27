@@ -23,10 +23,6 @@ pub enum GatewayError {
     Unpaired {
         name: String,
     },
-    /// Cloud gave discovery a retry deadline. This is local to the gateway.
-    DirectoryLimited {
-        retry_at: tokio::time::Instant,
-    },
     /// The relay's kernel list could not be fetched.
     ListUnavailable {
         detail: String,
@@ -106,9 +102,7 @@ impl GatewayError {
             Self::Unknown { .. } => "kernel_unknown",
             Self::Ambiguous { .. } => "kernel_ambiguous",
             Self::Offline { .. } | Self::Released { .. } => "kernel_offline",
-            Self::Unreachable { .. }
-            | Self::ListUnavailable { .. }
-            | Self::DirectoryLimited { .. } => "kernel_unreachable",
+            Self::Unreachable { .. } | Self::ListUnavailable { .. } => "kernel_unreachable",
             Self::Unpaired { .. } | Self::GatewayRevoked => "kernel_unpaired",
             Self::AccessEnded { .. } => "kernel_access_ended",
             Self::Incompatible { .. } => "kernel_incompatible",
@@ -140,10 +134,6 @@ impl GatewayError {
             ),
             Self::Unreachable { name, detail } => format!(
                 "Could not reach kernel \"{name}\" ({detail}). Retry; check that the relay is reachable."
-            ),
-            Self::DirectoryLimited { retry_at } => format!(
-                "Cloud rate limited the kernel list (HTTP 429), retry in {} seconds.",
-                retry_at.saturating_duration_since(tokio::time::Instant::now()).as_secs_f64().ceil() as u64
             ),
             Self::ListUnavailable { detail } => format!(
                 "Could not get the list of your kernels ({detail}). Retry; check that this machine can reach the Chariox relay."
@@ -196,7 +186,6 @@ impl GatewayError {
         match self {
             Self::Unreachable { .. }
             | Self::ListUnavailable { .. }
-            | Self::DirectoryLimited { .. }
             | Self::RequestTimeout { .. }
             | Self::SteerUnconfirmed { .. }
             | Self::ConnectionLost { .. }

@@ -122,38 +122,3 @@ test("on a phone, FilesPanel with sheet='content' renders a PhoneSheet Back butt
   await act(async () => { backButton.click() })
   assert.equal(closed, 1, "clicking PhoneSheet Back should close the Sync sheet")
 })
-
-test("a stopped folder shows which machine stopped syncing and why", async t => {
-  const host = document.body.appendChild(document.createElement("div"))
-  const root = createRoot(host)
-  t.after(async () => {
-    await act(async () => { root.unmount() })
-    host.remove()
-  })
-
-  const reason = "This machine no longer syncs this folder."
-  await act(async () => {
-    root.render(
-      <FilesSyncPanel
-        folder="/notes"
-        activeSync={{
-          syncId: "notes", name: "Notes", path: "/notes", state: "paused", paused: true,
-          machineCount: 2, conflicts: [], pendingFiles: 0, lastSyncedMs: null,
-          peers: [{ machine: "studio", path: "/archive", state: "paused", lastSyncedMs: null, error: reason }],
-        }}
-        syncs={[]}
-        peerMachines={["studio"]}
-        createSync={noop}
-        setPaused={noop}
-        removeSync={noop}
-        openFolder={() => {}}
-        revealFile={() => {}}
-        keepConflict={noop}
-        trashConflict={noop}
-        close={() => {}}
-      />,
-    )
-  })
-  const peer = host.querySelector('[data-files-sync-peer="studio"]')
-  assert.ok(peer?.textContent?.includes(reason))
-})

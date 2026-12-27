@@ -52,7 +52,6 @@ where
     let query_completed_at_ms = crate::session::unix_epoch_ms();
     let kernels = match query_result {
         Ok(Ok(kernels)) => kernels,
-        Ok(Err(error @ DaemonError::CloudDiscoveryLimited { .. })) => return Err(error),
         Ok(Err(_)) => return Err(safe_query_error("fresh relay kernel observation failed")),
         Err(_) => return Err(safe_query_error("fresh relay kernel observation timed out")),
     };

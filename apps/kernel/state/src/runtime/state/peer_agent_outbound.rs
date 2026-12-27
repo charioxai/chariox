@@ -261,19 +261,16 @@ impl KernelRuntimeState {
             }
             _ => return Err(ambiguous_machine(kernel_ref)),
         }
-        use crate::transport::relay_discovery;
-        match relay_discovery::get_live_kernel(&config, kernel_ref).await {
-            Ok(presence) => return Ok(Some(PeerKernel::live(presence))),
-            Err(error @ DaemonError::CloudDiscoveryLimited { .. }) => return Err(error),
-            Err(_) => {}
+        if let Ok(presence) =
+            crate::transport::relay_discovery::get_live_kernel(&config, kernel_ref).await
+        {
+            return Ok(Some(PeerKernel::live(presence)));
         }
         // A machine of the owner names the one kernel it runs.
-        let kernels = relay_discovery::list_live_kernels_for_machine(&config, kernel_ref)
-            .await
-            .map_err(|error| match error {
-                DaemonError::CloudDiscoveryLimited { .. } => error,
-                _ => kernel_unreachable(kernel_ref),
-            })?;
+        let kernels =
+            crate::transport::relay_discovery::list_live_kernels_for_machine(&config, kernel_ref)
+                .await
+                .map_err(|_| kernel_unreachable(kernel_ref))?;
         match kernels.as_slice() {
             [] => Err(kernel_unreachable(kernel_ref)),
             [kernel] if kernel.kernel_id == config.daemon_id => Ok(None),
@@ -295,7 +292,6 @@ impl KernelRuntimeState {
         };
         match self.resolve_peer_kernel(name).await {
             Ok(None) => Ok(None),
-            Err(error @ DaemonError::CloudDiscoveryLimited { .. }) => Err(error),
             Err(error) if error.to_string().contains(AMBIGUOUS_MACHINE) => Err(error),
             Ok(Some(_)) | Err(_) => Ok(kernel_ref),
         }

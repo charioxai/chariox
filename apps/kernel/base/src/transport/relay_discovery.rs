@@ -25,7 +25,6 @@ mod credentials;
 pub use credentials::{metadata_discovery_config, with_metadata_token};
 pub mod authorization;
 mod backoff;
-mod cache;
 mod inventory_batches;
 
 static RELAY_METADATA_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -877,15 +876,14 @@ async fn query_relay_once_body(
     response
 }
 
-/// The service answered and said no. A retry in this operation cannot change that.
+/// The relay answered and said no; asking again cannot change that.
 pub fn is_admission_refusal(error: &DaemonError) -> bool {
     matches!(
         error,
-        DaemonError::CloudDiscoveryLimited { .. }
-            | DaemonError::LocalTransport {
-                operation: "relay metadata admission",
-                ..
-            }
+        DaemonError::LocalTransport {
+            operation: "relay metadata admission",
+            ..
+        }
     )
 }
 

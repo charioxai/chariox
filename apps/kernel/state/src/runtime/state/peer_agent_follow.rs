@@ -381,7 +381,6 @@ impl KernelRuntimeState {
     /// Followed side: this kernel's relay connection is back, so the kernels it owes outcomes
     /// can be reached again: every owed outcome goes out now, not when its retry falls due.
     pub fn peer_links_restored(&self) {
-        self.folder_syncs.links_restored(None);
         self.peer_outcomes_owed_now
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.spawn_peer_agent_outcome_delivery();
@@ -609,19 +608,21 @@ impl KernelRuntimeState {
         let Some(profile) = profile else {
             return BTreeSet::new();
         };
-        let unlinked =
-            match crate::transport::relay_discovery::authorization::routing_directory(&profile)
-                .await
-            {
-                Ok(Some(directory)) => directory.revoked,
-                Ok(None) => return BTreeSet::new(),
+        let directory =
+            match crate::runtime::cloud_api_client::get_cloud_kernel_directory(&profile).await {
+                Ok(directory) => directory,
                 Err(error) => {
-                    if !matches!(error, DaemonError::CloudDiscoveryLimited { .. }) {
-                        tracing::warn!(%error, "kernel directory unreadable; peer follows kept");
-                    }
+                    tracing::warn!(%error, "kernel directory unreadable; peer follows kept");
                     return last.map(|(_, unlinked)| unlinked).unwrap_or_default();
                 }
             };
+        let unlinked = directory["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|target| target["status"] == "REVOKED")
+            .filter_map(|target| target["daemonId"].as_str().map(str::to_owned))
+            .collect::<BTreeSet<_>>();
         *self
             .unlinked_kernels
             .lock()

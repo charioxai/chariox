@@ -38,10 +38,6 @@ pub trait InventorySource: Send + Sync {
     fn linked_kernels(&self) -> Option<std::collections::BTreeSet<String>> {
         None
     }
-    /// When the source last observed the kernels, independent of gateway lookups.
-    fn refreshed_at_ms(&self) -> Option<u64> {
-        self.is_fresh().then(crate::session::unix_epoch_ms)
-    }
     fn is_fresh(&self) -> bool;
     /// Listed within the last `max_age_ms`. A question asked by a person or an agent
     /// (`chariox kernels`) wants a list this young, not one that is merely good enough to route by.
@@ -109,11 +105,6 @@ impl InventorySource for RelayInventory {
             crate::runtime::cloud_relay_control::active_cloud_profile(&config)
                 .map(crate::transport::relay_discovery::authorization::cloud_directory_key)?;
         self.projection.fresh_linked_kernels_for(&active_directory)
-    }
-
-    fn refreshed_at_ms(&self) -> Option<u64> {
-        let at = self.projection.refreshed_at_ms();
-        (at != 0).then_some(at)
     }
 
     fn is_fresh(&self) -> bool {
