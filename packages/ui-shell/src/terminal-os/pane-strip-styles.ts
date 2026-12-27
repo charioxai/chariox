@@ -66,6 +66,7 @@ export const paneStripStyles = `
 @media (max-width: 700px) {
   .terminal-os .room-window-footer:not([data-sub-agents-footer]) :is(.room-footer-step, .pane-action) { min-width: var(--touch-target); min-height: var(--touch-target); width: var(--touch-target); height: var(--touch-target); }
   .terminal-os .room-shell.inner-panel-collapsed, .terminal-os .workflow-shell.inner-panel-collapsed { grid-template-columns: calc(var(--touch-target) + var(--density-pad-block) * 2) minmax(0, 1fr) !important; }
+  .terminal-os .inner-panel-collapsed .inner-panel-head { min-height: calc(var(--touch-target) + var(--density-pad-block) * 2); height: auto; padding-block: var(--density-pad-block); }
   .terminal-os .inner-panel-collapsed :is(.inner-panel-head button, .inner-panel-tabs .nav-row, .room-hidden > .nav-row) { min-width: var(--touch-target); min-height: var(--touch-target); }
 }
 .terminal-os .room-hidden .nav-row-count { margin-left: auto; }

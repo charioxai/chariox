@@ -25,6 +25,11 @@ test("Row 2644: phone Room footer actions and collapsed rail controls meet 44px 
   )
   assert.match(
     paneStripStyles,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*?\.inner-panel-collapsed\s+\.inner-panel-head\s*\{[^}]*min-height:\s*calc\(var\(--touch-target\)[^}]*height:\s*auto/,
+    "phone collapsed rail header must grow to at least --touch-target (overriding 28px --nav-section-height) so the 44px Expand panel button is not clipped or overlapping",
+  )
+  assert.match(
+    paneStripStyles,
     /@media \(max-width: 700px\)\s*\{[\s\S]*?\.inner-panel-collapsed\s+:is\(\.inner-panel-head button,\s*\.inner-panel-tabs \.nav-row,\s*\.room-hidden > \.nav-row\)\s*\{[^}]*min-width:\s*var\(--touch-target\);\s*min-height:\s*var\(--touch-target\)/,
     "phone collapsed rail buttons (Expand panel, section tabs, Hidden) must be >= var(--touch-target)",
   )
