@@ -591,14 +591,19 @@ impl KernelRuntimeState {
         // An Assistant's program starts while the person still talks, so that the first question does not wait for it. An
         // ordinary agent's starts with the question.
         self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
-        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut finish_tx = Some(finish_tx);
-        let mut finished_by_button = false;
+        let finish_slot: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let finished_by_button = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let listen_started = Instant::now();
         let listen = async {
             let _mic_guard = mic_owner.lock().await;
-            self.listen_on_lock_screen(&agent.name, voice, finish_rx)
-                .await
+            self.listen_on_lock_screen(
+                &agent.name,
+                voice,
+                Arc::clone(&finish_slot),
+                Arc::clone(&finished_by_button),
+            )
+            .await
         };
         tokio::pin!(listen);
         let heard = loop {
@@ -614,9 +619,15 @@ impl KernelRuntimeState {
                     }
                     let source = talk_stops.borrow_and_update().1;
                     match source {
-                        TalkStopSource::Button if !finished_by_button => {
-                            finished_by_button = true;
-                            if let Some(tx) = finish_tx.take() {
+                        TalkStopSource::Button
+                            if !finished_by_button
+                                .swap(true, std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            if let Some(tx) = finish_slot
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .take()
+                            {
                                 let _ = tx.send(());
                             }
                         }
@@ -633,8 +644,17 @@ impl KernelRuntimeState {
                         }
                     }
                 }
-                heard = &mut listen => {
-                    let reason = if finished_by_button {
+                mut heard = &mut listen => {
+                    let by_button = finished_by_button.load(std::sync::atomic::Ordering::SeqCst);
+                    if by_button
+                        && heard.state == LockTalkState::NoMicrophone
+                        && device
+                            .talk()
+                            .is_some_and(|shown| shown.state == LockTalkState::Listening)
+                    {
+                        heard.state = LockTalkState::NothingHeard;
+                    }
+                    let reason = if by_button {
                         "button"
                     } else {
                         listening_result_reason(heard.state)
@@ -730,15 +750,20 @@ impl KernelRuntimeState {
             return;
         };
         self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
-        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut finish_tx = Some(finish_tx);
-        let mut finished_by_button = false;
+        let finish_slot: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let finished_by_button = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let listen_started = Instant::now();
         // No owner-voice gate while unlocked; if the phone locks before the person finishes
         // speaking, stop listening immediately so unverified speech never runs under locked rules.
         let listen = async {
             let _mic_guard = mic_owner.lock().await;
-            self.listen_while_unlocked(&agent.name, finish_rx).await
+            self.listen_while_unlocked(
+                &agent.name,
+                Arc::clone(&finish_slot),
+                Arc::clone(&finished_by_button),
+            )
+            .await
         };
         tokio::pin!(listen);
         let heard = loop {
@@ -755,9 +780,15 @@ impl KernelRuntimeState {
                     }
                     let source = talk_stops.borrow_and_update().1;
                     match source {
-                        TalkStopSource::Button if !finished_by_button => {
-                            finished_by_button = true;
-                            if let Some(tx) = finish_tx.take() {
+                        TalkStopSource::Button
+                            if !finished_by_button
+                                .swap(true, std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            if let Some(tx) = finish_slot
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .take()
+                            {
                                 let _ = tx.send(());
                             }
                         }
@@ -774,8 +805,17 @@ impl KernelRuntimeState {
                         }
                     }
                 }
-                heard = &mut listen => {
-                    let reason = if finished_by_button {
+                mut heard = &mut listen => {
+                    let by_button = finished_by_button.load(std::sync::atomic::Ordering::SeqCst);
+                    if by_button
+                        && heard.state == LockTalkState::NoMicrophone
+                        && device
+                            .talk()
+                            .is_some_and(|shown| shown.state == LockTalkState::Listening)
+                    {
+                        heard.state = LockTalkState::NothingHeard;
+                    }
+                    let reason = if by_button {
                         "button"
                     } else {
                         listening_result_reason(heard.state)
@@ -831,10 +871,14 @@ impl KernelRuntimeState {
     async fn listen_while_unlocked(
         &self,
         agent: &str,
-        finish_rx: tokio::sync::oneshot::Receiver<()>,
+        finish_slot: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        finished_by_button: Arc<std::sync::atomic::AtomicBool>,
     ) -> LockTalk {
-        use crate::voice::press_to_talk::{listen, record};
+        use crate::voice::press_to_talk::{listen_with_retry, record};
         let device = self.device_services();
+        // Clear any earlier press notice so a new double press starts afresh and only shows
+        // Listening once audio arrives.
+        device.show_talk(None);
         let named = |talk| LockTalk {
             agent: agent.to_owned(),
             ..talk
@@ -843,10 +887,7 @@ impl KernelRuntimeState {
         if !dictation.model_ready() {
             return named(LockTalk::new(LockTalkState::NoSpeechModel));
         }
-        let Some(Ok(recorder)) = device
-            .sound_tool("pw-record")
-            .map(|(recorder, runtime_dir)| record(&recorder, &runtime_dir))
-        else {
+        let Some((recorder_tool, runtime_dir)) = device.sound_tool("pw-record") else {
             return named(LockTalk::new(LockTalkState::NoMicrophone));
         };
         let transcriber: Arc<dyn crate::calls::CallTranscriber> =
@@ -862,8 +903,21 @@ impl KernelRuntimeState {
             }
         };
         named(
-            listen(
-                FinishableAudio::new(recorder, finish_rx),
+            listen_with_retry(
+                || {
+                    let recorder = record(&recorder_tool, &runtime_dir)?;
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let mut slot = finish_slot
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if finished_by_button.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = tx.send(());
+                    } else {
+                        *slot = Some(tx);
+                    }
+                    drop(slot);
+                    Ok(FinishableAudio::new(recorder, rx))
+                },
                 transcriber,
                 None,
                 show,
@@ -955,27 +1009,60 @@ impl KernelRuntimeState {
         &self,
         agent: &str,
         voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
-        finish_rx: tokio::sync::oneshot::Receiver<()>,
+        finish_slot: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        finished_by_button: Arc<std::sync::atomic::AtomicBool>,
     ) -> LockTalk {
-        use crate::voice::press_to_talk::record;
+        use crate::voice::press_to_talk::{listen_with_retry_and_owner_filter, record};
         let device = self.device_services();
+        // Clear any earlier press notice so a new double press starts afresh and only shows
+        // Listening once audio arrives.
+        device.show_talk(None);
         let named = |talk| LockTalk {
             agent: agent.to_owned(),
             ..talk
         };
-        let Some(Ok(recorder)) = device
-            .sound_tool("pw-record")
-            .map(|(recorder, runtime_dir)| record(&recorder, &runtime_dir))
-        else {
+        let dictation = self.dictation_service();
+        if !dictation.model_ready() {
+            return named(LockTalk::new(LockTalkState::NoSpeechModel));
+        }
+        let Some((recorder_tool, runtime_dir)) = device.sound_tool("pw-record") else {
             return named(LockTalk::new(LockTalkState::NoMicrophone));
         };
-        self.listen_on_lock_screen_from(
-            agent,
-            FinishableAudio::new(recorder, finish_rx),
-            voice,
-            None,
+        let owner = self.kernel_owner_user_id();
+        let owner_filter = self
+            .owned
+            .calls
+            .owner_voice()
+            .and_then(|ov| ov.check_for_dictation_filter(&owner));
+        let transcriber: Arc<dyn crate::calls::CallTranscriber> = Arc::new(
+            crate::calls::LocalCallTranscriber::for_phone_call(dictation, &owner),
+        );
+        let locked = self.device_services_arc();
+        self.load_speech(voice.clone(), move || locked.is_locked());
+        let show = |talk| device.show_talk(Some(named(talk)));
+        named(
+            listen_with_retry_and_owner_filter(
+                || {
+                    let recorder = record(&recorder_tool, &runtime_dir)?;
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let mut slot = finish_slot
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if finished_by_button.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = tx.send(());
+                    } else {
+                        *slot = Some(tx);
+                    }
+                    drop(slot);
+                    Ok(FinishableAudio::new(recorder, rx))
+                },
+                transcriber,
+                voice,
+                owner_filter,
+                show,
+            )
+            .await,
         )
-        .await
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
