@@ -616,3 +616,44 @@ test("row 2530: Talk startUplink hot-swaps from opaque Linux default Chrome AUDI
   uplink.stop()
   assert.equal(concreteStopped, 1)
 })
+
+test("row 1825: Talk and remote call audio uplink explain the https requirement on an insecure page and offer the https address when known", async t => {
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  const prevSecure = Object.getOwnPropertyDescriptor(globalThis, "isSecureContext")
+  const prevLocation = Object.getOwnPropertyDescriptor(globalThis, "location")
+  t.after(() => {
+    if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator)
+    else Reflect.deleteProperty(globalThis, "navigator")
+    if (prevSecure) Object.defineProperty(globalThis, "isSecureContext", prevSecure)
+    else Reflect.deleteProperty(globalThis, "isSecureContext")
+    if (prevLocation) Object.defineProperty(globalThis, "location", prevLocation)
+    else Reflect.deleteProperty(globalThis, "location")
+  })
+
+  Object.defineProperty(globalThis, "navigator", { value: { mediaDevices: undefined }, configurable: true })
+  Object.defineProperty(globalThis, "isSecureContext", { value: false, configurable: true })
+
+  Object.defineProperty(globalThis, "location", {
+    value: { protocol: "http:", hostname: "192.168.1.20", port: "43118", pathname: "/terminal" },
+    configurable: true,
+  })
+  await assert.rejects(
+    createBrowserLiveAudioDriver().startUplink(() => {}),
+    { message: "The microphone needs an https address. Open this page at its https address and try again." },
+  )
+
+  Object.defineProperty(globalThis, "location", {
+    value: { protocol: "http:", hostname: "staging.chariox.com", port: "", pathname: "/terminal" },
+    configurable: true,
+  })
+  await assert.rejects(
+    createBrowserLiveAudioDriver().startUplink(() => {}),
+    { message: "The microphone needs an https address. Open https://staging.chariox.com/terminal and try again." },
+  )
+
+  Object.defineProperty(globalThis, "isSecureContext", { value: true, configurable: true })
+  await assert.rejects(
+    createBrowserLiveAudioDriver().startUplink(() => {}),
+    { message: "This browser does not expose a microphone." },
+  )
+})

@@ -1381,3 +1381,36 @@ test("prompt history during microphone startup keeps recording and appends speec
   await shell.click(mic)
   assert.equal(field.value, "previous prompt keep this recording")
 })
+
+test("row 1825: dictation explains the https requirement on an insecure page and offers the https address when known", async t => {
+  const logged = captureUiErrors(t)
+  const prevSecure = Object.getOwnPropertyDescriptor(globalThis, "isSecureContext")
+  const prevLocation = Object.getOwnPropertyDescriptor(globalThis, "location")
+  t.after(() => {
+    if (prevSecure) Object.defineProperty(globalThis, "isSecureContext", prevSecure)
+    else Reflect.deleteProperty(globalThis, "isSecureContext")
+    if (prevLocation) Object.defineProperty(globalThis, "location", prevLocation)
+    else Reflect.deleteProperty(globalThis, "location")
+  })
+
+  Object.defineProperty(globalThis, "isSecureContext", { value: false, configurable: true })
+  Object.defineProperty(globalThis, "location", {
+    value: { protocol: "http:", hostname: "192.168.1.20", port: "43118", pathname: "/terminal" },
+    configurable: true,
+  })
+
+  const shell = await mount(t, { compact: false, dictation: undefined })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  await shell.click(mic)
+  assert.match(toast(shell), /The microphone needs an https address\. Open this page at its https address and try again\./)
+
+  Object.defineProperty(globalThis, "location", {
+    value: { protocol: "http:", hostname: "staging.chariox.com", port: "", pathname: "/terminal" },
+    configurable: true,
+  })
+  await shell.click(mic)
+  assert.match(toast(shell), /The microphone needs an https address\. Open https:\/\/staging\.chariox\.com\/terminal and try again\./)
+  assert.deepEqual(logged.scopes(), ["dictation", "dictation"])
+})

@@ -13,6 +13,7 @@ import {
 import { STREAMING_SAMPLE_RATE_HZ } from "@chariox/terminal-domain/dictation/streaming-dictation"
 import type { BrowserDictationEnvironment, BrowserDictationRecorder } from "./browser-dictation.js"
 import { captureMicrophoneFailure, createChromeFakeBeepDetector, defaultMicrophoneEnvironment, openRealMicrophoneSession, type ChromeFakeBeepDetector, type RealMicrophoneEnvironment } from "./browser-microphone.js"
+import { insecureMicrophoneMessage } from "./microphone-secure-context.js"
 
 const maxSeconds = DICTATION_MAX_DURATION_SECONDS
 const maxPcmBytes = DICTATION_MAX_AUDIO_BYTES
@@ -164,7 +165,7 @@ export async function startBrowserLivePcmCapture(
   events?: DictationRecorderEvents,
 ): Promise<LivePcmCapture> {
   if (!env.getUserMedia || !env.AudioContext) {
-    throw new Error("Live microphone audio capture is unavailable in this browser.")
+    throw new Error((!env.getUserMedia ? insecureMicrophoneMessage() : null) ?? "Live microphone audio capture is unavailable in this browser.")
   }
   const session = await openRealMicrophoneSession(
     { channelCount: 1, echoCancellation: true, noiseSuppression: true },

@@ -84,3 +84,47 @@ test("a machine that cannot check a voice shows nothing about it", async t => {
   const { section } = await openVoice(t, undefined)
   assert.equal(section(), null)
 })
+
+test("row 1825: Recognize my voice explains the https requirement on an insecure LAN page without fabricating a link", async t => {
+  const prevSecure = Object.getOwnPropertyDescriptor(globalThis, "isSecureContext")
+  t.after(() => {
+    if (prevSecure) Object.defineProperty(globalThis, "isSecureContext", prevSecure)
+    else Reflect.deleteProperty(globalThis, "isSecureContext")
+  })
+  Object.defineProperty(globalThis, "isSecureContext", { value: false, configurable: true })
+  const shell = await mount(t, { url: "http://192.168.1.20:43118/terminal", dictation: undefined })
+  shell.kernel.ownerVoice = { recorded_at_ms: null }
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await settle()
+  await shell.click("[data-dock-item='settings']")
+  await shell.click("[data-settings-section='dictation']")
+  await settle()
+  const section = shell.doc.querySelector("[data-owner-voice]")!
+  assert.equal(
+    section.querySelector("[role='status']")!.textContent,
+    "The microphone needs an https address. Open this page at its https address and try again.",
+  )
+  assert.equal(section.querySelector<HTMLButtonElement>("[data-action='record-owner-voice']")!.disabled, true)
+})
+
+test("row 1825: Recognize my voice offers the https address on an insecure named domain", async t => {
+  const prevSecure = Object.getOwnPropertyDescriptor(globalThis, "isSecureContext")
+  t.after(() => {
+    if (prevSecure) Object.defineProperty(globalThis, "isSecureContext", prevSecure)
+    else Reflect.deleteProperty(globalThis, "isSecureContext")
+  })
+  Object.defineProperty(globalThis, "isSecureContext", { value: false, configurable: true })
+  const shell = await mount(t, { url: "http://staging.chariox.com/terminal", dictation: undefined })
+  shell.kernel.ownerVoice = { recorded_at_ms: null }
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await settle()
+  await shell.click("[data-dock-item='settings']")
+  await shell.click("[data-settings-section='dictation']")
+  await settle()
+  const section = shell.doc.querySelector("[data-owner-voice]")!
+  assert.equal(
+    section.querySelector("[role='status']")!.textContent,
+    "The microphone needs an https address. Open https://staging.chariox.com/terminal and try again.",
+  )
+  assert.equal(section.querySelector<HTMLButtonElement>("[data-action='record-owner-voice']")!.disabled, true)
+})

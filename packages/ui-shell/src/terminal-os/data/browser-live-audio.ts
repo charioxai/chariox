@@ -7,6 +7,7 @@
 import { reportUiError } from "../ui-error.js"
 import { dictationMessage, DictationRecorderError } from "@chariox/terminal-domain"
 import { createChromeFakeBeepDetector, openRealMicrophoneSession, type ChromeFakeBeepDetector } from "@chariox/ui-web-platform/browser-microphone"
+import { insecureMicrophoneMessage } from "@chariox/ui-web-platform/microphone-secure-context"
 import { UplinkVoiceLeveler } from "./uplink-voice-leveler.js"
 
 export interface LiveVoicePageTelemetry {
@@ -187,7 +188,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
     async startUplink(onChunk) {
       const mediaDevices = globalThis.navigator?.mediaDevices
       if (!mediaDevices?.getUserMedia) {
-        throw new Error("This browser does not expose a microphone.")
+        throw new Error(insecureMicrophoneMessage() ?? "This browser does not expose a microphone.")
       }
       let session: Awaited<ReturnType<typeof openRealMicrophoneSession>>
       try {

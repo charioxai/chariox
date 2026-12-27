@@ -4,6 +4,7 @@
 import { memo, useEffect, useRef, useState } from "react"
 import { DictationRecorderError, dictationMessage, type DictationRecorder, type DictationRecording, type OutlineKernel } from "@chariox/terminal-domain"
 import { VoiceServiceError, type KernelVoice, type VoiceStatus } from "@chariox/terminal-domain/voice"
+import { insecureMicrophoneMessage } from "@chariox/ui-web-platform/microphone-secure-context"
 
 import { Icon } from "./icon.js"
 import { reportUiError } from "./ui-error.js"
@@ -92,7 +93,7 @@ export const OwnerVoiceSettings = memo(function OwnerVoiceSettings({ voice, micr
     ?? (phase === "starting" ? "Turning on the microphone…"
       : phase === "recording" ? left > 0 ? `Read something aloud or just talk. ${left} seconds to go.` : "That is enough. Save it now."
         : phase === "saving" ? "Saving…"
-          : !microphone ? "This device has no microphone Chariox can use."
+          : !microphone ? (insecureMicrophoneMessage() ?? "This device has no microphone Chariox can use.")
             : recordedAtMs === null ? "Off" : `On since ${new Date(recordedAtMs).toLocaleDateString()}`)
   // Every state speaks in the same place and has the same rows, so nothing on the page moves.
   return <div data-owner-voice style={{ display: "grid", gap: "var(--density-gap)" }}>

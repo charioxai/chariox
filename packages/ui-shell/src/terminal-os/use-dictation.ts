@@ -9,6 +9,7 @@ import type {
   LiveDictationRecording,
   Navigator,
 } from "@chariox/terminal-domain"
+import { insecureMicrophoneMessage } from "@chariox/ui-web-platform/microphone-secure-context"
 import { useScreenLocked } from "./screen-lock-context.js"
 
 export interface DictationFinishResult {
@@ -213,7 +214,11 @@ export function useDictation(
     const effectiveKernelId = options.kernelId ?? callbacks.current.captureKernelId
     if (!options.recorder || (handoff && (!options.recorder.beginLive || !effectiveKernelId))) {
       abortHandoff(handoff)
-      if (!handoff) reportNotice("unsupported")
+      if (!handoff) {
+        const insecure = insecureMicrophoneMessage()
+        if (insecure) callbacks.current.notify(insecure)
+        else reportNotice("unsupported")
+      }
       return
     }
     let resolveDone!: (result: DictationFinishResult) => void
