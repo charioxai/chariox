@@ -447,6 +447,17 @@ pointer-events: none;
 .terminal-os .ap .ap-table.ap-stacked { table-layout: fixed; }
 .terminal-os .ap .ap-step-row { width: 100%; color: var(--muted); text-align: left; }
 .terminal-os .ap .ap-step.live > .ap-step-row { color: var(--ink); }
+@media (max-width: 700px) {
+.terminal-os .ap-btn { justify-content: center; height: auto; min-height: var(--touch-target); min-width: var(--touch-target); }
+.terminal-os .ap-jump { width: var(--touch-target); height: var(--touch-target); margin-top: calc(-1 * var(--touch-target)); }
+.terminal-os .ap-jump:not(.ap-jump-up).shown ~ .ap-jump-up.shown { transform: translateY(calc(-1 * var(--touch-target) - var(--density-gap))); }
+.terminal-os .ap-code-head .work-icon-action, .terminal-os .ap-wait-pinned .ap-wait-stop { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+.terminal-os .ap-wait-stop-spacer { width: var(--touch-target); height: var(--touch-target); }
+.terminal-os .ap-code-more { display: flex; align-items: center; min-height: var(--touch-target); }
+.terminal-os button.ap-step-row { min-height: var(--touch-target); }
+.terminal-os button.ap-wait-what { display: inline-flex; align-items: center; min-height: var(--touch-target); }
+.terminal-os .ap-preview-actions :is(button.button-secondary.button-compact.button-compact, button.window-action, button) { height: auto; min-height: var(--touch-target); min-width: var(--touch-target); }
+}
 @media (prefers-reduced-motion: reduce) { .ap-jump, .ap-nav { transition: none; } .ap-skeleton, .agent-work-item.ap-enter, .agent-work-item.ap-leave, .pane-work-status.ap-enter, .pane-work-status.ap-leave { animation: none; } }
 .terminal-os .ap-figure { display: block; min-width: 0; }
 .terminal-os .ap-thumbnail { display: block; width: fit-content; max-width: 100%; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; color: var(--muted); font: inherit; cursor: var(--cursor-pointer); }
