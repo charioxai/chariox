@@ -33,7 +33,7 @@ export function noticeOriginFindings(file, text) {
       }
       const argument = node.arguments[1]
       const actionOrigin = argument && (
-        argument.getText(source) === '"user-action"'
+        (ts.isStringLiteralLike(argument) && argument.text === 'user-action')
         || (ts.isObjectLiteralExpression(argument) && argument.properties.some(
           property => ts.isPropertyAssignment(property)
             && property.name.getText(source) === 'origin'

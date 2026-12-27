@@ -30,5 +30,10 @@ test('ui-notice-origins flags direct Toast import/render outside shell-toasts an
     const bgNotice = r.run('ui-notice-origins')
     assert.equal(bgNotice.status, 1)
     assert.match(bgNotice.text, /background work cannot raise a user-action notice/)
+
+    r.write('packages/ui-shell/src/terminal-os/rogue.tsx', "useEffect(() => { notify('Oops', 'user-action') }, [])\n")
+    const bgNoticeSingle = r.run('ui-notice-origins')
+    assert.equal(bgNoticeSingle.status, 1)
+    assert.match(bgNoticeSingle.text, /background work cannot raise a user-action notice/)
   } finally { r.dispose() }
 })
