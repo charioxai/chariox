@@ -143,3 +143,18 @@ test('nothing has the focus (null) is an answer: the cursor leaves the field at 
     assert.equal(active(), 'none')
   })
 })
+
+test('a packet that names the chosen field before the answer comes is still taken, and nothing travels twice', async () => {
+  await bench(true, async ({ kernel, renderer, el, active, type, packet }) => {
+    const taken: unknown[] = [], steps: string[] = [], take = renderer.takeFocus.bind(renderer)
+    renderer.takeFocus = (id: string | null) => { taken.push(id); take(id) }
+    kernel.react = step => { steps.push(step.kind) }
+    el('n3').focus(); await wait(20)
+    await renderer.apply(packet(6, 'n3')); await wait(100)
+    assert.deepEqual(taken, ['n3'])
+    assert.equal(active(), 'n3')
+    type('x'); await wait(200)
+    assert.equal(kernel.text.n3, 'annax')
+    assert.equal(steps[0], 'focus')
+  })
+})

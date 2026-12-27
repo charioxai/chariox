@@ -1660,7 +1660,9 @@ export class BrowserMirror2Renderer {
         this.focusWithheld = actual
         return
       }
-      this.focusWithheld = undefined // an older packet's focus: the kernel just confirmed the viewer's
+      // An older packet's focus: the kernel just confirmed the viewer's. A packet that already names this field is taken as
+      // before, with its focus ring and caret; without it the caret would travel once more before the next text.
+      if (this.focusWithheld !== actual) this.focusWithheld = undefined
     } else if (this.kernelFocus !== before) return // a packet since the input was sent already moved the kernel's focus: nothing to hold
     if (id && id !== this.kernelFocus && this.records.get(id)?.kind === 'element') {
       this.clearFocusHold()
