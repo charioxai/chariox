@@ -9,9 +9,15 @@ use std::time::{Duration, Instant};
 
 pub type AppCursor = (String, String);
 #[derive(Clone)]
-pub struct AppEventPump(Arc<Mutex<State>>, Arc<tokio::sync::Notify>);
+pub struct AppEventPump(Arc<Inner>);
+struct Inner {
+    state: Mutex<State>,
+    wake: tokio::sync::Notify,
+    idle: tokio::sync::Notify,
+}
 struct State {
     in_flight: bool,
+    stopped: bool,
     gate_due: Option<Instant>,
     wake: bool,
     /// The last pass left work behind (more receipts, sessions or cleanup).
@@ -27,7 +33,7 @@ struct State {
 /// A session whose queued work stays refused is logged once a minute.
 const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
 pub struct AppEventPass {
-    state: Arc<Mutex<State>>,
+    inner: Arc<Inner>,
     delivery: Option<AppCursor>,
     maintenance: Option<AppCursor>,
     dispatch: Option<String>,
@@ -41,9 +47,10 @@ impl Default for AppEventPump {
 
 impl AppEventPump {
     pub fn new() -> Self {
-        Self(
-            Arc::new(Mutex::new(State {
+        Self(Arc::new(Inner {
+            state: Mutex::new(State {
                 in_flight: false,
+                stopped: false,
                 gate_due: None,
                 wake: true,
                 more: false,
@@ -52,29 +59,65 @@ impl AppEventPump {
                 maintenance: None,
                 dispatch: None,
                 refusal_logged: HashMap::new(),
-            })),
-            Arc::new(tokio::sync::Notify::new()),
-        )
+            }),
+            wake: tokio::sync::Notify::new(),
+            idle: tokio::sync::Notify::new(),
+        }))
     }
     pub fn set_gate_due(&self, due: Option<Instant>) {
         self.0
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .gate_due = due;
     }
     pub fn wake(&self) {
-        self.0
+        let mut state = self
+            .0
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .wake = true;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stopped {
+            return;
+        }
+        state.wake = true;
+        drop(state);
         // The transport pump may be asleep for its whole idle tick: a card change
         // otherwise waits up to five seconds to leave this kernel. A wake while it
         // is awake stays stored for its next wait.
-        self.1.notify_one();
+        self.0.wake.notify_one();
     }
     /// Resolves on the next wake, or at once for a wake no one waited for yet.
     pub async fn woken(&self) {
-        self.1.notified().await;
+        self.0.wake.notified().await;
+    }
+    /// Prevents any new pass from starting.
+    pub fn stop(&self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.stopped = true;
+        state.wake = false;
+    }
+    /// Resolves once no pass is in flight (and its caller has dropped its `AppEventPass`).
+    pub async fn wait_idle(&self) {
+        loop {
+            let idle = self.0.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if !self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .in_flight
+            {
+                return;
+            }
+            idle.await;
+        }
     }
     /// When the next pass should run: only while a wake or backlog waits, and
     /// never before the one-second floor. A pass runs on its own task, so while
@@ -82,8 +125,12 @@ impl AppEventPump {
     pub fn next_due(&self) -> Option<Instant> {
         let state = self
             .0
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stopped {
+            return None;
+        }
         let active = (state.in_flight || state.wake || state.more).then_some(state.next);
         match (active, state.gate_due) {
             (Some(a), Some(b)) => Some(a.min(b.max(state.next))),
@@ -96,15 +143,16 @@ impl AppEventPump {
     fn try_begin_at(&self, now: Instant) -> Option<AppEventPass> {
         let mut state = self
             .0
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.in_flight || now < state.next {
+        if state.stopped || state.in_flight || now < state.next {
             return None;
         }
         state.in_flight = true;
         state.wake = false;
         Some(AppEventPass {
-            state: self.0.clone(),
+            inner: self.0.clone(),
             delivery: state.delivery.clone(),
             maintenance: state.maintenance.clone(),
             dispatch: state.dispatch.clone(),
@@ -117,7 +165,7 @@ impl AppEventPass {
     /// log, `None` when it was logged less than a minute ago.
     pub fn refusal_log_due(&self, session_id: &str) -> Option<u64> {
         let now = Instant::now();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         match state.refusal_logged.get_mut(session_id) {
             Some((logged, silent)) if now.duration_since(*logged) < REFUSAL_LOG_INTERVAL => {
                 *silent += 1;
@@ -145,14 +193,18 @@ impl AppEventPass {
     pub fn dispatch_after(&self) -> Option<&str> {
         self.dispatch.as_deref()
     }
-    pub fn finish(
-        mut self,
+    /// Records the pass's cursors and backlog while keeping `in_flight` held
+    /// until `AppEventPass::drop`, so callers can drop runtime/store handles
+    /// before waking `wait_idle()`.
+    pub fn record_outcome(
+        &mut self,
         delivery: Option<AppCursor>,
         maintenance: Option<AppCursor>,
         dispatch: Option<String>,
         more: bool,
     ) {
         let mut state = self
+            .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -163,20 +215,31 @@ impl AppEventPass {
         // Backlog and wakes cannot bypass the monotonic interval. In particular,
         // an unsubmitted Ready run blocked on a workspace must not busy-loop.
         state.next = Instant::now() + Duration::from_secs(1);
-        state.in_flight = false;
         self.finished = true;
+    }
+    pub fn finish(
+        mut self,
+        delivery: Option<AppCursor>,
+        maintenance: Option<AppCursor>,
+        dispatch: Option<String>,
+        more: bool,
+    ) {
+        self.record_outcome(delivery, maintenance, dispatch, more);
     }
 }
 impl Drop for AppEventPass {
     fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.finished {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.in_flight = false;
             state.next = Instant::now() + Duration::from_secs(1);
         }
+        state.in_flight = false;
+        drop(state);
+        self.inner.idle.notify_waiters();
     }
 }
 #[cfg(test)]
@@ -247,5 +310,33 @@ mod tests {
         pump.wake();
         pass.finish(None, None, None, false);
         assert!(pump.next_due().is_some());
+    }
+
+    #[tokio::test]
+    async fn stop_and_wait_holds_until_recorded_pass_drops() {
+        let pump = AppEventPump::new();
+        let mut pass = pump.try_begin().unwrap();
+        pump.stop();
+        assert!(pump.try_begin().is_none());
+        assert!(pump.next_due().is_none());
+
+        let wait_pump = pump.clone();
+        let wait_task = tokio::spawn(async move {
+            wait_pump.wait_idle().await;
+        });
+
+        // record_outcome persists cursors without releasing in_flight early.
+        pass.record_outcome(Some(("owner".into(), "app".into())), None, None, true);
+        tokio::task::yield_now().await;
+        assert!(!wait_task.is_finished());
+
+        drop(pass);
+        tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("wait_idle must resolve when AppEventPass drops")
+            .unwrap();
+        assert!(pump
+            .try_begin_at(Instant::now() + Duration::from_secs(5))
+            .is_none());
     }
 }
