@@ -107,7 +107,9 @@ pub fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     })?;
     transaction.commit()?;
     if changed > 0 {
-        super::empty_write_ahead_log(connection);
+        // Startup can continue if a reader delays this checkpoint. The helper
+        // logs the failure. Explicit deletion still reports it to the caller.
+        let _ = super::empty_write_ahead_log(connection);
     }
     Ok(())
 }
