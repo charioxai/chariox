@@ -561,8 +561,10 @@ test('navigating past one year loads remote events on demand and survives Sync',
   await page.locator('.mini', { hasText: 'July' }).click();
   await page.locator('#grid.month').waitFor();
   await page.getByText('Summer 2031 Summit', { exact: false }).first().waitFor();
-  // Click July 15 and create another event on the secondary calendar, then Sync
-  await page.locator('.date:not(.outside)', { hasText: 'Summer 2031 Summit' }).click();
+  // Click July 15 to select in Month view, then again to drill into Day view, and create another event on the secondary calendar
+  const july15 = page.locator('.date:not(.outside)', { hasText: 'Summer 2031 Summit' });
+  await july15.click();
+  await page.locator('.date[aria-pressed="true"]', { hasText: 'Summer 2031 Summit' }).click();
   await page.locator('#grid.day').waitFor();
   await page.click('#add');
   await page.selectOption('#calendar', secCal.id);
@@ -935,6 +937,7 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
 
   // Second occurrence of Weekly Checkin (Jan 9) hides Edit and shows series guidance
   await page.locator('.date:not(.outside)', { hasText: /^9/ }).click();
+  await page.locator('.date[aria-pressed="true"]', { hasText: /^9/ }).click();
   await page.locator('#grid.day').waitFor();
   await page.locator('#grid .event', { hasText: 'Weekly Checkin' }).click();
   await page.locator('#detail').waitFor({ state: 'visible' });
@@ -947,6 +950,7 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   await page.click('#back');
   await page.locator('#grid.month').waitFor();
   await page.getByRole('button', { name: 'Thursday, Jan 3', exact: true }).click();
+  await page.locator('.date[aria-pressed="true"][aria-label="Thursday, Jan 3"]').click();
   await page.locator('#grid.day').waitFor();
   await page.locator('#grid .event', { hasText: 'Remote Recurring' }).click();
   await page.locator('#detail').waitFor({ state: 'visible' });

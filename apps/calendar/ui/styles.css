@@ -289,6 +289,15 @@ h1 {
   border-radius: var(--chariox-button-curve);
   text-align: left;
 }
+.date .more {
+  width: 100%;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--chariox-muted);
+  text-align: left;
+  white-space: nowrap;
+}
 aside {
   border-left: 1px solid var(--chariox-line);
   overflow: auto;

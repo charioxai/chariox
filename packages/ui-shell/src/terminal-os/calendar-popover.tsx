@@ -102,7 +102,7 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
       monthTitle: monthYearFormat.format(first),
       monthCells: Array.from({ length: days }, (_, i) => {
         const day = midnight(first, i)
-        return { index: i, day, time: day.getTime(), label: fullDateFormat.format(day), column: i === 0 ? firstColumn : undefined }
+        return { index: i, day, time: day.getTime(), nextTime: midnight(first, i + 1).getTime(), label: fullDateFormat.format(day), column: i === 0 ? firstColumn : undefined }
       }),
     }
   }, [year, month])
@@ -117,6 +117,18 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
     )
     return () => { active = false }
   }, [startMs, endMs, loadEvents, retry])
+  const eventDays = useMemo(() => {
+    const daysWithEvents = new Set<number>()
+    if (result?.start !== startMs || !result.events?.length) return daysWithEvents
+    for (const event of result.events) {
+      const start = localTime(event.startMs, event.allDay)
+      const end = localTime(event.endMs, event.allDay)
+      for (const cell of monthCells) {
+        if (end > cell.time && start < cell.nextTime) daysWithEvents.add(cell.time)
+      }
+    }
+    return daysWithEvents
+  }, [result, startMs, monthCells])
 
   const host = anchor?.closest(".shell") ?? anchor?.closest(".terminal-os")?.querySelector(".shell") ?? anchor?.parentElement
   useFastTouchTap(panel, compact && Boolean(host), "button:not(:disabled)", ".session-flyout-panel")
@@ -166,11 +178,16 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
           {monthCells.map(cell => {
             const selected = date.getDate() === cell.index + 1
             const current = cell.time === todayMs
+            const hasEvents = eventDays.has(cell.time)
             return <button type="button" key={cell.index} aria-current={current ? "date" : undefined} aria-pressed={selected}
+              data-has-events={hasEvents ? "true" : undefined}
               aria-label={cell.label}
               className={selected ? "nav-row nav-row-primary active" : "nav-row nav-row-primary"}
-              style={{ justifyContent: "center", gridColumn: cell.column }}
-              onClick={() => setPicked(cell.day)}>{current ? <strong>{cell.index + 1}</strong> : cell.index + 1}</button>
+              style={{ flexDirection: "column", justifyContent: "center", alignItems: "center", gap: "calc(var(--px) * 2)", gridColumn: cell.column }}
+              onClick={() => setPicked(cell.day)}>
+              {current ? <strong>{cell.index + 1}</strong> : cell.index + 1}
+              {hasEvents && <span className="calendar-day-dot" aria-hidden="true" style={{ width: "calc(var(--px) * 4)", height: "calc(var(--px) * 4)", borderRadius: "50%", background: selected ? "currentColor" : "var(--accent)" }} />}
+            </button>
           })}
         </div>
         <div className="room-settings-section" aria-live="polite">

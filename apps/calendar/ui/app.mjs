@@ -129,25 +129,28 @@ function yearGrid() {
     grid.append(button);
   }
 }
-function dateButton(d) {
+function dateButton(d, nextMode = 'day') {
   const button = element('button', '', 'date');
   button.append(element('b', d.getDate()));
   button.setAttribute('aria-label', dateLabel(d));
   button.setAttribute('aria-pressed', String(same(d, selected)));
   if (same(d, new Date())) button.setAttribute('aria-current', 'date');
-  button.onclick = () => openDate(d, 'day');
+  button.onclick = () => openDate(d, nextMode);
   return button;
 }
 function monthGrid(days, events) {
   for (const d of days.slice(0, 7)) grid.append(element('div', format(d, { weekday: 'short' }), 'weekday'));
   for (const d of days) {
-    const button = dateButton(d);
+    // First tap selects a day in Month view to update the split agenda (iOS Calendar); tapping the selected day drills into Day view.
+    const button = dateButton(d, same(d, selected) ? 'day' : 'month');
     button.classList.toggle('outside', d.getMonth() !== selected.getMonth());
-    for (const entry of onDay(d, events).slice(0, 2)) {
+    const items = onDay(d, events);
+    for (const entry of items.slice(0, 2)) {
       const chip = element('span', entry.title);
       chip.style.setProperty('--cal-color', calendarColor(entry.calendarId));
       button.append(chip);
     }
+    if (items.length > 2) button.append(element('small', '+' + (items.length - 2) + ' more', 'more'));
     grid.append(button);
   }
 }
