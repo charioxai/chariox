@@ -1,4 +1,5 @@
 mod legacy_import;
+mod v012_rollback;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};

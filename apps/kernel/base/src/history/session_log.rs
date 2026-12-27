@@ -48,6 +48,17 @@ pub enum SessionHistoryNoticeReason {
     PromptUnconfirmed,
 }
 
+impl SessionHistoryNoticeReason {
+    /// Whether v0.1.2 can read this value from a Room's history file. It refuses the whole file
+    /// at a value it does not know, so a newer one is stored in `later_notice_reason` instead.
+    fn readable_by_v012(self) -> bool {
+        match self {
+            Self::AgentDeadlineReached => true,
+            Self::SteerUnconfirmed | Self::PromptUnconfirmed => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHistoryEntry {
     pub session_id: String,
@@ -726,6 +737,45 @@ pub struct SessionHistoryStore {
     indexed_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
+/// One line of a Room's history file, readable by v0.1.2 as well: an unknown field is ignored
+/// there, an unknown value is not.
+fn encode_history_line(entry: &SessionHistoryEntry) -> serde_json::Result<String> {
+    #[derive(Serialize)]
+    struct Line<'a> {
+        #[serde(flatten)]
+        entry: &'a SessionHistoryEntry,
+        later_notice_reason: SessionHistoryNoticeReason,
+    }
+    match entry.notice_reason {
+        Some(reason) if !reason.readable_by_v012() => {
+            let mut entry = entry.clone();
+            entry.notice_reason = None;
+            serde_json::to_string(&Line {
+                entry: &entry,
+                later_notice_reason: reason,
+            })
+        }
+        _ => serde_json::to_string(entry),
+    }
+}
+
+/// Reads a line of this or an earlier version. A later reason this kernel does not know is left
+/// out; the notice keeps its text.
+fn decode_history_line(line: &str) -> serde_json::Result<SessionHistoryEntry> {
+    #[derive(Deserialize)]
+    struct Later {
+        #[serde(default)]
+        later_notice_reason: Option<serde_json::Value>,
+    }
+    let mut entry = serde_json::from_str::<SessionHistoryEntry>(line)?;
+    if entry.notice_reason.is_none() && line.contains("\"later_notice_reason\"") {
+        entry.notice_reason = serde_json::from_str::<Later>(line)?
+            .later_notice_reason
+            .and_then(|reason| serde_json::from_value(reason).ok());
+    }
+    Ok(entry)
+}
+
 impl SessionHistoryStore {
     pub fn new(root: PathBuf) -> Result<Self, DaemonError> {
         Self::new_with_read_delay(root, 0)
@@ -773,13 +823,12 @@ impl SessionHistoryStore {
             if line.trim().is_empty() {
                 continue;
             }
-            let entry = serde_json::from_str::<SessionHistoryEntry>(&line).map_err(|error| {
-                DaemonError::SessionHistoryFailed {
+            let entry =
+                decode_history_line(&line).map_err(|error| DaemonError::SessionHistoryFailed {
                     session_id: Some(session.id().to_string()),
                     operation: "decode session history",
                     message: error.to_string(),
-                }
-            })?;
+                })?;
             if let Some(merge_key) = entry.merge_key.clone() {
                 merge_keys.insert(merge_key.clone());
                 if let Some(position) = merge_key_positions.get(&merge_key).copied() {
@@ -854,13 +903,12 @@ impl SessionHistoryStore {
                 message: error.to_string(),
             })?;
         for entry in entries {
-            let encoded = serde_json::to_string(entry).map_err(|error| {
-                DaemonError::SessionHistoryFailed {
+            let encoded =
+                encode_history_line(entry).map_err(|error| DaemonError::SessionHistoryFailed {
                     session_id: Some(session.id().to_string()),
                     operation: "encode session history",
                     message: error.to_string(),
-                }
-            })?;
+                })?;
             file.write_all(encoded.as_bytes())
                 .and_then(|_| file.write_all(b"\n"))
                 .map_err(|error| DaemonError::SessionHistoryFailed {
@@ -966,7 +1014,7 @@ impl SessionHistoryStore {
                 operation: "read legacy session history merge-key index",
                 message: error.to_string(),
             })?;
-            if let Some(merge_key) = serde_json::from_str::<SessionHistoryEntry>(&line)
+            if let Some(merge_key) = decode_history_line(&line)
                 .map_err(|error| DaemonError::SessionHistoryFailed {
                     session_id: Some(session.id().to_string()),
                     operation: "decode legacy session history merge-key index",
