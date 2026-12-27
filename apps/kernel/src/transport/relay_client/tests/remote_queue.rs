@@ -597,10 +597,9 @@ fn a_turn_is_read_to_its_end_after_its_worker_put_the_reader_away_for_an_update(
     });
 }
 
-/// Row 2087: when a queued message is promoted inline after the worker's lease went stale
-/// across an update, the earlier projection drain may have exited while the inline successor
-/// was still Dispatching. Acknowledging that inline successor must start a projection drain
-/// so its completion settles on home without waiting for another user prompt.
+/// Row 2087: the earlier projection drain can exit during promotion after
+/// the worker loses a lease. The successor's dispatch must start its own
+/// drain so completion settles on home without a further user prompt.
 #[test]
 fn inline_promoted_successor_after_stale_lease_starts_projection_drain_and_settles() {
     crate::test_support::isolated_env_test!();
@@ -705,7 +704,7 @@ fn inline_promoted_successor_after_stale_lease_starts_projection_drain_and_settl
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains_key(&drain_key),
-            "no projection drain may be active before acknowledge_inline_successor runs"
+            "no projection drain may be active before the worker acknowledges delivery"
         );
         drop(worker_guard);
 
@@ -714,16 +713,16 @@ fn inline_promoted_successor_after_stale_lease_starts_projection_drain_and_settl
             .expect("stale-lease recovery task should join")
             .expect("stale turn ends and promotes queued successor inline");
 
-        // The inline successor must now be delivered on a refreshed lease on the worker.
+        // Settlement starts ordinary dispatch. It returns before the worker
+        // acknowledges the new prompt and the new binding reaches home.
+        let promoted = fixture
+            .wait_for_delivered_prompt("QUEUED_INLINE_AFTER_UPDATE\n")
+            .await;
         let refreshed_binding = fixture.binding().await;
         assert_ne!(
             refreshed_binding.leased_agent_id, stale_binding.leased_agent_id,
             "stale lease must be replaced after worker restart"
         );
-        let promoted = fixture
-            .home_active_prompt()
-            .await
-            .expect("inline successor should be active");
         assert_eq!(promoted.prompt(), "QUEUED_INLINE_AFTER_UPDATE\n");
         assert_eq!(promoted.status(), PromptStatus::Running);
         assert_eq!(
@@ -733,7 +732,7 @@ fn inline_promoted_successor_after_stale_lease_starts_projection_drain_and_settl
         assert!(fixture.queued_prompt_texts().await.is_empty());
 
         // Complete the worker turn on the refreshed lease WITHOUT submitting any follow-up
-        // prompt on home: acknowledge_inline_successor must have armed the projection drain
+        // prompt on home: dispatch must have armed the projection drain
         // so home settles the turn cleanly.
         {
             let mut worker = fixture.app_worker.lock().await;
