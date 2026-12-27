@@ -858,28 +858,58 @@ impl CallAudioBridge for DspCallBridge {
 
     fn on_call_active(&self, call_id: &str) -> Result<(), DaemonError> {
         validate_call_id(call_id)?;
-        let mut active = self.lock();
-        let Some(current) = active.as_mut().filter(|current| current.call_id == call_id) else {
-            return Ok(());
+        let (reopen_needed, speaker) = {
+            let mut active = self.lock();
+            let Some(current) = active.as_mut().filter(|current| current.call_id == call_id) else {
+                return Ok(());
+            };
+            current.active = true;
+            let reopen_needed = std::mem::take(&mut current.speaker_changed_before_active);
+            (reopen_needed, current.route.speaker)
         };
-        current.active = true;
-        let reopen_needed = std::mem::take(&mut current.speaker_changed_before_active);
+        let mut reopen_err = None;
         if reopen_needed {
             let started = std::time::Instant::now();
-            self.reopen_voice()?;
-            crate::logging::info_with_fields(
-                "calls.audio",
-                "reopened voice path at pick-up after pre-active speaker change",
-                serde_json::json!({
-                    "modem_call_id": call_id,
-                    "speaker": current.route.speaker,
-                    "gap_ms": started.elapsed().as_millis() as u64,
-                }),
-            );
+            match self.reopen_voice() {
+                Ok(()) => {
+                    crate::logging::info_with_fields(
+                        "calls.audio",
+                        "reopened voice path at pick-up after pre-active speaker change",
+                        serde_json::json!({
+                            "modem_call_id": call_id,
+                            "speaker": speaker,
+                            "gap_ms": started.elapsed().as_millis() as u64,
+                        }),
+                    );
+                }
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "calls.audio",
+                        "voice path reopen at pick-up failed; continuing with in-call switch re-arm",
+                        serde_json::json!({
+                            "modem_call_id": call_id,
+                            "speaker": speaker,
+                            "gap_ms": started.elapsed().as_millis() as u64,
+                            "error": error.to_string(),
+                        }),
+                    );
+                    reopen_err = Some(error);
+                }
+            }
+        }
+        // Re-check call state after releasing `active` across `reopen_voice()`: if the person
+        // took over or ended the call while reopen was in flight, do not touch the mixer.
+        let still_kernel_voice = || {
+            self.lock().as_ref().and_then(|current| {
+                (current.call_id == call_id && current.audio_use == CallAudioUse::KernelVoice)
+                    .then_some(if current.route.muted { OFF } else { ON })
+            })
+        };
+        if still_kernel_voice().is_none() {
+            return Ok(());
         }
         self.rearm_in_call_switches(call_id)?;
-        if current.audio_use == CallAudioUse::KernelVoice {
-            let wanted = if current.route.muted { OFF } else { ON };
+        if let Some(wanted) = still_kernel_voice() {
             self.mixer.set(PLAYBACK_MIXER, wanted)?;
             if self.mixer.read()?.get(PLAYBACK_MIXER).map(String::as_str) != Some(wanted) {
                 crate::logging::warn_with_fields(
@@ -894,22 +924,43 @@ impl CallAudioBridge for DspCallBridge {
                 ));
             }
         }
+        if let Some(error) = reopen_err {
+            return Err(error);
+        }
         Ok(())
     }
 
     fn recover_silent_uplink(&self, call_id: &str) -> Result<bool, DaemonError> {
         validate_call_id(call_id)?;
-        let active = self.lock();
-        let Some(current) = active.as_ref().filter(|current| {
-            current.call_id == call_id
-                && current.audio_use == CallAudioUse::KernelVoice
-                && !current.route.muted
-        }) else {
-            return Ok(false);
+        let speaker = {
+            let active = self.lock();
+            let Some(current) = active.as_ref().filter(|current| {
+                current.call_id == call_id
+                    && current.audio_use == CallAudioUse::KernelVoice
+                    && !current.route.muted
+            }) else {
+                return Ok(false);
+            };
+            current.route.speaker
         };
         let started = std::time::Instant::now();
         self.reopen_voice()?;
+        // Re-check call state after releasing `active` across `reopen_voice()`: if the person
+        // took over, muted, or ended the call while reopen was in flight, do not touch the mixer.
+        let still_active_kernel_voice = || {
+            self.lock().as_ref().is_some_and(|current| {
+                current.call_id == call_id
+                    && current.audio_use == CallAudioUse::KernelVoice
+                    && !current.route.muted
+            })
+        };
+        if !still_active_kernel_voice() {
+            return Ok(false);
+        }
         self.rearm_in_call_switches(call_id)?;
+        if !still_active_kernel_voice() {
+            return Ok(false);
+        }
         self.mixer.set(PLAYBACK_MIXER, ON)?;
         if self.mixer.read()?.get(PLAYBACK_MIXER).map(String::as_str) != Some(ON) {
             crate::logging::warn_with_fields(
@@ -928,7 +979,7 @@ impl CallAudioBridge for DspCallBridge {
             "reopened voice path after silent uplink",
             serde_json::json!({
                 "modem_call_id": call_id,
-                "speaker": current.route.speaker,
+                "speaker": speaker,
                 "gap_ms": started.elapsed().as_millis() as u64,
             }),
         );

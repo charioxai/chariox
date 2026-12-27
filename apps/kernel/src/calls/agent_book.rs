@@ -710,6 +710,9 @@ impl CallService {
                 );
             }
         }
+        if conversation.ended().is_some() {
+            return Err(refuse("call_ended", "The agent left the call.", false));
+        }
         let (uplink_sample_rate_hz, uplink_channels) = (handle.sample_rate_hz, handle.channels);
         let (open_done_tx, open_done_rx) = tokio::sync::watch::channel(false);
         let call_id = tracked.snapshot.call_id.clone();

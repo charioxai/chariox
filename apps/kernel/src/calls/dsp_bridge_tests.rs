@@ -2939,6 +2939,7 @@ struct Q6VoiceDriverBench {
     network_gen: std::sync::atomic::AtomicU64,
     attached_gen: std::sync::atomic::AtomicU64,
     reopen_count: std::sync::atomic::AtomicUsize,
+    fail_next_reopen: std::sync::atomic::AtomicBool,
     force_dead_uplink: std::sync::atomic::AtomicBool,
     reopen_delay_ms: std::sync::atomic::AtomicU64,
     reopen_block:
@@ -2970,6 +2971,7 @@ impl Q6VoiceDriverBench {
             network_gen: std::sync::atomic::AtomicU64::new(0),
             attached_gen: std::sync::atomic::AtomicU64::new(0),
             reopen_count: std::sync::atomic::AtomicUsize::new(0),
+            fail_next_reopen: std::sync::atomic::AtomicBool::new(false),
             force_dead_uplink: std::sync::atomic::AtomicBool::new(false),
             reopen_delay_ms: std::sync::atomic::AtomicU64::new(0),
             reopen_block: std::sync::Mutex::new(None),
@@ -3026,6 +3028,11 @@ impl Q6VoiceDriverBench {
                         let mut request = String::new();
                         let _ = std::io::BufReader::new(&client).read_line(&mut request);
                         if !request.starts_with("reopen ") {
+                            let _ = (&client).write_all(b"0");
+                            continue;
+                        }
+                        if bench.fail_next_reopen.swap(false, Ordering::SeqCst) {
+                            bench.reopen_count.fetch_add(1, Ordering::SeqCst);
                             let _ = (&client).write_all(b"0");
                             continue;
                         }
@@ -3761,4 +3768,299 @@ fn row_2563_playback_frame_write_does_not_block_on_delayed_recovery_reopen() {
     bridge.stop_bridge("1").unwrap();
     stop.store(true, Ordering::Release);
     server.join().unwrap();
+}
+
+/// Row 2563 (#4735 Fix A): if `reopen_voice()` fails at pick-up (`on_call_active`), the error
+/// must be logged with its cause, `rearm_in_call_switches` and `PLAYBACK_MIXER=on` must STILL run,
+/// and the closed loop (`UplinkProofSink`) must still get its turn to recover the uplink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_2563_on_call_active_reopen_failure_still_rearms_switches_and_runs_closed_loop() {
+    use super::dsp_bridge::IN_CALL_SWITCHES;
+
+    // Part 1: direct `on_call_active` when `reopen_voice()` fails ("0").
+    {
+        let mut phone = phone_with_two_outputs("r2563-reopen-fail-direct");
+        let (owner, listener) = VoiceOwner::bind(&phone);
+        phone.socket = Some(owner.path.clone());
+        let profile = phone.dir.path().join("card.profile");
+        // Reopen 1 (pre-pickup speaker ON) succeeds; reopen 2 (pick-up) fails.
+        let served = VoiceOwner::serve(listener, profile, vec![Some(b"1"), Some(b"0")]);
+        let bridge = bench_agent_bridge(&phone);
+        bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
+        bridge.set_audio_route("1", false, true).unwrap();
+
+        let writes_before = phone.log("cset.log").len();
+        let logs = crate::logging::capture::start();
+        let err = bridge
+            .on_call_active("1")
+            .expect_err("failed reopen_voice() at pick-up must report its error");
+        let records = logs.records();
+        let active_writes = phone.log("cset.log")[writes_before..].to_vec();
+
+        assert!(
+            err.to_string().contains("voice paths"),
+            "expected reopen error cause, got: {err}"
+        );
+        for switch in IN_CALL_SWITCHES {
+            let off_pos = active_writes
+                .iter()
+                .position(|line| line == &format!("{switch}=off"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected {switch}=off even when reopen_voice() fails: {active_writes:?}"
+                    )
+                });
+            let on_pos = active_writes
+                .iter()
+                .rposition(|line| line == &format!("{switch}=on"))
+                .unwrap_or_else(|| {
+                    panic!("expected {switch}=on even when reopen_voice() fails: {active_writes:?}")
+                });
+            assert!(
+                off_pos < on_pos,
+                "{switch} must cycle off->on even when reopen_voice() fails"
+            );
+        }
+        assert!(
+            active_writes
+                .iter()
+                .any(|line| line == &format!("{PLAYBACK_MIXER}=on")),
+            "expected {PLAYBACK_MIXER}=on even when reopen_voice() fails: {active_writes:?}"
+        );
+        assert!(
+            records.iter().any(|line| {
+                line.contains(
+                    "voice path reopen at pick-up failed; continuing with in-call switch re-arm",
+                ) && line.contains("voice paths")
+            }),
+            "expected pick-up reopen failure warning with cause: {records:?}"
+        );
+
+        bridge.stop_bridge("1").unwrap();
+        assert_eq!(served.join().unwrap().len(), 2);
+    }
+
+    // Part 2: end-to-end `CallService` flow — pick-up reopen fails once, switches still re-arm,
+    // failure is logged with cause, and closed-loop recovery still gets its turn and recovers.
+    let mut phone = phone_with_two_outputs("r2563-reopen-fail-e2e");
+    let before = phone.mixer();
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let bench = Q6VoiceDriverBench::new(&phone);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+    let bridge = Arc::new(bench_agent_bridge(&phone));
+    let service = CallService::with_test_bridge(
+        phone.dir.path().join("calls"),
+        Arc::new(LoopbackCallBridge::new()),
+        bridge.clone(),
+    );
+    let (modem, _) = service.test_parts();
+    service
+        .test_voice()
+        .set_sink_override(bench.sink(service.test_voice().sink.clone()));
+    service.watch_modem().await;
+
+    let logs = crate::logging::capture::start();
+    let PlaceOutcome::Placed(placed) = service
+        .place_for_agent(
+            "+14155550199",
+            bench_binding(Some(
+                "Sentence one tests recovery. Sentence two keeps talking. Sentence three confirms the line.",
+            )),
+            person(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected placed outgoing call");
+    };
+    let id = placed.call_id;
+    let dialled = modem.list_calls("0").await.unwrap().remove(0);
+
+    service.set_audio_route(&id, false, true).await.unwrap();
+    assert_eq!(bench.reopen_count.load(Ordering::SeqCst), 1);
+
+    bench.network_reset_voice_path();
+    bench.fail_next_reopen.store(true, Ordering::SeqCst);
+    modem.remote_answer("0", &dialled.id).unwrap();
+    service.reconcile(600).await.unwrap();
+
+    let voice = service.test_voice();
+    let conversation = service.conversation(&id).unwrap();
+    wait_until("disclosure finished", || {
+        !voice.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+
+    let records = logs.records();
+    let stats = bench.stats();
+    assert!(
+        records.iter().any(|line| {
+            line.contains(
+                "voice path reopen at pick-up failed; continuing with in-call switch re-arm",
+            )
+        }),
+        "expected pick-up reopen failure log: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|line| line.contains("in-call audio re-arm before first reply failed")),
+        "expected open_parts failure log with cause: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|line| line.contains("reopened voice path after silent uplink")),
+        "expected closed-loop recovery to still run after pick-up reopen failed: {records:?}"
+    );
+    assert!(
+        stats.far_end_audible_frames >= 10,
+        "expected far end to hear audio after closed-loop recovery, got {stats:?}"
+    );
+    assert!(
+        bench.reopen_count.load(Ordering::SeqCst) >= 3,
+        "expected pre-pickup (1) + failed pickup (2) + closed-loop recovery (3) reopens, got {}",
+        bench.reopen_count.load(Ordering::SeqCst)
+    );
+
+    service.hangup(&id, person()).await.unwrap();
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+/// Row 2563 (#4735 Fix B): while the voice chip does not answer `reopen_voice()` (both at pick-up
+/// and during closed-loop recovery), BOTH "take over" and "hang up" must return well under 1 s
+/// instead of waiting for `reopen_voice()` / `REOPEN_LIMIT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_2563_take_over_and_hangup_do_not_block_when_chip_unresponsive() {
+    for stage in ["pickup_reopen", "closed_loop_reopen"] {
+        let mut phone = phone_with_two_outputs(&format!("r2563-takeover-{stage}"));
+        let before = phone.mixer();
+        let (owner, listener) = VoiceOwner::bind(&phone);
+        phone.socket = Some(owner.path.clone());
+        let bench = Q6VoiceDriverBench::new(&phone);
+        if stage == "closed_loop_reopen" {
+            bench.force_dead_uplink.store(true, Ordering::SeqCst);
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+        let bridge = Arc::new(bench_agent_bridge(&phone));
+        let service = CallService::with_test_bridge(
+            phone.dir.path().join("calls"),
+            Arc::new(LoopbackCallBridge::new()),
+            bridge.clone(),
+        );
+        let (modem, _) = service.test_parts();
+        service
+            .test_voice()
+            .set_sink_override(bench.sink(service.test_voice().sink.clone()));
+        service.watch_modem().await;
+
+        let PlaceOutcome::Placed(placed) = service
+            .place_for_agent(
+                "+14155550199",
+                bench_binding(Some(
+                    "Sentence one for take-over test. Sentence two for take-over test. Sentence three for take-over test.",
+                )),
+                person(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("{stage}: expected placed outgoing call");
+        };
+        let id = placed.call_id;
+        let dialled = modem.list_calls("0").await.unwrap().remove(0);
+
+        if stage == "pickup_reopen" {
+            service.set_audio_route(&id, false, true).await.unwrap();
+        }
+
+        // Arm a deterministic barrier inside VoiceOwner simulating an unresponsive chip.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *bench.reopen_block.lock().unwrap() = Some((entered_tx, release_rx));
+
+        modem.remote_answer("0", &dialled.id).unwrap();
+        let reconcile_service = Arc::clone(&service);
+        let reconcile_task = tokio::spawn(async move { reconcile_service.reconcile(600).await });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{stage}: reopen_voice() did not enter barrier"));
+
+        // Safety watchdog releases the barrier after 1.6 s so a blocking regression finishes with
+        // an exact measured >1.5 s latency instead of stalling the test binary.
+        let watchdog_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watchdog_flag = Arc::clone(&watchdog_fired);
+        let (watch_tx, watch_rx) = std::sync::mpsc::channel();
+        let watchdog_release = release_tx.clone();
+        let watchdog = std::thread::spawn(move || {
+            if watch_rx
+                .recv_timeout(std::time::Duration::from_millis(1600))
+                .is_err()
+            {
+                watchdog_flag.store(true, Ordering::SeqCst);
+                let _ = watchdog_release.send(());
+            }
+        });
+
+        let take_over_started = std::time::Instant::now();
+        let taken = service.take_over(&id, person()).await.unwrap();
+        let take_over_ms = take_over_started.elapsed().as_millis();
+        let mic_after_take_over = phone.mixer().get(MIC_MUX).cloned();
+
+        let hangup_started = std::time::Instant::now();
+        let ended = service.hangup(&id, person()).await.unwrap();
+        let hangup_ms = hangup_started.elapsed().as_millis();
+
+        let _ = watch_tx.send(());
+        let _ = release_tx.send(());
+        let _ = watchdog.join();
+        let _ = reconcile_task.await.unwrap();
+        service.audio_settled().await;
+        wait_until(&format!("{stage}: mixer restored"), || {
+            phone.mixer() == before
+        });
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+
+        eprintln!(
+            "row_2563 unresponsive-chip timing [{stage}]: take_over_ms={take_over_ms} hangup_ms={hangup_ms} watchdog_fired={}",
+            watchdog_fired.load(Ordering::SeqCst)
+        );
+        assert!(
+            matches!(taken.handler, crate::local::CallHandler::Person),
+            "{stage}: expected Person handler after take_over, got {:?}",
+            taken.handler
+        );
+        assert_eq!(
+            mic_after_take_over.as_deref(),
+            before.get(MIC_MUX).map(String::as_str),
+            "{stage}: handset microphone must be restored immediately after take_over (must not stay ZERO)"
+        );
+        assert!(
+            matches!(
+                ended.state,
+                crate::local::CallState::Ended {
+                    reason: crate::local::CallEndReason::HungUp
+                }
+            ),
+            "{stage}: expected HungUp state, got {:?}",
+            ended.state
+        );
+        assert!(
+            take_over_ms < 500,
+            "{stage}: take_over blocked for {take_over_ms} ms while chip was unresponsive (must stay under 1000 ms)"
+        );
+        assert!(
+            hangup_ms < 500,
+            "{stage}: hangup blocked for {hangup_ms} ms while chip was unresponsive (must stay under 1000 ms)"
+        );
+        assert_eq!(phone.mixer(), before, "{stage}: mixer not restored");
+    }
 }
