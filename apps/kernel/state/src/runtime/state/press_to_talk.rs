@@ -238,9 +238,12 @@ impl KernelRuntimeState {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub async fn run_press_to_talk(&self) {
         self.keep_speech_loaded();
+        // Single microphone owner shared across double-press / Talk and "Hey phone" so the two
+        // listeners never open competing pw-record streams or overlap spoken notices.
+        let mic_owner = tokio::sync::Mutex::new(());
         tokio::join!(
-            self.listen_to_presses(),
-            self.listen_for_hey_phone(),
+            self.listen_to_presses(&mic_owner),
+            self.listen_for_hey_phone(&mic_owner),
             self.load_speech_while_locked()
         );
     }
@@ -317,7 +320,7 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn listen_to_presses(&self) {
+    async fn listen_to_presses(&self, mic_owner: &tokio::sync::Mutex<()>) {
         let device = self.device_services();
         let mut presses = device.subscribe_talk_press();
         let mut talk_stops = device.subscribe_talk_stop();
@@ -372,6 +375,7 @@ impl KernelRuntimeState {
                     // never the page.
                     let started_unlocked = !device.is_locked();
                     let read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
+                    let _ = *talk_stops.borrow_and_update();
                     let mut interrupted_by_press_change = false;
                     tokio::select! {
                         biased;
@@ -381,12 +385,17 @@ impl KernelRuntimeState {
                             }
                             interrupted_by_press_change = true;
                         }
+                        changed = talk_stops.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                        }
                         () = self.call_opens() => {}
                         () = async {
                             if started_unlocked {
-                                self.talk_while_unlocked(read_aloud_pause).await;
+                                self.talk_while_unlocked(read_aloud_pause, mic_owner).await;
                             } else {
-                                self.talk_on_lock_screen(read_aloud_pause).await;
+                                self.talk_on_lock_screen(read_aloud_pause, mic_owner).await;
                             }
                         } => {}
                     }
@@ -439,6 +448,7 @@ impl KernelRuntimeState {
     async fn talk_on_lock_screen(
         &self,
         read_aloud_pause: crate::voice::conversation::ReadAloudPause,
+        mic_owner: &tokio::sync::Mutex<()>,
     ) {
         let device = self.device_services();
         device.lock_to_talk().await;
@@ -477,7 +487,10 @@ impl KernelRuntimeState {
         let mut unlocked = std::pin::pin!(unlocked);
         let heard = tokio::select! {
             () = &mut unlocked => return,
-            heard = self.listen_on_lock_screen(&agent.name, voice) => heard,
+            heard = async {
+                let _mic_guard = mic_owner.lock().await;
+                self.listen_on_lock_screen(&agent.name, voice).await
+            } => heard,
         };
         let answer = async {
             if heard.state == LockTalkState::Heard {
@@ -507,6 +520,7 @@ impl KernelRuntimeState {
     async fn talk_while_unlocked(
         &self,
         read_aloud_pause: crate::voice::conversation::ReadAloudPause,
+        mic_owner: &tokio::sync::Mutex<()>,
     ) {
         let device = self.device_services();
         let locked_in_between = async {
@@ -529,7 +543,10 @@ impl KernelRuntimeState {
                 device.show_talk(None);
                 return;
             }
-            heard = self.listen_while_unlocked(&agent.name) => heard,
+            heard = async {
+                let _mic_guard = mic_owner.lock().await;
+                self.listen_while_unlocked(&agent.name).await
+            } => heard,
         };
         if device.is_locked() {
             device.show_talk(None);
@@ -908,7 +925,10 @@ impl KernelRuntimeState {
     }
 
     /// Best-effort speaks a short plain notice aloud on the phone speaker while locked
-    /// (for PIN prompts or whole-sentence voice refusals). Silently skips without `pw-play`.
+    /// (for PIN prompts, offline/failure lines, or whole-sentence voice refusals).
+    /// Silently skips without `pw-play`. Callers must race this inside cancellation checks
+    /// (`run_post_wake` / `listen_to_presses`) so Stop, a ring, or a new Talk press aborts
+    /// playback immediately without overwriting the display with a stale status.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) async fn speak_locked_notice_aloud(&self, owner: &str, sentence: &str) {
         if self.device_services().sound_tool("pw-play").is_none() {
@@ -920,6 +940,33 @@ impl KernelRuntimeState {
         let _ = self
             .say_sentences(owner, rx, std::time::Instant::now())
             .await;
+    }
+
+    /// Shows `Answering`, speaks `line`, and transitions to `final_state` only if the future is
+    /// not dropped by cancellation (Stop, incoming call, new Talk press, or unlock).
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(super) async fn speak_locked_status_aloud(
+        &self,
+        owner: &str,
+        agent: &TalkAgent,
+        words: &str,
+        final_state: LockTalkState,
+        line: &str,
+    ) {
+        let device = self.device_services();
+        let show = |state| {
+            if device.is_locked() {
+                device.show_talk(Some(LockTalk {
+                    words: words.to_owned(),
+                    agent: agent.name.clone(),
+                    answer: line.to_owned(),
+                    ..LockTalk::new(state)
+                }));
+            }
+        };
+        show(LockTalkState::Answering);
+        self.speak_locked_notice_aloud(owner, line).await;
+        show(final_state);
     }
 
     /// Says each sentence with the person's voice service, or with the phone's own voice when that fails. Without any,

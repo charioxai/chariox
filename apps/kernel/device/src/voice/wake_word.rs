@@ -46,6 +46,14 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SOURCE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 /// Retry wait while paused waiting for the pinned source or worker to come back.
 pub const SOURCE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+/// Maximum silence from a listed microphone before treating the stream as stalled and reopening it.
+pub const AUDIO_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time a single PCM write into the KWS worker may block before declaring a worker stall.
+pub const WORKER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on exponential backoff between consecutive KWS worker stall/crash restarts.
+pub const MAX_WORKER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// Minimum healthy streaming duration before consecutive worker failure backoff resets to base.
+pub const WORKER_HEALTHY_RESET: Duration = Duration::from_secs(10);
 
 /// Default keyword spotter score and threshold for `zh-en-3M` (mailgoogle final es_zh, max_paths=6).
 pub const KWS_KEYWORDS_SCORE: &str = "1.5";
@@ -296,6 +304,14 @@ pub async fn read_heard_frame<R: AsyncRead + Unpin + ?Sized>(
 pub trait KwsPipe: Send {
     fn stdin_writer(&mut self) -> Option<&mut (dyn AsyncWrite + Send + Unpin)>;
     fn stdout_reader(&mut self) -> &mut (dyn AsyncRead + Send + Unpin);
+    /// Borrows stdin and stdout simultaneously so audio writes can drain stdout concurrently
+    /// without deadlocking on a full pipe.
+    fn split(
+        &mut self,
+    ) -> (
+        Option<&mut (dyn AsyncWrite + Send + Unpin)>,
+        &mut (dyn AsyncRead + Send + Unpin),
+    );
     /// Closes worker stdin (EOF) so the worker terminates cleanly.
     fn close_stdin(&mut self);
 }
@@ -349,6 +365,19 @@ impl KwsPipe for ProcessKwsPipe {
 
     fn stdout_reader(&mut self) -> &mut (dyn AsyncRead + Send + Unpin) {
         &mut self.stdout
+    }
+
+    fn split(
+        &mut self,
+    ) -> (
+        Option<&mut (dyn AsyncWrite + Send + Unpin)>,
+        &mut (dyn AsyncRead + Send + Unpin),
+    ) {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .map(|writer| writer as &mut (dyn AsyncWrite + Send + Unpin));
+        (stdin, &mut self.stdout)
     }
 
     fn close_stdin(&mut self) {
@@ -538,6 +567,26 @@ impl CallerVoiceCheck for PrefixedVoiceCheck {
     }
 }
 
+/// Plain spoken notice when locked-phone dictation fails (for example offline or speech service
+/// failure), matching the lock-screen copy in the owner's language.
+pub fn failed_listen_spoken_for_language(language: &str) -> &'static str {
+    match language
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "es" => "No he podido oírlo ahora mismo. Inténtalo de nuevo.",
+        "de" => "Ich konnte das gerade nicht verstehen. Versuch es noch einmal.",
+        "fr" => "Je n'ai pas pu l'entendre pour le moment. Réessaie.",
+        "it" => "Non sono riuscito a sentirlo adesso. Riprova.",
+        "pt" => "Não consegui ouvir agora. Tenta outra vez.",
+        "fi" => "En saanut siitä juuri nyt selvää. Yritä uudelleen.",
+        _ => "Could not hear that right now. Try again.",
+    }
+}
+
 /// Plain spoken refusal when the whole-sentence voice check rejects a wake-triggered request,
 /// matching the lock-screen copy so the person hears why nothing was sent instead of silence.
 pub fn refused_voice_spoken_for_language(language: &str) -> &'static str {
@@ -623,6 +672,10 @@ pub struct WakeTimings {
     pub ready_timeout: Duration,
     pub source_check_interval: Duration,
     pub source_retry_interval: Duration,
+    pub audio_stall_timeout: Duration,
+    pub worker_write_timeout: Duration,
+    pub max_worker_retry_interval: Duration,
+    pub worker_healthy_reset: Duration,
     pub extra_voice_bytes: usize,
     pub extra_voice_timeout: Duration,
 }
@@ -633,10 +686,78 @@ impl Default for WakeTimings {
             ready_timeout: READY_TIMEOUT,
             source_check_interval: SOURCE_CHECK_INTERVAL,
             source_retry_interval: SOURCE_RETRY_INTERVAL,
+            audio_stall_timeout: AUDIO_STALL_TIMEOUT,
+            worker_write_timeout: WORKER_WRITE_TIMEOUT,
+            max_worker_retry_interval: MAX_WORKER_RETRY_INTERVAL,
+            worker_healthy_reset: WORKER_HEALTHY_RESET,
             extra_voice_bytes: EXTRA_VOICE_CHECK_BYTES,
             extra_voice_timeout: EXTRA_VOICE_CHECK_TIMEOUT,
         }
     }
+}
+
+/// Computes bounded exponential backoff for repeated KWS worker failures/stalls so a broken
+/// worker does not respawn every 2.5 s and drain phone battery.
+pub fn worker_retry_delay(base: Duration, max: Duration, consecutive_failures: u32) -> Duration {
+    if consecutive_failures <= 1 {
+        return base.min(max);
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(16);
+    let factor = 1u32 << shift;
+    base.saturating_mul(factor).min(max)
+}
+
+enum WorkerWriteOutcome {
+    Written,
+    Heard(Vec<u8>),
+    Stalled,
+    Closed,
+}
+
+/// Writes `pcm` into the KWS worker's stdin within `timeout` while concurrently draining `stdout`
+/// so a full stdout buffer never deadlocks a write and a hung worker is detected cleanly.
+async fn write_to_worker_draining_stdout(
+    worker: &mut dyn KwsPipe,
+    heard_buf: &mut HeardFrameBuffer,
+    pcm: &[u8],
+    timeout: Duration,
+) -> WorkerWriteOutcome {
+    let (Some(stdin), stdout) = worker.split() else {
+        return WorkerWriteOutcome::Closed;
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < pcm.len() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return WorkerWriteOutcome::Stalled;
+        }
+        enum WriteStep {
+            Write(std::io::Result<usize>),
+            Heard(std::io::Result<Option<Vec<u8>>>),
+            TimedOut,
+        }
+        let step = tokio::select! {
+            biased;
+            heard = heard_buf.read_next(stdout) => WriteStep::Heard(heard),
+            res = stdin.write(&pcm[written..]) => WriteStep::Write(res),
+            () = tokio::time::sleep(remaining) => WriteStep::TimedOut,
+        };
+        match step {
+            WriteStep::Heard(Ok(Some(trigger))) => return WorkerWriteOutcome::Heard(trigger),
+            WriteStep::Heard(Ok(None)) | WriteStep::Heard(Err(_)) => {
+                return WorkerWriteOutcome::Closed;
+            }
+            WriteStep::Write(Ok(0)) | WriteStep::Write(Err(_)) => {
+                return WorkerWriteOutcome::Closed;
+            }
+            WriteStep::Write(Ok(n)) => {
+                written += n;
+            }
+            WriteStep::TimedOut => return WorkerWriteOutcome::Stalled,
+        }
+    }
+    WorkerWriteOutcome::Written
 }
 
 /// Runs the pinned wake-word loop until either `"Hey phone"` + owner voice both pass (returning
@@ -654,6 +775,7 @@ pub async fn wait_for_wake(
     timings: WakeTimings,
     on_status: impl Fn(Option<String>),
 ) -> WakeOutcome {
+    let mut consecutive_worker_failures: u32 = 0;
     loop {
         let target = match pinned_source.as_deref() {
             Some(existing) => existing.to_owned(),
@@ -693,10 +815,16 @@ pub async fn wait_for_wake(
             Ok(worker) => worker,
             Err(_) => {
                 drop(recorder);
+                consecutive_worker_failures = consecutive_worker_failures.saturating_add(1);
                 on_status(Some(
                     WakePauseReason::WorkerUnavailable.message().to_owned(),
                 ));
-                tokio::time::sleep(timings.source_retry_interval).await;
+                let delay = worker_retry_delay(
+                    timings.source_retry_interval,
+                    timings.max_worker_retry_interval,
+                    consecutive_worker_failures,
+                );
+                tokio::time::sleep(delay).await;
                 continue;
             }
         };
@@ -710,10 +838,16 @@ pub async fn wait_for_wake(
             worker.close_stdin();
             drop(worker);
             drop(recorder);
+            consecutive_worker_failures = consecutive_worker_failures.saturating_add(1);
             on_status(Some(
                 WakePauseReason::WorkerUnavailable.message().to_owned(),
             ));
-            tokio::time::sleep(timings.source_retry_interval).await;
+            let delay = worker_retry_delay(
+                timings.source_retry_interval,
+                timings.max_worker_retry_interval,
+                consecutive_worker_failures,
+            );
+            tokio::time::sleep(delay).await;
             continue;
         }
 
@@ -724,14 +858,19 @@ pub async fn wait_for_wake(
         source_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         source_check.tick().await;
 
+        let worker_started_at = tokio::time::Instant::now();
+        let mut last_audio_at = worker_started_at;
         let mut pinned_lost = false;
+        let mut worker_failed = false;
         let mut heard_buf = HeardFrameBuffer::new();
         loop {
             enum Step {
                 Audio(std::io::Result<usize>),
                 Heard(std::io::Result<Option<Vec<u8>>>),
                 CheckSource,
+                AudioStalled,
             }
+            let stall_deadline = last_audio_at + timings.audio_stall_timeout;
             let step = {
                 let stdout = worker.stdout_reader();
                 tokio::select! {
@@ -739,62 +878,106 @@ pub async fn wait_for_wake(
                     heard = heard_buf.read_next(stdout) => Step::Heard(heard),
                     _ = source_check.tick() => Step::CheckSource,
                     audio = recorder.read(&mut chunk) => Step::Audio(audio),
+                    () = tokio::time::sleep_until(stall_deadline) => Step::AudioStalled,
                 }
             };
-            match step {
+            let trigger_pcm = match step {
                 Step::CheckSource => {
                     if !monitor.source_present(&target).await {
                         pinned_lost = true;
                         break;
                     }
+                    None
+                }
+                Step::AudioStalled => {
+                    crate::logging::warn_with_fields(
+                        "voice.wake_word",
+                        "wake-word microphone stopped delivering audio; reopening pinned source",
+                        serde_json::json!({
+                            "source": target,
+                            "stall_ms": timings.audio_stall_timeout.as_millis() as u64,
+                        }),
+                    );
+                    pinned_lost = true;
+                    break;
                 }
                 Step::Audio(Ok(0)) | Step::Audio(Err(_)) => {
                     pinned_lost = true;
                     break;
                 }
                 Step::Audio(Ok(read)) => {
-                    let Some(stdin) = worker.stdin_writer() else {
-                        break;
-                    };
-                    if stdin.write_all(&chunk[..read]).await.is_err() {
-                        break;
-                    }
-                }
-                Step::Heard(Ok(None)) | Step::Heard(Err(_)) => {
-                    break;
-                }
-                Step::Heard(Ok(Some(trigger_pcm))) => {
-                    let detected_at = Instant::now();
-                    match verify_wake_owner_voice(
-                        trigger_pcm,
-                        &mut *recorder,
-                        &owner_voice,
-                        timings.extra_voice_bytes,
-                        timings.extra_voice_timeout,
+                    last_audio_at = tokio::time::Instant::now();
+                    match write_to_worker_draining_stdout(
+                        &mut *worker,
+                        &mut heard_buf,
+                        &chunk[..read],
+                        timings.worker_write_timeout,
                     )
                     .await
                     {
-                        VoiceGateOutcome::Accepted {
+                        WorkerWriteOutcome::Written => {
+                            if worker_started_at.elapsed() >= timings.worker_healthy_reset {
+                                consecutive_worker_failures = 0;
+                            }
+                            None
+                        }
+                        WorkerWriteOutcome::Heard(pcm) => Some(pcm),
+                        WorkerWriteOutcome::Stalled => {
+                            crate::logging::warn_with_fields(
+                                "voice.wake_word",
+                                "wake-word worker stalled on stdin write; restarting with backoff",
+                                serde_json::json!({
+                                    "timeout_ms": timings.worker_write_timeout.as_millis() as u64,
+                                    "consecutive_failures": consecutive_worker_failures.saturating_add(1),
+                                }),
+                            );
+                            worker_failed = true;
+                            break;
+                        }
+                        WorkerWriteOutcome::Closed => {
+                            worker_failed = true;
+                            break;
+                        }
+                    }
+                }
+                Step::Heard(Ok(None)) | Step::Heard(Err(_)) => {
+                    worker_failed = true;
+                    break;
+                }
+                Step::Heard(Ok(Some(trigger_pcm))) => Some(trigger_pcm),
+            };
+
+            if let Some(trigger_pcm) = trigger_pcm {
+                let detected_at = Instant::now();
+                match verify_wake_owner_voice(
+                    trigger_pcm,
+                    &mut *recorder,
+                    &owner_voice,
+                    timings.extra_voice_bytes,
+                    timings.extra_voice_timeout,
+                )
+                .await
+                {
+                    VoiceGateOutcome::Accepted {
+                        trigger_pcm,
+                        pre_roll,
+                        used_follow_up,
+                    } => {
+                        let wake_to_verified_ms =
+                            u64::try_from(detected_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        worker.close_stdin();
+                        drop(worker);
+                        return WakeOutcome::Woke {
+                            recorder,
                             trigger_pcm,
                             pre_roll,
+                            wake_to_verified_ms,
                             used_follow_up,
-                        } => {
-                            let wake_to_verified_ms =
-                                u64::try_from(detected_at.elapsed().as_millis())
-                                    .unwrap_or(u64::MAX);
-                            worker.close_stdin();
-                            drop(worker);
-                            return WakeOutcome::Woke {
-                                recorder,
-                                trigger_pcm,
-                                pre_roll,
-                                wake_to_verified_ms,
-                                used_follow_up,
-                            };
-                        }
-                        VoiceGateOutcome::Rejected => {
-                            // Discarded in memory; zero audio leaves the phone.
-                        }
+                        };
+                    }
+                    VoiceGateOutcome::Rejected => {
+                        // Discarded in memory; zero audio leaves the phone.
+                        last_audio_at = tokio::time::Instant::now();
                     }
                 }
             }
@@ -803,12 +986,25 @@ pub async fn wait_for_wake(
         worker.close_stdin();
         drop(worker);
         drop(recorder);
-        if pinned_lost {
+        let retry_delay = if pinned_lost {
             on_status(Some(
                 WakePauseReason::PinnedMicrophoneLost.message().to_owned(),
             ));
-        }
-        tokio::time::sleep(timings.source_retry_interval).await;
+            timings.source_retry_interval
+        } else if worker_failed {
+            consecutive_worker_failures = consecutive_worker_failures.saturating_add(1);
+            on_status(Some(
+                WakePauseReason::WorkerUnavailable.message().to_owned(),
+            ));
+            worker_retry_delay(
+                timings.source_retry_interval,
+                timings.max_worker_retry_interval,
+                consecutive_worker_failures,
+            )
+        } else {
+            timings.source_retry_interval
+        };
+        tokio::time::sleep(retry_delay).await;
     }
 }
 
