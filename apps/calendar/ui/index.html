@@ -100,6 +100,13 @@
       <input id="url" type="url" placeholder="URL" aria-label="URL" maxlength="512">
       <textarea id="notes" placeholder="Notes" aria-label="Notes" rows="3" maxlength="4096"></textarea>
       <p role="alert"></p>
+      <div id="repeatScope" hidden>
+        <p id="repeatScopeText"></p>
+        <div class="repeat-scope-actions">
+          <button type="button" id="scopeThis">Save for this event only</button>
+          <button type="button" id="scopeFuture">Save for future events</button>
+        </div>
+      </div>
       <button type="button" id="remove">Delete Event</button>
     </form>
   </dialog>

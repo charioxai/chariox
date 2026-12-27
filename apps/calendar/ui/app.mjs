@@ -56,7 +56,7 @@ function openDate(date, view = mode) {
 }
 function move(step) {
   if (mode === 'year') return openDate(new Date(selected.getFullYear() + step, selected.getMonth(), 1));
-  if (mode !== 'month') return openDate(plus(selected, step * { day: 1, week: 7, list: 31 }[mode]));
+  if (mode !== 'month') return openDate(plus(selected, step * { day: 1, week: 7, list: 90 }[mode]));
   const last = new Date(selected.getFullYear(), selected.getMonth() + step + 1, 0);
   last.setDate(Math.min(selected.getDate(), last.getDate()));
   openDate(last);
@@ -212,7 +212,7 @@ async function render() {
   const first = mode === 'month' ? new Date(selected.getFullYear(), selected.getMonth(), 1) : selected;
   const timed = mode === 'day' || mode === 'week';
   const begin = mode === 'month' || timed ? plus(first, -((first.getDay() + 6) % 7)) : first;
-  const count = { day: 7, week: 7, month: 42, year: 1, list: 31 }[mode];
+  const count = { day: 7, week: 7, month: 42, year: 1, list: 90 }[mode];
   const days = Array.from({ length: count }, (_, i) => plus(begin, i));
   const end = new Date(Math.max(+plus(begin, count), +plus(selected, 8)));
   const [list, result] = await Promise.all([
@@ -269,7 +269,7 @@ async function render() {
   else if (mode === 'list') {
     agenda(grid, days, events);
     if (!grid.children.length) {
-      grid.append(element('p', 'No events in the next 31 days'));
+      grid.append(element('p', 'No upcoming events'));
       const create = element('button', 'New event', 'empty-add');
       create.type = 'button';
       create.onclick = () => add();
@@ -582,18 +582,32 @@ async function runSearch() {
     searchStatus.textContent = '';
     return;
   }
+  searchStatus.textContent = 'Searching…';
   try {
     const { events } = await invoke('search', { query, includeHidden: false });
     if (token !== searchSeq) return;
     searchStatus.textContent = events.length ? '' : 'No matching events';
+    let lastDayKey = null;
     for (const entry of events) {
+      const entryDay = displayDay(entry);
+      const dayKey = +entryDay;
+      if (dayKey !== lastDayKey) {
+        lastDayKey = dayKey;
+        const heading = element('h2', '');
+        const jump = element('button', dateLabel(entryDay), 'agenda-day');
+        jump.type = 'button';
+        jump.setAttribute('aria-label', 'Open ' + dateLabel(entryDay));
+        jump.onclick = () => {
+          searchDialog.close();
+          openDate(entryDay, 'day');
+        };
+        heading.append(jump);
+        searchResults.append(heading);
+      }
       const row = eventRow(entry);
-      const dayText = dateLabel(displayDay(entry));
-      const detail = row.querySelector('small');
-      if (detail) detail.textContent = [dayText, detail.textContent].filter(Boolean).join(' · ');
       row.onclick = () => {
         searchDialog.close();
-        openDate(displayDay(entry), 'day');
+        openDate(entryDay, 'day');
         sheet.show(entry, calendars);
       };
       searchResults.append(row);

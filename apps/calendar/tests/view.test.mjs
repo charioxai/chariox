@@ -935,14 +935,14 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   assert.equal(await page.inputValue('#end'), '2030-01-15');
   await page.click('#cancel');
 
-  // Second occurrence of Weekly Checkin (Jan 9) hides Edit and shows series guidance
+  // Second occurrence of local Weekly Checkin (Jan 9) allows Edit (this event only vs future events)
   await page.locator('.date:not(.outside)', { hasText: /^9/ }).click();
   await page.locator('.date[aria-pressed="true"]', { hasText: /^9/ }).click();
   await page.locator('#grid.day').waitFor();
   await page.locator('#grid .event', { hasText: 'Weekly Checkin' }).click();
   await page.locator('#detail').waitFor({ state: 'visible' });
-  assert.equal(await page.locator('#edit').isHidden(), true);
-  assert.match(await page.locator('#summary').innerText(), /Edit the first event to change this series/);
+  assert.equal(await page.locator('#edit').isVisible(), true);
+  assert.doesNotMatch(await page.locator('#summary').innerText(), /Edit the first event to change this series/);
   assert.equal(await page.locator('#summary a').count(), 0);
   await page.click('#close');
 

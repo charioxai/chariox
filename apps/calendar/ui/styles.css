@@ -415,6 +415,28 @@ form label > * {
 #responses {
   justify-content: space-evenly;
 }
+#repeatScope {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--chariox-button-curve);
+  background: var(--chariox-panel);
+  border: 1px solid var(--chariox-line);
+}
+#repeatScopeText {
+  margin: 0;
+  color: var(--chariox-ink);
+  font-weight: 550;
+}
+.repeat-scope-actions {
+  display: grid;
+  gap: 6px;
+}
+.repeat-scope-actions button {
+  background: var(--chariox-paper);
+  border: 1px solid var(--chariox-line);
+  text-align: center;
+}
 #grid.list {
   display: block;
 }

@@ -91,7 +91,7 @@ export class Store {
       .all(Number(travel), endMs, startMs, calendarId, calendarId)
       .map((row) => JSON.parse(row.data));
   }
-  search({ query, startMs = null, endMs = null, calendarId = null, limit = 50, includeHidden = true }) {
+  search({ query, startMs = null, endMs = null, calendarId = null, limit = 50, includeHidden = true, nowMs = null }) {
     const needle = query.toLowerCase();
     const rows = this.db
       .prepare(
@@ -103,20 +103,31 @@ export class Store {
       ORDER BY e.start,e.end,e.id`,
       )
       .all(startMs, startMs, endMs, endMs, calendarId, calendarId, Number(includeHidden));
+    const hasMatch = (event) =>
+      [event.title, event.location, event.notes, event.organizer, ...(event.guests ?? [])]
+        .filter(Boolean)
+        .join('\n')
+        .toLowerCase()
+        .includes(needle);
+    if (nowMs != null && startMs == null && endMs == null) {
+      const upcoming = [];
+      const past = [];
+      for (const row of rows) {
+        const event = JSON.parse(row.data);
+        if (!hasMatch(event)) continue;
+        if (event.endMs >= nowMs) {
+          upcoming.push(event);
+          if (upcoming.length >= limit) return upcoming;
+        } else {
+          past.push(event);
+        }
+      }
+      return [...upcoming, ...past.reverse()].slice(0, limit);
+    }
     const matches = [];
     for (const row of rows) {
       const event = JSON.parse(row.data);
-      const haystack = [
-        event.title,
-        event.location,
-        event.notes,
-        event.organizer,
-        ...(event.guests ?? []),
-      ]
-        .filter(Boolean)
-        .join('\n')
-        .toLowerCase();
-      if (haystack.includes(needle)) {
+      if (hasMatch(event)) {
         matches.push(event);
         if (matches.length >= limit) break;
       }
@@ -128,6 +139,14 @@ export class Store {
       .prepare('DELETE FROM pending_writes WHERE matched=? OR matched IN (SELECT id FROM events WHERE series=?)')
       .run(id, id);
     this.db.prepare('DELETE FROM events WHERE id=? OR series=?').run(id, id);
+  }
+  removeSeriesFrom(seriesId, fromStartMs) {
+    this.db
+      .prepare(
+        'DELETE FROM pending_writes WHERE matched IN (SELECT id FROM events WHERE (id=? OR series=?) AND start>=?)',
+      )
+      .run(seriesId, seriesId, fromStartMs);
+    this.db.prepare('DELETE FROM events WHERE (id=? OR series=?) AND start>=?').run(seriesId, seriesId, fromStartMs);
   }
   remove(id) {
     this.db.prepare('DELETE FROM pending_writes WHERE matched=?').run(id);

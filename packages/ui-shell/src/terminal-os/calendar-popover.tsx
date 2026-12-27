@@ -45,7 +45,15 @@ function localTime(ms: number, allDay?: boolean) {
   return new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()).getTime()
 }
 
-const Agenda = memo(function Agenda({ events, date }: { events: readonly CalendarEvent[]; date: Date }) {
+function isoWeek(date: Date) {
+  const utc = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()))
+  const day = utc.getUTCDay() || 7
+  utc.setUTCDate(utc.getUTCDate() + 4 - day)
+  const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1))
+  return Math.ceil((((utc.getTime() - yearStart.getTime()) / 86400000) + 1) / 7)
+}
+
+const Agenda = memo(function Agenda({ events, date, onOpen }: { events: readonly CalendarEvent[]; date: Date; onOpen: () => void }) {
   const { selected, upcoming, dayStart, tomorrow } = useMemo(() => {
     const dayStart = date.getTime()
     const tomorrow = midnight(date, 1).getTime()
@@ -64,10 +72,10 @@ const Agenda = memo(function Agenda({ events, date }: { events: readonly Calenda
   function row(event: typeof selected[number]) {
     const start = new Date(event.start)
     const time = event.allDay ? "All day" : clockTime(start)
-    return <div key={event.id} className="agent-option-row">
+    return <button key={event.id} type="button" className="nav-row nav-row-primary" style={{ justifyContent: "space-between", gap: "calc(var(--px) * 8)" }} onClick={onOpen}>
       <span>{event.start < dayStart ? "Ongoing" : event.start >= tomorrow ? shortDate(start) + " · " + time : time}</span>
-      <div className="room-footer-value">{event.title}</div>
-    </div>
+      <span className="room-footer-value">{event.title}</span>
+    </button>
   }
   return <>
     {selected.length ? selected.map(row) : <div className="agent-option-row"><span>No events</span></div>}
@@ -91,19 +99,27 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
   const todayMs = today.getTime()
   const date = picked ?? today
   const year = date.getFullYear(), month = date.getMonth()
-  const { startMs, endMs, monthTitle, monthCells } = useMemo(() => {
+  const { startMs, endMs, monthTitle, monthCells, monthWeeks } = useMemo(() => {
     const first = new Date(year, month, 1)
     const days = new Date(year, month + 1, 0).getDate()
     const end = new Date(year, month + 1, 8)
     const firstColumn = (first.getDay() + 6) % 7 + 1
+    const cells = Array.from({ length: days }, (_, i) => {
+      const day = midnight(first, i)
+      return { index: i, day, time: day.getTime(), nextTime: midnight(first, i + 1).getTime(), label: fullDateFormat.format(day), column: i === 0 ? firstColumn + 1 : undefined }
+    })
+    const weeks: { week: number; cells: typeof cells }[] = []
+    for (const cell of cells) {
+      const weekday = (cell.day.getDay() + 6) % 7
+      if (!weeks.length || weekday === 0) weeks.push({ week: isoWeek(cell.day), cells: [cell] })
+      else weeks[weeks.length - 1].cells.push(cell)
+    }
     return {
       startMs: Math.min(first.getTime(), wholeDate(first)),
       endMs: Math.max(end.getTime(), wholeDate(end)),
       monthTitle: monthYearFormat.format(first),
-      monthCells: Array.from({ length: days }, (_, i) => {
-        const day = midnight(first, i)
-        return { index: i, day, time: day.getTime(), nextTime: midnight(first, i + 1).getTime(), label: fullDateFormat.format(day), column: i === 0 ? firstColumn : undefined }
-      }),
+      monthCells: cells,
+      monthWeeks: weeks,
     }
   }, [year, month])
   const [retry, setRetry] = useState(0)
@@ -173,22 +189,29 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
             <ToolbarButton className="bar-button" label="Close calendar" onClick={onDismiss}><Icon name="close" /></ToolbarButton>
           </div>
         </header>
-        <div ref={gridRef} onKeyDown={onGridKeyDown} style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", textAlign: "center" }}>
+        <div ref={gridRef} onKeyDown={onGridKeyDown} style={{ display: "grid", gridTemplateColumns: "auto repeat(7, minmax(0, 1fr))", textAlign: "center" }}>
+          <small aria-hidden="true" />
           {WEEKDAYS.map(day => <small key={day}>{day}</small>)}
-          {monthCells.map(cell => {
-            const selected = date.getDate() === cell.index + 1
-            const current = cell.time === todayMs
-            const hasEvents = eventDays.has(cell.time)
-            return <button type="button" key={cell.index} aria-current={current ? "date" : undefined} aria-pressed={selected}
-              data-has-events={hasEvents ? "true" : undefined}
-              aria-label={cell.label}
-              className={selected ? "nav-row nav-row-primary active" : "nav-row nav-row-primary"}
-              style={{ flexDirection: "column", justifyContent: "center", alignItems: "center", gap: "calc(var(--px) * 2)", gridColumn: cell.column }}
-              onClick={() => setPicked(cell.day)}>
-              {current ? <strong>{cell.index + 1}</strong> : cell.index + 1}
-              {hasEvents && <span className="calendar-day-dot" aria-hidden="true" style={{ width: "calc(var(--px) * 4)", height: "calc(var(--px) * 4)", borderRadius: "50%", background: selected ? "currentColor" : "var(--accent)" }} />}
-            </button>
-          })}
+          {monthWeeks.flatMap(row => [
+            <small key={`w-${row.week}-${row.cells[0].index}`} data-iso-week={String(row.week)} aria-hidden="true"
+              style={{ gridColumn: 1, alignSelf: "center", paddingInlineEnd: "calc(var(--px) * 4)", color: "var(--muted)", fontVariantNumeric: "tabular-nums" }}>
+              W{row.week}
+            </small>,
+            ...row.cells.map(cell => {
+              const selected = date.getDate() === cell.index + 1
+              const current = cell.time === todayMs
+              const hasEvents = eventDays.has(cell.time)
+              return <button type="button" key={cell.index} aria-current={current ? "date" : undefined} aria-pressed={selected}
+                data-has-events={hasEvents ? "true" : undefined}
+                aria-label={cell.label}
+                className={selected ? "nav-row nav-row-primary active" : "nav-row nav-row-primary"}
+                style={{ flexDirection: "column", justifyContent: "center", alignItems: "center", gap: "calc(var(--px) * 2)", gridColumn: cell.column }}
+                onClick={() => setPicked(cell.day)}>
+                {current ? <strong>{cell.index + 1}</strong> : cell.index + 1}
+                {hasEvents && <span className="calendar-day-dot" aria-hidden="true" style={{ width: "calc(var(--px) * 4)", height: "calc(var(--px) * 4)", borderRadius: "50%", background: selected ? "currentColor" : "var(--accent)" }} />}
+              </button>
+            }),
+          ])}
         </div>
         <div className="room-settings-section" aria-live="polite">
           <div className="nav-row-primary">
@@ -198,7 +221,7 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
             </div>}
           </div>
           {result?.start !== startMs ? <div className="agent-option-row">Loading events…</div>
-            : result.events ? <Agenda events={result.events} date={date} />
+            : result.events ? <Agenda events={result.events} date={date} onOpen={() => { onDismiss(); openCalendar(date) }} />
             : <div className="nav-row-primary">Events unavailable
               <NavRowButton className="nav-row-compact" onClick={() => setRetry(value => value + 1)}>Try again</NavRowButton>
             </div>}

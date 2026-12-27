@@ -51,7 +51,18 @@ el('repeat').onchange = options;
 export function eventSheet(invoke, refresh) {
   const original = {};
   let editing,
-    saving = false;
+    saving = false,
+    pendingScope = null;
+  function clearRepeatScope() {
+    pendingScope = null;
+    el('repeatScope').hidden = true;
+    el('repeatScopeText').textContent = '';
+  }
+  function isLocalSeries(event) {
+    if (!event || !(event.seriesId || event.repeat)) return false;
+    const calendar = activeCalendars.find((c) => c.id === event.calendarId);
+    return !calendar?.account;
+  }
   function parseField(id) {
     const raw = el(id).value;
     if (!raw) return NaN;
@@ -182,6 +193,7 @@ export function eventSheet(invoke, refresh) {
     el('save').textContent = locked ? 'Done' : 'Add';
     el('remove').hidden = !locked;
     el('remove').textContent = 'Delete Event';
+    clearRepeatScope();
     dialog.querySelector('[role=alert]').textContent = '';
     options();
     dialog.showModal();
@@ -195,7 +207,7 @@ export function eventSheet(invoke, refresh) {
     summary.replaceChildren();
     const date = (ms) =>
       event.allDay ? new Date(ms).toISOString().slice(0, 10) : moment(ms);
-    const laterSeries = Boolean(!event.readOnly && event.seriesId && event.seriesId !== event.id);
+    const laterSeries = Boolean(!event.readOnly && event.seriesId && event.seriesId !== event.id && calendar?.account);
     const alerts = [alertLabel(event.reminderMinutes), alertLabel(event.secondReminderMinutes)].filter(Boolean);
     for (const text of [
       event.title,
@@ -239,6 +251,8 @@ export function eventSheet(invoke, refresh) {
     event.preventDefault();
     el('save').click();
   };
+  el('form').addEventListener('input', clearRepeatScope);
+  dialog.addEventListener('close', clearRepeatScope);
   el('save').onclick = () => {
     if (!el('form').reportValidity()) return;
     const allDay = el('allDay').checked;
@@ -248,7 +262,7 @@ export function eventSheet(invoke, refresh) {
     try {
       const startMs = read('start');
       const endMs = Math.max(read('end'), allDay ? startMs + 86400000 : 0);
-      submit(editing ? 'edit' : 'create', {
+      const fields = {
         calendarId,
         title: el('title').value,
         location: el('location').value,
@@ -272,15 +286,45 @@ export function eventSheet(invoke, refresh) {
               secondReminderMinutes: Number(el('second').value),
             }
           : {}),
-      });
+      };
+      if (editing && isLocalSeries(editing)) {
+        pendingScope = { action: 'edit', fields };
+        el('repeatScopeText').textContent = 'This is a repeating event.';
+        el('scopeThis').textContent = 'Save for this event only';
+        el('scopeFuture').textContent = 'Save for future events';
+        el('repeatScope').hidden = false;
+        el('scopeThis').focus();
+        return;
+      }
+      submit(editing ? 'edit' : 'create', fields);
     } catch (error) {
       dialog.querySelector('[role=alert]').textContent = error.message;
     }
   };
   el('remove').onclick = () => {
+    if (editing && isLocalSeries(editing)) {
+      pendingScope = { action: 'delete', fields: {} };
+      el('repeatScopeText').textContent = 'This is a repeating event.';
+      el('scopeThis').textContent = 'Delete this event only';
+      el('scopeFuture').textContent = 'Delete all future events';
+      el('repeatScope').hidden = false;
+      el('scopeThis').focus();
+      return;
+    }
     if (el('remove').textContent === 'Delete Event') el('remove').textContent = 'Confirm delete';
     else submit('delete');
   };
+  for (const [id, scope] of [
+    ['scopeThis', 'this'],
+    ['scopeFuture', 'future'],
+  ]) {
+    el(id).onclick = () => {
+      if (!pendingScope) return;
+      const { action, fields } = pendingScope;
+      clearRepeatScope();
+      submit(action, { ...fields, scope });
+    };
+  }
   el('cancel').onclick = () => dialog.close();
   el('close').onclick = () => detail.close();
   for (const button of document.querySelectorAll('[data-response]'))

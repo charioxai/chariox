@@ -125,7 +125,7 @@ export function createCalendar({
       if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw Error('Check the search limit.');
       const { startMs = null, endMs = null, calendarId = null, includeHidden = true } = input;
       const run = () => ({
-        events: store.search({ query, startMs, endMs, calendarId, limit, includeHidden }).map(visible),
+        events: store.search({ query, startMs, endMs, calendarId, limit, includeHidden, nowMs: now() }).map(visible),
       });
       if (startMs != null && endMs != null) {
         return readWithRange({ startMs, endMs, calendarId }, run);
@@ -161,13 +161,27 @@ export function createCalendar({
   function prepare(action, input, confirmed) {
     const old = action === 'create' ? null : store.event(input.id);
     if (old?.readOnly) throw Error('Change this recurring event in its source calendar.');
-    if (old?.seriesId && old.seriesId !== old.id) throw Error('Edit the first event to change the series.');
     if (action !== 'create' && (!old || input.revision !== old.revision))
       throw Error('Event changed. Refresh and try again.');
-    const event = { location: '', notes: '', guests: [], reminderMinutes: -1, ...old, ...input };
+    const { scope: requestedScope, ...fields } = input;
+    const scope = requestedScope ?? 'all';
+    if (!['this', 'future', 'all'].includes(scope)) throw Error('Choose which repeating events to change.');
+    const event = { location: '', notes: '', guests: [], reminderMinutes: -1, ...old, ...fields };
     const calendar = store.calendars().find((c) => c.id === event.calendarId);
     if (!calendar || calendar.readOnly || (old && old.calendarId !== event.calendarId))
       throw Error('Choose a writable calendar.');
+    if (calendar.account && scope !== 'all')
+      throw Error('Only local repeating events support changing this or future occurrences.');
+    if (old?.seriesId && old.seriesId !== old.id && (calendar.account || scope === 'all'))
+      throw Error('Edit the first event to change the series.');
+    if (action === 'edit' && scope === 'this') {
+      delete event.seriesId;
+      event.repeat = '';
+      event.until = '';
+    } else if (action === 'edit' && scope === 'future' && !event.repeat) {
+      delete event.seriesId;
+      event.until = '';
+    }
     if (action === 'respond' && !old.invited) throw Error('This event has no invitation.');
     if (old?.invited && action !== 'respond') throw Error('Reply to this invitation instead.');
     const supportsOptions = !calendar.account || calendar.authKind === 'secret';
@@ -190,7 +204,7 @@ export function createCalendar({
       throw Error(
         notify ? 'Use the confirmed meeting action for events with guests.' : 'Use the private event action.',
       );
-    return { calendar, event, old };
+    return { calendar, event, old, scope };
   }
 
   const meetings = { invite: 'create', update_meeting: 'edit', cancel_meeting: 'delete', respond: 'respond' };
@@ -257,10 +271,11 @@ export function createCalendar({
     tools['calendar_' + action] = (input) => serial(() => apply(action, input, false));
   }
   async function apply(action, input, confirmed, undoing = false) {
-    const { calendar, event, old } = prepare(action, input, confirmed);
+    const { calendar, event, old, scope } = prepare(action, input, confirmed);
+    const detachedRoot = action === 'edit' && scope === 'this' && old?.seriesId && old.id === old.seriesId;
     const { updated, signature, recovered } = calendar.account
       ? await writeRemote(store, remote, calendar, action, event, undoing)
-      : { updated: { ...event, id: event.id ?? randomUUID(), revision: randomUUID() } };
+      : { updated: { ...event, id: detachedRoot ? randomUUID() : (event.id ?? randomUUID()), revision: randomUUID() } };
     if (recovered) {
       store.commit(() => {
         store.finishWrite(signature);
@@ -274,10 +289,14 @@ export function createCalendar({
     const primary = series[0] ?? updated;
     store.commit(() => {
       if (signature) store.finishWrite(signature);
-      if (action !== 'create') store.removeSeries(event.id);
+      if (action !== 'create') {
+        if (scope === 'this') store.remove(old.id);
+        else if (scope === 'future') store.removeSeriesFrom(old.seriesId ?? old.id, old.startMs);
+        else store.removeSeries(old?.seriesId ?? event.id);
+      }
       for (const entry of series) store.put(entry);
       store.undo =
-        confirmed || undoing
+        confirmed || undoing || scope !== 'all'
           ? null
           : {
               changeId: randomUUID(),
@@ -289,7 +308,7 @@ export function createCalendar({
               old,
             };
     });
-    if (action !== 'create') await Promise.resolve(notifications.clear([event.id])).catch(warn);
+    if (action !== 'create') await Promise.resolve(notifications.clear([old?.id ?? event.id])).catch(warn);
     await remind().catch(warn);
     return action === 'delete' ? { deleted: true } : visible(primary);
   }
