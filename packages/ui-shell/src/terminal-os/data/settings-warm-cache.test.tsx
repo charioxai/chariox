@@ -98,6 +98,60 @@ test("row 1600: useBrowserSignedInSites renders cached signed-in sites immediate
   assert.notEqual(latest!.byKernel.get(k1)?.status, "ready", "separate host session must not inherit cached sites")
 })
 
+test("row 1600: useBrowserSignedInSites clears cache on DataStore.purge / settlePrincipal and drops late Account A sign-out replies on same host", async t => {
+  const store = createDataStore({ principal: "user-a", persistence: null })
+  let stallReads = false
+  let resolveLateSignOut!: (value: unknown) => void
+  const host = {
+    open(_id: KernelId) {
+      return {
+        client: Promise.resolve({
+          send(req: Record<string, unknown>) {
+            const cmd = (req.KernelBrowser as { command?: { op?: string } } | undefined)?.command
+            if (cmd?.op === "sign_out_site") return new Promise(resolve => { resolveLateSignOut = resolve })
+            if (stallReads) return new Promise(() => {})
+            return Promise.resolve({ KernelBrowser: { result: { state: "ready", sites: [{ site: "account-a.example", cookie_count: 2 }] } } })
+          },
+        }),
+        close: async () => {},
+      }
+    },
+  } as unknown as RoomBrowserHost
+
+  let latest: { byKernel: ReadonlyMap<KernelId, BrowserSitesState>; signOut: (id: KernelId, site: string) => Promise<boolean> } | null = null
+  function Probe() {
+    const result = useBrowserSignedInSites(host, [k1])
+    latest = { byKernel: result.byKernel, signOut: result.signOut }
+    return <div data-status={result.byKernel.get(k1)?.status ?? "none"} />
+  }
+
+  const el = document.createElement("div")
+  document.body.append(el)
+  const root = createRoot(el)
+  t.after(async () => { await act(async () => root.unmount()); el.remove() })
+
+  await act(async () => root.render(<DataProvider store={store}><Probe /></DataProvider>))
+  await flush()
+  assert.equal(latest!.byKernel.get(k1)?.sites[0]?.site, "account-a.example")
+
+  // Start sign-out under Account A, unmount, then purge + switch principal to Account B on the SAME host.
+  const pendingSignOut = latest!.signOut(k1, "account-a.example")
+  await flush()
+  await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
+  stallReads = true
+  await act(async () => { await store.purge() })
+  await act(async () => { await store.settlePrincipal("user-b") })
+
+  // Late Account A sign-out reply resolving after retirement must NOT repopulate cache.
+  await act(async () => {
+    resolveLateSignOut({ KernelBrowser: { result: { state: "ready", sites: [{ site: "account-a-leftover.example", cookie_count: 1 }] } } })
+    await pendingSignOut
+  })
+
+  await act(async () => root.render(<DataProvider store={store}><Probe /></DataProvider>))
+  assert.notEqual(latest!.byKernel.get(k1)?.status, "ready", "Account B must not inherit Account A's cached signed-in sites on same host")
+})
+
 test("row 1600: useCallAgentSettings seeds synchronously from DataStore on reopen and writes confirmed saves back", async t => {
   const store = createDataStore({ principal: "user-1", persistence: null })
   const launchStore = createStore<LaunchState>({ byKernel: {} })
