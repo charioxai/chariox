@@ -917,3 +917,135 @@ async fn a_settings_update_written_over_an_acknowledgement_keeps_the_acknowledge
         "the settings update never writes the old binding over the acknowledged turn's run"
     );
 }
+
+/// Whoever finds a message recorded as taken by the other machine finds it in the open windows
+/// too. The commit that stores the receipt shows it, a commit that fails does not, and a later
+/// acknowledgement does not show it again.
+#[tokio::test]
+async fn the_receipt_of_a_message_and_its_echo_are_visible_together_and_once() {
+    use crate::runtime::state::remote_prompt_owned_state::RemotePromptDispatchSettlement;
+    for queued in [true, false] {
+        let mut app = crate::test_support::bootstrap_authenticated_app(
+            crate::config::DaemonConfig::for_tests(),
+        )
+        .unwrap();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::session::CreateSessionRequest::new(
+                "workspace-1",
+                "worktree-1",
+            ))
+            .unwrap();
+        let [sender, other] = ["sender", "other"].map(|client| {
+            crate::app::KernelSessionService::new(&mut app)
+                .attach(crate::attachment::AttachRequest::new(
+                    session.id(),
+                    client,
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ))
+                .unwrap()
+        });
+        app.agents
+            .bind_remote_execution(
+                agent.id(),
+                crate::agent::RemoteAgentBinding {
+                    worker_kernel_id: "worker-1".into(),
+                    worker_machine_id: "machine-1".into(),
+                    execution_lease_id: "lease-1".into(),
+                    leased_agent_id: "leased-agent-1".into(),
+                    active_worker_provider_run_id: None,
+                    relay_url: None,
+                    relay_token: None,
+                    relay_peer_protocol_version: Some(
+                        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                    ),
+                    worker_worktree_id: None,
+                },
+            )
+            .unwrap();
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let owned = &runtime.owned;
+        let submitted = owned
+            .submit_remote_prepared_prompt(&crate::app::KernelPreparedPromptSubmission {
+                session_id: session.id().to_string(),
+                prompt: crate::session::PromptQueueItem::new(
+                    "pending",
+                    sender.id(),
+                    agent.id(),
+                    "shown with its receipt",
+                    crate::session::PromptStatus::Queued,
+                ),
+                force_queue: queued,
+                refresh_projection: true,
+            })
+            .unwrap()
+            .unwrap();
+        let dispatch = if queued {
+            owned
+                .advance_next_queued_remote_prompt_dispatch(session.id(), agent.id())
+                .unwrap()
+                .unwrap()
+        } else {
+            submitted
+        }
+        .remote_dispatch
+        .expect("the message starts on the other machine");
+        let echoes = || {
+            [&sender, &other].map(|window| {
+                owned
+                    .terminal_stream
+                    .drain_output_records(session.id(), window.id())
+                    .into_iter()
+                    .filter(|record| record.kind == crate::terminal::TerminalOutputKind::PromptEcho)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let database = rusqlite::Connection::open(owned.durable_state_store.path()).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER fail_receipt BEFORE INSERT ON durable_state_events
+                 WHEN NEW.kind = 'session.prompt_state.updated'
+                 BEGIN SELECT RAISE(FAIL, 'injected receipt failure'); END;",
+            )
+            .unwrap();
+        owned
+            .settle_remote_dispatch_if_current(&dispatch, Ok(SUCCESSOR_RUN))
+            .expect_err("the receipt cannot be stored yet");
+        assert!(echoes().iter().all(Vec::is_empty), "queued={queued}");
+        database
+            .execute_batch("DROP TRIGGER fail_receipt;")
+            .unwrap();
+
+        assert!(matches!(
+            owned
+                .settle_remote_dispatch_if_current(&dispatch, Ok(SUCCESSOR_RUN))
+                .unwrap(),
+            RemotePromptDispatchSettlement::Settled(_)
+        ));
+        let [to_sender, to_other] = echoes();
+        assert_eq!(to_sender.len(), usize::from(queued), "queued={queued}");
+        assert_eq!(to_other.len(), 1, "queued={queued}");
+        let echo = &to_other[0];
+        assert_eq!(echo.prompt_id.as_deref(), Some(dispatch.prompt_id.as_str()));
+        assert_eq!(echo.agent_id.as_deref(), Some(agent.id()));
+        assert!(echo.sequence.is_some(), "the echo names its history row");
+        let run = if queued {
+            crate::provider::projected_leased_provider_run_id("leased-agent-1", SUCCESSOR_RUN)
+        } else {
+            SUCCESSOR_RUN.to_string()
+        };
+        assert_eq!(echo.provider_run_id, run);
+
+        assert!(matches!(
+            owned
+                .settle_remote_dispatch_if_current(&dispatch, Ok(SUCCESSOR_RUN))
+                .unwrap(),
+            RemotePromptDispatchSettlement::Superseded
+        ));
+        runtime
+            .finish_remote_prompt_dispatch(dispatch, Ok(SUCCESSOR_RUN.to_string()))
+            .await
+            .unwrap();
+        assert!(echoes().iter().all(Vec::is_empty), "queued={queued}");
+    }
+}

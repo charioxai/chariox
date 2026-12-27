@@ -107,11 +107,11 @@ impl KernelRuntimeState {
                 outcome => break outcome?,
             }
         };
-        let (settled_prompt, remote_provider_run_id) = match (settlement, result) {
+        let settled_prompt = match (settlement, result) {
             (RemotePromptDispatchSettlement::Settled(prompt), Ok(run)) => {
                 self.bind_leased_agent_task(&dispatch, &run);
                 self.record_leased_event_receipt(&dispatch, Some(&run), "accepted");
-                (prompt, run)
+                prompt
             }
             (RemotePromptDispatchSettlement::Rejected(settlement), result) => {
                 self.owned.provider_process_projection.invalidate();
@@ -152,29 +152,6 @@ impl KernelRuntimeState {
         let owned = &self.owned;
         owned.provider_process_projection.invalidate();
         let _ = owned.session_snapshot(&dispatch.session_id)?;
-        if settled_prompt.durable_initially_queued() == Some(true) {
-            let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(
-                &dispatch.leased_agent_id,
-                &remote_provider_run_id,
-            );
-            owned.echo_promoted_queued_prompt_to_attachments(
-                &dispatch.session_id,
-                &projected_provider_run_id,
-                &dispatch.prompt_id,
-                &dispatch.source_attachment_id,
-                &dispatch.prompt,
-                &dispatch.attachments,
-            );
-        } else {
-            owned.echo_prompt_to_other_attachments(
-                &dispatch.session_id,
-                &remote_provider_run_id,
-                &dispatch.prompt_id,
-                &dispatch.source_attachment_id,
-                &dispatch.prompt,
-                &dispatch.attachments,
-            );
-        }
         owned.update_metaagent_event_prompt_delivery_for_prompt(
             &dispatch.prompt_id,
             crate::runtime::metaagent_event::MetaagentEventPromptDeliveryStatus::Delivered,

@@ -1782,8 +1782,41 @@ impl KernelRuntimeOwnedState {
         merge_key: Option<String>,
         sequence: Option<u64>,
     ) {
+        if let Some(echo) = self.prepare_prompt_echo(
+            session_id,
+            provider_run_id,
+            agent_id_override,
+            prompt_id,
+            source_attachment_id,
+            prompt,
+            attachments,
+            recipient_attachment_ids,
+            prompt_origin_override,
+            merge_key,
+            sequence,
+        ) {
+            self.show_prepared_prompt_echo(&echo);
+            self.notify_metaagent_trace_activity(session_id, echo.agent_id.as_deref());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_prompt_echo(
+        &self,
+        session_id: &str,
+        provider_run_id: &str,
+        agent_id_override: Option<&str>,
+        prompt_id: &str,
+        source_attachment_id: &str,
+        prompt: &str,
+        attachments: &[crate::session::PromptAttachment],
+        recipient_attachment_ids: Vec<String>,
+        prompt_origin_override: Option<crate::session::PromptOrigin>,
+        merge_key: Option<String>,
+        sequence: Option<u64>,
+    ) -> Option<PreparedPromptEcho> {
         if recipient_attachment_ids.is_empty() {
-            return;
+            return None;
         }
         let mut bytes = self
             .room_secret_observations
@@ -1849,19 +1882,79 @@ impl KernelRuntimeOwnedState {
             agent_id.as_deref(),
             recipient_attachment_ids,
         );
-        self.terminal_stream.fan_out_prompt_output_with_merge_key(
-            session_id,
-            provider_run_id,
-            agent_id.as_deref(),
-            prompt_id,
+        Some(PreparedPromptEcho {
+            session_id: session_id.to_string(),
+            provider_run_id: provider_run_id.to_string(),
+            agent_id,
+            prompt_id: prompt_id.to_string(),
             prompt_origin,
-            source_attachment_id,
+            source_attachment_id: source_attachment_id.to_string(),
             merge_key,
             sequence,
             recipient_attachment_ids,
-            &bytes,
+            bytes,
+        })
+    }
+
+    /// Takes the terminal stream's lock only.
+    pub fn show_prepared_prompt_echo(&self, echo: &PreparedPromptEcho) {
+        self.terminal_stream.fan_out_prompt_output_with_merge_key(
+            &echo.session_id,
+            &echo.provider_run_id,
+            echo.agent_id.as_deref(),
+            &echo.prompt_id,
+            echo.prompt_origin,
+            &echo.source_attachment_id,
+            echo.merge_key.clone(),
+            echo.sequence,
+            echo.recipient_attachment_ids.clone(),
+            &echo.bytes,
         );
-        self.notify_metaagent_trace_activity(session_id, agent_id.as_deref());
+    }
+
+    /// The echo of a message another machine is about to be recorded as having taken. A message
+    /// that waited in the queue goes to every window, one sent directly to all but its sender's.
+    pub fn prepare_remote_dispatch_echo(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+        worker_run_id: &str,
+    ) -> Option<PreparedPromptEcho> {
+        let session = self.session_store.get_session(&dispatch.session_id).ok()?;
+        let prompt = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &dispatch.agent_id)
+            .filter(|active| active.id() == dispatch.prompt_id)?;
+        let mut recipient_attachment_ids = self
+            .attachment_store
+            .list_session_attachment_ids(&dispatch.session_id);
+        let provider_run_id = if prompt.durable_initially_queued() == Some(true) {
+            crate::provider::projected_leased_provider_run_id(
+                &dispatch.leased_agent_id,
+                worker_run_id,
+            )
+        } else {
+            // A recovery envelope carries the provider's resume text, not a person's message.
+            if crate::runtime::state::is_internal_recovery_prompt_attachment(
+                &dispatch.source_attachment_id,
+            ) {
+                return None;
+            }
+            recipient_attachment_ids.retain(|id| id != &dispatch.source_attachment_id);
+            worker_run_id.to_string()
+        };
+        self.prepare_prompt_echo(
+            &dispatch.session_id,
+            &provider_run_id,
+            Some(&dispatch.agent_id),
+            &dispatch.prompt_id,
+            &dispatch.source_attachment_id,
+            &dispatch.prompt,
+            &dispatch.attachments,
+            recipient_attachment_ids,
+            None,
+            None,
+            None,
+        )
     }
 
     pub fn agent_trace_recipient_attachment_ids(
@@ -1930,6 +2023,21 @@ impl KernelRuntimeOwnedState {
                 .record_target_activity(session_id, agent_id);
         }
     }
+}
+
+/// A prompt echo with everything read that needs a lock, ready to show.
+#[derive(Debug)]
+pub struct PreparedPromptEcho {
+    session_id: String,
+    provider_run_id: String,
+    agent_id: Option<String>,
+    prompt_id: String,
+    prompt_origin: Option<crate::session::PromptOrigin>,
+    source_attachment_id: String,
+    merge_key: Option<String>,
+    sequence: Option<u64>,
+    recipient_attachment_ids: Vec<String>,
+    bytes: Vec<u8>,
 }
 
 pub fn warn_operational_history_append_failed(
