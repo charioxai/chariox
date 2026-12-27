@@ -17,7 +17,7 @@ import type { AgentPathStep } from "./sub-agent-path.js"
 import { SettingRefusal, type ReportedSettings } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { useCarryAgent } from "./carry-state.js"
-import { fullReplyPending, livenessWithoutShownCards, longMessages, savingStopped, savingStoppedAdvice, savingStoppedForGuest, stopTurnOf, turnOutcomeFailed, waitReasonText, withRunningTurn } from "@chariox/terminal-domain"
+import { fullReplyPending, launchOf, livenessWithoutShownCards, longMessages, savingStopped, savingStoppedAdvice, savingStoppedForGuest, stopTurnOf, turnOutcomeFailed, waitReasonText, withRunningTurn } from "@chariox/terminal-domain"
 import { RoomTranscript } from "./room-transcript.js"
 import { PaneFind, PromptFailures, RoomWork } from "./lazy-surfaces.js"
 import { useAgentNotices } from "./data/person-notices.js"
@@ -236,6 +236,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
     const filtered = roomPasskeys.filter(entry => !room.interactions.some(interaction => interaction.id === entry.prompt.interactionId))
     return filtered.length > 0 ? filtered : EMPTY_PASSKEYS
   }, [roomPasskeys, room.interactions])
+  const catalog = useSyncExternalStore(navigator.launch.subscribe, () => launchOf(navigator.launch.get(), kernelId).catalog?.catalog)
   const operationStatuses = useMemo(() => {
     const all = room.operationStatuses
     if (!all || all.length === 0) return EMPTY_OPERATIONS
@@ -461,7 +462,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
         {creation?.machine ? machines?.renderProgress(creation.machine,
           cancelCreatingMachine ? () => { void cancelCreatingMachine(creation.id) } : undefined) : null}
         {creation?.progress ? <p className="pane-transcript-progress" role="status">{creation.progress}</p> : null}
-        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={liveness} hideClock={agent.status === "unreachable" || (!stopping && inlineConfirmOnly)} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
+        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={liveness} hideClock={agent.status === "unreachable" || (!stopping && inlineConfirmOnly)} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} catalog={catalog} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
           : openFailure ? <p className="pane-transcript-progress" role="alert" data-room-open-error>{openFailure}</p>
           : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {subAgent?.reason && !(shownTranscript?.turns.at(-1)?.outcome && turnOutcomeFailed(shownTranscript.turns.at(-1)!.outcome!)) ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{subAgent.reason}</p></div> : null}

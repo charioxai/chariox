@@ -54,12 +54,38 @@ test("row 2174: the page renders notices by the kernel's notice_kind field, not 
 })
 
 test("a permission change is said in the words of the menu", () => {
-  assert.equal(terminalRuntimeNoticeText("Permission changed to yolo by you."), "Permission changed to Full access by you.")
+  assert.equal(terminalRuntimeNoticeText("Permission changed to yolo by you."), "Permission changed to Full access.")
   assert.equal(
     terminalRuntimeNoticeText("Mode changed to plan, permission changes to required by you when this turn ends."),
-    "Mode changed to plan, permission changes to Ask first by you when this turn ends.",
+    "Mode changed to plan, permission changes to Ask first when this turn ends.",
   )
-  assert.equal(terminalRuntimeNoticeText("Model changed to yolo by you."), "Model changed to yolo by you.")
+  assert.equal(terminalRuntimeNoticeText("Model changed to yolo by you."), "Model changed to Yolo.")
+})
+
+test("row 2589: model switch notice uses display name in plain prose and omits redundant 'by you'", () => {
+  assert.equal(
+    terminalRuntimeNoticeText("Model changes to opencode/mimo-v2.6-flash-free by you when this turn ends."),
+    "Model changes to MiMo V2.6 Flash Free when this turn ends.",
+  )
+  assert.equal(
+    terminalRuntimeNoticeText("Model changed to opencode/mimo-v2.6-flash-free by you, continuing."),
+    "Model changed to MiMo V2.6 Flash Free, continuing.",
+  )
+  assert.equal(
+    terminalRuntimeNoticeText("Model changes to opencode/mimo-v2.6-flash-free by worker-1 when this turn ends."),
+    "Model changes to MiMo V2.6 Flash Free by worker-1 when this turn ends.",
+  )
+  assert.equal(
+    terminalRuntimeNoticeText("Model changes to opencode/mimo-v2.6-flash-free by an outside agent, for you when this turn ends."),
+    "Model changes to MiMo V2.6 Flash Free by an outside agent, for you when this turn ends.",
+  )
+  assert.equal(
+    terminalRuntimeNoticeText(
+      "Model changes to opencode/customx-v1 by you when this turn ends.",
+      { connected: ["opencode"], default: {}, all: [{ id: "opencode", name: "OpenCode Zen", models: { "customx-v1": { id: "customx-v1", name: "CustomX V1", status: "active", variants: {} } } }] },
+    ),
+    "Model changes to CustomX V1 when this turn ends.",
+  )
 })
 
 test("row 2175: kernel notices about cost, time limits, sudo, sign-in, lost context, settings, wakes and workflows render", () => {

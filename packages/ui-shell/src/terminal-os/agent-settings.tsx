@@ -134,7 +134,7 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
   }
   const label = (field: AgentMenuField): string | null => {
     if (!config) return null
-    if (field === "model") return hasNamedProvider(config.provider) && config.model ? modelDisplayName(config.model) : formatBackendProviderLabel(config.provider)
+    if (field === "model") return hasNamedProvider(config.provider) && config.model ? catalogModelDisplayName(effortCatalogOf(launch, config)?.catalog ?? baseCatalogOf(launch, config.workerKernelId)?.catalog, config.model, config.provider) : formatBackendProviderLabel(config.provider)
     if (field === "effort") {
       const base = config.effort || ""
       const tier = config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : ""

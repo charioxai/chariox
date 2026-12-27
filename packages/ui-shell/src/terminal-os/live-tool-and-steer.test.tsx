@@ -365,8 +365,8 @@ test("Row 1643: the conversation says a permission change in the words of the me
       session={{ kernelId: "k1" as never, roomId: "r1" } as never}
     />,
   )
-  assert.match(html, /data-room-notices[^]*Permission changed to Full access by you\./, "older history, above the turns")
-  assert.match(html, /Permission changed to Ask first by you\./, "inside a turn")
+  assert.match(html, /data-room-notices[^]*Permission changed to Full access\./, "older history, above the turns")
+  assert.match(html, /Permission changed to Ask first\./, "inside a turn")
   assert.doesNotMatch(html, /changed to (yolo|required)/)
   assert.match(html, /Leave my word yolo alone/, "what a person wrote stays as written")
 })
@@ -595,7 +595,7 @@ test("v0.1.3 failed turn: error stands once in the red box without a duplicate s
     { kind: "stream_ended", reason: "The provider stopped responding, so Chariox stopped this reply.", retryable: true },
     [
       "tour-agent stopped: The provider stopped responding, so Chariox stopped this reply. Send the request again.",
-      "Permission changed to Full access by you.",
+      "Permission changed to Full access.",
       "Live voice stopped: The phone's voice took over.",
     ],
   )
@@ -606,7 +606,7 @@ test("v0.1.3 failed turn: error stands once in the red box without a duplicate s
     "error reason appears once (in the red box only), not repeated in a status row above it",
   )
   assert.doesNotMatch(streamEndedHtml, /tour-agent stopped:/, "duplicate stopped status row is suppressed")
-  assert.match(streamEndedHtml, /Permission changed to Full access by you\./, "unrelated status notices stay visible")
+  assert.match(streamEndedHtml, /Permission changed to Full access\./, "unrelated status notices stay visible")
   assert.match(streamEndedHtml, /Live voice stopped: The phone&#39;s voice took over\.|Live voice stopped: The phone's voice took over\./, "unrelated stopped notices stay visible")
 
   const usageLimitHtml = renderFailed(
@@ -615,4 +615,40 @@ test("v0.1.3 failed turn: error stands once in the red box without a duplicate s
   )
   assert.equal((usageLimitHtml.match(/class="ap-error-final"/g) ?? []).length, 1, "usage-limit red box renders once")
   assert.doesNotMatch(usageLimitHtml, /tour-agent stopped:/, "duplicate usage-limit stopped status row is suppressed")
+})
+
+test("Row 2589: mid-turn model switch status shows display name without raw slug or 'by you'", () => {
+  const notice = { entry_index: 3, entry: { kind: "notice", text: "Model changes to opencode/mimo-v2.6-flash-free by you when this turn ends." } }
+  const turn = {
+    turn_id: "turn-1", started_at_ms: Date.now() - 60_000, lifecycle: "open",
+    user_prompt: { entry_index: 2, entry: { kind: "user_prompt", text: "OPEN_TODO: Open an app for me." } },
+    entries: [notice],
+  } as unknown as SessionHistoryOutlineTurn
+  const html = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{ turns: [turn], notices: [], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null } as never}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(html, /Model changes to MiMo V2\.6 Flash Free when this turn ends\./)
+  assert.doesNotMatch(html, /opencode\/mimo-v2\.6-flash-free/)
+  assert.doesNotMatch(html, /by you/)
+
+  const catalogHtml = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      catalog={{ connected: ["opencode"], default: {}, all: [{ id: "opencode", name: "OpenCode Zen", models: { "customx-v1": { id: "customx-v1", name: "CustomX V1", status: "active", variants: {} } } }] }}
+      transcript={{
+        turns: [{
+          ...turn,
+          entries: [{ entry_index: 3, entry: { kind: "notice", text: "Model changes to opencode/customx-v1 by you when this turn ends." } }],
+        }],
+        notices: [], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null,
+      } as never}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(catalogHtml, /Model changes to CustomX V1 when this turn ends\./)
+  assert.doesNotMatch(catalogHtml, /opencode\/customx-v1/)
 })

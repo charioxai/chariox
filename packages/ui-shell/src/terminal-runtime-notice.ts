@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { RuntimeNoticeKind, SessionHistoryNoticeReason } from "@chariox/kernel-client"
+import { catalogModelDisplayName, type ProviderCatalog } from "@chariox/terminal-domain"
 
 export type TerminalRuntimeNoticeEffect = "failure" | "info"
 
@@ -27,9 +28,15 @@ export function terminalRuntimeNoticeShouldRenderInAgentPane(
   return typeof message === "string" && message.trim().length > 0 && noticeKind !== "internal"
 }
 
-/** The machine names a permission by its stored value; the menus call the two "Full access" and "Ask first". */
-export function terminalRuntimeNoticeText(message: string): string {
-  return message.replace(/\b(permission change[ds] to )(yolo|required)\b/gi, (_, words: string, value: string) => words + (value.toLowerCase() === "yolo" ? "Full access" : "Ask first"))
+const settingsChangeNoticePattern = /^(?:provider|account|model|effort|mode|permission|directory) change[ds] to /i
+
+/** Present a settings-change notice in the words of the menus: clean model display names, permission labels, and no redundant "by you". */
+export function terminalRuntimeNoticeText(message: string, catalog?: ProviderCatalog | null): string {
+  if (!settingsChangeNoticePattern.test(message.trim())) return message
+  return message
+    .replace(/\b(permission change[ds] to )(yolo|required)\b/gi, (_, words: string, value: string) => words + (value.toLowerCase() === "yolo" ? "Full access" : "Ask first"))
+    .replace(/\b(model change[ds] to )([^\s,]+?)(?=(?:, | by | when |\.$|$))/gi, (_, words: string, value: string) => words + catalogModelDisplayName(catalog, value))
+    .replace(/ by you(?=(?: when (?:this turn|its background command) ends|, continuing)?\.$)/, "")
 }
 
 export function terminalRuntimeNoticeEntryRole(

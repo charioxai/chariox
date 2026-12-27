@@ -6,7 +6,7 @@ import { PaneButton } from "../design-system/PaneButton.js"
 import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
-import { clockTime, dayAndClockTime, type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString, turnRows, type LongMessage, parseToolDisplay, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
+import { clockTime, dayAndClockTime, type ProviderCatalog, type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString, turnRows, type LongMessage, parseToolDisplay, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
 import { agentMessageDisplay, renderFreeformTranscriptEntry, steeredTag } from "../terminal/freeform-transcript-renderer.js"
 import { projectTerminalHistoryEntry } from "../terminal/history-output-records.js"
 import { entryHistorySequences, mergeTerminalOutputEntry } from "../terminal/output-entry-state.js"
@@ -34,7 +34,7 @@ const FIRST_PARTS = 12
 /** Each later frame draws as many more parts as fit in about this long, measured from the frame before. */
 const CHUNK_MS = 8
 
-export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript, roomNotices, session, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where PinnedWaitRow owns the active wait at the bottom of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void }) {
+export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript, roomNotices, session, catalog, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where PinnedWaitRow owns the active wait at the bottom of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly catalog?: ProviderCatalog | null | undefined; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void }) {
   // Stable per agent, so a re-render does not read the same image again.
   const readImage = useCallback((path: string) => session.readImage(agentId, path), [session, agentId])
   const readVisual = useCallback((path: string) => session.readVisual(agentId, path), [session, agentId])
@@ -112,8 +112,8 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     }
     if (byIndex.size === 0) return []
     const ordered = [...byIndex.values()].sort((a, b) => a.entry_index - b.entry_index)
-    return historyEntries(ordered, agentId, "room-notices")
-  }, [agentId, roomNotices, showStart, transcript.notices])
+    return historyEntries(ordered, agentId, "room-notices", catalog)
+  }, [agentId, catalog, roomNotices, showStart, transcript.notices])
   return <PaneMentionContext.Provider value={context}><PaneOpenRowsContext.Provider value={session}>
     {transcript.paging ? <div className="ap-skeleton" role="status" aria-label="Loading earlier turns"><i /><b /><b /></div> : showStart ? <p className="ap-start">Start of conversation{transcript.turns.length > 0 ? ` · ${dayAndClockTime(transcript.turns[0]!.started_at_ms)}` : ""}</p> : null}
     {leadingNotices.length > 0 ? <div className="ap-notices" data-room-notices>{leadingNotices.map(entry => entry.role === "error" ? <p key={entry.key} data-entry-key={entry.key} className="pane-transcript-progress" role="alert">{entry.text}</p> : <TranscriptEntry key={entry.key} entry={entry} />)}</div> : null}
@@ -121,7 +121,7 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     {transcript.turns.map(turn => {
       if (!whole && !limits.has(turn.turn_id)) return null
       const isLatest = transcript.turns.at(-1)?.turn_id === turn.turn_id
-      return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} turn={turn} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} suppressLiveWait={suppressLiveWait} />
+      return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} turn={turn} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} suppressLiveWait={suppressLiveWait} />
     })}
   </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
 })
@@ -147,6 +147,7 @@ type RoomTurnProps = {
   readonly agentId: string
   readonly transcript: Transcript
   readonly session: RoomSession
+  readonly catalog?: ProviderCatalog | null | undefined
   readonly waitingSince?: number
 }
 
@@ -158,6 +159,7 @@ function roomTurnPropsEqual(previous: RoomTurnProps, next: RoomTurnProps): boole
     previous.latest !== next.latest ||
     previous.agentId !== next.agentId ||
     previous.session !== next.session ||
+    previous.catalog !== next.catalog ||
     previous.onContinue !== next.onContinue ||
     previous.status !== next.status ||
     previous.statusSinceMs !== next.statusSinceMs ||
@@ -180,7 +182,7 @@ function roomTurnPropsEqual(previous: RoomTurnProps, next: RoomTurnProps): boole
 }
 
 // Memoized: a progressive chunk or streamed token changes only the affected turn.
-const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, session, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly, suppressLiveWait, limit, onParts }: RoomTurnProps) {
+const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, session, catalog, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly, suppressLiveWait, limit, onParts }: RoomTurnProps) {
   const article = useRef<HTMLElement | null>(null)
   const continuePending = useRef(false)
   const [continuing, setContinuing] = useState(false)
@@ -188,7 +190,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   const failed = outcome ? turnOutcomeFailed(outcome) : false
   useEffect(() => { if (outcome && failed) reportUiError("turn.failed", `${outcome.kind}${outcome.reason ? ` · ${outcome.reason}` : ""}`) }, [turn.turn_id, outcome?.kind, failed])
   // Every Room update renders every turn; a turn whose rows and loaded blobs are unchanged keeps its projection.
-  const { absorbed, entries, content } = useUnchanged([turn, agentId, ...(turn.blobs ?? []).map(blob => transcript.blobs[blob.blob_id])], () => turnContent(turn, transcript, agentId))
+  const { absorbed, entries, content } = useUnchanged([turn, agentId, catalog, ...(turn.blobs ?? []).map(blob => transcript.blobs[blob.blob_id])], () => turnContent(turn, transcript, agentId, catalog))
   const prompt = entries.find(entry => entry.role === "user")
   const usageResumePrompt = prompt !== undefined && isUsageResumePrompt(turn, prompt.sourceText ?? prompt.text)
   const hideSystemPrompt = prompt !== undefined && !usageResumePrompt && isHiddenKernelWakePrompt(turn, prompt.sourceText ?? prompt.text)
@@ -292,7 +294,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
         const { item } = part.item
         const unconfirmed = item.kind === "entry" && item.entry.role === "user" && item.entry.promptRole === "steering" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
         const nextUnconfirmed = item.kind === "blob" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
-        body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} unconfirmed={unconfirmed} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} nextUnconfirmed={nextUnconfirmed} />
+        body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} unconfirmed={unconfirmed} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} nextUnconfirmed={nextUnconfirmed} />
       } else {
         // The open turn's last call keeps its spinner between calls. Consecutive calls and thoughts fold under one line that says what
         // they did; a plan or a picture is never folded and splits them.
@@ -566,11 +568,11 @@ const RestOfMessage = memo(function RestOfMessage({ message, agentId, transcript
   return readOnly ? <span ref={row} aria-hidden="true" /> : null
 })
 
-const HistoryBlob = memo(function HistoryBlob({ blob, turnId, agentId, transcript, session, readOnly, nextUnconfirmed = false }: { readonly blob: NonNullable<SessionHistoryOutlineTurn["blobs"]>[number]; readonly turnId: string; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean; readonly nextUnconfirmed?: boolean }) {
+const HistoryBlob = memo(function HistoryBlob({ blob, turnId, agentId, transcript, session, catalog, readOnly, nextUnconfirmed = false }: { readonly blob: NonNullable<SessionHistoryOutlineTurn["blobs"]>[number]; readonly turnId: string; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly catalog?: ProviderCatalog | null | undefined; readonly readOnly: boolean; readonly nextUnconfirmed?: boolean }) {
   const { row, visible } = useVisibleOutput(readOnly)
   const loaded = transcript.blobs[blob.blob_id]
   useEffect(() => { if (!loaded && visible) void session.loadBlob(agentId, blob.blob_id) }, [session, agentId, blob.blob_id, Boolean(loaded), visible])
-  const entries = loaded ? historyEntries(loaded.entries ?? [], agentId, turnId) : null
+  const entries = loaded ? historyEntries(loaded.entries ?? [], agentId, turnId, catalog) : null
   return <section ref={row} className="terminal-os-history-blob" data-blob-id={blob.blob_id}>
     {entries ? entries.map((entry, index) => <TranscriptEntry key={entry.key} entry={entry} unconfirmed={entry.role === "user" && entry.promptRole === "steering" && (entries[index + 1]?.noticeReason === "steer_unconfirmed" || (index === entries.length - 1 && nextUnconfirmed))} />) : <div className="ap-skeleton" role="status" aria-label="Loading output"><b /><b /></div>}
   </section>
@@ -711,7 +713,7 @@ function deliveryNote(entry: Pick<TerminalOutputEntry, "noticeReason">): boolean
   return entry.noticeReason === "steer_unconfirmed" || entry.noticeReason === "prompt_unconfirmed"
 }
 
-function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string) {
+function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string, catalog?: ProviderCatalog | null) {
   const messages = longMessages(turn, transcript)
   const absorbed = new Set(messages.flatMap(message => message.blobs))
   // A message replaces its truncated row only once all of its blobs are here; a part of it would show less than the row does.
@@ -722,7 +724,7 @@ function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, ag
   const taken = new Set(messages.flatMap(message => message.rows))
   const inline = new Set(turnRows(turn).map(row => record(row)?.entry_index))
   const others = [...absorbed].flatMap(blob => (transcript.blobs[blob.blob_id]?.entries ?? []).filter(entry => !taken.has(entry) && !inline.has(record(entry)?.entry_index)))
-  const entries = joinCallRecords(historyEntries([...rows, ...complete.flatMap(message => message.rows), ...others], agentId, turn.turn_id))
+  const entries = joinCallRecords(historyEntries([...rows, ...complete.flatMap(message => message.rows), ...others], agentId, turn.turn_id, catalog))
   const waiting = messages.filter(message => !message.complete)
   const content = [
     ...entries.map(entry => ({ kind: "entry" as const, sequence: entry.sequence, entry })),
@@ -769,9 +771,9 @@ function joinCallRecords<T extends TerminalOutputEntry>(entries: readonly T[]): 
 }
 
 /** The kernel's canonical projection: fragments of one thought or message, and the running and completed snapshots of one tool, are one entry. */
-export function historyEntries(rows: readonly unknown[], agentId: string, turnId: string): (TerminalOutputEntry & { readonly sequence: number })[] {
+export function historyEntries(rows: readonly unknown[], agentId: string, turnId: string, catalog?: ProviderCatalog | null): (TerminalOutputEntry & { readonly sequence: number })[] {
   const entries = new Map<string, TerminalOutputEntry & { readonly sequence: number }>()
-  const projected = rows.map(row => projectTerminalHistoryEntry(row, { fallbackAgentId: agentId, mergeScope: turnId }))
+  const projected = rows.map(row => projectTerminalHistoryEntry(row, { fallbackAgentId: agentId, mergeScope: turnId, catalog }))
     .filter(projection => projection.state === "projected")
     .sort((a, b) => a.entryIndex - b.entryIndex || a.fragmentStart - b.fragmentStart)
   projected.forEach((projection, index) => {
