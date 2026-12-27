@@ -1952,6 +1952,41 @@ fn row_1845_the_persons_player_closes_between_two_replies() {
     bridge.stop_bridge("7").unwrap();
 }
 
+/// Row 2633: when the previous reply's player start is only observed at the start of the next reply,
+/// the next reply's own player start must not look like a failing-player restart and drop frames.
+#[test]
+fn row_2633_reply_after_late_previous_spawn_plays_whole_without_load() {
+    let phone = phone_with_two_outputs("q6-row2633-late-spawn");
+    let bridge = agent_bridge(&phone);
+    let handle = bridge.start_bridge("7", CallAudioUse::KernelVoice).unwrap();
+    let person = bridge.open_person_output(&handle).unwrap();
+    wait_until("the ear counts", || phone.file("default.sink") == EAR_SINK);
+
+    // Reply 1 writes one frame before the background writer has spawned its first player, then ends.
+    person.write_16khz_pcm(&[1; 640]).unwrap();
+    person.finish_turn_playback().unwrap();
+    wait_until("reply 1 plays whole", || {
+        heard(&phone, EAR_SINK).len() == 640
+    });
+    assert_eq!(phone.log("pacat.log").len(), 1);
+
+    // Reply 2 writes frame 1 and waits until reply 2's player has spawned and played frame 1,
+    // then writes frame 2 (like a real 20 ms frame stream). Frame 2 must not be dropped.
+    person.write_16khz_pcm(&[2; 640]).unwrap();
+    wait_until("reply 2 frame 1 plays", || {
+        heard(&phone, EAR_SINK).len() == 1280
+    });
+    assert_eq!(phone.log("pacat.log").len(), 2);
+
+    person.write_16khz_pcm(&[3; 640]).unwrap();
+    person.finish_turn_playback().unwrap();
+    wait_until("reply 2 plays whole", || {
+        heard(&phone, EAR_SINK).len() == 1920
+    });
+    assert_eq!(phone.log("pacat.log").len(), 2, "one player per reply");
+    bridge.stop_bridge("7").unwrap();
+}
+
 /// The modem of [`MockModemBackend`], writing what it does with a call into the log of the sound card's switches, so that
 /// both stand in one order.
 struct ModemOnTheCardsLog {
