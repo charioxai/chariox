@@ -46,11 +46,23 @@ export const launchCatalogScopeKey = (scope: LaunchCatalogScope): string =>
     ? JSON.stringify([scope.provider, scope.account, scope.workerKernelId])
     : JSON.stringify([scope.provider, scope.account])
 
+export function catalogRefreshRequest(scope?: LaunchCatalogScope) {
+  return {
+    GetProviderCatalog: scope
+      ? {
+          provider: scope.provider || null,
+          account_profiles: scope.provider ? { [providerAccountFamily(scope.provider)]: scope.account } : {},
+          execution_location: scope.workerKernelId ? { kind: "worker", kernel_ref: scope.workerKernelId } : { kind: "local" },
+        }
+      : {},
+  }
+}
+
 export function catalogRequest(protocol: number | null, known: CatalogRevisions | null, scope?: LaunchCatalogScope) {
   // Never claim to already hold `provider_commands` when the in-memory registry is empty; an empty string keeps the struct valid and forces the kernel to send it.
   const knownRevisions = known && registeredProviders().length === 0 ? { ...known, provider_commands: "" } : known
   return protocol !== null && protocol < clientCatalogSnapshotMinimumProtocol
-    ? { GetProviderCatalog: scope ? { provider: scope.provider || null, account_profiles: scope.provider ? { [providerAccountFamily(scope.provider)]: scope.account } : {}, execution_location: scope?.workerKernelId ? { kind: "worker", kernel_ref: scope.workerKernelId } : { kind: "local" } } : {} }
+    ? catalogRefreshRequest(scope)
     : { GetClientCatalogSnapshot: { scope: { provider: scope?.provider || null, account_profiles: scope?.provider ? { [providerAccountFamily(scope.provider)]: scope.account } : {}, execution_location: scope?.workerKernelId ? { kind: "worker", kernel_ref: scope.workerKernelId } : { kind: "local" } }, known: knownRevisions } }
 }
 
