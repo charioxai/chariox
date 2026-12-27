@@ -1572,10 +1572,17 @@ export class KernelBrowserHost {
       this.stopping = false;
     }
   }
+  visibleActiveTabId() {
+    const matched = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget)?.tab_id ?? null;
+    if (!this.pendingActive) return matched;
+    // An input selection intent on the already-active tab is not switching tabs or restoring an App window.
+    if (this.pendingActive.known && this.pendingActive.tab_id === matched) return matched;
+    return null;
+  }
   // MP-08/MP-10/MP-11: reconciles can overlap (a state poll beside input). They
   // apply in start order: an older observation reports the newer current tabs.
   tabState() {
-    const active = this.pendingActive ? null : [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget)?.tab_id ?? null;
+    const active = this.visibleActiveTabId();
     this.header.update([...this.tabs.values()], active, this.browser, this.tabGroups);
     // MP-08: private creation evidence for the kernel, stripped before client projection.
     const _tab_creation_actions = this.popupEvidence.inventory([...this.tabs.values()]);
@@ -1675,12 +1682,11 @@ export class KernelBrowserHost {
     const tabbed = this.chromeWindows?.bound?.tabbed;
     // MP-11: only the managed lockdown refuses fullscreen; without it no band is offered. The band is H.264 only.
     if (!this.h264 || !featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY") || this.chromium?.policy !== "managed" || !(tabbed?.isBandCurrent ?? tabbed?.isCurrent)?.()) return null;
-    const active = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget);
     // Protocol 530: the window's own popups (menus, omnibox dropdown, extension popups, bubbles).
     // MP-08/MP-10: restoring Apps temporarily focus their own windows. The
     // existing nullable selection stays unknown until restore settles; physical
     // input still checks the actual native target through activeTarget.
-    return { window_generation: tabbed.window_generation, active_tab_id: this.pendingActive ? null : active?.tab_id ?? null, auxiliary: this.chromeWindows.auxiliaryState() };
+    return { window_generation: tabbed.window_generation, active_tab_id: this.visibleActiveTabId(), auxiliary: this.chromeWindows.auxiliaryState() };
   }
   async reconcile({readOnly=false,focusWindow=false}={}) {
     const browser = this.browser, generation = this.generation;
@@ -1907,7 +1913,7 @@ export class KernelBrowserHost {
       }
     }
     if (observation < this.observed) return this.tabState();
-    const fallbackActive = !this.tabGroups && previous && [...this.tabs.values()].some(tab => tab.target_id === previous) ? previous : null;
+    const fallbackActive = previous && [...this.tabs.values()].some(tab => tab.target_id === previous) ? previous : null;
     this.activeTarget = restored?.target_id ?? nativeActive ?? fallbackActive;
     if (this.activeTarget !== previous) {
       await this.retireNativeForeground(this.activeTarget);
@@ -4046,6 +4052,7 @@ export class KernelBrowserHost {
       // a synchronous all-tab reconcile blocking the input lane (target/frame events update state).
       const activeMirrorFront = !agentRequest && !uploadResult && typeof this.tabGroups?.cachedActive === 'function' && this.activeTarget === tab.target_id && this.tabGroups.cachedActive() === tab.target_id;
       if (command.input.kind === 'mirror' && activeMirrorFront) {
+        if (selection && this.pendingActive === selection) this.pendingActive = null;
         const actionKind = command.input.action?.kind;
         if (['key', 'text', 'composition', 'set', 'scroll', 'scroll_to', 'selection', 'move', 'leave', 'focus', 'blur'].includes(actionKind)) {
           return this.observe(this.tabState(), null, scope);

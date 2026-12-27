@@ -9962,3 +9962,193 @@ test("v7 hidden-tabs-rest review P3-4: holdWatchedBackground holds a transferrin
   await host.keepBackground();
   assert.equal(host.backgroundHolds.has(targetA), false, "transfer-only background hold releases immediately after transfer completes");
 }, { backgroundIdleMs: 60 }));
+
+test("Row 2339: reconcile keeps previous active tab when tabGroups.active() transiently returns null", () => using(async ({ host }) => {
+  const first = await host.request({ op: "open", url: "https://example.com/first" });
+  const second = await host.request({ op: "open", url: "https://example.com/second", background: true });
+  const firstTarget = host.tabs.get(first.tab_id).target_id;
+  const secondTarget = host.tabs.get(second.tab_id).target_id;
+  let nativeActive = firstTarget;
+  let retired = 0;
+  let heldBg = 0;
+  host.tabGroups = { active: async () => nativeActive };
+  host.activeTarget = firstTarget;
+  const origRetire = host.retireNativeForeground.bind(host);
+  const origHold = host.holdWatchedBackground.bind(host);
+  host.retireNativeForeground = async (...args) => { retired++; return origRetire(...args); };
+  host.holdWatchedBackground = (...args) => { heldBg++; return origHold(...args); };
+
+  // 1. Transient null from tabGroups.active() while previous tab is still alive preserves activeTarget & active_tab_id.
+  nativeActive = null;
+  const transient = await host.reconcile();
+  assert.equal(host.activeTarget, firstTarget, "transient null native active must keep previous live target");
+  assert.equal(transient.active_tab_id, first.tab_id, "transient null native active must not report active_tab_id: null");
+  assert.equal(retired, 0, "keeping previous active target must not retire native foreground");
+  assert.equal(heldBg, 0, "keeping previous active target must not hold previous tab as background");
+
+  // 2. Real native switch to another tab still updates active_tab_id.
+  nativeActive = secondTarget;
+  const switched = await host.reconcile();
+  assert.equal(host.activeTarget, secondTarget);
+  assert.equal(switched.active_tab_id, second.tab_id);
+
+  // 3. Unmanaged native target (non-null) still supersedes previous managed tab and reports active_tab_id: null.
+  nativeActive = "unmanaged-chrome-target";
+  const unmanaged = await host.reconcile();
+  assert.equal(host.activeTarget, "unmanaged-chrome-target");
+  assert.equal(unmanaged.active_tab_id, null);
+
+  // 4. Closing the previously active tab while tabGroups.active() returns null drops activeTarget to null.
+  nativeActive = secondTarget;
+  await host.reconcile();
+  nativeActive = null;
+  await host.request({ op: "close", tab_id: second.tab_id, generation: second.generation });
+  assert.equal(host.activeTarget, null, "closing the active tab while native active is null must not retain a closed target");
+}));
+
+test("Row 2339: activeMirrorFront mirror middle-click clears its pendingActive and keeps active_tab_id", () => using(async ({ host, connection }) => {
+  const opener = await host.request({ op: "open", url: "https://example.com/opener" });
+  const openerTarget = host.tabs.get(opener.tab_id).target_id;
+  host.tabGroups = {
+    active: async () => openerTarget,
+    cachedActive: () => openerTarget,
+  };
+  host.activeTarget = openerTarget;
+  const send = connection.send.bind(connection);
+  host.mirror.resolveInput = async (_tab, input) => ({
+    fenced: false,
+    perform: async () => {
+      if (input.action?.kind === "click" && input.action?.button === "middle") {
+        await send("Target.createTarget", { url: "https://example.com/bg-mirror" });
+      }
+    },
+  });
+
+  const middleReply = await host.request({
+    op: "input",
+    tab_id: opener.tab_id,
+    generation: opener.generation,
+    document_id: host.tabs.get(opener.tab_id).document_id,
+    input: { kind: "mirror", action: { kind: "click", node_id: "n1", x: 10, y: 10, button: "middle" } },
+  });
+  assert.equal(middleReply.active_tab_id, opener.tab_id, "activeMirrorFront middle-click reply must keep active_tab_id");
+  assert.equal(host.pendingActive, null, "activeMirrorFront middle-click must not leak pendingActive");
+
+  const keyReply = await host.request({
+    op: "input",
+    tab_id: opener.tab_id,
+    generation: opener.generation,
+    document_id: host.tabs.get(opener.tab_id).document_id,
+    input: { kind: "mirror", action: { kind: "key", key: "a" } },
+  });
+  assert.equal(keyReply.active_tab_id, opener.tab_id, "activeMirrorFront key reply must keep active_tab_id");
+  assert.equal(host.pendingActive, null, "activeMirrorFront key must not leak pendingActive");
+}));
+
+test("Row 2339: overlapping reconcile during input on already-active tab does not flash active_tab_id: null", () => using(async ({ host }) => {
+  const opener = await host.request({ op: "open", url: "https://example.com/opener" });
+  const openerTarget = host.tabs.get(opener.tab_id).target_id;
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  let activeCalls = 0;
+  host.tabGroups = {
+    active: async () => {
+      const idx = activeCalls++;
+      if (idx < gates.length) await gates[idx].promise;
+      return openerTarget;
+    },
+  };
+  host.activeTarget = openerTarget;
+  // Simulate rememberSelection() having recorded input intent on the already-active tab.
+  host.pendingActive = { tab_id: opener.tab_id, until: Date.now(), known: new Set([openerTarget]) };
+
+  const first = host.reconcile({ readOnly: true });
+  while (activeCalls < 1) await new Promise(setImmediate);
+  const second = host.reconcile({ readOnly: true });
+  while (activeCalls < 2) await new Promise(setImmediate);
+
+  // Release first reconcile so it hits `if (observation < this.observed) return this.tabState()` while second is still pending.
+  gates[0].resolve();
+  const firstState = await first;
+  assert.equal(firstState.active_tab_id, opener.tab_id, "overlapping reconcile must not flash active_tab_id: null for an already-active tab");
+
+  gates[1].resolve();
+  const secondState = await second;
+  assert.equal(secondState.active_tab_id, opener.tab_id);
+  assert.equal(host.pendingActive, null);
+
+  // Restore intent pointing at another tab still hides active_tab_id until settled.
+  const other = await host.request({ op: "open", url: "https://example.com/other", background: true });
+  host.pendingActive = { tab_id: other.tab_id, until: Date.now() + 30_000 };
+  assert.equal(host.tabState().active_tab_id, null, "cross-tab restore pendingActive still reports null until settled");
+}));
+
+test("Row 2339: with tabGroups enabled, late Chrome switch answers never leave the old tab active", () => using(async ({ host }) => {
+  const first = await host.request({ op: "open", url: "https://example.com/first" });
+  const second = await host.request({ op: "open", url: "https://example.com/second", background: true });
+  const firstTarget = host.tabs.get(first.tab_id).target_id;
+  const secondTarget = host.tabs.get(second.tab_id).target_id;
+  const retiredTargets = [];
+  const origRetire = host.retireNativeForeground.bind(host);
+  host.retireNativeForeground = async target => { retiredTargets.push(target); return origRetire(target); };
+
+  // 1. Transient null while switching, followed by a late answer naming the new tab: switches cleanly to second and retires first.
+  const lateSwitch = Promise.withResolvers();
+  let calls = 0;
+  host.tabGroups = {
+    active: async () => {
+      const idx = calls++;
+      if (idx === 0) return null;
+      if (idx === 1) return lateSwitch.promise;
+      return secondTarget;
+    },
+  };
+  host.activeTarget = firstTarget;
+
+  const duringNull = await host.reconcile();
+  assert.equal(duringNull.active_tab_id, first.tab_id);
+  const lateReconcile = host.reconcile();
+  while (calls < 2) await new Promise(setImmediate);
+  lateSwitch.resolve(secondTarget);
+  const afterSwitch = await lateReconcile;
+  assert.equal(host.activeTarget, secondTarget);
+  assert.equal(afterSwitch.active_tab_id, second.tab_id, "late native switch answer must move active_tab_id to the new tab");
+  assert.deepEqual(retiredTargets, [secondTarget], "switching to the new tab must retire the old foreground");
+
+  // 2. An older reconcile that resolves late with null (after a newer reconcile already saw secondTarget) never reverts to first.
+  const staleGate = Promise.withResolvers();
+  const freshGate = Promise.withResolvers();
+  let overlapCalls = 0;
+  host.activeTarget = firstTarget;
+  host.tabGroups = {
+    active: async () => {
+      const idx = overlapCalls++;
+      if (idx === 0) return staleGate.promise;
+      return freshGate.promise;
+    },
+  };
+  const older = host.reconcile();
+  while (overlapCalls < 1) await new Promise(setImmediate);
+  const newer = host.reconcile();
+  while (overlapCalls < 2) await new Promise(setImmediate);
+  freshGate.resolve(secondTarget);
+  const newerState = await newer;
+  assert.equal(newerState.active_tab_id, second.tab_id);
+  staleGate.resolve(null);
+  const olderState = await older;
+  assert.equal(host.activeTarget, secondTarget, "late older reconcile returning null must not revert activeTarget to the old tab");
+  assert.equal(olderState.active_tab_id, second.tab_id);
+
+  // 3. Late switch to an unmanaged Chrome tab drops active_tab_id to null (never keeps the old managed tab active).
+  const unmanagedGate = Promise.withResolvers();
+  let unmanagedCalls = 0;
+  host.tabGroups = {
+    active: async () => (unmanagedCalls++ === 0 ? null : unmanagedGate.promise),
+  };
+  await host.reconcile();
+  const lateUnmanaged = host.reconcile();
+  while (unmanagedCalls < 2) await new Promise(setImmediate);
+  unmanagedGate.resolve("unmanaged-settings-target");
+  const unmanagedState = await lateUnmanaged;
+  assert.equal(host.activeTarget, "unmanaged-settings-target");
+  assert.equal(unmanagedState.active_tab_id, null, "late unmanaged switch must clear active_tab_id instead of keeping the old tab");
+}));
