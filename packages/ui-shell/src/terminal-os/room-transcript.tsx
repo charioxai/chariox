@@ -224,7 +224,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   // That another machine has not confirmed the prompt holds only until the agent's own output follows it or the turn ends.
   const confirmedSince = (item: typeof content[number], index: number) => item.kind === "entry" && item.entry.noticeReason === "prompt_unconfirmed" && (turn.lifecycle !== "open" || content.slice(index + 1).some(later =>
     later.kind === "blob" ? later.blob.kind !== "user_prompt" && later.blob.kind !== "provider_error" : later.kind === "entry" && (later.entry.role === "assistant" || later.entry.role === "reasoning" || later.entry.role === "tool")))
-  const flow = content.filter((item, index) => !nextPrompt(item, index) && !confirmedSince(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(outcome?.reason && item.entry.role === "error" && item.entry.key === finalKey)))
+  const flow = content.filter((item, index) => !nextPrompt(item, index) && !confirmedSince(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(outcome?.reason && item.entry.role === "error" && item.entry.key === finalKey) && !(outcome && failed && duplicatesTurnFailure(item.entry, outcome))))
   // A settled turn runs nothing: a call it left running was stopped with it, except one the agent left running in the background
   // and a job, whose row the kernel ends when the job ends.
   const ended = (source: ActivitySource | null) => source && turn.lifecycle !== "open" && source.member.status === "running" && source.background === undefined && source.job === undefined ? { ...source, member: { ...source.member, status: "stopped" as const } } : source
@@ -313,6 +313,23 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
     {outcome && failed && outcome.retryable && onContinue ? <ActionControl action="agent.continue"><PaneButton disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</PaneButton></ActionControl> : null}
   </article>
 }, roomTurnPropsEqual)
+
+const STOPPED_STATUS_NOTICE = /^[^:\n]+ stopped:\s+(.+)$/s
+const normalizeFailureFragment = (text: string): string => text.trim().replace(/[.!?]+$/g, "").replace(/\s+/g, " ").toLowerCase()
+
+/** The kernel also records `<agent> stopped: <reason>` as a Room notice; suppress it inside a failed turn whose red box already states that failure. */
+function duplicatesTurnFailure(entry: TerminalOutputEntry, outcome: TurnOutcome): boolean {
+  if (entry.role !== "status" || deliveryNote(entry)) return false
+  const match = (entry.sourceText ?? entry.text).trim().match(STOPPED_STATUS_NOTICE)
+  if (!match) return false
+  const detail = normalizeFailureFragment(match[1]!)
+  if (!detail) return false
+  const explanation = turnOutcomeExplanation(outcome)
+  const fragments = [outcome.reason, explanation.reason, explanation.headline]
+    .map(normalizeFailureFragment)
+    .filter(fragment => fragment.length > 0)
+  return fragments.some(fragment => detail.includes(fragment) || fragment.includes(detail))
+}
 
 /** A failed turn ends with why, in plain words; the pane never leaves only "failed after 2s". */
 const TurnFailure = memo(function TurnFailure({ outcome, kernelId }: { readonly outcome: TurnOutcome; readonly kernelId: KernelId }) {

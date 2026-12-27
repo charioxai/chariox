@@ -567,3 +567,52 @@ test("row 2468: agent pane keeps a live working clock in the transcript while co
   assert.match(continuing.textContent ?? "", /Working/, "continuing indicator shows Working")
   assert.match(continuing.textContent ?? "", /4s/, "continuing indicator shows elapsed reload time")
 })
+
+test("v0.1.3 failed turn: error stands once in the red box without a duplicate status stopped row", () => {
+  const renderFailed = (outcome: Record<string, unknown>, notices: readonly string[]) => {
+    const turn = {
+      turn_id: "turn-failed-1",
+      started_at_ms: 1_000,
+      completed_at_ms: 2_000,
+      lifecycle: "failed",
+      outcome,
+      user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Inspect the layout." } },
+      entries: notices.map((text, index) => ({
+        entry_index: index + 2,
+        entry: { kind: "notice", agent_id: "a1", text },
+      })),
+    } as unknown as SessionHistoryOutlineTurn
+    return renderToStaticMarkup(
+      <RoomTranscript
+        agentId="a1"
+        transcript={{ turns: [turn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+        session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+      />,
+    )
+  }
+
+  const streamEndedHtml = renderFailed(
+    { kind: "stream_ended", reason: "The provider stopped responding, so Chariox stopped this reply.", retryable: true },
+    [
+      "tour-agent stopped: The provider stopped responding, so Chariox stopped this reply. Send the request again.",
+      "Permission changed to Full access by you.",
+      "Live voice stopped: The phone's voice took over.",
+    ],
+  )
+  assert.equal((streamEndedHtml.match(/class="ap-error-final"/g) ?? []).length, 1, "red error box renders once")
+  assert.equal(
+    (streamEndedHtml.match(/The provider stopped responding, so Chariox stopped this reply\./g) ?? []).length,
+    1,
+    "error reason appears once (in the red box only), not repeated in a status row above it",
+  )
+  assert.doesNotMatch(streamEndedHtml, /tour-agent stopped:/, "duplicate stopped status row is suppressed")
+  assert.match(streamEndedHtml, /Permission changed to Full access by you\./, "unrelated status notices stay visible")
+  assert.match(streamEndedHtml, /Live voice stopped: The phone&#39;s voice took over\.|Live voice stopped: The phone's voice took over\./, "unrelated stopped notices stay visible")
+
+  const usageLimitHtml = renderFailed(
+    { kind: "usage_limit", reason: "Claude reached its usage limit. Try again after 12:00.", retryable: false },
+    ["tour-agent stopped: Claude reached its usage limit."],
+  )
+  assert.equal((usageLimitHtml.match(/class="ap-error-final"/g) ?? []).length, 1, "usage-limit red box renders once")
+  assert.doesNotMatch(usageLimitHtml, /tour-agent stopped:/, "duplicate usage-limit stopped status row is suppressed")
+})
