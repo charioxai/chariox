@@ -5,9 +5,22 @@ import type { KernelId } from "@chariox/terminal-domain"
 import { reportUiError } from "../ui-error.js"
 import { pollDone, pollWhileVisible } from "../visible-poll.js"
 
-// Neither speech service has a settings feed. Keep the selected machine current
-// while Voice is open, including changes made from another client.
-export function useSpeechStatus<T extends { readonly model?: { readonly state: string } }>(
+const DOWNLOADING_POLL_MS = 500
+const RETRY_FLOOR_MS = 5_000
+const IDLE_POLL_MS = 60_000
+
+type SpeechStatusShape = {
+  readonly model?: { readonly state: string }
+  readonly better?: { readonly model?: { readonly state: string } } | null
+}
+
+const isDownloading = (status: SpeechStatusShape): boolean =>
+  status.model?.state === "downloading" || status.better?.model?.state === "downloading"
+
+// Neither speech service has a settings feed. Keep fast 500 ms polling only while a speech model
+// is downloading; otherwise calm idle checks to 60 s (matching other Settings rows) while user
+// changes refresh immediately via `refresh()`.
+export function useSpeechStatus<T extends SpeechStatusShape>(
   source: { status(kernelId: KernelId): Promise<T> },
   kernelId: KernelId,
   operation: "dictation.status" | "voice.status",
@@ -19,17 +32,18 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
 
   useEffect(() => {
     const current = ++generation.current
-    let intervalMs = 1000
+    let intervalMs = RETRY_FLOOR_MS
     const stop = pollWhileVisible(async () => {
       if (current !== generation.current) return pollDone
       try {
         const next = await source.status(kernelId)
         if (current !== generation.current) return pollDone
-        intervalMs = next.model?.state === "downloading" ? 500 : 1000
+        intervalMs = isDownloading(next) ? DOWNLOADING_POLL_MS : IDLE_POLL_MS
         setStatus(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next)
         setUnreadable(false)
       } catch (error) {
         if (current !== generation.current) return pollDone
+        intervalMs = RETRY_FLOOR_MS
         reportUiError(operation, error)
         setUnreadable(true)
         throw error
