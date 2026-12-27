@@ -582,7 +582,7 @@ impl CallService {
         owner_id: &str,
         context: &CallContext,
     ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
-        let opened = self.open_parts(tracked, owner_id).await;
+        let opened = self.open_parts(tracked, conversation, owner_id).await;
         let (parts, config) = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -654,6 +654,7 @@ impl CallService {
     async fn open_parts(
         &self,
         tracked: &TrackedCall,
+        conversation: &Arc<AgentConversation>,
         owner_id: &str,
     ) -> Result<(super::agent_call::CallVoiceParts, CallAgentConfig), DaemonError> {
         let handle = self
@@ -693,6 +694,9 @@ impl CallService {
                     }),
                 );
             }
+        }
+        if conversation.ended().is_some() {
+            return Err(refuse("call_ended", "The agent left the call.", false));
         }
         let (uplink_sample_rate_hz, uplink_channels) = (handle.sample_rate_hz, handle.channels);
         let (open_done_tx, open_done_rx) = tokio::sync::watch::channel(false);
@@ -743,6 +747,77 @@ impl CallService {
         if let Some((arecord_binary, uplink_pcm)) =
             self.bridge.uplink_proof_device(&tracked.modem_call_id)
         {
+            let cancelled = conversation.cancelled_flag();
+            let runtime = tokio::runtime::Handle::current();
+            let recover_me = self.me.clone();
+            let recover_bridge = Arc::clone(&self.bridge);
+            let recover_call_id = tracked.snapshot.call_id.clone();
+            let recover_modem_id = tracked.modem_call_id.clone();
+            let recover_cancelled = Arc::clone(&cancelled);
+            let recover: super::uplink_proof::UplinkRecoverFn =
+                Arc::new(move |attempt, on_done| {
+                    let me = recover_me.clone();
+                    let bridge = Arc::clone(&recover_bridge);
+                    let call_id = recover_call_id.clone();
+                    let modem_call_id = recover_modem_id.clone();
+                    let cancelled = Arc::clone(&recover_cancelled);
+                    runtime.spawn(async move {
+                        let started = std::time::Instant::now();
+                        let mut reopened = false;
+                        if !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            if let Some(service) = me.upgrade() {
+                                let _audio = service.audio_ops.lock().await;
+                                let still_active = !cancelled
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    && service.open_call(&call_id).is_some_and(|call| {
+                                        call.state == CallState::Active
+                                            && matches!(call.handler, CallHandler::Agent { .. })
+                                            && !call.audio.muted
+                                    });
+                                if still_active {
+                                    let bridge = Arc::clone(&bridge);
+                                    let blocking_modem_call_id = modem_call_id.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        bridge.recover_silent_uplink(&blocking_modem_call_id)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(ok)) => reopened = ok,
+                                        Ok(Err(error)) => {
+                                            crate::logging::warn_with_fields(
+                                                "calls.audio",
+                                                "silent uplink recovery reopen failed",
+                                                serde_json::json!({
+                                                    "call_id": call_id,
+                                                    "modem_call_id": modem_call_id,
+                                                    "attempt": attempt,
+                                                    "error": error.to_string(),
+                                                }),
+                                            );
+                                        }
+                                        Err(error) => {
+                                            crate::logging::warn_with_fields(
+                                                "calls.audio",
+                                                "silent uplink recovery task failed",
+                                                serde_json::json!({
+                                                    "call_id": call_id,
+                                                    "modem_call_id": modem_call_id,
+                                                    "attempt": attempt,
+                                                    "error": error.to_string(),
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        on_done(reopened, started.elapsed().as_millis() as u64);
+                    });
+                });
+            let dead_conversation = Arc::clone(conversation);
+            let on_dead: super::uplink_proof::UplinkDeadFn = Arc::new(move |state_text| {
+                dead_conversation.mark_uplink_silent(state_text);
+            });
             parts.sink = super::uplink_proof::wrap_with_alsa_tap(
                 tracked.snapshot.call_id.clone(),
                 tracked.modem_call_id.clone(),
@@ -752,6 +827,9 @@ impl CallService {
                 uplink_sample_rate_hz,
                 uplink_channels,
                 Arc::clone(&self.bridge),
+                cancelled,
+                recover,
+                on_dead,
             );
         }
         let direction = match tracked.snapshot.direction {
@@ -955,7 +1033,7 @@ impl CallService {
         let parts_outcome = tokio::select! {
             biased;
             interrupt = self.wait_for_answer_interrupt(call_id) => PartsOutcome::Interrupted(interrupt),
-            opened = self.open_parts(&tracked, &binding.owner_id) => match opened {
+            opened = self.open_parts(&tracked, &conversation, &binding.owner_id) => match opened {
                 Ok((parts, config)) => PartsOutcome::Ready(Box::new((parts, config))),
                 Err(error) => PartsOutcome::Failed(error),
             },
