@@ -17,6 +17,7 @@ use super::state::{
     delete_record, load_records, now_ms, save_record, validate_sync_root, BaselineEntry,
     FolderSyncEntryRecord, FolderSyncRecord,
 };
+use super::FOLDER_SYNC_PEER_TIMEOUT;
 use crate::agent_file_copy::{pull, Control, CopyOptions};
 use crate::local::{FolderSyncState, FolderSyncSummary};
 use crate::machine_files::{FileSource, Machine, PeerFiles};
@@ -28,14 +29,6 @@ fn watch_debounce() -> Duration {
         return Duration::from_millis(40);
     }
     Duration::from_millis(200)
-}
-
-fn offline_retry() -> Duration {
-    #[cfg(any(test, feature = "test-support"))]
-    if crate::is_test_harness() {
-        return Duration::from_millis(120);
-    }
-    Duration::from_secs(2)
 }
 
 fn pull_link_window() -> Duration {
@@ -68,6 +61,7 @@ struct SyncSlot {
     record: Mutex<FolderSyncRecord>,
     cached_hashes: Mutex<HashMap<String, (u64, u64, String)>>,
     notify: Notify,
+    creator_ready: Notify,
     stop: watch::Sender<bool>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -95,9 +89,7 @@ impl FolderSyncService {
         }
         let restored = load_records(&state_dir);
         for record in restored {
-            let sync_id = record.sync_id.clone();
-            let slot = self.insert_slot(record);
-            self.spawn_worker(sync_id, slot);
+            self.spawn_worker(self.insert_slot(record), false);
         }
     }
 
@@ -122,6 +114,7 @@ impl FolderSyncService {
             record: Mutex::new(record),
             cached_hashes: Mutex::new(HashMap::new()),
             notify: Notify::new(),
+            creator_ready: Notify::new(),
             stop,
             task: Mutex::new(None),
         });
@@ -156,24 +149,43 @@ impl FolderSyncService {
         Ok(())
     }
 
-    pub fn is_enrolled_peer(&self, sync_id: &str, kernel_id: &str) -> bool {
-        let slots = self.slots.lock().expect("sync slots");
-        slots.get(sync_id).is_some_and(|slot| {
-            slot.record
-                .lock()
-                .expect("sync record")
-                .peers
-                .iter()
-                .any(|p| p.kernel_id == kernel_id)
-        })
+    pub fn accept_peer_request(&self, sync_id: &str, kernel_id: &str) -> bool {
+        let Ok(slot) = self.get_slot(sync_id) else {
+            return false;
+        };
+        let rec = slot.record.lock().expect("sync record");
+        let Some(peer) = rec.peers.iter().find(|peer| peer.kernel_id == kernel_id) else {
+            return false;
+        };
+        slot.creator_ready.notify_one();
+        if peer.state == FolderSyncState::Offline {
+            slot.notify.notify_one();
+        }
+        true
     }
 
     /// Registers a newly created or peer-joined synced folder, validates its root with `StateGuard`,
     /// performs an initial local scan, persists state outside the folder, and starts its worker.
     pub fn register_sync(
         self: &Arc<Self>,
+        record: FolderSyncRecord,
+        create_if_missing: bool,
+    ) -> Result<FolderSyncSummary, String> {
+        self.register(record, create_if_missing, false)
+    }
+
+    pub fn register_joined_sync(
+        self: &Arc<Self>,
+        record: FolderSyncRecord,
+    ) -> Result<FolderSyncSummary, String> {
+        self.register(record, true, true)
+    }
+
+    fn register(
+        self: &Arc<Self>,
         mut record: FolderSyncRecord,
         create_if_missing: bool,
+        wait_for_creator: bool,
     ) -> Result<FolderSyncSummary, String> {
         let bridge = self.require_bridge()?;
         let machine = bridge.machine();
@@ -207,8 +219,7 @@ impl FolderSyncService {
 
         let slot = self.insert_slot(record);
         *slot.cached_hashes.lock().expect("cached hashes") = cached;
-        self.spawn_worker(sync_id, Arc::clone(&slot));
-        slot.notify.notify_one();
+        self.spawn_worker(slot, wait_for_creator);
         Ok(summary)
     }
 
@@ -246,6 +257,7 @@ impl FolderSyncService {
                 for peer in &mut rec.peers {
                     if peer.state == FolderSyncState::Paused {
                         peer.state = FolderSyncState::Syncing;
+                        peer.error = None;
                     }
                 }
             }
@@ -295,6 +307,22 @@ impl FolderSyncService {
             .map(FolderSyncEntryRecord::to_manifest_entry)
             .collect();
         Ok((bridge.local_machine_name(), entries))
+    }
+
+    /// Our relay connection came back, or the inventory saw specific peers return.
+    pub fn links_restored(&self, appeared: Option<&[String]>) {
+        for slot in self.slots.lock().expect("sync slots").values() {
+            let rec = slot.record.lock().expect("sync record");
+            if !rec.paused
+                && appeared.is_none_or(|ids| {
+                    rec.peers.iter().any(|peer| {
+                        peer.state == FolderSyncState::Offline && ids.contains(&peer.kernel_id)
+                    })
+                })
+            {
+                slot.notify.notify_one();
+            }
+        }
     }
 
     /// Wakes the sync worker immediately when a peer pushes `FolderSyncNotify`.
@@ -365,7 +393,7 @@ impl FolderSyncService {
         changed
     }
 
-    fn spawn_worker(self: &Arc<Self>, sync_id: String, slot: Arc<SyncSlot>) {
+    fn spawn_worker(self: &Arc<Self>, slot: Arc<SyncSlot>, wait_for_creator: bool) {
         let service = Arc::clone(self);
         let worker_slot = Arc::clone(&slot);
         let mut stop_rx = slot.stop.subscribe();
@@ -383,19 +411,51 @@ impl FolderSyncService {
             );
             let _watcher = start_folder_watcher(&local_root, Arc::clone(&worker_slot));
 
-            // Initial reconcile pass right after spawn.
+            // The creator registers after the join reply. Give it one peer timeout,
+            // then check the folder even if the creator never makes a request.
+            let mut late_creator = false;
+            if wait_for_creator {
+                tokio::select! {
+                    _ = stop_rx.changed() => return,
+                    _ = worker_slot.creator_ready.notified() => {}
+                    _ = tokio::time::sleep(FOLDER_SYNC_PEER_TIMEOUT) => late_creator = true,
+                }
+            }
             service.reconcile_slot(&worker_slot, &bridge).await;
 
+            let mut retry = FOLDER_SYNC_PEER_TIMEOUT;
             loop {
-                let needs_retry = {
-                    let rec = worker_slot.record.lock().expect("sync record");
-                    !rec.paused
-                        && rec.peers.iter().any(|p| {
-                            matches!(p.state, FolderSyncState::Offline | FolderSyncState::Syncing)
-                        })
+                let offline = {
+                    let record = worker_slot.record.lock().expect("sync record");
+                    !record.paused
+                        && record
+                            .peers
+                            .iter()
+                            .any(|peer| peer.state == FolderSyncState::Offline)
                 };
-
+                if !offline {
+                    retry = FOLDER_SYNC_PEER_TIMEOUT;
+                }
                 tokio::select! {
+                    // A timed-out RPC need not cause a reconnect event. Back off while
+                    // the peer is away, but let a real link or file event wake us sooner.
+                    _ = tokio::time::sleep(retry), if offline => {
+                        retry = retry.saturating_mul(2).min(Duration::from_millis(
+                            crate::runtime::machine_presence::RECONNECTING_WINDOW_MS,
+                        ));
+                    }
+                    _ = worker_slot.creator_ready.notified(), if late_creator => {
+                        late_creator = false;
+                        // A creator enrolling several machines may finish after our first probe.
+                        let mut record = worker_slot.record.lock().expect("sync record");
+                        if let [peer] = record.peers.as_mut_slice() {
+                            if peer.state == FolderSyncState::Paused && peer.last_synced_ms.is_none() {
+                                peer.state = FolderSyncState::Syncing;
+                                peer.error = None;
+                                record.paused = false;
+                            }
+                        }
+                    }
                     _ = stop_rx.changed() => {
                         if *stop_rx.borrow() {
                             break;
@@ -404,7 +464,6 @@ impl FolderSyncService {
                     _ = worker_slot.notify.notified() => {
                         tokio::time::sleep(watch_debounce()).await;
                     }
-                    _ = tokio::time::sleep(offline_retry()), if needs_retry => {}
                 }
 
                 if *stop_rx.borrow() {
@@ -417,7 +476,6 @@ impl FolderSyncService {
                 }
                 service.reconcile_slot(&worker_slot, &bridge).await;
             }
-            let _ = sync_id;
         });
         *slot.task.lock().expect("sync task") = Some(handle);
     }
@@ -431,6 +489,7 @@ impl FolderSyncService {
                 PathBuf::from(&rec.local_path),
                 rec.peers
                     .iter()
+                    .filter(|p| p.state != FolderSyncState::Paused)
                     .map(|p| {
                         (
                             p.kernel_id.clone(),
@@ -467,7 +526,7 @@ impl FolderSyncService {
                     ..
                 }) => (machine_name, entries),
                 Ok(RelayPeerResponse::FileRefused { reason }) => {
-                    self.mark_peer_offline(slot, &peer_kernel_id, reason);
+                    self.peer_refused(slot, &peer_kernel_id, reason);
                     continue;
                 }
                 Ok(_) => {
@@ -810,7 +869,7 @@ impl FolderSyncService {
             }
 
             if should_notify {
-                let _ = bridge
+                if let Ok(RelayPeerResponse::FileRefused { reason }) = bridge
                     .send_peer_request(
                         &peer_kernel_id,
                         &remote_machine_name,
@@ -818,12 +877,40 @@ impl FolderSyncService {
                             sync_id: sync_id.clone(),
                         },
                     )
-                    .await;
+                    .await
+                {
+                    self.peer_refused(slot, &peer_kernel_id, reason);
+                }
             }
             if should_rescan {
                 slot.notify.notify_one();
             }
         }
+    }
+
+    fn peer_refused(&self, slot: &Arc<SyncSlot>, peer_kernel_id: &str, reason: String) {
+        let mut rec = slot.record.lock().expect("sync record");
+        if reason != super::not_enrolled_reason(&rec.sync_id) {
+            drop(rec);
+            return self.mark_peer_offline(slot, peer_kernel_id, reason);
+        }
+        if let Some(peer) = rec
+            .peers
+            .iter_mut()
+            .find(|peer| peer.kernel_id == peer_kernel_id)
+        {
+            peer.state = FolderSyncState::Paused;
+            peer.error = Some("This machine no longer syncs this folder.".into());
+        }
+        if rec
+            .peers
+            .iter()
+            .all(|peer| peer.state == FolderSyncState::Paused)
+        {
+            rec.paused = true;
+            rec.pending_files = 0;
+        }
+        let _ = self.persist(&rec);
     }
 
     fn mark_peer_offline(&self, slot: &Arc<SyncSlot>, peer_kernel_id: &str, reason: String) {

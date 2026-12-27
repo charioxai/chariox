@@ -1,8 +1,9 @@
 //! Authorization for read-only relay metadata queries.
 
+use super::cache;
+pub use super::cache::clear_cached_cloud_directory;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
-use crate::runtime::cloud_api_client::issue_cloud_relay_inventory_discovery_token;
 
 pub async fn metadata_token(config: &DaemonConfig) -> Result<String, DaemonError> {
     // MP-08 / MP-10 / MP-11: only the hosted relay of the Cloud profile accepts
@@ -46,13 +47,11 @@ pub async fn cloud_metadata_token_for_targets(
             message: "Cloud relay profile is not configured".into(),
         })?;
     // Issuance failure must never fall back to the kernel's runtime grant.
-    Ok(issue_cloud_relay_inventory_discovery_token(
-        profile,
-        &config.daemon_id,
-        targets.map(|ids| ids.into_iter().collect()),
-    )
-    .await?
-    .token)
+    cache::shared(profile)
+        .lock()
+        .await
+        .token(profile, &config.daemon_id, targets)
+        .await
 }
 
 // Kernel discovery must use the same owner-visible target set for every query.
@@ -86,7 +85,7 @@ pub async fn granted_targets(
     profile: &crate::config::PersistedCloudRelayProfile,
     granted: GrantedKernels,
 ) -> Result<Option<std::collections::BTreeSet<String>>, DaemonError> {
-    Ok(visible_directory(profile)
+    Ok(routing_directory(profile)
         .await?
         .map(|directory| match granted {
             GrantedKernels::Online => directory.online,
@@ -94,7 +93,9 @@ pub async fn granted_targets(
         }))
 }
 
+#[derive(Clone)]
 pub struct VisibleDirectory {
+    pub revoked: std::collections::BTreeSet<String>,
     pub online: std::collections::BTreeSet<String>,
     /// Every kernel the account links, online or not; the last answer when Cloud does not
     /// answer now. It grants and filters; only `fresh_membership` is evidence of removal.
@@ -105,6 +106,7 @@ pub struct VisibleDirectory {
     pub fresh_membership: Option<DirectoryMembership>,
 }
 
+#[derive(Clone)]
 pub struct DirectoryMembership {
     pub linked: std::collections::BTreeSet<String>,
     /// The machines of the linked kernels; None when a linked target names no machine, so the
@@ -112,56 +114,85 @@ pub struct DirectoryMembership {
     pub linked_machines: Option<std::collections::BTreeSet<String>>,
 }
 
+/// Only an inventory pass can count a Cloud answer toward unlink confirmation.
 pub async fn visible_directory(
     profile: &crate::config::PersistedCloudRelayProfile,
+) -> Result<Option<VisibleDirectory>, DaemonError> {
+    read_directory(profile, DirectoryUse::Inventory).await
+}
+
+pub async fn routing_directory(
+    profile: &crate::config::PersistedCloudRelayProfile,
+) -> Result<Option<VisibleDirectory>, DaemonError> {
+    read_directory(profile, DirectoryUse::Routing).await
+}
+
+enum DirectoryUse {
+    Inventory,
+    Routing,
+}
+
+async fn read_directory(
+    profile: &crate::config::PersistedCloudRelayProfile,
+    usage: DirectoryUse,
 ) -> Result<Option<VisibleDirectory>, DaemonError> {
     if profile.kernel_credential.is_none() {
         return Ok(None);
     }
-    let answer = crate::runtime::cloud_api_client::get_cloud_kernel_directory(profile)
-        .await
-        .and_then(|directory| {
-            let linked = cloud_directory_linked_targets(&directory);
-            Ok(VisibleDirectory {
-                online: cloud_directory_discovery_targets(&directory)?,
-                linked: linked.clone(),
-                names: cloud_directory_names(&directory),
-                fresh_membership: Some(DirectoryMembership {
-                    linked,
-                    linked_machines: cloud_directory_linked_machines(&directory),
-                }),
-            })
-        });
-    let key = cloud_directory_key(profile);
-    let mut last = LAST_VISIBLE_TARGETS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match answer {
-        Ok(targets) => {
-            last.insert(
-                key,
-                LastAnswer {
-                    online: targets.online.clone(),
-                    linked: targets.linked.clone(),
-                    names: targets.names.clone(),
-                },
-            );
-            Ok(Some(targets))
+    let shared = cache::shared(profile);
+    let mut cache = shared.lock().await;
+    if let Some((until, directory)) = &cache.directory {
+        if *until > tokio::time::Instant::now() {
+            let mut answer = directory.clone();
+            if matches!(usage, DirectoryUse::Inventory) {
+                answer.fresh_membership = cache.pending_membership.take();
+            }
+            return Ok(Some(answer));
         }
-        // The list only decides which kernels to ask the relay about; a Cloud that does not
-        // answer for a moment must not take the kernel list down once it has answered.
-        Err(error) => last
-            .get(&key)
-            .map(|cached| {
-                Some(VisibleDirectory {
-                    online: cached.online.clone(),
-                    linked: cached.linked.clone(),
-                    names: cached.names.clone(),
-                    fresh_membership: None,
-                })
-            })
-            .ok_or(error),
     }
+    cache.admit()?;
+    let directory =
+        match crate::runtime::cloud_api_client::get_cloud_kernel_directory(profile).await {
+            Ok(directory) => directory,
+            Err(error) => {
+                let error = cache.failure(error);
+                if matches!(error, DaemonError::CloudDiscoveryLimited { .. }) {
+                    return Err(error);
+                }
+                // A transient outage may use the last answer for routing, never as removal evidence.
+                return cache
+                    .directory
+                    .as_ref()
+                    .map(|(_, last)| Some(last.clone()))
+                    .ok_or(error);
+            }
+        };
+    let linked = cloud_directory_linked_targets(&directory);
+    let mut visible = VisibleDirectory {
+        online: cloud_directory_discovery_targets(&directory)?,
+        linked: linked.clone(),
+        names: cloud_directory_names(&directory),
+        revoked: directory["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|target| target["status"] == "REVOKED")
+            .filter_map(|target| target["daemonId"].as_str().map(str::to_owned))
+            .collect(),
+        fresh_membership: None,
+    };
+    // Cloud gives the directory no expiry. Resample after one presence heartbeat.
+    let until = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(crate::config::DEFAULT_RELAY_HEARTBEAT_MS);
+    cache.directory = Some((until, visible.clone()));
+    cache.pending_membership = Some(DirectoryMembership {
+        linked,
+        linked_machines: cloud_directory_linked_machines(&directory),
+    });
+    if matches!(usage, DirectoryUse::Inventory) {
+        visible.fresh_membership = cache.pending_membership.take();
+    }
+    Ok(Some(visible))
 }
 
 /// The Cloud directory a profile reads: its API, account and realm. A machine registry record
@@ -171,25 +202,6 @@ pub fn cloud_directory_key(profile: &crate::config::PersistedCloudRelayProfile) 
         "{}/{}/{}",
         profile.api_url, profile.account_id, profile.realm_id
     )
-}
-
-/// The online kernels, linked kernels, and canonical display names of one answer.
-struct LastAnswer {
-    online: std::collections::BTreeSet<String>,
-    linked: std::collections::BTreeSet<String>,
-    names: std::collections::BTreeMap<String, String>,
-}
-/// Cloud's last answer to "which kernels are visible", by account and realm.
-static LAST_VISIBLE_TARGETS: std::sync::Mutex<std::collections::BTreeMap<String, LastAnswer>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// Drops any cached Cloud directory machine names and kernel visibility for `directory_key`
-/// after sign-out or permanent unlink.
-pub fn clear_cached_cloud_directory(directory_key: &str) {
-    LAST_VISIBLE_TARGETS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(directory_key);
 }
 
 /// Canonical display names (`daemonId` -> trimmed `name`) Cloud assigns to non-revoked kernels.

@@ -49,7 +49,12 @@ impl FolderSyncPeerBridge for InMemoryPeerBridge {
             }
             match request {
                 RelayPeerRequest::GetFolderSyncManifest { sync_id } => {
-                    let (machine_name, entries) = peer_service.manifest_for_peer(&sync_id)?;
+                    let Ok((machine_name, entries)) = peer_service.manifest_for_peer(&sync_id)
+                    else {
+                        return Ok(RelayPeerResponse::FileRefused {
+                            reason: format!("peer is not enrolled in synced folder `{sync_id}`"),
+                        });
+                    };
                     Ok(RelayPeerResponse::FolderSyncManifest {
                         sync_id,
                         machine_name,
@@ -605,4 +610,126 @@ async fn long_filename_near_component_limit_converges_without_enametoolong() {
 
     svc_a.shutdown();
     svc_b.shutdown();
+}
+
+#[tokio::test]
+async fn row2599_removed_peer_stops_sync_without_removing_local_files() {
+    let (tmp, a, b, online, dir_a, _, id) = setup_pair();
+    a.reconcile_once_for_test(&id).await.unwrap();
+    b.remove_sync(&id).unwrap();
+    fs::write(dir_a.join("keep.txt"), b"mine").unwrap();
+    a.reconcile_once_for_test(&id).await.unwrap();
+    let stopped = a.get_sync_status(&id).unwrap();
+    assert_eq!(stopped.state, FolderSyncState::Paused);
+    assert_eq!(stopped.peers[0].state, FolderSyncState::Paused);
+    assert_eq!(
+        stopped.peers[0].error.as_deref(),
+        Some("This machine no longer syncs this folder.")
+    );
+    // A watcher wake or a later outage must not start another request.
+    online.store(false, Ordering::SeqCst);
+    a.reconcile_once_for_test(&id).await.unwrap();
+    assert_eq!(a.get_sync_status(&id).unwrap().peers, stopped.peers);
+    let restored = super::state::load_records(&tmp.path().join("state-a"));
+    assert_eq!(restored[0].summary().peers, stopped.peers);
+    assert_eq!(fs::read(dir_a.join("keep.txt")).unwrap(), b"mine");
+}
+
+#[tokio::test(start_paused = true)]
+async fn row2599_offline_peer_waits_for_reconnection() {
+    let (_tmp, a, _b, online, _, _, id) = setup_pair();
+    online.store(false, Ordering::SeqCst);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        a.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Offline
+    );
+    online.store(true, Ordering::SeqCst);
+    tokio::time::advance(std::time::Duration::from_secs(8)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        a.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Offline
+    );
+    a.links_restored(Some(&["kernel-b".into()]));
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        a.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Synced
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn joining_worker_waits_for_the_creator_to_register_the_folder() {
+    let (tmp, a, b, _, _, _, id) = setup_pair();
+    let joined = super::state::load_records(&tmp.path().join("state-b"))
+        .pop()
+        .unwrap();
+    let original = super::state::load_records(&tmp.path().join("state-a"))
+        .pop()
+        .unwrap();
+    a.remove_sync(&id).unwrap();
+    b.register_joined_sync(joined).unwrap();
+    assert!(!b.accept_peer_request(&id, "wrong-kernel"));
+    b.links_restored(None);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        b.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Syncing
+    );
+    a.register_sync(original, true).unwrap();
+    assert!(b.accept_peer_request(&id, "kernel-a"));
+    tokio::task::yield_now().await;
+    assert_eq!(
+        b.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Synced
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn row2599_transient_failure_recovers_without_a_link_event() {
+    let (_tmp, a, _b, online, _, _, id) = setup_pair();
+    online.store(false, Ordering::SeqCst);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        a.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Offline
+    );
+    online.store(true, Ordering::SeqCst);
+    tokio::time::advance(std::time::Duration::from_secs(90)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        a.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Synced
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn row2599_absent_creator_does_not_strand_a_joining_worker() {
+    let (tmp, a, b, _, _, _, id) = setup_pair();
+    let joined = super::state::load_records(&tmp.path().join("state-b"))
+        .pop()
+        .unwrap();
+    let original = super::state::load_records(&tmp.path().join("state-a"))
+        .pop()
+        .unwrap();
+    a.remove_sync(&id).unwrap();
+    b.register_joined_sync(joined).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(180)).await;
+    tokio::task::yield_now().await;
+    let summary = b.get_sync_status(&id).unwrap();
+    assert_eq!(summary.state, FolderSyncState::Paused);
+    assert!(summary.peers[0].error.is_some());
+
+    // A creator that was still registering other machines can now finish the join.
+    a.register_sync(original, true).unwrap();
+    assert!(b.accept_peer_request(&id, "kernel-a"));
+    tokio::task::yield_now().await;
+    assert_eq!(
+        b.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Synced
+    );
 }

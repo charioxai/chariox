@@ -119,6 +119,7 @@ export const filesStyles = `
 .terminal-os .files-sync-peer { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; align-items: center; gap: var(--density-gap); }
 .terminal-os .files-sync-peer-path { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .files-sync-peer-state { color: var(--muted); white-space: nowrap; }
+.terminal-os .files-sync-peer-reason { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
 .terminal-os .files-sync-peer-state.files-sync-tone-ok { color: var(--status-idle); }
 .terminal-os .files-sync-peer-state.files-sync-tone-warn { color: var(--status-waiting); }
 .terminal-os .files-sync-conflicts { display: grid; gap: var(--density-pad-block); }

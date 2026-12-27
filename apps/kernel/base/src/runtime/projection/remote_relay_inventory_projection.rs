@@ -252,8 +252,7 @@ impl RemoteRelayInventoryProjectionStore {
         state.refreshed_at_ms != 0 && now_ms.saturating_sub(state.refreshed_at_ms) < stale_after_ms
     }
 
-    #[cfg(test)]
-    fn refreshed_at_ms(&self) -> u64 {
+    pub fn refreshed_at_ms(&self) -> u64 {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

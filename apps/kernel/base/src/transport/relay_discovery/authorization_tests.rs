@@ -408,3 +408,218 @@ async fn eighty_six_targets_use_bounded_metadata_grants() {
     assert_eq!(machines[0].kernel_count, 86);
     relay.await.unwrap();
 }
+
+async fn counted_directory(
+    refuse: &'static str,
+) -> (
+    DaemonConfig,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::AtomicUsize;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = hosted_config(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "ws://127.0.0.1:1".into(),
+    );
+    let profile = config.cloud_relay.as_mut().unwrap();
+    profile.kernel_credential = Some("synthetic-enrollment".into());
+    profile.kernel_public_key_thumbprint = Some("synthetic-pin".into());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let grants = Arc::new(AtomicUsize::new(0));
+    let counters = (reads.clone(), grants.clone());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&chunk[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |s| s.trim().parse().unwrap());
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let (method, body) = if request.starts_with(b"GET /relay/targets?") {
+                counters.0.fetch_add(1, Ordering::SeqCst);
+                (
+                    "GET",
+                    r#"{"targets":[{"daemonId":"one","status":"ONLINE"},{"daemonId":"two","status":"OFFLINE"}]}"#,
+                )
+            } else {
+                assert!(request.starts_with(b"POST /relay/token "));
+                counters.1.fetch_add(1, Ordering::SeqCst);
+                (
+                    "POST",
+                    r#"{"token":"synthetic-grant","expiresAt":"2099-01-01T00:00:00Z"}"#,
+                )
+            };
+            let short_grant;
+            let (status, body) = if refuse == "expiring" && method == "POST" {
+                short_grant = serde_json::json!({
+                    "token":"expiring-grant",
+                    "expiresAt":(chrono::Utc::now()+chrono::Duration::seconds(3)).to_rfc3339(),
+                })
+                .to_string();
+                ("200 OK", short_grant.as_str())
+            } else if refuse == "expired" && method == "POST" {
+                (
+                    "200 OK",
+                    r#"{"token":"expired-grant","expiresAt":"2000-01-01T00:00:00Z"}"#,
+                )
+            } else if refuse == "body" && method == "POST" {
+                (
+                    "429 Too Many Requests",
+                    r#"{"error":{"code":"rate_limited","message":"Rate limit exceeded, retry in 37 seconds"}}"#,
+                )
+            } else if refuse == method {
+                ("429 Too Many Requests\r\nRetry-After: 37", "{}")
+            } else {
+                ("200 OK", body)
+            };
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    (config, reads, grants)
+}
+
+#[tokio::test]
+async fn row2596_concurrent_and_sequential_queries_share_only_matching_grants() {
+    let (config, reads, grants) = counted_directory("").await;
+    let results =
+        futures_util::future::join_all((0..8).map(|_| metadata_discovery_config(&config))).await;
+    for result in results {
+        assert_eq!(
+            result.unwrap().relay_token.as_deref(),
+            Some("synthetic-grant")
+        );
+    }
+    metadata_discovery_config(&config).await.unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(grants.load(Ordering::SeqCst), 1);
+    crate::runtime::cloud_api_client::relay_metadata_discovery_config_granting(
+        &config,
+        authorization::GrantedKernels::Linked,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(grants.load(Ordering::SeqCst), 2);
+    authorization::clear_cached_cloud_directory(&authorization::cloud_directory_key(
+        config.cloud_relay.as_ref().unwrap(),
+    ));
+    metadata_discovery_config(&config).await.unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(grants.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn row2596_cloud_refusal_stops_peer_retries_and_names_the_wait() {
+    for refuse in ["POST", "body", "GET"] {
+        let (config, reads, grants) = counted_directory(refuse).await;
+        for _ in 0..2 {
+            let error = get_live_kernel(&config, "one")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("429") && error.contains("retry in 37 seconds"),
+                "{error}"
+            );
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(grants.load(Ordering::SeqCst), usize::from(refuse != "GET"));
+    }
+}
+
+#[tokio::test]
+async fn row2596_follow_sweeps_wait_out_each_cloud_refusal() {
+    let (config, reads, _) = counted_directory("GET").await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    // Model a live remote follow. An unsuccessful read does not advance its last
+    // successful sweep, so it asks on every tick for the next three minutes.
+    tokio::time::pause();
+    for second in 0..180 {
+        assert!(authorization::visible_directory(profile).await.is_err());
+        assert_eq!(reads.load(Ordering::SeqCst), 1 + second / 37);
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn row2596_reenrollment_and_other_daemons_do_not_inherit_grants() {
+    let (mut config, reads, grants) = counted_directory("").await;
+    metadata_discovery_config(&config).await.unwrap();
+    config.daemon_id = "another-daemon".into();
+    metadata_discovery_config(&config).await.unwrap();
+    assert_eq!(grants.load(Ordering::SeqCst), 2);
+    config.cloud_relay.as_mut().unwrap().kernel_credential = Some("new-enrollment".into());
+    metadata_discovery_config(&config).await.unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(grants.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn row2596_directory_and_grant_expire_independently() {
+    let (config, reads, grants) = counted_directory("").await;
+    metadata_discovery_config(&config).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    metadata_discovery_config(&config).await.unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(grants.load(Ordering::SeqCst), 1);
+
+    let (config, reads, grants) = counted_directory("expired").await;
+    for _ in 0..2 {
+        metadata_discovery_config(&config).await.unwrap();
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(grants.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn row2596_grants_do_not_consume_the_inventory_membership_read() {
+    let (config, reads, _) = counted_directory("").await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    metadata_discovery_config(&config).await.unwrap();
+    let follow = authorization::routing_directory(profile)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(follow.fresh_membership.is_none());
+    let inventory = authorization::visible_directory(profile)
+        .await
+        .unwrap()
+        .unwrap();
+    let membership = inventory
+        .fresh_membership
+        .expect("the first inventory pass must receive the Cloud read");
+    assert_eq!(membership.linked, inventory.linked);
+    let next = authorization::visible_directory(profile)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        next.fresh_membership.is_none(),
+        "one answer cannot count as two confirmations"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn row2596_does_not_reuse_a_grant_expiring_during_admission() {
+    let (mut config, _, grants) = counted_directory("expiring").await;
+    config.relay_request_timeout_ms = 10_000;
+    for _ in 0..2 {
+        metadata_discovery_config(&config).await.unwrap();
+    }
+    assert_eq!(grants.load(Ordering::SeqCst), 2);
+}
