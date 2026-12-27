@@ -35,6 +35,7 @@ pub mod speaker_profile;
 pub mod system_prompt;
 mod turn_end;
 pub mod turn_timing;
+mod uplink_proof;
 mod voice_driver;
 mod voice_stream;
 pub mod watcher;
