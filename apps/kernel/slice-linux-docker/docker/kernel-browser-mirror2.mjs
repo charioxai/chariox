@@ -1571,7 +1571,8 @@ export class Mirror2 {
     };
     const drain = () => {
       const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-      const delta = this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true);
+      const args = command.flush ? `${holdContinuation},true` : holdContinuation ? 'true' : '';
+      const delta = this.evaluate(world, `${world.ref}.drain(${args})`, false, undefined, true);
       this.askBehindRead(stream, world);
       return delta;
     };
