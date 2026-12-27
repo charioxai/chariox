@@ -36,6 +36,7 @@ docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" b
 docker run --rm --network none --cap-add SYS_ADMIN --security-opt apparmor=unconfined -v "$here:/src:ro" \
   -v "$here/../../apps/kernel/slice-linux-docker/owned_process_signals.py:/owned/owned_process_signals.py:ro" "$image" bash /src/test/kiosk-use-in-container.sh
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-ring-in-container.sh
+docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-own-picture-in-container.sh
 if [ -n "${KIOSK_KERNEL:-}" ] && [ -n "${KIOSK_WEB_UI:-}" ]; then
   docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" -v "$KIOSK_KERNEL:/kernel/chariox-kernel:ro" \
     -v "$KIOSK_WEB_UI:/web-ui:ro" "$image" bash /src/test/kiosk-local-ui-argv-in-container.sh

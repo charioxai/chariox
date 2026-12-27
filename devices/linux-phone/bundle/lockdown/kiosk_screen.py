@@ -11,6 +11,7 @@ import struct
 import sys
 import time
 
+from kiosk_own_picture import OwnPicture
 from kiosk_toplevel import ToplevelWatcher
 
 EV_KEY = 1
@@ -49,10 +50,12 @@ VOICE = MM + ".Modem.Voice"
 MM_CALL_RINGING_IN = 3
 MM_CALL_ACTIVE_STATES = frozenset({1, 2, 4, 5, 6})
 
-# Datagram sockets in the session's runtime directory, each message one modem call id (docs/DEVICE_SERVICE_V1.md, section 7).
-# Here the kernel says that the page has drawn a call's ringing screen. The window title would say it 200 ms later:
-# Chromium holds every change of a title back that long.
+# Datagram sockets in the session's runtime directory (docs/DEVICE_SERVICE_V1.md, section 7).
+# Here the kernel says that the page has drawn a call's ringing screen, and who is calling. The window title would say the
+# first 200 ms later: Chromium holds every change of a title back that long.
 KIOSK_SOCKET_NAME = "chariox-kiosk-screen.sock"
+# There the kernel hears which button of this program's own picture was pressed.
+PRESS_SOCKET_NAME = "chariox-kiosk-press.sock"
 # The device pack's ring program listens here for the call whose Answer button is visible.
 RING_SOCKET_NAME = "chariox-ring.sock"
 
@@ -496,11 +499,15 @@ class ScreenController:
         self.talking = False
         # The ringing call whose screen the page has drawn, and the one a person can see.
         self.ring_drawn = None
+        # The call that rings on the neutral picture, with its buttons.
+        self._neutral_ring = None
         self._ring_on_glass = None
         self._panel_lit = True
         # The page still said "lock screen" when the phone was unlocked: it has yet to draw the unlocked screen.
         self._page_lock_is_old = False
         self.cover_neutral = False
+        # The neutral picture took a call over from a page that had last said this; None without such a call.
+        self._neutral_call_after = None
         self._uncovered_for_call = False
         self._pending_power_off = False
         # Until when this lock may keep the display on for the page's lock screen.
@@ -529,13 +536,20 @@ class ScreenController:
             return not self._lock_paint_confirmed and not self.ringing_in
         if self.page_call or self.ring_drawn:
             return False
+        if self._neutral_call_after is not None:
+            # Answered on the neutral picture: that one can end it, the page has not even noticed the call.
+            return True
         # Only a ringing call needs its own screen. A running one may be on the lock screen or behind it.
         return self.ringing_in or not self._lock_paint_confirmed
 
     def _note_ring_screen(self):
-        """Tells the ring program once for each call that its Answer button is visible: drawn, uncovered and lit."""
-        visible = self.ringing_in and self._panel_lit and not self.screen_off and not self.cover_visible
-        call = self.ring_drawn if visible else None
+        """Tells the ring program once for each call that its Answer button is visible: lit, on the page or on the neutral picture."""
+        if not (self.ringing_in and self._panel_lit) or self.screen_off:
+            call = None
+        elif self.cover_visible:
+            call = self._neutral_ring if self.cover_neutral else None
+        else:
+            call = self.ring_drawn
         if call and call != self._ring_on_glass:
             self._ring_screen_shown(call)
         self._ring_on_glass = call
@@ -547,6 +561,8 @@ class ScreenController:
 
     def _go_neutral(self, now):
         self.cover_neutral = True
+        if self.in_call:
+            self._neutral_call_after = (self.page_lock, self.page_call)
         self._show_neutral(self.ringing_in)
         self._arm_idle(now)
 
@@ -731,6 +747,8 @@ class ScreenController:
         reported = self.page_reports
         self.page_reports = report is not None
         self.page_lock, self.page_call = report or (False, False)
+        if self._neutral_call_after != (self.page_lock, self.page_call):
+            self._neutral_call_after = None
         self._page_lock_is_old = self._page_lock_is_old and self.page_lock
         if self.page_call:
             self._end_talk()
@@ -943,6 +961,11 @@ class ScreenController:
                 return "blank"
         return None
 
+    def on_neutral_ring_screen(self, call):
+        """The neutral picture shows this call with its buttons, or None when it shows something else."""
+        self._neutral_ring = call
+        self._note_ring_screen()
+
     def on_call_ringing(self, ringing_in, now):
         return self.on_call_state(ringing_in, self.call_active, now)
 
@@ -953,6 +976,8 @@ class ScreenController:
             return None
         self.ringing_in = ringing_in
         self.call_active = call_active
+        if not self.in_call:
+            self._neutral_call_after = None
         self._note_ring_screen()
         if ringing_in:
             self._end_talk()
@@ -962,6 +987,7 @@ class ScreenController:
                 return "wake_call"
             if self.cover_visible and self.page_reports and self._waits_for_page():
                 if self.cover_neutral:
+                    self._neutral_call_after = (self.page_lock, self.page_call)
                     self._show_neutral(True)
                 else:
                     self._hold_for_page(now)
@@ -1083,13 +1109,16 @@ class ScreenGuard:
     _page_source = None
     _kiosk_socket = None
     _kiosk_source = None
-    _neutral = None
+    _own_picture = None
+    # The kernel's last word on the calls, and whether the page wore a dark look when it last said so.
+    _told_calls = ()
+    _dark = False
     _talk_pressed_ms = None
     _ringing_calls = frozenset()
     # The last call whose ringing screen the page has drawn, also when the kernel saw the call before this program did.
     _drawn_call = None
 
-    def __init__(self, *, lock_state_path=None, screen_state_path=None):
+    def __init__(self, *, lock_state_path=None, screen_state_path=None, status_height=0, page_scale=1.0):
         from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer
 
         self._Gdk = Gdk
@@ -1101,7 +1130,9 @@ class ScreenGuard:
         self.lock_state_path = Path(lock_state_path) if lock_state_path else _default_lock_state_path()
         self.screen_state_path = Path(screen_state_path) if screen_state_path else _default_screen_state_path()
         self.ring_socket_path = _runtime_dir() / RING_SOCKET_NAME
+        self.press_socket_path = _runtime_dir() / PRESS_SOCKET_NAME
         self.window = self._make_cover()
+        self._own_picture = OwnPicture(self.window, self._press, status_height=status_height, page_scale=page_scale)
         self.output_power = OutputPowerClient()
         self._idle_source = None
         self._release_source = None
@@ -1136,7 +1167,7 @@ class ScreenGuard:
         self._watch_lock_file()
         self._attach_input_devices()
         self._watch_incoming_calls()
-        self._listen_for_ring_screen(_runtime_dir() / KIOSK_SOCKET_NAME)
+        self._listen_to_kernel(_runtime_dir() / KIOSK_SOCKET_NAME)
         self._use_watch = UseWatch(Gio, GLib, self.use)
         self._page = ToplevelWatcher()
         self._watch_page()
@@ -1149,6 +1180,7 @@ class ScreenGuard:
         fd = self._page.fileno()
         self.controller.on_page_shows(report, time.monotonic())
         self.controller.on_page_listens(self._page.page_listens(), time.monotonic())
+        self._note_look()
         if fd is None:
             self._page_source = GLib.timeout_add_seconds(2, self._watch_page)
         else:
@@ -1166,6 +1198,7 @@ class ScreenGuard:
             return False
         self.controller.on_page_shows(report, time.monotonic())
         self.controller.on_page_listens(self._page.page_listens(), time.monotonic())
+        self._note_look()
         return True
 
     def _write_state(self, blanked=None):
@@ -1250,28 +1283,39 @@ class ScreenGuard:
             self._idle_source = None
 
     def _show_neutral(self, ringing):
-        """The page does not answer: the clock and the mark instead of black, and that a call is ringing."""
-        Gtk = self._Gtk
-        if self._neutral is None:
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
-            clock, call = Gtk.Label(), Gtk.Label(label="Incoming call")
-            css = Gtk.CssProvider()
-            css.load_from_data(b"label { color: #f2f5fa; font: bold 28px Sans; }")
-            for label in (clock, call):
-                label.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
-            for child in (clock, Gtk.Image.new_from_file("/etc/chariox/cx-monogram.png"), call):
-                box.add(child)
-            self.window.add(box)
-            self._neutral = (box, clock, call)
-        box, clock, call = self._neutral
-        clock.set_text(time.strftime("%H:%M"))
-        box.show_all()
-        call.set_visible(ringing)
+        """The page does not answer: the call, or the clock, instead of black."""
+        # The modem's word on the call comes first here: the kernel's may still name a call that has ended.
+        if ringing or self.controller.call_active:
+            call = next((call for call in self._told_calls if ringing == (call["answered_at_ms"] is None)), None)
+        else:
+            call = None
+        if call is None and self.controller.call_active and self._own_picture.rings:
+            # Answered, and the kernel is about to say so.
+            return
+        self._own_picture.show(ringing=ringing, call=call, dark=self._dark)
+        self.controller.on_neutral_ring_screen(call["modem_call"] if self._own_picture.rings else None)
+
+    def _note_look(self):
+        dark = self._page.page_dark()
+        if dark is not None:
+            self._dark = dark
+
+    def _press(self, action, call_id):
+        return self._tell_kernel({action: call_id})
+
+    def _tell_kernel(self, word):
+        """Never waits. Returns whether a kernel listens."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as kernel:
+            try:
+                kernel.sendto(json.dumps(word).encode(), str(self.press_socket_path))
+            except OSError as error:
+                print("The kernel could not be told:", error, file=sys.stderr)
+                return False
+        return True
 
     def _show_cover(self):
         self._cancel_cover_commit_wait()
-        if self._neutral is not None:
-            self._neutral[0].hide()
+        self._own_picture.hide()
         self._awaiting_cover_commit = True
         self.window.show()
         self.window.queue_draw()
@@ -1311,6 +1355,7 @@ class ScreenGuard:
     def _hide_cover(self):
         self._cancel_cover_commit_wait()
         self.window.hide()
+        self._own_picture.hide()
         display = self.window.get_display()
         if display is not None:
             display.flush()
@@ -1563,25 +1608,33 @@ class ScreenGuard:
         drawn = self._drawn_call if self._drawn_call in self._ringing_calls else None
         self.controller.on_ring_screen_drawn(drawn, time.monotonic())
 
-    def _listen_for_ring_screen(self, path):
+    def _listen_to_kernel(self, path):
         self._kiosk_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
         try:
             path.unlink(missing_ok=True)
             self._kiosk_socket.bind(str(path))
             path.chmod(0o600)
         except OSError as error:
-            print("The kernel cannot say when a call's screen is drawn; the window title says it later:", error, file=sys.stderr)
+            print("The kernel cannot say who calls, nor when the call's screen is drawn; the window title says that later:", error, file=sys.stderr)
             self._kiosk_socket.close()
             self._kiosk_socket = None
             return
-        self._kiosk_source = self._GLib.io_add_watch(self._kiosk_socket.fileno(), self._GLib.IOCondition.IN, self._ring_screen_drawn)
+        self._kiosk_source = self._GLib.io_add_watch(self._kiosk_socket.fileno(), self._GLib.IOCondition.IN, self._kernel_says)
+        if self.press_socket_path.exists():
+            self._tell_kernel("started")
 
-    def _ring_screen_drawn(self, _fd, _condition):
+    def _kernel_says(self, _fd, _condition):
         try:
-            self._drawn_call = self._kiosk_socket.recv(64).decode("ascii", "replace")
+            word = json.loads(self._kiosk_socket.recv(65536))
         except BlockingIOError:
             return True
-        self._update_ring_screen()
+        if "drawn" in word:
+            self._drawn_call = word["drawn"]
+            self._update_ring_screen()
+        else:
+            self._told_calls = word["calls"]
+            if self.controller.cover_neutral:
+                self._show_neutral(self.controller.ringing_in)
         return True
 
     def dispose(self):

@@ -911,12 +911,14 @@ impl CallService {
             .await
     }
 
-    /// The person ends a call that is dialling, ringing out or active.
+    /// The person ends a call that is dialling, ringing out or active. A hang-up while an answer
+    /// is still connecting interrupts the answer and ends the call at the modem as soon as it can be ended.
     pub async fn hangup(
         &self,
         call_id: &str,
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
+        let interrupted_answer = self.decline_over_answer(call_id).await;
         // A call the agent did not get may be connected although it counts as ringing.
         let being_ended = {
             let state = self.lock();
@@ -927,9 +929,14 @@ impl CallService {
                     .is_some_and(|active| active.unaccepted)
             })
         };
+        let mut reason = CallEndReason::HungUp;
         let tracked = self.begin_hangup(call_id, |call| match call.state {
             CallState::Active | CallState::Dialing | CallState::RingingOut => Ok(()),
             CallState::RingingIn if being_ended => Ok(()),
+            CallState::RingingIn if interrupted_answer => {
+                reason = CallEndReason::Declined;
+                Ok(())
+            }
             CallState::RingingIn => Err(refuse(
                 "call_not_active",
                 "This call is ringing; decline it instead.",
@@ -937,8 +944,7 @@ impl CallService {
             )),
             CallState::Ended { .. } => Err(not_found(&call.call_id)),
         })?;
-        self.end_tracked(call_id, tracked, CallEndReason::HungUp, actor)
-            .await
+        self.end_tracked(call_id, tracked, reason, actor).await
     }
 
     /// Rejects a single incoming call on the cellular network and confirms it actually left

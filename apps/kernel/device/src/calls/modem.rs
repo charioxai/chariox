@@ -1429,6 +1429,7 @@ struct MockModemState {
     hangup_error_remaining: BTreeMap<(String, String), usize>,
     accept_log: Vec<String>,
     accept_refusals: std::collections::VecDeque<AcceptRefusal>,
+    accept_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 /// How the simulated modem refuses the next answer.
@@ -1478,6 +1479,7 @@ impl MockModemBackend {
                 hangup_error_remaining: BTreeMap::new(),
                 accept_log: Vec::new(),
                 accept_refusals: std::collections::VecDeque::new(),
+                accept_gate: None,
             }),
         }
     }
@@ -1541,6 +1543,14 @@ impl MockModemBackend {
         if let Some(call) = self.lock().calls.get_mut(&key) {
             call.number = number.to_string();
         }
+    }
+
+    /// Holds the next `accept_call` while it is in flight on the modem: returns `(entered, release)`.
+    pub fn hold_next_accept(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.lock().accept_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+        (entered, release)
     }
 
     /// Every modem call id passed to `accept_call`, in order.
@@ -1773,6 +1783,11 @@ impl ModemBackend for MockModemBackend {
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
+            let gate = self.lock().accept_gate.take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             let mut state = self.lock();
             Self::ensure_modem_exists(&state, &modem_id)?;
             state
@@ -1840,6 +1855,11 @@ impl ModemBackend for MockModemBackend {
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
+            let gate = self.lock().accept_gate.take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             let mut state = self.lock();
             Self::ensure_modem_exists(&state, &modem_id)?;
             state.accept_log.push(call_id.clone());
@@ -1896,6 +1916,11 @@ impl ModemBackend for MockModemBackend {
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
+            let gate = self.lock().accept_gate.take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             let mut state = self.lock();
             Self::ensure_modem_exists(&state, &modem_id)?;
             let key = (modem_id.clone(), call_id.clone());

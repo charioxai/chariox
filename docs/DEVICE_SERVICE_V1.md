@@ -240,15 +240,25 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   spends money, deletes for good or touches security or private messages waits for the unlock and then goes on by
   itself; everything else runs. The mark goes along with messages to other agents, with new agents and with the agent's
   own later turns. The person says yes to this once, on the unlocked phone; no agent can.
-- **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which asks
-  the modem itself and plays the ring tone. When a call's Answer button is visible (drawn, no cover over it, panel lit),
-  the kiosk's screen controller sends the ModemManager call id (`3`), once for each call and without waiting, so that
-  sound and screen come together. The ring program sets its own limit for the wait and rings without the message; without
-  the socket nothing changes.
-- **Drawn call screen socket**: `$XDG_RUNTIME_DIR/chariox-kiosk-screen.sock`, a datagram socket of the kiosk's screen
-  controller. When the page has drawn the ringing screen of a call, the kernel sends the ModemManager call id, once for each
-  call and without waiting; the controller then lifts the cover of a locked phone. The page's window title says the same
-  200 ms later, because Chromium holds title changes back.
+- **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which
+  asks the modem itself and plays the ring tone. When a call's Answer button is visible (panel lit, and on the page
+  without a cover over it or on the controller's own picture while the page hangs), the kiosk's screen controller sends
+  the ModemManager call id (`3`), once for each call and without waiting, so that sound and screen come together. The
+  ring program sets its own limit for the wait and rings without the message; without the socket nothing changes.
+- **Display program sockets**: two datagram sockets, one JSON word each, sent without waiting and never logged or stored.
+  - `$XDG_RUNTIME_DIR/chariox-kiosk-screen.sock` belongs to the kiosk's screen controller; the kernel writes to it.
+    `{"drawn": "3"}`: the page has drawn the ringing screen of this ModemManager call id, once for each call; the
+    controller then lifts the cover of a locked phone. The page's window title says the same 200 ms later, because Chromium
+    holds title changes back. `{"calls": [{"id", "modem_call", "name", "number", "card", "answered_at_ms"}]}`: all calls
+    that ring or run now, after every change. `name` is the contact's; `card` is what the ringing card says while it still
+    waits for the person, else null.
+  - `$XDG_RUNTIME_DIR/chariox-kiosk-press.sock` belongs to the kernel; the screen controller writes to it. `{"answer": id}`,
+    `{"decline": id}` and `{"hang_up": id}` name the button pressed on the controller's own picture of a call. The kernel does
+    what the same button of the page does, through the same ringing card. `"started"` asks for the calls once more.
+  - The controller draws that picture itself while a locked page hangs (`kiosk_own_picture.py`). It shows a ringing call only
+    once its `card` waits, so never a call without buttons. Its places, sizes and colours are measured on the page's call
+    screen (`apps/ui/phone-call-look.mjs`). The mark U+206A in the window title says
+    that the page wears a dark look.
 - **Auto-lock**: `in_use` is true while someone touches the screen or types (the compositor's `ext_idle_notifier_v1`, so
   also in web pages and Apps) and while a video plays (Chromium's `org.freedesktop.ScreenSaver` hold); `uses` counts the
   starts. The file holds no time, no key and no content. The kernel locks after the set time without use, never while a

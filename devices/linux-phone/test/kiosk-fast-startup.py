@@ -689,7 +689,7 @@ class KioskLoopbackBootstrapTests(unittest.TestCase):
                 "gi": fake_gi,
                 "gi.repository": fake_repo,
                 "kiosk_proximity": types.SimpleNamespace(Proximity=lambda: types.SimpleNamespace(window=DummySignalObj())),
-                "kiosk_screen": types.SimpleNamespace(ScreenGuard=lambda: types.SimpleNamespace(window=DummySignalObj(), dispose=lambda: None)),
+                "kiosk_screen": types.SimpleNamespace(ScreenGuard=lambda **_kw: types.SimpleNamespace(window=DummySignalObj(), dispose=lambda: None)),
                 "kiosk_toplevel": types.SimpleNamespace(ToplevelWatcher=FakeWatcher),
                 "kiosk_wifi": types.SimpleNamespace(WifiPanel=lambda *_a: None),
             }

@@ -7,7 +7,7 @@ import test from "node:test"
 import { act, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import { fakeElementTiming } from "./fake-element-timing.js"
-import { glassMarks, glassReportMark, OnGlass, reportGlassIn } from "./glass-mark.js"
+import { glassDarkMark, glassMarks, glassReportMark, OnGlass, reportGlassIn } from "./glass-mark.js"
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -58,6 +58,22 @@ test("row 1617: the in-app keyboard's mark stays, and a page that is no kiosk ke
   assert.equal(document.title, `Chariox\u2060${glassReportMark}${glassMarks.lock}`)
   stop()
   assert.equal(document.title, "Chariox\u2060")
+})
+
+test("row 2352: the phone knows whether the page wears a dark look, also when that changes", async t => {
+  document.title = "Chariox"
+  document.documentElement.dataset.theme = "dark"
+  const stop = reportGlassIn(document)
+  t.after(() => { stop(); delete document.documentElement.dataset.theme })
+  assert.equal(document.title, `Chariox${glassReportMark}${glassDarkMark}`)
+  document.documentElement.dataset.theme = "light"
+  await new Promise(done => setTimeout(done, 0))
+  assert.equal(document.title, `Chariox${glassReportMark}`)
+  document.documentElement.dataset.theme = "dark"
+  await new Promise(done => setTimeout(done, 0))
+  assert.equal(document.title, `Chariox${glassReportMark}${glassDarkMark}`)
+  stop()
+  assert.equal(document.title, "Chariox")
 })
 
 for (const kiosk of [true, false]) test(`row 1617: the ${kiosk ? "kiosk phone's page reports" : "page in a browser does not report"} what it has drawn`, async t => {
