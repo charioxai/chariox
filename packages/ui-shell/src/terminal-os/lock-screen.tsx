@@ -286,7 +286,7 @@ function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
         type="button"
         className="device-lock-talk-mic"
         data-action="lock-talk-stop"
-        aria-label={answers ? "Stop" : "Stop listening"}
+        aria-label={answers ? "Stop" : "Done speaking"}
         disabled={!(listening || answers) || asked !== null}
         onClick={onStop}
       >
@@ -302,7 +302,7 @@ function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
         <p className="device-lock-talk-words" data-lock-talk-answer aria-live="polite">{notice ? "" : talk.answer}</p>
       </div>
       <small className="device-lock-talk-hint">
-        {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening ? null : onPhone ? "Press the power button or tap the microphone to stop." : "Tap the microphone to stop."}
+        {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening ? null : onPhone ? "Tap the microphone when done. Press the power button to cancel." : "Tap the microphone when done."}
       </small>
     </div>
   )
@@ -397,7 +397,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   const talk = holdingScreen ? undefined : state.talk
   const [talkAsked, setTalkAsked] = useState<string | null>(null)
   const askTalk = async (on: boolean) => {
-    setTalkAsked(on ? "Starting…" : "Stopping…")
+    setTalkAsked(on ? "Starting…" : talk?.state === "listening" ? "Understanding…" : "Stopping…")
     const result = await lock.talk(on)
     if (!result.ok) setTalkAsked(result.refusal?.message ?? "That did not work.")
   }
@@ -783,6 +783,11 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
   const onCoverPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (blanked || stage !== "cover" || shellOnlyLock) return
+    const target = event.target as Element | null
+    if (target?.closest?.("[data-action='lock-talk-stop']")) {
+      swipeStartYRef.current = null
+      return
+    }
     swipeStartYRef.current = event.clientY
   }
 

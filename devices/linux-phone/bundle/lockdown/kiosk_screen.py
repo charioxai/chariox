@@ -410,7 +410,7 @@ def parse_lock_state_file(path):
     return chariox_locked, pin_configured
 
 
-def write_screen_state_file(path, blanked, pid=None, use=None, talk_pressed_ms=None):
+def write_screen_state_file(path, blanked, pid=None, use=None, talk_pressed_ms=None, talk_stop_ms=None):
     """Atomically write kiosk screen state JSON for the kernel to observe."""
     target = Path(path)
     payload = {"screen_blanked": bool(blanked), **(use or {})}
@@ -418,6 +418,8 @@ def write_screen_state_file(path, blanked, pid=None, use=None, talk_pressed_ms=N
         payload["pid"] = int(pid)
     if talk_pressed_ms is not None:
         payload["talk_pressed_ms"] = int(talk_pressed_ms)
+    if talk_stop_ms is not None:
+        payload["talk_stop_ms"] = int(talk_stop_ms)
     data = (json.dumps(payload) + "\n").encode("utf-8")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -449,6 +451,7 @@ class ScreenController:
         talk=lambda on: None,
         schedule_unlocked_blank=lambda secs: None,
         cancel_unlocked_blank=lambda: None,
+        stop_talk=lambda: None,
         idle_secs=LOCK_IDLE_OFF_SECS,
         short_press_max_secs=SHORT_PRESS_MAX_SECS,
         wake_absorb_secs=WAKE_ABSORB_SECS,
@@ -467,6 +470,7 @@ class ScreenController:
         self._talk = talk
         self._schedule_unlocked_blank = schedule_unlocked_blank
         self._cancel_unlocked_blank = cancel_unlocked_blank
+        self._stop_talk = stop_talk
         self.idle_secs = float(idle_secs)
         self.short_press_max_secs = float(short_press_max_secs)
         self.wake_absorb_secs = float(wake_absorb_secs)
@@ -847,8 +851,10 @@ class ScreenController:
             return None
         if (at - down_at) >= self.short_press_max_secs:
             return "long_press_ignored"
-        if self.talking and self._talk_started_unlocked and not self.locked:
-            self._cancel_unlocked_blank_timer()
+        if not self.locked and not started_off and (self.talking or self.page_listens):
+            if self._talk_started_unlocked:
+                self._cancel_unlocked_blank_timer()
+            self._stop_talk()
             self._end_talk()
             # Remember this release so a second press within TALK_SECOND_PRESS_SECS
             # restarts Talk cleanly instead of falling through as a lone blanking press.
@@ -870,6 +876,8 @@ class ScreenController:
                 delay = TALK_SECOND_PRESS_SECS - max(0.0, now - at)
                 self._schedule_unlocked_blank(max(0.001, delay))
                 return "pending_blank"
+            if self.locked and (self.talking or self.page_listens):
+                self._stop_talk()
             if self.pin_configured and not self.locked:
                 self._lock_pending = True
                 self._locked_at = now
@@ -922,6 +930,20 @@ class ScreenController:
             self._wake(now, absorb_touch=True)
         else:
             self._arm_idle(now)
+
+    def on_wake_talk(self, now):
+        """Accepted 'Hey phone': light the locked panel the same way a double press does."""
+        if not self.locked or not self._may_talk():
+            return None
+        if self.screen_off:
+            self._wake(now, absorb_touch=False)
+            return "wake_talk"
+        if self.cover_visible and not self._waits_for_page():
+            self._hide_cover_now()
+            self._arm_idle(now)
+        else:
+            self._arm_idle(now)
+        return "already_awake"
 
     def on_touch(self, is_down, now):
         if self.screen_off:
@@ -1090,6 +1112,8 @@ class ScreenGuard:
     _neutral = None
     _talk_pressed_ms = None
     _last_talk_pressed_ms = 0
+    _talk_stop_ms = None
+    _last_wake_talk_ms = None
 
     def __init__(self, *, lock_state_path=None, screen_state_path=None):
         from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer
@@ -1131,12 +1155,14 @@ class ScreenGuard:
             talk=self._talk,
             schedule_unlocked_blank=self._schedule_unlocked_blank,
             cancel_unlocked_blank=self._cancel_unlocked_blank,
+            stop_talk=self._stop_talk,
         )
         self.use = ScreenUse(self._write_state)
         self._write_state()
         locked, pin_configured = parse_lock_state_file(self.lock_state_path)
         self.controller.set_initial_lock(locked, pin_configured, time.monotonic())
         self._watch_lock_file()
+        self._watch_wake_talk_file()
         self._attach_input_devices()
         self._watch_incoming_calls()
         self._use_watch = UseWatch(Gio, GLib, self.use)
@@ -1175,7 +1201,12 @@ class ScreenGuard:
             self._blanked = blanked
         use = self.use.state() if self.use else None
         write_screen_state_file(
-            self.screen_state_path, self._blanked, pid=os.getpid(), use=use, talk_pressed_ms=self._talk_pressed_ms
+            self.screen_state_path,
+            self._blanked,
+            pid=os.getpid(),
+            use=use,
+            talk_pressed_ms=self._talk_pressed_ms,
+            talk_stop_ms=self._talk_stop_ms,
         )
 
     def _talk(self, on):
@@ -1186,6 +1217,49 @@ class ScreenGuard:
         else:
             self._talk_pressed_ms = None
         self._write_state()
+
+    def _stop_talk(self):
+        now_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+        if self._talk_stop_ms is not None and now_ms <= self._talk_stop_ms:
+            now_ms = self._talk_stop_ms + 1
+        self._talk_stop_ms = now_ms
+        self._write_state()
+
+    def _wake_talk_path(self):
+        return self.screen_state_path.with_name("chariox-kiosk-wake-talk")
+
+    def _sync_wake_talk_file(self, *_):
+        try:
+            data = json.loads(self._wake_talk_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        wake_ms = data.get("wake_talk_ms") if isinstance(data, dict) else None
+        if isinstance(wake_ms, int) and wake_ms != self._last_wake_talk_ms:
+            self._last_wake_talk_ms = wake_ms
+            self.controller.on_wake_talk(time.monotonic())
+
+    def _watch_wake_talk_file(self):
+        Gio = self._Gio
+        target = self._wake_talk_path()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            monitor = Gio.File.new_for_path(str(target.parent)).monitor_directory(
+                Gio.FileMonitorFlags.NONE, None
+            )
+            monitor.connect("changed", self._on_wake_talk_dir_event)
+            self._file_monitors.append(monitor)
+        except Exception as error:
+            print("Cannot watch wake talk directory:", error, file=sys.stderr)
+
+    def _on_wake_talk_dir_event(self, _monitor, file_obj, other_file, _event_type):
+        target_name = self._wake_talk_path().name
+        names = set()
+        if file_obj is not None:
+            names.add(file_obj.get_basename())
+        if other_file is not None:
+            names.add(other_file.get_basename())
+        if target_name in names:
+            self._sync_wake_talk_file()
 
     def _make_cover(self):
         Gtk = self._Gtk

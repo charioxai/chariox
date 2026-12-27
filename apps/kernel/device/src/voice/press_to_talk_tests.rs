@@ -1596,3 +1596,98 @@ async fn ultra_quiet_bedroom_and_adc_ramp_into_louder_room_both_hear_speech() {
         "ADC ramp into -45 dBFS room must keep mic open for speech starting at 4 s: {result:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn row_2557_listen_with_owner_filter_drops_loud_stranger_segment_and_keeps_owner() {
+    struct LoudIsStranger;
+
+    impl CallerVoiceCheck for LoudIsStranger {
+        fn compare(
+            &self,
+            speech: Vec<u8>,
+        ) -> crate::calls::agent_loop::CallFuture<'static, VoiceMatch> {
+            Box::pin(async move {
+                let peak = speech
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|s| i16::from_le_bytes(*s).unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
+                // Stranger segment uses peak 6000 (-14.7 dBFS), owner uses peak 4000 (-18.3 dBFS, within -6 dB).
+                if peak >= 5000 {
+                    Ok(VoiceMatch::AnotherVoice)
+                } else {
+                    Ok(VoiceMatch::Fits)
+                }
+            })
+        }
+    }
+
+    // Owner speaks 1.6 s (peak 4000), 0.7 s pause (< 1.2 s end-of-sentence), stranger speaks 1.6 s (peak 6000),
+    // then 2.0 s silence ends listening.
+    let parts = [
+        (ROOM, 400),
+        (4000, 1600),
+        (ROOM, 700),
+        (6000, 1600),
+        (ROOM, 2000),
+    ];
+    let (reader, _) = microphone(&parts);
+    let last = listen_with_owner_filter(
+        reader,
+        Arc::new(Phone::default()),
+        None,
+        Some(Arc::new(LoudIsStranger)),
+        |_| {},
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert!(
+        last.words.contains("4000"),
+        "owner segment must be kept: {:?}",
+        last.words
+    );
+    assert!(
+        !last.words.contains("6000"),
+        "loud stranger segment must be dropped: {:?}",
+        last.words
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_2557_locked_listen_with_only_stranger_shows_another_voice_and_sends_nothing() {
+    struct AlwaysStranger;
+
+    impl CallerVoiceCheck for AlwaysStranger {
+        fn compare(
+            &self,
+            _speech: Vec<u8>,
+        ) -> crate::calls::agent_loop::CallFuture<'static, VoiceMatch> {
+            Box::pin(async { Ok(VoiceMatch::AnotherVoice) })
+        }
+    }
+
+    // Locked phone (double press / Hey phone) with only a stranger speaking: must drop the
+    // stranger audio, send nothing to the assistant (not Heard), and surface AnotherVoice so the
+    // lock panel visibly displays "That did not sound like you. Try again, or unlock."
+    let parts = [(ROOM, 400), (6000, 1800), (ROOM, 2000)];
+    let (reader, _) = microphone(&parts);
+    let last = listen_with_owner_filter(
+        reader,
+        Arc::new(Phone::default()),
+        None,
+        Some(Arc::new(AlwaysStranger)),
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        last.state,
+        LockTalkState::AnotherVoice,
+        "locked stranger-only must show explicit AnotherVoice message instead of silent close or NothingHeard"
+    );
+    assert!(
+        last.words.is_empty(),
+        "stranger words must never be returned as heard text"
+    );
+}

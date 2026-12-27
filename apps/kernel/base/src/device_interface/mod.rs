@@ -21,7 +21,7 @@ pub use chariox_device_interface::{Manifest, Service, ServiceSource};
 pub use parts::{since_boot_ms, ScreenUse};
 pub use parts::{
     Display, GenericDisplay, GenericPower, GenericSensors, KioskScreenFile, Lock, Power, Sensors,
-    KIOSK_SCREEN_STATE_FILE,
+    KIOSK_SCREEN_STATE_FILE, KIOSK_WAKE_TALK_FILE,
 };
 
 #[cfg(unix)]

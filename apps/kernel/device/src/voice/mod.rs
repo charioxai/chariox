@@ -14,6 +14,7 @@ pub mod catalog;
 pub mod conversation;
 pub mod download;
 pub mod engine;
+pub mod owner_segment_filter;
 pub mod pipewire;
 // A phone alone has the power key, and only the Linux device services know it.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]

@@ -1869,5 +1869,112 @@ class KioskScreenTests(unittest.TestCase):
             finally:
                 ks.time.monotonic = orig_monotonic
 
+    def test_row2557_wake_talk_lights_dark_locked_screen_and_ignores_unlocked_or_call(self):
+        events = []
+        ctrl = ks.ScreenController(
+            show_cover=lambda: events.append("show_cover"),
+            hide_cover=lambda: events.append("hide_cover"),
+            set_display_power=lambda on: (events.append(f"dpms:{on}"), True)[1],
+            schedule_idle=lambda s: events.append("schedule_idle"),
+            cancel_idle=lambda: events.append("cancel_idle"),
+            schedule_cover_release=lambda s: events.append("schedule_release"),
+            cancel_cover_release=lambda: events.append("cancel_release"),
+        )
+        ctrl.set_initial_lock(True, True, 1.0)
+        ctrl.on_page_shows((True, False), 1.5)
+        ctrl.on_lock_changed(True, True, 2.0)
+        # Blank screen while locked.
+        ctrl.on_power_key(1, 3.0)
+        self.assertEqual(ctrl.on_power_key(0, 3.1), "blank")
+        ctrl.on_cover_committed(3.2)
+        self.assertTrue(ctrl.screen_off)
+        self.assertTrue(ctrl.display_off)
+
+        # Accepted "Hey phone" wakes the locked panel without unlocking.
+        events.clear()
+        self.assertEqual(ctrl.on_wake_talk(5.0), "wake_talk")
+        self.assertFalse(ctrl.screen_off)
+        self.assertFalse(ctrl.display_off)
+        self.assertIn("dpms:True", events)
+
+        # Already awake -> returns already_awake and keeps screen lit.
+        self.assertEqual(ctrl.on_wake_talk(5.5), "already_awake")
+        self.assertFalse(ctrl.screen_off)
+
+        # Ignored during incoming call.
+        ctrl.on_call_state(True, False, 6.0)
+        self.assertIsNone(ctrl.on_wake_talk(6.1))
+        ctrl.on_call_state(False, False, 6.5)
+
+        # Ignored when unlocked.
+        ctrl.on_lock_changed(False, True, 7.0)
+        self.assertIsNone(ctrl.on_wake_talk(7.1))
+
+    def test_row2557_power_stops_unlocked_talk_without_locking_even_after_mic_finish(self):
+        stops = []
+        talks = []
+        ctrl = ks.ScreenController(
+            show_cover=lambda: None,
+            hide_cover=lambda: None,
+            set_display_power=lambda on: True,
+            schedule_idle=lambda s: None,
+            cancel_idle=lambda: None,
+            schedule_cover_release=lambda s: None,
+            cancel_cover_release=lambda: None,
+            talk=lambda on: talks.append(on),
+            stop_talk=lambda: stops.append("stop"),
+        )
+        ctrl.set_initial_lock(False, True, 1.0)
+        ctrl.on_page_listens(True, 2.0)
+
+        # Case 1: Unlocked panel listening/reading (talking=False, page_listens=True) -> Power stops talk.
+        ctrl.on_power_key(1, 3.0)
+        self.assertEqual(ctrl.on_power_key(0, 3.1), "stop_talk")
+        self.assertEqual(len(stops), 1)
+        self.assertFalse(ctrl.screen_off, "Power while unlocked page_listens must not blank screen")
+
+        # Case 2: Active talking=True (after double press + mic-finish button cleared kernel talk_press
+        # while kiosk still has talking=True and page_listens=True) -> explicit stop_talk still fires!
+        ctrl.talking = True
+        ctrl.on_power_key(1, 4.0)
+        self.assertEqual(ctrl.on_power_key(0, 4.1), "stop_talk")
+        self.assertEqual(len(stops), 2)
+        self.assertFalse(ctrl.talking)
+        self.assertFalse(ctrl.screen_off)
+
+    def test_row2557_guard_syncs_wake_talk_file_and_writes_talk_stop_ms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+            guard.screen_state_path = pathlib.Path(tmp) / "chariox-kiosk-screen.json"
+            guard.use = None
+            guard._blanked = False
+            guard._talk_pressed_ms = None
+            guard._talk_stop_ms = None
+            guard._last_wake_talk_ms = None
+            wakes = []
+
+            class DummyCtrl:
+                def on_wake_talk(self, now):
+                    wakes.append(now)
+                    return "wake_talk"
+
+            guard.controller = DummyCtrl()
+            guard._stop_talk()
+            state = json.loads(guard.screen_state_path.read_text(encoding="utf-8"))
+            self.assertIsInstance(state.get("talk_stop_ms"), int)
+            first_stop = state["talk_stop_ms"]
+            guard._stop_talk()
+            state2 = json.loads(guard.screen_state_path.read_text(encoding="utf-8"))
+            self.assertGreater(state2["talk_stop_ms"], first_stop)
+
+            wake_file = pathlib.Path(tmp) / "chariox-kiosk-wake-talk"
+            wake_file.write_text(json.dumps({"wake_talk_ms": 12345}), encoding="utf-8")
+            guard._sync_wake_talk_file()
+            guard._sync_wake_talk_file()
+            self.assertEqual(len(wakes), 1, "same wake_talk_ms must wake once")
+            wake_file.write_text(json.dumps({"wake_talk_ms": 12346}), encoding="utf-8")
+            guard._sync_wake_talk_file()
+            self.assertEqual(len(wakes), 2, "new wake_talk_ms wakes again")
+
 if __name__ == "__main__":
     unittest.main()

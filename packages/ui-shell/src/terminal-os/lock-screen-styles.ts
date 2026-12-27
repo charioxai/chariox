@@ -391,8 +391,8 @@ export const lockScreenStyles = `
   font-variant-numeric: tabular-nums;
 }
 .terminal-os .device-lock-screen .device-lock-talk-mic {
-  width: calc(var(--px) * 72);
-  height: calc(var(--px) * 72);
+  width: calc(var(--px) * 84);
+  height: calc(var(--px) * 84);
   display: grid;
   place-items: center;
   padding: 0;

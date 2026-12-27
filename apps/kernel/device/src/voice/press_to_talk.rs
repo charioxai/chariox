@@ -343,6 +343,18 @@ pub async fn listen<S: AsyncRead + Unpin>(
     owner: Option<Arc<dyn CallerVoiceCheck>>,
     show: impl Fn(LockTalk),
 ) -> LockTalk {
+    listen_with_owner_filter(recorder, transcriber, owner, None, show).await
+}
+
+/// Same as `listen`, with an optional owner-voice segment filter that drops clearly non-owner
+/// (`VoiceMatch::AnotherVoice`) segments before final transcription while never cutting the owner.
+pub async fn listen_with_owner_filter<S: AsyncRead + Unpin>(
+    recorder: S,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    owner_filter: Option<Arc<dyn CallerVoiceCheck>>,
+    show: impl Fn(LockTalk),
+) -> LockTalk {
     use LockTalkState::*;
     let started = Instant::now();
     let mut recorder = Some(recorder);
@@ -571,6 +583,26 @@ pub async fn listen<S: AsyncRead + Unpin>(
     }
     show(talk(Understanding, &words));
     let understand = async {
+        // When an owner voice print filter is active on the locked phone, drop any segments that
+        // are surely not the owner (e.g. a second person speaking at -6 dB). If nothing was
+        // dropped, keep the fast early-decoded path unchanged with zero extra transcription
+        // latency. If all segments were dropped, return `dropped_all_stranger = true` so the lock
+        // panel shows the explicit AnotherVoice sentence instead of closing silently.
+        if let Some(filter) = owner_filter.as_deref() {
+            let filtered = super::owner_segment_filter::filter_pcm_for_owner(
+                heard.clone(),
+                Some(filter),
+                super::owner_segment_filter::OwnerFilterMode::DropStrangerOnly,
+            )
+            .await;
+            if filtered.segments_dropped > 0 {
+                if filtered.pcm.is_empty() {
+                    return (Ok(String::new()), voiced_at.elapsed(), true);
+                }
+                let clean = decode_words(&transcriber, filtered.pcm).result().await;
+                return (clean, voiced_at.elapsed(), false);
+            }
+        }
         let nothing_followed = decode.is_none() && without_words >= voiced_until;
         if !nothing_followed
             && (decoded < voiced_until || (decode.is_none() && understood < voiced_until))
@@ -595,7 +627,7 @@ pub async fn listen<S: AsyncRead + Unpin>(
         let said = match decode {
             Some(mut last) => last.result().await,
             None if nothing_followed => Ok(String::new()),
-            None => return (Ok(words), voiced_at.elapsed()),
+            None => return (Ok(words), voiced_at.elapsed(), false),
         };
         let first_try = nothing_followed || !tried;
         if slow && first_try && cuts.contains(&piece) && said.as_ref().is_ok_and(String::is_empty) {
@@ -605,12 +637,12 @@ pub async fn listen<S: AsyncRead + Unpin>(
                 let again = decode_words(&transcriber, sound).result().await;
                 // Without an answer, the words that were understood before stay.
                 if let Some(again) = again.ok().filter(|words| !words.is_empty()) {
-                    return (Ok(joined(&earlier, &again)), voiced_at.elapsed());
+                    return (Ok(joined(&earlier, &again)), voiced_at.elapsed(), false);
                 }
             }
         }
         let said = said.map(|last| joined(&kept, &last));
-        (said, voiced_at.elapsed())
+        (said, voiced_at.elapsed(), false)
     };
     let whose = whose.unwrap_or(heard.len());
     let recognise = async {
@@ -628,7 +660,7 @@ pub async fn listen<S: AsyncRead + Unpin>(
         // Nothing was compared yet, or it failed while the person spoke.
         compare_voice(owner, &heard[..whose]).result().await
     };
-    let ((words, words_ready), voice) = tokio::join!(understand, recognise);
+    let ((words, words_ready, dropped_all_stranger), voice) = tokio::join!(understand, recognise);
     let (words, (voice, known_at)) = match (words, voice) {
         (Ok(words), Ok(voice)) => (words, voice),
         (Err(error), _) | (_, Err(error)) => {
@@ -641,7 +673,9 @@ pub async fn listen<S: AsyncRead + Unpin>(
         Some(words_ready),
         known_at.map(|at| at.saturating_duration_since(voiced_at)),
     );
-    if words.is_empty() {
+    if dropped_all_stranger {
+        talk(AnotherVoice, "")
+    } else if words.is_empty() {
         talk(NothingHeard, "")
     } else if voice != VoiceMatch::Fits {
         talk(AnotherVoice, "")

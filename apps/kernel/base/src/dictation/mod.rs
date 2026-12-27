@@ -108,6 +108,23 @@ pub struct Inner {
     partials_slow_until: Option<std::time::Instant>,
 }
 
+/// Pre-filtered partial audio paired with the exact `(generation, total_bytes)` upload watermark
+/// from which it was snapshotted, so concurrent appends during async filtering are never marked
+/// as processed.
+#[derive(Debug, Clone)]
+pub struct FilteredPartialWindow {
+    pub generation: u64,
+    pub total_bytes: u64,
+    pub pcm: Vec<u8>,
+}
+
+/// Optional pre-filtered PCM passed by the runtime into `DictationService`.
+#[derive(Debug, Clone)]
+pub enum DictationPcmOverride {
+    Final(Vec<u8>),
+    Partial(FilteredPartialWindow),
+}
+
 pub struct DictationService {
     dir: PathBuf,
     small: models::Model,
@@ -253,6 +270,31 @@ impl DictationService {
         from_device_screen: bool,
         hints: Vec<String>,
     ) -> Result<DictationResult, DaemonError> {
+        self.handle_with_resolution_hints_and_pcm(
+            owner,
+            command,
+            vault,
+            provider,
+            auto_selected,
+            from_device_screen,
+            hints,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_with_resolution_hints_and_pcm(
+        self: &Arc<Self>,
+        owner: &str,
+        command: DictationCommand,
+        vault: Option<crate::config::UserCredentialVaultConfig>,
+        provider: DictationProvider,
+        auto_selected: bool,
+        from_device_screen: bool,
+        hints: Vec<String>,
+        pcm_override: Option<DictationPcmOverride>,
+    ) -> Result<DictationResult, DaemonError> {
         let result = match command {
             DictationCommand::Status => Ok(DictationResult::Status {
                 status: self.status(owner),
@@ -306,13 +348,18 @@ impl DictationService {
                 })
             }
             DictationCommand::TranscribePartial { upload_id, .. } => {
+                let partial_override = match pcm_override {
+                    Some(DictationPcmOverride::Partial(window)) => Some(window),
+                    _ => None,
+                };
                 let partial = self
-                    .transcribe_partial_with_provider_and_hints(
+                    .transcribe_partial_with_provider_hints_and_pcm(
                         owner,
                         &upload_id,
                         vault.clone(),
                         provider,
                         hints,
+                        partial_override,
                     )
                     .await?;
                 Ok(DictationResult::PartialTranscript {
@@ -323,13 +370,18 @@ impl DictationService {
                 })
             }
             DictationCommand::Transcribe { upload_id, .. } => {
-                self.transcribe_with_resolution_and_hints(
+                let final_override = match pcm_override {
+                    Some(DictationPcmOverride::Final(pcm)) => Some(pcm),
+                    _ => None,
+                };
+                self.transcribe_with_resolution_hints_and_pcm(
                     owner,
                     &upload_id,
                     vault.clone(),
                     provider,
                     auto_selected,
                     hints,
+                    final_override,
                 )
                 .await
             }
@@ -643,6 +695,27 @@ impl DictationService {
         inner.uploads.take(owner, upload_id).map_err(audio_refusal)
     }
 
+    /// Clones the full buffered PCM for `upload_id` without consuming it (for pre-transcription filtering).
+    pub fn snapshot_upload_pcm(&self, owner: &str, upload_id: &str) -> Option<Vec<u8>> {
+        self.lock()
+            .uploads
+            .snapshot_window(owner, upload_id, usize::MAX)
+            .map(|(_, _, pcm)| pcm)
+    }
+
+    /// Clones the bounded partial transcription window paired with its exact
+    /// `(generation, total_bytes)` upload watermark without consuming the upload.
+    pub fn snapshot_partial_window(
+        &self,
+        owner: &str,
+        upload_id: &str,
+    ) -> Option<(u64, u64, Vec<u8>)> {
+        self.lock()
+            .uploads
+            .snapshot_window(owner, upload_id, PARTIAL_WINDOW_BYTES)
+            .map(|(generation, total_bytes, pcm)| (generation, total_bytes as u64, pcm))
+    }
+
     pub fn status(&self, owner: &str) -> DictationStatus {
         let inner = self.lock();
         let used = self.model();
@@ -831,6 +904,29 @@ impl DictationService {
         auto_selected: bool,
         hints: Vec<String>,
     ) -> Result<DictationResult, DaemonError> {
+        self.transcribe_with_resolution_hints_and_pcm(
+            owner,
+            upload_id,
+            vault,
+            provider,
+            auto_selected,
+            hints,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn transcribe_with_resolution_hints_and_pcm(
+        self: &Arc<Self>,
+        owner: &str,
+        upload_id: &str,
+        vault: Option<crate::config::UserCredentialVaultConfig>,
+        provider: DictationProvider,
+        auto_selected: bool,
+        hints: Vec<String>,
+        pcm_override: Option<Vec<u8>>,
+    ) -> Result<DictationResult, DaemonError> {
         let service_changed = {
             let inner = self.lock();
             if auto_selected {
@@ -850,7 +946,7 @@ impl DictationService {
                 false,
             ));
         }
-        let (pcm, language) = {
+        let (raw_pcm, language) = {
             let mut inner = self.lock();
             inner.partials.clear(owner, upload_id);
             (
@@ -861,6 +957,8 @@ impl DictationService {
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner)),
             )
         };
+        let filtered = pcm_override.is_some();
+        let pcm = pcm_override.unwrap_or(raw_pcm);
         let started = std::time::Instant::now();
         let pcm_bytes = pcm.len();
         let duration_ms = (pcm_bytes as u64 * 1000) / (DICTATION_SAMPLE_RATE_HZ as u64 * 2);
@@ -875,7 +973,11 @@ impl DictationService {
                 rms_dbfs,
                 started.elapsed().as_millis() as u64,
                 true,
-                Some("too_short"),
+                Some(if filtered {
+                    "filtered_empty"
+                } else {
+                    "too_short"
+                }),
             );
             return Ok(DictationResult::Transcript {
                 text: String::new(),
@@ -1068,6 +1170,21 @@ impl DictationService {
         provider: DictationProvider,
         hints: Vec<String>,
     ) -> Result<PartialHypothesis, DaemonError> {
+        self.transcribe_partial_with_provider_hints_and_pcm(
+            owner, upload_id, vault, provider, hints, None,
+        )
+        .await
+    }
+
+    async fn transcribe_partial_with_provider_hints_and_pcm(
+        self: &Arc<Self>,
+        owner: &str,
+        upload_id: &str,
+        vault: Option<crate::config::UserCredentialVaultConfig>,
+        provider: DictationProvider,
+        hints: Vec<String>,
+        partial_override: Option<FilteredPartialWindow>,
+    ) -> Result<PartialHypothesis, DaemonError> {
         let remote_key = if provider == DictationProvider::Local {
             if !self.model_ready() {
                 return Err(refuse(
@@ -1101,10 +1218,19 @@ impl DictationService {
         };
         let (generation, language, cached) = {
             let mut inner = self.lock();
-            let (generation, total_bytes) = inner
+            let (current_gen, current_total_bytes) = inner
                 .uploads
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
+            let (generation, watermark_bytes) = match &partial_override {
+                Some(window) => {
+                    if current_gen != window.generation {
+                        return Err(audio_refusal(AudioError::Unknown));
+                    }
+                    (window.generation, window.total_bytes)
+                }
+                None => (current_gen, current_total_bytes as u64),
+            };
             if provider == DictationProvider::Local {
                 let now = std::time::Instant::now();
                 if inner.partials_slow_until.is_some_and(|until| now < until)
@@ -1123,7 +1249,7 @@ impl DictationService {
                 owner,
                 upload_id,
                 generation,
-                total_bytes as u64,
+                watermark_bytes,
                 min_delta,
             );
             (generation, language, cached)
@@ -1156,30 +1282,58 @@ impl DictationService {
         };
         let (generation, total_bytes, window_pcm, language) = {
             let mut inner = self.lock();
-            let (generation, total_bytes) = inner
+            let (current_gen, current_total_bytes) = inner
                 .uploads
                 .meta(owner, upload_id)
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             let language =
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
-            if let Some(mut hypothesis) = inner.partials.cached_if_fresh_with_delta(
-                owner,
-                upload_id,
-                generation,
-                total_bytes as u64,
-                min_delta,
-            ) {
-                if hypothesis.language.is_empty() {
-                    hypothesis.language = language.label();
+            if let Some(window) = partial_override {
+                if current_gen != window.generation {
+                    return Err(audio_refusal(AudioError::Unknown));
                 }
-                return Ok(hypothesis);
+                if let Some(mut hypothesis) = inner.partials.cached_if_fresh_with_delta(
+                    owner,
+                    upload_id,
+                    window.generation,
+                    window.total_bytes,
+                    min_delta,
+                ) {
+                    if hypothesis.language.is_empty() {
+                        hypothesis.language = language.label();
+                    }
+                    return Ok(hypothesis);
+                }
+                (window.generation, window.total_bytes, window.pcm, language)
+            } else {
+                if let Some(mut hypothesis) = inner.partials.cached_if_fresh_with_delta(
+                    owner,
+                    upload_id,
+                    current_gen,
+                    current_total_bytes as u64,
+                    min_delta,
+                ) {
+                    if hypothesis.language.is_empty() {
+                        hypothesis.language = language.label();
+                    }
+                    return Ok(hypothesis);
+                }
+                let (snap_gen, snap_total, raw_window_pcm) = inner
+                    .uploads
+                    .snapshot_window(owner, upload_id, PARTIAL_WINDOW_BYTES)
+                    .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
+                (snap_gen, snap_total as u64, raw_window_pcm, language)
             }
-            let (snap_gen, snap_total, window_pcm) = inner
-                .uploads
-                .snapshot_window(owner, upload_id, PARTIAL_WINDOW_BYTES)
-                .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
-            (snap_gen, snap_total as u64, window_pcm, language)
         };
+        if window_pcm.len() < MIN_SPEECH_BYTES {
+            let mut inner = self.lock();
+            let mut existing = inner.partials.latest(owner, upload_id, generation);
+            if existing.language.is_empty() {
+                existing.language = language.label();
+            }
+            existing.processed_bytes = total_bytes;
+            return Ok(existing);
+        }
         let was_loaded = if provider == DictationProvider::Local {
             self.model_use.fetch_add(1, Ordering::SeqCst);
             self.model().engine.is_loaded()
