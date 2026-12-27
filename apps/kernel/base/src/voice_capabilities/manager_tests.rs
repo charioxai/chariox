@@ -1735,3 +1735,335 @@ async fn talk_mute_cancels_active_and_queued_streamed_speech_immediately() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn row2505_active_response_defers_request_response_and_requeues_rejected_oob_sentence() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}");
+
+    let active_ready = Arc::new(Notify::new());
+    let active_ready_server = Arc::clone(&active_ready);
+    let req_sent = Arc::new(Notify::new());
+    let req_sent_server = Arc::clone(&req_sent);
+    let release_tail = Arc::new(Notify::new());
+    let release_tail_server = Arc::clone(&release_tail);
+    let tool_sent = Arc::new(Notify::new());
+    let tool_sent_server = Arc::clone(&tool_sent);
+    let post_tool_req_sent = Arc::new(Notify::new());
+    let post_tool_req_sent_server = Arc::clone(&post_tool_req_sent);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = next_ws_json(&mut ws).await; // session.update
+
+        // Part A: server has an active response (no OOB in-flight); RequestResponse must wait for response.done.
+        ws.send(Message::Text(
+            json!({
+                "type": "response.created",
+                "response": { "conversation_id": "conv_live_1" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        active_ready_server.notify_one();
+        req_sent_server.notified().await;
+
+        let premature = tokio::time::timeout(Duration::from_millis(150), ws.next()).await;
+        assert!(
+            premature.is_err(),
+            "RequestResponse must not send response.create while response_active is true: {premature:?}"
+        );
+
+        // Once response.done arrives, the deferred RequestResponse fires cleanly.
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let deferred = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+            .await
+            .expect("deferred RequestResponse must fire after response.done");
+        assert_eq!(deferred["type"], "response.create");
+        assert!(
+            deferred["response"]["conversation"].is_null(),
+            "deferred RequestResponse must be in-band: {deferred}"
+        );
+        ws.send(Message::Text(
+            json!({
+                "type": "response.created",
+                "response": { "conversation_id": "conv_live_1" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        // Part B: OOB sentence rejected with conversation_already_has_active_response must be
+        // re-queued and spoken once the active server response finishes.
+        ws.send(Message::Text(
+            json!({
+                "type": "response.created",
+                "response": { "conversation_id": "conv_live_1" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.output_audio.delta",
+                "delta": base64::engine::general_purpose::STANDARD.encode([0u8; 40]),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_requeue_1",
+                "name": DUPLEX_AGENT_TOOL_NAME,
+                "arguments": r#"{"prompt":"Check trains."}"#,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        // First attempt at OOB sentence 1.
+        let attempt1 = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+            .await
+            .expect("first OOB attempt");
+        assert_eq!(attempt1["type"], "response.create");
+        assert_eq!(attempt1["response"]["conversation"], "none");
+        assert!(attempt1["response"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("First streamed sentence."));
+
+        // Server rejects it because an auto-started response was already active, then finishes that response.
+        ws.send(Message::Text(
+            json!({
+                "type": "error",
+                "error": {
+                    "code": "conversation_already_has_active_response",
+                    "message": "Conversation already has an active response in progress"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        // Rejected OOB sentence MUST be re-sent after response.done (not silently dropped).
+        let retry = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+            .await
+            .expect("rejected OOB sentence must be retried after response.done");
+        assert_eq!(retry["type"], "response.create");
+        assert_eq!(retry["response"]["conversation"], "none");
+        assert!(retry["response"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("First streamed sentence."));
+        ws.send(Message::Text(
+            json!({
+                "type": "response.created",
+                "response": { "conversation_id": null }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        // Finish tool call 1 cleanly.
+        release_tail_server.notify_one();
+        let item = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+            .await
+            .expect("tool output item");
+        assert_eq!(item["type"], "conversation.item.create");
+
+        // Part C: idle send_tool_result (non-streamed) must mark in-flight busy so a RequestResponse
+        // arriving before response.created does not send a colliding second response.create.
+        ws.send(Message::Text(
+            json!({
+                "type": "response.created",
+                "response": { "conversation_id": "conv_live_1" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.output_audio.delta",
+                "delta": base64::engine::general_purpose::STANDARD.encode([0u8; 40]),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_idle_2",
+                "name": DUPLEX_AGENT_TOOL_NAME,
+                "arguments": r#"{"prompt":"Quick check."}"#,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let item2 = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+            .await
+            .expect("idle tool output item");
+        assert_eq!(item2["type"], "conversation.item.create");
+        let resp2 = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+            .await
+            .expect("idle tool response.create");
+        assert_eq!(resp2["type"], "response.create");
+
+        // Do NOT send response.created yet — let caller fire RequestResponse right now.
+        tool_sent_server.notify_one();
+        post_tool_req_sent_server.notified().await;
+
+        let colliding = tokio::time::timeout(Duration::from_millis(150), ws.next()).await;
+        assert!(
+            colliding.is_err(),
+            "RequestResponse must not collide with in-flight idle send_tool_result before response.created: {colliding:?}"
+        );
+
+        ws.send(Message::Text(
+            json!({
+                "type": "response.created",
+                "response": { "conversation_id": "conv_live_1" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let followup = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+            .await
+            .expect("queued RequestResponse must flush after idle tool response finishes");
+        assert_eq!(followup["type"], "response.create");
+    });
+
+    struct TwoStageInvoker {
+        release_tail: Arc<Notify>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl AgentToolInvoker for TwoStageInvoker {
+        fn invoke_agent<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent_id: &'a str,
+            _prompt: &'a str,
+        ) -> BoxFuture<'a, Result<String, DaemonError>> {
+            Box::pin(async { Ok("Quick answer.".to_owned()) })
+        }
+        fn invoke_agent_streaming<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent_id: &'a str,
+            _prompt: &'a str,
+            on_sentence: tokio::sync::mpsc::UnboundedSender<String>,
+        ) -> BoxFuture<'a, Result<ToolInvocationOutcome, DaemonError>> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let release = Arc::clone(&self.release_tail);
+            Box::pin(async move {
+                if n == 0 {
+                    let _ = on_sentence.send("First streamed sentence.".to_owned());
+                    release.notified().await;
+                    Ok(ToolInvocationOutcome {
+                        reply: "First streamed sentence.".to_owned(),
+                        streamed_all: true,
+                    })
+                } else {
+                    // Non-streamed completion to exercise idle send_tool_result.
+                    Ok(ToolInvocationOutcome {
+                        reply: "Quick answer.".to_owned(),
+                        streamed_all: false,
+                    })
+                }
+            })
+        }
+    }
+
+    let invoker = Arc::new(TwoStageInvoker {
+        release_tail: Arc::clone(&release_tail),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut req = base_request(OWNER_A, "openai", None, invoker);
+    req.interrupt_response = false;
+    req.stream_handover_speech = true;
+    let started = manager.start_session(req).await.unwrap();
+
+    active_ready.notified().await;
+    // Brief yield so manager loop handles response.created before RequestResponse.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    manager
+        .request_response(OWNER_A, &started.summary.session_id)
+        .await
+        .unwrap();
+    req_sent.notify_one();
+
+    tool_sent.notified().await;
+    manager
+        .request_response(OWNER_A, &started.summary.session_id)
+        .await
+        .unwrap();
+    post_tool_req_sent.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap();
+    manager
+        .stop_session(OWNER_A, &started.summary.session_id)
+        .await
+        .unwrap();
+}

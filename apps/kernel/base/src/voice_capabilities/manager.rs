@@ -1045,12 +1045,18 @@ async fn run_duplex_session(
     interrupt_response: bool,
     stream_handover_speech: bool,
 ) {
+    enum InFlightRequest {
+        OutOfBand(OutOfBandUtterance),
+        ResponseRequest,
+        ToolResultResponse,
+    }
+
     let (tool_tx, mut tool_rx) = mpsc::channel::<ToolCompletion>(SESSION_TOOL_RESULT_BUFFER);
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ToolProgress>();
     let mut tool_tasks: JoinSet<()> = JoinSet::new();
     let mut response_active = false;
     let mut response_emitted_audio = false;
-    let mut out_of_band_in_flight = false;
+    let mut in_flight_request: Option<InFlightRequest> = None;
     let mut out_of_band_response_pending = false;
     let mut interrupted = false;
     let mut lines = TranscriptLines::default();
@@ -1067,11 +1073,11 @@ async fn run_duplex_session(
 
     macro_rules! flush_out_of_band_and_completions {
         () => {
-            if !response_active && !out_of_band_in_flight {
+            if !response_active && in_flight_request.is_none() {
                 if let Some(next) = out_of_band_queue.pop_front() {
                     match uplink.speak_out_of_band(&next.instructions).await {
                         Ok(true) => {
-                            out_of_band_in_flight = true;
+                            in_flight_request = Some(InFlightRequest::OutOfBand(next));
                             out_of_band_response_pending = true;
                         }
                         Ok(false) => {}
@@ -1099,7 +1105,7 @@ async fn run_duplex_session(
                     };
                     if send_res.is_ok() {
                         if !muted_calls.contains(&pending.call_id) {
-                            out_of_band_in_flight = true;
+                            in_flight_request = Some(InFlightRequest::ToolResultResponse);
                         }
                         send(DuplexAction::AgentToolCompleted {
                             call_id: pending.call_id,
@@ -1118,7 +1124,7 @@ async fn run_duplex_session(
                 } else if pending_response_request {
                     pending_response_request = false;
                     if uplink.request_response().await.is_ok() {
-                        out_of_band_in_flight = true;
+                        in_flight_request = Some(InFlightRequest::ResponseRequest);
                     } else {
                         tool_tasks.abort_all();
                         let _ = uplink.close().await;
@@ -1168,7 +1174,7 @@ async fn run_duplex_session(
                         if result.is_ok() {
                             interrupted = true;
                             response_active = false;
-                            out_of_band_in_flight = false;
+                            in_flight_request = None;
                             out_of_band_response_pending = false;
                             send(DuplexAction::StopPlayback);
                         }
@@ -1190,24 +1196,29 @@ async fn run_duplex_session(
                                 reply: pending.output,
                             });
                         }
-                        if response_active || out_of_band_in_flight {
+                        if response_active || in_flight_request.is_some() {
                             let _ = uplink.cancel_response().await;
                             interrupted = true;
                             response_active = false;
-                            out_of_band_in_flight = false;
+                            in_flight_request = None;
                             out_of_band_response_pending = false;
                         }
                         send(DuplexAction::StopPlayback);
                     }
                     Some(SessionCommand::RequestResponse { reply }) => {
-                        let result = if out_of_band_in_flight
+                        let result = if response_active
+                            || in_flight_request.is_some()
                             || !out_of_band_queue.is_empty()
                             || pending_response_request
                         {
                             pending_response_request = true;
                             Ok(())
                         } else {
-                            uplink.request_response().await
+                            let res = uplink.request_response().await;
+                            if res.is_ok() {
+                                in_flight_request = Some(InFlightRequest::ResponseRequest);
+                            }
+                            res
                         };
                         let _ = reply.send(result);
                     }
@@ -1283,7 +1294,10 @@ async fn run_duplex_session(
                         });
                         break;
                     }
-                } else if response_active || out_of_band_in_flight || !out_of_band_queue.is_empty() {
+                } else if response_active
+                    || in_flight_request.is_some()
+                    || !out_of_band_queue.is_empty()
+                {
                     if uplink.supports_out_of_band() {
                         let send_res = uplink
                             .send_tool_result_only(&completion.call_id, &completion.output)
@@ -1316,6 +1330,7 @@ async fn run_duplex_session(
                         .send_tool_result(&completion.call_id, &completion.output)
                         .await;
                     if send_res.is_ok() {
+                        in_flight_request = Some(InFlightRequest::ToolResultResponse);
                         send(DuplexAction::AgentToolCompleted {
                             call_id: completion.call_id,
                             prompt: completion.prompt,
@@ -1389,7 +1404,7 @@ async fn run_duplex_session(
                     Ok(Some(DuplexEvent::ResponseFinished(_))) => {
                         response_active = false;
                         response_emitted_audio = false;
-                        out_of_band_in_flight = false;
+                        in_flight_request = None;
                         out_of_band_response_pending = false;
                         interrupted = false;
                         lines.flush_all().into_iter().for_each(send);
@@ -1402,12 +1417,26 @@ async fn run_duplex_session(
                         if code == "response_cancel_not_active" {
                             interrupted = false;
                             response_active = false;
-                            out_of_band_in_flight = false;
+                            in_flight_request = None;
                             out_of_band_response_pending = false;
                             flush_out_of_band_and_completions!();
                         } else if code == "conversation_already_has_active_response" {
-                            out_of_band_in_flight = false;
+                            response_active = true;
                             out_of_band_response_pending = false;
+                            match in_flight_request.take() {
+                                Some(InFlightRequest::OutOfBand(utt)) => {
+                                    if !muted_calls.contains(&utt.call_id) {
+                                        out_of_band_queue.push_front(utt);
+                                    }
+                                }
+                                Some(
+                                    InFlightRequest::ResponseRequest
+                                    | InFlightRequest::ToolResultResponse,
+                                ) => {
+                                    pending_response_request = true;
+                                }
+                                None => {}
+                            }
                         }
                     }
                     Ok(Some(DuplexEvent::AudioDelta { pcm, sample_rate_hz })) => {

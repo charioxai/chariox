@@ -835,9 +835,11 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
         provider_run_id: Option<&str>,
     ) -> Result<crate::history::PromptSettlementWrite, DaemonError> {
-        self.voice
-            .replies()
-            .publish_turn_cancelled(session_id, agent_id);
+        self.voice.replies().publish_turn_cancelled_for_prompt(
+            session_id,
+            agent_id,
+            Some(prompt.id()),
+        );
         self.record_prompt_ending_settlement(
             session_id,
             agent_id,
@@ -1111,9 +1113,11 @@ impl KernelRuntimeOwnedState {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
-        self.voice
-            .replies()
-            .publish_turn_cancelled(session_id, target_agent_id);
+        self.voice.replies().publish_turn_cancelled_for_prompt(
+            session_id,
+            target_agent_id,
+            Some(prompt.id()),
+        );
         self.store_begun_cancellation(session_id, target_agent_id, &active_prompt)?;
         // Only a stop that counts names who asked for it: after one that was taken back, the next
         // one is the first again.
