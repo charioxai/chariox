@@ -6,7 +6,7 @@ import { BrowserMirror2Renderer } from './browser-mirror2.js'
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
-function makeHoverEnv() {
+function makeHoverEnv(latency = 0) {
   const iframe: Record<string, unknown> = {
     setAttribute: () => {},
     addEventListener: () => {},
@@ -33,6 +33,7 @@ function makeHoverEnv() {
   const sent: Array<Record<string, unknown>> = []
   const renderer = new BrowserMirror2Renderer(container as unknown as HTMLElement, async action => {
     sent.push(action as unknown as Record<string, unknown>)
+    if (latency) await pause(latency)
   })
   const internal = renderer as unknown as {
     navigation: { painted: boolean }
@@ -181,7 +182,7 @@ test('Row 2564: wheel scrolling without prior pointermove re-hit-tests at wheel 
   setScrollY(300)
   internal.scrollTargets.add(doc as unknown as Node)
   internal.flushScrollTargets()
-  await pause(30)
+  await pause(120)
   assert.deepEqual(sent.map(a => a.kind), ['scroll_to', 'move'], `wheel without prior pointermove must queue move after scroll_to: ${JSON.stringify(sent)}`)
   assert.deepEqual(sent[1], { kind: 'move', node_id: 'n2', x: 100, y: 100 })
 
@@ -191,7 +192,7 @@ test('Row 2564: wheel scrolling without prior pointermove re-hit-tests at wheel 
   setScrollY(500)
   internal.scrollTargets.add(doc as unknown as Node)
   internal.flushScrollTargets()
-  await pause(30)
+  await pause(120)
   assert.deepEqual(sent.map(a => a.kind), ['scroll_to'], 'mask under pointer must not receive hover move')
 
   // After mouseleave, subsequent scroll does NOT re-hover.
@@ -203,7 +204,7 @@ test('Row 2564: wheel scrolling without prior pointermove re-hit-tests at wheel 
   setScrollY(700)
   internal.scrollTargets.add(doc as unknown as Node)
   internal.flushScrollTargets()
-  await pause(30)
+  await pause(120)
   assert.deepEqual(sent.map(a => a.kind), ['scroll_to'], 'scroll after mouseleave must not re-hover')
 })
 
@@ -260,3 +261,37 @@ test('Row 2564 settle: continuous wheel scrolling with an already-reported point
   assert.equal(sent.length, 8, `expected only 8 scroll_to actions during continuous scroll, got ${JSON.stringify(sent)}`)
   assert.ok(sent.every(a => a.kind === 'scroll_to'), `expected zero move actions during scroll, got ${JSON.stringify(sent.map(a => a.kind))}`)
 })
+
+for (const latency of [0, 60, 120]) {
+  test(`Row 2564 settle: a 1 px pointer move in mid-scroll ends at the pointer's place on the scrolled page (reply after ${latency} ms)`, async () => {
+    const { internal, doc, sent, makeEl, emit, setScrollY, setHitAtPoint } = makeHoverEnv(latency)
+    const ROW = 60
+    let scroll = 0, y = 140
+    const rows = Array.from({ length: 30 }, (_, i) => makeEl(`r${i}`, 'element', { left: 0, width: 400, height: ROW, get top() { return i * ROW - scroll } }))
+    const row = () => rows[Math.floor((scroll + y) / ROW)]!
+    const event = () => ({ target: row(), composedPath: () => [row()], clientX: 120, clientY: y, buttons: 0, pointerType: 'mouse', pointerId: 1 })
+    emit('pointermove', event())
+    await pause(40 + latency)
+    sent.length = 0
+    let during = 0
+    for (let i = 0; i < 12; i++) {
+      if (i % 4 === 0) emit('wheel', { ...event(), deltaX: 0, deltaY: 100, deltaMode: 0, ctrlKey: false, shiftKey: false, preventDefault: () => {} })
+      if (i === 5) { y += 1; emit('pointermove', event()) }
+      scroll += 23
+      setScrollY(scroll); setHitAtPoint(row())
+      ;(internal as unknown as { recordLocalScroll(target: unknown, now: [number, number], wheel: boolean): void }).recordLocalScroll(doc, [0, scroll], true)
+      internal.flushScrollTargets()
+      emit('pointerover', event())
+      await pause(15)
+      during = sent.filter(a => a.kind === 'move').length
+    }
+    await pause(150 + latency * 3)
+    assert.equal(during, 0, 'no hover move while the page scrolls')
+    const at = sent.findIndex(a => a.kind === 'move')
+    assert.equal(sent.filter(a => a.kind === 'move').length, 1, `one move after the scroll: ${JSON.stringify(sent)}`)
+    assert.equal(at, sent.length - 1, 'the move follows the last scroll position')
+    assert.equal(sent[at - 1]!.y, scroll)
+    const { node_id, y: offsetY } = sent[at] as { node_id: string; y: number }
+    assert.equal(Number(node_id.slice(1)) * ROW - scroll + offsetY, y, 'the reported place is where the pointer rests')
+  })
+}
