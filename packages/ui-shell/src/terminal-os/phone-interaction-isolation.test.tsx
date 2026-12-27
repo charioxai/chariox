@@ -11098,9 +11098,11 @@ test("1394 Wave 109: sameOutlineKernelChoices tracks roomList.state and root sel
   )
 
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  const kernelOutlineSource = readFileSync(new URL("../../src/terminal-os/data/kernel-outline.ts", import.meta.url), "utf8")
   assert.match(indexSource, /useSelectedMachineState\(storage, shellPrincipal, kernelChoicesOutline, localKernelId, !!handset\)/)
   assert.match(indexSource, /kernelChoicesOutline\.map\(kernel => \(\{ id: kernel\.id, name: kernel\.name \}\)\)/)
-  assert.match(indexSource, /kernelChoicesOutline\.filter\(kernel => kernel\.roomList\.state === "loading"/)
+  assert.match(indexSource, /loadingRoomListKernels\(kernelChoicesOutline\)/)
+  assert.match(kernelOutlineSource, /kernel\.roomList\.state === "loading"/)
   assert.match(indexSource, /kernelIds=\{kernelChoicesOutline\.filter\(kernel => kernel\.availability\.listed\)/)
 })
 
@@ -11255,11 +11257,13 @@ test("1394 Wave 112: useMachineApps memoizes output and deduplicates root watche
   const { readFileSync } = await import("node:fs")
 
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  const kernelOutlineSource = readFileSync(new URL("../../src/terminal-os/data/kernel-outline.ts", import.meta.url), "utf8")
   assert.match(indexSource, /const directoryState = useSyncExternalStore\(navigator\.directoryPhase\.subscribe, \(\) => navigator\.directoryPhase\.get\(\)\.state\)/)
   assert.match(indexSource, /const machineApps = useMachineApps\(navigator, kernelChoicesOutline\)/)
   assert.doesNotMatch(indexSource, /machineAppsForAgents/)
   assert.match(indexSource, /cloudSignedOut\(kernelChoicesOutline\)/)
-  assert.match(indexSource, /const answering = kernelChoicesOutline\.filter\(/)
+  assert.match(indexSource, /const answering = answeringKernelIds\(kernelChoicesOutline\)/)
+  assert.match(kernelOutlineSource, /kernels\.filter\(kernel => kernel\.connectivity\.state === "connected"\)/)
 
   const k1 = "k1" as Parameters<typeof useMachineApps>[1][number]["id"]
   const kernels = [{ id: k1, name: "Phone" }] as unknown as Parameters<typeof useMachineApps>[1]
