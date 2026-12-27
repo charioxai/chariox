@@ -249,6 +249,9 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   controller. When the page has drawn the ringing screen of a call, the kernel sends the ModemManager call id, once for each
   call and without waiting; the controller then lifts the cover of a locked phone. The page's window title says the same
   200 ms later, because Chromium holds title changes back.
+  - While the display is off the page draws its lock screen black. The mark U+206B says that the lock screen is lit. After a
+    call on the controller's own picture its clock stays until that mark comes, and a page that is still black one second
+    after a wake is covered by the clock.
 - **Auto-lock**: `in_use` is true while someone touches the screen or types (the compositor's `ext_idle_notifier_v1`, so
   also in web pages and Apps) and while a video plays (Chromium's `org.freedesktop.ScreenSaver` hold); `uses` counts the
   starts. The file holds no time, no key and no content. The kernel locks after the set time without use, never while a
