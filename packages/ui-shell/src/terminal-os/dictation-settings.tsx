@@ -192,8 +192,8 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
     },
     send: next => dictation.setService(kernelId, next),
     onConfirmed: confirmed => {
-      if (!alive.current) return
       setStatus(confirmed)
+      if (!alive.current) return
       setReplace(false)
       setPredictedService(null)
       refresh()
@@ -211,8 +211,8 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
     },
     send: next => dictation.setLanguages(kernelId, next.languages, next.autoDetect),
     onConfirmed: confirmed => {
-      if (!alive.current) return
       setStatus(confirmed)
+      if (!alive.current) return
       setPredictedLanguages(null)
       refresh()
     },
@@ -228,7 +228,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
     if (busy) return false
     pause()
     setBusy(true)
-    try { const next = await work(); if (alive.current) { setStatus(next); setReplace(false) } }
+    try { const next = await work(); setStatus(next); if (alive.current) setReplace(false) }
     catch (error) {
       if (asks && error instanceof DictationServiceError && error.failure === asks) return true
       reportUiError("dictation.setup", error)
@@ -327,8 +327,8 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
     },
     send: next => voice.setService(kernelId, next),
     onConfirmed: confirmed => {
-      if (!alive.current) return
       setStatus(confirmed)
+      if (!alive.current) return
       setReplace(false)
       setPredictedService(null)
       refresh()
@@ -342,7 +342,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
     if (busy) return
     pause()
     setBusy(true)
-    try { const next = await work(); if (alive.current) { setStatus(next); setReplace(false) } }
+    try { const next = await work(); setStatus(next); if (alive.current) setReplace(false) }
     catch (error) { reportUiError("voice.setup", error); notifyFailure?.(formatRollbackReason(failureMessage, error, { machineName: kernel.name })) }
     finally { if (alive.current) { setBusy(false); refresh() } }
   }

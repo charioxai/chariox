@@ -18,9 +18,30 @@ const options: readonly { readonly value: Mode; readonly label: string }[] = [
 ]
 const labelOf = (mode: Mode | undefined) => options.find(option => option.value === mode)?.label
 
+// Strictly in-memory per navigator instance (GC'd with navigator, never persisted or shared across sessions).
+const lastLiveFailureCache = new WeakMap<object, Map<string, string | null>>()
+
+function readCachedLiveFailure(navigator: object, key: string): string | null {
+  return lastLiveFailureCache.get(navigator)?.get(key) ?? null
+}
+
+function writeCachedLiveFailure(navigator: object, key: string, value: string | null): void {
+  let byKey = lastLiveFailureCache.get(navigator)
+  if (!byKey) {
+    byKey = new Map()
+    lastLiveFailureCache.set(navigator, byKey)
+  }
+  byKey.set(key, value)
+}
+
 /** Why the live voice did not talk in the last call of the agent, in the machine's words; null when it did or was not tried. */
 function useLastLiveFailure(navigator: Pick<Navigator, "requestKernel">, kernelId: KernelId, openCalls: number): string | null {
-  const [failure, setFailure] = useState<string | null>(null)
+  const cacheKey = `${kernelId}\0${openCalls}`
+  const [entry, setEntry] = useState<{ readonly navigator: object; readonly key: string; readonly value: string | null }>(() => ({
+    navigator,
+    key: cacheKey,
+    value: readCachedLiveFailure(navigator, cacheKey),
+  }))
   useEffect(() => {
     let current = true
     void navigator.requestKernel(kernelId, callHistoryRequest(20)).then(response => {
@@ -29,11 +50,19 @@ function useLastLiveFailure(navigator: Pick<Navigator, "requestKernel">, kernelI
         .reduce<{ readonly started_at_ms: number; readonly voice_fallback?: string } | null>((newest, call) => newest && newest.started_at_ms >= call.started_at_ms ? newest : call, null)
       // Other words say what was missing before the call (a key, the open Vault); the row knows that for now.
       const reason = last?.voice_fallback
-      if (current) setFailure(reason?.startsWith("Live voice ") ? reason : null)
+      const resolved = reason?.startsWith("Live voice ") ? reason : null
+      writeCachedLiveFailure(navigator, cacheKey, resolved)
+      if (current) {
+        setEntry(previous => (
+          previous.navigator === navigator && previous.key === cacheKey && previous.value === resolved
+            ? previous
+            : { navigator, key: cacheKey, value: resolved }
+        ))
+      }
     }).catch((error: unknown) => { if (current) reportUiError("call.history", error) })
     return () => { current = false }
-  }, [navigator, kernelId, openCalls])
-  return failure
+  }, [navigator, kernelId, openCalls, cacheKey])
+  return entry.navigator === navigator && entry.key === cacheKey ? entry.value : readCachedLiveFailure(navigator, cacheKey)
 }
 
 export const CallVoiceRow = memo(function CallVoiceRow({ navigator, kernelId, machineName, openVault, openCalls }: {
@@ -44,7 +73,7 @@ export const CallVoiceRow = memo(function CallVoiceRow({ navigator, kernelId, ma
   readonly openCalls: number
 }) {
   const source = useMemo(() => ({ status: (id: KernelId) => readLiveVoice(navigator, id) }), [navigator])
-  const { status, setStatus, pause, refresh } = useSpeechStatus<LiveVoiceStatus & { readonly model?: never }>(source, kernelId, "voice.status")
+  const { status, setStatus, pause, refresh } = useSpeechStatus<LiveVoiceStatus & { readonly model?: never }>(source, kernelId, "voice.status", navigator)
   const failure = useLastLiveFailure(navigator, kernelId, openCalls)
   const [predicted, setPredicted] = useState<Mode | null>(null)
   const alive = useRef(true)
@@ -59,8 +88,8 @@ export const CallVoiceRow = memo(function CallVoiceRow({ navigator, kernelId, ma
     },
     send: next => saveLiveVoice(navigator, kernelId, next),
     onConfirmed: kept => {
-      if (!alive.current) return
       setStatus(previous => previous && { ...previous, choice: kept })
+      if (!alive.current) return
       setPredicted(null)
       refresh()
     },
