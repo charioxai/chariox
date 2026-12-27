@@ -62,11 +62,17 @@ test("row 2535: folding the phone prompt ends typing state so ResizeObserver mea
   const root = createRoot(host)
   const storage = { read: () => undefined, write: () => ({ saved: true }) } as unknown as ClientStorage
   let controls: ReturnType<typeof usePhonePrompt> | undefined
-  const Shell = () => {
-    const phone = usePhonePrompt(storage, "person-1")
+  const Shell = ({ talk = false }: { talk?: boolean }) => {
+    const phone = usePhonePrompt(storage, "person-1", talk)
     controls = phone
     usePhonePromptHeight(phone.bar)
-    return <><div className="desktop" /><div className="prompt-bar" ref={phone.bar} data-phone-folded={phone.active && phone.folded} data-phone-typing={phone.typing} /></>
+    return <>
+      <div className="desktop" />
+      <div className="dock" />
+      <div className="prompt-bar" ref={phone.bar} data-phone-folded={phone.active && phone.folded} data-phone-typing={phone.typing}>
+        <textarea data-prompt-input />
+      </div>
+    </>
   }
   const settled = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
   t.after(async () => { await act(async () => root.unmount()); host.remove(); window.ResizeObserver = previous.observer; window.matchMedia = previous.media; window.requestAnimationFrame = previous.frame; window.cancelAnimationFrame = previous.cancel })
@@ -75,11 +81,30 @@ test("row 2535: folding the phone prompt ends typing state so ResizeObserver mea
   assert.equal(host.querySelector<HTMLElement>(".desktop")!.style.getPropertyValue("--phone-prompt-height"), "104px")
 
   // Focus prompt (typing=true), then fold directly: typing must clear immediately so the 44px folded pill height is measured.
-  await act(async () => { controls!.setFocused(true) })
+  const input = host.querySelector("textarea")!
+  const dock = host.querySelector<HTMLElement>(".dock")!
+  await act(async () => { input.focus() })
+  assert.equal(controls!.focused, true)
+  assert.equal(dock.dataset.phoneTyping, "true")
   assert.equal(controls!.typing, true)
   await act(async () => { controls!.fold(true) })
   assert.equal(controls!.typing, false, "folded prompt must not stay in typing state")
   assert.equal(host.dataset.phonePromptFolded, undefined, "folding prompt must not mutate data-phone-prompt-folded on .shell")
+  assert.notEqual(document.activeElement, input)
+  assert.equal(controls!.focused, false)
+  assert.equal(dock.dataset.phoneTyping, undefined)
   report(44); await settled()
   assert.equal(host.querySelector<HTMLElement>(".desktop")!.style.getPropertyValue("--phone-prompt-height"), "44px", "Desk reserves the folded Show prompt pill height")
+
+  // Talk temporarily shows the prompt without changing the saved fold.
+  await act(async () => { root.render(<Shell talk />) })
+  assert.equal(controls!.folded, false)
+  await act(async () => { input.focus() })
+  assert.equal(controls!.typing, true)
+  await act(async () => { root.render(<Shell />) })
+  assert.equal(controls!.folded, true)
+  assert.equal(controls!.typing, false)
+  assert.notEqual(document.activeElement, input)
+  assert.equal(dock.dataset.phoneTyping, undefined)
+  assert.equal(host.dataset.phonePromptFolded, undefined)
 })

@@ -59,11 +59,12 @@ export function usePhonePrompt(storage: ClientStorage, principal: string, forceS
   }, [phone])
 
   useLayoutEffect(() => {
-    const shell = bar.current?.closest<HTMLElement>(".shell")
-    if (!phone || !folded || !shell) return
-    shell.dataset.phonePromptFolded = "true"
-    return () => { delete shell.dataset.phonePromptFolded }
-  }, [phone, folded])
+    // When Talk ends the saved fold can return without a Hide prompt click.
+    // Release the field so the keyboard and dock follow the native focus change.
+    if (phone && effectivelyFolded && focused) {
+      bar.current?.querySelector<HTMLElement>("[data-prompt-input]:focus")?.blur()
+    }
+  }, [phone, effectivelyFolded, focused])
 
   const winHeightRef = useRef<number>(0)
 
