@@ -951,6 +951,7 @@ mod tests {
             agent_id: "agent-1".to_owned(),
             voice: None,
             instructions: Some("Continue.".to_owned()),
+            tool_description: None,
             interrupt_response: false,
             vault: None,
             invoker: Arc::new(NoopInvoker),

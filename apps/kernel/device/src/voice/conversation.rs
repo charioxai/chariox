@@ -53,15 +53,29 @@ pub fn unwatched_grace() -> Duration {
     Duration::from_secs(15)
 }
 
+/// Matches `JITTER_LEAD_SECS = 0.04` in `browser-live-audio.ts` when an empty playout queue starts.
+const PLAYOUT_JITTER_LEAD: Duration = Duration::from_millis(40);
+
+/// Talk-specific `ask_chariox_agent` tool description (separate from Calls so Calls stay untouched).
+pub const TALK_AGENT_TOOL_DESCRIPTION: &str =
+    "Ask the person's Chariox agent to do work. Call ONLY when the request needs the person's own \
+     files, data, or account context, work or status in the Room, running commands or tools, or \
+     taking an action (including placing a phone call). Do NOT call for general questions, \
+     explanations, math, or conversation you can answer yourself.";
+
 /// What the live model is told before the person says anything.
 pub fn conversation_instructions(agent_name: &str) -> String {
     format!(
         "You are the voice of {agent_name}, the person's Chariox agent, in a live spoken conversation with the \
-         person you work for. Keep replies short and natural. You do not do the work \
-         yourself: whenever the person asks for anything (including placing a phone call), or asks about files, code, \
-         commands, tools, plans or facts, say in a few words that you are on it and call ask_chariox_agent right away \
-         with their request in their own words, without asking to confirm first. Then tell them the answer briefly. \
-         Never read code, diffs, logs or long lists aloud: summarize them."
+         person you work for. Keep replies short and natural, in the language the person is speaking. \
+         Answer simple questions directly yourself without calling any tool: general knowledge, explanations, \
+         math, ideas, follow-ups, and normal conversation do not need a tool. Call ask_chariox_agent ONLY when \
+         the person asks about their own files, code, data, or account context, asks for work or status in the \
+         Room, or asks to run commands, use tools, or take an action (including placing a phone call). Pass \
+         their request in their own words, right away without asking to confirm first, and tell them in a few \
+         words that you asked {agent_name} without guessing or claiming any result before the reply arrives. \
+         Then tell them the answer briefly and naturally in the same language. Never read code, diffs, logs or \
+         long lists aloud: summarize them."
     )
 }
 
@@ -237,6 +251,7 @@ pub struct Shared {
     pub feed: broadcast::Sender<VoiceConversationFeedEvent>,
     history_mirror: broadcast::Sender<VoiceConversationFeedEvent>,
     speaker: AtomicBool,
+    speaker_changed: tokio::sync::Notify,
     audio_seq: AtomicU64,
     last_pushed_seq: Mutex<Option<u64>>,
     watchers: AtomicUsize,
@@ -271,6 +286,7 @@ impl Shared {
             feed: broadcast::channel(FEED_BUFFER).0,
             history_mirror: broadcast::channel(FEED_BUFFER).0,
             speaker: AtomicBool::new(true),
+            speaker_changed: tokio::sync::Notify::new(),
             audio_seq: AtomicU64::new(0),
             last_pushed_seq: Mutex::new(None),
             watchers: AtomicUsize::new(0),
@@ -622,6 +638,7 @@ impl VoiceConversations {
                 agent_id: new.target.agent_id.clone(),
                 voice: new.voice.clone(),
                 instructions: Some(base_instructions.clone()),
+                tool_description: Some(TALK_AGENT_TOOL_DESCRIPTION.to_owned()),
                 vault: new.vault.clone(),
                 invoker: Arc::clone(&invoker),
                 turn_end: TurnEnd::Certain,
@@ -920,6 +937,7 @@ impl VoiceConversations {
         let conversation = self.owned(owner_id, conversation_id)?;
         conversation.shared.speaker.store(speaker, Ordering::SeqCst);
         if !speaker {
+            conversation.shared.speaker_changed.notify_one();
             let _ = conversation
                 .shared
                 .feed
@@ -1299,8 +1317,31 @@ impl PendingFollowUpTurns {
     }
 }
 
+fn advance_playout_clock(
+    playout_ends_at: &mut Option<tokio::time::Instant>,
+    pcm_bytes: usize,
+    sample_rate_hz: u32,
+) {
+    let samples = pcm_bytes / 2;
+    if samples == 0 || sample_rate_hz == 0 {
+        return;
+    }
+    let duration = Duration::from_secs_f64(samples as f64 / f64::from(sample_rate_hz));
+    let now = tokio::time::Instant::now();
+    let start = playout_ends_at
+        .filter(|&end| end > now)
+        .unwrap_or(now + PLAYOUT_JITTER_LEAD);
+    *playout_ends_at = Some(start + duration);
+}
+
+fn voice_still_sounding(shared: &Shared, playout_ends_at: Option<tokio::time::Instant>) -> bool {
+    shared.speaker.load(Ordering::SeqCst)
+        && playout_ends_at.is_some_and(|end| end > tokio::time::Instant::now())
+}
+
 #[derive(Default)]
 struct TalkReplies {
+    playout_ends_at: Option<tokio::time::Instant>,
     captions: Captions,
     response_active: bool,
     person_speaking: bool,
@@ -1310,7 +1351,25 @@ struct TalkReplies {
 }
 
 impl TalkReplies {
+    fn finish_playout(&mut self, shared: &Shared) {
+        self.playout_ends_at = None;
+        if self.response_active {
+            return;
+        }
+        if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0 {
+            shared.leave_speaking();
+        }
+        if self.pending_turns.has_unanswered_words()
+            && !self.person_speaking
+            && self.deferred_user_reply.is_none()
+        {
+            self.deferred_user_reply =
+                Some(tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET);
+        }
+    }
+
     fn end_playback(&mut self, shared: &Shared) {
+        self.playout_ends_at = None;
         self.captions.close_line();
         shared.stop_speaking();
     }
@@ -1324,6 +1383,7 @@ impl TalkReplies {
                 self.response_active = true;
                 shared.enter_speaking();
                 if shared.speaker.load(Ordering::SeqCst) {
+                    advance_playout_clock(&mut self.playout_ends_at, pcm.len(), sample_rate_hz);
                     let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
                     let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
                         seq,
@@ -1377,6 +1437,7 @@ impl TalkReplies {
                 }
             }
             DuplexAction::StopPlayback => {
+                self.playout_ends_at = None;
                 self.response_active = false;
                 self.captions.close_line();
                 let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
@@ -1409,15 +1470,8 @@ impl TalkReplies {
                     self.readback.on_response_finished();
                     self.response_active = false;
                     self.captions.close_line();
-                    if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0 {
-                        shared.leave_speaking();
-                    }
-                    if self.pending_turns.has_unanswered_words()
-                        && !self.person_speaking
-                        && self.deferred_user_reply.is_none()
-                    {
-                        self.deferred_user_reply =
-                            Some(tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET);
+                    if !voice_still_sounding(shared, self.playout_ends_at) {
+                        self.finish_playout(shared);
                     }
                 }
                 DuplexMark::CallerWords => {}
@@ -1650,11 +1704,17 @@ async fn run_live_conversation(
                 }
                 // Minimal setup omits turn_detection when the service rejects it. Its default
                 // VAD may interrupt a reply, so defer microphone audio until that reply finishes.
-                let holding = policy.minimal_setup() && replies.response_active;
+                let sounding = voice_still_sounding(&shared, replies.playout_ends_at);
+                let holding = policy.minimal_setup() && (replies.response_active || sounding);
                 tokio::select! {
+                    () = shared.speaker_changed.notified() => replies.finish_playout(&shared),
+                    () = sleep_until_optional(replies.playout_ends_at), if !replies.response_active && replies.playout_ends_at.is_some() => {
+                        replies.finish_playout(&shared);
+                    }
                     () = sleep_until_optional(replies.deferred_user_reply), if replies.deferred_user_reply.is_some() => {
                         replies.deferred_user_reply = None;
-                        if !replies.person_speaking && !replies.response_active && replies.pending_turns.has_unanswered_words() {
+                        if !voice_still_sounding(&shared, replies.playout_ends_at)
+                            && !replies.person_speaking && !replies.response_active && replies.pending_turns.has_unanswered_words() {
                             if let Err(error) = plan.sessions.request_response(&plan.owner_id, &session_id).await {
                                 break Some(reconnect::daemon_error_reason(&error));
                             }
@@ -1851,6 +1911,7 @@ async fn run_live_conversation(
                     agent_id: plan.agent_id.clone(),
                     voice: plan.voice.clone(),
                     instructions: Some(instructions),
+                    tool_description: Some(TALK_AGENT_TOOL_DESCRIPTION.to_owned()),
                     vault: plan.vault.clone(),
                     invoker: Arc::clone(&plan.invoker),
                     turn_end,

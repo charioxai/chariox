@@ -175,6 +175,7 @@ impl LiveVoiceKit {
                      calm, and nothing before or after them: \"{}\"",
                     opening.text
                 )),
+                tool_description: None,
                 vault: self.vault.clone(),
                 invoker: Arc::new(NoTools),
                 turn_end: TurnEnd::Certain,

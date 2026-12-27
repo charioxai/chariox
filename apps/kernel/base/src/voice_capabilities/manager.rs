@@ -251,6 +251,9 @@ pub struct StartDuplexSessionRequest {
     pub agent_id: String,
     pub voice: Option<String>,
     pub instructions: Option<String>,
+    /// Optional override for the `ask_chariox_agent` tool description. `None` keeps each front's
+    /// default Calls description byte-for-byte unchanged.
+    pub tool_description: Option<String>,
     pub vault: Option<UserCredentialVaultConfig>,
     pub invoker: Arc<dyn AgentToolInvoker>,
     /// [`TurnEnd::Early`] only when the caller of this session tells it when to release each reply. A service that
@@ -269,6 +272,7 @@ impl fmt::Debug for StartDuplexSessionRequest {
             .field("room_session_id", &self.room_session_id)
             .field("agent_id", &self.agent_id)
             .field("voice", &self.voice)
+            .field("has_tool_description", &self.tool_description.is_some())
             .field("has_vault", &self.vault.is_some())
             .field("turn_end", &self.turn_end)
             .field("interrupt_response", &self.interrupt_response)
@@ -291,6 +295,7 @@ pub(crate) struct PreparedDuplexConnect {
     invoker: Arc<dyn AgentToolInvoker>,
     api_key: Arc<Zeroizing<String>>,
     interrupt_response: bool,
+    tool_description: Option<String>,
 }
 
 impl PreparedDuplexConnect {
@@ -309,6 +314,7 @@ impl PreparedDuplexConnect {
         let api_key = Arc::clone(&self.api_key);
         let voice = self.voice.clone();
         let interrupt_response = self.interrupt_response;
+        let tool_description = self.tool_description.clone();
         let turn_end = front.turn_end(turn_end);
         async move {
             let instructions = {
@@ -327,6 +333,7 @@ impl PreparedDuplexConnect {
                     instructions,
                     turn_end,
                     interrupt_response,
+                    tool_description.as_deref(),
                 )
                 .await
         }
@@ -702,6 +709,12 @@ impl DuplexSessionManager {
             .filter(|value| !value.is_empty())
             .unwrap_or(DEFAULT_DUPLEX_INSTRUCTIONS);
 
+        let tool_description = request
+            .tool_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
         let turn_end = front.turn_end(request.turn_end);
         let interrupt_response = request.interrupt_response;
         let (transport, endpoint_overridden) = self
@@ -712,6 +725,7 @@ impl DuplexSessionManager {
                 instructions,
                 turn_end,
                 interrupt_response,
+                tool_description,
             )
             .await?;
         let uplink = transport.uplink();
@@ -829,6 +843,7 @@ impl DuplexSessionManager {
             invoker: request.invoker,
             api_key: Arc::new(api_key),
             interrupt_response: request.interrupt_response,
+            tool_description: request.tool_description,
         })
     }
 
@@ -1140,6 +1155,7 @@ impl DuplexSessionManager {
         instructions: &str,
         turn_end: TurnEnd,
         interrupt_response: bool,
+        tool_description: Option<&str>,
     ) -> Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError> {
         let override_url = self.endpoint_overrides.get(&front);
         if let Some(url) = override_url {
@@ -1159,6 +1175,7 @@ impl DuplexSessionManager {
                     instructions,
                     turn_end,
                     interrupt_response,
+                    tool_description,
                 )
                 .await?,
             ),
@@ -1170,6 +1187,7 @@ impl DuplexSessionManager {
                     voice,
                     instructions,
                     interrupt_response,
+                    tool_description,
                 )
                 .await?,
             ),

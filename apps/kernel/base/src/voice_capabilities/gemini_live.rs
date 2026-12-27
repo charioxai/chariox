@@ -42,10 +42,14 @@ const WRITER_CHANNEL_CAPACITY: usize = 256;
 pub struct GeminiLiveCodec;
 
 impl GeminiLiveCodec {
+    /// Default Calls tool description for Gemini Live; Talk overrides this via `tool_description`.
+    pub const DEFAULT_GEMINI_AGENT_TOOL_DESCRIPTION: &str =
+        "Ask the supervising Chariox agent to inspect files, run commands, check context, or make a decision.";
+
     /// Builds the initial `setup` frame configuring audio output, voice,
     /// system instructions, transcriptions, and the `ask_chariox_agent` tool.
     pub fn setup_frame(model: &str, voice: &str, instructions: &str) -> String {
-        Self::setup_frame_with_options(model, voice, instructions, true)
+        Self::setup_frame_with_options(model, voice, instructions, true, None)
     }
 
     pub fn setup_frame_with_options(
@@ -53,7 +57,12 @@ impl GeminiLiveCodec {
         voice: &str,
         instructions: &str,
         interrupt_response: bool,
+        tool_description: Option<&str>,
     ) -> String {
+        let description = tool_description
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(Self::DEFAULT_GEMINI_AGENT_TOOL_DESCRIPTION);
         let realtime_input_config = if interrupt_response {
             json!({
                 "automaticActivityDetection": {
@@ -95,7 +104,7 @@ impl GeminiLiveCodec {
                 "tools": [{
                     "functionDeclarations": [{
                         "name": DUPLEX_AGENT_TOOL_NAME,
-                        "description": "Ask the supervising Chariox agent to inspect files, run commands, check context, or make a decision.",
+                        "description": description,
                         "parameters": {
                             "type": "OBJECT",
                             "properties": {
@@ -467,6 +476,7 @@ impl GeminiLiveTransport {
             voice,
             instructions,
             true,
+            None,
         )
         .await
     }
@@ -478,6 +488,7 @@ impl GeminiLiveTransport {
         voice: &str,
         instructions: &str,
         interrupt_response: bool,
+        tool_description: Option<&str>,
     ) -> Result<Self, DaemonError> {
         validate_realtime_url(url)?;
         let key = api_key.trim();
@@ -518,6 +529,7 @@ impl GeminiLiveTransport {
                 voice,
                 instructions,
                 interrupt_response,
+                tool_description,
             )
             .into(),
         ))
