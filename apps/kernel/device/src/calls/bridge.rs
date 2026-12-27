@@ -83,6 +83,14 @@ pub trait CallAudioBridge: Send + Sync {
         let _ = call_id;
         None
     }
+    /// Monotonic count of successful voice-path reopens on this bridge (speaker switches in
+    /// `set_audio_route`, pick-up reopen in `on_call_active`, or closed-loop recovery in
+    /// `recover_silent_uplink`). Read lock-free by uplink monitoring so a muted speaker
+    /// round-trip (on then off) or pre-first-write reopen still restarts a stopped reader once.
+    fn voice_reopen_count(&self, call_id: &str) -> u64 {
+        let _ = call_id;
+        0
+    }
     /// Moves an active call to kernel/remote audio: cuts the phone's handset microphone while keeping DSP routes open.
     fn hand_to_kernel_voice(&self, call_id: &str) -> Result<(), DaemonError> {
         let _ = call_id;

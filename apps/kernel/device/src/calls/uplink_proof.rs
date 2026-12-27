@@ -41,21 +41,32 @@ pub(super) struct UplinkLevelSnapshot {
     pub frames: u64,
     pub recent_peak: u16,
     pub loud_within_ms: bool,
+    /// True only when the uplink recorder is alive and delivered at least one frame (loud or
+    /// silent) within the freshness window; missing measurement must never be treated as silence.
+    pub measured_within_ms: bool,
 }
 
 /// Source of live `VOICE_RECORD_TX` level snapshots.
 pub(super) trait UplinkLevelSource: Send + Sync {
     fn snapshot(&self, freshness_ms: u64) -> UplinkLevelSnapshot;
+    /// Restarts a stopped reader once when the voice path is reopened (never retries in a loop).
+    fn restart_if_stopped(&self) {}
 }
 
 impl UplinkLevelSource for UplinkLevelTap {
     fn snapshot(&self, freshness_ms: u64) -> UplinkLevelSnapshot {
-        let (frames, recent_peak, loud_within_ms) = self.read_level(freshness_ms);
+        let (frames, recent_peak, loud_within_ms, measured_within_ms) =
+            self.read_level(freshness_ms);
         UplinkLevelSnapshot {
             frames,
             recent_peak,
             loud_within_ms,
+            measured_within_ms,
         }
+    }
+
+    fn restart_if_stopped(&self) {
+        UplinkLevelTap::restart_if_stopped(self);
     }
 }
 
@@ -81,12 +92,15 @@ struct ProofState {
     frames_written: u64,
     bytes_written: u64,
     silent_uplink_ms: u64,
+    unmeasured_uplink_ms: u64,
     logged_confirmed_turn: bool,
+    logged_unmeasured_call: bool,
     alerted_route_epoch: bool,
     recovery_attempts: u32,
     recovery_in_flight: bool,
     last_recovery_gap_ms: Option<u64>,
     last_speaker: Option<bool>,
+    last_reopen_count: u64,
 }
 
 /// Wraps a call's outbound [`CallAudioSink`] to verify `VOICE_RECORD_TX` carries audio while replies
@@ -97,8 +111,9 @@ pub(super) struct UplinkProofSink {
     sample_rate_hz: u32,
     channels: u16,
     inner: Arc<dyn CallAudioSink>,
-    tap: Box<dyn UplinkLevelSource>,
+    tap: Arc<dyn UplinkLevelSource>,
     route: Arc<dyn Fn() -> CallAudioRoute + Send + Sync>,
+    reopen_count: Arc<dyn Fn() -> u64 + Send + Sync>,
     cancelled: Arc<AtomicBool>,
     max_recovery_attempts: u32,
     recover: Option<UplinkRecoverFn>,
@@ -122,14 +137,28 @@ impl UplinkProofSink {
             sample_rate_hz: sample_rate_hz.max(1),
             channels: channels.max(1),
             inner,
-            tap,
+            tap: Arc::from(tap),
             route,
+            reopen_count: Arc::new(|| 0),
             cancelled: Arc::new(AtomicBool::new(false)),
             max_recovery_attempts: 0,
             recover: None,
             on_dead: None,
             state: Arc::new(Mutex::new(ProofState::default())),
         }
+    }
+
+    /// Tracks real bridge voice-path reopens by monotonic count (captured at setup before the
+    /// first outbound write) so even a muted speaker ON->OFF round-trip or pre-first-write reopen
+    /// restarts a stopped uplink reader once.
+    pub(super) fn with_reopen_count(
+        mut self,
+        reopen_count: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        let initial = reopen_count();
+        self.lock().last_reopen_count = initial;
+        self.reopen_count = reopen_count;
+        self
     }
 
     /// Enables bounded closed-loop reopen recovery when `VOICE_RECORD_TX` stays silent for 0.3 s.
@@ -171,6 +200,34 @@ impl CallAudioSink for UplinkProofSink {
         let reply_peak = pcm16_peak(pcm_16khz_s16le);
         let frame_ms = self.frame_duration_ms(pcm_16khz_s16le.len());
         let route = (self.route)();
+        let reopens = (self.reopen_count)();
+        let should_restart_reader = {
+            let mut state = self.lock();
+            let speaker_flipped = state.last_speaker != Some(route.speaker);
+            let had_prior_speaker = state.last_speaker.is_some();
+            let reopened = reopens > state.last_reopen_count;
+            if speaker_flipped {
+                state.last_speaker = Some(route.speaker);
+            }
+            if reopened {
+                state.last_reopen_count = reopens;
+            }
+            let external_route_change =
+                (speaker_flipped && had_prior_speaker) || (reopened && !state.recovery_in_flight);
+            if external_route_change || speaker_flipped {
+                state.silent_uplink_ms = 0;
+                state.unmeasured_uplink_ms = 0;
+                state.logged_confirmed_turn = false;
+                state.alerted_route_epoch = false;
+                state.recovery_attempts = 0;
+            }
+            external_route_change || reopened
+        };
+        if should_restart_reader {
+            // A real voice-path reopen (or route switch) occurred; restart a stopped reader once
+            // so real silence later in the same call is still caught (never spins in a loop).
+            self.tap.restart_if_stopped();
+        }
         let snap = self.tap.snapshot(UPLINK_FRESHNESS_MS);
         let spawns = self.inner.spawn_count();
 
@@ -181,18 +238,12 @@ impl CallAudioSink for UplinkProofSink {
             let mut state = self.lock();
             state.frames_written += 1;
             state.bytes_written += pcm_16khz_s16le.len() as u64;
-            if state.last_speaker != Some(route.speaker) {
-                state.last_speaker = Some(route.speaker);
-                state.silent_uplink_ms = 0;
-                state.logged_confirmed_turn = false;
-                state.alerted_route_epoch = false;
-                state.recovery_attempts = 0;
-            }
             if route.muted || reply_peak < REPLY_AUDIBLE_PEAK {
                 return Ok(());
             }
             if snap.loud_within_ms {
                 state.silent_uplink_ms = 0;
+                state.unmeasured_uplink_ms = 0;
                 state.alerted_route_epoch = false;
                 if !state.logged_confirmed_turn {
                     state.logged_confirmed_turn = true;
@@ -216,7 +267,35 @@ impl CallAudioSink for UplinkProofSink {
                         }),
                     );
                 }
+            } else if !snap.measured_within_ms {
+                // No live measurement from VOICE_RECORD_TX (recorder exited, device busy, or no
+                // frames arriving): never treat missing measurement as measured silence.
+                state.silent_uplink_ms = 0;
+                if !state.recovery_in_flight && !state.logged_unmeasured_call {
+                    state.unmeasured_uplink_ms += frame_ms;
+                    if state.unmeasured_uplink_ms >= SILENT_UPLINK_THRESHOLD_MS {
+                        state.logged_unmeasured_call = true;
+                        crate::logging::warn_with_fields(
+                            "calls.audio",
+                            "uplink level measurement unavailable; skipping silent-uplink check",
+                            serde_json::json!({
+                                "call_id": self.call_id,
+                                "modem_call_id": self.modem_call_id,
+                                "call_state": "active",
+                                "speaker": route.speaker,
+                                "muted": route.muted,
+                                "frames_written": state.frames_written,
+                                "bytes_written": state.bytes_written,
+                                "aplay_spawns": spawns,
+                                "reply_peak": reply_peak,
+                                "uplink_frames": snap.frames,
+                                "uplink_peak": snap.recent_peak,
+                            }),
+                        );
+                    }
+                }
             } else if !state.recovery_in_flight && !state.alerted_route_epoch {
+                state.unmeasured_uplink_ms = 0;
                 state.silent_uplink_ms += frame_ms;
                 if state.silent_uplink_ms >= SILENT_UPLINK_THRESHOLD_MS {
                     if self.recover.is_some()
@@ -285,17 +364,35 @@ impl CallAudioSink for UplinkProofSink {
 
         if let (Some(attempt), Some(recover)) = (trigger_recovery, &self.recover) {
             let shared_state = Arc::clone(&self.state);
+            let tap_for_recover = Arc::clone(&self.tap);
+            let reopen_count_for_recover = Arc::clone(&self.reopen_count);
+            let reopens_before = (self.reopen_count)();
             recover(
                 attempt,
                 Box::new(move |reopened, gap_ms| {
+                    let reopens_after = reopen_count_for_recover();
+                    let voice_path_reopened = reopened || reopens_after > reopens_before;
+                    if voice_path_reopened {
+                        tap_for_recover.restart_if_stopped();
+                    }
                     let mut state = shared_state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state.recovery_in_flight = false;
-                    state.silent_uplink_ms = 0;
+                    // Account for the attempt's own low-level `reopen_voice()` increment even
+                    // when later switch re-arm or mixer readback fails (`reopened == false`), so
+                    // the next reply does not misclassify it as an external route change and reset
+                    // `recovery_attempts`. Cap to `reopens_before + 1` so a concurrent external
+                    // speaker toggle is never swallowed.
+                    if voice_path_reopened {
+                        let accounted = reopens_after.min(reopens_before.saturating_add(1));
+                        state.last_reopen_count = state.last_reopen_count.max(accounted);
+                    }
                     if reopened {
                         state.last_recovery_gap_ms = Some(gap_ms);
                     }
+                    state.recovery_in_flight = false;
+                    state.silent_uplink_ms = 0;
+                    state.unmeasured_uplink_ms = 0;
                 }),
             );
         }
@@ -311,6 +408,7 @@ impl CallAudioSink for UplinkProofSink {
         {
             let mut state = self.lock();
             state.silent_uplink_ms = 0;
+            state.unmeasured_uplink_ms = 0;
             state.logged_confirmed_turn = false;
         }
         self.inner.stop_playback()
@@ -320,6 +418,7 @@ impl CallAudioSink for UplinkProofSink {
         {
             let mut state = self.lock();
             state.silent_uplink_ms = 0;
+            state.unmeasured_uplink_ms = 0;
             state.logged_confirmed_turn = false;
         }
         self.inner.silence_line()
@@ -329,6 +428,7 @@ impl CallAudioSink for UplinkProofSink {
         {
             let mut state = self.lock();
             state.silent_uplink_ms = 0;
+            state.unmeasured_uplink_ms = 0;
             state.logged_confirmed_turn = false;
         }
         self.inner.finish_turn_playback()
@@ -389,7 +489,9 @@ pub(super) fn wrap_with_alsa_tap(
             return sink;
         }
     };
+    let route_bridge = Arc::clone(&bridge);
     let route_id = modem_call_id.clone();
+    let reopen_id = modem_call_id.clone();
     Arc::new(
         UplinkProofSink::new(
             call_id,
@@ -398,8 +500,9 @@ pub(super) fn wrap_with_alsa_tap(
             channels,
             sink,
             Box::new(tap),
-            Arc::new(move || bridge.audio_route(&route_id).unwrap_or_default()),
+            Arc::new(move || route_bridge.audio_route(&route_id).unwrap_or_default()),
         )
+        .with_reopen_count(Arc::new(move || bridge.voice_reopen_count(&reopen_id)))
         .with_recovery(MAX_UPLINK_RECOVERY_ATTEMPTS, cancelled, recover, on_dead),
     )
 }
