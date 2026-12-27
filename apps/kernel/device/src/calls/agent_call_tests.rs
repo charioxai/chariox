@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::agent_call::{
-    AgentConversation, ConversationEnd, Heard, DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING,
+    AgentConversation, ConversationEnd, Farewell, Heard, DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING,
 };
 use super::voice_fixture::{write_wav, ScriptedVoiceKit, SENTENCE_BYTES};
 use super::*;
@@ -2008,7 +2008,7 @@ fn row_2269_provider_failure_wins_the_race_to_queue_a_farewell() {
     // The provider can fail after say_goodbye checked the call but before it
     // acquires the speech queue. Only the handover line belongs in the queue.
     assert!(conversation.agent_failed("The call agent stopped responding."));
-    conversation.queue_farewell("Thanks, goodbye.");
+    conversation.queue_farewell(Farewell::Agent("Thanks, goodbye."));
     assert_eq!(
         conversation.take_speech_after_caller(false).as_deref(),
         Some("One moment, please.")

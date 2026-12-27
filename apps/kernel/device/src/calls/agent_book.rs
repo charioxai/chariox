@@ -11,7 +11,9 @@ use crate::local::{
     CallTranscriptLine, CallVoiceMode,
 };
 
-use super::agent_call::{start_voice, AgentConversation, CallVoiceEngine, ConversationEnd};
+use super::agent_call::{
+    start_voice, AgentConversation, CallVoiceEngine, ConversationEnd, Farewell,
+};
 use super::agent_loop::{CallAgentConfig, CallAudioDebugConfig};
 use super::answering::{interrupt_error, AnswerInterrupt};
 use super::book::{end, PlaceOutcome, TrackedCall};
@@ -2082,7 +2084,7 @@ impl CallService {
         let ended = conversation.ended();
         let result = if ended.is_none() && self.open_call(call_id).is_some() {
             if let Some(farewell) = farewell.filter(|text| !text.trim().is_empty()) {
-                conversation.queue_farewell(farewell);
+                conversation.queue_farewell(Farewell::Kernel(farewell));
             }
             // Row 1297: words the agent queued are said before the line closes, never cut silently. The agent's own
             // `hang_up` has waited for them already ([`Self::agent_says_goodbye`]).

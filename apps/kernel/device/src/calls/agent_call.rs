@@ -301,6 +301,13 @@ impl CallVoiceKit for PhoneVoiceKit {
     }
 }
 
+/// A failed provider can no longer speak for the agent, but the kernel still
+/// tells the caller when nobody took the handover.
+pub(super) enum Farewell<'a> {
+    Agent(&'a str),
+    Kernel(&'a str),
+}
+
 /// How the agent's part of a call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversationEnd {
@@ -802,13 +809,18 @@ impl AgentConversation {
     }
 
     /// The closing words are part of hang-up and never start another turn.
-    pub fn queue_farewell(&self, text: &str) {
+    pub(super) fn queue_farewell(&self, farewell: Farewell<'_>) {
         let mut state = self.lock();
-        if state.ended.is_none() && state.agent_failed.is_none() {
-            state.speech.push_back(text.trim().to_string());
-            state.farewell = true;
-            self.speech_ready.notify_one();
+        if state.ended.is_some() {
+            return;
         }
+        let text = match farewell {
+            Farewell::Agent(_) if state.agent_failed.is_some() => return,
+            Farewell::Agent(text) | Farewell::Kernel(text) => text,
+        };
+        state.speech.push_back(text.trim().to_string());
+        state.farewell = true;
+        self.speech_ready.notify_one();
     }
 
     pub fn farewell_queued(&self) -> bool {
@@ -1036,7 +1048,7 @@ impl AgentConversation {
             }
         }
         if let Some(farewell) = farewell {
-            self.queue_farewell(farewell);
+            self.queue_farewell(Farewell::Agent(farewell));
         }
         self.say_queued_before_hang_up();
         let started = tokio::time::Instant::now();

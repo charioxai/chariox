@@ -70,8 +70,9 @@ async fn a_contact_is_kept_found_changed_and_deleted_on_a_machine_without_an_add
         details["handles"] = json!([{ "namespace": "example.chat", "value": "anna1" }]);
         create(&router, details).await
     };
-    // After a restart.
-    let router = router(config);
+    // The first router's background tasks may still be releasing this store.
+    let app = crate::test_support::bootstrap_after_test_owner_exit(config).await;
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
     let id = made["id"].clone();
     let get = json!({ "action": "get", "id": id });
     assert_eq!(send(&router, get.clone()).await["contact"], made);
