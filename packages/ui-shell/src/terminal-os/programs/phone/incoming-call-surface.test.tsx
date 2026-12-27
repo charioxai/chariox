@@ -381,6 +381,89 @@ test("row 2241: locked ringing screen stays quiet until pressed, shows short rea
   assert.deepEqual(answered, ["agent_answers"])
 })
 
+for (const [where, compact, surfaceName] of [["on the phone", true, "fullscreen"], ["on another device", false, "banner"]] as const) {
+  test(`row 1568 asking the agent ${where} after mobile data drops reveals the reason as soon as the kernel refuses`, async t => {
+    const reason = "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can."
+    const shortReason = "On Wi-Fi your agent can answer."
+    const phoneKernel = new FakeKernel(id("phone-1"))
+    const entries: KernelEntry[] = [
+      { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+    ]
+    const offeredCard = incomingCallInteraction("c1", "+491705550101")
+    const refusedCard = {
+      ...offeredCard,
+      call: { ...offeredCard.call, agent_unavailable: { reason, remedy: "wifi" } },
+      choices: offeredCard.choices.filter(choice => choice.id !== "agent_answers"),
+    }
+    phoneKernel.kernelAccessInteractions = [offeredCard]
+    const shell = await mount(t, { kernels: [phoneKernel], entries, compact })
+    await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1066 }) })
+    await settle()
+    const surface = () => shell.doc.querySelector<HTMLElement>(`[data-incoming-call-${surfaceName}='call-ring-c1']`)
+    assert.ok(surface()?.querySelector("input"), "guidance input is shown while data is up")
+
+    // Data cuts right before the tap: RespondToInteraction succeeds, then the kernel re-raises the ringing card with agent_unavailable.
+    await shell.click(`[data-incoming-call-${surfaceName}='call-ring-c1'] [data-choice-id='agent_answers']`)
+    await settle()
+    phoneKernel.kernelAccessInteractions = [refusedCard]
+    await act(async () => { await phoneKernel.pushResources([{ resource: "person_inbox", params: {}, known_revision: null }]) })
+    await settle()
+
+    const why = surface()?.querySelector<HTMLElement>("[data-call-agent-why]")
+    assert.equal(why?.textContent, shortReason, "reason is shown on the first tap without needing a second tap")
+    assert.equal(why?.dataset.remedy, "wifi")
+
+    // Wi-Fi returns while ringing -> reason clears; if data drops again without another tap, the screen stays quiet.
+    phoneKernel.kernelAccessInteractions = [{ ...offeredCard, requested_at_ms: offeredCard.requested_at_ms + 1000 }]
+    await act(async () => { await phoneKernel.pushResources([{ resource: "person_inbox", params: {}, known_revision: null }]) })
+    await settle()
+    assert.equal(surface()?.querySelector("[data-call-agent-why]"), null, "reason clears when Wi-Fi returns")
+
+    phoneKernel.kernelAccessInteractions = [{ ...refusedCard, requested_at_ms: offeredCard.requested_at_ms + 2000 }]
+    await act(async () => { await phoneKernel.pushResources([{ resource: "person_inbox", params: {}, known_revision: null }]) })
+    await settle()
+    assert.equal(surface()?.querySelector("[data-call-agent-why]"), null, "later drop stays quiet until pressed again")
+  })
+}
+
+test("row 1568 submitting guidance on a ringing call after mobile data drops reveals the reason on the re-raised card", async t => {
+  const reason = "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can."
+  const shortReason = "On Wi-Fi your agent can answer."
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  const offeredCard = incomingCallInteraction("c1", "+491705550101")
+  const refusedCard = {
+    ...offeredCard,
+    requested_at_ms: offeredCard.requested_at_ms + 50,
+    call: { ...offeredCard.call, agent_unavailable: { reason, remedy: "wifi" } },
+    choices: offeredCard.choices.filter(choice => choice.id !== "agent_answers"),
+  }
+  phoneKernel.kernelAccessInteractions = [offeredCard]
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1066 }) })
+  await settle()
+
+  const input = shell.doc.querySelector<HTMLInputElement>("[data-incoming-call-fullscreen='call-ring-c1'] input")!
+  const setVal = Object.getOwnPropertyDescriptor(input.ownerDocument.defaultView!.HTMLInputElement.prototype, "value")!.set!
+  await act(async () => {
+    setVal.call(input, "ask who it is")
+    input.dispatchEvent(new input.ownerDocument.defaultView!.Event("input", { bubbles: true }))
+  })
+  await act(async () => {
+    input.closest("form")!.dispatchEvent(new input.ownerDocument.defaultView!.Event("submit", { bubbles: true, cancelable: true }))
+  })
+  await settle()
+
+  phoneKernel.kernelAccessInteractions = [refusedCard]
+  await act(async () => { await phoneKernel.pushResources([{ resource: "person_inbox", params: {}, known_revision: null }]) })
+  await settle()
+
+  const why = shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c1'] [data-call-agent-why]")
+  assert.equal(why?.textContent, shortReason, "reason is shown immediately after guidance refusal")
+})
+
 test("row 1038 on another device an incoming_call renders the Notification Centre banner with machine name (never model) and closes when declined", async t => {
   const phoneKernel = new FakeKernel(id("phone-1"))
   const entries: KernelEntry[] = [
