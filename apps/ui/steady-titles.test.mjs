@@ -63,6 +63,8 @@ test("on a phone a new title moves no button, and a new workflow has its menu bu
   const parts = ".phone-menu-trigger, .phone-window-title, .phone-status-group, .phone-status-group > *"
   await bar.page.evaluate(() => globalThis.bars.phone({ title: "New workflow" }))
   const before = await bar.boxes(parts)
+  const title = bar.page.locator(".phone-window-title strong")
+  assert.equal(await title.textContent(), "Workflow")
   const menu = bar.page.locator(".phone-menu-trigger")
   assert.equal(await menu.count(), 1)
   await menu.click()
@@ -71,15 +73,16 @@ test("on a phone a new title moves no button, and a new workflow has its menu bu
   await menu.click()
   await bar.page.locator(".phone-bar-menu").waitFor({ state: "detached" })
   // The workflow has its Room, but the Room is not drawn yet.
-  await bar.page.evaluate(title => globalThis.bars.phone({ title, kernel: "k", roomId: "r" }), long)
+  await bar.page.evaluate(title => globalThis.bars.phone({ title, kernel: "k", roomId: "r", workflowId: "w" }), long)
   assert.deepEqual(await bar.boxes(parts), before)
   await bar.page.evaluate(title => {
     document.querySelector("[data-window-id]").innerHTML = '<button data-room-panel="agents">Agents</button>'
-    globalThis.bars.phone({ title, kernel: "k", roomId: "r" })
+    globalThis.bars.phone({ title, kernel: "k", roomId: "r", workflowId: "w" })
   }, long)
   await bar.page.locator('[data-phone-window-menu][aria-label="Window menu"][aria-expanded="false"]').waitFor()
   assert.deepEqual(await bar.boxes(parts), before)
-  assert.equal(await bar.page.locator(".phone-window-title strong").evaluate(node => node.scrollWidth > node.clientWidth), true, "the long title is cut")
+  assert.equal(await title.textContent(), long)
+  assert.equal(await title.evaluate(node => node.scrollWidth > node.clientWidth), true, "the long title is cut")
 })
 
 test("on a computer a window's new title moves neither its Close button nor the windows after it, until a window opens or closes", { timeout: 60_000 }, async t => {

@@ -272,7 +272,11 @@ test("in the narrow Room bar nothing lies over an icon: a press on it opens its 
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
       await page.mouse.down()
       await page.mouse.up()
-      await page.waitForTimeout(200)
+      // A busy renderer may not start painting the hover until after a wall-clock delay.
+      // Check the final opacity once the button's own transition finishes.
+      await extra.evaluate(async node => {
+        await Promise.all(node.getAnimations().filter(animation => animation instanceof CSSTransition && animation.transitionProperty === "opacity").map(animation => animation.finished))
+      })
       const under = await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest("button")?.dataset.view ?? null, [box.x + box.width / 2, box.y + box.height / 2])
       assert.equal(under, view, `${view} at ${width} px, ${narrow ? "narrow" : "wide"}`)
       assert.equal(await extra.evaluate(node => getComputedStyle(node).visibility === "visible" && getComputedStyle(node).opacity === "1"), !narrow, `the button beside ${view}`)
