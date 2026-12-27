@@ -87,11 +87,13 @@ const rawChromeHistory = async (host, tabId) => {
   return connection.send('Page.getNavigationHistory', {}, sessionId);
 };
 
-test('row 664: Tab back/forward history survives restart without synthetic about:blank, and MD-5 redaction holds', { timeout: 120_000 }, async () => {
+async function checkRestoredHistory(firstAction) {
   assert(process.env.CHARIOX_KERNEL_BROWSER_EXECUTABLE, 'explicit installed Chromium required');
   const root = await mkdtemp(path.join(tmpdir(), 'kb-hist-664-'));
   const pngBytes = Buffer.from(encodePng(16, 16, Buffer.alloc(16 * 16 * 4, 255)), 'base64');
+  let holdNext = false;
   const server = createServer((request, response) => {
+    if (holdNext && request.url === '/page-c') { holdNext = false; return; }
     if (request.url.startsWith('/qr.png')) {
       response.setHeader('Content-Type', 'image/png');
       return response.end(pngBytes);
@@ -156,10 +158,27 @@ test('row 664: Tab back/forward history survives restart without synthetic about
 
     // 4. Verify A -> B -> C tab restored on C with full Back/Forward traversal (never about:blank), including via _display_input toolbar path.
     await waitForTab(host, tabId, t => t.url === `${origin}/page-c` && t.can_go_back === true && t.can_go_forward === false, 'restored on page-c with can_go_back=true');
-    const restoredRaw = await rawChromeHistory(host, tabId);
-    assert.deepEqual(restoredRaw.entries.map(e => e.url), [`${origin}/page-c`], 'Chrome native history has no synthetic about:blank after restore');
+    const agent = { focused_agent: true, observed_by: 'agent:history-restore' };
+    if (firstAction === 'show') {
+      await host.request({ op: 'show_tab', tab_id: tabId, generation: host.generation });
+      await waitForTab(host, tabId, t => t.url === `${origin}/page-c` && t.can_go_back && !t.can_go_forward, 'opening the restored tab shows page-c');
+      const restoredRaw = await rawChromeHistory(host, tabId);
+      assert.deepEqual(restoredRaw.entries.map(e => e.url), [`${origin}/page-c`], 'Chrome native history has no synthetic about:blank after restore');
+    }
 
-    await pressHistoryKey(host, tabId, 'BrowserBack', { _display_input: true });
+    holdNext = firstAction === 'silent';
+    if (firstAction === 'agent') {
+      const listed = await host.request({ op: 'state', ...agent });
+      const resting = listed.tabs.find(t => t.tab_id === tabId);
+      assert.equal(resting.url, `${origin}/page-c`);
+      await host.request({
+        op: 'input', tab_id: tabId, generation: listed.generation, document_id: resting.document_id,
+        input: { kind: 'key', key: 'BrowserBack' }, ...agent,
+      });
+    } else {
+      await pressHistoryKey(host, tabId, 'BrowserBack', { _display_input: true, document_id: undefined });
+    }
+    assert.equal(holdNext, false, 'the silent server received the restore request');
     await waitForTab(host, tabId, t => t.url === `${origin}/page-b` && t.can_go_back === true && t.can_go_forward === true, 'first Back after restart lands on page-b');
 
     await pressHistoryKey(host, tabId, 'BrowserBack', { _display_input: true });
@@ -171,6 +190,11 @@ test('row 664: Tab back/forward history survives restart without synthetic about
 
     await pressHistoryKey(host, tabId, 'BrowserForward', { _display_input: true });
     await waitForTab(host, tabId, t => t.url === `${origin}/page-b` && t.can_go_back === true && t.can_go_forward === true, 'first Forward lands on page-b');
+
+    await pressHistoryKey(host, tabId, 'BrowserForward', { _display_input: true });
+    await waitForTab(host, tabId, t => t.url === `${origin}/page-c` && t.can_go_back && !t.can_go_forward, 'second Forward lands on page-c');
+    await pressHistoryKey(host, tabId, 'BrowserBack', { _display_input: true });
+    await waitForTab(host, tabId, t => t.url === `${origin}/page-b` && t.can_go_back && t.can_go_forward, 'Back returns to the middle of history');
 
     // 5. Unclean crash recovery (SIGKILL without graceful stop) from middle of history preserves both back and forward.
     host.chromium.child.kill('SIGKILL');
@@ -191,15 +215,38 @@ test('row 664: Tab back/forward history survives restart without synthetic about
     await waitForTab(host, publicImgTab, t => t.url === publicImgUrl && t.can_go_back === false, 'public image tab restores its URL');
     await waitForTab(host, secretImgTab, t => t.url === 'about:blank' && t.can_go_back === false, 'secret-bearing image tab restores as about:blank per MD-5');
     await waitForTab(host, secretHistTab, t => t.url === `${origin}/hist-end` && t.can_go_back === true, 'secretHistTab restored on hist-end');
-    await pressHistoryKey(host, secretHistTab, 'BrowserBack');
+    if (firstAction === 'agent') {
+      await pressHistoryKey(host, secretHistTab, 'BrowserBack', agent);
+    } else {
+      await pressHistoryKey(host, secretHistTab, 'BrowserBack', { _display_input: true, document_id: undefined });
+    }
     await waitForTab(host, secretHistTab, t => t.url === `${origin}/hist-start` && t.can_go_back === false, 'Back skips redacted secret entry and lands on hist-start');
+
+    const listed = await host.request({ op: 'state', ...agent });
+    const image = listed.tabs.find(t => t.tab_id === publicImgTab);
+    const binding = { op: 'input', tab_id: publicImgTab, generation: listed.generation, ...agent };
+    if (firstAction === 'agent') {
+      await assert.rejects(host.request({
+        ...binding, document_id: listed.tabs.find(t => t.tab_id === tabId).document_id,
+        input: { kind: 'key', key: 'BrowserBack' },
+      }), { code: 'user_domain_stale_reference' });
+    } else {
+      await assert.rejects(host.request({
+        ...binding, document_id: image.document_id, input: { kind: 'click', x: 1, y: 1 },
+      }), { code: 'user_domain_stale_reference' });
+    }
   } finally {
     await host.stop();
     if (host.chromium.browserUser) await rm(host.chromium.browserUser.root, { recursive: true, force: true });
     await new Promise(resolve => server.close(resolve));
     await rm(root, { recursive: true, force: true });
   }
-});
+}
+
+for (const firstAction of ['show', 'toolbar', 'agent', 'silent']) {
+  test(`row 664: Tab back/forward history survives restart without synthetic about:blank, and MD-5 redaction holds (${firstAction})`,
+    { timeout: 120_000 }, () => checkRestoredHistory(firstAction));
+}
 
 test('row 663: real Chromium crash-quarantined tabs trim about:blank on resume and preserve held URL on Back', { timeout: 120_000 }, async () => {
   assert(process.env.CHARIOX_KERNEL_BROWSER_EXECUTABLE, 'explicit installed Chromium required');

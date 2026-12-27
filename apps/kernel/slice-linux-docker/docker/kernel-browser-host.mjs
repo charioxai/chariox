@@ -2345,7 +2345,7 @@ export class KernelBrowserHost {
     }
     if (typeof liveDoc === "string" && liveDoc) updated.document_id = liveDoc;
   }
-  async resumeDeferredRestore(tabId, { waitForCommit = false, signal } = {}) {
+  async resumeDeferredRestore(tabId, { waitForCommit = false, historyKey = false, signal } = {}) {
     if (!this.deferredRestoreTabs?.size && !this.resumingRestoreTabs?.size) return false;
     const pending = this.resumingRestoreTabs?.get(tabId);
     if (pending) {
@@ -2385,7 +2385,20 @@ export class KernelBrowserHost {
       }
       this.tabHistory.noteTabCreated(tabId, deferred.url);
       let committed = false;
-      if (waitForCommit && typeof this.browser.navigate === "function") {
+      if (historyKey) {
+        // Page.navigate can reply before the new renderer can read history.
+        // Wait for Page.frameNavigated instead of treating its loader id as a commit.
+        try {
+          await connection.send("Page.navigate", { url: deferred.url }, sessionId, { timeoutMs: INPUT_DOCUMENT_WAIT_MS });
+          await this.waitForDeferredCommit(tabId, signal);
+          committed = true;
+        } catch (error) {
+          if (error.code !== "browser_cdp_timeout") throw error;
+          // A silent page must not compete with Back for the next navigation.
+          assertNotCancelled(signal);
+          await connection.send("Page.stopLoading", {}, sessionId);
+        }
+      } else if (waitForCommit && typeof this.browser.navigate === "function") {
         const initialDoc = tab.document_id ?? this.browser.documentIdsByTarget?.get(tab.target_id) ?? "";
         const navigated = await this.browser.navigate({ target_id: tab.target_id, document_id: initialDoc, url: deferred.url, anyDocument: true }, { signal })
           .catch(error => { if (navigationStillLoading(error)) return { still_loading: true }; throw error; });
@@ -2416,7 +2429,7 @@ export class KernelBrowserHost {
     })().finally(() => { this.resumingRestoreTabs?.delete(tabId); });
     this.resumingRestoreTabs?.set(tabId, run);
     const result = await run;
-    if (waitForCommit && result.resumed && !result.committed) {
+    if (waitForCommit && !historyKey && result.resumed && !result.committed) {
       throw new BrowserActionError("browser_cdp_timeout", "deferred restored tab is still loading");
     }
     return result.resumed;
@@ -3682,12 +3695,18 @@ export class KernelBrowserHost {
     assertNotCancelled(signal);
     const skipBgDisplayWake = command.op === 'display_subscribe' && !this.isForegroundTarget(tab) && (this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id));
     if (!skipBgDisplayWake) await this.wakeTarget(tab.target_id);
-    const waitForCommit = ['snapshot', 'screenshot', 'note_selection', 'pointer_cursor', 'save'].includes(command.op);
+    let restoredHistoryDocument;
+    const waitForCommit = historyKey || ['snapshot', 'screenshot', 'note_selection', 'pointer_cursor', 'save'].includes(command.op);
     if ((this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id) || (waitForCommit && this.deferredRestoreTabs?.has(tab.tab_id))) && !['close', 'mute', 'resize', 'navigate', 'show_tab', 'display_subscribe'].includes(command.op)) {
-      await this.resumeDeferredRestore(tab.tab_id, { waitForCommit, signal });
+      // A history key addresses the saved tab. Only its own resting document
+      // can follow this wake to the restored page.
+      const resting = historyKey && typeof command.document_id === "string" && this.isDeferredUnloaded(tab.tab_id)
+        && command.document_id === this.deferredRestoreTabs.get(tab.tab_id).blankDocId;
+      const resumed = await this.resumeDeferredRestore(tab.tab_id, { waitForCommit, historyKey, signal });
       tab = this.tabs.get(tab.tab_id) ?? tab;
       const liveDoc = this.browser.documentIdsByTarget?.get(tab.target_id);
       if (typeof liveDoc === "string" && liveDoc && tab.document_id !== liveDoc) tab.document_id = liveDoc;
+      if (resting && resumed) restoredHistoryDocument = tab.document_id;
     }
     if (!['close', 'navigate', 'mute', 'show_tab', 'display_subscribe'].includes(command.op) && !isReloadKey) {
       this.browser?.rendererRecovery?.resumeDeferred?.(tab.target_id);
@@ -3980,7 +3999,7 @@ export class KernelBrowserHost {
       // Human toolbar BrowserBack/BrowserForward keys target the tab's live loader without a
       // prior state poll; explicit document_id and agent inputs keep strict document fencing.
       const toolbarHistoryKey = historyKey && !agentRequest && command.document_id == null;
-      const observed = command.document_id ?? (command.focused_agent ? null : toolbarHistoryKey ? tab.document_id : this.observedDocuments.get(scope)?.get(tab.tab_id));
+      const observed = restoredHistoryDocument ?? command.document_id ?? (command.focused_agent ? null : toolbarHistoryKey ? tab.document_id : this.observedDocuments.get(scope)?.get(tab.tab_id));
       if (!observed || observed !== tab.document_id) throw new UserDomainRefusal("stale_reference");
       // Reloading a crash-quarantined tab resumes its saved URL instead of reloading about:blank.
       if (isReloadKey && this.quarantinedRestoreUrls.has(tab.tab_id) && tab.url === 'about:blank') {
