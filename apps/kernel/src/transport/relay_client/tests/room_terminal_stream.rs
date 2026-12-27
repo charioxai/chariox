@@ -139,9 +139,8 @@ async fn room_terminal_output_is_pushed_to_one_subscription_without_read_request
         &session_id,
         RoomTerminalOperation::Input {
             terminal_id: opened.terminal_id.clone(),
-            data_base64: base64::engine::general_purpose::STANDARD.encode(
-                "printf 'PUSHED_%s\\n' ONE TWO; seq 1 200000; sleep 4; printf 'PUSHED_THREE\\n'\r",
-            ),
+            data_base64: base64::engine::general_purpose::STANDARD
+                .encode("printf 'PUSHED_%s\\n' ONE TWO; seq 1 200000\r"),
         },
     )
     .await;
@@ -149,8 +148,15 @@ async fn room_terminal_output_is_pushed_to_one_subscription_without_read_request
     let received = tokio::time::timeout(Duration::from_secs(20), async {
         let (mut output, mut offset) = (Vec::new(), 0);
         let (mut pages, mut summaries, mut heartbeats, mut lists) = (0, 0, 0, Vec::new());
+        let mut quiet_deadline = None;
         while !String::from_utf8_lossy(&output).contains("PUSHED_THREE\r\n") {
-            let (subscription, event_id, header, data) = next_event(&mut rx, &key).await;
+            let event = next_event(&mut rx, &key);
+            let (subscription, event_id, header, data) = match quiet_deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, event)
+                    .await
+                    .expect("no heartbeat in four seconds after the last output page"),
+                None => event.await,
+            };
             assert_eq!(subscription, "stream-1");
             match header["event"].as_str() {
                 Some("room_terminal_output") => {
@@ -158,13 +164,39 @@ async fn room_terminal_output_is_pushed_to_one_subscription_without_read_request
                     assert_eq!(next, offset + data.len() as u64, "output pages join up");
                     assert_eq!(event_id, next, "the event id is the offset to resume from");
                     offset = next;
+                    let last_line = b"\r\n200000\r\n";
+                    let start = output.len().saturating_sub(last_line.len() - 1);
                     output.extend(data);
+                    // The shell can finish writing long before the subscriber drains
+                    // the backlog. Only then does the stream owe a heartbeat.
+                    if quiet_deadline.is_none()
+                        && heartbeats == 0
+                        && output[start..]
+                            .windows(last_line.len())
+                            .any(|w| w == last_line)
+                    {
+                        quiet_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(4));
+                    }
                     pages += 1;
                     if !header["terminal"].is_null() {
                         summaries += 1;
                     }
                 }
-                Some("heartbeat") => heartbeats += 1,
+                Some("heartbeat") => {
+                    if quiet_deadline.take().is_some() {
+                        heartbeats += 1;
+                        terminal(
+                            &router,
+                            &session_id,
+                            RoomTerminalOperation::Input {
+                                terminal_id: opened.terminal_id.clone(),
+                                data_base64: base64::engine::general_purpose::STANDARD
+                                    .encode("printf 'PUSHED_%s\\n' THREE\r"),
+                            },
+                        )
+                        .await;
+                    }
+                }
                 Some("room_terminals_listed") => lists.push(header["terminals"].clone()),
                 other => panic!("unexpected stream event {other:?}: {header}"),
             }
