@@ -185,10 +185,37 @@ const ContactsScreens = memo(function ContactsScreens({
     setScreen({ kind: "detail", contactId: contact.id, last: contact })
   }, [])
 
-  const filtered = useMemo(() => filterContacts(data.contacts, query), [data.contacts, query])
+  const trimmedQuery = query.trim()
+  const isSearching = trimmedQuery.length > 0
+  const [kernelSearch, setKernelSearch] = useState<{ readonly query: string; readonly contacts: readonly Contact[] } | null>(null)
+  const searchSeqRef = useRef(0)
+
+  useEffect(() => {
+    if (!trimmedQuery || !data.client?.search) {
+      setKernelSearch(null)
+      return
+    }
+    const seq = ++searchSeqRef.current
+    let cancelled = false
+    void data.client.search(trimmedQuery).then(
+      page => {
+        if (!cancelled && searchSeqRef.current === seq) {
+          setKernelSearch({ query: trimmedQuery, contacts: page.contacts })
+        }
+      },
+      () => {
+        if (!cancelled && searchSeqRef.current === seq) {
+          setKernelSearch(null)
+        }
+      },
+    )
+    return () => { cancelled = true }
+  }, [trimmedQuery, data.client, data.contacts])
+
+  const localFiltered = useMemo(() => filterContacts(data.contacts, query), [data.contacts, query])
+  const filtered = isSearching && kernelSearch?.query === trimmedQuery ? kernelSearch.contacts : localFiltered
   const grouped = useMemo(() => groupContactsForIos(filtered), [filtered])
   const allGrouped = useMemo(() => groupContactsForIos(data.contacts), [data.contacts])
-  const isSearching = query.trim().length > 0
 
   const jumpToLetter = useCallback((letter: string) => {
     const container = scrollRef.current
