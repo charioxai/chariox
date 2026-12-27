@@ -774,3 +774,288 @@ async fn row2616_crash_between_live_body_and_summary_reconciles_from_truth_recor
     assert_eq!(view.state, "running");
     assert_eq!(view.read_error, None);
 }
+
+#[tokio::test]
+async fn row2616_v012_upgrade_store_shows_all_five_jobs_and_allows_stopping_both_running_jobs() {
+    let ((state, _run, task, _workspace), finished_template) = completed().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+    let store = &state.owned.durable_state_store;
+
+    // 1) Three finished jobs (including the initial completed template + two more).
+    let mut finished_ids = vec![finished_template.job_id.clone()];
+    for idx in 1..=2u64 {
+        let mut fin = finished_template.clone();
+        fin.job_id = format!("job-v012-fin-{idx:020x}");
+        fin.wake_id = format!("wake-v012-fin-{idx}");
+        fin.registration_id = format!("reg-v012-fin-{idx}");
+        fin.started_at_ms = finished_template.started_at_ms + idx * 10;
+        driver.save(&fin).unwrap();
+        finished_ids.push(fin.job_id);
+    }
+
+    // 2) One running local job with an armed pre-boot wake.
+    let mut local_job = finished_template.clone();
+    local_job.job_id = format!("job-v012-local-{:018x}", 1);
+    local_job.wake_id = "wake-v012-local-1".into();
+    local_job.registration_id = "completion-wake-v012-local-1".into();
+    local_job.state = "running".into();
+    local_job.result = None;
+    local_job.exec_id = Some("exec-v012-local-1".into());
+    local_job.started_at_ms = finished_template.started_at_ms + 100;
+    driver.save(&local_job).unwrap();
+
+    let local_wake = crate::durable_state::agent_lifecycle::AgentWake {
+        id: local_job.wake_id.clone(),
+        task_id: task.task_id.clone(),
+        room_id: task.room_id.clone(),
+        agent_id: task.agent_id.clone(),
+        registration_id: local_job.registration_id.clone(),
+        kind: "job".into(),
+        label: "v012 local job".into(),
+        state: "starting".into(),
+        created_at_ms: 1,
+        verified_at_ms: Some(1),
+        next_due_ms: None,
+        interval_ms: None,
+        command: vec!["/bin/sleep".into(), "60".into()],
+        match_text: None,
+        matched_at_ms: None,
+        pid: None,
+        exit_code: None,
+        summary: String::new(),
+        detail: serde_json::json!({"job_id": local_job.job_id}),
+        fire_count: 0,
+        missed_fires: 0,
+        last_fired_at_ms: None,
+        last_sequence: None,
+        last_delivery: None,
+        last_delivered_at_ms: None,
+        last_acknowledged_at_ms: None,
+        alerted_sequence: None,
+    };
+    store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(local_wake),
+        })
+        .unwrap();
+
+    // 3) One running leased job (running on another machine) with a leased_wake_binding.
+    let mut leased_job = finished_template.clone();
+    leased_job.job_id = format!("job-v012-leased-{:017x}", 1);
+    leased_job.wake_id = "wake-v012-leased-1".into();
+    leased_job.registration_id = "completion-wake-v012-leased-1".into();
+    leased_job.state = "running".into();
+    leased_job.result = None;
+    leased_job.exec_id = Some("exec-v012-leased-1".into());
+    leased_job.started_at_ms = finished_template.started_at_ms + 200;
+    driver.save(&leased_job).unwrap();
+
+    let leased_wake = crate::durable_state::agent_lifecycle::AgentWake {
+        id: leased_job.wake_id.clone(),
+        task_id: task.task_id.clone(),
+        room_id: task.room_id.clone(),
+        agent_id: task.agent_id.clone(),
+        registration_id: leased_job.registration_id.clone(),
+        kind: "job".into(),
+        label: "v012 leased job".into(),
+        state: "starting".into(),
+        created_at_ms: 1,
+        verified_at_ms: Some(1),
+        next_due_ms: None,
+        interval_ms: None,
+        command: vec!["/bin/sleep".into(), "60".into()],
+        match_text: None,
+        matched_at_ms: None,
+        pid: None,
+        exit_code: None,
+        summary: String::new(),
+        detail: serde_json::json!({"job_id": leased_job.job_id}),
+        fire_count: 0,
+        missed_fires: 0,
+        last_fired_at_ms: None,
+        last_sequence: None,
+        last_delivery: None,
+        last_delivered_at_ms: None,
+        last_acknowledged_at_ms: None,
+        alerted_sequence: None,
+    };
+    let binding = crate::durable_state::agent_lifecycle::LeasedProcessBinding {
+        worker_kernel_id: "worker-kernel-1".into(),
+        worker_machine_id: "worker-machine-1".into(),
+        execution_lease_id: "lease-v012-1".into(),
+        leased_agent_id: "leased-agent-1".into(),
+        home_prompt_id: task.prompt_id.clone(),
+        worker_provider_run_id: "worker-run-1".into(),
+    };
+    store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::CreateLeasedWake {
+                task: task.task_id.clone(),
+                prompt: task.prompt_id.clone(),
+                wake: leased_wake,
+                binding,
+            },
+        )
+        .unwrap();
+
+    // Snapshot all five truth record bytes before simulating v0.1.2 store upgrade.
+    let all_five = [
+        finished_ids[0].as_str(),
+        finished_ids[1].as_str(),
+        finished_ids[2].as_str(),
+        local_job.job_id.as_str(),
+        leased_job.job_id.as_str(),
+    ];
+    let truth_before: Vec<Vec<u8>> = all_five
+        .iter()
+        .map(|id| std::fs::read(driver.path(id).unwrap()).unwrap())
+        .collect();
+
+    // Simulate a v0.1.2 store on disk: remove jobs/live/ and jobs/recent/ completely.
+    let state_root = state
+        .owned
+        .config_projection
+        .snapshot()
+        .private_runtime_state_root();
+    let _ = std::fs::remove_dir_all(state_root.join("jobs/live"));
+    let _ = std::fs::remove_dir_all(state_root.join("jobs/recent"));
+
+    // Simulate opening the v0.1.2 store on the new kernel: startup wake recovery runs.
+    state
+        .recover_driver_wakes(crate::session::unix_epoch_ms())
+        .unwrap();
+
+    // All five jobs must be visible in session_jobs with zero read errors.
+    let shown = state.session_jobs(&task.room_id);
+    for id in all_five {
+        let view = shown
+            .iter()
+            .find(|j| j.job_id == id)
+            .unwrap_or_else(|| panic!("v0.1.2 job {id} missing from session_jobs: {shown:?}"));
+        assert_eq!(view.read_error, None, "job {id} must have no read_error");
+    }
+
+    // Both running jobs (leased AND local) must be visible in live_session_jobs and agent live list.
+    let live = state.live_session_jobs(&task.room_id);
+    assert!(
+        live.iter().any(|j| j.job_id == leased_job.job_id),
+        "running leased job must be visible in live_session_jobs after v0.1.2 upgrade: {live:?}"
+    );
+    assert!(
+        live.iter().any(|j| j.job_id == local_job.job_id),
+        "running local job must be visible in live_session_jobs after v0.1.2 upgrade: {live:?}"
+    );
+    let live_agent = state.live_session_jobs_for_agent(&task.room_id, &task.agent_id);
+    assert!(
+        live_agent.iter().any(|j| j.job_id == leased_job.job_id)
+            && live_agent.iter().any(|j| j.job_id == local_job.job_id),
+        "both running jobs must be visible in live_session_jobs_for_agent: {live_agent:?}"
+    );
+
+    // Both running jobs must be stoppable through the normal Room control path.
+    let caller = crate::runtime::command::KernelCaller {
+        connection_class: Some(crate::local::KernelConnectionClass::Terminal),
+        user_id: Some(task.owner_user_id.clone()),
+        ..crate::runtime::command::KernelCaller::default()
+    };
+    assert!(
+        state
+            .cancel_session_job(&task.room_id, &caller, &leased_job.job_id)
+            .unwrap(),
+        "running leased job must be stoppable after v0.1.2 upgrade"
+    );
+    assert!(
+        state
+            .cancel_session_job(&task.room_id, &caller, &local_job.job_id)
+            .unwrap(),
+        "running local job must be stoppable after v0.1.2 upgrade"
+    );
+
+    // Truth records of the three finished jobs and the leased job must remain untouched on disk.
+    for (idx, id) in all_five.iter().enumerate() {
+        if *id != local_job.job_id {
+            let after = std::fs::read(driver.path(id).unwrap()).unwrap();
+            assert_eq!(
+                after, truth_before[idx],
+                "truth record for {id} must not be modified during index rebuild"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn row2616_cut_in_every_write_step_rebuilds_recent_and_stale_finished_summaries_from_truth_record(
+) {
+    let ((state, _run, task, _workspace), finished_template) = completed().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+
+    let mut fin2 = finished_template.clone();
+    fin2.job_id = format!("job-v012-cut-{:020x}", 2);
+    fin2.started_at_ms = finished_template.started_at_ms + 10;
+    driver.save(&fin2).unwrap();
+
+    let mut fin3 = finished_template.clone();
+    fin3.job_id = format!("job-v012-cut-{:020x}", 3);
+    fin3.started_at_ms = finished_template.started_at_ms + 20;
+    driver.save(&fin3).unwrap();
+
+    // (a) Half-written / corrupt jobs/recent/<room_hash>.json must be rebuilt from summaries.
+    let (_b1, s1, _l1, recent_path) = job_index_paths(
+        &state,
+        &task.room_id,
+        &task.agent_id,
+        &finished_template.job_id,
+    );
+    std::fs::write(&recent_path, b"[{\"truncated\":").unwrap();
+    let shown = state.session_jobs(&task.room_id);
+    for id in [&finished_template.job_id, &fin2.job_id, &fin3.job_id] {
+        assert!(
+            shown
+                .iter()
+                .any(|j| j.job_id == *id && j.read_error.is_none()),
+            "finished job {id} missing after half-written jobs/recent/: {shown:?}"
+        );
+    }
+
+    // (b) 0-byte / half-written finished summary while truth body is valid must rebuild from body.
+    std::fs::write(&s1, b"").unwrap();
+    let view = state
+        .session_jobs(&task.room_id)
+        .into_iter()
+        .find(|j| j.job_id == finished_template.job_id)
+        .expect("finished job with 0-byte summary must stay visible");
+    assert_eq!(
+        view.read_error, None,
+        "0-byte finished summary with intact truth record must reconcile without read_error"
+    );
+    assert_eq!(view.state, "finished");
+
+    // (c) Stale finished summary (older than updated truth record, e.g. deleted=true cut mid-write).
+    let (b2, s2, _l2, _r2) = job_index_paths(&state, &task.room_id, &task.agent_id, &fin2.job_id);
+    let stale_s2 = std::fs::read(&s2).unwrap();
+    fin2.deleted = true;
+    driver.save(&fin2).unwrap();
+    std::fs::write(&s2, &stale_s2).unwrap();
+    let truth_b2_before = std::fs::read(&b2).unwrap();
+
+    let view2 = state
+        .session_jobs(&task.room_id)
+        .into_iter()
+        .find(|j| j.job_id == fin2.job_id)
+        .expect("finished job with stale summary must stay visible");
+    assert_eq!(
+        view2.read_error, None,
+        "stale finished summary with intact truth record must reconcile without read_error"
+    );
+    assert!(
+        view2.deleted,
+        "reconciled finished summary must reflect updated truth record"
+    );
+    assert_eq!(
+        std::fs::read(&b2).unwrap(),
+        truth_b2_before,
+        "truth record must never be modified during summary rebuild"
+    );
+}
