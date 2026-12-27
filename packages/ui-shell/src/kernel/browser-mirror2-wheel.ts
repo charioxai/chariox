@@ -56,7 +56,7 @@ const scrollContainer = (overflow: string): boolean => scrollable(overflow) || o
 const matchesPseudo = (el: Element, selector: string): boolean => {
   try { return el.matches(selector) } catch { return false }
 }
-const isTopLayer = (el: Element): boolean => matchesPseudo(el, ':modal') || matchesPseudo(el, ':popover-open') || matchesPseudo(el, ':fullscreen')
+const isTopLayer = (el: Element): boolean => matchesPseudo(el, ':modal') || matchesPseudo(el, ':popover-open') || matchesPseudo(el, ':fullscreen') || el.hasAttribute('chariox-fullscreen')
 const TEXT_INPUT_TYPES = new Set(['text', 'search', 'url', 'email', 'tel', 'password', 'number'])
 const textInput = (el: Element): boolean => el.localName === 'input' && (el.namespaceURI === null || el.namespaceURI === 'http://www.w3.org/1999/xhtml') && TEXT_INPUT_TYPES.has(((el as HTMLInputElement).type || 'text').toLowerCase())
 const hiddenVisibility = (style: CSSStyleDeclaration): boolean => style.visibility === 'hidden' || style.visibility === 'collapse'
