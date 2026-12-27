@@ -260,7 +260,7 @@ test('viewer focus choice holds past 200 ms relay latency until the kernel answe
   const { dom, doc, pw, renderer, internal, packet } = makeFocusHoldHarness()
   try {
     pw.focus()
-    internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2')
+    internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2', { accepted: true, mirror_focused: 'n3' })
     assert.equal(internal.focusHold?.id, 'n3')
 
     // Simulate 800 ms relay delay with no kernel packet yet: must NOT snap focus back to #email!
@@ -287,7 +287,7 @@ for (const [label, packets] of [
     const { dom, doc, email, pw, renderer, internal, packet } = makeFocusHoldHarness()
     try {
       pw.focus()
-      internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2')
+      internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2', { accepted: true, mirror_focused: 'n3' })
       assert.equal(internal.focusHold?.id, 'n3')
       for (let i = 1; i <= packets; i += 1) {
         await internal.apply(packet(5 + i, 'n2'))
@@ -334,27 +334,21 @@ test('kernel mirror_focused reply confirming the new field still shields against
   }
 })
 
-test('packet changing selection on previous focus clears focusHold immediately on an idle page', async () => {
-  const { dom, doc, email, pw, renderer, internal, packet } = makeFocusHoldHarness()
-  try {
-    ;(internal as unknown as { navigation: { present: () => void } }).navigation.present = () => {}
-    const label = doc.createElement('div')
-    const txt = doc.createTextNode('ALPHA BETA')
-    label.appendChild(txt)
-    doc.body.appendChild(label)
-    internal.dom.set('n4', txt)
-    internal.ids.set(txt, 'n4')
-    pw.focus()
-    internal.holdFocus({ kind: 'click', node_id: 'n3' }, 'n2')
-    assert.equal(internal.focusHold?.id, 'n3')
-    await internal.apply({
-      ...packet(6, 'n2'),
-      selection: { anchor_id: 'n4', anchor_offset: 6, focus_id: 'n4', focus_offset: 10 },
-    })
-    assert.equal(internal.focusHold, null, 'new selection on previous focus clears hold immediately')
-    assert.equal(doc.activeElement, email, 'focus reconciles back to #email without waiting for 2 s timer')
-  } finally {
-    renderer.close()
-    dom.window.close()
-  }
-})
+for (const packets of [0, 1]) {
+  test(`a kernel before mirror_focused: a returned focus is right again after about 200 ms (${packets} packets)`, async () => {
+    const { dom, doc, email, pw, renderer, internal, packet } = makeFocusHoldHarness()
+    try {
+      pw.focus()
+      internal.holdFocus({ kind: 'click', node_id: 'n3' }, 'n2', { accepted: true })
+      assert.equal(internal.focusHold?.id, 'n3')
+      for (let i = 1; i <= packets; i += 1) await internal.apply(packet(5 + i, 'n2'))
+      assert.equal(doc.activeElement, pw, 'a packet drained before the step does not move the focus at once')
+      await new Promise(resolve => setTimeout(resolve, 350))
+      assert.equal(internal.focusHold, null)
+      assert.equal(doc.activeElement, email)
+    } finally {
+      renderer.close()
+      dom.window.close()
+    }
+  })
+}

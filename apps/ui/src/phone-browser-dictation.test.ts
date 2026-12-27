@@ -226,6 +226,8 @@ const fakeBrowserClient = {
             } else {
               globalThis.__pushMirrorDelta(ops, { focused: mirrorId })
             }
+            // The kernel names the page's focused node in its answer to a step that can move the focus.
+            if (["focus", "click", "selection"].includes(cmd.action.kind)) return { KernelBrowser: { result: { ok: true, mirror_focused: mirrorId } } }
           }
         }
       }

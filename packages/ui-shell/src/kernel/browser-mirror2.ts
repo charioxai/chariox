@@ -84,7 +84,9 @@ const attrValue = (element: Element, name: string, value: string): string => nam
 // animated at 49 against Selkies' 60). Eight cover 60 a second up to 130 ms. The window shrinks to the old four
 // while packets are big (a typical packet above CREDIT_BYTES / 8), so an input echo never queues behind many of them.
 const CREDIT_WINDOW = 8 // credits in flight at most (attachBrowserMirror2)
-const FOCUS_HOLD_MS = 2000 // bounded reconcile window when a click/focus handler keeps kernel focus at hold.previous
+const FOCUS_HOLD_MS = 200 // bounded reconcile window when a click/focus handler keeps kernel focus at hold.previous
+// The same window once the kernel named the viewer's field as focused in its reply: only packets drained before that are late.
+const CONFIRMED_FOCUS_HOLD_MS = 2000
 const CREDIT_FLOOR = 4 // ...and at least, once packets are big
 const CREDIT_BYTES = 96 * 1024 // wire bytes one window of typical packets may hold
 const BULK_ACK_BYTES = 24 * 1024 // conservative threshold below the kernel's 32 KB bulk gate
@@ -181,6 +183,8 @@ const isTextEditableTarget = (el: Element): boolean =>
   || isEditableElement(el)
 // A plain physical key as the kernel's native key; shift keeps its meaning where it has one: a line break where Enter sends, back-tab, extending a range.
 type FocusBoundary = { refusedThrough: number; error?: unknown }
+// Steps that can move the page's focus: their reply names where it is now.
+const FOCUS_STEPS: readonly string[] = ['click', 'focus', 'selection']
 const unaddressed = (action: Mirror2Input): boolean => action.kind === 'key' || action.kind === 'text' && !action.node_id
 const keyAction = (key: string, shiftKey: boolean): Mirror2Action | null =>
   key === ' ' && shiftKey ? { kind: 'key', key: 'Shift+Space' } : /^[^\p{C}]$/u.test(key) ? { kind: 'key', key } : SPECIAL_KEYS.includes(key) ? { kind: 'key', key: shiftKey && SHIFTED_KEYS.includes(key) ? `Shift+${key}` : key } : null
@@ -403,9 +407,10 @@ export class BrowserMirror2Renderer {
   private pointerFocus: string | null = null // a focus taken by a pointer press: its click focuses in the kernel
   // After the kernel acknowledged a viewer focus, packets already in flight (one per credit) may have been drained
   // before it applied: those still naming the old kernel focus leave the viewer's alone until the kernel answers this
-  // step (mirror_focused on the input reply, a packet changing focus or selection, a reset, or the credit window),
-  // bounded by FOCUS_HOLD_MS so a quiet refusal without a direct answer still reconciles.
-  private focusHold: { id: string, previous: string | null, previousSelection: string, until: number, timer?: ReturnType<typeof setTimeout> } | null = null
+  // step (mirror_focused on the input reply, a packet changing focus, a reset, or the credit window).
+  // A kernel before mirror_focused only says that the step was taken, so its hold stays short: a quiet refusal reconciles
+  // after FOCUS_HOLD_MS. A confirmed focus may wait CONFIRMED_FOCUS_HOLD_MS for late packets.
+  private focusHold: { id: string, previous: string | null, until: number, timer?: ReturnType<typeof setTimeout> } | null = null
   private kernelFocus: string | null = null // the latest packet's focus
   private kernelFocusVisible = false // whether the page draws a focus ring on it (it matches :focus-visible there)
   private pageWheel = false // Y3-C1a: the page's own script takes the wheel; every wheel over its document goes to the kernel's page
@@ -1436,7 +1441,7 @@ export class BrowserMirror2Renderer {
           this.pendingInputs = Math.max(0, this.pendingInputs - 1); this.onInputDropped?.('focus_refused'); this.settleFocus(); this.progressed(); continue
         }
         const before = this.kernelFocus
-        const boundary: FocusBoundary | undefined = ['click', 'focus', 'selection'].includes(next.action.kind) ? this.focusBoundary = { refusedThrough: 0 } : undefined
+        const boundary: FocusBoundary | undefined = FOCUS_STEPS.includes(next.action.kind) ? this.focusBoundary = { refusedThrough: 0 } : undefined
         if (next.action.kind === 'scroll_to') { this.scrollReplies.add(next); if (next.action.node_id === null) this.rootScrollReplies.add(next) }
         let written = () => {}
         const sent = new Promise<void>(resolve => { written = resolve })
@@ -1446,7 +1451,7 @@ export class BrowserMirror2Renderer {
         let echoFailed = false
         const replied:Promise<void> = Promise.resolve().then(() => {
           if (!this.disposed) return this.deliver(next, written)
-        }).then(reply => { if (!this.disposed && next.resetSerial === this.resetSerial) { this.holdFocus(next.action, before, reply); if (next.action.kind === 'selection' && this.selectionHold?.key === JSON.stringify(next.action) && this.selectionHold.epoch === next.epoch.sequence && next.epoch.document_id === this.documentId) this.selectionHold.until = this.sequence + CREDIT_WINDOW; next.onReply?.(reply) } })
+        }).then(reply => { if (!this.disposed && next.resetSerial === this.resetSerial) { this.holdFocus(next.action, before, this.focusBoundary !== boundary || this.queue.some(later => FOCUS_STEPS.includes(later.action.kind)) ? undefined : reply); if (next.action.kind === 'selection' && this.selectionHold?.key === JSON.stringify(next.action) && this.selectionHold.epoch === next.epoch.sequence && next.epoch.document_id === this.documentId) this.selectionHold.until = this.sequence + CREDIT_WINDOW; next.onReply?.(reply) } })
           .catch(error => { echoFailed = true; if (next.resetSerial === this.resetSerial && next.action.kind === 'selection' && this.selectionHold?.key === JSON.stringify(next.action) && this.selectionHold.epoch === next.epoch.sequence && next.epoch.document_id === this.documentId) { this.selectionFailure = true; this.selectionHold = null; this.selectionSent = '' } if (boundary) { boundary.refusedThrough = this.enqueued; boundary.error = error } if (!this.disposed) this.frame.dataset.mirrorRefusals = String(Number(this.frame.dataset.mirrorRefusals ?? 0) + 1) })
           .finally(() => {
             if (next.localEchoId && this.localEcho?.id === next.localEchoId) {
@@ -1638,12 +1643,15 @@ export class BrowserMirror2Renderer {
     if (withheldFocus !== undefined) this.takeFocus(withheldFocus)
     if (withheldSelection !== undefined && !this.selectionHold) this.applySelection(withheldSelection.selection, withheldSelection.key)
   }
+  /** `reply` is the kernel's answer to the viewer's newest focus step; undefined when a newer one is on its way, whose
+   *  answer is the one that says where the focus is. */
   private holdFocus(action: Mirror2Input, before: string | null, reply?: unknown): void {
-    if (!['focus', 'click', 'selection'].includes(action.kind)) return
+    if (!FOCUS_STEPS.includes(action.kind)) return
     const active = this.active(), id = active && active !== active.ownerDocument.body && active !== active.ownerDocument.documentElement ? this.ids.get(active) : undefined
-    // If the kernel answered this focus/click/selection step directly with its live focused node and focus moved or
-    // stayed elsewhere (button returning focus, form refusal), reconcile immediately instead of waiting for a timer.
-    if (reply && typeof reply === 'object' && Object.hasOwn(reply, 'mirror_focused')) {
+    const answered = !!reply && typeof reply === 'object' && Object.hasOwn(reply, 'mirror_focused')
+    if (answered) {
+      // The kernel named the page's focused node after this step. When focus moved on or stayed elsewhere (a button returning
+      // focus, a form refusing it), the viewer follows at once instead of waiting for a timer.
       const raw = (reply as { mirror_focused?: unknown }).mirror_focused
       const actual = typeof raw === 'string' ? raw : null
       if (actual !== (id ?? null)) {
@@ -1652,15 +1660,13 @@ export class BrowserMirror2Renderer {
         this.focusWithheld = actual
         return
       }
-    }
-    // A packet since the input was sent already moved the kernel's focus: it reflects the input, nothing to hold.
-    if (this.kernelFocus !== before) return
+      this.focusWithheld = undefined // an older packet's focus: the kernel just confirmed the viewer's
+    } else if (this.kernelFocus !== before) return // a packet since the input was sent already moved the kernel's focus: nothing to hold
     if (id && id !== this.kernelFocus && this.records.get(id)?.kind === 'element') {
       this.clearFocusHold()
-      const hold: { id: string; previous: string | null; previousSelection: string; until: number; timer?: ReturnType<typeof setTimeout> } = {
+      const hold: { id: string; previous: string | null; until: number; timer?: ReturnType<typeof setTimeout> } = {
         id,
         previous: this.kernelFocus,
-        previousSelection: this.selectionSent,
         until: this.sequence + CREDIT_WINDOW,
       }
       hold.timer = setTimeout(() => {
@@ -1668,7 +1674,7 @@ export class BrowserMirror2Renderer {
         this.focusHold = null
         if (this.focusWithheld === undefined) this.focusWithheld = this.kernelFocus
         this.settleFocus()
-      }, FOCUS_HOLD_MS)
+      }, answered ? CONFIRMED_FOCUS_HOLD_MS : FOCUS_HOLD_MS)
       this.focusHold = hold
     }
   }
@@ -4205,7 +4211,7 @@ export class BrowserMirror2Renderer {
       const selectionKey = packet.selection ? JSON.stringify({kind:'selection',anchor_id:packet.selection.anchor_id,anchor_offset:packet.selection.anchor_offset,focus_id:packet.selection.focus_id,focus_offset:packet.selection.focus_offset}) : ''
       if (this.selectionHold && (selectionKey === this.selectionHold.key || packet.sequence > this.selectionHold.until)) this.selectionHold = null
       const hold = this.focusHold
-      if (hold && (packet.reset || packet.focused !== hold.previous || (selectionKey && selectionKey !== hold.previousSelection) || packet.sequence > hold.until)) this.clearFocusHold()
+      if (hold && (packet.reset || packet.focused !== hold.previous || packet.sequence > hold.until)) this.clearFocusHold()
       if (this.pendingInputs || this.pointerFocus || this.focusHold || this.pointerDown) {
         this.focusWithheld = packet.focused
         this.selectionWithheld = !this.selectionHold && !rangeRestored ? { selection: packet.selection ?? null, key: selectionKey } : undefined
