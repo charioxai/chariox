@@ -999,6 +999,58 @@ impl SessionHistoryStore {
         &self.root
     }
 
+    /// Deletes any legacy `<session_id>-*.jsonl` / `<session_id>.jsonl` transcript files
+    /// on disk for a deleted conversation.
+    pub fn delete_session_files(&self, session_id: &str) -> Result<usize, DaemonError> {
+        if !self.root.exists() {
+            return Ok(0);
+        }
+        let entries =
+            fs::read_dir(&self.root).map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "read legacy session history directory",
+                message: error.to_string(),
+            })?;
+        let prefix = format!("{session_id}-");
+        let exact = format!("{session_id}.jsonl");
+        let mut removed = 0usize;
+        let mut failures = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str == exact || (name_str.starts_with(&prefix) && name_str.ends_with(".jsonl"))
+            {
+                let path = entry.path();
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        removed += 1;
+                        self.merge_keys
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&path);
+                        self.indexed_paths
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => failures.push(format!("{}: {error}", path.display())),
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "delete legacy session transcript files",
+                message: failures.join("; "),
+            });
+        }
+        Ok(removed)
+    }
+
     fn enforce_size_budget(
         &self,
         session: &RuntimeSession,

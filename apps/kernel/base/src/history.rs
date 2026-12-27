@@ -22,6 +22,7 @@ pub mod leased_projection;
 pub mod model_usage;
 mod operational_archive;
 mod operational_legacy_import;
+mod operational_purge;
 mod operational_query;
 mod operational_retention;
 mod operational_session;
@@ -33,6 +34,7 @@ mod session_log;
 pub mod usage_rates;
 
 pub use operational_archive::HistoryArchiveOutboxItem;
+pub use operational_purge::HistoryPurgeStats;
 #[cfg(unix)]
 pub use operational_session::PromptEnding;
 pub use operational_session::{
@@ -850,6 +852,9 @@ impl OperationalHistoryStore {
         connection
             .busy_timeout(Duration::from_secs(5))
             .map_err(|error| operational_history_error("configure busy timeout", error))?;
+        connection
+            .execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
+            .map_err(|error| operational_history_error("protect history connection", error))?;
         connection
             .execute_batch(OPERATIONAL_HISTORY_SCHEMA)
             .map_err(|error| operational_history_error("migrate schema", error))?;

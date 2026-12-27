@@ -1031,3 +1031,127 @@ fn a_follow_kept_past_its_turn_is_listed_and_unsubscribed_in_a_later_turn() {
         unlink(&[&a, &b]);
     });
 }
+
+#[test]
+fn audit_deleting_followed_room_still_delivers_end_notice_to_other_kernel_without_words() {
+    run_peer_test("peer-follow-delete-room-end-notice", || async {
+        let (a, b, _task, _follow) = followed("peer-follow-delete-room-end-notice").await;
+        let word = "peerfollowsecretword93412";
+
+        // Seed conversation words on B (both in operational history and in an unsent peer_agent_outbox row).
+        let (op_db, state_db) = {
+            let app = b.app.lock().await;
+            let history = app.operational_history_store().clone();
+            let entry = crate::history::SessionHistoryEntry::provider_output(
+                &b.room,
+                "run-peer-del",
+                Some(b.agent.id()),
+                crate::terminal::TerminalOutputKind::ProviderOutput,
+                Some("ans-peer-del".into()),
+                format!("Secret answer containing {word}"),
+            );
+            history
+                .append_transcript(
+                    &entry,
+                    crate::history::HistoryEventTurnContext {
+                        session_id: Some(b.room.clone()),
+                        agent_id: Some(b.agent.id().into()),
+                        provider_run_id: Some("run-peer-del".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let cfg = app.config();
+            (cfg.operational_history_path(), cfg.durable_state_path())
+        };
+
+        // Insert a pending unsent peer_agent_outbox row carrying words in public_answer.
+        {
+            let conn = rusqlite::Connection::open(&state_db).unwrap();
+            let now = crate::session::unix_epoch_ms() as i64;
+            conn.execute(
+                "INSERT INTO peer_agent_outbox
+                 (delivery_id, subscription_id, subscriber_kernel_id, owner, target_room, target_agent, occurrence_id, event, attempts, next_attempt_at_ms, expires_at_ms, public_answer)
+                 VALUES ('deliv-words-1', 'sub-words-1', ?1, ?2, ?3, ?4, 'occ-words-1', 'turn_ended', 0, ?5, ?6, ?7)",
+                rusqlite::params![
+                    a.id,
+                    OWNER,
+                    b.room,
+                    b.agent.id(),
+                    now + 3_600_000,
+                    now + 7_200_000,
+                    format!("{{\"text\":\"Answer {word}\"}}"),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Delete B's Room through the real DeleteSession command.
+        let req =
+            crate::local::LocalDaemonRequest::DeleteSession(crate::local::DeleteSessionRequest {
+                session_ref: b.room.clone(),
+                workspace_id: None,
+            });
+        let mut cmd = crate::runtime::command::KernelCommand::from_local_request(
+            "del-followed-b",
+            None,
+            None,
+            &req,
+        );
+        cmd.caller = b
+            .router
+            .local_terminal_caller(
+                crate::runtime::command::KernelCommandSource::LocalIpc,
+                "audit",
+            )
+            .await;
+        b.router
+            .dispatch(cmd, req)
+            .await
+            .expect("deleting B's room should succeed");
+
+        // 1. Follower A on the other kernel MUST still receive the source_lost end notice.
+        let events = a.peer_events_after_delivery(1).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.source_id == source_of(&b) && e.payload["event"] == "source_lost"),
+            "follower on kernel A must still receive source_lost end notice when B's room is deleted: {events:?}"
+        );
+
+        // 2. Pending outbox notice row stays, but its words (public_answer) are scrubbed to NULL,
+        // and B's operational.db has 0 raw hits of the conversation word.
+        let conn = rusqlite::Connection::open(&state_db).unwrap();
+        let (kept_row, answer_text): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(public_answer) FROM peer_agent_outbox WHERE delivery_id = 'deliv-words-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            kept_row, 1,
+            "unsent peer_agent_outbox notice row must remain"
+        );
+        assert_eq!(
+            answer_text, None,
+            "public_answer words must be scrubbed from peer_agent_outbox"
+        );
+        drop(conn);
+
+        let op_bytes = std::fs::read(&op_db).unwrap_or_default();
+        assert!(
+            !op_bytes.windows(word.len()).any(|w| w == word.as_bytes()),
+            "operational.db must have 0 raw hits of deleted room's word"
+        );
+        let state_bytes = std::fs::read(&state_db).unwrap_or_default();
+        assert!(
+            !state_bytes
+                .windows(word.len())
+                .any(|w| w == word.as_bytes()),
+            "state.db must have 0 raw hits of deleted room's word"
+        );
+
+        unlink(&[&a, &b]);
+    });
+}
