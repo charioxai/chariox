@@ -46,6 +46,8 @@ fn owned(value: Value<'_>) -> OwnedValue {
 
 struct RadioWorld {
     wifi_enabled: bool,
+    // Drop the reply path as the radio goes down, before the D-Bus call returns.
+    wifi_caller: Option<tokio::sync::oneshot::Receiver<DeviceResult>>,
     wwan_enabled: bool,
     bluetooth_powered: bool,
     mobile_autoconnect: bool,
@@ -63,6 +65,7 @@ impl Default for RadioWorld {
     fn default() -> Self {
         Self {
             wifi_enabled: true,
+            wifi_caller: None,
             wwan_enabled: true,
             bluetooth_powered: true,
             mobile_autoconnect: true,
@@ -136,6 +139,9 @@ impl FakeNetworkManager {
             return Err(zbus::fdo::Error::Failed("Wi-Fi radio busy".into()));
         }
         world.wifi_enabled = enabled;
+        if !enabled {
+            drop(world.wifi_caller.take());
+        }
         Ok(())
     }
 
@@ -1159,8 +1165,7 @@ async fn auto_revert_keeps_retrying_with_bounded_backoff_until_radio_recovers_wi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn person_asked_owner_agent_disables_wifi_without_pre_card_while_guest_external_and_autonomous_keep_card(
-) {
+async fn wifi_disable_respects_caller_rights_and_reverts_after_the_caller_disconnects() {
     crate::test_support::isolated_env_test!();
     let f = fixture();
     let owner = f.state.owned.config_projection.local_owner_user_id();
@@ -1168,8 +1173,6 @@ async fn person_asked_owner_agent_disables_wifi_without_pre_card_while_guest_ext
     let phone = FakePhone::start("conn-person-asked", Duration::from_millis(220)).await;
     let cmd = DeviceCommand::Wifi(WifiCommand::SetEnabled { enabled: false });
 
-    // 1) Owner asks their Room agent in this turn: disables Wi-Fi immediately with NO pre-change
-    // approval card, while keeping the timed auto-revert safety guard intact.
     {
         let mut app = f.app.lock().await;
         let turn = crate::session::PromptQueueItem::new(
@@ -1182,77 +1185,6 @@ async fn person_asked_owner_agent_disables_wifi_without_pre_card_while_guest_ext
         app.prompt_owner_submit_prepared_prompt(&f.request.session_id, turn, false)
             .unwrap();
     }
-    let owner_agent_caller = caller_for(
-        &cmd,
-        KernelConnectionClass::KernelAgent,
-        Some(&agent_id),
-        true,
-    );
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        f.state.device_request_for_caller_arc(
-            Arc::clone(&phone.services),
-            &owner_agent_caller,
-            true,
-            cmd.clone(),
-        ),
-    )
-    .await
-    .expect("person-asked owner agent must not block on a pre-change approval card")
-    .expect("person-asked owner agent disables Wi-Fi");
-    assert!(matches!(result, DeviceResult::Wifi { wifi } if !wifi.enabled));
-    assert!(
-        f.state
-            .open_kernel_wide_inbox_interactions(&owner)
-            .into_iter()
-            .all(|(_, _, card)| !card.id().starts_with("connectivity-approve-")),
-        "no pre-change connectivity approval card should open when the person asked"
-    );
-    let revert_card = wait_for_card(&f.state, &owner, "connectivity-revert-").await;
-    assert_eq!(revert_card.title(), Some("Keep Wi-Fi off?"));
-    wait_until(Duration::from_secs(3), || {
-        phone.world.0.lock().unwrap().wifi_enabled && !phone.revert_file_exists()
-    })
-    .await;
-
-    // 2) Outside / external agent (even naming the owner's agent id) still gets the pre-change card.
-    let external_caller = caller_for(
-        &cmd,
-        KernelConnectionClass::ExternalAgent,
-        Some(&agent_id),
-        true,
-    );
-    let deny_external = async {
-        let approve_card = wait_for_card(&f.state, &owner, "connectivity-approve-").await;
-        f.state
-            .resolve_terminal_runtime_interaction(
-                ACCESS_INTERACTION_SCOPE,
-                approve_card.id(),
-                "deny",
-                None,
-                Some(&owner),
-            )
-            .await
-            .unwrap();
-    };
-    let (ext_res, ()) = tokio::join!(
-        f.state.device_request_for_caller_arc(
-            Arc::clone(&phone.services),
-            &external_caller,
-            true,
-            cmd.clone(),
-        ),
-        deny_external
-    );
-    assert!(
-        ext_res.is_err(),
-        "external agent must still hit approval card"
-    );
-    assert!(phone.world.0.lock().unwrap().wifi_enabled);
-
-    // 3) Guest-owned top-level agent (`works_for_a_guest = false`, `owner_user_id = "guest-user"`)
-    //    prompted by the owner still gets the pre-change card on Airplane disable (which bypasses
-    //    the Wi-Fi owner check).
     let guest_agent_id = {
         let mut app = f.app.lock().await;
         let mut req =
@@ -1265,49 +1197,13 @@ async fn person_asked_owner_agent_disables_wifi_without_pre_card_while_guest_ext
             app.sessions_mut().reserve_prompt_id(),
             &f.request.attachment_id,
             guest_agent.id(),
-            "turn on airplane mode",
+            "turn off Wi-Fi",
             crate::session::PromptStatus::Queued,
         );
         app.prompt_owner_submit_prepared_prompt(&f.request.session_id, turn, false)
             .unwrap();
         guest_agent.id().to_string()
     };
-    let airplane_cmd = DeviceCommand::Airplane(AirplaneCommand::SetEnabled { enabled: true });
-    let guest_caller = caller_for(
-        &airplane_cmd,
-        KernelConnectionClass::KernelAgent,
-        Some(&guest_agent_id),
-        true,
-    );
-    let deny_guest = async {
-        let approve_card = wait_for_card(&f.state, &owner, "connectivity-approve-").await;
-        f.state
-            .resolve_terminal_runtime_interaction(
-                ACCESS_INTERACTION_SCOPE,
-                approve_card.id(),
-                "deny",
-                None,
-                Some(&owner),
-            )
-            .await
-            .unwrap();
-    };
-    let (guest_res, ()) = tokio::join!(
-        f.state.device_request_for_caller_arc(
-            Arc::clone(&phone.services),
-            &guest_caller,
-            true,
-            airplane_cmd,
-        ),
-        deny_guest
-    );
-    assert!(
-        guest_res.is_err(),
-        "guest-owned top-level agent must still hit approval card even when owner prompted it"
-    );
-    assert!(phone.world.0.lock().unwrap().wifi_enabled);
-
-    // 4) Autonomous turn (not started by the person) still gets the pre-change card.
     let auto_agent_id = {
         let mut app = f.app.lock().await;
         let mut req =
@@ -1327,34 +1223,82 @@ async fn person_asked_owner_agent_disables_wifi_without_pre_card_while_guest_ext
             .unwrap();
         auto_agent.id().to_string()
     };
-    let auto_caller = caller_for(
-        &cmd,
-        KernelConnectionClass::KernelAgent,
-        Some(&auto_agent_id),
-        true,
-    );
-    let deny_auto = async {
-        let approve_card = wait_for_card(&f.state, &owner, "connectivity-approve-").await;
-        f.state
-            .resolve_terminal_runtime_interaction(
-                ACCESS_INTERACTION_SCOPE,
-                approve_card.id(),
-                "deny",
-                None,
-                Some(&owner),
-            )
-            .await
-            .unwrap();
+
+    let assert_no_approval = || {
+        assert!(f
+            .state
+            .open_kernel_wide_inbox_interactions(&owner)
+            .into_iter()
+            .all(|(_, _, card)| !card.id().starts_with("connectivity-approve-")));
     };
-    let (auto_res, ()) = tokio::join!(
-        f.state
-            .device_request_for_caller_arc(Arc::clone(&phone.services), &auto_caller, true, cmd,),
-        deny_auto
-    );
-    assert!(
-        auto_res.is_err(),
-        "autonomous turn must still hit approval card"
-    );
-    assert!(phone.world.0.lock().unwrap().wifi_enabled);
+    // A guest cannot use the owner's prompt as authorization. An outside
+    // caller cannot borrow that authority by naming the owner's agent.
+    for (class, id, user) in [
+        (
+            KernelConnectionClass::KernelAgent,
+            &guest_agent_id,
+            "guest-user",
+        ),
+        (
+            KernelConnectionClass::ExternalAgent,
+            &agent_id,
+            "outside-user",
+        ),
+    ] {
+        let mut caller = caller_for(&cmd, class, Some(id), false);
+        caller.caller.user_id = Some(user.to_owned());
+        let refusal = tokio::time::timeout(
+            Duration::from_secs(3),
+            f.state.device_request_for_caller_arc(
+                Arc::clone(&phone.services),
+                &caller,
+                false,
+                cmd.clone(),
+            ),
+        )
+        .await
+        .expect("permission checks must not await a card")
+        .unwrap_err();
+        assert!(
+            matches!(&refusal, crate::error::DaemonError::MachineRequest {code, message}
+            if code == "device_permission_denied" && message == "Only the machine owner can manage Wi-Fi."),
+            "{refusal:?}"
+        );
+        assert_no_approval();
+        assert!(phone.world.0.lock().unwrap().wifi_enabled);
+        assert!(!phone.revert_file_exists());
+    }
+
+    // Both an explicit request and an autonomous turn are authorized
+    // when the agent acts for the owner. The kernel must restore the radio
+    // even if the caller disappears before receiving the result.
+    for id in [&agent_id, &auto_agent_id] {
+        let mut caller = caller_for(&cmd, KernelConnectionClass::KernelAgent, Some(id), false);
+        caller.caller.user_id = Some(owner.clone());
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        phone.world.0.lock().unwrap().wifi_caller = Some(receiver);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            f.state.device_request_for_caller_arc(
+                Arc::clone(&phone.services),
+                &caller,
+                false,
+                cmd.clone(),
+            ),
+        )
+        .await
+        .expect("the request must not await approval")
+        .unwrap();
+        let undelivered = reply
+            .send(result)
+            .expect_err("radio write must disconnect the caller");
+        assert!(matches!(undelivered, DeviceResult::Wifi { wifi } if !wifi.enabled));
+        assert_no_approval();
+        assert!(!phone.world.0.lock().unwrap().wifi_enabled);
+        wait_until(Duration::from_secs(3), || {
+            phone.world.0.lock().unwrap().wifi_enabled && !phone.revert_file_exists()
+        })
+        .await;
+    }
     f.state.shutdown_cleanup().await.unwrap();
 }
