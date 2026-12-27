@@ -17,7 +17,7 @@ import { BrowserMemory } from "./browser-memory.mjs";
 import { BrowserControllerStdioServer } from "./browser-controller.mjs";
 import path from "node:path";
 import { encodePng, decodePng, maskPng } from "./kernel-browser-pixels.mjs";
-import { BACKGROUND_FREEZE_MS, KernelBrowserHost, SHOWN_IDLE_MS, UNWATCHED_MEDIA_PAUSE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
+import { BACKGROUND_FREEZE_MS, KernelBrowserHost, PHONE_BACKGROUND_FREEZE_MS, PHONE_SHOWN_IDLE_MS, PHONE_UNWATCHED_MEDIA_PAUSE_MS, SHOWN_IDLE_MS, UNWATCHED_MEDIA_PAUSE_MS, navigationUrl, scheduleHostRequest } from "./kernel-browser-host.mjs";
 import { browserUserMessages } from './kernel-browser-error-label.mjs';
 import { candidates as macCandidates, launchEnvironment as macEnvironment } from "./kernel-browser-macos.mjs";
 import { launchEnvironment as linuxEnvironment } from "./kernel-browser-linux.mjs";
@@ -37,7 +37,7 @@ test('MP-08 / MP-11: Chromium temporary sockets use the held private directory t
   for (const pid of [0, 1, -1, NaN]) assert.throws(() => chromiumTemporaryEnvironment(environment, 5, pid));
 });
 
-function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownIdleMs, unwatchedMediaPauseMs, backgroundFreezeMs } = {}) {
+function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownIdleMs, unwatchedMediaPauseMs, backgroundFreezeMs, phoneShownIdleMs, phoneUnwatchedMediaPauseMs, phoneBackgroundFreezeMs } = {}) {
   fixture.popups = [];
   const pages = new Map();
   let next = 0;
@@ -87,7 +87,7 @@ function fixture(root, { realCdp = false, personIdleMs, backgroundIdleMs, shownI
     clearViewport: async target => connection.send('Emulation.clearDeviceMetricsOverride', {}, `session-${target}`),
     inputCapture: { hold: async()=>async()=>{}, run: async (_connection, _session, operation) => operation() },
   });
-  return { host: new KernelBrowserHost(root, { chromium, ...(personIdleMs ? { personIdleMs } : {}), ...(backgroundIdleMs ? { backgroundIdleMs } : {}), ...(shownIdleMs ? { shownIdleMs } : {}), ...(unwatchedMediaPauseMs ? { unwatchedMediaPauseMs } : {}), ...(backgroundFreezeMs ? { backgroundFreezeMs } : {}), browserFactory: realCdp
+  return { host: new KernelBrowserHost(root, { chromium, ...(personIdleMs ? { personIdleMs } : {}), ...(backgroundIdleMs ? { backgroundIdleMs } : {}), ...(shownIdleMs ? { shownIdleMs } : {}), ...(unwatchedMediaPauseMs ? { unwatchedMediaPauseMs } : {}), ...(backgroundFreezeMs ? { backgroundFreezeMs } : {}), ...(phoneShownIdleMs ? { phoneShownIdleMs } : {}), ...(phoneUnwatchedMediaPauseMs ? { phoneUnwatchedMediaPauseMs } : {}), ...(phoneBackgroundFreezeMs ? { phoneBackgroundFreezeMs } : {}), browserFactory: realCdp
     ? () => new BrowserCdpClient({ connectionFactory: async () => connection }) : browserFactory }), chromium, handlers, sent, pages, connection };
 }
 
@@ -3668,6 +3668,7 @@ for (const position of ['shown', 'background']) {
     const tab = host.tabs.get(opened.tab_id);
     const other = await host.request({ op: 'open', url: 'https://example.com/other' });
     host.activeTarget = position === 'shown' ? tab.target_id : host.tabs.get(other.tab_id).target_id;
+    host.noteMirrorViewer(tab.tab_id, true);
     host.mirror.streams.set('viewer', { tab_id: other.tab_id });
     const now = Date.now();
     host.noteAgentTabActivity(tab, now - 40_000);
@@ -3687,6 +3688,7 @@ for (const position of ['shown', 'background']) {
     const tab = host.tabs.get(opened.tab_id);
     const other = await host.request({ op: 'open', url: 'https://example.com/other' });
     host.activeTarget = position === 'shown' ? tab.target_id : host.tabs.get(other.tab_id).target_id;
+    host.noteMirrorViewer(tab.tab_id, true);
     const age = ms => {
       host.noteAgentTabActivity(tab, Date.now() - ms);
       host.usedAt = Date.now() - ms;
@@ -6089,8 +6091,9 @@ test("row 663: direct address-bar navigate on a crash-quarantined tab trims abou
   assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev", "Back after direct navigate from quarantine skips about:blank");
 }));
 
-test('Row 2285 v6: default SHOWN_IDLE_MS freezes an unwatched shown tab after 5s instead of 120s', () => {
-  assert.equal(SHOWN_IDLE_MS, 5_000);
+test('Row 2285 v6: default SHOWN_IDLE_MS stays at main 120s while phone kiosk uses 5s', () => {
+  assert.equal(SHOWN_IDLE_MS, 120_000);
+  assert.equal(PHONE_SHOWN_IDLE_MS, 5_000);
 });
 
 test("Row 502: mute updates tab muted state through tabGroups and refuses invalid or unavailable mute", () => using(async ({ host }) => {
@@ -6646,7 +6649,8 @@ test("row 1348: display_subscribe and ensureWatchedWindow convert transient tabG
 }));
 
 test("unwatched hidden video tab pauses media and freezes after grace, then wakes cleanly on viewer return", () => using(async ({ host, sent, connection }) => {
-  assert.equal(UNWATCHED_MEDIA_PAUSE_MS, 250);
+  assert.equal(UNWATCHED_MEDIA_PAUSE_MS, 5_000);
+  assert.equal(PHONE_UNWATCHED_MEDIA_PAUSE_MS, 250);
   const opened = await host.request({ op: "open", url: "https://video.example/watch" });
   const tabId = opened.tab_id;
   const targetId = host.tabs.get(tabId).target_id;
@@ -6775,7 +6779,8 @@ test("Computer desktop viewer protects visible browser video and delayed autopla
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
 
 test("Row 1484: non-active unwatched background tabs freeze after backgroundFreezeMs even without playing media or while another tab is watched, and wake cleanly on focus", () => using(async ({ host, sent, connection }) => {
-  assert.equal(BACKGROUND_FREEZE_MS, 5_000);
+  assert.equal(BACKGROUND_FREEZE_MS, 30_000);
+  assert.equal(PHONE_BACKGROUND_FREEZE_MS, 5_000);
   const bg = await host.request({ op: "open", url: "https://bg.example/feed" });
   const fg = await host.request({ op: "open", url: "https://fg.example/active" });
   const bgTarget = host.tabs.get(bg.tab_id).target_id;
@@ -10846,3 +10851,203 @@ test("row 2701: a state read that began before the commit does not bring the old
   assert.equal(host.tabs.get(opened.tab_id).document_id, "doc-two");
   assert.equal(host.tabs.get(opened.tab_id).url, "https://two.example.test/");
 }, { realCdp: true }));
+
+test("row 2285: computer other-tab, closed/narrow window, and agent-only tabs keep main idle/pause/freeze limits while phone-viewed tabs use short phone limits", () => using(async ({ host, connection }) => {
+  assert.equal(SHOWN_IDLE_MS, 120_000, "default SHOWN_IDLE_MS matches main (120s)");
+  assert.equal(UNWATCHED_MEDIA_PAUSE_MS, 5_000, "default UNWATCHED_MEDIA_PAUSE_MS matches main (5s)");
+  assert.equal(BACKGROUND_FREEZE_MS, 30_000, "default BACKGROUND_FREEZE_MS matches main (30s)");
+
+  const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
+  try {
+    const tabAgent = await host.request({ op: "open", url: "https://agent.example/" });
+    const tabCompBg = await host.request({ op: "open", url: "https://comp-bg.example/" });
+    const tabCompFg = await host.request({ op: "open", url: "https://comp-fg.example/" });
+    const tabPhoneBg = await host.request({ op: "open", url: "https://phone-bg.example/" });
+    const tabPhoneFg = await host.request({ op: "open", url: "https://phone-fg.example/" });
+    const fgTarget = host.tabs.get(tabCompFg.tab_id).target_id;
+    host.activeTarget = fgTarget;
+
+    // Mock Mirror2.next so we exercise real MirrorService.streams, noteMirrorViewer, noteHidden, drop, expire, and host timers.
+    const makeStream = (id, tabId, scope) => {
+      const s = host.mirror.v2.stream({ id, scope, audience: "viewer", tab_id: tabId, expires: Date.now() + 60_000, policy: null, releaseRender: async () => {}, initialDocument: null, density: 1 });
+      host.mirror.streams.set(id, s);
+      return s;
+    };
+    const sendMirrorNext = (stream, command) => {
+      // Run the exact viewer-kind + hidden/asked logic of Mirror2.next without needing real DOM snapshot capture.
+      if (command.flush || command.left !== true) {
+        const isPhone = typeof command.left === "boolean";
+        stream.phone = isPhone;
+        host.noteMirrorViewer?.(stream.tab_id, isPhone);
+      }
+      if (command.flush) host.mirror.v2.noteHidden(stream, { left: command.left === true });
+      else if (command.left !== true && stream.hiddenAt !== undefined) host.mirror.v2.noteAsked(stream);
+    };
+
+    const origSend = connection.send.bind(connection);
+    const frozenLog = [];
+    const pauseLog = [];
+    connection.send = async (method, params, session) => {
+      if (method === "Runtime.evaluate" && params?.expression?.includes("chariox.unwatchedPausedVideos")) {
+        pauseLog.push(session);
+        return { result: { value: { paused: 0, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 0, remembered: 0 } } };
+      }
+      if (method === "Page.setWebLifecycleState" && params?.state === "frozen") {
+        frozenLog.push(session);
+        return {};
+      }
+      return origSend(method, params, session);
+    };
+
+    // 1. Agent-only tab (no viewer ever): main's limits (120s / 5s / 30s), never frozen within phone grace.
+    assert.equal(host.shownIdleMsFor(tabAgent.tab_id), 120_000);
+    assert.equal(host.unwatchedMediaPauseMsFor(tabAgent.tab_id), 5_000);
+    assert.equal(host.backgroundFreezeMsFor(tabAgent.tab_id), 30_000);
+    host.noteTabUnwatched(tabAgent.tab_id);
+
+    const closeMirror = (stream) => host.request({ op: "mirror_close", subscription_id: stream.id, generation: host.generation, observed_by: stream.scope });
+
+    // 2. Computer views tabCompBg (left omitted), then switches to another tab (mirror_close).
+    const sCompBg = makeStream("sub-comp-bg", tabCompBg.tab_id, "viewer:desktop");
+    sendMirrorNext(sCompBg, { after_sequence: 0, wait_ms: 0 });
+    await closeMirror(sCompBg);
+    assert.equal(host.isTabLastViewedByPhone(tabCompBg.tab_id), false);
+    assert.equal(host.backgroundFreezeMsFor(tabCompBg.tab_id), 30_000);
+    assert.equal(host.unwatchedMediaPauseMsFor(tabCompBg.tab_id), 5_000);
+
+    // 3. Narrow computer window covered on active tab (closes stream immediately): main's 120s shownIdleMs.
+    const sCompFg = makeStream("sub-comp-fg", tabCompFg.tab_id, "viewer:desktop-narrow");
+    sendMirrorNext(sCompFg, { after_sequence: 0, wait_ms: 0 });
+    await closeMirror(sCompFg);
+    assert.equal(host.isTabLastViewedByPhone(tabCompFg.tab_id), false);
+    assert.equal(host.shownIdleMsFor(tabCompFg.tab_id), 120_000);
+
+    // 4. Phone views tabPhoneBg (left:false), then switches to another tab (mirror_close without left:true, as when suspended).
+    const sPhoneBg = makeStream("sub-phone-bg", tabPhoneBg.tab_id, "viewer:phone");
+    sendMirrorNext(sPhoneBg, { after_sequence: 0, wait_ms: 0, left: false });
+    await closeMirror(sPhoneBg);
+    assert.equal(host.isTabLastViewedByPhone(tabPhoneBg.tab_id), true);
+    assert.equal(host.unwatchedMediaPauseMsFor(tabPhoneBg.tab_id), 15);
+    assert.equal(host.backgroundFreezeMsFor(tabPhoneBg.tab_id), 30);
+
+    // Wait 120ms: phone background tab must pause + freeze; computer tabs and agent-only tab must stay completely untouched!
+    await new Promise(r => setTimeout(r, 120));
+    await host.freezeIdleShown();
+    assert.equal(host.frozenTargets.has(host.tabs.get(tabPhoneBg.tab_id).target_id), true, "phone other-tab freezes after short phone grace");
+    assert.equal(host.frozenTargets.has(host.tabs.get(tabCompBg.tab_id).target_id), false, "computer other-tab stays alive (30s main grace, not 5s)");
+    assert.equal(host.frozenTargets.has(host.tabs.get(tabCompFg.tab_id).target_id), false, "narrow/closed computer active tab stays alive (120s main grace, not 5s)");
+    assert.equal(host.frozenTargets.has(host.tabs.get(tabAgent.tab_id).target_id), false, "agent-only tab stays alive (30s/120s main grace)");
+    assert.equal(pauseLog.includes(`session-${host.tabs.get(tabCompBg.tab_id).target_id}`), false, "computer other-tab video not paused at 250ms");
+
+    // 5. Phone active tab: Home / lit lock (flush:true, left:true) freezes after short phoneShownIdleMs (30ms).
+    host.activeTarget = host.tabs.get(tabPhoneFg.tab_id).target_id;
+    const sPhoneFg = makeStream("sub-phone-fg", tabPhoneFg.tab_id, "viewer:phone");
+    sendMirrorNext(sPhoneFg, { after_sequence: 0, wait_ms: 0, left: false });
+    sendMirrorNext(sPhoneFg, { after_sequence: 1, wait_ms: 0, flush: true, left: true });
+    assert.equal(host.isTabWatched(tabPhoneFg.tab_id), false);
+    assert.equal(host.shownIdleMsFor(tabPhoneFg.tab_id), 30);
+    await new Promise(r => setTimeout(r, 120));
+    await host.freezeIdleShown();
+    assert.equal(host.frozenTargets.has(host.tabs.get(tabPhoneFg.tab_id).target_id), true, "phone Home/lit-lock freezes active tab after short phone grace");
+
+    // 6. Phone stream expires without goodbye (network drop): still freezes with phone limits!
+    await host.wakeTarget(host.tabs.get(tabPhoneFg.tab_id).target_id);
+    host.mirror.streams.delete(sPhoneFg.id);
+    const sPhoneDrop = makeStream("sub-phone-drop", tabPhoneFg.tab_id, "viewer:phone");
+    sendMirrorNext(sPhoneDrop, { after_sequence: 0, wait_ms: 0, left: false });
+    sPhoneDrop.expires = Date.now() - 1;
+    host.mirror.expire();
+    assert.equal(host.isTabLastViewedByPhone(tabPhoneFg.tab_id), true, "expired phone stream preserves phone limit");
+    assert.equal(host.tabUnwatchedAt.has(tabPhoneFg.tab_id), true, "expired phone stream starts unwatched clock");
+    await new Promise(r => setTimeout(r, 120));
+    await host.freezeIdleShown();
+    assert.equal(host.frozenTargets.has(host.tabs.get(tabPhoneFg.tab_id).target_id), true, "expired phone stream freezes after short phone grace");
+
+    // 7. Handoffs & simultaneous viewers:
+    // 7a. Computer after phone -> main limits; phone after computer -> phone limits.
+    const sCompAfter = makeStream("sub-comp-after", tabPhoneBg.tab_id, "viewer:desktop");
+    sendMirrorNext(sCompAfter, { after_sequence: 0, wait_ms: 0 });
+    await closeMirror(sCompAfter);
+    assert.equal(host.isTabLastViewedByPhone(tabPhoneBg.tab_id), false, "computer after phone restores main limits");
+
+    const sPhoneAfter = makeStream("sub-phone-after", tabPhoneBg.tab_id, "viewer:phone");
+    sendMirrorNext(sPhoneAfter, { after_sequence: 0, wait_ms: 0, left: false });
+    await closeMirror(sPhoneAfter);
+    assert.equal(host.isTabLastViewedByPhone(tabPhoneBg.tab_id), true, "phone after computer restores phone limits");
+
+    // 7b. Both at once: computer leaves first, phone leaves last -> phone limits!
+    const sBothPhone1 = makeStream("sub-both-p1", tabPhoneBg.tab_id, "viewer:phone");
+    sendMirrorNext(sBothPhone1, { after_sequence: 0, wait_ms: 0, left: false });
+    const sBothComp1 = makeStream("sub-both-c1", tabPhoneBg.tab_id, "viewer:desktop");
+    sendMirrorNext(sBothComp1, { after_sequence: 0, wait_ms: 0 });
+    await closeMirror(sBothComp1);
+    assert.equal(host.isTabWatched(tabPhoneBg.tab_id), true, "phone still watching after computer left");
+    await closeMirror(sBothPhone1);
+    assert.equal(host.isTabLastViewedByPhone(tabPhoneBg.tab_id), true, "last viewer leaving was phone -> phone limits");
+
+    // 7c. Both at once: phone leaves first, computer leaves last -> main limits!
+    const sBothComp2 = makeStream("sub-both-c2", tabPhoneBg.tab_id, "viewer:desktop");
+    sendMirrorNext(sBothComp2, { after_sequence: 0, wait_ms: 0 });
+    const sBothPhone2 = makeStream("sub-both-p2", tabPhoneBg.tab_id, "viewer:phone");
+    sendMirrorNext(sBothPhone2, { after_sequence: 0, wait_ms: 0, left: false });
+    await closeMirror(sBothPhone2);
+    assert.equal(host.isTabWatched(tabPhoneBg.tab_id), true, "computer still watching after phone left");
+    await closeMirror(sBothComp2);
+    assert.equal(host.isTabLastViewedByPhone(tabPhoneBg.tab_id), false, "last viewer leaving was computer -> main limits");
+  } finally {
+    if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
+  }
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 30, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 30 }));
+
+const lkUse = (fn) => using(async c => {
+  const { host } = c; const prev = process.env.CHARIOX_KERNEL_BROWSER_MIRROR; process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
+  try {
+    const a = await host.request({ op: "open", url: "https://a.example/" });
+    const b = await host.request({ op: "open", url: "https://b.example/" });
+    const make = (id, tab, scope) => { const s = host.mirror.v2.stream({ id, scope, audience: "viewer", tab_id: tab, expires: Date.now() + 60_000, policy: null, releaseRender: async () => {}, initialDocument: null, density: 1 }); host.mirror.streams.set(id, s); return s; };
+    // the real poll: its bookkeeping runs at once, the picture itself is not needed here
+    const poll = async (s, cmd) => { await Promise.race([host.mirror.v2.next(s, { subscription_id: s.id, generation: host.generation, wait_ms: 0, after_sequence: 0, ...cmd }, s.scope).catch(() => {}), new Promise(r => setTimeout(r, 30))]); };
+    const end = s => host.request({ op: "mirror_close", subscription_id: s.id, generation: host.generation, observed_by: s.scope });
+    await fn({ host, a: a.tab_id, b: b.tab_id, make, poll, end, front: id => { host.activeTarget = host.tabs.get(id).target_id; } });
+  } finally { if (prev === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR; else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prev; }
+});
+test("LK1 the real poll records who looks", () => lkUse(async t => {
+  const p = t.make("p", t.a, "viewer:phone"); await t.poll(p, { left: false }); assert.equal(p.phone, true); await t.end(p); assert.equal(t.host.isTabLastViewedByPhone(t.a), true);
+  const d = t.make("d", t.a, "viewer:pc"); await t.poll(d, {}); assert.equal(d.phone, false); await t.end(d); assert.equal(t.host.isTabLastViewedByPhone(t.a), false);
+}));
+test("LK2 a phone stream at rest that ends after a computer looked does not give the computer short limits", () => lkUse(async t => {
+  t.front(t.b);
+  const p = t.make("p", t.a, "viewer:phone"); await t.poll(p, { left: false }); await t.poll(p, { flush: true, left: true });
+  const d = t.make("d", t.a, "viewer:pc"); await t.poll(d, {}); await t.end(d);
+  assert.equal(t.host.unwatchedMediaPauseMsFor(t.a), 5000, "right after the computer");
+  p.expires = Date.now() - 1; t.host.mirror.expire();
+  assert.equal(t.host.unwatchedMediaPauseMsFor(t.a), 5000, "after the old phone stream ended");
+}));
+test("LK3 a covered computer stream that ends after the phone looked does not take the phone's limits", () => lkUse(async t => {
+  t.front(t.a);
+  const d = t.make("d", t.a, "viewer:pc"); await t.poll(d, {}); await t.poll(d, { flush: true });
+  const p = t.make("p", t.a, "viewer:phone"); await t.poll(p, { left: false }); await t.end(p);
+  await t.end(d);
+  assert.equal(t.host.isTabLastViewedByPhone(t.a), true);
+}));
+test("LK4 the host's own first question does not say who looks", () => lkUse(async t => {
+  const p = t.make("p", t.a, "viewer:phone"); await t.poll(p, { left: false }); await t.poll(p, { _early: true }); await t.end(p);
+  assert.equal(t.host.isTabLastViewedByPhone(t.a), true);
+}));
+test("LK5 dark phone, then the call or lock clears and the stream ends", () => lkUse(async t => {
+  t.front(t.a);
+  const p = t.make("p", t.a, "viewer:phone"); await t.poll(p, { left: false }); await t.poll(p, { flush: true, left: false });
+  assert.equal(t.host.isTabWatched(t.a), true, "dark stays watched"); await t.end(p);
+  assert.equal(t.host.isTabLastViewedByPhone(t.a), true);
+}));
+test("LK6 both look, computer covered first, phone closes without a word; and the other way round", () => lkUse(async t => {
+  t.front(t.b);
+  let d = t.make("d", t.a, "viewer:pc"), p = t.make("p", t.a, "viewer:phone");
+  await t.poll(p, { left: false }); await t.poll(d, {}); await t.poll(d, { flush: true }); await t.end(p);
+  assert.equal(t.host.isTabLastViewedByPhone(t.a), true, "phone last"); await t.end(d); assert.equal(t.host.isTabLastViewedByPhone(t.a), true, "phone still last");
+  d = t.make("d2", t.a, "viewer:pc"); p = t.make("p2", t.a, "viewer:phone");
+  await t.poll(d, {}); await t.poll(p, { left: false }); await t.poll(p, { flush: true, left: true }); await t.end(d);
+  assert.equal(t.host.isTabLastViewedByPhone(t.a), false, "computer last"); await t.end(p); assert.equal(t.host.isTabLastViewedByPhone(t.a), false, "computer still last");
+}));

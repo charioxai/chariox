@@ -1294,6 +1294,14 @@ export class Mirror2 {
       this.hurry(stream);
     }
     const resend = command.resend === true && command.after_sequence > 0;
+    // Row 2285: on protocol 1117+, phone kiosk viewers send left:false on visible polls and dark-screen flushes
+    // and left:true on Home/lit-lock flushes; computers omit left on visible polls and flushes. Non-flush warm
+    // polls carry left:true from both to keep hiddenAt, so only record viewer kind on flushes and non-warm polls.
+    if (!command._early && (command.flush || command.left !== true)) {
+      const isPhone = typeof command.left === 'boolean';
+      stream.phone = isPhone;
+      this.host.noteMirrorViewer?.(stream.tab_id, isPhone);
+    }
     // A page that is seen again may ask for a reset or a resend first, again and again while its Tab is slow to answer: that
     // ends the hide like an ordinary question. A page that is still hidden marks its question with `left`.
     if ((resend || command.after_sequence === 0) && !command._early && !command.flush && command.left !== true && stream.hiddenAt !== undefined) this.noteAsked(stream);
@@ -1384,7 +1392,7 @@ export class Mirror2 {
     if (left || !tab || tab.target_id !== this.host.activeTarget) {
       this.regions.retireStream(stream, 'stream_hidden');
     }
-    this.host.noteMirrorHidden?.(stream.tab_id);
+    this.host.noteMirrorHidden?.(stream.tab_id, stream);
   }
   noteAsked(stream) {
     stream.seen = true;

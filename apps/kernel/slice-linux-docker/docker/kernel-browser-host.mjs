@@ -136,12 +136,15 @@ export const BACKGROUND_IDLE_MS = 30_000;
 const AGENT_FREEZE_IDLE_MS = 120_000;
 // The shown Tab renders into the owned window at full rate whether or not anyone watches it. With no viewer stream
 // and no request for this long it is frozen (hidden: no frames, no page tasks) until the next request wakes it.
-export const SHOWN_IDLE_MS = 5_000;
-// Unwatched Tabs that are neither viewed by a person nor driven by an agent pause active <video> after this short handoff grace.
-export const UNWATCHED_MEDIA_PAUSE_MS = 250;
-// Row 1484 / 2285: non-active, unwatched, unprotected background Tabs freeze after this idle grace so hidden tabs
-// stop burning CPU/heat on the phone beyond Chrome's own 1 Hz background timer throttling.
-export const BACKGROUND_FREEZE_MS = 5_000;
+export const SHOWN_IDLE_MS = 120_000;
+// Unwatched Tabs that are neither viewed by a person nor driven by an agent pause active <video> after this grace.
+export const UNWATCHED_MEDIA_PAUSE_MS = 5_000;
+// Row 1484: non-active, unwatched, unprotected background Tabs freeze after this idle grace on computers / default.
+export const BACKGROUND_FREEZE_MS = 30_000;
+// Row 2285: short limits apply only to tabs whose last viewer was the phone's own kiosk screen.
+export const PHONE_SHOWN_IDLE_MS = 5_000;
+export const PHONE_UNWATCHED_MEDIA_PAUSE_MS = 250;
+export const PHONE_BACKGROUND_FREEZE_MS = 5_000;
 const SHOWN_IDLE_CHECK_MS = 5_000;
 const PAUSE_MEDIA_TIMEOUT_MS = 600;
 // Row 2701: how long an agent's Open waits, after Chrome's answer, to hear that the page is shown.
@@ -288,13 +291,15 @@ export function navigationUrl(raw) {
 }
 
 export class KernelBrowserHost {
-  constructor(root, { appStorageRoot, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, passwordCapture: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS, backgroundFreezeMs = BACKGROUND_FREEZE_MS } = {}) {
+  constructor(root, { appStorageRoot, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, passwordCapture: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS, backgroundFreezeMs = BACKGROUND_FREEZE_MS, phoneShownIdleMs = Math.min(shownIdleMs, PHONE_SHOWN_IDLE_MS), phoneUnwatchedMediaPauseMs = Math.min(unwatchedMediaPauseMs, PHONE_UNWATCHED_MEDIA_PAUSE_MS), phoneBackgroundFreezeMs = Math.min(backgroundFreezeMs, PHONE_BACKGROUND_FREEZE_MS) } = {}) {
     this.root = root;
     this.personIdleMs = personIdleMs; this.backgroundIdleMs = backgroundIdleMs;
     this.shownIdleMs = shownIdleMs; this.unwatchedMediaPauseMs = unwatchedMediaPauseMs;
     this.backgroundFreezeMs = backgroundFreezeMs;
+    this.phoneShownIdleMs = phoneShownIdleMs; this.phoneUnwatchedMediaPauseMs = phoneUnwatchedMediaPauseMs;
+    this.phoneBackgroundFreezeMs = phoneBackgroundFreezeMs;
     this.usedAt = Date.now(); this.running = 0; this.tabRunning = new Map(); this.frozen = null; this.freezing = null; this.freezingShown = null; this.freezingByTarget = new Map();
-    this.agentActivity = new Map(); this.tabUnwatchedAt = new Map();
+    this.agentActivity = new Map(); this.tabUnwatchedAt = new Map(); this.tabLastViewerPhone = new Map();
     this.commitsToRead = new Set(); this.frozenTargets = new Map(); this.freezingTargets = new Set(); this.mediaPausedTargets = new Set(); this.pausedMedia = new Map(); this.mediaCheckedTargets = new Set(); this.audioPlayingTargets = new Set();
     this.activeUploads = new Set();
     this.unwatchedTimer = null; this.unwatchedTimerAt = Infinity;
@@ -2773,10 +2778,34 @@ export class KernelBrowserHost {
       void this.closeRegionScreencasts(tabId).catch(() => {});
     }
   }
-  noteMirrorHidden(tabId) {
+  noteMirrorViewer(tabId, isPhone) {
+    if (!tabId) return;
+    this.tabLastViewerPhone.set(tabId, Boolean(isPhone));
+  }
+  noteMirrorDropped(stream) {
+    if (!stream?.tab_id) return;
+    if (!this.isTabWatched(stream.tab_id)) {
+      if (stream.hiddenAt === undefined && typeof stream.phone === 'boolean') this.tabLastViewerPhone.set(stream.tab_id, stream.phone);
+      this.noteTabUnwatched(stream.tab_id);
+    }
+  }
+  isTabLastViewedByPhone(tabId) {
+    return Boolean(tabId && this.tabLastViewerPhone.get(tabId) === true);
+  }
+  unwatchedMediaPauseMsFor(tabId) {
+    return this.isTabLastViewedByPhone(tabId) ? this.phoneUnwatchedMediaPauseMs : this.unwatchedMediaPauseMs;
+  }
+  shownIdleMsFor(tabId) {
+    return this.isTabLastViewedByPhone(tabId) ? this.phoneShownIdleMs : this.shownIdleMs;
+  }
+  backgroundFreezeMsFor(tabId) {
+    return this.isTabLastViewedByPhone(tabId) ? this.phoneBackgroundFreezeMs : this.backgroundFreezeMs;
+  }
+  noteMirrorHidden(tabId, stream) {
     if (!tabId) return;
     const tab = this.tabs.get(tabId);
     if (!tab || this.isTabWatched(tabId)) return;
+    if (typeof stream?.phone === 'boolean') this.tabLastViewerPhone.set(tabId, stream.phone);
     void this.mirror.releaseHiddenRender?.(tabId);
     this.stopUnwatchedCapture(tabId);
     this.releaseViewerBackgroundHold(tabId);
@@ -2908,9 +2937,9 @@ export class KernelBrowserHost {
           continue;
         }
         if (!this.mediaCheckedTargets.has(tab.target_id) && !this.mediaPausedTargets.has(tab.target_id)) {
-          nextAt = Math.min(nextAt, unwatchedSince + this.unwatchedMediaPauseMs);
+          nextAt = Math.min(nextAt, unwatchedSince + this.unwatchedMediaPauseMsFor(tabId));
         } else if (!this.isTabPlayingBackgroundAudio(tab)) {
-          const freezeGrace = tab.target_id === this.activeTarget ? this.shownIdleMs : this.backgroundFreezeMs;
+          const freezeGrace = tab.target_id === this.activeTarget ? this.shownIdleMsFor(tabId) : this.backgroundFreezeMsFor(tabId);
           const baseAt = tab.target_id === this.activeTarget ? Math.max(this.usedAt, unwatchedSince) : unwatchedSince;
           nextAt = Math.min(nextAt, Math.max(baseAt + freezeGrace, this.agentFreezeDeadline(tabId)));
         }
@@ -3086,6 +3115,7 @@ export class KernelBrowserHost {
     const liveTabIds = new Set(this.tabs.keys());
     const liveTargets = new Set([...this.tabs.values()].map(tab => tab.target_id));
     for (const id of this.tabUnwatchedAt.keys()) if (!liveTabIds.has(id)) this.tabUnwatchedAt.delete(id);
+    for (const id of this.tabLastViewerPhone.keys()) if (!liveTabIds.has(id)) this.tabLastViewerPhone.delete(id);
     for (const id of this.agentActivity.keys()) if (!liveTabIds.has(id)) this.agentActivity.delete(id);
     for (const targetId of this.mediaPausedTargets) if (!liveTargets.has(targetId)) this.mediaPausedTargets.delete(targetId);
     for (const targetId of this.pausedMedia.keys()) if (!liveTargets.has(targetId)) this.pausedMedia.delete(targetId);
@@ -3115,7 +3145,7 @@ export class KernelBrowserHost {
         this.tabUnwatchedAt.set(tab.tab_id, now);
         continue;
       }
-      if (now - unwatchedSince < this.unwatchedMediaPauseMs || this.mediaPausedTargets.has(tab.target_id) || this.frozenTargets.has(tab.target_id)) continue;
+      if (now - unwatchedSince < this.unwatchedMediaPauseMsFor(tab.tab_id) || this.mediaPausedTargets.has(tab.target_id) || this.frozenTargets.has(tab.target_id)) continue;
       try {
         await this.withTargetFreeze(tab.target_id, async () => {
           const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
@@ -3190,7 +3220,7 @@ export class KernelBrowserHost {
         this.tabUnwatchedAt.set(tab.tab_id, now);
         continue;
       }
-      if (now - unwatchedSince < this.backgroundFreezeMs) continue;
+      if (now - unwatchedSince < this.backgroundFreezeMsFor(tab.tab_id)) continue;
       if (now < this.agentFreezeDeadline(tab.tab_id)) continue;
       try {
         await this.withTargetFreeze(tab.target_id, async () => {
@@ -3249,7 +3279,7 @@ export class KernelBrowserHost {
       const idleSince = activeTab && activeTab === activeTabBefore && activeUnwatchedBefore !== undefined
         ? Math.max(this.usedAt, activeUnwatchedBefore)
         : this.usedAt;
-      if (this.frozenTargets.has(target) || this.running || !this.browser || !target || this.watched() || Date.now() - idleSince < this.shownIdleMs) return;
+      if (this.frozenTargets.has(target) || this.running || !this.browser || !target || this.watched() || Date.now() - idleSince < this.shownIdleMsFor(activeTab?.tab_id)) return;
       if (activeTab && Date.now() < this.agentFreezeDeadline(activeTab.tab_id)) return;
       if (activeTab && this.isTabTransferring(activeTab)) {
         const now = Date.now();

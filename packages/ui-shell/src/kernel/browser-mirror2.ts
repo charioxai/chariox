@@ -27,6 +27,7 @@ import { Mirror2Wheel } from './browser-mirror2-wheel.js'
 import { WheelScrollAccumulator } from '../screenshot/wheel-scroll.js'
 import { Mirror2Navigation, documentModeOf, pressesMirrorLink, writeDocumentMode, type Mirror2HistorySave } from './browser-mirror2-navigation.js'
 import { anchorShift, scrollAnchors, type ScrollAnchor } from './scroll-anchor.js'
+import { kioskWindow } from '../terminal-os/kiosk-links.js'
 import { browserChildSpliceProtocolVersion, browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
 import { notePageFrame, notePageSite, pageOfFrame, samePageUrl, staysOnSite } from './mirror-input-page.js'
 import { Mirror2InputStale, aimOf, reaim, staleMirrorInput, type Aim } from './browser-mirror2-reaim.js'
@@ -4585,6 +4586,9 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   // Row 486: a hidden (warm) view keeps one long poll instead of a window: the kernel admits 64 pending controller replies
   // for every viewer together, and a dozen warm Tabs with eight credits each crossed it during fast switching.
   const supportsLeft = transport.protocolVersion >= 1117
+  const pageView = container.ownerDocument?.defaultView
+  const onPhoneScreen = () => Boolean(pageView && kioskWindow(pageView, pageView.location?.href ?? ''))
+  onPhoneScreen()
   const cap = (): number => Math.max(1, Math.min(credits, liveCredits?.() ?? credits))
   const window = (): number => Math.min(cap(), Math.max(Math.min(CREDIT_FLOOR, cap()), Math.floor(CREDIT_BYTES / Math.max(typical, 1))))
   let answeredSheets = '', answeredFonts = '' // the retained-sheet and retained-font lists the kernel last answered a credit for
@@ -4755,8 +4759,11 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     const includes = resend ? 0 : renderer.rootScrollIncluded
     // A visible idle page also has just one poll. Mark the hidden poll explicitly
     // so the host can wake a visible page without waiting for overlapping requests.
+    // On the phone's own screen (kiosk=1), visible polls send left:false so the host remembers
+    // this tab was viewed on the phone even if the stream later closes without rest({ left: true }).
     const warm = !flush && supportsLeft && liveCredits?.() === 1
-    request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}), ...(flush ? { flush: true } : {}), ...(warm ? { left: true } : {}), ...(materialize ? { materialize: true } : {}) })
+    const phoneVisible = !flush && !warm && supportsLeft && onPhoneScreen()
+    request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}), ...(flush ? { flush: true } : {}), ...(warm ? { left: true } : phoneVisible ? { left: false } : {}), ...(materialize ? { materialize: true } : {}) })
       .then(async (packet: Mirror2WirePacket) => {
         if (closed) return
         answered = true
@@ -4845,7 +4852,8 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     async synchronize(options?: { left?: boolean }): Promise<Mirror2Packet> {
       if (closed) throw Error('mirror closed')
       const includes = renderer.rootScrollIncluded
-      const asked = request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true,...(supportsLeft && options?.left ? {left:true} : {})})
+      const leftArg = supportsLeft ? (options?.left ? { left: true } : onPhoneScreen() ? { left: false } : {}) : {}
+      const asked = request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true,...leftArg})
       askOn()
       const wire = await asked as Mirror2WirePacket
       if (!wire || wire.wire !== 2 || !Number.isSafeInteger(wire.sequence) || wire.sequence <= 0) throw Error('foreign mirror packet')

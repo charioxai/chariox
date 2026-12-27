@@ -180,3 +180,57 @@ test('a hidden copy marks its resend as hidden, a copy seen again does not', asy
   assert.equal(seen?.resend, true)
   assert.equal(seen?.left, undefined)
 })
+
+test('row 2285: phone kiosk sends left:false on visible polls and dark-screen rest, left:true on Home/lit-lock; computer omits left', async () => {
+  const storage = new Map<string, string>()
+  const kioskContainer = {
+    ownerDocument: {
+      defaultView: {
+        location: { href: 'http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1' },
+        sessionStorage: {
+          getItem: (k: string) => storage.get(k) ?? null,
+          setItem: (k: string, v: string) => { storage.set(k, String(v)) },
+        },
+      },
+    },
+  } as unknown as HTMLElement
+  const asked: Command[] = []
+  let shown = true
+  const transport = {
+    protocolVersion: LOCAL_DAEMON_PROTOCOL_VERSION,
+    request: async (request: unknown) => {
+      const command = (request as { KernelBrowser: { command: Command } }).KernelBrowser.command
+      if (command.op !== 'mirror_next') return { KernelBrowser: { result: command.op === 'mirror_subscribe' ? { subscription_id: 's' } : {} } }
+      asked.push(command)
+      if (asked.length === 1) return { KernelBrowser: { result: packet(1, true) } }
+      if (command.flush) return { KernelBrowser: { result: { wire: 2, sequence: command.after_sequence } } }
+      return new Promise(() => {})
+    },
+  }
+  const renderer = () => ({ frame: { dataset: {} } as unknown as HTMLIFrameElement, ready: async () => {}, close: () => {}, apply: async () => {} })
+  const mirror = await attachBrowserMirror2(transport as never, kioskContainer, { tab_id: 't', generation: 1, device_scale_factor: 2 } as never, { failure: () => {}, diagnostic: () => {} } as never,
+    { waitMs: 200, renderer: renderer as never, liveCredits: () => shown ? Number.POSITIVE_INFINITY : 1 })
+  try {
+    await pause(20)
+    const visiblePolls = asked.filter(c => !c.flush)
+    assert.ok(visiblePolls.length > 0, 'phone kiosk sent visible mirror_next polls')
+    assert.ok(visiblePolls.every(c => c.left === false), 'phone kiosk visible polls send left:false')
+
+    shown = false
+    mirror.rest()
+    await pause(20)
+    const darkFlush = asked.filter(c => c.flush).at(-1)!
+    assert.equal(darkFlush.left, false, 'phone kiosk dark-screen rest() sends left:false')
+
+    shown = true
+    mirror.wake()
+    await pause(20)
+    shown = false
+    mirror.rest({ left: true })
+    await pause(20)
+    const homeFlush = asked.filter(c => c.flush).at(-1)!
+    assert.equal(homeFlush.left, true, 'phone kiosk Home/lit-lock rest({ left: true }) sends left:true')
+  } finally {
+    await mirror.close()
+  }
+})
