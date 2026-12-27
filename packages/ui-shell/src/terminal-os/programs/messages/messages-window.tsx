@@ -4,6 +4,7 @@
 // picker of the person's contacts, unread badges, inline "Sent by <Agent>"
 // attribution, failed-send inline retry, and incoming-SMS rules.
 import { OpenArea } from "../../../design-system/OpenArea.js"
+import { SteadyLabel } from "../../../design-system/SteadyLabel.js"
 import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import {
@@ -88,6 +89,8 @@ export const MessagesWindow = memo(function MessagesWindow(props: MessagesWindow
   useHeadStyle("messages-program", messagesProgramStyles)
   return <KernelMessagesWindow key={props.client?.kernelId ?? props.initial} {...props} />
 })
+
+const composeSendLabels = ["Send", "Sending…"] as const
 
 const KernelMessagesWindow = memo(function KernelMessagesWindow({
   navigator,
@@ -633,7 +636,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                     disabled={!client || sending || !composeTo.trim() || (!displayedComposeBody.trim() && dictation.phase === "idle")}
                     onClick={() => { void handleSendCompose() }}
                   >
-                    {sending ? "Sending…" : "Send"}
+                    <SteadyLabel label={sending ? "Sending…" : "Send"} states={composeSendLabels} />
                   </button>
                 </div>
               </div>

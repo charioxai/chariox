@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useContext, useEffect, useId, useRef, useState, type FormEvent } from "react"
+import { SteadyLabel } from "../../design-system/SteadyLabel.js"
 import { dateAndClockTime, type OutlineKernel, type VaultEntriesModel, type VaultEntry, type VaultActivity } from "@chariox/terminal-domain"
 import { DataTable, type DataTableColumn } from "../data-table.js"
 import { DetailOpen, type VaultEntryAction } from "./vault-secret-table.js"
@@ -15,6 +16,8 @@ const activityColumns: readonly DataTableColumn<VaultActivity>[] = [
   { key: "at", label: "Time", width: "38%", numeric: true, sort: { value: event => event.at, defaultDirection: "descending" } },
   { key: "event", label: "Event", width: "62%", sort: { value: event => event.event } },
 ]
+
+const copyLabels = ["Copy", "Copied"] as const
 
 export const VaultEntryDetail = memo(function VaultEntryDetail({ entry, model, kernel, busy, connected = true, onLocked, initialAction = "details" }: { readonly onLocked: () => void; readonly entry: VaultEntry; readonly model: VaultEntriesModel; readonly kernel: OutlineKernel; readonly busy: boolean; readonly connected?: boolean; readonly initialAction?: VaultEntryAction }) {
   const [editing, setEditing] = useState(initialAction === "replace"), [deleting, setDeleting] = useState(initialAction === "delete")
@@ -74,7 +77,7 @@ export const VaultEntryDetail = memo(function VaultEntryDetail({ entry, model, k
       <label htmlFor={fieldId}>Saved value</label>
       <div className="vault-value-field">{editing ? <SecretKeyInput inputRef={field} id={fieldId} ariaLabel="Replacement value" autoComplete="new-password" required autoFocus disabled={busy || !connected} stripLineBreaks={entry.kind === "API key"} dataAttributes={{ "data-vault-replacement": "" }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); cancelReplace() } }} /> : <input ref={reveal.field} id={fieldId} className="ui-input" data-vault-saved-value type={reveal.visible ? "text" : "password"} aria-label="Saved value" readOnly autoComplete="off" placeholder="••••••••••••••••" />}</div>
       <button type="button" className="window-action vault-reveal" data-vault-reveal aria-label={reveal.visible ? "Hide saved value" : "Show saved value"} aria-pressed={reveal.visible} data-tooltip={reveal.visible ? "Hide" : "Show"} disabled={busy || !connected || editing} onClick={reveal.toggle}><Icon name={reveal.visible ? "eye" : "eye-closed"} /></button>
-      <button type="button" className="button-inverted" data-vault-copy aria-label="Copy saved value" disabled={busy || !connected || editing} onClick={reveal.copy}>{reveal.copied ? "Copied" : "Copy"}</button>
+      <button type="button" className="button-inverted" data-vault-copy aria-label="Copy saved value" disabled={busy || !connected || editing} onClick={reveal.copy}><SteadyLabel label={reveal.copied ? "Copied" : "Copy"} states={copyLabels} /></button>
       <button type="button" className="button-inverted" data-vault-activity disabled={busy || !connected || editing} onClick={() => setShowingActivity(true)}>Activity</button>
       {editing ? <><button type="submit" className="button-inverted" disabled={busy || !connected}>Save</button><button type="button" className="button-secondary" data-vault-replace-cancel disabled={busy} onClick={cancelReplace}>Cancel</button></> : <button type="button" className="button-inverted" data-vault-replace disabled={busy || !connected} onClick={() => { reveal.release(); setEditing(true); setNotice(null) }}>Replace</button>}
     <button type="button" className="button-danger" data-vault-delete disabled={busy || !connected} onClick={() => { reveal.release(); setDeleting(true); setNotice(null) }}>Delete</button>

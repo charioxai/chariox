@@ -4,6 +4,7 @@
 // one-tap Paste from clipboard, Show/Hide toggle (masked by default), and one-tap Clear
 // without resizing its container.
 import { memo, useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type Ref, type RefObject } from "react"
+import { SteadyLabel } from "../design-system/SteadyLabel.js"
 import { Icon } from "./icon.js"
 import { setFieldValueSync } from "./phone-keyboard/field-bridge.js"
 
@@ -30,6 +31,8 @@ function assignRef<T>(ref: Ref<T> | undefined, value: T | null): void {
   if (typeof ref === "function") ref(value)
   else (ref as { current: T | null }).current = value
 }
+
+const pasteLabels = ["Paste", "Pasted", "Empty", "Blocked"] as const
 
 export const SecretKeyInput = memo(function SecretKeyInput({
   inputRef,
@@ -181,7 +184,7 @@ export const SecretKeyInput = memo(function SecretKeyInput({
         onClick={() => { void handlePaste() }}
       >
         <Icon name={pasteState === "pasted" ? "check" : "paste"} />
-        <span>{pasteLabel}</span>
+        <SteadyLabel label={pasteLabel} states={pasteLabels} />
       </button>
     </span>
   )

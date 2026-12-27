@@ -4,6 +4,7 @@
 // Always calls the existing UninstallApp kernel request via terminal-domain with expected_generation and optional delete_data.
 import { Checkbox } from "../design-system/Checkbox.js"
 import { ActionButton } from "../design-system/ActionButton.js"
+import { SteadyLabel } from "../design-system/SteadyLabel.js"
 import { memo, useState } from "react"
 import { uninstallInstalledApp, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
@@ -26,6 +27,8 @@ export interface UninstallAppTarget {
 }
 
 export type WatchReinstall = (dismiss: () => void) => () => void
+
+const uninstallLabels = ["Uninstall", "Uninstalling…"] as const
 
 const UninstallAppConfirm = memo(function UninstallAppConfirm({ navigator, target, host, onClose, onUninstalled }: {
   readonly navigator: Navigator
@@ -81,7 +84,7 @@ const UninstallAppConfirm = memo(function UninstallAppConfirm({ navigator, targe
         {error ? <p className="uninstall-app-error" role="alert">{error}</p> : null}
         <div className="dialog-actions">
           <ActionButton kind="secondary" data-autofocus data-action="cancel-uninstall-app" disabled={busy} onClick={onClose}>Cancel</ActionButton>
-          <ActionButton kind="danger" data-solid="true" data-action="confirm-uninstall-app" disabled={busy} onClick={() => void confirm()}>{busy ? "Uninstalling…" : "Uninstall"}</ActionButton>
+          <ActionButton kind="danger" data-solid="true" data-action="confirm-uninstall-app" disabled={busy} onClick={() => void confirm()}><SteadyLabel label={busy ? "Uninstalling…" : "Uninstall"} states={uninstallLabels} /></ActionButton>
         </div>
       </div>
     </Overlay>

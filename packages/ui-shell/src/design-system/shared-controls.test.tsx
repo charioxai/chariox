@@ -11,6 +11,7 @@ import { NavRowButton } from "./NavRowButton.js"
 import { OpenArea } from "./OpenArea.js"
 import { SelectField } from "./SelectField.js"
 import { Slider } from "./Slider.js"
+import { SteadyLabel } from "./SteadyLabel.js"
 import { Switch } from "./Switch.js"
 import { TextAreaField } from "./TextAreaField.js"
 import { TextField } from "./TextField.js"
@@ -44,4 +45,10 @@ test("a box, a switch and a level say what they are", () => {
 
 test("a control takes a ref, so the keyboard can be put on it", () => {
   for (const Control of [ActionButton, MenuChoice, NavRowButton, OpenArea, ToolbarButton, TextField]) assert.equal((Control as { $$typeof?: symbol }).$$typeof, Symbol.for("react.forward_ref"))
+})
+
+test("row 1600: SteadyLabel reserves widest state via CSS data-width-of without changing textContent", () => {
+  assert.equal((SteadyLabel as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
+  const html = drawn(<ActionButton kind="inverted"><SteadyLabel label="Save" states={["Save", "Saving…"]} /></ActionButton>)
+  assert.equal(html, '<button type="button" class="button-inverted"><span class="steady-label"><span class="steady-label-text">Save</span><span class="steady-label-sizer" data-width-of="Save" aria-hidden="true"></span><span class="steady-label-sizer" data-width-of="Saving…" aria-hidden="true"></span></span></button>')
 })

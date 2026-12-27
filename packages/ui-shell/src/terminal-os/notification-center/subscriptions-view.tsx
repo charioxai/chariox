@@ -3,6 +3,7 @@
 // The Notification center's Subscriptions tab (OSS docs/NOTIFICATION_CENTER_PLAN.md section 6): one row per subscription of the person's
 // machines, and the inspector that says why it exists, what it picked and what each recent event did.
 import { useEffect, useMemo, useRef, useState, memo } from "react"
+import { SteadyLabel } from "../../design-system/SteadyLabel.js"
 import { type Navigator, type NotificationSubscriptionHealth, type NotificationSubscriptionMode, type NotificationSubscriptionRow, type NotificationTraceLine, type NotificationTraceTurn, type OutlineKernel } from "@chariox/terminal-domain"
 
 import { ActionControl } from "../action-control.js"
@@ -203,6 +204,8 @@ export const SubscriptionsView = memo(function SubscriptionsView({ navigator, en
   </div>
 })
 
+const pauseResumeLabels = ["Pause", "Resume"] as const
+
 const Inspector = memo(function Inspector({ entry, words, now, tested, trace, close, test, pause, setMode, openTurn }: {
   readonly entry: SubscriptionEntry; readonly words: ReturnType<typeof rowWords>; readonly now: number; readonly tested: string | null; readonly trace: readonly NotificationTraceLine[]
   readonly close: () => void; readonly test: (() => void) | null; readonly pause: (() => void) | null; readonly setMode: ((mode: NotificationSubscriptionMode) => void) | null; readonly openTurn: (entry: SubscriptionEntry, turn: NotificationTraceTurn) => void
@@ -225,7 +228,7 @@ const Inspector = memo(function Inspector({ entry, words, now, tested, trace, cl
             {line.outcome === "delivered" && line.turn ? <ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="open-turn" onClick={() => openTurn(entry, line.turn!)}>Open turn</button></ActionControl> : null}</li>)}
         </ol>
       </section> : null}
-      {row && test && pause ? <div className="workflow-settings-actions"><ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="test" onClick={test}>Test</button></ActionControl><ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="pause" onClick={pause}>{row.paused ? "Resume" : "Pause"}</button></ActionControl></div> : null}
+      {row && test && pause ? <div className="workflow-settings-actions"><ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="test" onClick={test}>Test</button></ActionControl><ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="pause" onClick={pause}><SteadyLabel label={row.paused ? "Resume" : "Pause"} states={pauseResumeLabels} /></button></ActionControl></div> : null}
     </div></div>
   </ServiceInspector>
 })

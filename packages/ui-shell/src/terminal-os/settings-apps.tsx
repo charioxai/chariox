@@ -3,6 +3,7 @@
 // Settings > Apps: installed Chariox Apps (including background/headless Apps with their state and Uninstall)
 // and the selected machine's browser restart & signed-in sites controls in one uniform row layout.
 import { memo, useEffect, useRef, useState } from "react"
+import { SteadyLabel } from "../design-system/SteadyLabel.js"
 import { appDisplayName, isSystemAppId, kernelSupportsBrowserH264, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelBrowserH264, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
 import { appInstallationsResource, builtinAppsMissingResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
@@ -182,6 +183,8 @@ const BrowserVideoSetting = memo(function BrowserVideoSetting({ kernel, service 
   )
 })
 
+const signOutSiteLabels = ["Sign out", "Signing out…"] as const
+
 export const AppsSettings = memo(function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp }: {
   readonly kernels: readonly OutlineKernel[]
   readonly host: RoomBrowserHost | undefined
@@ -244,7 +247,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                         return (
                           <div key={entry.site} className="status-row settings-kernel settings-kernel-management-row" data-signed-in-site={entry.site}>
                             <span className="settings-kernel-name">{entry.site}</span>
-                            <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="sign-out-site" disabled={busy} aria-label={`Sign out of ${entry.site}`} onClick={() => { void signOut(kernel.id, entry.site) }}>{busy ? "Signing out…" : "Sign out"}</button></ActionControl>
+                            <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="sign-out-site" disabled={busy} aria-label={`Sign out of ${entry.site}`} onClick={() => { void signOut(kernel.id, entry.site) }}><SteadyLabel label={busy ? "Signing out…" : "Sign out"} states={signOutSiteLabels} /></button></ActionControl>
                           </div>
                         )
                       })}

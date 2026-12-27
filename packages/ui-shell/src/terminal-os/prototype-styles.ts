@@ -78,6 +78,10 @@ export const prototypeStyles = `
 .terminal-os .system-window-reference span { min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .steady-title::before { content: attr(data-width-of); display: block; height: 0; overflow: hidden; visibility: hidden; }
 .terminal-os .steady-title > span { display: block; width: 0; min-width: 100%; text-align: start; }
+.terminal-os .steady-label { display: inline-grid; align-items: center; justify-items: center; }
+.terminal-os .steady-label > * { grid-area: 1 / 1; }
+.terminal-os .steady-label-text { white-space: nowrap; }
+.terminal-os .steady-label-sizer::before { content: attr(data-width-of); display: block; height: 0; overflow: hidden; visibility: hidden; white-space: nowrap; }
 .terminal-os .provider-icon { display: inline-block; width: var(--size-16); height: var(--size-16); flex: 0 0 auto; fill: currentColor; }
 .terminal-os .provider-menu { position: absolute; top: calc(100% + var(--tooltip-offset)); right: 0; z-index: 140; width: calc(var(--px) * 224); overflow: hidden; border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: calc(var(--density-radius) + calc(var(--px) * 2)); background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow) !important; }
 .terminal-os .tree, .terminal-os .tree ul { margin: 0; padding: 0; list-style: none; }

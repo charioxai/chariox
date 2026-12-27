@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useState } from "react"
+import { SteadyLabel } from "../../design-system/SteadyLabel.js"
 import { ActionControl } from "../action-control.js"
 import { reportUiError } from "../ui-error.js"
 import { disableWorkflowPublicationRequest, publicationOpenUrl, publicationRuntimeError, publicationStatus } from "@chariox/terminal-domain"
@@ -14,6 +15,8 @@ type Props = { readonly publication: RuntimeWorkflowPublicationSummary; readonly
 export const PublicationCard = memo(function PublicationCard({ publication, roomId, controller, run }: Props) {
   return <article className="workflow-live-card" data-publication={publication.id}><header><span><strong>{publication.alias || publication.id}</strong><small>{publication.route || publication.kind}</small></span></header><PublicationControls publication={publication} roomId={roomId} controller={controller} run={run} /></article>
 })
+
+const startStopLabels = ["Start", "Stop"] as const
 
 const PublicationControls = memo(function PublicationControls({ publication, roomId, controller, run }: Props) {
   const [controlling, setControlling] = useState(false)
@@ -30,7 +33,7 @@ const PublicationControls = memo(function PublicationControls({ publication, roo
   return <div className="workflow-trigger-row" data-publication-controls={publication.id}>
     <span><strong>{status.label}</strong><small>{address ?? (disabled ? "Disabled" : appEvents ? "Delivers App events" : "No address yet. Start the trigger to get one.")}</small></span>
     <span>
-      {disabled || appEvents ? null : <ActionControl action="workflow.publication"><button type="button" className={running ? "button-secondary button-compact" : "button-inverted button-compact"} disabled={controlling} onClick={() => control(running ? "stop" : "start")}>{running ? "Stop" : "Start"}</button></ActionControl>}
+      {disabled || appEvents ? null : <ActionControl action="workflow.publication"><button type="button" className={running ? "button-secondary button-compact" : "button-inverted button-compact"} disabled={controlling} onClick={() => control(running ? "stop" : "start")}><SteadyLabel label={running ? "Stop" : "Start"} states={startStopLabels} /></button></ActionControl>}
       {disabled ? null : <ActionControl action="workflow.publication"><button type="button" className="button-secondary button-compact" onClick={() => run(() => controller.request(disableWorkflowPublicationRequest(roomId, publication.id)))}>Disable</button></ActionControl>}
     </span>
   </div>

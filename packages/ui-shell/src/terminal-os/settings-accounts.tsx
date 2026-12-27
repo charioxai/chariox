@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { SteadyLabel } from "../design-system/SteadyLabel.js"
 import { ShellLink } from "./shell-link.js"
 import { useCompact } from "./use-compact.js"
 // Settings → Accounts: a kernel's provider accounts grouped by provider, with each one's sign-in state and Default.
@@ -82,6 +83,8 @@ const methodFor = (kernel: OutlineKernel, method: string | null) => kernelSuppor
 const providersFor = (_kernel: OutlineKernel) => providerAccountProviders()
 
 ensureSettingsAccountsStyles()
+
+const addAccountLabels = ["Add & sign in", "Try again", "Adding…"] as const
 
 export const Accounts = memo(function Accounts({ services, kernels, kernel }: { readonly services: AccountsServices; readonly kernels: readonly OutlineKernel[]; /** The selected machine (top-bar chip); null while there is none. */ readonly kernel: OutlineKernel | null }) {
   ensureSettingsAccountsStyles()
@@ -357,7 +360,7 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
         {error ? <p className="settings-account-error" role="alert" data-add-account-error>{error}</p> : null}
         <footer className="dialog-actions">
           <button type="button" className="button-secondary" disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="submit" className="button-inverted" disabled={!canSubmit}>{busy ? "Adding…" : error ? "Try again" : "Add & sign in"}</button>
+          <button type="submit" className="button-inverted" disabled={!canSubmit}><SteadyLabel label={busy ? "Adding…" : error ? "Try again" : "Add & sign in"} states={addAccountLabels} /></button>
         </footer>
       </form>
     </Overlay>

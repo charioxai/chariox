@@ -8,6 +8,7 @@
 import { PhoneKey } from "../design-system/PhoneKey.js"
 import { TextField } from "../design-system/TextField.js"
 import { ActionButton } from "../design-system/ActionButton.js"
+import { SteadyLabel } from "../design-system/SteadyLabel.js"
 import { memo, useCallback, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import type { SimState } from "@chariox/kernel-client/device"
@@ -56,6 +57,9 @@ export interface SimUnlockSheetProps {
   readonly onUnlockPuk: (puk: string, newPin: string) => Promise<DeviceMutationResult>
   readonly onClose: () => void
 }
+
+const simUnlockLabels = ["Unlock", "Unlocking…"] as const
+const simUnlockPukLabels = ["Unlock with PUK", "Unlocking…"] as const
 
 export const SimUnlockSheet = memo(function SimUnlockSheet({
   sim,
@@ -350,7 +354,7 @@ export const SimUnlockSheet = memo(function SimUnlockSheet({
           <footer className="dialog-actions">
             <ActionButton kind="secondary" data-action="sim-cancel-unlock" disabled={busy} onClick={handleClose}>{dismissLabel}</ActionButton>
             <ActionButton kind="inverted" type="submit" data-action="sim-submit-pin" disabled={busy || pukBlocked || !canSubmit}>
-              {busy ? "Unlocking…" : isPuk ? "Unlock with PUK" : "Unlock"}
+              <SteadyLabel label={busy ? "Unlocking…" : isPuk ? "Unlock with PUK" : "Unlock"} states={isPuk ? simUnlockPukLabels : simUnlockLabels} />
             </ActionButton>
           </footer>
         </form>
