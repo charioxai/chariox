@@ -242,85 +242,174 @@ impl AlsaCallBridge {
 
 /// Level-only background reader on `VOICE_RECORD_TX` (`MultiMedia5`); stores no PCM samples.
 pub(super) struct UplinkLevelTap {
+    config: AlsaCallConfig,
+    audible_peak: u16,
     epoch: Instant,
     frames: Arc<AtomicU64>,
     recent_peak: Arc<std::sync::atomic::AtomicU16>,
+    last_frame_ms: Arc<AtomicU64>,
     last_loud_ms: Arc<AtomicU64>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
+    logged_error: Arc<std::sync::atomic::AtomicBool>,
     player: RunningPlayer,
     reader: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl UplinkLevelTap {
     fn spawn(config: &AlsaCallConfig, audible_peak: u16) -> Result<Self, DaemonError> {
-        let mut capture = AlsaCallCapture::spawn(config)?;
+        let tap = Self {
+            config: config.clone(),
+            audible_peak,
+            epoch: Instant::now(),
+            frames: Arc::new(AtomicU64::new(0)),
+            recent_peak: Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            // 0 means no frame seen yet; timestamps are stored as `elapsed_ms + 1`.
+            last_frame_ms: Arc::new(AtomicU64::new(0)),
+            last_loud_ms: Arc::new(AtomicU64::new(0)),
+            alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            logged_error: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            player: Arc::new(Mutex::new(None)),
+            reader: Mutex::new(None),
+        };
+        let handle = tap.spawn_reader_thread()?;
+        *tap.reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        Ok(tap)
+    }
+
+    fn spawn_reader_thread(&self) -> Result<JoinHandle<()>, DaemonError> {
+        let mut capture = AlsaCallCapture::spawn_with_stderr(&self.config, true)?;
         let pid = capture.child.as_ref().map(Child::id);
-        let player: RunningPlayer = Arc::new(Mutex::new(pid));
-        let epoch = Instant::now();
-        let frames = Arc::new(AtomicU64::new(0));
-        let recent_peak = Arc::new(std::sync::atomic::AtomicU16::new(0));
-        // 0 means no loud sample seen yet; loud timestamps are stored as `elapsed_ms + 1`.
-        let last_loud_ms = Arc::new(AtomicU64::new(0));
-        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let t_frames = Arc::clone(&frames);
-        let t_peak = Arc::clone(&recent_peak);
-        let t_loud = Arc::clone(&last_loud_ms);
-        let t_stopped = Arc::clone(&stopped);
-        let t_player = Arc::clone(&player);
+        *lock_player(&self.player) = pid;
+        self.last_frame_ms.store(0, Ordering::Release);
+        self.last_loud_ms.store(0, Ordering::Release);
+        self.alive.store(true, Ordering::Release);
+
+        let epoch = self.epoch;
+        let audible_peak = self.audible_peak;
+        let device = self.config.capture_device.clone();
+        let t_frames = Arc::clone(&self.frames);
+        let t_peak = Arc::clone(&self.recent_peak);
+        let t_last_frame = Arc::clone(&self.last_frame_ms);
+        let t_loud = Arc::clone(&self.last_loud_ms);
+        let t_alive = Arc::clone(&self.alive);
+        let t_stopped = Arc::clone(&self.stopped);
+        let t_logged_error = Arc::clone(&self.logged_error);
+        let t_player = Arc::clone(&self.player);
         let frame_bytes =
-            (config.sample_rate_hz as usize * config.channels as usize * 2 / 50).max(320);
-        let reader = std::thread::Builder::new()
+            (self.config.sample_rate_hz as usize * self.config.channels as usize * 2 / 50).max(320);
+
+        std::thread::Builder::new()
             .name("call-uplink-proof".to_string())
             .spawn(move || {
                 let mut buf = vec![0u8; frame_bytes];
+                let mut read_error: Option<String> = None;
                 while !t_stopped.load(Ordering::Acquire) {
                     match capture.read_16khz_frame(&mut buf) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(error) => {
+                            read_error = Some(error.to_string());
+                            break;
+                        }
                         Ok(n) => {
                             let peak = super::uplink_proof::pcm16_peak(&buf[..n]);
+                            let ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX - 1))
+                                as u64
+                                + 1;
                             t_frames.fetch_add(1, Ordering::Relaxed);
                             t_peak.store(peak, Ordering::Relaxed);
+                            t_last_frame.store(ms, Ordering::Release);
                             if peak >= audible_peak {
-                                let ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX - 1))
-                                    as u64
-                                    + 1;
                                 t_loud.store(ms, Ordering::Release);
                             }
                         }
                     }
                 }
+                t_alive.store(false, Ordering::Release);
                 lock_player(&t_player).take();
-                capture.terminate();
+                let (exit_code, stderr_text) = capture.finish_and_read_stderr();
+                if !t_stopped.load(Ordering::Acquire)
+                    && !t_logged_error.swap(true, Ordering::AcqRel)
+                {
+                    let detail = if !stderr_text.is_empty() {
+                        stderr_text
+                    } else if let Some(err) = read_error {
+                        err
+                    } else {
+                        "recorder exited".to_string()
+                    };
+                    crate::logging::warn_with_fields(
+                        "calls.audio",
+                        "uplink level recorder stopped",
+                        serde_json::json!({
+                            "device": device,
+                            "frames": t_frames.load(Ordering::Relaxed),
+                            "exit_code": exit_code,
+                            "error": detail,
+                        }),
+                    );
+                }
             })
             .map_err(|error| {
+                self.alive.store(false, Ordering::Release);
+                lock_player(&self.player).take();
                 super::refuse(
                     "calls_audio_capture_failed",
                     format!("Cannot start uplink level monitor thread: {error}."),
                     true,
                 )
-            })?;
-        Ok(Self {
-            epoch,
-            frames,
-            recent_peak,
-            last_loud_ms,
-            stopped,
-            player,
-            reader: Mutex::new(Some(reader)),
-        })
+            })
     }
 
-    pub(super) fn read_level(&self, freshness_ms: u64) -> (u64, u16, bool) {
+    /// Restarts a stopped recorder once when the voice path is reopened later in the same call.
+    /// Does nothing if the recorder is still running or the call has ended; never loops.
+    pub(super) fn restart_if_stopped(&self) {
+        if self.alive.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.alive.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(finished) = guard.take() {
+            let _ = finished.join();
+        }
+        match self.spawn_reader_thread() {
+            Ok(handle) => *guard = Some(handle),
+            Err(error) => {
+                if !self.logged_error.swap(true, Ordering::AcqRel) {
+                    crate::logging::warn_with_fields(
+                        "calls.audio",
+                        "uplink level recorder could not restart",
+                        serde_json::json!({
+                            "device": self.config.capture_device,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn read_level(&self, freshness_ms: u64) -> (u64, u16, bool, bool) {
         let frames = self.frames.load(Ordering::Relaxed);
         let peak = self.recent_peak.load(Ordering::Relaxed);
+        let alive = self.alive.load(Ordering::Acquire);
+        let frame_mark = self.last_frame_ms.load(Ordering::Acquire);
         let loud_mark = self.last_loud_ms.load(Ordering::Acquire);
-        let loud_within = if loud_mark == 0 {
-            false
-        } else {
-            let now_ms = self.epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            now_ms.saturating_sub(loud_mark - 1) <= freshness_ms
-        };
-        (frames, peak, loud_within)
+        let now_ms = self.epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let measured_within = alive
+            && frames > 0
+            && frame_mark != 0
+            && now_ms.saturating_sub(frame_mark - 1) <= freshness_ms;
+        let loud_within = loud_mark != 0 && now_ms.saturating_sub(loud_mark - 1) <= freshness_ms;
+        (frames, peak, loud_within, measured_within)
     }
 }
 
@@ -343,10 +432,18 @@ impl Drop for UplinkLevelTap {
 pub struct AlsaCallCapture {
     child: Option<Child>,
     stdout: Option<ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
 }
 
 impl AlsaCallCapture {
     fn spawn(config: &AlsaCallConfig) -> Result<Self, DaemonError> {
+        Self::spawn_with_stderr(config, false)
+    }
+
+    fn spawn_with_stderr(
+        config: &AlsaCallConfig,
+        capture_stderr: bool,
+    ) -> Result<Self, DaemonError> {
         let mut command = crate::process_spawn::command(&config.arecord_binary);
         command
             .arg("-D")
@@ -365,7 +462,11 @@ impl AlsaCallCapture {
             .arg("-")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if capture_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         let mut child = command.spawn().map_err(|error| {
             super::refuse(
                 "calls_audio_capture_failed",
@@ -377,17 +478,59 @@ impl AlsaCallCapture {
             )
         })?;
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         Ok(Self {
             child: Some(child),
             stdout,
+            stderr,
         })
     }
 
     fn terminate(&mut self) {
         self.stdout.take();
+        self.stderr.take();
         if let Some(mut child) = self.child.take() {
             terminate_and_reap(&mut child);
         }
+    }
+
+    /// Reaps the child process (capturing its exit code if already exited) and reads up to 512
+    /// bytes of bounded error text from stderr once the pipe's write end is closed.
+    fn finish_and_read_stderr(&mut self) -> (Option<i32>, String) {
+        self.stdout.take();
+        let exit_code = if let Some(mut child) = self.child.take() {
+            let mut status = None;
+            for _ in 0..10 {
+                match child.try_wait() {
+                    Ok(Some(found)) => {
+                        status = Some(found);
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+            if let Some(found) = status {
+                found.code()
+            } else {
+                terminate_and_reap(&mut child);
+                None
+            }
+        } else {
+            None
+        };
+        let mut text = String::new();
+        if let Some(stderr) = self.stderr.take() {
+            let mut buf = Vec::new();
+            let _ = stderr.take(512).read_to_end(&mut buf);
+            text = String::from_utf8_lossy(&buf)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+        }
+        (exit_code, text)
     }
 }
 

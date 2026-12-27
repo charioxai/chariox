@@ -897,19 +897,18 @@ impl CallAudioBridge for DspCallBridge {
                 }
             }
         }
-        // Re-check call state after releasing `active` across `reopen_voice()`: if the person
-        // took over or ended the call while reopen was in flight, do not touch the mixer.
-        let still_kernel_voice = || {
-            self.lock().as_ref().and_then(|current| {
+        // Re-check call state and hold `active` across the post-reopen mixer writes: if the person
+        // took over or ended the call while reopen was in flight, do not touch the mixer; otherwise
+        // serialize re-arm against concurrent `hand_over`/`stop_bridge`/`set_audio_route`.
+        {
+            let active = self.lock();
+            let Some(wanted) = active.as_ref().and_then(|current| {
                 (current.call_id == call_id && current.audio_use == CallAudioUse::KernelVoice)
                     .then_some(if current.route.muted { OFF } else { ON })
-            })
-        };
-        if still_kernel_voice().is_none() {
-            return Ok(());
-        }
-        self.rearm_in_call_switches(call_id)?;
-        if let Some(wanted) = still_kernel_voice() {
+            }) else {
+                return Ok(());
+            };
+            self.rearm_in_call_switches(call_id)?;
             self.mixer.set(PLAYBACK_MIXER, wanted)?;
             if self.mixer.read()?.get(PLAYBACK_MIXER).map(String::as_str) != Some(wanted) {
                 crate::logging::warn_with_fields(
@@ -945,34 +944,33 @@ impl CallAudioBridge for DspCallBridge {
         };
         let started = std::time::Instant::now();
         self.reopen_voice()?;
-        // Re-check call state after releasing `active` across `reopen_voice()`: if the person
-        // took over, muted, or ended the call while reopen was in flight, do not touch the mixer.
-        let still_active_kernel_voice = || {
-            self.lock().as_ref().is_some_and(|current| {
+        // Re-check call state and hold `active` across the post-reopen mixer writes: if the person
+        // took over, muted, or ended the call while reopen was in flight, do not touch the mixer;
+        // otherwise serialize re-arm against concurrent `hand_over`/`stop_bridge`/`set_audio_route`.
+        {
+            let active = self.lock();
+            let still_active_kernel_voice = active.as_ref().is_some_and(|current| {
                 current.call_id == call_id
                     && current.audio_use == CallAudioUse::KernelVoice
                     && !current.route.muted
-            })
-        };
-        if !still_active_kernel_voice() {
-            return Ok(false);
-        }
-        self.rearm_in_call_switches(call_id)?;
-        if !still_active_kernel_voice() {
-            return Ok(false);
-        }
-        self.mixer.set(PLAYBACK_MIXER, ON)?;
-        if self.mixer.read()?.get(PLAYBACK_MIXER).map(String::as_str) != Some(ON) {
-            crate::logging::warn_with_fields(
-                "calls.audio",
-                "in-call playback mixer did not confirm after silent uplink reopen",
-                serde_json::json!({ "modem_call_id": call_id }),
-            );
-            return Err(super::refuse(
-                "calls_audio_incall_unverified",
-                "The phone could not confirm the in-call playback mixer.",
-                true,
-            ));
+            });
+            if !still_active_kernel_voice {
+                return Ok(false);
+            }
+            self.rearm_in_call_switches(call_id)?;
+            self.mixer.set(PLAYBACK_MIXER, ON)?;
+            if self.mixer.read()?.get(PLAYBACK_MIXER).map(String::as_str) != Some(ON) {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "in-call playback mixer did not confirm after silent uplink reopen",
+                    serde_json::json!({ "modem_call_id": call_id }),
+                );
+                return Err(super::refuse(
+                    "calls_audio_incall_unverified",
+                    "The phone could not confirm the in-call playback mixer.",
+                    true,
+                ));
+            }
         }
         crate::logging::info_with_fields(
             "calls.audio",

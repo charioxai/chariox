@@ -2738,6 +2738,7 @@ fn silent_uplink_for_300ms_logs_warning_with_position_and_does_not_auto_rearm_or
                 frames: 20,
                 recent_peak: 0,
                 loud_within_ms: false,
+                measured_within_ms: true,
             }
         }
     }
@@ -2825,6 +2826,7 @@ fn on_call_active_rearms_before_first_reply_frame_without_cutting_first_word() {
                 frames: 10,
                 recent_peak: 2000,
                 loud_within_ms: true,
+                measured_within_ms: true,
             }
         }
     }
@@ -3660,6 +3662,7 @@ fn row_2563_playback_frame_write_does_not_block_on_delayed_recovery_reopen() {
                 frames: 10,
                 recent_peak: 0,
                 loud_within_ms: false,
+                measured_within_ms: true,
             }
         }
     }
@@ -4063,4 +4066,402 @@ async fn row_2563_take_over_and_hangup_do_not_block_when_chip_unresponsive() {
         );
         assert_eq!(phone.mixer(), before, "{stage}: mixer not restored");
     }
+}
+
+/// Row 2563 (M1a): when the uplink level recorder exits immediately with 0 frames (e.g. `hw:0,4`
+/// busy / `EBUSY`), missing measurement must NEVER be treated as measured silence: zero voice-path
+/// reopens, zero `"the other side cannot hear"` alerts, and the recorder's stderr is logged once.
+#[test]
+fn row_2563_dead_uplink_reader_immediate_exit_logs_stderr_once_and_never_false_alarms() {
+    use super::agent_loop::{BufferCallAudioSink, CallAudioSink};
+    use super::uplink_proof::{
+        UplinkProofSink, UplinkRecoverFn, MAX_UPLINK_RECOVERY_ATTEMPTS, UPLINK_AUDIBLE_PEAK,
+    };
+    use crate::local::CallAudioRoute;
+
+    let temp = TestTempDir::new("r2563-dead-reader-ebusy");
+    let fake_arecord = temp.path().join("arecord");
+    let launches = temp.path().join("launches.txt");
+    std::fs::write(
+        &fake_arecord,
+        format!(
+            "#!/usr/bin/python3\nimport sys\nwith open({:?}, 'a') as f: f.write('1\\n')\n\
+             sys.stderr.write('arecord: main:852: audio open error: Device or resource busy\\n')\n\
+             sys.stderr.flush()\nsys.exit(1)\n",
+            launches.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_arecord, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let logs = crate::logging::capture::start();
+    let alsa = AlsaCallBridge::with_binaries(fake_arecord.to_string_lossy(), "aplay");
+    let tap = alsa
+        .open_uplink_level_tap("hw:0,4", 16_000, 1, UPLINK_AUDIBLE_PEAK)
+        .unwrap();
+
+    // Give the immediate-exit fake arecord time to exit and flush stderr.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    let recover_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dead_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recover_count = Arc::clone(&recover_calls);
+    let recover: UplinkRecoverFn = Arc::new(move |_attempt, on_done| {
+        recover_count.fetch_add(1, Ordering::SeqCst);
+        on_done(true, 10);
+    });
+    let dead_count = Arc::clone(&dead_calls);
+    let inner = Arc::new(BufferCallAudioSink::new());
+    let sink = UplinkProofSink::new(
+        "call-m1a-ebusy".to_string(),
+        "1".to_string(),
+        16_000,
+        1,
+        Arc::clone(&inner) as Arc<dyn CallAudioSink>,
+        Box::new(tap),
+        Arc::new(|| CallAudioRoute {
+            muted: false,
+            speaker: true,
+        }),
+    )
+    .with_recovery(
+        MAX_UPLINK_RECOVERY_ATTEMPTS,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        recover,
+        Arc::new(move |_| {
+            dead_count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    let mut frame = Vec::with_capacity(640);
+    for _ in 0..320 {
+        frame.extend_from_slice(&4000_i16.to_le_bytes());
+    }
+    // 60 x 20 ms = 1200 ms of audible reply while recorder delivered 0 frames.
+    for _ in 0..60 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    drop(sink);
+
+    let records = logs.records();
+    let launch_count = std::fs::read_to_string(&launches)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    let stderr_logs: Vec<&String> = records
+        .iter()
+        .filter(|line| {
+            line.contains("uplink level recorder stopped")
+                && line.contains("Device or resource busy")
+        })
+        .collect();
+    let unavailable_logs: Vec<&String> = records
+        .iter()
+        .filter(|line| line.contains("uplink level measurement unavailable"))
+        .collect();
+
+    assert_eq!(
+        recover_calls.load(Ordering::SeqCst),
+        0,
+        "0 frames from dead recorder must NEVER trigger voice-path reopen (logs={records:?})"
+    );
+    assert_eq!(
+        dead_calls.load(Ordering::SeqCst),
+        0,
+        "0 frames from dead recorder must NEVER emit 'the other side cannot hear' (logs={records:?})"
+    );
+    assert_eq!(
+        launch_count, 1,
+        "stopped recorder must not spin in a retry loop without a voice-path reopen"
+    );
+    assert_eq!(
+        stderr_logs.len(),
+        1,
+        "expected recorder stderr logged exactly once per call: {records:?}"
+    );
+    assert_eq!(
+        unavailable_logs.len(),
+        1,
+        "expected measurement-unavailable warning logged exactly once: {records:?}"
+    );
+}
+
+/// Row 2563 (M1a): when frames stop mid-call (recorder exits after delivering loud audio), no
+/// false alarm fires while stopped and no retry loop runs; when the voice path reopens later
+/// (speaker toggle), the recorder restarts once and catches real silence after 300 ms.
+#[test]
+fn row_2563_mid_call_reader_stop_skips_false_alarm_and_restarts_on_voice_reopen() {
+    use super::agent_loop::{BufferCallAudioSink, CallAudioSink};
+    use super::uplink_proof::{
+        UplinkProofSink, UplinkRecoverFn, MAX_UPLINK_RECOVERY_ATTEMPTS, UPLINK_AUDIBLE_PEAK,
+    };
+    use crate::local::CallAudioRoute;
+
+    let temp = TestTempDir::new("r2563-midcall-stop-restart");
+    let fake_arecord = temp.path().join("arecord");
+    let launches = temp.path().join("launches.txt");
+    // Launch 1: emit 15 loud frames then exit rc=1 with EIO on stderr.
+    // Launch 2 (after speaker toggle reopens voice path): stay alive emitting silent frames.
+    std::fs::write(
+        &fake_arecord,
+        format!(
+            concat!(
+                "#!/usr/bin/python3\n",
+                "import sys, time\n",
+                "lf = {:?}\n",
+                "with open(lf, 'a') as f:\n",
+                "    f.write('1\\n')\n",
+                "n = len(open(lf).read().splitlines())\n",
+                "loud = (2500).to_bytes(2, 'little', signed=True) * 320\n",
+                "quiet = b'\\x00' * 640\n",
+                "try:\n",
+                "    if n == 1:\n",
+                "        for _ in range(15):\n",
+                "            sys.stdout.buffer.write(loud)\n",
+                "            sys.stdout.buffer.flush()\n",
+                "            time.sleep(0.01)\n",
+                "        sys.stderr.write('arecord: pcm_read:2272: read error: Input/output error\\n')\n",
+                "        sys.stderr.flush()\n",
+                "        sys.exit(1)\n",
+                "    else:\n",
+                "        while True:\n",
+                "            sys.stdout.buffer.write(quiet)\n",
+                "            sys.stdout.buffer.flush()\n",
+                "            time.sleep(0.01)\n",
+                "except (BrokenPipeError, KeyboardInterrupt):\n",
+                "    sys.exit(0)\n",
+            ),
+            launches.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_arecord, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let logs = crate::logging::capture::start();
+    let alsa = AlsaCallBridge::with_binaries(fake_arecord.to_string_lossy(), "aplay");
+    let tap = alsa
+        .open_uplink_level_tap("hw:0,4", 16_000, 1, UPLINK_AUDIBLE_PEAK)
+        .unwrap();
+
+    let speaker = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let route_speaker = Arc::clone(&speaker);
+    let recover_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dead_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recover_count = Arc::clone(&recover_calls);
+    let recover: UplinkRecoverFn = Arc::new(move |_attempt, on_done| {
+        recover_count.fetch_add(1, Ordering::SeqCst);
+        on_done(true, 15);
+    });
+    let dead_count = Arc::clone(&dead_calls);
+    let inner = Arc::new(BufferCallAudioSink::new());
+    let sink = UplinkProofSink::new(
+        "call-midcall-stop".to_string(),
+        "1".to_string(),
+        16_000,
+        1,
+        Arc::clone(&inner) as Arc<dyn CallAudioSink>,
+        Box::new(tap),
+        Arc::new(move || CallAudioRoute {
+            muted: false,
+            speaker: route_speaker.load(Ordering::Acquire),
+        }),
+    )
+    .with_recovery(
+        MAX_UPLINK_RECOVERY_ATTEMPTS,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        recover,
+        Arc::new(move |_| {
+            dead_count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    let mut frame = Vec::with_capacity(640);
+    for _ in 0..320 {
+        frame.extend_from_slice(&4000_i16.to_le_bytes());
+    }
+
+    // Phase 1: wait for Launch 1 to start and emit loud frames -> confirmed reached the line.
+    wait_until("launch 1 started", || {
+        std::fs::read_to_string(&launches)
+            .unwrap_or_default()
+            .lines()
+            .count()
+            >= 1
+    });
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    for _ in 0..5 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+
+    // Phase 2: wait for Launch 1 to exit mid-call (150 ms) + freshness window (120 ms) to expire.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    for _ in 0..50 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    let launches_before_reopen = std::fs::read_to_string(&launches)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        recover_calls.load(Ordering::SeqCst),
+        0,
+        "mid-call recorder stop must NOT trigger false voice-path reopen"
+    );
+    assert_eq!(
+        dead_calls.load(Ordering::SeqCst),
+        0,
+        "mid-call recorder stop must NOT emit false 'the other side cannot hear'"
+    );
+    assert_eq!(
+        launches_before_reopen, 1,
+        "stopped recorder must NOT spin in a retry loop before voice path reopens"
+    );
+
+    // Phase 3: speaker toggles (voice path reopens) -> stopped recorder restarts ONCE, now
+    // delivering live silent frames -> real silence MUST trigger recovery and dead alert.
+    speaker.store(true, Ordering::Release);
+    sink.write_16khz_pcm(&frame).unwrap();
+    wait_until("launch 2 started after speaker reopen", || {
+        std::fs::read_to_string(&launches)
+            .unwrap_or_default()
+            .lines()
+            .count()
+            >= 2
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    // 15 frames (300 ms) -> attempt 1; 15 frames -> attempt 2; 15 frames -> dead alert.
+    for _ in 0..50 {
+        sink.write_16khz_pcm(&frame).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(sink);
+
+    let launches_after_reopen = std::fs::read_to_string(&launches)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    let records = logs.records();
+    let stderr_logs: Vec<&String> = records
+        .iter()
+        .filter(|line| {
+            line.contains("uplink level recorder stopped") && line.contains("Input/output error")
+        })
+        .collect();
+
+    assert_eq!(
+        launches_after_reopen, 2,
+        "stopped recorder must restart once when voice path reopens on speaker toggle"
+    );
+    assert_eq!(
+        recover_calls.load(Ordering::SeqCst),
+        MAX_UPLINK_RECOVERY_ATTEMPTS as usize,
+        "after restart, live silent frames must still trigger bounded recovery (logs={records:?})"
+    );
+    assert_eq!(
+        dead_calls.load(Ordering::SeqCst),
+        1,
+        "after restart and bounded recovery, unrecovered live silent frames must alert 'the other side cannot hear'"
+    );
+    assert_eq!(
+        stderr_logs.len(),
+        1,
+        "expected mid-call recorder stderr logged exactly once: {records:?}"
+    );
+}
+
+/// Row 2563 (M1a control): when the uplink level recorder IS alive and delivering silent frames,
+/// bounded recovery and `"the other side cannot hear"` MUST still trigger after 300 ms.
+#[test]
+fn row_2563_live_silent_frames_still_trigger_recovery_and_alert_after_300ms() {
+    use super::agent_loop::{BufferCallAudioSink, CallAudioSink};
+    use super::uplink_proof::{
+        UplinkProofSink, UplinkRecoverFn, MAX_UPLINK_RECOVERY_ATTEMPTS, UPLINK_AUDIBLE_PEAK,
+    };
+    use crate::local::CallAudioRoute;
+
+    let temp = TestTempDir::new("r2563-live-silent-300ms");
+    let fake_arecord = temp.path().join("arecord");
+    std::fs::write(
+        &fake_arecord,
+        "#!/usr/bin/python3\nimport sys, time\nquiet = b'\\x00' * 640\n\
+         try:\n  while True:\n    sys.stdout.buffer.write(quiet); sys.stdout.buffer.flush(); time.sleep(0.01)\n\
+         except (BrokenPipeError, KeyboardInterrupt):\n  sys.exit(0)\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_arecord, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let logs = crate::logging::capture::start();
+    let alsa = AlsaCallBridge::with_binaries(fake_arecord.to_string_lossy(), "aplay");
+    let tap = alsa
+        .open_uplink_level_tap("hw:0,4", 16_000, 1, UPLINK_AUDIBLE_PEAK)
+        .unwrap();
+    // Wait until live silent frames are flowing.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let recover_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dead_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recover_count = Arc::clone(&recover_calls);
+    let recover: UplinkRecoverFn = Arc::new(move |_attempt, on_done| {
+        recover_count.fetch_add(1, Ordering::SeqCst);
+        on_done(true, 10);
+    });
+    let dead_count = Arc::clone(&dead_calls);
+    let inner = Arc::new(BufferCallAudioSink::new());
+    let sink = UplinkProofSink::new(
+        "call-live-silent".to_string(),
+        "1".to_string(),
+        16_000,
+        1,
+        Arc::clone(&inner) as Arc<dyn CallAudioSink>,
+        Box::new(tap),
+        Arc::new(|| CallAudioRoute {
+            muted: false,
+            speaker: true,
+        }),
+    )
+    .with_recovery(
+        MAX_UPLINK_RECOVERY_ATTEMPTS,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        recover,
+        Arc::new(move |_| {
+            dead_count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    let mut frame = Vec::with_capacity(640);
+    for _ in 0..320 {
+        frame.extend_from_slice(&4000_i16.to_le_bytes());
+    }
+    // 14 frames (280 ms) -> still under 300 ms threshold: 0 recoveries yet.
+    for _ in 0..14 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    assert_eq!(recover_calls.load(Ordering::SeqCst), 0);
+
+    // 15th frame hits 300 ms -> recovery attempt 1 fires immediately.
+    sink.write_16khz_pcm(&frame).unwrap();
+    assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
+
+    // Next 15 frames (300 ms) -> recovery attempt 2 fires.
+    for _ in 0..15 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    assert_eq!(recover_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(dead_calls.load(Ordering::SeqCst), 0);
+
+    // Next 15 frames (300 ms) -> exhaustion alerts "the other side cannot hear".
+    for _ in 0..15 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    drop(sink);
+
+    let records = logs.records();
+    assert_eq!(dead_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        records
+            .iter()
+            .any(|line| line.contains("the other side cannot hear")
+                && !line.contains("\"uplink_frames\":0")),
+        "expected 'the other side cannot hear' with non-zero uplink_frames: {records:?}"
+    );
 }
