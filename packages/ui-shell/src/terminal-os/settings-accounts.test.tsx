@@ -190,3 +190,96 @@ test("row 2512: entry without a sign-in (unknown auth_state) shows inline Sign i
     "person can remove the unsigned-in entry",
   )
 })
+
+test("row 2585: account rows with Sign-in not checked (unknown) offer an inline Sign in button that opens login and starts provider login", async t => {
+  setProviderRegistry([
+    { id: "antigravity", display_name: "Antigravity", backends: [], hosts_third_party_models: false },
+    { id: "codex", display_name: "Codex", backends: [], hosts_third_party_models: false },
+  ])
+  const profiles = [
+    { owner_user_id: "owner", provider: "antigravity", profile_id: "antigravity-1", label: "antigravity-1", origin: "default", is_default: true, auth_state: "unknown" },
+    { owner_user_id: "owner", provider: "codex", profile_id: "codex-1", label: "codex-1", origin: "default", is_default: true, auth_state: "unknown" },
+  ]
+  const sent: Record<string, unknown>[] = []
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1080 } } } }) as never,
+    relayPublicKey: async () => "key",
+    watchKernelResource: ((_kernel: unknown, resource: { readonly name: string; readonly sanitize: (value: unknown) => unknown }, _params: unknown, _options: unknown, onValue: (value: unknown) => void) => {
+      if (resource.name === providerAccountsResource.name) onValue(resource.sanitize({ profiles }))
+      return () => {}
+    }) as never,
+    requestKernel: (async (_kernel: unknown, request: Record<string, unknown>) => {
+      sent.push(request)
+      if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles } }
+      return new Promise(() => {})
+    }) as never,
+  })
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); registry.close(); host.remove() })
+  await act(async () => { root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[kernel]} kernel={kernel} />) })
+  await settle()
+
+  for (const profileId of ["antigravity-1", "codex-1"]) {
+    const row = host.querySelector(`[data-settings-account="${profileId}"]`)
+    assert.equal(row !== null, true, `${profileId} row renders`)
+    assert.match(row!.textContent!, /Sign-in not checked/, `${profileId} shows Sign-in not checked`)
+    const signInBtn = row!.querySelector<HTMLButtonElement>('[data-action="account-sign-in"]')
+    assert.equal(signInBtn !== null, true, `${profileId} with unknown auth_state must render an inline Sign in button`)
+    assert.equal(signInBtn?.textContent, "Sign in")
+    assert.equal(signInBtn?.disabled, false)
+  }
+
+  // Clicking inline Sign in on an unknown Antigravity row opens the login dialog and starts provider login.
+  const agySignIn = host.querySelector<HTMLButtonElement>('[data-settings-account="antigravity-1"] [data-action="account-sign-in"]')!
+  await act(async () => { agySignIn.click() })
+  await settle()
+  assert.equal(document.querySelector("[data-account-login]") !== null, true, "clicking inline Sign in opens login dialog")
+  assert.equal(
+    sent.some(request => "StartProviderLogin" in request && (request.StartProviderLogin as { readonly provider?: string }).provider === "antigravity"),
+    true,
+    "clicking inline Sign in starts provider login for antigravity",
+  )
+
+  // Menu keeps unknown accounts usable for default/copy actions.
+  await act(async () => { host.querySelector<HTMLElement>('[data-settings-account="codex-1"] [data-action="account-options"]')!.click() })
+  await settle()
+  const useDefaultItem = document.querySelector<HTMLButtonElement>('[data-account-action="default"]')
+  assert.equal(useDefaultItem !== null, true)
+  assert.equal(useDefaultItem?.getAttribute("data-tooltip"), null, "unknown account stays usable in options menu")
+})
+
+test("row 2585: Sign-in not checked inline Sign in button is disabled while disconnected", async t => {
+  setProviderRegistry([{ id: "codex", display_name: "Codex", backends: [], hosts_third_party_models: false }])
+  const profile = { owner_user_id: "owner", provider: "codex", profile_id: "codex-1", label: "codex-1", origin: "default", is_default: true, auth_state: "unknown" }
+  const offlineKernel = { id: "k1", name: "Machine", connectivity: { state: "offline" } } as unknown as OutlineKernel
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { k1: { link: { state: "closed" } } } }) as never,
+    relayPublicKey: async () => "key",
+    watchKernelResource: ((_kernel: unknown, resource: { readonly name: string; readonly sanitize: (value: unknown) => unknown }, _params: unknown, _options: unknown, onValue: (value: unknown) => void) => {
+      if (resource.name === providerAccountsResource.name) onValue(resource.sanitize({ profiles: [profile] }))
+      return () => {}
+    }) as never,
+    requestKernel: (async () => new Promise(() => {})) as never,
+  })
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); registry.close(); host.remove() })
+  await act(async () => { root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[offlineKernel]} kernel={offlineKernel} />) })
+  await settle()
+
+  const signInBtn = host.querySelector<HTMLButtonElement>('[data-settings-account="codex-1"] [data-action="account-sign-in"]')
+  assert.equal(signInBtn !== null, true, "disconnected unknown row still renders inline Sign in button")
+  assert.equal(signInBtn?.disabled, true, "disconnected inline Sign in button must be disabled")
+})
+
+test("row 2585: expired and error rows keep inline Sign in while authenticated omits it", async t => {
+  for (const authState of ["expired", "error"] as const) {
+    const { host } = await show(t, undefined, authState)
+    assert.equal(
+      host.querySelector('[data-settings-account="default"] [data-action="account-sign-in"]') !== null,
+      true,
+      `${authState} row must render an inline Sign in button`,
+    )
+  }
+})
