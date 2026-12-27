@@ -47,8 +47,8 @@ export const freeformMarkdownStyles = `
 .freeform-markdown del,
 .freeform-markdown s {color: var(--muted);}
 .freeform-md-image {display: inline-flex;flex-direction: column;align-items: flex-start;gap: var(--ap-gap-small);max-width: 100%;vertical-align: top;}
-.freeform-md-img {display: block;width: auto;height: auto;max-width: min(100%, calc(var(--px)*520));max-height: calc(var(--px)*360);object-fit: contain;border: var(--rule);border-radius: calc(var(--px)*3);background: color-mix(in srgb, var(--surface-selected) 60%, transparent);cursor: zoom-in;}
-.freeform-md-image[data-md-image-expanded="true"] .freeform-md-img {max-width: 100%;max-height: none;cursor: zoom-out;}
+.freeform-md-img {display: block;width: auto;height: auto;max-width: min(100%, calc(var(--px)*520));max-height: calc(var(--px)*360);object-fit: contain;border: var(--rule);border-radius: calc(var(--px)*3);background: color-mix(in srgb, var(--surface-selected) 60%, transparent);cursor: var(--cursor-zoom-in);}
+.freeform-md-image[data-md-image-expanded="true"] .freeform-md-img {max-width: 100%;max-height: none;cursor: var(--cursor-zoom-out);}
 .freeform-md-image-card {display: inline-flex;flex-wrap: wrap;align-items: baseline;gap: var(--density-pad-block) var(--ap-kind);max-width: 100%;border: var(--px) dashed var(--line);border-radius: calc(var(--px)*3);padding: var(--ap-gap-small) var(--density-gap);color: var(--muted);}
 .freeform-md-image[data-md-image-state="loaded"] .freeform-md-image-card {border: 0;padding: 0;font-size: var(--ui-text-small);}
 .freeform-md-image-alt {color: var(--text);}
@@ -56,9 +56,9 @@ export const freeformMarkdownStyles = `
 .freeform-md-image-meta,
 .freeform-md-image-status {color: var(--muted);overflow-wrap: anywhere;}
 .freeform-md-image-actions {display: inline-flex;gap: var(--density-gap);}
-.freeform-md-image-load {border: var(--px) solid var(--line);border-radius: calc(var(--px)*3);padding: 0 var(--density-radius);color: var(--text);background: transparent;font: inherit;cursor: pointer;}
+.freeform-md-image-load {border: var(--px) solid var(--line);border-radius: calc(var(--px)*3);padding: 0 var(--density-radius);color: var(--text);background: transparent;font: inherit;cursor: var(--cursor-pointer);}
 .freeform-md-image-load:hover {border-color: var(--accent);}
-.freeform-md-copy {border: 0;border-radius: calc(var(--px)*3);padding: 0 var(--ap-gap-small);color: var(--muted);background: transparent;font: inherit;font-size: var(--ui-text-small);line-height: 1.5;text-transform: lowercase;cursor: pointer;opacity: 0;transition: opacity var(--desk-slide-duration), color var(--desk-slide-duration);}
+.freeform-md-copy {border: 0;border-radius: calc(var(--px)*3);padding: 0 var(--ap-gap-small);color: var(--muted);background: transparent;font: inherit;font-size: var(--ui-text-small);line-height: 1.5;text-transform: lowercase;cursor: var(--cursor-pointer);opacity: 0;transition: opacity var(--desk-slide-duration), color var(--desk-slide-duration);}
 .freeform-terminal-code:hover .freeform-md-copy,
 .freeform-md-table:hover .freeform-md-copy,
 .freeform-md-copy:focus-visible {opacity: 1;}
@@ -95,7 +95,7 @@ export const freeformMarkdownStyles = `
 .freeform-diff-lines {display: grid;grid-template-columns: max-content max-content max-content;min-width: 0;max-width: 100%;overflow-x: auto;padding: var(--density-pad-block) 0 var(--ap-gap-small);scrollbar-width: thin;line-height: 1.35;}
 .freeform-diff-row {display: contents;}
 .freeform-diff-overflow {color: var(--muted);}
-.freeform-diff-overflow > summary {cursor: pointer;}
+.freeform-diff-overflow > summary {cursor: var(--cursor-pointer);}
 .freeform-diff-overflow > pre {max-width: 100%;overflow-x: auto;color: var(--text);scrollbar-width: thin;}
 .freeform-diff-row > span {padding: 0 var(--ap-gap-small);white-space: pre;}
 .freeform-diff-ln {color: var(--muted);text-align: right;user-select: none;}

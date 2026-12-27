@@ -68,7 +68,7 @@ import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { appViewStyles } from "./app-view-styles.js"
 
 const appViewPhoneStyles = `@media (max-width: 700px) {
-  .terminal-os .workspace-app-view { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve,64px); min-width: 0; }
+  .terminal-os .workspace-app-view { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve, calc(var(--px) * 64)); min-width: 0; }
   .terminal-os .workspace-app-view .app-view-frame { min-width: 0; overflow: hidden; }
   .terminal-os .app-view-agent-pane.placement-floating { max-width: calc(100% - var(--ap-gap) * 2); }
 }`
