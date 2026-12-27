@@ -30,13 +30,48 @@ pub fn normalize_dial_number(raw: &str) -> Result<String, String> {
     Ok(dial)
 }
 
-/// Whether `number` (already normalized) is an emergency number, built in or listed by the SIM.
+fn matches_listed(candidate: &str, sim_numbers: &[String]) -> bool {
+    BUILT_IN_EMERGENCY_NUMBERS.contains(&candidate)
+        || sim_numbers.iter().any(|listed| {
+            normalize_dial_number(listed)
+                .map(|n| n.trim_start_matches('+').to_string())
+                .unwrap_or_else(|_| listed.trim().trim_start_matches('+').to_string())
+                == candidate
+        })
+}
+
+/// Whether `number` (normalized or raw, including spaces/dashes or an international country prefix
+/// like `+358112` or `00358112`) is an emergency number, built in or listed by the SIM.
 pub fn is_emergency_number(number: &str, sim_numbers: &[String]) -> bool {
-    let plain = number.trim_start_matches('+');
-    BUILT_IN_EMERGENCY_NUMBERS.contains(&plain)
-        || sim_numbers
-            .iter()
-            .any(|listed| listed.trim().trim_start_matches('+') == plain)
+    let normalized = normalize_dial_number(number).unwrap_or_else(|_| number.trim().to_string());
+    let plain = normalized.trim_start_matches('+');
+    if matches_listed(plain, sim_numbers) {
+        return true;
+    }
+    let intl = normalized
+        .strip_prefix('+')
+        .or_else(|| normalized.strip_prefix("00"));
+    if let Some(body) = intl {
+        // An explicit international prefix (+ or 00) followed by a 1-3 digit country calling code
+        // (never starting with 0) and an exact emergency number, e.g. +358112, +1911, 0049112.
+        if body
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'1'..=b'9'))
+        {
+            for cc_len in 1..=3 {
+                if let Some(rest) = body.get(cc_len..) {
+                    if !rest.is_empty()
+                        && body[..cc_len].bytes().all(|b| b.is_ascii_digit())
+                        && matches_listed(rest, sim_numbers)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -72,5 +107,31 @@ mod tests {
         assert!(!is_emergency_number("1121", &[]));
         assert!(!is_emergency_number("+491701234567", &[]));
         assert!(is_emergency_number("19222", &["19222".to_string()]));
+    }
+
+    #[test]
+    fn row_2636_emergency_numbers_match_with_separators_sim_and_country_prefix() {
+        assert!(is_emergency_number(" 1-1-2 ", &[]));
+        assert!(is_emergency_number("+358112", &[]));
+        assert!(is_emergency_number("+358 112", &[]));
+        assert!(is_emergency_number("00358 112", &[]));
+        assert!(is_emergency_number("00358112", &[]));
+        assert!(is_emergency_number("+49-112", &[]));
+        assert!(is_emergency_number("+1 911", &[]));
+        assert!(is_emergency_number(
+            "+358 555-0198",
+            &["5550198".to_string()]
+        ));
+        assert!(is_emergency_number(
+            "00358 555-0198",
+            &["5550198".to_string()]
+        ));
+        // Real subscriber numbers ending in 112 or containing extra digits stay ordinary.
+        assert!(!is_emergency_number("+491701234567", &[]));
+        assert!(!is_emergency_number("+491701234112", &[]));
+        assert!(!is_emergency_number("0049 170 1234112", &[]));
+        assert!(!is_emergency_number("+358401234112", &[]));
+        assert!(!is_emergency_number("1121", &[]));
+        assert!(!is_emergency_number("5550100", &["5550198".to_string()]));
     }
 }

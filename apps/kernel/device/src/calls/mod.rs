@@ -1258,10 +1258,22 @@ impl CallService {
         drop(self.audio_ops.lock().await);
     }
 
+    pub(super) fn emergency_numbers(&self) -> Vec<String> {
+        self.lock()
+            .modem
+            .as_ref()
+            .map(|modem| modem.emergency_numbers.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn is_emergency_number(&self, number: &str) -> bool {
+        emergency::is_emergency_number(number, &self.emergency_numbers())
+    }
+
     async fn dial(&self, modem_id: &str, number: &str) -> Result<ModemCall, DaemonError> {
         // A SIM swap can leave the watched modem voice-capable but unregistered.
         // Never delay an emergency dial on an ordinary service check.
-        if !emergency::is_emergency_number(number, &[]) {
+        if !self.is_emergency_number(number) {
             let modems = self.backend.list_modems().await.map_err(|_| {
                 refuse(
                     "call_service_unavailable",

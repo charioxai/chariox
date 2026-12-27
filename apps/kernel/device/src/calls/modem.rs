@@ -80,6 +80,8 @@ pub struct ModemInfo {
     pub model: Option<String>,
     pub state: String,
     pub own_numbers: Vec<String>,
+    #[serde(default)]
+    pub emergency_numbers: Vec<String>,
     pub voice_capable: bool,
 }
 
@@ -505,6 +507,14 @@ impl ModemBackend for MmcliModemBackend {
                     self.clear_qmi_binding(&modem_id);
                 }
                 let mut info = parse_modem_detail_json(&detail_stdout)?;
+                if let Some(sim_id) = parse_modem_sim_id_json(&detail_stdout) {
+                    if let Ok(sim_stdout) = self
+                        .run_mmcli(vec!["-J".to_string(), "-i".to_string(), sim_id])
+                        .await
+                    {
+                        info.emergency_numbers = parse_sim_emergency_numbers_json(&sim_stdout);
+                    }
+                }
                 if !info.voice_capable {
                     // ModemManager 1.22+ (`mmcli -J -m <id>`) omits the top-level `voice` object even on
                     // voice-capable modems (the OnePlus 6 does). Listing its calls succeeds exactly on a modem
@@ -1171,8 +1181,42 @@ pub fn parse_modem_detail_json(json: &str) -> Result<ModemInfo, DaemonError> {
         model,
         state,
         own_numbers,
+        emergency_numbers: Vec::new(),
         voice_capable,
     })
+}
+
+/// Extracts a validated numeric SIM id from `mmcli -J -m <id>` output (`modem.generic.sim`), if present.
+pub fn parse_modem_sim_id_json(json: &str) -> Option<String> {
+    let value = parse_json(json).ok()?;
+    let sim_path = value
+        .get("modem")?
+        .get("generic")?
+        .get("sim")
+        .and_then(Value::as_str)
+        .and_then(non_placeholder_str)?;
+    extract_dbus_object_id(&sim_path, "SIM").ok()
+}
+
+/// Parses SIM-listed emergency numbers (`sim.properties.emergency-numbers`) from `mmcli -J -i <id>`.
+pub fn parse_sim_emergency_numbers_json(json: &str) -> Vec<String> {
+    let Ok(value) = parse_json(json) else {
+        return Vec::new();
+    };
+    value
+        .get("sim")
+        .and_then(|node| node.get("properties"))
+        .and_then(|node| node.get("emergency-numbers"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(non_placeholder_str)
+                .filter_map(|raw| normalize_dial_number(&raw).ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_qrtr_port_node(raw: &str) -> Option<u32> {
@@ -1461,6 +1505,7 @@ impl MockModemBackend {
             model: Some("Simulated SDM845".to_string()),
             state: "registered".to_string(),
             own_numbers: vec!["+14155550100".to_string()],
+            emergency_numbers: Vec::new(),
             voice_capable: true,
         }])
     }

@@ -53,6 +53,7 @@ fn modem_info(modem: telephony::Modem) -> ModemInfo {
         model: modem.model,
         state: modem.state,
         own_numbers: modem.own_numbers,
+        emergency_numbers: Vec::new(),
         voice_capable: modem.voice_capable,
     }
 }

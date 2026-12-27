@@ -529,6 +529,162 @@ async fn sim_loss_never_blocks_a_persons_emergency_dial_on_the_mock_modem() {
     assert_eq!(phone.modem.list_calls("0").await.unwrap().len(), 1);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn row_2636_sim_and_country_prefixed_emergency_numbers_work_for_person_and_block_agent() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+
+    let dir = TestTempDir::new("calls-row-2636-sim-emergency");
+    let mmcli = dir.path().join("mmcli");
+    // Stand-in modem in `searching` state (unregistered) whose SIM lists stand-in number `5550198`.
+    // No real emergency number is ever dialled.
+    std::fs::write(
+        &mmcli,
+        r#"#!/bin/sh
+cd "$(dirname "$0")"
+case "$*" in
+  "-J -L") echo '{"modem-list":["/org/freedesktop/ModemManager1/Modem/0"]}' ;;
+  "-J -m 0")
+    STATE=$(cat state 2>/dev/null || echo searching)
+    echo "{\"modem\":{\"dbus-path\":\"/org/freedesktop/ModemManager1/Modem/0\",\"generic\":{\"state\":\"$STATE\",\"sim\":\"/org/freedesktop/ModemManager1/SIM/0\"},\"voice\":{\"call\":[]}}}"
+    ;;
+  "-J -i 0")
+    echo sim_read >> log
+    if [ -f sim_fail ]; then exit 1; fi
+    echo '{"sim":{"dbus-path":"/org/freedesktop/ModemManager1/SIM/0","properties":{"emergency-numbers":["5550198"]}}}'
+    ;;
+  "-J -m 0 --voice-list-calls") echo '{"modem.voice.call":[]}' ;;
+  *--voice-create-call=*)
+    echo "dial:$*" >> log
+    echo /org/freedesktop/ModemManager1/Call/4
+    ;;
+  *"--start"*) : ;;
+  *"-o 4"*)
+    echo '{"call":{"dbus-path":"/org/freedesktop/ModemManager1/Call/4","properties":{"number":"5550198","direction":"outgoing","state":"active"}}}'
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mmcli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let modem = Arc::new(MmcliModemBackend::with_binary(
+        mmcli.display().to_string(),
+        Duration::from_secs(10),
+    ));
+    let service = CallService::with_parts(
+        dir.path().join("calls"),
+        modem,
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    assert!(matches!(
+        service.watch_modem().await,
+        CallModemState::Watching { .. }
+    ));
+
+    let agent = AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
+        session_id: "room".into(),
+        agent_id: "agent".into(),
+        instruction: "ask for help".into(),
+        opening: None,
+        context: Default::default(),
+        system_prompt_additions: None,
+    };
+
+    // 1. Agent is refused for SIM-listed and country-prefixed emergency numbers (never dials).
+    for number in [
+        "5550198",
+        " 555-0198 ",
+        "+358 555-0198",
+        "00358 555-0198",
+        "+358 112",
+        "00358 112",
+    ] {
+        let outcome = service
+            .place_for_agent(number, agent.clone(), person("phone"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, PlaceOutcome::EmergencyNumber(_)),
+            "agent must be refused for `{number}`"
+        );
+    }
+    let log_before_person = std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log_before_person.contains("dial:"),
+        "agent must never dial emergency numbers: {log_before_person}"
+    );
+
+    // 2. Person's dial of ordinary numbers on an unregistered (`searching`) modem is still refused
+    //    (proving subscriber numbers ending in 112 are NOT misclassified as emergency numbers).
+    for ordinary in ["+491701234567", "+491701234112", "1121", "5550100"] {
+        let err = service.place(ordinary, person("phone")).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Only emergency numbers are available"),
+            "ordinary `{ordinary}` must hit service check, got: {err}"
+        );
+    }
+
+    // 3. Person's dial of SIM-listed emergency number (plain, formatted, +country, 00country)
+    //    goes out immediately WITHOUT the service check and WITHOUT re-reading the SIM.
+    let log_before_emergency = std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
+    let sim_reads_before = log_before_emergency
+        .lines()
+        .filter(|line| *line == "sim_read")
+        .count();
+    let mut last_call_id = String::new();
+    for raw in ["5550198", " 555-0198 ", "+358 555-0198", "00358 555-0198"] {
+        let placed = service.place(raw, person("phone")).await.unwrap();
+        last_call_id = placed.call_id;
+    }
+    let log_after_person = std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
+    let sim_reads_after = log_after_person
+        .lines()
+        .filter(|line| *line == "sim_read")
+        .count();
+    assert_eq!(
+        sim_reads_before, sim_reads_after,
+        "dial() must use cached SIM emergency numbers and never re-read the SIM at dial time"
+    );
+
+    // 4. Hand-over to agent is refused on an active call to a SIM-listed emergency number.
+    let hand_err = service
+        .hand_to_agent(&last_call_id, agent.clone(), person("phone"))
+        .await
+        .err()
+        .expect("hand_to_agent must refuse SIM emergency call");
+    assert!(
+        hand_err
+            .to_string()
+            .contains("An emergency call stays with you"),
+        "hand_to_agent must refuse SIM emergency call, got: {hand_err}"
+    );
+
+    // 5. If SIM emergency list cannot be read (`mmcli -i` fails), watch_modem() still succeeds
+    //    and an ordinary registered dial is never delayed or broken.
+    std::fs::write(dir.path().join("sim_fail"), "1").unwrap();
+    std::fs::write(dir.path().join("state"), "registered").unwrap();
+    let modem2 = Arc::new(MmcliModemBackend::with_binary(
+        mmcli.display().to_string(),
+        Duration::from_secs(10),
+    ));
+    let service2 = CallService::with_parts(
+        dir.path().join("calls2"),
+        modem2,
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    assert!(matches!(
+        service2.watch_modem().await,
+        CallModemState::Watching { .. }
+    ));
+    service2.place("5550100", person("phone")).await.unwrap();
+}
+
 #[tokio::test]
 async fn row_1371_contact_lookup_runs_at_most_once_per_unknown_caller() {
     let phone = Phone::new("calls-book-contact-lookup-once").await;

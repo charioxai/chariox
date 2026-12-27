@@ -202,11 +202,11 @@ impl Drop for HandingOver<'_> {
 }
 
 /// The agent takes over a connected call the person talks on.
-fn can_hand_over(call: &CallSnapshot) -> Result<(), DaemonError> {
+fn can_hand_over(call: &CallSnapshot, sim_numbers: &[String]) -> Result<(), DaemonError> {
     if call
         .number
         .as_deref()
-        .is_some_and(|number| is_emergency_number(number, &[]))
+        .is_some_and(|number| is_emergency_number(number, sim_numbers))
     {
         return Err(refuse(
             "call_emergency",
@@ -1052,7 +1052,7 @@ impl CallService {
     ) -> Result<PlaceOutcome, DaemonError> {
         let number = normalize_dial_number(number)
             .map_err(|error| refuse("call_invalid_number", format!("{error}."), false))?;
-        if is_emergency_number(&number, &[]) {
+        if self.is_emergency_number(&number) {
             crate::logging::info_with_fields(
                 "calls.emergency",
                 "an agent call to an emergency number was refused",
@@ -1478,7 +1478,7 @@ impl CallService {
         let talking = self
             .open_call(call_id)
             .ok_or_else(|| refuse("call_not_found", "The call ended.", false))?;
-        can_hand_over(&talking)?;
+        can_hand_over(&talking, &self.emergency_numbers())?;
         self.agent_busy()?;
         // Answer returns while the handset bridge starts; the bridge handle is settled after it.
         self.audio_settled().await;
@@ -1520,13 +1520,15 @@ impl CallService {
         log_step(call_id, "voice_ready");
         // A mute or speaker change of the last moment ends first; the call itself may have ended meanwhile.
         self.audio_settled().await;
-        let tracked = match self.begin_action(call_id, can_hand_over) {
-            Ok(tracked) => tracked,
-            Err(error) => {
-                engine.close().await;
-                return Err(error);
-            }
-        };
+        let emergency_numbers = self.emergency_numbers();
+        let tracked =
+            match self.begin_action(call_id, |call| can_hand_over(call, &emergency_numbers)) {
+                Ok(tracked) => tracked,
+                Err(error) => {
+                    engine.close().await;
+                    return Err(error);
+                }
+            };
         // Detach any active remote client audio stream before the agent takes ownership of the line.
         self.stop_remote_audio(call_id, "handed_to_agent");
         let bridge = Arc::clone(&self.bridge);
