@@ -2071,3 +2071,72 @@ test("Row 1097: top-level Page.frameNavigated fails in-flight Page.captureScreen
   assert.deepEqual(await shotB, { data: "cG5n" });
   await connection.close();
 });
+
+test("Row 2285 v6: hasActiveUpload tracks in-flight POST/PUT/PATCH bodies, ignores Ping beacons, and clears on completion or detach", async () => {
+  const browser = new BrowserCdpClient({ connectionFactory: async () => ({ send: async () => ({}), subscribe: () => () => {}, close: async () => {}, isOpen: () => true }) });
+  browser.sessionsByTarget.set("target-u", "session-u");
+  browser.targetsBySession.set("session-u", "target-u");
+
+  // Ping beacon with POST body must not block idle freeze.
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "session-u",
+    params: { requestId: "ping-1", type: "Ping", request: { method: "POST", hasPostData: true } },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), false, "Ping beacon is not treated as an active upload");
+
+  // GET request must not count as an upload.
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "session-u",
+    params: { requestId: "get-1", type: "Fetch", request: { method: "GET", hasPostData: false } },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), false);
+
+  // Real POST upload with body marks target as actively uploading until loadingFinished.
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "session-u",
+    params: { requestId: "ul-1", type: "Fetch", request: { method: "POST", hasPostData: true } },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), true, "in-flight POST with body is tracked as active upload");
+
+  browser.recordConnectionEvent({
+    method: "Network.loadingFinished",
+    sessionId: "session-u",
+    params: { requestId: "ul-1" },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), false, "loadingFinished clears active upload");
+
+  // Child OOPIF session upload is also detected via frameSessions.sessionsForTarget.
+  const childConn = { send: async () => ({}), close: async () => {} };
+  browser.connection = childConn;
+  browser.frameSessions.sessions.set("child-u", { targetId: "target-u", frameId: "f1", parentSessionId: "session-u", connection: childConn });
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "child-u",
+    params: { requestId: "ul-child", type: "XHR", request: { method: "PUT", hasPostData: true } },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), true, "child OOPIF upload is tracked");
+  browser.recordConnectionEvent({
+    method: "Network.loadingFailed",
+    sessionId: "child-u",
+    params: { requestId: "ul-child" },
+  });
+  assert.equal(browser.hasActiveUpload("target-u"), false, "loadingFailed clears child upload");
+
+  // Detaching a child OOPIF session (handled by frameSessions.observe) clears uploadRequestsBySession without leaking.
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "child-u",
+    params: { requestId: "ul-child-2", type: "XHR", request: { method: "POST", hasPostData: true } },
+  });
+  assert.equal(browser.uploadRequestsBySession.has("child-u"), true);
+  browser.recordConnectionEvent({
+    method: "Target.detachedFromTarget",
+    params: { sessionId: "child-u", targetId: "child-target" },
+  });
+  assert.equal(browser.uploadRequestsBySession.has("child-u"), false, "child OOPIF detach clears uploadRequestsBySession");
+  assert.equal(browser.hasActiveUpload("target-u"), false);
+  await browser.close();
+});

@@ -1017,6 +1017,7 @@ export class Mirror2 {
   invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); }
   dispose(stream) {
     stream.disposed = true;
+    if (stream.disposeAbort) { stream.disposeAbort.abort(); stream.disposeAbort = null; }
     stream.staleFallbackWake?.(); stream.staleFallbackWake = null;
     stream.frozenWake?.(); stream.frozenWake = null;
     stream.pushWake?.(); stream.pushWake = null; stream.pushedDeltas = null;
@@ -1152,7 +1153,7 @@ export class Mirror2 {
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
-    if (command.flush) { this.endQueued(stream); this.noteHidden(stream); }
+    if (command.flush) { this.endQueued(stream); this.noteHidden(stream, { left: command.left === true }); }
     const hurry = stream.hurry;
     // The credit's own clock starts here: waiting behind an earlier credit of the subscription spends it too.
     const hard = arrival + Math.min(wait + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), KERNEL_CONTROLLER_DEADLINE_MS - 1000);
@@ -1206,28 +1207,29 @@ export class Mirror2 {
       for (const place of before) if (place.queued && stream.queued.has(place)) place.end();
     }, QUEUED_CREDIT_MS).unref?.();
   }
-  // Row 1905: which copies a person sees, for the choice of the one that gives its place up. A viewer sends a flush when it
-  // hides a page and then keeps to one question; a page that is seen has several open, also after any other flush. So a flush
-  // counts as a hide until two questions that came after it are open together.
-  noteHidden(stream) {
+  // Row 1905 / 1826 / 2285: which copies a person sees. A plain flush (dark screen, lock+dark, or synchronize)
+  // marks hiddenAt for credit fairness while keeping activeTarget watched (Row 1826, music goes on); a flush with
+  // left:true (Home or lock with lit screen) immediately retires region leases and marks the stream left so even
+  // activeTarget stops capture and silent tabs rest after 5 s.
+  noteHidden(stream, { left = false } = {}) {
     stream.hiddenAt = this.hides = (this.hides ?? 0) + 1;
+    if (left) stream.left = true;
     stream.asked = new Set();
+    const tab = this.host.tabs?.get(stream.tab_id);
+    if (left || !tab || tab.target_id !== this.host.activeTarget) {
+      this.regions.retireStream(stream, 'stream_hidden');
+    }
     this.host.noteMirrorHidden?.(stream.tab_id);
   }
   noteAsked(stream, place) {
     const asked = stream.asked ??= new Set(); asked.add(place);
     if (asked.size > 1) {
       const wasHidden = stream.hiddenAt !== undefined;
-      stream.seen = true; stream.hiddenAt = undefined;
+      stream.seen = true; stream.hiddenAt = undefined; stream.left = false;
       if (wasHidden) {
         stream.frozenWake?.();
         void this.service.ensureRenderHold?.(stream);
-        const tab = this.host.tabs?.get(stream.tab_id);
-        if (tab?.target_id) {
-          // Row 665: a hidden background pane woken via 2-credit mirror2.wake() without show_tab must restore its background hold.
-          if (this.host.activeTarget && tab.target_id !== this.host.activeTarget) void this.host.holdBackground?.(tab).catch(() => {});
-          if (this.host.frozenTargets?.has(tab.target_id) || this.host.freezingTargets?.has(tab.target_id)) void this.host.wakeTarget?.(tab.target_id).catch(() => {});
-        }
+        this.host.onMirrorStreamShown?.(stream.tab_id);
       }
     }
     return () => { asked.delete(place); };
@@ -1330,14 +1332,21 @@ export class Mirror2 {
   // A credit that outlasts its deadline ends as a busy renderer; the abandoned build stops at its next checkpoint
   // (it may still hold a renderer call) and issues nothing, so the next credit rebuilds once it has settled.
   async withinDeadline(stream, signal, end, run) {
+    if (stream.disposed) throw new Error('MP-11: stale or foreign mirror');
     const limit = new AbortController(), ms = Math.max(0, end - Date.now());
-    let timer;
+    const disposeCtrl = stream.disposeAbort ??= new AbortController();
+    let timer, onDisposed;
+    const disposed = new Promise((_, reject) => {
+      onDisposed = () => { limit.abort(); reject(new Error('MP-11: stale or foreign mirror')); };
+      if (disposeCtrl.signal.aborted || stream.disposed) onDisposed();
+      else disposeCtrl.signal.addEventListener('abort', onDisposed, { once: true });
+    });
     const expired = new Promise((_, reject) => { timer = setTimeout(() => { limit.abort(); reject(Object.assign(new Error(`browser CDP method credit timed out after ${ms}ms`), { code: 'browser_cdp_timeout' })); }, ms); });
-    const running = run(signal ? AbortSignal.any([signal, limit.signal]) : limit.signal);
+    const running = run(signal ? AbortSignal.any([signal, limit.signal, disposeCtrl.signal]) : AbortSignal.any([limit.signal, disposeCtrl.signal]));
     running.catch(() => {});
-    try { return await Promise.race([running, expired]); }
+    try { return await Promise.race([running, expired, disposed]); }
     catch (error) {
-      if (limit.signal.aborted && !signal?.aborted) {
+      if (limit.signal.aborted && !signal?.aborted && !stream.disposed) {
         stream.resetAt = Math.max(stream.resetAt ?? 0, stream.issued + 1);
         // The abandoned build may still commit an awaited read to the stream: the next credit builds after it settled.
         const settled = running.then(() => {}, () => {}).then(() => { if (stream.abandoned === settled) stream.abandoned = null; });
@@ -1345,7 +1354,7 @@ export class Mirror2 {
       }
       throw error;
     }
-    finally { clearTimeout(timer); }
+    finally { clearTimeout(timer); if (onDisposed) disposeCtrl.signal.removeEventListener('abort', onDisposed); }
   }
   async build(stream, command, scope, signal, deadline = Date.now(), hurry = stream.hurry) {
     this.service.require(command.subscription_id, scope, command.generation);
@@ -1382,6 +1391,9 @@ export class Mirror2 {
     const mark = name => { this.host.timing?.(`mirror2_${name}`, stage); stage = timestamp(); };
     const busyMs = this.busyMs ?? BUSY_RENDERER_MS, patience = () => Math.max(Math.min(1000, busyMs), busyMs - (timestamp() - started));
     const delta = () => Math.max(1000, Math.min(busyMs, CREDIT_PATIENCE_MS) - (timestamp() - started));
+    const assertLiveStream = () => {
+      if (stream.disposed || this.service.streams.get(command.subscription_id) !== stream) throw new Error('MP-11: stale or foreign mirror');
+    };
     if (stream.hiddenAt === undefined && !stream.releaseRender) {
       await this.service.ensureRenderHold?.(stream);
       assertNotCancelled(signal);
@@ -1712,16 +1724,19 @@ export class Mirror2 {
         const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
         // The old document's poll may answer late (its page outlives the commit): the commit ends this credit now.
         if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
+        assertLiveStream();
         this.askBehindRead(stream, world);
         const more = await processDelta(drained);
+        assertLiveStream();
         assertNotCancelled(signal);
         if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
+          assertLiveStream();
           resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
         }
-        if (this.empty(stream, source)) await this.askWheel(stream, world);
+        if (this.empty(stream, source)) { assertLiveStream(); await this.askWheel(stream, world); }
       }
       if (!leavingSource && this.isLeaving(tab, world)) {
         leavingSource = true;
@@ -1734,6 +1749,7 @@ export class Mirror2 {
         && (leavingSource ? this.emptyDom(stream, source) : (this.empty(stream, source) && !this.sheetsDue(stream)))
         && Date.now() < deadline && stream.hurry === hurry && !moved();
     } catch (error) {
+      assertLiveStream();
       assertNotCancelled(signal);
       assertDocument();
       // A renderer that does not answer is busy, not an observer verdict: no video fallback and no further renderer fence.
@@ -1750,6 +1766,7 @@ export class Mirror2 {
     if (yielded && !fallback) throw MIRROR_YIELD;
     if (fallback) resources = [];
     mark('observe_resources');
+    assertLiveStream();
     assertDocument();
     if (source?.ops?.some(op => !op.continued)) stream.wheelDirty = true;
     if (!fallback && !leavingSource) {
@@ -1757,6 +1774,7 @@ export class Mirror2 {
     }
     let sheets = [];
     if (!leavingSource) try {
+      assertLiveStream();
       // Prune large delta-loaded external stylesheets to currently matched rules (reading fresh
       // responses, never stale sheetSources) so multi-chunk SSR/Next.js bundles ship together
       // in one packet instead of splitting across RTTs via sheetsWithinBudget.
@@ -1839,6 +1857,7 @@ export class Mirror2 {
     const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
     const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
+    assertLiveStream();
     if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());

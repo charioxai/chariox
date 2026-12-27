@@ -149,6 +149,10 @@ pub enum KernelBrowserCommand {
         /// Protocol 1102: materialize all scroll-gated deferred mirror2 subtrees on demand (Find / Select-All / cross-band selection).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         materialize: Option<bool>,
+        /// Protocol 1119 (row 2285): paired with `flush: true` when the person left the page (Home or lit lock screen),
+        /// distinguishing away/rest from a dark screen (plain `flush: true`, row 1826).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left: Option<bool>,
     },
     MirrorClose {
         subscription_id: String,

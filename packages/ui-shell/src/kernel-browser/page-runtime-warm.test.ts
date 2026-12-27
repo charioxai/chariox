@@ -397,3 +397,57 @@ test("row 1448 a press in the page copy lets the first video picture through, on
   t.mock.timers.tick(200); await settle(); page.pressed(); assert.equal(armed, 1)
   await page.close(); page.pressed(); assert.equal(armed, 1)
 })
+
+test("row 2285 / 1826: viewer sends left:true on Home/lit-lock, omits left on dark/lock+dark, and keeps dark-screen stream across syncHideGrace", async t => {
+  t.after(() => setPageScreenBlanked(false))
+  const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)) }
+  const watched = makeWatched(true), { container, canvas } = makeFakeDom()
+  const rests: Array<boolean> = []
+  let closed = 0, graceMs = 60_000
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1119, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-signals", generation: 1, device_scale_factor: 1 },
+    container, canvas, watched, hideGraceMs: () => graceMs, onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror2: async () => ({
+      renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" },
+      close: async () => { closed++ },
+      input: async () => {},
+      synchronize: async () => {},
+      wake() {},
+      rest(options?: { left?: boolean }) { rests.push(options?.left === true) },
+    }) as never,
+    display: async () => { throw Error("unused") },
+    preloadDisplay: () => {},
+  })
+  t.after(() => page.close())
+  await settle()
+
+  // 1. Home (screen lit, watched=false): sends left:true.
+  watched.set(false)
+  assert.deepEqual(rests, [true], "Home sends left:true")
+  watched.set(true)
+
+  // 2. Screen dark by itself (or lock+dark): omits left, and phone syncHideGrace (graceMs=0) keeps the resting stream open.
+  setPageScreenBlanked(true)
+  graceMs = 0
+  watched.set(false)
+  page.syncHideGrace()
+  assert.deepEqual(rests, [true, false], "dark screen / lock+dark omits left")
+  assert.equal(closed, 0, "syncHideGrace keeps dark-screen resting stream alive")
+
+  // 3. Screen turns back on while still locked/hidden (lit lock): closes immediately when graceMs=0.
+  setPageScreenBlanked(false)
+  await settle()
+  assert.equal(closed, 1, "leaving dark screen into lit lock closes immediately when suspended (graceMs=0)")
+
+  // 4. Desktop dark -> lit-lock/hidden (graceMs > 0): emits left:true immediately when screen wakes while still hidden.
+  graceMs = 60_000
+  watched.set(true)
+  await settle()
+  setPageScreenBlanked(true)
+  watched.set(false)
+  assert.deepEqual(rests, [true, false, false], "re-entering dark screen omits left")
+  setPageScreenBlanked(false)
+  assert.deepEqual(rests, [true, false, false, true], "screen waking while still hidden/locked sends left:true")
+})
