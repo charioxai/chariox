@@ -66,6 +66,9 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   const access = accessModeOf((modeRow.value || "build") as "build" | "plan", (permissionRow.value || "yolo") as "required" | "yolo")
   useEffect(() => { if (kernel && provider && account && selection.picks.account) navigator.warmLaunch(kernel, { provider, account }) }, [navigator, kernel, provider, account, selection.picks.account])
 
+  const refreshModels = () => {
+    if (kernel) navigator.warmLaunch(kernel, provider && account && selection.picks.account ? { provider, account } : undefined, undefined, { refresh: true })
+  }
   const activeServiceTier = form.create.ready ? form.create.options.serviceTier ?? "" : selection.picks.serviceTier ?? ""
   const variantOptions = useMemo(() => variantRow.options.filter(option => option.value !== ""), [variantRow.options])
   const openRow = open && open.key !== "access" ? form.rows.find(row => row.key === open.key) : null
@@ -137,7 +140,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
         aria-haspopup="dialog"
         aria-expanded={phoneSheetOpen}
         aria-label={`Select model: ${modelLabel}${ariaDetails ? ` (${ariaDetails})` : ""}`}
-        onClick={() => setSheetOpen(true)}
+        onClick={() => { if (!phoneSheetOpen) { refreshModels(); setSheetOpen(true) } }}
       >
         {provider ? <ProviderIcon provider={provider} /> : null}
         <span className="phone-model-trigger-name">{modelLabel}</span>
@@ -185,7 +188,12 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
         : key === "variant" ? variantOptions.length === 0 && !activeServiceTier && !modelRow.value
         : !row.options.length
       const tipDisplay = key === "model" && modeLabel ? `${display} (${modeLabel})` : (key === "workspace" ? row.display : display)
-      return <button key={key} type="button" className={`prompt-setting prompt-setting-${key}`} data-new-room-config-field={key} aria-label={`${row.label}: ${key === "model" && modeLabel ? `${display} (${modeLabel})` : display}`} aria-busy={row.display === null && loading || undefined} aria-haspopup="menu" aria-expanded={open?.key === key} disabled={disabled} data-tooltip={`${row.label}: ${tipDisplay}`} onClick={event => { if (key === "workspace") openNewRoom(); else setOpen(open?.key === key ? null : { key, anchor: event.currentTarget }) }}>
+      return <button key={key} type="button" className={`prompt-setting prompt-setting-${key}`} data-new-room-config-field={key} aria-label={`${row.label}: ${key === "model" && modeLabel ? `${display} (${modeLabel})` : display}`} aria-busy={row.display === null && loading || undefined} aria-haspopup="menu" aria-expanded={open?.key === key} disabled={disabled} data-tooltip={`${row.label}: ${tipDisplay}`} onClick={event => {
+        if (key === "workspace") { openNewRoom(); return }
+        const opening = open?.key !== key
+        if (opening && (key === "model" || key === "account")) refreshModels()
+        setOpen(opening ? { key, anchor: event.currentTarget } : null)
+      }}>
         {key === "workspace" ? <Icon name="folder" /> : key === "worktree" ? <Icon name="branch" /> : key === "model" && provider ? <ProviderIcon provider={provider} /> : key === "account" ? <Icon name="agent" /> : key === "variant" ? <Icon name="sliders" /> : null}
         {key === "variant" && speedLabel ? (
           <>

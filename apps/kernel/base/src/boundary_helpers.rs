@@ -802,14 +802,50 @@ pub fn text_link_for_thread(link: &str, thread: &str) -> Option<String> {
 
 // --- runtime::provider_catalog_control ---
 
+fn canonical_catalog_cache_request(
+    request: &GetProviderCatalogRequest,
+) -> GetProviderCatalogRequest {
+    let provider = request
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            crate::provider::canonical_provider_family(value)
+                .unwrap_or(value)
+                .to_string()
+        });
+    let mut account_profiles = std::collections::BTreeMap::new();
+    for (family, profile_id) in &request.account_profiles {
+        let canonical = crate::provider::canonical_provider_family(family)
+            .unwrap_or(family.as_str())
+            .to_string();
+        if account_profiles
+            .insert(canonical, profile_id.clone())
+            .is_some()
+        {
+            return request.clone();
+        }
+    }
+    if let Some(focus) = provider.as_deref() {
+        account_profiles.retain(|family, _| family == focus);
+    }
+    GetProviderCatalogRequest {
+        provider,
+        account_profiles,
+        execution_location: request.execution_location.clone(),
+    }
+}
+
 pub fn provider_catalog_cache_key(
     owner_user_id: &str,
     request: &GetProviderCatalogRequest,
 ) -> String {
+    let normalized = canonical_catalog_cache_request(request);
     format!(
         "{}:{}",
         owner_user_id,
-        serde_json::to_string(request).expect("provider catalog request serializes")
+        serde_json::to_string(&normalized).expect("provider catalog request serializes")
     )
 }
 

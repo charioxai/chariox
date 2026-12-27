@@ -69,7 +69,7 @@ const PhonePromptSettings = memo(function PhonePromptSettings({ navigator, agent
       aria-expanded={phoneSheetOpen && Boolean(config)}
       aria-label={`Select model: ${modelLabel}${ariaDetails ? ` (${ariaDetails})` : ""}`}
       disabled={!config}
-      onClick={() => { if (config) setSheetOpen(true) }}
+      onClick={() => { if (config && !phoneSheetOpen) { settings.warm("model"); setSheetOpen(true) } }}
     >
       {config && hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null}
       <span className="phone-model-trigger-name">{modelLabel}</span>

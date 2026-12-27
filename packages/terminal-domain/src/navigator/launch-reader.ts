@@ -5,7 +5,7 @@
 // popup as soon as it arrives, and read again when the kernel announces a change or a read goes stale. A read that
 // fails is read again by the reader itself on a growing pause, for as long as the link is up, until the kernel answers.
 import { providerAccountFamily } from "../launch/account-options.js"
-import { catalogRequest, readCatalogReply, readWorktreesReply, worktreesRequest, launchCatalogScopeKey, type CatalogRevisions, type LaunchCatalogScope, type LaunchCatalog } from "../launch/launch-data.js"
+import { catalogRefreshRequest, catalogRequest, readCatalogReply, readWorktreesReply, worktreesRequest, launchCatalogScopeKey, type CatalogRevisions, type LaunchCatalogScope, type LaunchCatalog } from "../launch/launch-data.js"
 import { announcesMissedEvents, announcesUnlock, withheldByDeviceLock, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
 import { boundedSend } from "./bounded-send.js"
 import { readBackoff } from "./read-backoff.js"
@@ -27,8 +27,8 @@ export interface LaunchReaderDeps {
 }
 
 export interface LaunchReader {
-  /** Reads what is missing, stale or not yet confirmed on this link. Reads in flight are not repeated; `force` bypasses backoff. */
-  warm(scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean }): void
+  /** Reads what is missing, stale or not yet confirmed on this link. Reads in flight are not repeated; `force` bypasses backoff; `refresh` asks the kernel to renew a model list older than 5 minutes when opening the model picker. */
+  warm(scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean; readonly refresh?: boolean }): void
   /** The link is ready again: what failed while it was away is read at once, not after the pause of its last failure. */
   linkReturned(): void
   hear(event: KernelEventRecord): void
@@ -93,6 +93,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
   let lastCatalogRevision: number | null = null
   const scopes = new Map<string, LaunchCatalogScope>()
   const scopeFlights = new Set<string>()
+  const refreshFlights = new Set<string>()
   const scopeConfirmed = new Set<string>()
   const scopeAgain = new Set<string>()
   /** Scopes refused as provider_profile_unavailable; stay quiet until the kernel announces a catalog change or refreshed inventory contains them. */
@@ -298,7 +299,25 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     else if (ready()) start(part)
   }
   const due = (part: Part) => !confirmed.has(part) || deps.now() - confirmed.get(part)! >= deps.freshMs
-  const warm = (scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean }) => {
+  const refreshCatalog = (scope?: LaunchCatalogScope) => {
+    if (!ready()) return
+    const key = scope ? launchCatalogScopeKey(scope) : ""
+    if (scope && (unavailableScopes.has(key) || localScopeAccountKnownMissing(scope, confirmedCatalog()))) return
+    if (refreshFlights.has(key)) return
+    refreshFlights.add(key)
+    // The immediate response can still be the old list. Only a snapshot
+    // following client_catalog_changed can advance the catalog and its revisions together.
+    void send(catalogRefreshRequest(scope)).catch(error => {
+      if (!deps.live()) return
+      if (!scope) { failedRead("catalog"); return }
+      deps.update({ accountCatalogProblems: { ...deps.current().accountCatalogProblems, [key]: error instanceof Error ? error.message : String(error) } })
+    }).finally(() => { refreshFlights.delete(key) })
+  }
+  const warm = (scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean; readonly refresh?: boolean }) => {
+    if (options?.refresh) {
+      refreshCatalog(scope)
+      return
+    }
     if (options?.force) {
       forgive("defaults")
       forgive("catalog")
