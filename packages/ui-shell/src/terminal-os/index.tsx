@@ -1174,7 +1174,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       if (phoneAssistant?.focused) return focus(phoneAssistant.key)
       // When a floating phone Assistant opened or sits parked beside the standalone Browser, keep the Browser composer aimed at that Assistant.
       if (phoneAssistant && navTab && featureId(navTab) === "browser") return focus(phoneAssistant.key)
-      return null
     }
     // The focused window's tab (as the navigation signature reads it). A window opened without a choice shows the person's own default;
     // it records that choice (assistants-window.tsx) at once, and never steals another person's assistant when none is marked default.
@@ -1491,6 +1490,16 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const onDockOpenSettings = useCallback(() => dockHandlersRef.current.openSettings(), [])
   const onDockToggleAgentsPanel = useCallback(() => dockHandlersRef.current.toggleAgentsPanel(), [])
   const phoneCalendar = useMemo(() => machineApps.find(app => app.kernelId === phoneKernel && app.appId === "com.chariox.calendar" && app.channel === "release"), [machineApps, phoneKernel])
+  const onAssistantPromptSubmitted = floating
+    ? (row: PersonAssistantRow) => {
+        setChosenPhoneAssistantKey(assistantKey(row))
+        if (!phoneAssistant?.focused && navTab && featureId(navTab) === "assistants") {
+          change?.(current => openProgram(current, { programId: "assistants", kernelId: null, assistantKey: assistantKey(row) }))
+          return
+        }
+        setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
+      }
+    : openAssistant
   const shellChromeHandlersRef = useRef({
     onDesk: returnToDesk,
     onSettingsSection: openSettingsSection,
@@ -1498,9 +1507,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     openDictationSettings,
     openVaultById,
     openRoom,
-    onAssistantPromptSubmitted: floating
-      ? (row: PersonAssistantRow) => { const key = assistantKey(row); setChosenPhoneAssistantKey(key); setPhoneAssistant(current => ({ key, sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true })) }
-      : openAssistant,
+    onAssistantPromptSubmitted,
   })
   shellChromeHandlersRef.current = {
     onDesk: returnToDesk,
@@ -1509,9 +1516,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     openDictationSettings,
     openVaultById,
     openRoom,
-    onAssistantPromptSubmitted: floating
-      ? row => { const key = assistantKey(row); setChosenPhoneAssistantKey(key); setPhoneAssistant(current => ({ key, sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true })) }
-      : openAssistant,
+    onAssistantPromptSubmitted,
   }
   const onPanelChoiceApplied = useCallback((applied: PanelChoice) => {
     setPanelChoice(current => current === applied ? null : current)
