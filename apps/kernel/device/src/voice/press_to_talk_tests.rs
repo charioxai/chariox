@@ -1691,3 +1691,121 @@ async fn row_2557_locked_listen_with_only_stranger_shows_another_voice_and_sends
         "stranger words must never be returned as heard text"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn row_2557_ends_after_foreground_speaker_stops_despite_background_talkers_and_cuts_their_words(
+) {
+    struct CaptureStt {
+        seen_pcm: Mutex<Vec<Vec<u8>>>,
+    }
+    impl CallTranscriber for CaptureStt {
+        fn early_decode(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            self.seen_pcm.lock().unwrap().push(sound.to_vec());
+            Box::pin(async { Ok("What is the capital of Norway?".to_owned()) })
+        }
+    }
+
+    // Background talkers fluctuating between -44 dBFS (amp 206) and -39 dBFS (amp 367),
+    // 13 to 18 dB below the foreground owner at -27 dBFS (amp 1463).
+    // 1.6 s background chatter before the owner starts -> 2.0 s owner -> 12.0 s background chatter.
+    let mut parts: Vec<(i16, u64)> = Vec::new();
+    for i in 0..8 {
+        parts.push((if i % 2 == 0 { 220 } else { 340 }, 200));
+    }
+    parts.push((1463, 2_000));
+    for i in 0..60 {
+        parts.push((if i % 3 == 0 { 350 } else { 220 }, 200));
+    }
+
+    let stt = Arc::new(CaptureStt {
+        seen_pcm: Mutex::new(Vec::new()),
+    });
+    let (last, _, elapsed) = hear(&parts, stt.clone()).await;
+    assert_eq!(last.state, LockTalkState::Heard);
+
+    // Owner finishes at t = 3.6 s; listening must end ~1.2 s later (well under 6 s total),
+    // NOT run to the 30 s LONGEST cap.
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "listening must end after the foreground speaker stops, not hang to 30 s (elapsed={elapsed:?})"
+    );
+
+    // Leading and trailing background chatter must be trimmed from the PCM sent to STT:
+    // 2.0 s owner + <= 0.4 s lead + <= 0.4 s tail <= 3.0 s total.
+    let captured = stt.seen_pcm.lock().unwrap();
+    let final_pcm = captured.last().expect("final STT pass must run");
+    let captured_secs = final_pcm.len() as f64 / SECOND_OF_SOUND as f64;
+    assert!(
+        (1.9..=3.1).contains(&captured_secs),
+        "STT audio must keep the 2.0 s foreground speaker while cutting leading/trailing background chatter (got {captured_secs:.2}s)"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_2557_discards_early_decoded_pre_owner_chatter_and_keeps_fading_tail_and_quiet_1m() {
+    struct LabelByLevelStt {
+        seen_pcm: Mutex<Vec<Vec<u8>>>,
+    }
+    impl CallTranscriber for LabelByLevelStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            self.seen_pcm.lock().unwrap().push(sound.to_vec());
+            let has_bg_only = sound
+                .as_chunks::<VAD_FRAME_BYTES>()
+                .0
+                .iter()
+                .all(|f| pcm16_rms_dbfs(f) < -33.0);
+            let text = if has_bg_only {
+                "background chatter".to_owned()
+            } else {
+                "owner request".to_owned()
+            };
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(text)
+            })
+        }
+    }
+
+    // 1. Pre-owner chatter triggers early decode before the -27 dBFS owner begins; final words
+    // must contain only the foreground speaker and exclude pre-owner chatter.
+    let mut parts: Vec<(i16, u64)> = vec![(340, 1_400), (1463, 2_000), (340, 4_000)];
+    let stt = Arc::new(LabelByLevelStt {
+        seen_pcm: Mutex::new(Vec::new()),
+    });
+    let (last, _, elapsed) = hear(&parts, stt.clone()).await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert_eq!(last.words, "owner request");
+    assert!(elapsed < Duration::from_secs(6), "elapsed={elapsed:?}");
+
+    // 2. Speaker who fades -8 dB at the end of a sentence + 0.8 s hesitation keeps all speech.
+    parts = vec![
+        (ROOM, 400),
+        (1463, 1_200),
+        (ROOM, 800),
+        (1463, 600),
+        (580, 1_000), // -35 dBFS (-8 dB below -27 dBFS)
+        (ROOM, 3_000),
+    ];
+    let stt_fade = Arc::new(LabelByLevelStt {
+        seen_pcm: Mutex::new(Vec::new()),
+    });
+    let (last_fade, _, elapsed_fade) = hear(&parts, stt_fade.clone()).await;
+    assert_eq!(last_fade.state, LockTalkState::Heard);
+    assert!(
+        elapsed_fade >= Duration::from_millis(4_600),
+        "fading tail + hesitation must not cut off early (elapsed={elapsed_fade:?})"
+    );
+
+    // 3. Quiet 1 m speaker (-45 dBFS, amp 184) in quiet room still works identically.
+    let stt_quiet = Arc::new(LabelByLevelStt {
+        seen_pcm: Mutex::new(Vec::new()),
+    });
+    let (last_quiet, _, _) = hear(&[(ROOM, 500), (184, 2_000), (ROOM, 3_000)], stt_quiet).await;
+    assert_eq!(last_quiet.state, LockTalkState::Heard);
+}

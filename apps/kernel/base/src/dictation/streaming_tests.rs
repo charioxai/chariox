@@ -1687,6 +1687,107 @@ fn row1245_phone_call_vad_keeps_540ms_pause_intact_and_endpoints_at_600ms() {
     assert_eq!(detector.last_utterance_stats().unwrap().speech_frames, 30);
 }
 
+#[test]
+fn row_2557_foreground_voice_ends_over_background_talkers_without_affecting_quiet_speakers() {
+    let mut detector = BargeInDetector::for_phone_call()
+        .ending_after(60)
+        .tracking_foreground_voice();
+    // Alternating -44 dBFS (206) and -39 dBFS (367) background chatter, plus isolated 40 ms
+    // -35 dBFS (580) vowel crests — 13 to 18 dB below the -27 dBFS (1463) foreground speaker.
+    let bg_lo = 206_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    let bg_hi = 367_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    let bg_crest = 580_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    let owner = 1463_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+
+    // Pre-speech background chatter triggers onset early while cold.
+    for i in 0..40 {
+        let _ = detector.feed_pcm_events(if i % 2 == 0 { &bg_hi } else { &bg_lo });
+    }
+    assert!(detector.is_speaking());
+
+    // Owner speaks for 1.0 s (50 frames) at -27 dBFS -> foreground level locks near -27 dBFS.
+    detector.feed_pcm_events(&owner.repeat(50));
+    let fg = detector
+        .foreground_level_dbfs()
+        .expect("foreground level must lock after 300 ms");
+    assert!((-28.5..=-25.5).contains(&fg), "fg={fg}");
+    let trim = detector
+        .foreground_trim_threshold_dbfs()
+        .expect("foreground trim threshold must activate for -27 dBFS speaker");
+    assert!((-38.5..=-35.5).contains(&trim), "trim={trim}");
+
+    // Continuing background chatter with periodic 40 ms -35 dBFS crests must NOT keep the turn open.
+    let mut ended = false;
+    for i in 0..80 {
+        let frame = if i % 15 == 10 || i % 15 == 11 {
+            &bg_crest
+        } else if i % 2 == 0 {
+            &bg_hi
+        } else {
+            &bg_lo
+        };
+        if detector
+            .feed_pcm_events(frame)
+            .contains(&BargeInEvent::SpeechEnded)
+        {
+            ended = true;
+            break;
+        }
+    }
+    assert!(
+        ended,
+        "foreground-relative VAD must end cleanly once the -27 dBFS speaker stops"
+    );
+
+    // Quiet 1 m speaker (-45 dBFS, amp 184) in -64 dBFS room keeps trim threshold dormant.
+    let mut quiet_det = BargeInDetector::for_phone_call()
+        .ending_after(60)
+        .tracking_foreground_voice();
+    let quiet_room = 20_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    let quiet_voice = 184_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    quiet_det.feed_pcm_events(&quiet_room.repeat(40));
+    quiet_det.feed_pcm_events(&quiet_voice.repeat(50));
+    assert!(quiet_det.is_speaking());
+    assert_eq!(
+        quiet_det.foreground_trim_threshold_dbfs(),
+        None,
+        "quiet 1 m speakers must not raise continue threshold or trim audio"
+    );
+}
+
+#[test]
+fn row_2557_foreground_voice_ignores_short_cough_and_keeps_fading_tail_and_hesitation() {
+    let mut detector = BargeInDetector::for_phone_call()
+        .ending_after(30)
+        .tracking_foreground_voice();
+    let room = 20_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2);
+    let cough = 5800_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2); // ~-15 dBFS, 3 frames = 60 ms
+    let owner = 1463_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2); // -27 dBFS
+    let faded_tail = 580_i16.to_le_bytes().repeat(VAD_FRAME_BYTES / 2); // -35 dBFS (-8 dB tail)
+
+    detector.feed_pcm_events(&room.repeat(40));
+    detector.feed_pcm_events(&owner.repeat(20));
+    // Short 60 ms cough must not jump foreground_level_dbfs to -15 dBFS.
+    detector.feed_pcm_events(&cough.repeat(3));
+    let fg = detector.foreground_level_dbfs().unwrap();
+    assert!(
+        fg < -24.0,
+        "60 ms loud cough must not hijack foreground level (got {fg})"
+    );
+
+    // Fading tail (-8 dB below owner) stays continuously voiced.
+    assert!(detector.feed_pcm_events(&faded_tail.repeat(25)).is_empty());
+    assert!(detector.is_speaking());
+    assert_eq!(detector.pause_frames(), 0);
+
+    // Hesitation right up to hangover - 1 (29 frames = 580 ms) followed by resumed speech must NOT
+    // be clipped by the 3-frame foreground resume confirmation.
+    assert!(detector.feed_pcm_events(&room.repeat(29)).is_empty());
+    assert!(detector.feed_pcm_events(&owner.repeat(10)).is_empty());
+    assert!(detector.is_speaking());
+    assert_eq!(detector.pause_frames(), 0);
+}
+
 struct SlowPartialEngine {
     fast_partials: bool,
     delay: Duration,

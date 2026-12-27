@@ -154,6 +154,40 @@ const PHONE_MIC_ADAPTIVE_PROFILE: AdaptiveProfile = AdaptiveProfile {
     straddle_recover_margin_db: Some(1.5),
 };
 
+/// Foreground-voice end-of-sentence and chatter-trim constants (Row 2557, all in one place):
+/// Lower bound of the 1 dB voiced-frame histogram (`-72..=0 dBFS`, 73 bins = 146 B on stack).
+const FOREGROUND_HIST_MIN_DB: i32 = -72;
+const FOREGROUND_HIST_BINS: usize = 73;
+/// Minimum sustained voiced mass (`15 × 20 ms = 300 ms`) to anchor the foreground level so short
+/// clicks/coughs and pre-speech background chatter do not hijack it.
+const FOREGROUND_ANCHOR_FRAMES: usize = 15;
+/// Lower edge of the foreground syllable cluster (`anchor - 10 dB`) so quieter background talkers
+/// are excluded from the speaker's median level.
+const FOREGROUND_CLUSTER_BELOW_DB: i32 = 10;
+/// Upper edge of the foreground syllable cluster (`anchor + 6 dB`) so occasional loud vowels stay
+/// inside the median without skewing it upward.
+const FOREGROUND_CLUSTER_ABOVE_DB: i32 = 6;
+/// Drop below the foreground speaker's median syllable level (`10 dB`) for continuation and trim:
+/// keeps natural `-6..-10 dB` fading sentence endings intact while cutting talkers `13–18 dB` below.
+const FOREGROUND_CONTINUE_DROP_DB: f32 = 10.0;
+/// Strong-foreground margin (`6 dB` below median): frames this close to the foreground speaker
+/// break an active silence streak on frame 1 (zero latency on real hesitations), while marginal
+/// frames (`-10..-6 dB`) require `FOREGROUND_RESUME_FRAMES` consecutive frames so brief background
+/// vowel crests cannot reset the pause timer.
+const FOREGROUND_STRONG_RESUME_DROP_DB: f32 = 6.0;
+/// Minimum lift above the room-noise continue threshold (`1 dB`) before foreground resume filtering
+/// and chatter trimming activate, leaving quiet / 1 m speakers byte-for-byte unchanged.
+const FOREGROUND_ACTIVE_MARGIN_DB: f32 = 1.0;
+/// Consecutive foreground frames (`3 × 20 ms = 60 ms`) needed to break an active silence streak
+/// or anchor leading/trailing trim so isolated 20–40 ms background vowel crests do not hold or pad.
+pub const FOREGROUND_RESUME_FRAMES: usize = 3;
+/// Leading padding (`20 × 20 ms = 400 ms`, matching `PRE_ROLL`) kept before the first foreground
+/// frame so soft initial consonants are never clipped when trimming pre-owner chatter.
+pub const FOREGROUND_LEAD_FRAMES: usize = 20;
+/// Trailing padding (`15 × 20 ms = 300 ms`) kept after the last foreground frame so soft final
+/// consonants stay intact while dropping background chatter recorded during the `1.2 s` pause.
+pub const FOREGROUND_TAIL_FRAMES: usize = 15;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialHypothesis {
     pub text: String,
@@ -855,6 +889,7 @@ pub struct BargeInDetector {
     min_speech_frames: usize,
     hangover_frames: usize,
     adaptive: Option<AdaptiveProfile>,
+    track_foreground: bool,
     noise_floor_dbfs: f32,
     idle_frames: usize,
     startup_warmup_seen: usize,
@@ -864,8 +899,12 @@ pub struct BargeInDetector {
     speaking: bool,
     speech_streak: usize,
     silence_streak: usize,
+    foreground_resume_streak: usize,
     utterance_speech_frames: usize,
     utterance_total_frames: usize,
+    foreground_hist: [u16; FOREGROUND_HIST_BINS],
+    foreground_level_dbfs: Option<f32>,
+    last_foreground_trim_dbfs: Option<f32>,
     last_stats: Option<VadUtteranceStats>,
     pending_speech_ended: bool,
     pending: Vec<u8>,
@@ -896,6 +935,7 @@ impl BargeInDetector {
             min_speech_frames: min_speech_frames.max(1),
             hangover_frames,
             adaptive: None,
+            track_foreground: false,
             noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
             idle_frames: 0,
             startup_warmup_seen: 0,
@@ -905,8 +945,12 @@ impl BargeInDetector {
             speaking: false,
             speech_streak: 0,
             silence_streak: 0,
+            foreground_resume_streak: 0,
             utterance_speech_frames: 0,
             utterance_total_frames: 0,
+            foreground_hist: [0; FOREGROUND_HIST_BINS],
+            foreground_level_dbfs: None,
+            last_foreground_trim_dbfs: None,
             last_stats: None,
             pending_speech_ended: false,
             pending: Vec::new(),
@@ -919,6 +963,7 @@ impl BargeInDetector {
             min_speech_frames: CALL_MIN_SPEECH_FRAMES,
             hangover_frames: CALL_HANGOVER_FRAMES,
             adaptive: Some(profile),
+            track_foreground: false,
             noise_floor_dbfs: profile.initial_noise_floor_dbfs,
             idle_frames: 0,
             startup_warmup_seen: 0,
@@ -928,8 +973,12 @@ impl BargeInDetector {
             speaking: false,
             speech_streak: 0,
             silence_streak: 0,
+            foreground_resume_streak: 0,
             utterance_speech_frames: 0,
             utterance_total_frames: 0,
+            foreground_hist: [0; FOREGROUND_HIST_BINS],
+            foreground_level_dbfs: None,
+            last_foreground_trim_dbfs: None,
             last_stats: None,
             pending_speech_ended: false,
             pending: Vec::new(),
@@ -956,6 +1005,48 @@ impl BargeInDetector {
         self
     }
 
+    /// Tracks the foreground speaker's sustained syllable level inside each utterance so
+    /// end-of-sentence detection follows that voice instead of staying open on background talkers
+    /// 13–18 dB quieter, while leaving quiet / 1 m speakers unchanged.
+    pub fn tracking_foreground_voice(mut self) -> Self {
+        self.track_foreground = true;
+        self
+    }
+
+    /// Median active syllable level of the foreground speaker in the current utterance, once at
+    /// least `300 ms` of sustained voiced audio has been observed.
+    pub fn foreground_level_dbfs(&self) -> Option<f32> {
+        self.foreground_level_dbfs
+    }
+
+    /// Returns the foreground-relative dBFS threshold for trimming leading/trailing background
+    /// chatter when a strong foreground speaker is present above the room noise floor, or `None`
+    /// for quiet / 1 m speakers so zero bytes are trimmed.
+    pub fn foreground_trim_threshold_dbfs(&self) -> Option<f32> {
+        if !self.track_foreground {
+            return None;
+        }
+        let threshold = self.foreground_level_dbfs? - FOREGROUND_CONTINUE_DROP_DB;
+        (threshold > self.base_continue_threshold_dbfs() + FOREGROUND_ACTIVE_MARGIN_DB)
+            .then_some(threshold)
+    }
+
+    /// Foreground trim threshold preserved from the utterance that just ended on `SpeechEnded`.
+    pub fn last_foreground_trim_threshold_dbfs(&self) -> Option<f32> {
+        self.last_foreground_trim_dbfs
+    }
+
+    /// Room-noise continuation threshold without foreground lifting (used to distinguish quiet
+    /// room silence from real background chatter when deciding whether a final re-decode is needed).
+    pub fn base_continue_threshold_dbfs(&self) -> f32 {
+        if let Some(profile) = self.adaptive {
+            (self.onset_threshold_dbfs() - profile.continue_hysteresis_db)
+                .max(profile.continue_min_dbfs)
+        } else {
+            self.speech_threshold_dbfs
+        }
+    }
+
     /// How many 20 ms frames the pause within the current utterance has lasted.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn pause_frames(&self) -> usize {
@@ -972,12 +1063,13 @@ impl BargeInDetector {
     }
 
     pub fn continue_threshold_dbfs(&self) -> f32 {
-        if let Some(profile) = self.adaptive {
-            (self.onset_threshold_dbfs() - profile.continue_hysteresis_db)
-                .max(profile.continue_min_dbfs)
-        } else {
-            self.speech_threshold_dbfs
+        let base = self.base_continue_threshold_dbfs();
+        if self.track_foreground {
+            if let Some(fg) = self.foreground_level_dbfs {
+                return base.max(fg - FOREGROUND_CONTINUE_DROP_DB);
+            }
         }
+        base
     }
 
     pub fn noise_floor_dbfs(&self) -> f32 {
@@ -1015,8 +1107,12 @@ impl BargeInDetector {
         self.speaking = false;
         self.speech_streak = 0;
         self.silence_streak = 0;
+        self.foreground_resume_streak = 0;
         self.utterance_speech_frames = 0;
         self.utterance_total_frames = 0;
+        self.foreground_hist = [0; FOREGROUND_HIST_BINS];
+        self.foreground_level_dbfs = None;
+        self.last_foreground_trim_dbfs = None;
         self.last_stats = None;
         self.noise_floor_dbfs = self
             .adaptive
@@ -1114,12 +1210,51 @@ impl BargeInDetector {
         events
     }
 
+    fn record_foreground_frame(&mut self, rms: f32) {
+        if !self.track_foreground {
+            return;
+        }
+        let bin = (rms.round() as i32 - FOREGROUND_HIST_MIN_DB)
+            .clamp(0, (FOREGROUND_HIST_BINS - 1) as i32) as usize;
+        self.foreground_hist[bin] = self.foreground_hist[bin].saturating_add(1);
+
+        // Anchor at the highest dB bin with >= 300 ms of sustained speech at or above it so
+        // brief clicks/coughs and pre-speech background chatter are both ignored.
+        let mut acc = 0usize;
+        let mut anchor_bin = None;
+        for idx in (0..FOREGROUND_HIST_BINS).rev() {
+            acc = acc.saturating_add(usize::from(self.foreground_hist[idx]));
+            if acc >= FOREGROUND_ANCHOR_FRAMES {
+                anchor_bin = Some(idx);
+                break;
+            }
+        }
+        let Some(anchor) = anchor_bin else {
+            return;
+        };
+        let lo = anchor.saturating_sub(FOREGROUND_CLUSTER_BELOW_DB as usize);
+        let hi = (anchor + FOREGROUND_CLUSTER_ABOVE_DB as usize).min(FOREGROUND_HIST_BINS - 1);
+        let total: usize = self.foreground_hist[lo..=hi]
+            .iter()
+            .map(|&count| usize::from(count))
+            .sum();
+        let half = total.div_ceil(2);
+        let mut seen = 0usize;
+        for idx in lo..=hi {
+            seen += usize::from(self.foreground_hist[idx]);
+            if seen >= half {
+                self.foreground_level_dbfs = Some((idx as i32 + FOREGROUND_HIST_MIN_DB) as f32);
+                break;
+            }
+        }
+    }
+
     // A line already above onset cannot reach the idle estimator. Only learn a
     // low, steady band here so the peaks and pauses of speech do not raise it.
     fn recover_line_noise(&mut self, rms: f32, profile: AdaptiveProfile) {
         let min_recover = match profile.straddle_recover_margin_db {
             Some(margin) if self.speaking && self.observed_idle => self.noise_floor_dbfs + margin,
-            _ => self.continue_threshold_dbfs(),
+            _ => self.base_continue_threshold_dbfs(),
         };
         if rms > profile.max_noise_floor_dbfs || rms < min_recover {
             self.steady_level = None;
@@ -1198,8 +1333,13 @@ impl BargeInDetector {
                 if self.speech_streak >= self.min_speech_frames {
                     self.speaking = true;
                     self.silence_streak = 0;
+                    self.foreground_resume_streak = 0;
                     self.utterance_speech_frames = self.speech_streak;
                     self.utterance_total_frames = self.speech_streak;
+                    self.foreground_hist = [0; FOREGROUND_HIST_BINS];
+                    self.foreground_level_dbfs = None;
+                    self.last_foreground_trim_dbfs = None;
+                    self.record_foreground_frame(rms);
                     return BargeInEvent::SpeechOnset;
                 }
             } else {
@@ -1211,12 +1351,32 @@ impl BargeInDetector {
             BargeInEvent::Silent
         } else {
             self.utterance_total_frames += 1;
+            let fg_active = self.foreground_trim_threshold_dbfs().is_some();
             if rms >= continue_threshold {
-                self.utterance_speech_frames += 1;
-                self.silence_streak = 0;
+                self.record_foreground_frame(rms);
+                let strong_foreground = self
+                    .foreground_level_dbfs
+                    .is_some_and(|fg| rms >= fg - FOREGROUND_STRONG_RESUME_DROP_DB);
+                if fg_active && self.silence_streak > 0 && !strong_foreground {
+                    self.foreground_resume_streak += 1;
+                    if self.foreground_resume_streak >= FOREGROUND_RESUME_FRAMES {
+                        self.utterance_speech_frames += self.foreground_resume_streak;
+                        self.silence_streak = 0;
+                        self.foreground_resume_streak = 0;
+                    }
+                    // Hold `silence_streak` constant during tentative confirmation so real gaps
+                    // are never inflated; if the burst drops back below threshold, the held frames
+                    // are added back into `silence_streak`.
+                } else {
+                    self.utterance_speech_frames += 1 + self.foreground_resume_streak;
+                    self.silence_streak = 0;
+                    self.foreground_resume_streak = 0;
+                }
                 BargeInEvent::Speaking
             } else {
-                self.silence_streak += 1;
+                let aborted = self.foreground_resume_streak;
+                self.foreground_resume_streak = 0;
+                self.silence_streak += aborted + 1;
                 let short_burst_hangover = self
                     .adaptive
                     .and_then(|profile| profile.short_burst_hangover)
@@ -1232,6 +1392,7 @@ impl BargeInDetector {
                     None => self.hangover_frames,
                 };
                 if self.silence_streak >= effective_hangover {
+                    self.last_foreground_trim_dbfs = self.foreground_trim_threshold_dbfs();
                     self.last_stats = Some(VadUtteranceStats {
                         speech_frames: self.utterance_speech_frames,
                         total_frames: self.utterance_total_frames,
@@ -1241,8 +1402,11 @@ impl BargeInDetector {
                     self.speaking = false;
                     self.speech_streak = 0;
                     self.silence_streak = 0;
+                    self.foreground_resume_streak = 0;
                     self.utterance_speech_frames = 0;
                     self.utterance_total_frames = 0;
+                    self.foreground_hist = [0; FOREGROUND_HIST_BINS];
+                    self.foreground_level_dbfs = None;
                     BargeInEvent::SpeechEnded
                 } else {
                     BargeInEvent::Speaking
