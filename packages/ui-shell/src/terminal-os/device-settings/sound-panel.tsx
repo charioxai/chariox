@@ -45,8 +45,8 @@ const VolumeSlider = memo(function VolumeSlider({
   }
   const commit = (next: number) => {
     dragging.current = false
-    setDraft(null)
     if (next !== value) void send(next)
+    setDraft(null)
   }
 
   return (

@@ -39,8 +39,8 @@ export const DisplayPanel = memo(function DisplayPanel({
   }
   const commit = (next: number) => {
     dragging.current = false
-    setDraft(null)
     if (state && next !== state.brightness_percent) void applyBrightness(next)
+    setDraft(null)
   }
 
   return (

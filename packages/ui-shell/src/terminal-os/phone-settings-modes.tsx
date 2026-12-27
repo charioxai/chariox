@@ -17,13 +17,16 @@ export const PhoneModePage = memo(function PhoneModePage({ mode, enabled, naviga
   mode: typeof phoneModes[number]; enabled: boolean; navigator: Navigator; kernel: KernelId
 }) {
   const controls = usePhoneControls(navigator, kernel)
-  const change = useAction("settings." + mode.id, controls[mode.id])
+  const change = useAction("settings." + mode.id, controls[mode.id], {
+    failureMessage: on => on ? `Couldn’t turn on ${mode.label}` : `Couldn’t turn off ${mode.label}`,
+    concurrent: true,
+  })
   return <div data-device-settings-root data-device-kernel={kernel}>
     <div className="settings-window" data-device-panel={mode.id}>
       <h2 className="settings-window-section" data-owner-view-row>{mode.label}</h2>
       <div className="notification-exit-switch device-switch-row">
         <label><span className="settings-kernel-name">{mode.label}</span>
-          <Switch className="device-switch" checked={enabled} disabled={change.busy}
+          <Switch className="device-switch" checked={enabled}
             onChange={event => { void change.run(event.currentTarget.checked) }} />
         </label>
       </div>

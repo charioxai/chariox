@@ -74,6 +74,9 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
   const [quietEnd, setQuietEnd] = useState("07:00")
   const [quietError, setQuietError] = useState<string | null>(null)
   const alive = useRef(true)
+  const confirmedStatusRef = useRef<CallStatus | null>(null)
+  const policySeqRef = useRef(0)
+  const confirmedSeqRef = useRef(0)
 
   useEffect(() => {
     alive.current = true
@@ -90,12 +93,16 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
 
   useEffect(() => {
     let cancelled = false
+    confirmedStatusRef.current = null
+    policySeqRef.current = 0
+    confirmedSeqRef.current = 0
     setStatus(null)
     setUnreadable(false)
     setSaveError(null)
     void calls.status(kernelId).then(
       next => {
         if (cancelled || !alive.current) return
+        confirmedStatusRef.current = next
         setStatus(next)
         setUnreadable(false)
         syncDrafts(next)
@@ -111,24 +118,36 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
 
   const [saveError, setSaveError] = useState<string | null>(null)
   const savePolicy = async (nextPolicy: CallPolicy): Promise<boolean> => {
-    if (busy) return false
-    setBusy(true)
+    const seq = ++policySeqRef.current
     setSaveError(null)
+    if (nextPolicy.quiet_hours) {
+      setQuietStart(formatTime(nextPolicy.quiet_hours.start_hour, nextPolicy.quiet_hours.start_minute))
+      setQuietEnd(formatTime(nextPolicy.quiet_hours.end_hour, nextPolicy.quiet_hours.end_minute))
+    }
+    setQuietError(null)
+    setStatus(prev => prev ? { ...prev, policy: nextPolicy } : prev)
     try {
       const updated = await calls.setPolicy(kernelId, nextPolicy)
-      if (alive.current) {
+      if (!alive.current) return true
+      if (seq >= confirmedSeqRef.current) {
+        confirmedSeqRef.current = seq
+        confirmedStatusRef.current = updated
+      }
+      if (policySeqRef.current === seq) {
         setStatus(updated)
         syncDrafts(updated)
       }
       return true
     } catch (error) {
       reportUiError("calls.policy", error)
-      if (alive.current) {
+      if (alive.current && policySeqRef.current === seq) {
+        if (confirmedStatusRef.current) {
+          setStatus(confirmedStatusRef.current)
+          syncDrafts(confirmedStatusRef.current)
+        }
         setSaveError(plainCallSaveError(error))
       }
       return false
-    } finally {
-      if (alive.current) setBusy(false)
     }
   }
 

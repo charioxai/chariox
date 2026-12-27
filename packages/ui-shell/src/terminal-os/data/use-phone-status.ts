@@ -7,6 +7,7 @@ import {
 import { startKernelDevice } from "@chariox/terminal-domain/device"
 import type { DeviceArea, MobileState } from "@chariox/kernel-client/device"
 import { useDataStore, useOptionalDataStore } from "./data-context.js"
+import { optimisticResourceControllerFor } from "./use-action.js"
 import { useDeviceFeed } from "./use-device-feed.js"
 import { useOptionalResource } from "./use-resource.js"
 
@@ -116,25 +117,48 @@ export function usePhoneModes(kernel: KernelId | null) {
   }
 }
 
-// An action reply can arrive behind a newer feed revision. In that case keep the feed.
+// Predicts the change synchronously in DataStore (instant visual reaction even on a slow/silent machine) and rolls back on refusal.
+// An action reply can arrive behind a newer feed revision; in that case keep the newer feed.
 export function usePhoneControls(navigator: Navigator, kernel: KernelId) {
   const store = useDataStore()
   const device = useMemo(() => startKernelDevice((id, request) => navigator.requestKernel(id, request)), [navigator])
-  async function write<T>(resource: Resource<T, undefined>, send: () => Promise<T>) {
-    const before = store.view(resource, kernel, undefined)
-    const result = await send()
-    if (store.view(resource, kernel, undefined) === before) store.put(resource, kernel, undefined, result)
+  async function write<T>(
+    resource: Resource<T, undefined>,
+    itemKey: string,
+    predict: (previous: T | undefined) => T | undefined,
+    send: () => Promise<T>,
+  ) {
+    const controller = optimisticResourceControllerFor(store, kernel, resource, undefined)
+    const beforeRevision = store.revision(resource, kernel, undefined)
+    await controller.run({
+      store,
+      resource,
+      kernel,
+      params: undefined,
+      itemKey,
+      predict,
+      send: async () => {
+        const result = await send()
+        if (store.revision(resource, kernel, undefined) !== beforeRevision) return undefined
+        return result
+      },
+    })
   }
   return {
-    wifi: (on: boolean) => write(deviceWifiResource, () => device.wifi.setEnabled(kernel, on)),
-    bluetooth: (on: boolean) => write(deviceBluetoothResource, () => device.bluetooth.setEnabled(kernel, on)),
-    mobile: (on: boolean) => write(deviceMobileResource, () => device.mobile.setDataEnabled(kernel, on)),
-    airplane: (on: boolean) => write(deviceAirplaneResource, () => device.airplane.setEnabled(kernel, on)),
-    notifications: (on: boolean) => write(deviceNotificationsResource, () => device.notifications.setDoNotDisturb(kernel, on)),
-    location: (on: boolean) => write(deviceLocationResource, () => device.location.setEnabled(kernel, on)),
-    locationAgents: (on: boolean) => write(deviceLocationResource, () => device.location.setAgents(kernel, on)),
-    stopLocation: () => write(deviceLocationResource, () => device.location.stop(kernel)),
-    volume: (percent: number) => write(deviceSoundResource, () => device.sound.setVolume(kernel, "output", percent)),
-    brightness: (percent: number) => write(deviceDisplayResource, () => device.display.setBrightness(kernel, percent)),
+    wifi: (on: boolean) => write(deviceWifiResource, "enabled", prev => prev ? { ...prev, enabled: on } : undefined, () => device.wifi.setEnabled(kernel, on)),
+    bluetooth: (on: boolean) => write(deviceBluetoothResource, "enabled", prev => prev ? { ...prev, enabled: on, discovering: on ? prev.discovering : false } : undefined, () => device.bluetooth.setEnabled(kernel, on)),
+    mobile: (on: boolean) => write(deviceMobileResource, "data_enabled", prev => prev ? { ...prev, data_enabled: on, data_connected: on ? prev.data_connected : false } : undefined, () => device.mobile.setDataEnabled(kernel, on)),
+    airplane: (on: boolean) => write(deviceAirplaneResource, "enabled", prev => prev ? { ...prev, enabled: on } : undefined, () => device.airplane.setEnabled(kernel, on)),
+    notifications: (on: boolean) => write(deviceNotificationsResource, "do_not_disturb", prev => prev ? { ...prev, do_not_disturb: on } : undefined, () => device.notifications.setDoNotDisturb(kernel, on)),
+    location: (on: boolean) => write(deviceLocationResource, "enabled", prev => prev ? { ...prev, enabled: on, in_use: on ? prev.in_use : false, tracking: on ? prev.tracking : false } : undefined, () => device.location.setEnabled(kernel, on)),
+    locationAgents: (on: boolean) => write(deviceLocationResource, "allow_agents", prev => prev ? { ...prev, allow_agents: on } : undefined, () => device.location.setAgents(kernel, on)),
+    stopLocation: () => write(deviceLocationResource, "stop", prev => prev ? { ...prev, in_use: false, tracking: false } : undefined, () => device.location.stop(kernel)),
+    volume: (percent: number) => write(deviceSoundResource, "volume:output", prev => {
+      if (!prev) return undefined
+      const targetId = (prev.outputs.find(item => item.default) ?? prev.outputs[0])?.id
+      if (targetId === undefined) return prev
+      return { ...prev, outputs: prev.outputs.map(item => item.id === targetId ? { ...item, volume_percent: percent } : item) }
+    }, () => device.sound.setVolume(kernel, "output", percent)),
+    brightness: (percent: number) => write(deviceDisplayResource, "brightness", prev => prev ? { ...prev, brightness_percent: percent } : undefined, () => device.display.setBrightness(kernel, percent)),
   }
 }

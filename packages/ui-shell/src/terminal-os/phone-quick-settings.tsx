@@ -20,10 +20,10 @@ const Tile = memo(function Tile({ name, subtitle, icon, enabled, change, open, f
   name: string; subtitle?: string; icon: ReactNode; enabled: boolean; change: (on: boolean) => Promise<void>; open: () => void
   failureMessage?: string | ((on: boolean) => string)
 }) {
-  const action = useAction("phone.quick-settings.toggle", change, failureMessage ? { failureMessage } : undefined)
+  const action = useAction("phone.quick-settings.toggle", change, { ...(failureMessage ? { failureMessage } : {}), concurrent: true })
   const press = useRef<{ x: number; y: number; time: number } | null>(null)
   const cancel = () => { press.current = null }
-  return <Button type="button" className="quick-tile" role="switch" aria-label={name} aria-checked={enabled} disabled={action.busy}
+  return <Button type="button" className="quick-tile" role="switch" aria-label={name} aria-checked={enabled}
     onPointerDown={event => {
       cancel()
       if (!event.isPrimary || event.button !== 0) return
@@ -79,11 +79,11 @@ function percentFromClientX(input: HTMLInputElement, clientX: number, min: numbe
 
 // Keep the thumb under the finger and require horizontal intent on touch so a
 // vertical swipe-up to close Quick Settings never jumps brightness or volume.
-const Level = memo(function Level({ name, icon, value, min, change }: {
-  name: string; icon: ReactNode; value: number; min: number; change: (percent: number) => Promise<void>
+const Level = memo(function Level({ name, icon, value, min, change, failureMessage }: {
+  name: string; icon: ReactNode; value: number; min: number; change: (percent: number) => Promise<void>; failureMessage?: string
 }) {
   const [draft, setDraft] = useState<number | null>(null)
-  const action = useAction("phone.quick-settings.level", change)
+  const action = useAction("phone.quick-settings.level", change, { ...(failureMessage ? { failureMessage } : {}), concurrent: true })
   const gesture = useRef<SliderGesture | null>(null)
   const suppressTrailingChange = useRef(false)
   const clearSuppressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -105,14 +105,14 @@ const Level = memo(function Level({ name, icon, value, min, change }: {
   useEffect(() => () => {
     if (clearSuppressTimer.current !== null) clearTimeout(clearSuppressTimer.current)
   }, [])
-  const commit = async (percent: number) => {
+  const commit = (percent: number) => {
     gesture.current = null
-    if (percent !== value) await action.run(percent)
+    if (percent !== value) void action.run(percent)
     setDraft(null)
   }
   return <label className="quick-level">{icon}
     <span>{name}</span><span>{draft ?? value}%</span>
-    <Slider min={min} max="100" aria-label={name} value={draft ?? value} disabled={action.busy}
+    <Slider min={min} max="100" aria-label={name} value={draft ?? value}
       onKeyDown={clearSuppress}
       onPointerDown={event => {
         if (!event.isPrimary || (event.pointerType === "mouse" && event.button !== 0)) return
@@ -293,8 +293,8 @@ export const QuickSettings = memo(function QuickSettings({ navigator, kernel, st
         {power && <div className="quick-battery"><PhoneBattery power={power} /> Battery {power.battery_percent}%{power.state === "charging" && " · Charging"}</div>}
         <div className="quick-tiles">
           {tileSlot("network", localWifi ? <LocalWifiButton quick><IconWifi /><span>Wi-Fi</span></LocalWifiButton>
-            : wifi && <Tile name="Wi-Fi" icon={<IconWifi />} enabled={wifi.enabled} change={controls.wifi} open={() => open("wifi")} />)}
-          {tileSlot("bluetooth", bluetooth && <Tile name="Bluetooth" icon={<IconBluetooth />} enabled={bluetooth.enabled} change={controls.bluetooth} open={() => open("bluetooth")} />)}
+            : wifi && <Tile name="Wi-Fi" icon={<IconWifi />} enabled={wifi.enabled} change={controls.wifi} open={() => open("wifi")} failureMessage={on => on ? "Couldn’t turn on Wi-Fi" : "Couldn’t turn off Wi-Fi"} />)}
+          {tileSlot("bluetooth", bluetooth && <Tile name="Bluetooth" icon={<IconBluetooth />} enabled={bluetooth.enabled} change={controls.bluetooth} open={() => open("bluetooth")} failureMessage={on => on ? "Couldn’t turn on Bluetooth" : "Couldn’t turn off Bluetooth"} />)}
           {tileSlot("modem", mobile && (
             <Tile
               name="Mobile data"
@@ -307,6 +307,7 @@ export const QuickSettings = memo(function QuickSettings({ navigator, kernel, st
               }
               icon={<IconAntennaBars5 />}
               enabled={mobile.sim.state === "ready" && mobile.data_enabled}
+              failureMessage={on => on ? "Couldn’t turn on mobile data" : "Couldn’t turn off mobile data"}
               change={async on => {
                 if (mobile.sim.state === "pin_required" || mobile.sim.state === "puk_required") {
                   if (onUnlockSim) onUnlockSim()
@@ -322,10 +323,10 @@ export const QuickSettings = memo(function QuickSettings({ navigator, kernel, st
               open={() => open("mobile")}
             />
           ))}
-          {tileSlot("airplane", airplane && <Tile name="Airplane mode" icon={<IconPlane />} enabled={airplane.enabled} change={controls.airplane} open={() => open("airplane")} />)}
+          {tileSlot("airplane", airplane && <Tile name="Airplane mode" icon={<IconPlane />} enabled={airplane.enabled} change={controls.airplane} open={() => open("airplane")} failureMessage={on => on ? "Couldn’t turn on Airplane mode" : "Couldn’t turn off Airplane mode"} />)}
           {locationState && <Tile name="Location" icon={<IconMapPin />} enabled={locationState.enabled} change={controls.location} open={() => open("location")} failureMessage={locationFailureMessage} />}
           {locationState && <Tile name="Agent location" icon={<IconUsers />} enabled={locationState.allow_agents} change={controls.locationAgents} open={() => open("location")} failureMessage={locationAgentsFailureMessage} />}
-          {tileSlot("notifications", notifications && <Tile name="Do not disturb" icon={<IconMoon />} enabled={notifications.do_not_disturb} change={controls.notifications} open={() => open("notifications")} />)}
+          {tileSlot("notifications", notifications && <Tile name="Do not disturb" icon={<IconMoon />} enabled={notifications.do_not_disturb} change={controls.notifications} open={() => open("notifications")} failureMessage={on => on ? "Couldn’t turn on Do not disturb" : "Couldn’t turn off Do not disturb"} />)}
         </div>
         {locationState?.issue && (
           <div className="quick-location-issue">
@@ -343,8 +344,8 @@ export const QuickSettings = memo(function QuickSettings({ navigator, kernel, st
             )}
           </div>
         )}
-        {output && <Level name="Volume" icon={<IconVolume aria-hidden />} value={output.volume_percent} min={0} change={controls.volume} />}
-        {display && <Level name="Brightness" icon={<IconSun aria-hidden />} value={display.brightness_percent} min={1} change={controls.brightness} />}
+        {output && <Level name="Volume" icon={<IconVolume aria-hidden />} value={output.volume_percent} min={0} change={controls.volume} failureMessage="Couldn’t change the volume of the speaker" />}
+        {display && <Level name="Brightness" icon={<IconSun aria-hidden />} value={display.brightness_percent} min={1} change={controls.brightness} failureMessage="Couldn’t change the screen brightness" />}
       </div>
       <div className="quick-grip" aria-hidden />
     </div>
