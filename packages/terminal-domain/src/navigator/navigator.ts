@@ -348,6 +348,35 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   }
   const stopPublishingAgents = [agents.subscribe(publishAgents), kernels.subscribe(publishAgents)]
   publishAgents()
+  /** What every view reads for Assistants: mirrors `visibleAgents` so a cold-starting Assistant prompt counts as working immediately and an offline machine never shows an Assistant as working. */
+  const visibleAssistants = createStore<AssistantsState>(assistants.get())
+  let shownAssistants: { readonly from: AssistantsState; readonly down: string; readonly starting: string; readonly state: AssistantsState } | null = null
+  const publishAssistants = () => {
+    const state = assistants.get()
+    const down = kernels.get().order.filter(id => state[id] && kernelPresenceValue(kernels.get().byId[id]!).state === "offline")
+    const key = down.join("\n")
+    const starting = [...startingAgents].join("\n")
+    if (shownAssistants?.from !== state || shownAssistants.down !== key || shownAssistants.starting !== starting) {
+      const started = startingAgents.size === 0 ? state : Object.fromEntries(Object.entries(state).map(([id, list]) => [
+        id,
+        list.some(view => view.activity !== "working" && startingAgents.has(JSON.stringify([id, view.thread.session_id, view.thread.agent_id])))
+          ? list.map(view => view.activity === "working" || !startingAgents.has(JSON.stringify([id, view.thread.session_id, view.thread.agent_id])) ? view : { ...view, activity: "working" as const })
+          : list,
+      ]))
+      shownAssistants = {
+        from: state,
+        down: key,
+        starting,
+        state: down.length === 0 ? started : {
+          ...started,
+          ...Object.fromEntries(down.map(id => [id, state[id]!.map(view => view.activity === "idle" ? view : { ...view, activity: "idle" as const })])),
+        },
+      }
+    }
+    visibleAssistants.update(() => shownAssistants!.state)
+  }
+  const stopPublishingAssistants = [assistants.subscribe(publishAssistants), kernels.subscribe(publishAssistants)]
+  publishAssistants()
   const directoryPhase = createStore<DirectoryPhase>({ state: "loading" })
   const accountIdentities = createStore<AccountIdentities>(noAccountIdentities)
   const roomSessions = new Map<RoomSession, string>()
@@ -1288,6 +1317,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     if (next.size === startingAgents.size && [...next].every(key => startingAgents.has(key))) return
     startingAgents = next
     publishAgents()
+    publishAssistants()
   })
   const stops = startStopTurns({ request: (agent, scope) => navigator.prompts.stop(agent, scope), prompts, agents, kernels, schedule, ends: stopEnds })
 
@@ -1441,7 +1471,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     machines,
     rooms: shownRooms,
     agents: { get: visibleAgents.get, subscribe: visibleAgents.subscribe, update: agents.update },
-    assistants,
+    assistants: { get: visibleAssistants.get, subscribe: visibleAssistants.subscribe, update: assistants.update },
     applyAssistantResult(kernelId, result) {
       assistants.update(state => applyAssistantStateResult(state, kernelId, result))
       const connection = connections.get(kernelId)
@@ -1728,6 +1758,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       stopPublishingKernels()
       stopStartingAgents()
       for (const stop of stopPublishingAgents) stop()
+      for (const stop of stopPublishingAssistants) stop()
       removals.clear()
       stopOwnerRetirement?.(); stopOwnerSettlement?.(); stopDataLaunch?.()
       directoryRetry?.()

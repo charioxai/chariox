@@ -15,8 +15,11 @@ pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<A
         .prompt_states()
         .get(agent.id())
         .is_some_and(|state| state.active_prompt().is_some());
-    let waiting =
-        !room.active_interactions().is_empty() || (!working && room.agent_is_waiting(agent.id()));
+    let has_card = room
+        .active_interactions()
+        .iter()
+        .any(|interaction| interaction.is_card());
+    let waiting = has_card || (!working && room.agent_is_waiting(agent.id()));
     Some(AssistantView {
         assistant_id: assistant.assistant_id.clone(),
         name: assistant.name.clone(),
