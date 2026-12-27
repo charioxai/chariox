@@ -232,7 +232,7 @@
   {
     "path": "apps/kernel/state/src/runtime/state/user_app_view_runtime.rs",
     "method": "wait",
-    "context": "let (binding, frontend, view) = loop { let (binding, frontend) = match self.user_app_frontend(owner, installation).await { Ok(view) => view, Err(code) => return Ok(Err(code)), }; let handoff = match self.app_control().handoff_handle().get_or_reopen() { Ok(handoff) => handoff, Err(_) => return Ok(Err(AppRequestErrorCode::StorageUnavailable)), }; if handoff .register_installation(owner, installation, binding.generation) .is_err() { return Ok(Err(AppRequestErrorCode::StorageUnavailable)); } match handoff.check_open_admission(owner, installation) { Ok(crate::runtime::client_app_view_handoff::OpenGate::Held { waiter, .. }) => { if waiter"
+    "context": "let (binding, frontend, view) = loop { let (binding, frontend) = match self.user_app_frontend(owner, installation).await? { Ok(view) => view, Err(code) => return Ok(Err(code)), }; let handoff = match self.app_control().handoff_handle().get_or_reopen() { Ok(handoff) => handoff, Err(_) => return Ok(Err(AppRequestErrorCode::StorageUnavailable)), }; if handoff .register_installation(owner, installation, binding.generation) .is_err() { return Ok(Err(AppRequestErrorCode::StorageUnavailable)); } match handoff.check_open_admission(owner, installation) { Ok(crate::runtime::client_app_view_handoff::OpenGate::Held { waiter, .. }) => { if waiter"
   },
   {
     "path": "apps/kernel/state/src/runtime/app_control.rs",
