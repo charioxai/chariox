@@ -70,20 +70,72 @@ export async function navigateBrowser({
   skipDocumentCheck = false,
   reportLoadError = false,
   getDocumentHttpStatus = null,
+  onNavigationStarted = null,
+  loaderWaitMs = null,
   timeoutMs = undefined,
 }) {
   assertNotCancelled(signal);
   const normalizedUrl = normalizeNavigationUrl(url);
   if (!skipDocumentCheck) await assertCurrentDocument(connection, sessionId, targetId, documentId);
   assertNotCancelled(signal);
-  const result = await connection.send(
-    "Page.navigate",
-    { url: normalizedUrl },
-    sessionId,
-    timeoutMs === undefined ? undefined : { timeoutMs },
-  );
+  const callerTimeoutMs = timeoutMs === undefined ? (connection.requestTimeoutMs ?? 5000) : timeoutMs;
+  const keepReply = typeof onNavigationStarted === "function"
+    && Number.isFinite(loaderWaitMs)
+    && callerTimeoutMs !== null
+    && loaderWaitMs > callerTimeoutMs;
+  let result;
+  if (keepReply) {
+    // Row 2660: keep Page.navigate's CDP reply tracked through the playback grant window even if
+    // the caller times out early as still_loading, so a slow server's late loaderId still binds.
+    let callerCancelled = false;
+    const navPromise = connection.send(
+      "Page.navigate",
+      { url: normalizedUrl },
+      sessionId,
+      { timeoutMs: loaderWaitMs },
+    );
+    navPromise.then(reply => {
+      if (!callerCancelled && reply?.isDownload !== true && !reply?.errorText && typeof reply?.loaderId === "string" && reply.loaderId) {
+        onNavigationStarted(reply.loaderId);
+      }
+    }, () => {});
+    let timer = null;
+    let onAbort = null;
+    try {
+      result = await Promise.race([
+        navPromise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new BrowserCompatibilityError(
+              "browser_cdp_timeout",
+              `browser CDP method Page.navigate timed out after ${callerTimeoutMs}ms`,
+            ));
+          }, callerTimeoutMs);
+          if (signal) {
+            onAbort = () => {
+              callerCancelled = true;
+              reject(new BrowserCompatibilityError("browser_action_cancelled", "browser action was cancelled"));
+            };
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  } else {
+    result = await connection.send(
+      "Page.navigate",
+      { url: normalizedUrl },
+      sessionId,
+      timeoutMs === undefined ? undefined : { timeoutMs },
+    );
+  }
   // An attachment keeps the current document; Chrome reports ERR_ABORTED with isDownload.
   if (result?.isDownload === true) return { target_id: targetId, document_id: documentId, url: normalizedUrl, download_started: true };
+  if (!keepReply && typeof result?.loaderId === "string" && result.loaderId) onNavigationStarted?.(result.loaderId);
   // Chrome shows an error page for a failed load (an HTTP error without a body, an unknown host): that is the page now.
   // An aborted load keeps the current document and stays a failure.
   const hasErrorText = typeof result?.errorText === "string" && result.errorText.length > 0;

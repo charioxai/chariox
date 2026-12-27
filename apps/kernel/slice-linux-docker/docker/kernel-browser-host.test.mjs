@@ -7916,6 +7916,28 @@ test("row 2532: the playback grant waits for the asked page when open or navigat
   await load(session);
   assert.equal(playbackCalls().length, 0, "a page the person opens gets no grant");
 
+  // 3b. The older page finishes loading between the answer and the commit: that load belongs to the page being left.
+  sent.length = 0;
+  await navigate();
+  await load(session);
+  assert.equal(playbackCalls().length, 0, "the load of the page being left does not take the grant");
+  await arrive();
+  assert.equal(playbackCalls().length, 1, "the asked page still gets the grant when it commits");
+  await load(session);
+
+  // 3c. The empty page of a new Tab reports its load while the asked page is on its way.
+  sent.length = 0;
+  const late = await host.request({ op: "open", url: "https://video.example.test/late", focused_agent: true, _bring_to_front: true });
+  const lateTarget = host.tabs.get(late.tab_id).target_id, lateSession = asked.session;
+  emit({ method: "Page.frameStartedNavigating", sessionId: lateSession, params: { frameId: host.browser.currentPageFrame(lateTarget).frame.id, url: asked.url, loaderId: asked.loaderId, navigationType: "differentDocument" } });
+  assert.equal(host.browser.currentPageFrame(lateTarget), null, "the asked page is on its way");
+  await load(lateSession);
+  assert.equal(playbackCalls().length, 0, "the load of about:blank does not take the grant");
+  await arrive();
+  assert.equal(playbackCalls().length, 1, "the asked page still gets the grant when it commits");
+  await load(lateSession);
+  await host.request({ op: "show_tab", tab_id: film.tab_id, generation: film.generation });
+
   // 4. No page record at the answer, and no commit seen: the load of the asked page still takes the grant.
   sent.length = 0;
   await navigate();
@@ -7932,6 +7954,290 @@ test("row 2532: the playback grant waits for the asked page when open or navigat
   host.browser.pageFramesByTarget.set(target, { connection: host.browser.connection, sessionId: session, frame: { id: "frame", loaderId: asked.loaderId, url: asked.url } });
   await host.settleRequestedPlayback(target, asked.loaderId);
   assert.equal(playbackCalls().length, 1, "a shown asked page gets the grant at the answer");
+}, { realCdp: true }));
+
+test("row 2660: playback grant is bound to Page.navigate loaderId, ends on person click/type, flushes ahead of passive capture, and leaves paused non-autoplay script-muted media paused", () => using(async ({ host, connection, handlers, sent, pages }) => {
+  let loaderSeq = 0, asked = null, deferNavigateReply = null;
+  let flushCount = 0;
+  const order = [];
+  const emit = event => { for (const fn of handlers) fn(event); };
+  const commit = (session, loaderId, url) => {
+    const target = session.replace("session-", "");
+    if (pages.has(target)) pages.set(target, { ...pages.get(target), document_id: loaderId, url });
+    emit({ method: "Page.frameNavigated", sessionId: session, params: { frame: { id: "frame", loaderId, url } } });
+  };
+  const load = async session => { emit({ method: "Page.loadEventFired", sessionId: session, params: {} }); await new Promise(setImmediate); };
+  const playbackCalls = () => sent.filter(call => call.method === "Runtime.evaluate" && call.params?.userGesture === true && call.params.expression?.includes("defaultMuted"));
+  const origSend = connection.send.bind(connection);
+  connection.flush = () => { flushCount++; order.push("flush"); };
+  connection.send = async (method, params, session) => {
+    if (method === "Runtime.evaluate" && params?.userGesture === true && params.expression?.includes("defaultMuted")) {
+      order.push("grant");
+    }
+    if (method === "Page.navigate" && session && deferNavigateReply) {
+      const wait = deferNavigateReply;
+      deferNavigateReply = null;
+      const res = await origSend(method, params, session);
+      const loaderId = await wait();
+      asked = { session, loaderId, url: params.url };
+      return { ...res, loaderId };
+    }
+    const res = await origSend(method, params, session);
+    if (method !== "Page.navigate" || !session) return res;
+    asked = { session, loaderId: `doc-r2660-${++loaderSeq}`, url: params.url };
+    return { ...res, loaderId: asked.loaderId };
+  };
+  await host.request({ op: "start" });
+  const origPassiveRecord = host.browser.passiveCapture.record.bind(host.browser.passiveCapture);
+  host.browser.passiveCapture.record = (msg, ctx) => {
+    if (msg?.method === "Page.frameNavigated") order.push("passiveCapture");
+    return origPassiveRecord(msg, ctx);
+  };
+
+  // Seed a foreground tab on an initial page.
+  const film = await host.request({ op: "open", url: "https://video.example.test/start", focused_agent: true, _bring_to_front: true });
+  const target = host.tabs.get(film.tab_id).target_id;
+  const session = asked.session;
+  commit(session, asked.loaderId, asked.url);
+  await load(session);
+
+  const navigate = (url, extra = { focused_agent: true, _bring_to_front: true }) => host.request({
+    op: "navigate", tab_id: film.tab_id, generation: film.generation, url, ...extra,
+  });
+
+  const personInput = input => host.request({
+    op: "input", tab_id: film.tab_id, generation: film.generation,
+    document_id: host.tabs.get(film.tab_id).document_id, input,
+  });
+  const startInFlightNavigate = async url => {
+    let release, reached;
+    const arrived = new Promise(resolve => { reached = resolve; });
+    deferNavigateReply = () => new Promise(resolve => { release = resolve; reached(); });
+    const pending = navigate(url);
+    await arrived;
+    return { pending, release };
+  };
+
+  // 1. Person clicks a link while the agent's navigation is under way: the person's page gets nothing.
+  sent.length = 0;
+  const navClick = await startInFlightNavigate("https://video.example.test/agent-slow");
+  assert.ok(host.requestedPlaybackTargets.has(target), "grant armed while agent page is on its way");
+  await personInput({ kind: "click", x: 24, y: 24 });
+  assert.equal(host.requestedPlaybackTargets.has(target), false, "person click revokes pending grant immediately");
+  commit(session, "doc-person-link", "https://other.example.test/person-link");
+  await load(session);
+  assert.equal(playbackCalls().length, 0, "page opened by person's link gets no playback grant");
+  navClick.release("doc-agent-after-click");
+  await navClick.pending;
+  commit(session, asked.loaderId, asked.url);
+  await load(session);
+  assert.equal(playbackCalls().length, 0, "late agent commit after person click gets no playback grant");
+
+  // 2. Person typing (key) revokes the grant; passive scroll keeps it.
+  sent.length = 0;
+  const navKey = await startInFlightNavigate("https://video.example.test/agent-key");
+  await personInput({ kind: "key", key: "Enter" });
+  assert.equal(host.requestedPlaybackTargets.has(target), false, "person key press revokes pending grant");
+  navKey.release("doc-agent-after-key");
+  await navKey.pending;
+  commit(session, asked.loaderId, asked.url);
+  await load(session);
+  assert.equal(playbackCalls().length, 0, "no grant after person key press");
+
+  sent.length = 0;
+  const navScroll = await startInFlightNavigate("https://video.example.test/agent-scroll-keep");
+  await personInput({ kind: "scroll", x: 10, y: 10, delta_x: 0, delta_y: 40 });
+  assert.ok(host.requestedPlaybackTargets.has(target), "person scroll does not revoke pending grant");
+  navScroll.release("doc-agent-after-scroll");
+  await navScroll.pending;
+  commit(session, asked.loaderId, asked.url);
+  await new Promise(setImmediate);
+  assert.equal(playbackCalls().length, 1, "asked page still gets grant after passive scroll");
+  await load(session);
+
+  // 3. Stray navigation with a different loaderId (before asked loaderId commits) gets nothing; exact loaderId gets it.
+  sent.length = 0;
+  await navigate("https://video.example.test/exact-loader");
+  const expected = asked.loaderId;
+  commit(session, "doc-stray-other", "https://other.example.test/stray");
+  await load(session);
+  assert.equal(playbackCalls().length, 0, "different loaderId gets no playback grant");
+  assert.ok(host.requestedPlaybackTargets.has(target), "grant stays armed for the asked loaderId");
+  order.length = 0;
+  flushCount = 0;
+  commit(session, expected, asked.url);
+  await new Promise(setImmediate);
+  assert.equal(playbackCalls().length, 1, "exact Page.navigate loaderId gets the playback grant");
+  assert.ok(flushCount >= 1, "urgent playback grant flushes the CDP pipe immediately");
+  assert.ok(order.indexOf("grant") >= 0 && order.indexOf("grant") < order.indexOf("passiveCapture"), `grant must leave before passiveCapture (${order.join(",")})`);
+  await load(session);
+
+  // 4. Stray commit arriving BEFORE Page.navigate returns its loaderId gets nothing; fast commit of matching loaderId succeeds.
+  sent.length = 0;
+  const navStray = await startInFlightNavigate("https://video.example.test/raced-stray");
+  commit(session, "doc-stray-before-reply", "https://other.example.test/early-stray");
+  assert.equal(playbackCalls().length, 0, "stray commit before Page.navigate reply gets nothing");
+  navStray.release("doc-agent-after-stray");
+  await navStray.pending;
+  assert.equal(playbackCalls().length, 0, "mismatched early commit is not granted when Page.navigate resolves");
+  commit(session, "doc-agent-after-stray", "https://video.example.test/raced-stray");
+  await new Promise(setImmediate);
+  assert.equal(playbackCalls().length, 1, "asked loaderId still gets the grant when it commits");
+  await load(session);
+
+  // 5. GRANT_REQUESTED_PLAYBACK_EXPRESSION never force-starts paused non-autoplay media even if JS initialized muted=true,
+  //    while still unmuting playing muted-fallback media and playing blocked autoplay media.
+  const expr = playbackCalls()[0]?.params?.expression;
+  assert.ok(expr, "playback grant expression present");
+  let scriptMutedPausedPlayCalls = 0, decoPlayCalls = 0, manualPlayCalls = 0;
+  const mk = ({ autoplay = false, paused = true, muted = false, defaultMuted = false, hasMutedAttr = false, onPlay = () => {} }) => ({
+    autoplay, paused, ended: false, muted, defaultMuted,
+    hasAttribute: attr => attr === "muted" && hasMutedAttr,
+    play() { onPlay(); this.paused = false; return Promise.resolve(); },
+  });
+  const scriptMutedPaused = mk({ autoplay: false, paused: true, muted: true, defaultMuted: false, hasMutedAttr: false, onPlay: () => { scriptMutedPausedPlayCalls++; } });
+  const playingMutedFallback = mk({ autoplay: false, paused: false, muted: true, defaultMuted: false, hasMutedAttr: false });
+  const decorativeMuted = mk({ autoplay: true, paused: false, muted: true, defaultMuted: true, hasMutedAttr: true, onPlay: () => { decoPlayCalls++; } });
+  const manualPaused = mk({ autoplay: false, paused: true, muted: false, onPlay: () => { manualPlayCalls++; } });
+  const outcome = new Function("document", `return ${expr}`)({
+    querySelectorAll: sel => (sel === "video, audio" ? [scriptMutedPaused, playingMutedFallback, decorativeMuted, manualPaused] : []),
+  });
+  assert.equal(scriptMutedPaused.muted, true, "paused non-autoplay script-muted media must stay muted");
+  assert.equal(scriptMutedPaused.paused, true, "paused non-autoplay script-muted media must not be force-started");
+  assert.equal(scriptMutedPausedPlayCalls, 0);
+  assert.equal(playingMutedFallback.muted, false, "playing muted-fallback media is unmuted");
+  assert.equal(decorativeMuted.muted, true, "decorative muted stays muted");
+  assert.equal(decoPlayCalls, 0);
+  assert.equal(manualPaused.paused, true, "ordinary paused media is not started");
+  assert.equal(manualPlayCalls, 0);
+  assert.deepEqual(outcome, { resumed: 0, unmuted: 1 });
+}, { realCdp: true }));
+
+test("row 2660: timed-out Page.navigate preserves exact loaderId binding through the playback grant window and rejects unrelated or stale loaders", () => using(async ({ host, connection, handlers, sent, pages }) => {
+  const { BrowserCompatibilityError } = await import("./browser-controller-compatibility.mjs");
+  const emit = event => { for (const fn of handlers) fn(event); };
+  const commit = (session, loaderId, url) => {
+    const target = session.replace("session-", "");
+    if (pages.has(target)) pages.set(target, { ...pages.get(target), document_id: loaderId, url });
+    emit({ method: "Page.frameNavigated", sessionId: session, params: { frame: { id: "frame", loaderId, url } } });
+  };
+  const load = async session => { emit({ method: "Page.loadEventFired", sessionId: session, params: {} }); await new Promise(setImmediate); };
+  const playbackCalls = () => sent.filter(call => call.method === "Runtime.evaluate" && call.params?.userGesture === true && call.params.expression?.includes("defaultMuted"));
+
+  let nextSlowReply = null;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session, options) => {
+    if (method === "Page.navigate" && session && nextSlowReply) {
+      const wait = nextSlowReply;
+      nextSlowReply = null;
+      const res = await origSend(method, params, session, options);
+      const effectiveTimeout = options?.timeoutMs === undefined ? (connection.requestTimeoutMs ?? 5000) : options.timeoutMs;
+      const loaderId = await new Promise((resolve, reject) => {
+        const timer = effectiveTimeout === null ? null : setTimeout(() => {
+          reject(new BrowserCompatibilityError("browser_cdp_timeout", `browser CDP method Page.navigate timed out after ${effectiveTimeout}ms`));
+        }, effectiveTimeout);
+        wait().then(id => { clearTimeout(timer); resolve(id); }, err => { clearTimeout(timer); reject(err); });
+      });
+      return { ...res, loaderId };
+    }
+    const res = await origSend(method, params, session, options);
+    if (method === "Page.navigate" && session) return { ...res, loaderId: `doc-init-${Math.random().toString(36).slice(2, 8)}` };
+    return res;
+  };
+
+  await host.request({ op: "start" });
+  const film = await host.request({ op: "open", url: "https://video.example.test/start", focused_agent: true, _bring_to_front: true });
+  const target = host.tabs.get(film.tab_id).target_id;
+  const session = host.browser.sessionsByTarget.get(target);
+  commit(session, "doc-start-1", "https://video.example.test/start");
+  await load(session);
+
+  // Shrink the caller's default CDP deadline so the slow server exceeds it while staying inside the 15 s grant window.
+  const prevTimeout = connection.requestTimeoutMs;
+  connection.requestTimeoutMs = 40;
+  try {
+    // 1. Slow server exceeds the caller's CDP timeout -> navigate returns still_loading, unrelated loader is rejected,
+    //    and once the slow server replies with loaderId, its commit and load receive the playback grant.
+    sent.length = 0;
+    let resolveSlow;
+    nextSlowReply = () => new Promise(resolve => { resolveSlow = resolve; });
+    const navRes = await host.request({
+      op: "navigate", tab_id: film.tab_id, generation: film.generation,
+      url: "https://video.example.test/slow-server", focused_agent: true, _bring_to_front: true,
+    });
+    assert.equal(navRes.still_loading, true, "caller times out cleanly as still_loading");
+    assert.ok(host.requestedPlaybackTargets.has(target), "grant stays armed past caller timeout");
+
+    // Unrelated navigation while still waiting for the slow server gets nothing.
+    commit(session, "doc-unrelated-while-slow", "https://other.example.test/unrelated");
+    await load(session);
+    assert.equal(playbackCalls().length, 0, "unrelated loader gets no playback grant while slow navigation is pending");
+
+    // Slow server finally replies with its exact loaderId, then commits and loads.
+    resolveSlow("doc-slow-asked");
+    await new Promise(setImmediate);
+    commit(session, "doc-slow-asked", "https://video.example.test/slow-server");
+    await new Promise(setImmediate);
+    assert.equal(playbackCalls().length, 1, "late commit of timed-out navigation receives playback grant");
+    sent.length = 0;
+    await load(session);
+    assert.equal(playbackCalls().length, 1, "load of timed-out navigation runs the second try and retires grant");
+    assert.equal(host.requestedPlaybackTargets.has(target), false);
+
+    // 2. A stale reply from an older timed-out navigation cannot hijack a newer navigation's grant.
+    sent.length = 0;
+    let resolveOldSlow;
+    nextSlowReply = () => new Promise(resolve => { resolveOldSlow = resolve; });
+    const oldRes = await host.request({
+      op: "navigate", tab_id: film.tab_id, generation: film.generation,
+      url: "https://video.example.test/old-slow", focused_agent: true, _bring_to_front: true,
+    });
+    assert.equal(oldRes.still_loading, true);
+
+    let resolveNewSlow;
+    nextSlowReply = () => new Promise(resolve => { resolveNewSlow = resolve; });
+    const newPending = host.request({
+      op: "navigate", tab_id: film.tab_id, generation: film.generation,
+      url: "https://video.example.test/new-asked", focused_agent: true, _bring_to_front: true,
+    });
+    // Old timed-out reply arrives while the newer navigation is still waiting for its loaderId.
+    resolveOldSlow("doc-stale-old");
+    await new Promise(setImmediate);
+    commit(session, "doc-stale-old", "https://video.example.test/old-slow");
+    assert.equal(playbackCalls().length, 0, "stale loaderId from older timed-out navigation must not bind newer grant");
+
+    resolveNewSlow("doc-new-asked");
+    await newPending;
+    commit(session, "doc-new-asked", "https://video.example.test/new-asked");
+    await new Promise(setImmediate);
+    assert.equal(playbackCalls().length, 1, "newer navigation's exact loaderId still receives the grant");
+    await load(session);
+
+    // 3. settleRequestedPlayback does not invent expectedLoaderId on a requireLoaderId grant when Page.navigate has not bound one.
+    sent.length = 0;
+    host.armRequestedPlayback(target, { previousDocumentId: "doc-new-asked", requireLoaderId: true });
+    host.browser.pageFramesByTarget.set(target, { connection: host.browser.connection, sessionId: session, frame: { id: "frame", loaderId: "doc-ambient", url: "https://other.example.test/ambient" } });
+    await host.settleRequestedPlayback(target, "doc-ambient");
+    assert.equal(playbackCalls().length, 0, "settleRequestedPlayback must not grant or invent expectedLoaderId before Page.navigate binds one");
+    assert.equal(host.requestedPlaybackTargets.get(target)?.expectedLoaderId, null);
+    host.requestedPlaybackTargets.delete(target);
+
+    // 4. New-tab open returning isDownload: true clears the pending playback grant immediately.
+    sent.length = 0;
+    const origNavSend = connection.send;
+    connection.send = async (method, params, sess, opts) => {
+      if (method === "Page.navigate" && params?.url === "https://files.example.test/archive.zip") {
+        return { frameId: "frame", errorText: "net::ERR_ABORTED", isDownload: true };
+      }
+      return origNavSend(method, params, sess, opts);
+    };
+    const dlTab = await host.request({ op: "open", url: "https://files.example.test/archive.zip", focused_agent: true, _bring_to_front: true });
+    const dlTarget = host.tabs.get(dlTab.tab_id).target_id;
+    assert.equal(host.requestedPlaybackTargets.has(dlTarget), false, "download on open clears pending playback grant");
+    assert.equal(playbackCalls().length, 0);
+  } finally {
+    connection.requestTimeoutMs = prevTimeout;
+  }
 }, { realCdp: true }));
 
 test("Row 2016: slow-disk Extensions.loadUnpacked timeout at startup keeps tabGroups recoverable for headed setLayout, display, and resize", () => using(async ({ host, chromium, connection, pages }) => {

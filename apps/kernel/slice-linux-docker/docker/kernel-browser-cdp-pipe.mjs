@@ -36,6 +36,7 @@ export function connectCdpPipe(input, output, requestTimeoutMs = 5000) {
       if (!pending.length) queueMicrotask(flush);
       pending.push(message + '\0'); pendingBytes += messageBytes + 1;
     },
+    flush,
     close(reason) {
       if (socket.readyState !== 1) return;
       if (reason && !closeReason) closeReason = reason;

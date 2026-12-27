@@ -663,10 +663,16 @@ export class BrowserCdpClient {
       const renderer = await Promise.allSettled([scrollbarsCall, pageFontsInstall]);
       if (renderer.every(result => result.status === "fulfilled") && this.connection === connection && this.sessionsByTarget.get(targetId) === sessionId) {
         this.deferredOpenOptionsByTarget.delete(targetId);
+        const noteStarted = navResult => {
+          if (navResult?.isDownload !== true && !navResult?.errorText && typeof navResult?.loaderId === "string" && navResult.loaderId) {
+            this.onNavigationStarted?.(targetId, navResult.loaderId);
+          }
+        };
         if (awaitNavigation) {
           navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
+          navigatePromise.then(noteStarted, () => {});
         } else {
-          connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+          connection.send("Page.navigate", { url: navigateUrl }, sessionId).then(noteStarted, () => {});
         }
       }
     }
@@ -684,8 +690,9 @@ export class BrowserCdpClient {
           ? null
           : this.inspectNavigationLoadError(targetId, navigateUrl, navResult);
         this.openNavigationOutcomesByTarget.set(targetId, {
-          loader_id: typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null,
+          loader_id: navResult?.isDownload === true ? null : (typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null),
           load_error: loadError,
+          download_started: navResult?.isDownload === true,
         });
       } catch (error) {
         this.openNavigationOutcomesByTarget.set(targetId, navigationStillLoading(error) ? { loader_id: null, still_loading: true } : {
@@ -1470,6 +1477,10 @@ export class BrowserCdpClient {
         skipDocumentCheck: recoveringCrashed || rawRequest?.anyDocument === true,
         reportLoadError: rawRequest?.reportLoadError === true,
         getDocumentHttpStatus: (loaderId) => this.documentHttpStatusFor(targetId, loaderId),
+        onNavigationStarted: typeof rawRequest?.onNavigationStarted === "function"
+          ? rawRequest.onNavigationStarted
+          : (loaderId) => this.onNavigationStarted?.(targetId, loaderId),
+        loaderWaitMs: rawRequest?.loaderWaitMs ?? null,
         timeoutMs: rawRequest?.timeout_ms,
       });
       if (recoveringCrashed) this.rendererRecovery.forget(targetId);
@@ -1908,6 +1919,15 @@ export class BrowserCdpClient {
   recordConnectionEvent(message) {
     // Row 1414: consume password-capture binding calls before passive capture or event journaling.
     if (this.passwordCapture?.observe(message) === true) return;
+    // Row 2660: notify commit before redaction, capture, and commit waiters so a pending playback grant leaves on the wire first.
+    if (message?.method === "Page.frameNavigated" && !message.params?.frame?.parentId) {
+      const commitTargetId = this.targetsBySession.get(message.sessionId);
+      const commitDocId = message.params?.frame?.loaderId;
+      if (commitTargetId && typeof commitDocId === "string" && commitDocId) {
+        this.documentIdsByTarget.set(commitTargetId, commitDocId);
+        this.onDocumentCommitted?.(commitTargetId, commitDocId, message.sessionId, message.params?.frame?.url ?? "");
+      }
+    }
     this.webBotAuth.observe(message);
     this.pagePermissions?.observe(message);
     this.pageFonts.observe(message);
@@ -2055,7 +2075,6 @@ export class BrowserCdpClient {
         if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
         this.pageTiming?.("page_commit", navigatedAt, navigatedAt);
         for(const [key,target] of this.fillTargets)if(target.target_id===targetId&&target.document_id!==documentId)this.fillTargets.delete(key);
-        this.onDocumentCommitted?.(targetId, documentId, message.sessionId, message.params?.frame?.url ?? "");
       }
     }
     if (message?.method === "Page.loadEventFired") {
@@ -2179,6 +2198,10 @@ export class CdpConnection {
 
   isOpen() {
     return !this.closed && this.socket.readyState === 1;
+  }
+
+  flush() {
+    this.socket?.flush?.();
   }
 
   send(method, params = {}, sessionId, { timeoutMs = this.requestTimeoutMs, signal } = {}) {

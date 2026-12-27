@@ -137,3 +137,15 @@ test('Row 954: private CDP records distinct close reasons on EOF, oversized even
   await connection.close();
  }
 });
+
+test('Row 2660: connection.flush writes pending CDP commands synchronously before microtask flush', async () => {
+ const { input, connection } = pipe();
+ try {
+  const pending = connection.send('Runtime.evaluate', { expression: '0', userGesture: true }, 's');
+  pending.catch(() => {});
+  assert.equal(input.read(), null, 'ordinary send waits for microtask batching');
+  connection.flush();
+  const wire = input.read();
+  assert.ok(wire && wire.toString().includes('"userGesture":true'), 'flush writes immediately to pipe');
+ } finally { await connection.close(); }
+});
