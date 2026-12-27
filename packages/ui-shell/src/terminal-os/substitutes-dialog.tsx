@@ -134,7 +134,6 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
     }
   }, [variantChoices, variant])
 
-  const refreshModels = () => navigator.warmLaunch(agent.kernelId, { provider, account: accountProfile }, undefined, { refresh: true })
   function choose(next: string) { setProvider(next); setAccountProfile("default"); setModel(""); setVariant("") }
   function chooseAccount(next: string) { setAccountProfile(next); setModel(""); setVariant("") }
 
@@ -245,8 +244,6 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
               <SelectField
                 aria-label="Substitute account"
                 data-substitute-field="account"
-                onPointerDown={event => { if (event.button === 0) refreshModels() }}
-                onKeyDown={event => { if (!event.repeat && (event.key === " " || event.key === "Enter" || event.key === "F4" || (event.altKey && event.key === "ArrowDown"))) refreshModels() }}
                 disabled={busy}
                 value={accountProfile}
                 onChange={event => chooseAccount(event.target.value)}
@@ -262,8 +259,6 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
             <SelectField
               aria-label="Substitute model"
               data-substitute-field="model"
-              onPointerDown={event => { if (event.button === 0) refreshModels() }}
-              onKeyDown={event => { if (!event.repeat && (event.key === " " || event.key === "Enter" || event.key === "F4" || (event.altKey && event.key === "ArrowDown"))) refreshModels() }}
               disabled={busy || modelChoices.length === 0}
               value={model}
               onChange={event => setModel(event.target.value)}

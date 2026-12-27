@@ -15,14 +15,6 @@ pub struct OpenCodeProviderCatalog {
     pub connected: Vec<String>,
 }
 
-impl OpenCodeProviderCatalog {
-    pub fn has_connected_models(&self) -> bool {
-        self.all
-            .iter()
-            .any(|provider| !provider.models.is_empty() && self.connected.contains(&provider.id))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenCodeProviderInfo {
     pub id: String,

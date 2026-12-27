@@ -219,7 +219,7 @@ export function serviceTierChoices(
   return modelServiceTiers(model)
 }
 
-/** Choosers keep showing the shared catalog while the kernel refreshes it. */
+/** All choosers project the shared catalog; opening a menu never reads the kernel. */
 export function profileChoices(launch: KernelLaunch, agent: PromptAgentConfiguration, field: ProfileField): readonly ProfileChoice[] {
   if (field === "mode") return modeChoices
   if (field === "permissions") return permissionChoices

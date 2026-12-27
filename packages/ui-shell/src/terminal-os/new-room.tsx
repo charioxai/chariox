@@ -295,14 +295,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
               onClick={event => {
                 setEditor(null)
                 if (providerSetup) { setupAccounts(); return }
-                if (!hasChoices) return
-                const opening = choice?.key !== row.key
-                if (opening && kernel && (row.key === "provider" || row.key === "model" || row.key === "account")) {
-                  const scope = row.key !== "provider" && selectedProvider && selectedAccount ? { provider: selectedProvider, account: selectedAccount } : undefined
-                  navigator.warmLaunch(kernel as KernelId, scope, undefined, { refresh: true })
-                }
-                setPerson(null)
-                setChoice(opening ? { key: row.key, trigger: event.currentTarget } : null)
+                if (hasChoices) { setPerson(null); setChoice(choice?.key === row.key ? null : { key: row.key, trigger: event.currentTarget }) }
               }}>{icon}{label}{value}{hasChoices || providerSetup ? <Icon name="chevron" /> : null}</button>
           })}
           {!kernelEntrySupportsServiceTier(present) && picks.serviceTier ? (
