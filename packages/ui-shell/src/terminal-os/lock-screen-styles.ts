@@ -400,7 +400,7 @@ export const lockScreenStyles = `
   background: var(--card-glass);
   border: var(--rule);
   color: var(--ink);
-  touch-action: manipulation;
+  touch-action: pan-x pan-y;
 }
 .terminal-os .device-lock-screen .device-lock-talk-mic:enabled {
   background: var(--ink);
