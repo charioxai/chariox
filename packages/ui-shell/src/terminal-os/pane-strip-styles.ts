@@ -62,7 +62,12 @@ export const paneStripStyles = `
 .terminal-os .mm-edge:hover::after, .terminal-os .mm-edge:focus-visible::after { left: calc(var(--px) * 10); width: calc(var(--px) * 3); border-radius: calc(var(--px) * 1.5); background: var(--accent); }
 .terminal-os .mm-edge[aria-disabled="true"] { cursor: inherit; pointer-events: none; }
 @media (pointer: coarse) { .terminal-os .mm-edge { top: calc(50% - var(--px) * 19); height: calc(var(--px) * 38); } .terminal-os .mm-edge::after { top: calc(var(--px) * 12); bottom: calc(var(--px) * 12); } }
-@container room-footer (max-width: 480px) { .terminal-os .room-window-footer:not([data-sub-agents-footer]) { gap: var(--density-pad-block); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-footer-context { gap: var(--density-pad-block); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-minimap { margin-inline: calc(var(--density-pad-block) / 2); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-agent-summary, .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-footer-fullscreen { display: none; } }
+@container room-footer (max-width: 480px) { .terminal-os .room-window-footer:not([data-sub-agents-footer]) { gap: var(--density-pad-block); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-footer-context { gap: var(--density-pad-block); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-minimap { margin-inline: calc(var(--density-pad-block) / 2); } .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-agent-summary, .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-footer-fullscreen, .terminal-os .room-window-footer:not([data-sub-agents-footer]) .room-footer-field[data-room-kernel] { display: none; } }
+@media (max-width: 700px) {
+  .terminal-os .room-window-footer:not([data-sub-agents-footer]) :is(.room-footer-step, .pane-action) { min-width: var(--touch-target); min-height: var(--touch-target); width: var(--touch-target); height: var(--touch-target); }
+  .terminal-os .room-shell.inner-panel-collapsed, .terminal-os .workflow-shell.inner-panel-collapsed { grid-template-columns: calc(var(--touch-target) + var(--density-pad-block) * 2) minmax(0, 1fr) !important; }
+  .terminal-os .inner-panel-collapsed :is(.inner-panel-head button, .inner-panel-tabs .nav-row, .room-hidden > .nav-row) { min-width: var(--touch-target); min-height: var(--touch-target); }
+}
 .terminal-os .room-hidden .nav-row-count { margin-left: auto; }
 .terminal-os .room-agent-item { position: relative; display: grid; }
 /* A touched row looks chosen before the finger lifts: drawing the pane and the Prompt bar for its agent takes a phone long enough to see. */
