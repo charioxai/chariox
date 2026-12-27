@@ -3633,6 +3633,7 @@ impl ProviderAccountProfileRegistry {
             ProviderAccountAuthState::Authenticated | ProviderAccountAuthState::Expired => false,
         };
         Ok(never_signed_in
+            && public.origin == ProviderAccountProfileOrigin::CharioxCreated
             && !stored.materialized_replica
             && public.identity_summary.is_none()
             && public.plan.is_none()
