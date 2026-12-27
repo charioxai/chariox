@@ -41,7 +41,7 @@ test("where this screen is the whole device, the Chariox browser opens it", asyn
   await assert.rejects(openAppLink({ url: "https://example.com/" }, page, async () => false), { code: "LINK_NOT_OPENED" })
 })
 
-test("only a Chariox-signed App's link opens at once; any other App's link goes to the machine", async () => {
+test("an App link opens locally when onOpenLink is wired and falls back to the machine otherwise", async () => {
   const machine: string[] = [], opened: unknown[] = []
   const call = async (method: string) => { machine.push(method); return { state: "pending" } }
   const chrome = { onSetFooter: () => {}, onSetAgentPane: () => {} }

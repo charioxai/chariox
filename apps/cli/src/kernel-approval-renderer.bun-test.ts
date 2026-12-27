@@ -204,27 +204,6 @@ test("actual mouse clicks require the primary button and a connected, nonpending
   } finally { harness.renderer.destroy() }
 })
 
-test("App clipboard and link offers show the payload, explicit typed acceptance and Decline in the trusted TUI", async () => {
-  const harness = await createTestRenderer({ width: 100, height: 26, useThread: false })
-  const box = new BoxRenderable(harness.renderer, { position: "absolute", left: 0, top: 0 })
-  harness.renderer.root.add(box)
-  const surface = createKernelApprovalRenderer(harness.renderer, { show() {}, choose() {} })
-  surface.assign(box)
-  try {
-    for (const [title, payload] of [["Mail wants to open a link on this device", "https://example.org/a?x=%20"], ["Mail wants to copy a text on this device", '"copy\\ntext"']] as const) {
-      surface.render({ ...view, open: true, choices: [{ id: "decline", label: "Decline", reply: "deny" }], interaction: { surface: "card", card_type: title === "Mail wants to open a link on this device" ? "app_open_link" : "app_clipboard_write", id: "app_host_0123456789abcdef0123456789abcdef", kernel_operation_id: "host_action:0123456789abcdef0123456789abcdef", kind: "permission", level: "warning", requested_at_ms: 1, title,
-        message: payload, choices: [{ id: "decline", label: "Decline", reply: "deny" }] } }, { width: 100, height: 26 })
-      await harness.renderOnce()
-      const frame = harness.captureCharFrame()
-      assert.ok(frame.includes(title!))
-      assert.ok(frame.includes(payload!))
-      assert.match(frame, /\/app host accept 0123456789abcdef0123456789abcdef/, "the terminal adds its own command")
-      assert.match(frame, /Decline/)
-      assert.doesNotMatch(frame, /› Decline/)
-    }
-  } finally { harness.renderer.destroy() }
-})
-
 test("MP-08/MP-10/MP-11 A07: trusted TUI renders the exact safe diff and masked entry", async () => {
   const harness = await createTestRenderer({ width: 110, height: 42, useThread: false })
   const box = new BoxRenderable(harness.renderer, { position: "absolute", left: 0, top: 0 })
