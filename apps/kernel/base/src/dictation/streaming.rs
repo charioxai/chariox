@@ -55,6 +55,11 @@ const CALL_ONSET_MIN_DBFS: f32 = -48.0;
 const CALL_ONSET_MAX_DBFS: f32 = -28.0;
 const CALL_CONTINUE_HYSTERESIS_DB: f32 = 3.5;
 const CALL_CONTINUE_MIN_DBFS: f32 = -52.0;
+/// Quiet-room onset/continue floor used ONLY when the detector is seeded from a live pre-wake
+/// room noise floor ("Hey phone"), so quiet 1 m speech (~-54 dBFS) in a -65 dBFS room is heard
+/// without altering phone-call or double-press thresholds.
+const HEY_PHONE_ONSET_MIN_DBFS: f32 = -56.0;
+const HEY_PHONE_CONTINUE_MIN_DBFS: f32 = -59.5;
 
 #[derive(Debug, Clone, Copy)]
 struct AdaptiveProfile {
@@ -977,6 +982,25 @@ impl BargeInDetector {
 
     pub fn noise_floor_dbfs(&self) -> f32 {
         self.noise_floor_dbfs
+    }
+
+    pub fn observed_idle(&self) -> bool {
+        self.observed_idle
+    }
+
+    /// Seeds the adaptive noise floor from an already-open microphone stream (such as the
+    /// wake-word listener) so post-wake speech starting at byte 0 is detected immediately,
+    /// including quiet 1 m speech in a quiet room, without affecting phone calls or double press.
+    pub fn with_initial_noise_floor(mut self, floor_dbfs: f32) -> Self {
+        if let Some(profile) = self.adaptive.as_mut() {
+            self.noise_floor_dbfs =
+                floor_dbfs.clamp(profile.min_noise_floor_dbfs, profile.max_noise_floor_dbfs);
+            profile.onset_min_dbfs = profile.onset_min_dbfs.min(HEY_PHONE_ONSET_MIN_DBFS);
+            profile.continue_min_dbfs = profile.continue_min_dbfs.min(HEY_PHONE_CONTINUE_MIN_DBFS);
+            self.observed_idle = true;
+            self.startup_warmup_seen = profile.startup_warmup_frames;
+        }
+        self
     }
 
     pub fn last_utterance_stats(&self) -> Option<VadUtteranceStats> {

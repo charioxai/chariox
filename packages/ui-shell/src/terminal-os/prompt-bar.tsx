@@ -2318,7 +2318,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         {unlockedTalkRunning && unlockedTalk ? (
           <div className="prompt-unlocked-talk-lead">
             <span className="prompt-unlocked-talk-status" role="status" data-unlocked-talk-status>
-              {stoppingUnlockedTalk ? "Stopping…" : unlockedTalkLabel(unlockedTalk.talk.state)}
+              {stoppingUnlockedTalk ? (unlockedTalk.talk.state === "listening" ? "Understanding…" : "Stopping…") : unlockedTalkLabel(unlockedTalk.talk.state)}
             </span>
             {unlockedTalk.talk.state === "listening" ? <DictationWaveform phase="listening" levels={unlockedTalkWaveLevels} /> : null}
           </div>
@@ -2340,7 +2340,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             <button ref={microphone} type="button" className={`prompt-icon-button${dictation.phase === "idle" ? "" : " active"}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} aria-label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></button>
           )}
           {unlockedTalkRunning ? (
-            <button type="button" className="send-button" data-action="unlocked-talk-stop" data-tooltip="Stop" aria-label="Stop" disabled={stoppingUnlockedTalk} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={stopUnlockedTalk}><Icon name="stop" /></button>
+            <button type="button" className="send-button" data-action="unlocked-talk-stop" data-tooltip={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} aria-label={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} disabled={stoppingUnlockedTalk} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={stopUnlockedTalk}><Icon name="stop" /></button>
           ) : <>
             {phoneStopBesideSend ? (
               <button type="button" className="prompt-icon-button prompt-stop-button" data-action="stop-turn" data-tooltip={stopLabel} aria-label={stopLabel} aria-busy={stopTurn.stopping || undefined} disabled={targetRestarted} onClick={() => { if (targetRestarted) return; stopAsked.press() }}><Icon name="stop" /></button>

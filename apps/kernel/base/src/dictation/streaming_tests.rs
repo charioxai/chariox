@@ -2423,3 +2423,45 @@ fn phone_mic_vad_adc_ramp_into_louder_rooms_never_false_triggers_utterance() {
         );
     }
 }
+
+#[test]
+fn hey_phone_seeded_detector_hears_quiet_54db_speech_while_calls_keep_48db_floor() {
+    // Port of efa2d02bad33: seeding a detector from a live quiet-room pre-wake floor (-65 dBFS)
+    // lowers Hey-phone onset/continue floors to -56.0/-59.5 dBFS so quiet -54 dBFS 1 m speech
+    // triggers immediately at byte 0, while unseeded phone-call detectors keep -48.0/-51.5 dBFS.
+    let unseeded_call = BargeInDetector::for_phone_call();
+    assert_eq!(unseeded_call.onset_threshold_dbfs(), -48.0);
+    assert_eq!(unseeded_call.continue_threshold_dbfs(), -51.5);
+    assert!(!unseeded_call.observed_idle());
+
+    let mut seeded_call = BargeInDetector::for_phone_call().with_initial_noise_floor(-65.0);
+    assert!(seeded_call.observed_idle());
+    assert_eq!(seeded_call.onset_threshold_dbfs(), -56.0);
+    assert_eq!(seeded_call.continue_threshold_dbfs(), -59.5);
+    let quiet_speech = phone_mic_tone_frame(700.0, -54.0);
+    let mut saw_onset = false;
+    for _ in 0..super::CALL_MIN_SPEECH_FRAMES + 2 {
+        if seeded_call.feed_pcm(&quiet_speech) == BargeInEvent::SpeechOnset {
+            saw_onset = true;
+            break;
+        }
+    }
+    assert!(
+        saw_onset,
+        "seeded Hey phone detector must detect -54 dBFS quiet speech"
+    );
+
+    let mut seeded_mic = BargeInDetector::for_phone_mic().with_initial_noise_floor(-65.0);
+    assert!(seeded_mic.observed_idle());
+    let mut mic_onset = false;
+    for _ in 0..super::CALL_MIN_SPEECH_FRAMES + 2 {
+        if seeded_mic.feed_pcm(&quiet_speech) == BargeInEvent::SpeechOnset {
+            mic_onset = true;
+            break;
+        }
+    }
+    assert!(
+        mic_onset,
+        "seeded phone-mic detector must detect -54 dBFS speech starting at byte 0 without startup warmup loss"
+    );
+}

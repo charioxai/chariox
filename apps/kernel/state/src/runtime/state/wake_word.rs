@@ -262,7 +262,50 @@ impl KernelRuntimeState {
             let _ = *locked.borrow_and_update();
             let _ = *presses.borrow_and_update();
             let _ = *talk_stops.borrow_and_update();
-            let mic_guard = mic_owner.lock().await;
+            // Never wait on `mic_owner` blindly if the phone unlocks, Hey phone turns off, a call
+            // opens, or a double-press arrives while another listener holds the microphone.
+            let mic_guard = {
+                let wait_off = async {
+                    loop {
+                        if !device.hey_phone_while_locked() {
+                            return true;
+                        }
+                        if hey_phone.changed().await.is_err() {
+                            return false;
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    changed = locked.wait_for(|is_locked| !*is_locked) => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    turned_off = wait_off => {
+                        if !turned_off {
+                            return;
+                        }
+                        pinned_source = None;
+                        continue;
+                    }
+                    changed = presses.wait_for(|pressed| pressed.is_some()) => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    changed = talk_stops.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    () = self.call_opens() => continue,
+                    guard = mic_owner.lock() => guard,
+                }
+            };
             if !device.is_locked()
                 || !device.hey_phone_while_locked()
                 || self.owned.calls.call_open()
@@ -325,6 +368,7 @@ impl KernelRuntimeState {
                 recorder,
                 trigger_pcm,
                 pre_roll,
+                room_noise_floor_dbfs,
                 wake_to_verified_ms: _,
                 used_follow_up: _,
             } = outcome
@@ -384,7 +428,12 @@ impl KernelRuntimeState {
             let sentence_voice =
                 Some(Arc::new(PrefixedVoiceCheck::new(trigger_pcm, inner))
                     as Arc<dyn CallerVoiceCheck>);
-            let listen = self.listen_on_lock_screen_from(&agent.name, stream, sentence_voice);
+            let listen = self.listen_on_lock_screen_from(
+                &agent.name,
+                stream,
+                sentence_voice,
+                room_noise_floor_dbfs,
+            );
             tokio::pin!(listen);
             let talk_result = loop {
                 match run_post_wake(
