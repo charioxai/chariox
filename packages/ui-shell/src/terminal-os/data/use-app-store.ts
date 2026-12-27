@@ -14,6 +14,7 @@ import {
 } from "@chariox/terminal-domain/app-store"
 import { appInstallFailureReason } from "@chariox/terminal-domain/passkeys/app-install-follow"
 import { reportBackgroundReadError } from "../ui-error.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "../page-screen-blank.js"
 import { useOptionalDataStore } from "./data-context.js"
 import { useAction } from "./use-action.js"
 import { useOptionalResource } from "./use-resource.js"
@@ -166,6 +167,7 @@ export function useAppStore(
   const detailSeqByKey = useRef<Map<string, number>>(new Map())
   /** The next read of the running installs; a newer follow of any machine ends the older one. */
   const followTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const followStop = useRef<(() => void) | null>(null)
   const followRun = useRef(0)
   /** Installs this page saw running, by request id. Only these may end with a message or a refresh. */
   const followed = useRef<Map<string, StoreInstallTracker>>(new Map())
@@ -300,64 +302,113 @@ export function useAppStore(
   // Reads what the kernel measured until no install runs on this machine any more. The kernel is the only source: an
   // install another page or an agent started shows the same way, and one that ended before this page saw it stays silent.
   const followInstalls = useCallback((targetKernelId: KernelId) => {
-    if (followTimer.current) clearTimeout(followTimer.current)
+    followStop.current?.()
+    followStop.current = null
+    if (followTimer.current) { clearTimeout(followTimer.current); followTimer.current = null }
     const run = ++followRun.current
     let failedReads = 0
+    let reading = false
+    let pendingWake = false
     const isCurrent = () => followRun.current === run && activeKernelRef.current === targetKernelId
-    const read = async (): Promise<void> => {
-      let listed: readonly StoreInstallProgress[]
-      try {
-        listed = await readStoreInstalls(req => navigator.requestKernel(targetKernelId, req))
-        failedReads = 0
-      } catch (err) {
-        if (!isCurrent()) return
-        failedReads += 1
-        const waiting = [...followed.current.values()].filter(tracker => tracker.kernelId === targetKernelId)
-        if (waiting.length === 0) return
-        if (failedReads < failedReadLimit) {
-          followTimer.current = setTimeout(() => void read(), waitingReadMs)
-          return
-        }
-        for (const tracker of waiting) {
-          endInstall(tracker.requestId)
-          showInstallError(tracker, plainStoreErrorMessage(err, "install"))
-        }
+    const pageUnseen = () => (typeof document !== "undefined" && document.visibilityState === "hidden") || pageScreenIsBlanked()
+    const clearScheduled = () => {
+      if (followTimer.current) { clearTimeout(followTimer.current); followTimer.current = null }
+    }
+    const stopListeners = () => {
+      if (followStop.current === cleanupFollow) followStop.current = null
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stopBlanked()
+    }
+    const schedule = (delayMs: number) => {
+      clearScheduled()
+      if (!isCurrent()) { stopListeners(); return }
+      if (pageUnseen()) { pendingWake = true; return }
+      pendingWake = false
+      followTimer.current = setTimeout(() => { followTimer.current = null; void read() }, delayMs)
+    }
+    const onVisibility = () => {
+      if (!isCurrent()) { clearScheduled(); stopListeners(); return }
+      if (pageUnseen()) {
+        if (followTimer.current) { clearScheduled(); pendingWake = true }
         return
       }
-      if (!isCurrent()) return
-      const ended: StoreInstallProgress[] = []
-      let moving = false
-      for (const install of listed) {
-        if (hasEnded(install)) {
-          if (followed.current.has(install.requestId)) ended.push(install)
-          continue
-        }
-        moving ||= install.step !== "awaiting_approval" && install.step !== "queued"
-        followed.current.set(install.requestId, {
-          appId: install.appId, kernelId: targetKernelId, requestId: install.requestId,
-          label: stepLabels[install.step], fraction: storeInstallFraction(install),
-        })
+      if (pendingWake && !reading) {
+        pendingWake = false
+        void read()
       }
-      // The kernel no longer knows it (it restarted): the Store's own state says what happened.
-      const lost = [...followed.current.values()].filter(tracker =>
-        tracker.kernelId === targetKernelId && !asking.current.has(tracker.requestId)
-        && !listed.some(install => install.requestId === tracker.requestId))
-      setInstalls([...followed.current.values()].filter(tracker => tracker.kernelId === targetKernelId))
-      if (ended.some(install => install.step === "installed") || lost.length > 0) {
-        // The card shows Open before its ring goes, never Get in between.
-        await loadCatalog(targetKernelId)
-        if (activeAppRef.current) await loadDetail(targetKernelId, activeAppRef.current)
-      }
-      for (const install of ended) {
-        const tracker = endInstall(install.requestId)
-        if (tracker && install.step === "failed") showInstallError(tracker, installFailureMessage(install.failure))
-      }
-      for (const tracker of lost) endInstall(tracker.requestId)
-      if (!isCurrent()) return
-      const waiting = [...followed.current.values()].some(tracker => tracker.kernelId === targetKernelId)
-      if (waiting) followTimer.current = setTimeout(() => void read(), moving || asking.current.size > 0 ? progressReadMs : waitingReadMs)
     }
-    void read()
+    const cleanupFollow = () => {
+      clearScheduled()
+      stopListeners()
+    }
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    const stopBlanked = onPageScreenBlanked(onVisibility)
+    followStop.current = cleanupFollow
+
+    const read = async (): Promise<void> => {
+      if (!isCurrent()) { stopListeners(); return }
+      if (pageUnseen()) { pendingWake = true; return }
+      reading = true
+      try {
+        let listed: readonly StoreInstallProgress[]
+        try {
+          listed = await readStoreInstalls(req => navigator.requestKernel(targetKernelId, req))
+          failedReads = 0
+        } catch (err) {
+          if (!isCurrent()) { stopListeners(); return }
+          failedReads += 1
+          const waiting = [...followed.current.values()].filter(tracker => tracker.kernelId === targetKernelId)
+          if (waiting.length === 0) { stopListeners(); return }
+          if (failedReads < failedReadLimit) {
+            schedule(waitingReadMs)
+            return
+          }
+          for (const tracker of waiting) {
+            endInstall(tracker.requestId)
+            showInstallError(tracker, plainStoreErrorMessage(err, "install"))
+          }
+          stopListeners()
+          return
+        }
+        if (!isCurrent()) { stopListeners(); return }
+        const ended: StoreInstallProgress[] = []
+        let moving = false
+        for (const install of listed) {
+          if (hasEnded(install)) {
+            if (followed.current.has(install.requestId)) ended.push(install)
+            continue
+          }
+          moving ||= install.step !== "awaiting_approval" && install.step !== "queued"
+          followed.current.set(install.requestId, {
+            appId: install.appId, kernelId: targetKernelId, requestId: install.requestId,
+            label: stepLabels[install.step], fraction: storeInstallFraction(install),
+          })
+        }
+        // The kernel no longer knows it (it restarted): the Store's own state says what happened.
+        const lost = [...followed.current.values()].filter(tracker =>
+          tracker.kernelId === targetKernelId && !asking.current.has(tracker.requestId)
+          && !listed.some(install => install.requestId === tracker.requestId))
+        setInstalls([...followed.current.values()].filter(tracker => tracker.kernelId === targetKernelId))
+        if (ended.some(install => install.step === "installed") || lost.length > 0) {
+          // The card shows Open before its ring goes, never Get in between.
+          await loadCatalog(targetKernelId)
+          if (activeAppRef.current) await loadDetail(targetKernelId, activeAppRef.current)
+        }
+        for (const install of ended) {
+          const tracker = endInstall(install.requestId)
+          if (tracker && install.step === "failed") showInstallError(tracker, installFailureMessage(install.failure))
+        }
+        for (const tracker of lost) endInstall(tracker.requestId)
+        if (!isCurrent()) { stopListeners(); return }
+        const waiting = [...followed.current.values()].some(tracker => tracker.kernelId === targetKernelId)
+        if (waiting) schedule(moving || asking.current.size > 0 ? progressReadMs : waitingReadMs)
+        else stopListeners()
+      } finally {
+        reading = false
+      }
+    }
+    if (pageUnseen()) pendingWake = true
+    else void read()
   }, [navigator, loadCatalog, loadDetail, endInstall, showInstallError])
 
   // An install that already runs on this machine (this page was reloaded, or another one started it) shows its ring.
@@ -366,7 +417,8 @@ export function useAppStore(
     if (kernelId) followInstalls(kernelId)
     return () => {
       followRun.current += 1
-      if (followTimer.current) clearTimeout(followTimer.current)
+      followStop.current?.()
+      followStop.current = null
     }
   }, [kernelId, followInstalls])
 
