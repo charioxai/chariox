@@ -121,4 +121,13 @@ export const appViewStyles = `
 .terminal-os .tab-subwindow-column[data-app-view-panel][hidden],
 .terminal-os .tab-subwindow[data-app-view-panel][hidden],
 .terminal-os [data-put-away-tab][data-app-view-panel][hidden] { display: flex; position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: calc(var(--z-raised) * -1); }
+.terminal-os .app-dev-mode-input { width: 100%; min-width: 0; box-sizing: border-box; height: calc(var(--density-gap) * 3); padding: 0 var(--density-pad-inline); border: var(--rule); border-radius: var(--button-curve, var(--tooltip-radius)); background: var(--paper); color: var(--ink); font: inherit; }
+.terminal-os .app-dev-mode-input:focus-visible { border-color: var(--pane-focus-border); outline: 0; }
+@media (max-width: 700px) {
+  .terminal-os .workspace-app-view .app-view-agent-actions .window-action { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os .workspace-app-view .app-connect-form :is(.ui-input.ui-input.ui-input, .ui-select.ui-select),
+  .terminal-os .workspace-app-view .app-dev-mode-input { height: auto; min-height: var(--touch-target); box-sizing: border-box; }
+  .terminal-os .workspace-app-view .app-folder-grant-row { flex-wrap: wrap; }
+  .terminal-os .workspace-app-view .app-folder-grant-row > .app-folder-grant-meta { flex: 1 0 100%; }
+}
 `
