@@ -7,7 +7,7 @@ import type { Navigator } from "../navigator/navigator.js"
 import type { KernelId } from "../platform/kernel-link.js"
 import type { PersonDocKernels } from "./person-doc-carrier.js"
 
-export function navigatorPersonDocKernels(navigator: Pick<Navigator, "kernels" | "requestKernel" | "watchKernelFeed">): PersonDocKernels {
+export function navigatorPersonDocKernels(navigator: Pick<Navigator, "kernels" | "requestKernel" | "watchKernelFeed"> & Partial<Pick<Navigator, "onMissedEvents">>): PersonDocKernels {
   return {
     ready() {
       const { order, byId } = navigator.kernels.get()
@@ -22,5 +22,6 @@ export function navigatorPersonDocKernels(navigator: Pick<Navigator, "kernels" |
     send: (kernel, request) => navigator.requestKernel(kernel, request),
     // The carrier syncs on connect, so a copy the kernel confirms unchanged needs nothing.
     watch: (kernel, moved) => navigator.watchKernelFeed(kernel, PERSON_DOC_RESOURCE, {}, { snapshot: data => moved(data) }),
+    onUnlock: (kernel, listener) => navigator.onMissedEvents?.(kernel, () => listener()) ?? (() => {}),
   }
 }
