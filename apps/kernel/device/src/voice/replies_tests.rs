@@ -491,3 +491,43 @@ fn row_2158_thirty_sentences_word_for_word_subsequence_and_complete() {
         }
     }
 }
+
+#[test]
+fn row_2165_quiet_flush_after_partial_opening_fence_and_non_chunk_signals() {
+    // Pause after 1-2 leading backticks on a new line must not consume them before the 3rd arrives.
+    let mut splitter = SentenceSplitter::starting_early();
+    let mut spoken = splitter.pieces(&added("a", "Run this:\n``"));
+    spoken.extend(splitter.last_pieces());
+    assert_eq!(aloud(&spoken), "Run this:");
+    // Non-chunk lifecycle signals must be ignored by `pieces()`.
+    assert!(splitter.pieces(&ReplyText::turn_complete()).is_empty());
+    assert!(splitter.pieces(&ReplyText::turn_cancelled()).is_empty());
+    let mut after = splitter.pieces(&added("a", "`sh\ncargo test\n```\nNow check the logs."));
+    after.extend(splitter.finish_turn());
+    assert_eq!(aloud(&after), "Now check the logs.");
+}
+
+#[test]
+fn row_2165_finish_turn_retires_eof_and_unclosed_fences_for_next_unkeyed_turn() {
+    let unkeyed = |text: &str| ReplyText::chunk(None, text.to_owned(), false);
+
+    // Case 1: unkeyed turn ending in a closing fence without a trailing newline.
+    let mut eof_closed = SentenceSplitter::starting_early();
+    let mut turn1 = eof_closed.pieces(&unkeyed("First intro.\n```sh\ncargo test\n```"));
+    turn1.extend(eof_closed.finish_turn());
+    assert_eq!(aloud(&turn1), "First intro.");
+
+    let mut turn2 = eof_closed.pieces(&unkeyed("- Second turn answer at 8:15."));
+    turn2.extend(eof_closed.finish_turn());
+    assert_eq!(aloud(&turn2), "Second turn answer at 8:15.");
+
+    // Case 2: unkeyed turn ending in an unclosed code fence.
+    let mut unclosed = SentenceSplitter::starting_early();
+    let mut turn1 = unclosed.pieces(&unkeyed("Before code\n```sh\necho never spoken\n"));
+    turn1.extend(unclosed.finish_turn());
+    assert_eq!(aloud(&turn1), "Before code");
+
+    let mut turn2 = unclosed.pieces(&unkeyed("Next unkeyed turn is spoken."));
+    turn2.extend(unclosed.finish_turn());
+    assert_eq!(aloud(&turn2), "Next unkeyed turn is spoken.");
+}

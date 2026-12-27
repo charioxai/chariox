@@ -203,19 +203,29 @@ struct Written {
 }
 
 impl Written {
-    /// Passes over complete code blocks that come next. False while a code block is still open.
+    fn at_line_start(&self) -> bool {
+        self.handed == 0 || self.text.as_bytes()[self.handed - 1] == b'\n'
+    }
+
+    /// Passes over complete code blocks that come next. False while a code block or an incomplete
+    /// line-start fence opener (` `` `) is still open, so a quiet pause never breaks fence sync.
     fn pass_code(&mut self) -> bool {
         loop {
             let rest = &self.text[self.handed..];
-            let Some((fence, from)) = code_start(rest) else {
-                return true;
-            };
-            match code_end(&rest[from..], fence) {
-                Some(end) => {
-                    self.handed += from + end;
+            let at_line_start = self.at_line_start();
+            if let Some((fence, from)) = code_start(rest) {
+                match code_end(&rest[from..], fence) {
+                    Some(end) => {
+                        self.handed += from + end;
+                        continue;
+                    }
+                    None => return false,
                 }
-                None => return false,
             }
+            if starts_with_incomplete_fence(rest, at_line_start) {
+                return false;
+            }
+            return true;
         }
     }
 
@@ -296,6 +306,9 @@ impl SentenceSplitter {
 
     /// What this piece completes: sentences, or the first part of a long first sentence.
     pub fn pieces(&mut self, piece: &ReplyText) -> Vec<Piece> {
+        if piece.signal != ReplySignal::Chunk {
+            return Vec::new();
+        }
         if !self.texts.contains_key(&piece.merge_key) {
             self.order.push(piece.merge_key.clone());
         }
@@ -324,9 +337,12 @@ impl SentenceSplitter {
         let mut sentences = Vec::new();
         while written.pass_code() {
             let rest = &written.text[written.handed..];
-            let sentence = sentence_end(rest);
+            let scan_limit =
+                incomplete_fence_tail_start(rest, written.at_line_start()).unwrap_or(rest.len());
+            let scannable = &rest[..scan_limit];
+            let sentence = sentence_end(scannable);
             let part = (self.starts_early && sentence.is_none_or(|end| end > SHORT_SENTENCE))
-                .then(|| first_part_end(&rest[..sentence.unwrap_or(rest.len())]))
+                .then(|| first_part_end(&scannable[..sentence.unwrap_or(scannable.len())]))
                 .flatten();
             let Some(end) = part.or(sentence) else {
                 break;
@@ -340,8 +356,12 @@ impl SentenceSplitter {
     }
 
     /// Finish the current turn immediately and allow the next reply to start early.
+    /// After extracting any prose before an open/EOF fence, retires remaining turn buffers so an
+    /// unclosed block or closing fence without a trailing newline cannot swallow or skew the next turn.
     pub fn finish_turn(&mut self) -> Vec<Piece> {
         let rest = self.last_pieces();
+        self.texts.clear();
+        self.order.clear();
         self.starts_early = true;
         rest
     }
@@ -359,9 +379,25 @@ impl SentenceSplitter {
         let mut rest = Vec::new();
         for key in &self.order {
             if let Some(written) = self.texts.get_mut(key) {
-                if written.pass_code() {
-                    let end = written.text.len() - written.handed;
+                while written.pass_code() {
+                    let tail = &written.text[written.handed..];
+                    if tail.is_empty() {
+                        break;
+                    }
+                    let at_line_start = written.at_line_start();
+                    if let Some(code_line_start) = next_code_line_start(tail) {
+                        rest.extend(written.hand_out(code_line_start));
+                        continue;
+                    }
+                    if let Some(limit) = incomplete_fence_tail_start(tail, at_line_start) {
+                        if limit > 0 {
+                            rest.extend(written.hand_out(limit));
+                        }
+                        break;
+                    }
+                    let end = tail.len();
                     rest.extend(written.hand_out(end));
+                    break;
                 }
             }
         }
@@ -377,6 +413,62 @@ fn code_start(rest: &str) -> Option<(Fence, usize)> {
         spoken::opening_fence(line.trim_end())?,
         rest.len() - begun.len(),
     ))
+}
+
+/// True when `rest` begins (after optional whitespace at line start) with 1-2 fence characters
+/// (`` ` ``, ``` `` ```, `~`, `~~`) and no newline yet, which may grow into a fenced block opener.
+fn starts_with_incomplete_fence(rest: &str, at_line_start: bool) -> bool {
+    let begun = rest.trim_start();
+    let from = rest.len() - begun.len();
+    if (!at_line_start && !rest[..from].contains('\n')) || begun.is_empty() || begun.contains('\n')
+    {
+        return false;
+    }
+    let Some(first) = begun.chars().next() else {
+        return false;
+    };
+    if first != '`' && first != '~' {
+        return false;
+    }
+    let count = begun.chars().take_while(|&c| c == first).count();
+    count < 3 && begun[count..].is_empty()
+}
+
+/// Byte offset right after the newline preceding the first opening fence inside `tail`.
+fn next_code_line_start(tail: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(nl) = tail[offset..].find('\n') {
+        let next = offset + nl + 1;
+        if code_start(&tail[next..]).is_some() {
+            return Some(next);
+        }
+        offset = next;
+    }
+    None
+}
+
+/// If the trailing unterminated line of `text` could become a fenced code opener once more tokens
+/// arrive (e.g. `` ` ``, ``` `` ```, or ```` ```python ```` without `\n` yet), returns its start byte.
+fn incomplete_fence_tail_start(text: &str, at_line_start: bool) -> Option<usize> {
+    let line_start = match text.rfind('\n') {
+        Some(idx) => idx + 1,
+        None if at_line_start => 0,
+        None => return None,
+    };
+    let tail = text[line_start..].trim_start();
+    if tail.is_empty() {
+        return None;
+    }
+    let first = tail.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = tail.chars().take_while(|&c| c == first).count();
+    let rest = &tail[count..];
+    if (count < 3 && rest.is_empty()) || (count >= 3 && (first != '`' || !rest.contains('`'))) {
+        return Some(line_start);
+    }
+    None
 }
 
 /// The byte length of the code block up to and including the newline-terminated line that closes
