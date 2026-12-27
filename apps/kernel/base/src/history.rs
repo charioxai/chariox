@@ -1522,7 +1522,16 @@ fn commit_operational_history_batch(
     projector: &public_history::ProjectorSlot,
     committed_revision: &AtomicU64,
 ) {
-    let transaction = match connection.transaction() {
+    // Preparing the insert on a new connection opens the text index its triggers write to, and
+    // that reads the file. Without the write lock taken first, the write after such a read fails
+    // at once while another connection writes, whatever the busy timeout. A flush alone writes
+    // nothing and must not wait for other writers.
+    let behavior = if batch.iter().all(|request| request.records.is_empty()) {
+        rusqlite::TransactionBehavior::Deferred
+    } else {
+        rusqlite::TransactionBehavior::Immediate
+    };
+    let transaction = match connection.transaction_with_behavior(behavior) {
         Ok(transaction) => transaction,
         Err(error) => {
             send_operational_history_batch_error(batch, error.to_string());
@@ -1961,5 +1970,7 @@ fn unix_epoch_ms() -> u64 {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod writer_busy_tests;
 #[cfg(test)]
 mod writer_latency_tests;

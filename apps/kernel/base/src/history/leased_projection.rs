@@ -524,7 +524,9 @@ impl OperationalHistoryStore {
             .lock()
             .map_err(|e| operational_history_error("lock leased projection state", e))?;
         let transaction = connection
-            .transaction()
+            // As in the history writer: right after the migration added its columns, updating
+            // history_events opens the text index again, which reads.
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| operational_history_error("begin leased projection commit", e))?;
         for key in pending_keys {
             transaction
@@ -579,7 +581,9 @@ impl OperationalHistoryStore {
             .lock()
             .map_err(|e| operational_history_error("lock leased projection recovery", e))?;
         let transaction = connection
-            .transaction()
+            // As in the history writer: right after the migration added its columns, updating
+            // history_events opens the text index again, which reads.
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| operational_history_error("begin leased projection recovery", e))?;
         for (projection_id, cursor_json, history_keys) in encoded_cursors {
             for keys in history_keys {
