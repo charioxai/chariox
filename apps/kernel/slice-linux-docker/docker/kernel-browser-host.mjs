@@ -132,6 +132,8 @@ const BACKGROUND_KEEP_MS = 1500;
 // An agent Tab renders at full speed behind the shown one only this long after the agent's last action in it; an idle
 // one stops scheduling frames, and the agent's next action wakes it before acting.
 export const BACKGROUND_IDLE_MS = 30_000;
+// Let page timers and requests run between agent actions without extending the full-speed capture lease.
+const AGENT_FREEZE_IDLE_MS = 120_000;
 // The shown Tab renders into the owned window at full rate whether or not anyone watches it. With no viewer stream
 // and no request for this long it is frozen (hidden: no frames, no page tasks) until the next request wakes it.
 export const SHOWN_IDLE_MS = 5_000;
@@ -2841,6 +2843,10 @@ export class KernelBrowserHost {
   isTabTransferring(tab) {
     return this.hasActiveDownload(tab) || this.hasActiveUpload(tab);
   }
+  withinAgentFreezeGrace(tab, now = Date.now()) {
+    const lastAgent = this.agentActivity.get(tab.tab_id);
+    return lastAgent !== undefined && now - lastAgent < AGENT_FREEZE_IDLE_MS;
+  }
   noteAgentTabActivity(tab, now = Date.now()) {
     if (!tab) return;
     this.agentActivity.set(tab.tab_id, now);
@@ -3148,6 +3154,7 @@ export class KernelBrowserHost {
         continue;
       }
       if (now - unwatchedSince < this.backgroundFreezeMs) continue;
+      if (this.withinAgentFreezeGrace(tab, now)) continue;
       try {
         await this.withTargetFreeze(tab.target_id, async () => {
           const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
@@ -3206,6 +3213,7 @@ export class KernelBrowserHost {
         ? Math.max(this.usedAt, activeUnwatchedBefore)
         : this.usedAt;
       if (this.frozenTargets.has(target) || this.running || !this.browser || !target || this.watched() || Date.now() - idleSince < this.shownIdleMs) return;
+      if (activeTab && this.withinAgentFreezeGrace(activeTab)) return;
       if (activeTab && this.isTabTransferring(activeTab)) {
         const now = Date.now();
         this.tabUnwatchedAt.set(activeTab.tab_id, now);

@@ -3661,6 +3661,38 @@ test('the shown Tab freezes while nobody watches or acts, and the next request w
   finish({}); await waiting;
 }, { shownIdleMs: 50 }));
 
+for (const position of ['shown', 'background']) {
+  const grace = 120_000;
+  test(`an unwatched ${position} agent Tab runs between reads for ${grace} ms without a capture lease`, () => using(async ({ host }) => {
+    const opened = await host.request({ op: 'open', url: 'https://example.com/counter' });
+    const tab = host.tabs.get(opened.tab_id);
+    const other = await host.request({ op: 'open', url: 'https://example.com/other' });
+    host.activeTarget = position === 'shown' ? tab.target_id : host.tabs.get(other.tab_id).target_id;
+    const age = ms => {
+      host.noteAgentTabActivity(tab, Date.now() - ms);
+      host.usedAt = Date.now() - ms;
+      host.tabUnwatchedAt.set(tab.tab_id, Date.now() - 10_000);
+    };
+    age(grace - 1_000);
+    assert.equal(host.isTabActiveOrProtected(tab), false, 'the full-speed hold has ended');
+    await host.freezeIdleShown();
+    assert.equal(host.frozenTargets.has(tab.target_id), false, 'page timers can still run');
+    assert.equal(host.backgroundHolds.has(tab.target_id), false);
+    age(grace + 1_000);
+    await host.freezeIdleShown();
+    assert.equal(host.frozenTargets.has(tab.target_id), true, 'the agent grace ends');
+    const reply = await host.handle({ id: 1, method: 'host.browser', params: {
+      op: 'snapshot', tab_id: tab.tab_id, generation: host.generation, focused_agent: true,
+    } });
+    assert.equal(reply.ok, true);
+    assert.equal(host.frozenTargets.has(tab.target_id), false, 'an agent read wakes the page');
+    assert.ok(host.agentActivity.get(tab.tab_id) > Date.now() - grace, 'the read renews the grace');
+    await host.request({ op: 'close', tab_id: tab.tab_id, generation: host.generation });
+    await host.freezeIdleShown();
+    assert.equal(host.agentActivity.has(tab.tab_id), false, 'the idle sweep forgets closed Tabs');
+  }));
+}
+
 // brperf: an agent Tab nobody acts in stops rendering; the agent's next action wakes it before it acts.
 test('an idle agent Tab releases its background capture and its next agent action takes it again', () => using(async ({ host, sent }) => {
   const shown = await host.request({ op: 'open', url: 'https://example.com/person' });
