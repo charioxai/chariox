@@ -199,7 +199,17 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
     const profile = profiles.find(profile => profile.profile_id === config.accountProfile) ?? (config.accountProfile === "default" ? profiles.find(profile => profile.is_default) : undefined)
     return (profile ? providerAccountOptionLabel(profile, Date.now(), config.model) : "") || (config.accountProfile === "default" ? "Default" : config.accountProfile)
   }
-  const warm = (field: AgentMenuField) => { if (field === "worktree" && config?.workspaceId) navigator.warmLaunch(agent.kernelId, undefined, config.workspaceId) }
+  const warm = (field: AgentMenuField) => {
+    if (field === "worktree" && config?.workspaceId) {
+      navigator.warmLaunch(agent.kernelId, undefined, config.workspaceId)
+    } else if (field === "model" || field === "account" || field === "provider") {
+      const workerKernelId = config?.workerKernelId
+      const scope = field !== "provider" && config && hasNamedProvider(config.provider)
+        ? { provider: config.provider, account: config.accountProfile, ...(workerKernelId ? { workerKernelId } : {}) }
+        : workerKernelId ? { provider: "", account: "", workerKernelId } : undefined
+      navigator.warmLaunch(agent.kernelId, scope, undefined, { refresh: true })
+    }
+  }
   // A setting taken while the agent's turn runs shows its new value and says it applies after this turn.
   const afterTurn = (field: AgentMenuField) => {
     if (given || field === "worktree") return false
@@ -214,7 +224,7 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
       const apply = () => {
         cancelClose()
         setOpen(previous => previous?.field === field && previous.anchor === anchor && previous.focus === focus ? previous : { field, anchor, focus: focus || (previous?.field === field && previous.anchor === anchor && previous.focus), ...(unifiedModel ? { unifiedModel: true } : {}) })
-        warm(field)
+        if (open?.field !== field || open.anchor !== anchor) warm(field)
       }
       if (focus) apply()
       else afterAim(anchor, apply)
@@ -228,8 +238,9 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
       leaving.current = setTimeout(() => { leaving.current = null; setOpen(null) }, 120)
     },
     toggle: (field: AgentMenuField, anchor: HTMLElement, unifiedModel = false) => {
+      const opening = !(open?.field === field && open.anchor === anchor)
       setOpen(previous => previous?.field === field && previous.anchor === anchor ? null : { field, anchor, focus: true, ...(unifiedModel ? { unifiedModel: true } : {}) })
-      warm(field)
+      if (opening) warm(field)
     } }
 }
 export type AgentSettings = ReturnType<typeof useAgentSettings>
