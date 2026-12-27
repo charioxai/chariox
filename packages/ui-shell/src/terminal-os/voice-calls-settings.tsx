@@ -5,7 +5,7 @@ import { ActionButton } from "../design-system/ActionButton.js"
 import { NavRowButton } from "../design-system/NavRowButton.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
-import { type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { formatQuietHoursClock, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import {
   CallServiceError,
@@ -45,11 +45,6 @@ function plainCallSaveError(error: unknown): string {
 
 const pad2 = (value: number) => String(value).padStart(2, "0")
 const formatTime = (hour: number, minute: number) => `${pad2(hour)}:${pad2(minute)}`
-
-/** Formats a quiet-hours clock time using the browser's locale clock format so the summary matches `<input type="time">`. */
-export function formatQuietHoursClock(hour: number, minute: number, locale?: string): string {
-  return new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }).format(new Date(2000, 0, 1, hour, minute))
-}
 
 function parseTime(value: string): { readonly hour: number; readonly minute: number } | null {
   const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(value.trim())

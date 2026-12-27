@@ -154,7 +154,7 @@ test("row 2434: quiet hours labels omit (HH:MM), align fields on one line, and m
   assert.equal(grid?.style.alignItems, "end", "quiet hours fields align along their bottom edge")
 
   // Summary line must follow the browser locale clock format used by <input type="time"> instead of hardcoded 24h HH:MM.
-  const { formatQuietHoursClock } = await import("./voice-calls-settings.js")
+  const { formatQuietHoursClock } = await import("@chariox/terminal-domain")
   assert.equal(formatQuietHoursClock(22, 0, "en-US"), "10:00 PM")
   assert.equal(formatQuietHoursClock(7, 0, "en-US"), "07:00 AM")
   assert.equal(formatQuietHoursClock(22, 0, "en-GB"), "22:00")

@@ -8,6 +8,7 @@ type FakeEl = {
   ownerDocument: FakeDoc
   parentElement: FakeEl | null
   assignedSlot: FakeEl | null
+  hasAttribute: (name: string) => boolean
   isConnected: boolean
   scrollLeft: number
   scrollTop: number
@@ -51,6 +52,7 @@ function makeFakeDoc(styles: WeakMap<FakeEl, FakeStyle>): { doc: FakeDoc; makeEl
       ownerDocument: doc,
       parentElement: null,
       assignedSlot: null,
+      hasAttribute: () => false,
       isConnected: true,
       scrollLeft: 0,
       scrollTop: 0,
