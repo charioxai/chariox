@@ -425,6 +425,10 @@ pub struct KernelRuntimeState {
     pub terminal_input_grants: agent_grants::AgentGrants,
     /// The agents whose watched commands and jobs a person allowed outside the provider sandbox.
     pub watched_process_grants: agent_grants::AgentGrants,
+    /// The startup task holds only a weak reference until it is polled. Dropping
+    /// the kernel before then must release the durable store's ownership lease.
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    pending_app_startup: Option<Arc<std::sync::Mutex<Option<KernelRuntimeState>>>>,
     /// The only strong handle on the terminal wake driver. The driver holds a runtime copy made
     /// before this field was set, and the Room terminal service and wake registry hold it weakly,
     /// so dropping the runtime frees the kernel instead of leaving a cycle.
@@ -1577,6 +1581,8 @@ impl KernelRuntimeState {
             claude_session_grants: claude_permission_rules::StandingGrants::default(),
             terminal_input_grants: agent_grants::AgentGrants::default(),
             watched_process_grants: agent_grants::AgentGrants::default(),
+            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+            pending_app_startup: None,
             terminal_wake_driver: None,
             adopted_process_wake_driver: None,
             interaction_wake_driver: None,
@@ -1878,19 +1884,27 @@ impl KernelRuntimeState {
         runtime.recover_sudo_notices();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let builtin_store = runtime.owned.durable_state_store.clone();
-            let builtin_control = runtime.app_control().clone();
-            let startup_runtime = runtime.clone();
-            let startup_config = runtime.owned.config_projection.snapshot();
-            let startup_owner = runtime.owned.config_projection.local_owner_user_id();
-            let builtin_rt = handle.clone();
+            // Clone before setting pending_app_startup so the pending state cannot own itself.
+            let pending = Arc::new(std::sync::Mutex::new(Some(runtime.clone())));
+            let startup = Arc::downgrade(&pending);
+            runtime.pending_app_startup = Some(pending);
             handle.spawn(async move {
+                let Some(pending) = startup.upgrade() else {
+                    return;
+                };
+                let startup_runtime = pending
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take()
+                    .expect("one App startup task per kernel");
+                let startup_config = startup_runtime.owned.config_projection.snapshot();
+                let startup_owner = startup_runtime.owned.config_projection.local_owner_user_id();
                 if crate::runtime::builtin_apps::builtin_apps_dir().is_some() {
                     crate::runtime::builtin_apps::ensure_builtin_apps_installed(
-                        builtin_store,
-                        builtin_control,
+                        startup_runtime.owned.durable_state_store.clone(),
+                        startup_runtime.app_control().clone(),
                         startup_owner.clone(),
-                        builtin_rt,
+                        tokio::runtime::Handle::current(),
                     )
                     .await;
                 }
