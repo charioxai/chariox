@@ -300,6 +300,7 @@ impl KernelRuntimeState {
                 }),
             );
         }
+        self.schedule_idle_compaction(now_ms);
         Ok(summary)
     }
 
