@@ -14,6 +14,26 @@ use chariox_app_runtime::release_store::ReleaseStore;
 use chariox_app_runtime::release_store::StageBudget;
 
 #[test]
+fn concurrent_startup_and_feed_reads_share_one_release_verification() {
+    let scratch = crate::test_temp_dir::TestTempDir::new("active-release-startup");
+    let store = DurableKernelStateStore::open_owned(scratch.path().join("kernel.sqlite")).unwrap();
+    crate::durable_state::app_state::fixture_staged_inbox_installation(&store, "alice");
+
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                store
+                    .active_app_event_catalog("alice", "installed")
+                    .unwrap();
+            });
+        }
+    });
+    assert_eq!(store.active_release_verify_count(), 1);
+}
+
+#[test]
 fn active_release_metadata_cache_verifies_once_and_invalidates_on_upgrade_trust_and_uninstall() {
     let scratch = crate::test_temp_dir::TestTempDir::new("active-release-cache");
     let store = DurableKernelStateStore::open_owned(scratch.path().join("kernel.sqlite")).unwrap();

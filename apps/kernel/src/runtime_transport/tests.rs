@@ -1662,8 +1662,8 @@ async fn slice_pending_backup_restore_interruption_rolls_back_on_restart() {
         let config = restore_interruption_config(&root);
         let result = DaemonApp::bootstrap(config);
         panic!(
-            "pending-restore child survived its injected recovery SIGKILL: {}",
-            result.is_ok()
+            "pending-restore child survived its injected recovery SIGKILL: {:?}",
+            result.err()
         );
     }
 
@@ -2490,7 +2490,7 @@ fn slice_capture_refusal(frame: &KernelOutgoingFrame) -> serde_json::Value {
     );
     let error = error.as_ref().expect("unsupported capture must refuse");
     let value = serde_json::to_value(error).expect("refusal should encode");
-    assert!(value.to_string().contains("storage layout"));
+    assert!(value.to_string().contains("storage layout"), "{value}");
     value
 }
 
