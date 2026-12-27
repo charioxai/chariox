@@ -15,6 +15,7 @@ import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import type { LiveAudioDriver } from "./data/browser-live-audio.js"
 import { keyboardWasLast, watchInputModality } from "../kernel-browser/input-modality.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "./page-screen-blank.js"
 
 const emptyLaunchState: LaunchState = { byKernel: {} }
 
@@ -867,9 +868,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const view = doc?.defaultView
     view?.addEventListener("pagehide", flush)
     doc?.addEventListener("visibilitychange", flush)
+    const stopBlanked = onPageScreenBlanked(() => { if (pageScreenIsBlanked()) flush() })
     return () => {
       view?.removeEventListener("pagehide", flush)
       doc?.removeEventListener("visibilitychange", flush)
+      stopBlanked()
       flush()
     }
   }, [storage, principal])
@@ -951,23 +954,26 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useEffect(() => {
     if (!recovering.size) return
     let retry: ReturnType<typeof setInterval> | undefined
+    const isUnseen = () => (typeof document !== "undefined" && document.hidden) || pageScreenIsBlanked()
     const stop = () => {
       if (!retry) return
       clearInterval(retry)
       retry = undefined
     }
     const start = () => {
-      if (retry || !recovering.size || (typeof document !== "undefined" && document.hidden)) return
+      if (retry || !recovering.size || isUnseen()) return
       retry = setInterval(() => { if (recovering.size) recoverDraft(id); else stop() }, 500)
     }
     const onVisibility = () => {
-      if (typeof document !== "undefined" && document.hidden) stop()
+      if (isUnseen()) stop()
       else { if (recovering.size) recoverDraft(id); start() }
     }
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    const stopBlanked = onPageScreenBlanked(onVisibility)
     start()
     return () => {
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stopBlanked()
       stop()
     }
   }, [storage, principal, id, recovering])
@@ -1642,9 +1648,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     noteTarget.current.client = null
     if (!notes) return
     let current = true, delay = noteRetryFirstMs, timer: ReturnType<typeof setTimeout> | undefined, pendingRetry = false
+    const isUnseen = () => (typeof document !== "undefined" && document.hidden) || pageScreenIsBlanked()
     const schedule = () => {
       if (!current) return
       if (typeof document !== "undefined" && document.hidden) { pendingRetry = true; return }
+      if (pageScreenIsBlanked()) { pendingRetry = true; return }
       pendingRetry = false
       timer = setTimeout(prepare, delay); delay = Math.min(delay * 2, noteRetryMaxMs)
     }
@@ -1655,7 +1663,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         .catch(() => { schedule() })
     }
     const onVisibility = () => {
-      if (typeof document === "undefined" || document.hidden) {
+      if (typeof document === "undefined" || isUnseen()) {
         if (timer !== undefined) { clearTimeout(timer); timer = undefined; pendingRetry = true }
       } else if (pendingRetry) {
         pendingRetry = false
@@ -1663,8 +1671,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }
     }
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
-    prepare()
-    return () => { current = false; if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility); clearTimeout(timer) }
+    const stopBlanked = onPageScreenBlanked(onVisibility)
+    if (isUnseen()) pendingRetry = true
+    else prepare()
+    return () => { current = false; if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility); stopBlanked(); clearTimeout(timer) }
   }, [notes, id])
   const captureRegion = async (event: Event) => {
     if (!capture) return
