@@ -21,6 +21,7 @@ import { PhoneWindow } from "./phone-window.js"
 import { CompactPersonCallBanner, personCallBannerStyles } from "./person-call-banner.js"
 import { CallBanners, CallDock, CallScreen } from "./call-layer.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "../../page-screen-blank.js"
 import { useCallScreenDrawn, type CallScreenDrawn } from "./use-call-screen-drawn.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import {
@@ -806,8 +807,9 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   useEffect(() => {
     if (!hasConnectedCall) return
     let timer: ReturnType<typeof setInterval> | undefined
+    const hidden = () => (typeof document !== "undefined" && document.hidden) || pageScreenIsBlanked()
     const start = () => {
-      if (timer || (typeof document !== "undefined" && document.hidden)) return
+      if (timer || hidden()) return
       timer = setInterval(() => setClockMs(now()), 1000)
     }
     const stop = () => {
@@ -816,14 +818,16 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
       timer = undefined
     }
     const onVisibility = () => {
-      if (typeof document !== "undefined" && document.hidden) stop()
+      if (hidden()) stop()
       else { setClockMs(now()); start() }
     }
     setClockMs(now())
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    const stopBlanked = onPageScreenBlanked(onVisibility)
     start()
     return () => {
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stopBlanked()
       stop()
     }
   }, [hasConnectedCall, now])
