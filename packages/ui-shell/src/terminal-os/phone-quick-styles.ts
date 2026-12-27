@@ -8,6 +8,17 @@ export const phoneQuickStyles = `
   .terminal-os > .phone-status-bar + .shell[data-phone-window="true"] > .prompt-bar:not([data-phone-typing="true"]) {
     transform: translate3d(0, calc(-1 * (calc(18 * var(--px)) + env(safe-area-inset-bottom))), 0);
   }
+  /* With the phone home edge present, keep the folded handle strictly above it and reserve room for both so page content stays clear while the bottom edge belongs to Home. */
+  .terminal-os[data-phone-status-bar="true"] > .shell[data-phone-window="true"] > .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"]):not([data-phone-typing="true"]),
+  .terminal-os > .phone-status-bar + .shell[data-phone-window="true"] > .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"]):not([data-phone-typing="true"]) {
+    transform: translate3d(0, calc(-1 * (calc(18 * var(--px)) + env(safe-area-inset-bottom))), 0);
+    height: calc(var(--px) * 20);
+    padding-bottom: 0;
+  }
+  .terminal-os[data-phone-status-bar="true"] > .shell > .desktop[data-phone-folded-handle="true"] > .window-layer,
+  .terminal-os > .phone-status-bar + .shell > .desktop[data-phone-folded-handle="true"] > .window-layer {
+    --phone-prompt-reserve: calc(var(--px) * 38 + env(safe-area-inset-bottom));
+  }
   .terminal-os:is([data-phone-window="true"], [data-phone-overlay="true"]) > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
     display: grid; place-items: center; position: fixed; inset: auto 0 0; height: calc(calc(16 * var(--px)) + env(safe-area-inset-bottom)); z-index: var(--z-raised);
   }

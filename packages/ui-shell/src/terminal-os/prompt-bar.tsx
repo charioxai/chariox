@@ -12,7 +12,7 @@ import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/prompt-draft-events.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
-import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { markPressed, useFastTouchTap } from "./use-fast-touch-tap.js"
 import { memo, startTransition, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type Dispatch, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject, type SetStateAction } from "react"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import type { LiveAudioDriver } from "./data/browser-live-audio.js"
@@ -2161,8 +2161,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const phoneFolded = phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem
   const phoneFoldedVoice = phoneFolded && Boolean(voiceConversationState)
   const phoneFoldedHandle = phoneFolded && !phoneFoldedVoice
-  const showPromptDragRef = useRef<{ readonly id: number; readonly x: number; readonly y: number; unfolded: boolean } | null>(null)
   const unfoldPhonePrompt = () => { flushSync(() => phone.fold(false)); input.current?.focus() }
+  // One tap unfolds the folded handle; pull-up from the bottom edge belongs strictly to Home (.phone-home-edge).
+  useFastTouchTap(phone.bar, phoneFolded, "button.phone-show-prompt", undefined, markPressed)
   useLayoutEffect(() => {
     const desktop = phone.bar.current?.closest<HTMLElement>(".shell")?.querySelector<HTMLElement>(":scope > .desktop")
     if (!desktop) return
@@ -2273,33 +2274,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           className="phone-show-prompt"
           data-action="show-prompt"
           aria-label="Show prompt"
-          onPointerDown={event => {
-            showPromptDragRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, unfolded: false }
-          }}
-          onPointerMove={event => {
-            const drag = showPromptDragRef.current
-            if (!drag || drag.id !== event.pointerId || drag.unfolded) return
-            const dy = event.clientY - drag.y
-            const dx = event.clientX - drag.x
-            if (dy <= -16 && Math.abs(dy) > Math.abs(dx)) {
-              drag.unfolded = true
-              unfoldPhonePrompt()
-            }
-          }}
-          onPointerUp={event => {
-            const drag = showPromptDragRef.current
-            if (drag && drag.id === event.pointerId && !drag.unfolded) showPromptDragRef.current = null
-          }}
-          onPointerCancel={event => {
-            const drag = showPromptDragRef.current
-            if (drag && drag.id === event.pointerId) showPromptDragRef.current = null
-          }}
-          onClick={() => {
-            const drag = showPromptDragRef.current
-            showPromptDragRef.current = null
-            if (drag?.unfolded) return
-            unfoldPhonePrompt()
-          }}
+          onClick={unfoldPhonePrompt}
         ><span className="phone-show-prompt-label">Show prompt</span></button>
       </>
     ) : null}
