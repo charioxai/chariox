@@ -2158,7 +2158,19 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const showResizeHandle = (!phone.active || phoneExpanded) && !dictationLive && !unlockedTalkRunning
   const hasPromptSettings = target.kind === "newRoom" || Boolean(agent)
   const promptBannerProblem = dictationProblem ?? voiceConversationProblem ?? unlockedTalkProblem
-  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+  const phoneFolded = phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem
+  const phoneFoldedVoice = phoneFolded && Boolean(voiceConversationState)
+  const phoneFoldedHandle = phoneFolded && !phoneFoldedVoice
+  const showPromptDragRef = useRef<{ readonly id: number; readonly x: number; readonly y: number; unfolded: boolean } | null>(null)
+  const unfoldPhonePrompt = () => { flushSync(() => phone.fold(false)); input.current?.focus() }
+  useLayoutEffect(() => {
+    const desktop = phone.bar.current?.closest<HTMLElement>(".shell")?.querySelector<HTMLElement>(":scope > .desktop")
+    if (!desktop) return
+    if (phoneFoldedHandle) desktop.dataset.phoneFoldedHandle = "true"
+    else delete desktop.dataset.phoneFoldedHandle
+    return () => { delete desktop.dataset.phoneFoldedHandle }
+  }, [phone.bar, phoneFoldedHandle])
+  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phoneFolded} data-phone-folded-voice={phoneFoldedVoice ? "true" : undefined} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onTouchStartCapture={event => {
       if (!compact) return
       const targetEl = event.target as Element | null
@@ -2228,7 +2240,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }
     }}>
     {unlockedTalkRunning ? <UnlockedTalkGlassMark /> : null}
-    {phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem ? (
+    {phoneFolded ? (
       <>
         {voiceConversationState ? (() => {
           const stateText = voiceConversationState === "connecting" ? "Connecting" : voiceConversationState === "reconnecting" ? "Reconnecting" : voiceConversationState === "listening" ? "Listening" : voiceConversationState === "thinking" ? "Thinking" : "Speaking"
@@ -2256,7 +2268,39 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             </button>
           )
         })() : null}
-        <button type="button" className="phone-show-prompt" data-action="show-prompt" onClick={() => { flushSync(() => phone.fold(false)); input.current?.focus() }}>Show prompt</button>
+        <button
+          type="button"
+          className="phone-show-prompt"
+          data-action="show-prompt"
+          aria-label="Show prompt"
+          onPointerDown={event => {
+            showPromptDragRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, unfolded: false }
+          }}
+          onPointerMove={event => {
+            const drag = showPromptDragRef.current
+            if (!drag || drag.id !== event.pointerId || drag.unfolded) return
+            const dy = event.clientY - drag.y
+            const dx = event.clientX - drag.x
+            if (dy <= -16 && Math.abs(dy) > Math.abs(dx)) {
+              drag.unfolded = true
+              unfoldPhonePrompt()
+            }
+          }}
+          onPointerUp={event => {
+            const drag = showPromptDragRef.current
+            if (drag && drag.id === event.pointerId && !drag.unfolded) showPromptDragRef.current = null
+          }}
+          onPointerCancel={event => {
+            const drag = showPromptDragRef.current
+            if (drag && drag.id === event.pointerId) showPromptDragRef.current = null
+          }}
+          onClick={() => {
+            const drag = showPromptDragRef.current
+            showPromptDragRef.current = null
+            if (drag?.unfolded) return
+            unfoldPhonePrompt()
+          }}
+        ><span className="phone-show-prompt-label">Show prompt</span></button>
       </>
     ) : null}
     <SkillPickerMenu key={`skills:${id}`} phone={phone.active} picker={skills} />
