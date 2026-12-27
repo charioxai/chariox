@@ -2329,6 +2329,24 @@ fn a_prompt_that_cannot_start_on_a_worker_says_why() {
             "The other machine (worker kernel kernel-lab) cannot be reached right now, so the message was not sent. It connects again by itself once Chariox is running there and the machine is online. Send the request again."
         );
     }
+    // The other machine may be fine in these two: the sentence does not send the person there.
+    for (error, notice) in [
+        (
+            DaemonError::CloudDiscoveryLimited { seconds: 37 },
+            "Chariox Cloud asked this machine to wait before it looks for other machines again, so the message was not sent. Wait 37 seconds. Send the request again.",
+        ),
+        (
+            DaemonError::LocalTransport {
+                operation: "connect relay metadata socket",
+                message: "timed out after 5000ms".to_string(),
+            },
+            "This machine cannot reach the relay right now, so the message was not sent. Check this machine's internet connection. Send the request again.",
+        ),
+    ] {
+        let outcome = remote_dispatch_failure_outcome(&error, "kernel-lab");
+        assert!(outcome.retryable);
+        assert_eq!(outcome.notice(), notice);
+    }
     let provider_failed = remote_dispatch_failure_outcome(
         &DaemonError::RemotePromptRejected {
             reason: crate::transport::relay_peer::LeasedPromptRejection::Other,
