@@ -7856,6 +7856,84 @@ test("row 2532: agent foreground open/navigate grants one-document userGesture p
   assert.deepEqual(outcome, { resumed: 2, unmuted: 1 });
 }, { realCdp: true }));
 
+test("row 2532: the playback grant waits for the asked page when open or navigate answers before its commit", () => using(async ({ host, connection, handlers, sent, pages }) => {
+  let loaderSeq = 0, asked = null;
+  const emit = event => { for (const fn of handlers) fn(event); };
+  const commit = (session, loaderId, url) => {
+    const target = session.replace("session-", "");
+    if (pages.has(target)) pages.set(target, { ...pages.get(target), document_id: loaderId, url });
+    emit({ method: "Page.frameNavigated", sessionId: session, params: { frame: { id: "frame", loaderId, url } } });
+  };
+  // Chrome names the document of the asked page in its answer; the page itself commits only when the test says so.
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    const res = await origSend(method, params, session);
+    if (method !== "Page.navigate" || !session) return res;
+    asked = { session, loaderId: `doc-late-${++loaderSeq}`, url: params.url };
+    return { ...res, loaderId: asked.loaderId };
+  };
+  const arrive = async () => { sent.length = 0; commit(asked.session, asked.loaderId, asked.url); await new Promise(setImmediate); };
+  const load = async session => { emit({ method: "Page.loadEventFired", sessionId: session, params: {} }); await new Promise(setImmediate); };
+  const playbackCalls = () => sent.filter(call => call.method === "Runtime.evaluate" && call.params?.userGesture === true && call.params.expression?.includes("defaultMuted"));
+  await host.request({ op: "start" });
+
+  // 1. Open answers while the Tab still shows about:blank: nothing is spent there, the asked page gets it once.
+  sent.length = 0;
+  const film = await host.request({ op: "open", url: "https://video.example.test/film", focused_agent: true, _bring_to_front: true });
+  const target = host.tabs.get(film.tab_id).target_id, { session } = asked;
+  assert.equal(host.browser.currentPageFrame(target)?.frame.url, "about:blank", "the asked page has not committed yet");
+  assert.equal(playbackCalls().length, 0, "the grant is not spent on about:blank");
+  assert.equal(host.requestedPlaybackTargets.get(target)?.documentId, null, "the grant still waits for the asked page");
+  await arrive();
+  assert.equal(playbackCalls().length, 1, "the asked page gets the grant when it commits");
+  assert.equal(playbackCalls()[0].session, session);
+  await load(session);
+  assert.equal(host.requestedPlaybackTargets.has(target), false, "load ends the grant");
+  sent.length = 0;
+  commit(session, "doc-reloaded", asked.url);
+  await load(session);
+  assert.equal(playbackCalls().length, 0, "a reload is a new document and gets no grant");
+
+  // 2. Navigate answers while the Tab still shows the older page: the older page gets nothing; a redirect by the page ends the grant.
+  const navigate = (extra = { focused_agent: true, _bring_to_front: true }) => host.request({ op: "navigate", tab_id: film.tab_id, generation: film.generation, url: "https://video.example.test/next", ...extra });
+  sent.length = 0;
+  await navigate();
+  assert.equal(playbackCalls().length, 0, "the grant is not spent on the older page");
+  await arrive();
+  assert.equal(playbackCalls().length, 1, "the asked page gets the grant when it commits");
+  sent.length = 0;
+  commit(session, "doc-redirected", "https://other.example.test/");
+  await load(session);
+  assert.equal(playbackCalls().length, 0, "the page after the asked one gets no grant");
+  assert.equal(host.requestedPlaybackTargets.has(target), false);
+
+  // 3. A page the person asks for while a grant still waits takes that grant away and gets none itself.
+  await navigate();
+  assert.ok(host.requestedPlaybackTargets.has(target));
+  await navigate({});
+  assert.equal(host.requestedPlaybackTargets.has(target), false, "the person's own navigation ends a waiting grant");
+  await arrive();
+  await load(session);
+  assert.equal(playbackCalls().length, 0, "a page the person opens gets no grant");
+
+  // 4. No page record at the answer, and no commit seen: the load of the asked page still takes the grant.
+  sent.length = 0;
+  await navigate();
+  host.browser.pageFramesByTarget.delete(target);
+  await host.settleRequestedPlayback(target, asked.loaderId);
+  assert.equal(playbackCalls().length, 0, "an unknown page gets nothing");
+  await load(session);
+  assert.equal(playbackCalls().length, 1, "the load of the asked page takes the waiting grant");
+  assert.equal(host.requestedPlaybackTargets.has(target), false);
+
+  // 5. The asked page is known without a commit event (read from the frame tree): the answer itself applies the grant.
+  sent.length = 0;
+  host.armRequestedPlayback(target);
+  host.browser.pageFramesByTarget.set(target, { connection: host.browser.connection, sessionId: session, frame: { id: "frame", loaderId: asked.loaderId, url: asked.url } });
+  await host.settleRequestedPlayback(target, asked.loaderId);
+  assert.equal(playbackCalls().length, 1, "a shown asked page gets the grant at the answer");
+}, { realCdp: true }));
+
 test("Row 2016: slow-disk Extensions.loadUnpacked timeout at startup keeps tabGroups recoverable for headed setLayout, display, and resize", () => using(async ({ host, chromium, connection, pages }) => {
   const { TAB_GROUPS_EXTENSION_ID, TAB_GROUPS_REVISION_CHECK } = await import("./kernel-browser-tab-groups.mjs");
   chromium.desktop = { binding: () => ({ display: ":99" }), isLive: () => true };
