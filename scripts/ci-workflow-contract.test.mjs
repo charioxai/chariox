@@ -657,3 +657,145 @@ test("row 2200: CI runs apps/setup/enrollment-drill.test.mjs against the built c
   })
   assert.notEqual(nonExecRun.status, 0, "non-executable debug/chariox-kernel must fail closed")
 })
+
+function assertKernelLibBinsDownloadContract(source) {
+  const jobsStart = source.indexOf("\njobs:\n")
+  assert.ok(jobsStart >= 0, "workflow must declare jobs:")
+  const jobsText = source.slice(jobsStart + "\njobs:\n".length)
+  const jobNames = [...jobsText.matchAll(/^ {2}([a-z][a-z0-9_-]*):\s*$/gm)].map(m => m[1])
+  const consumers = []
+  for (const jobName of jobNames) {
+    const block = yamlJobBlock(source, jobName)
+    const downloadsKernelBins =
+      /uses:\s*actions\/download-artifact@v4[\s\S]*?name:\s*kernel-lib-bins\b/.test(block) ||
+      /kernel-lib-bins/.test(block) && !/uses:\s*actions\/upload-artifact@v4[\s\S]*?name:\s*kernel-lib-bins\b/.test(block)
+    if (!downloadsKernelBins) continue
+    consumers.push(jobName)
+
+    const stepsStart = block.indexOf("\n    steps:\n")
+    assert.ok(stepsStart >= 0, `job "${jobName}" must declare steps`)
+    const stepsText = block.slice(stepsStart + "\n    steps:\n".length)
+    const steps = stepsText.split(/\n(?= {6}- )/)
+
+    const findIdx = name => steps.findIndex(s => s.includes(`- name: ${name}\n`) || s.trimStart().startsWith(`- name: ${name}\n`))
+    const dl1Idx = findIdx("Download kernel library test binaries")
+    const verify1Idx = findIdx("Verify kernel library test binaries (attempt 1)")
+    const dl2Idx = findIdx("Retry download of kernel library test binaries")
+    const verifyFinalIdx = findIdx("Verify kernel library test binaries")
+    const firstConsumerIdx = steps.findIndex(
+      (s, i) =>
+        i > dl1Idx &&
+        i !== verify1Idx &&
+        i !== dl2Idx &&
+        i !== verifyFinalIdx &&
+        s.includes("kernel-lib-bins"),
+    )
+
+    assert.ok(dl1Idx >= 0, `job "${jobName}" missing initial kernel-lib-bins download step`)
+    assert.ok(verify1Idx > dl1Idx, `job "${jobName}" must verify kernel-lib-bins immediately after attempt 1`)
+    assert.ok(dl2Idx > verify1Idx, `job "${jobName}" must retry kernel-lib-bins download when attempt 1 is incomplete`)
+    assert.ok(verifyFinalIdx > dl2Idx, `job "${jobName}" must verify kernel-lib-bins after retry`)
+    assert.ok(
+      firstConsumerIdx > verifyFinalIdx,
+      `job "${jobName}" must complete final kernel-lib-bins verification before any step uses kernel-lib-bins`,
+    )
+
+    for (const [label, step] of [
+      ["initial download", steps[dl1Idx]],
+      ["retry download", steps[dl2Idx]],
+    ]) {
+      assert.match(step, /uses:\s*actions\/download-artifact@v4/, `${jobName} ${label} must use download-artifact@v4`)
+      const timeoutMatch = step.match(/^\s+timeout-minutes:\s*(\d+)\s*$/m)
+      assert.ok(timeoutMatch && Number(timeoutMatch[1]) >= 25, `${jobName} ${label} must declare timeout-minutes >= 25 for ~847 MB Azure-throttled transfers`)
+      assert.match(step, /^\s+name:\s*kernel-lib-bins\s*$/m, `${jobName} ${label} must download kernel-lib-bins`)
+    }
+
+    const v1 = steps[verify1Idx]
+    assert.match(v1, /scripts\/ci\/run-rust-tests\.py verify-prebuilt-bins/, `${jobName} attempt 1 verify must run verify-prebuilt-bins`)
+    assert.match(v1, /--expected-commit "\$GITHUB_SHA"/, `${jobName} attempt 1 verify must check $GITHUB_SHA`)
+    assert.match(v1, /rm -rf "\$RUNNER_TEMP\/kernel-lib-bins"/, `${jobName} attempt 1 verify must clear partial download before retry`)
+    assert.match(steps[dl2Idx], /if:\s*steps\.verify-kernel-lib-bins-1\.outputs\.complete != 'true'/, `${jobName} retry must gate on attempt 1 verify`)
+
+    const vFinal = steps[verifyFinalIdx]
+    assert.match(vFinal, /scripts\/ci\/run-rust-tests\.py verify-prebuilt-bins/, `${jobName} final verify must run verify-prebuilt-bins`)
+    assert.match(vFinal, /--expected-commit "\$GITHUB_SHA"/, `${jobName} final verify must check $GITHUB_SHA`)
+    assert.doesNotMatch(vFinal, /^\s*continue-on-error:/m, `${jobName} final verify must not ignore failures`)
+    assert.doesNotMatch(vFinal, /^\s*if:/m, `${jobName} final verify must run unconditionally`)
+    assert.doesNotMatch(vFinal, /\|\||set \+e|;\s*true\b/, `${jobName} final verify must not mask failures`)
+  }
+  assert.deepEqual(consumers, ["rust-kernel"], "every kernel-lib-bins consumer job must be covered")
+}
+
+test("row 2551: every kernel-lib-bins consumer checks manifest.json + binaries, retries with timeout, and fails closed", () => {
+  assertKernelLibBinsDownloadContract(workflow)
+
+  const mutations = [
+    ["drop attempt 1 timeout-minutes", workflow.replace("        timeout-minutes: 30\n        continue-on-error: true", "        continue-on-error: true")],
+    ["shrink attempt 1 timeout-minutes below throttled transfer time", workflow.replace("        timeout-minutes: 30\n        continue-on-error: true", "        timeout-minutes: 5\n        continue-on-error: true")],
+    ["drop retry download step", workflow.replace("      - name: Retry download of kernel library test binaries\n", "      - name: Removed retry\n")],
+    ["drop partial cleanup rm -rf", workflow.replace('rm -rf "$RUNNER_TEMP/kernel-lib-bins"', "# no cleanup")],
+    ["mask final verify with continue-on-error", workflow.replace("      - name: Verify kernel library test binaries\n        run:", "      - name: Verify kernel library test binaries\n        continue-on-error: true\n        run:")],
+    ["drop final verify-prebuilt-bins step", workflow.replace("      - name: Verify kernel library test binaries\n", "      - name: Skipped final verify\n")],
+  ]
+  for (const [label, mutated] of mutations) {
+    assert.notEqual(mutated, workflow, `mutation ${label} must change workflow`)
+    assert.throws(() => assertKernelLibBinsDownloadContract(mutated), label)
+  }
+})
+
+test("row 2551: workflow verify steps clear cut-off downloads on attempt 1 and fail closed on final verify", async t => {
+  const kernelJob = yamlJobBlock(workflow, "rust-kernel")
+  const v1Start = kernelJob.indexOf("      - name: Verify kernel library test binaries (attempt 1)\n")
+  const v1End = kernelJob.indexOf("\n      - name:", v1Start + 1)
+  const v1Script = kernelJob
+    .slice(v1Start, v1End)
+    .split("        run: |\n")[1]
+    .split("\n")
+    .map(line => line.slice(10))
+    .join("\n")
+
+  const vFinalStart = kernelJob.indexOf("      - name: Verify kernel library test binaries\n")
+  const vFinalEnd = kernelJob.indexOf("\n      - name:", vFinalStart + 1)
+  const vFinalCmd = kernelJob
+    .slice(vFinalStart, vFinalEnd)
+    .split("        run: >-\n")[1]
+    .split("\n")
+    .map(line => line.trim())
+    .filter(Boolean)
+    .join(" ")
+
+  const root = await mkdtemp(join(tmpdir(), "row2551-ci-verify-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const runnerTemp = join(root, "runner-temp")
+  const binsDir = join(runnerTemp, "kernel-lib-bins")
+  const githubOutput = join(root, "github-output")
+  await mkdir(binsDir, { recursive: true })
+  await writeFile(join(binsDir, "partial.tmp"), "cut-off")
+  await writeFile(githubOutput, "")
+
+  const repoRoot = new URL("..", import.meta.url).pathname
+  const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).stdout.trim()
+
+  // Attempt 1 with a cut-off download (no manifest.json) must output complete=false and remove the partial dir.
+  const attempt1 = spawnSync("bash", ["-e", "-o", "pipefail", "-c", v1Script], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    env: { ...process.env, RUNNER_TEMP: runnerTemp, GITHUB_SHA: head, GITHUB_OUTPUT: githubOutput },
+  })
+  assert.equal(attempt1.status, 0, attempt1.stderr)
+  assert.match(await readFile(githubOutput, "utf8"), /^complete=false$/m)
+  assert.match(attempt1.stderr, /retrying/)
+  const leftover = spawnSync("test", ["-e", binsDir])
+  assert.notEqual(leftover.status, 0, "attempt 1 verify must remove partial kernel-lib-bins directory before retry")
+
+  // Final verify on a still-incomplete download must fail closed in that step with a clear sentence.
+  await mkdir(binsDir, { recursive: true })
+  const finalRed = spawnSync("bash", ["-e", "-o", "pipefail", "-c", vFinalCmd], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    env: { ...process.env, RUNNER_TEMP: runnerTemp, GITHUB_SHA: head },
+  })
+  assert.notEqual(finalRed.status, 0, "final verify must fail closed when download is still incomplete")
+  assert.match(finalRed.stderr, /Download of kernel-lib-bins is incomplete or corrupted: missing manifest\.json/)
+  assert.doesNotMatch(finalRed.stderr, /Traceback/)
+})

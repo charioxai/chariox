@@ -331,10 +331,44 @@ jobs:
           test "$(opencode --version)" = "opencode v2.6.7"
 
       - name: Download kernel library test binaries
+        # Row 2551: actions/download-artifact@v4 can stop halfway and still exit 0;
+        # Azure Blob throttling to self-hosted runners runs ~0.74 MiB/s (~19m for 847 MB),
+        # so cap each attempt at 30 min, verify manifest.json and every binary it names,
+        # clear and retry once, then fail closed in the verify step before tests run.
         uses: actions/download-artifact@v4
+        timeout-minutes: 30
+        continue-on-error: true
         with:
           name: kernel-lib-bins
           path: ${{ runner.temp }}/kernel-lib-bins
+
+      - name: Verify kernel library test binaries (attempt 1)
+        id: verify-kernel-lib-bins-1
+        run: |
+          if python3 scripts/ci/run-rust-tests.py verify-prebuilt-bins \
+            --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins" \
+            --expected-commit "$GITHUB_SHA"; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::kernel-lib-bins download attempt 1 failed or was incomplete; clearing $RUNNER_TEMP/kernel-lib-bins and retrying." >&2
+            rm -rf "$RUNNER_TEMP/kernel-lib-bins"
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Retry download of kernel library test binaries
+        if: steps.verify-kernel-lib-bins-1.outputs.complete != 'true'
+        uses: actions/download-artifact@v4
+        timeout-minutes: 30
+        continue-on-error: true
+        with:
+          name: kernel-lib-bins
+          path: ${{ runner.temp }}/kernel-lib-bins
+
+      - name: Verify kernel library test binaries
+        run: >-
+          python3 scripts/ci/run-rust-tests.py verify-prebuilt-bins
+          --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
+          --expected-commit "$GITHUB_SHA"
 
       - name: Test kernel library target
         # The kernel contains provider processes in a cgroup of its own.
