@@ -370,16 +370,24 @@ impl CallAudioSink for UplinkProofSink {
             recover(
                 attempt,
                 Box::new(move |reopened, gap_ms| {
-                    if reopened {
+                    let reopens_after = reopen_count_for_recover();
+                    let voice_path_reopened = reopened || reopens_after > reopens_before;
+                    if voice_path_reopened {
                         tap_for_recover.restart_if_stopped();
                     }
-                    let reopens_after = reopen_count_for_recover();
                     let mut state = shared_state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if reopened {
+                    // Account for the attempt's own low-level `reopen_voice()` increment even
+                    // when later switch re-arm or mixer readback fails (`reopened == false`), so
+                    // the next reply does not misclassify it as an external route change and reset
+                    // `recovery_attempts`. Cap to `reopens_before + 1` so a concurrent external
+                    // speaker toggle is never swallowed.
+                    if voice_path_reopened {
                         let accounted = reopens_after.min(reopens_before.saturating_add(1));
                         state.last_reopen_count = state.last_reopen_count.max(accounted);
+                    }
+                    if reopened {
                         state.last_recovery_gap_ms = Some(gap_ms);
                     }
                     state.recovery_in_flight = false;

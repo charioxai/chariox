@@ -4766,3 +4766,135 @@ fn row_2563_muted_speaker_round_trip_and_pre_first_write_reopen_restart_stopped_
         assert_eq!(dead_calls.load(Ordering::SeqCst), 1);
     }
 }
+
+/// Row 2563 (review P2 on 978afa6b110a): when `recover_silent_uplink()` succeeds at `reopen_voice()`
+/// (incrementing `voice_reopen_count`) but subsequently fails in switch re-arm or `PLAYBACK_MIXER`
+/// setup (`on_done(false, ...)`), the next reply's sink writes (occurring AFTER completion) must
+/// NOT misclassify the attempt's own reopen as an external route change or reset `recovery_attempts`.
+/// The call must stop after 2 attempts and emit `"the other side cannot hear"` once.
+#[test]
+fn row_2563_recovery_reopen_with_mixer_failure_preserves_retry_budget() {
+    use super::agent_loop::{BufferCallAudioSink, CallAudioSink};
+    use super::uplink_proof::{wrap_with_alsa_tap, UplinkRecoverFn, MAX_UPLINK_RECOVERY_ATTEMPTS};
+
+    let mut phone = phone_with_two_outputs("r2563-recover-mixer-fail");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let bench = Q6VoiceDriverBench::new(&phone);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+    let fake_arecord = phone.dir.path().join("fake-arecord-silent-mixer-fail");
+    std::fs::write(
+        &fake_arecord,
+        concat!(
+            "#!/usr/bin/python3\n",
+            "import sys, time\n",
+            "quiet = b'\\x00' * 640\n",
+            "try:\n",
+            "    while True:\n",
+            "        sys.stdout.buffer.write(quiet)\n",
+            "        sys.stdout.buffer.flush()\n",
+            "        time.sleep(0.01)\n",
+            "except (BrokenPipeError, KeyboardInterrupt):\n",
+            "    sys.exit(0)\n",
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_arecord, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let bridge: Arc<dyn CallAudioBridge> = Arc::new(bench_agent_bridge(&phone));
+    bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
+    bridge.on_call_active("1").unwrap();
+
+    // Inject post-reopen mixer failure: `reopen_voice()` succeeds (incrementing voice_reopens),
+    // then setting `PLAYBACK_MIXER` fails so `recover_silent_uplink()` returns `Err(...)`.
+    std::fs::write(
+        phone.dir.path().join("fail-cset"),
+        format!("{PLAYBACK_MIXER}=on\n"),
+    )
+    .unwrap();
+
+    let recover_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dead_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recover_count = Arc::clone(&recover_calls);
+    let recover_bridge = Arc::clone(&bridge);
+    let recover: UplinkRecoverFn = Arc::new(move |_attempt, on_done| {
+        recover_count.fetch_add(1, Ordering::SeqCst);
+        let reopened = matches!(recover_bridge.recover_silent_uplink("1"), Ok(true));
+        assert!(
+            !reopened,
+            "expected mixer failure after reopen_voice() to report reopened=false"
+        );
+        on_done(reopened, 15);
+    });
+    let dead_count = Arc::clone(&dead_calls);
+    let inner = Arc::new(BufferCallAudioSink::new());
+    let sink = wrap_with_alsa_tap(
+        "call-recover-mixer-fail".to_string(),
+        "1".to_string(),
+        Arc::clone(&inner) as Arc<dyn CallAudioSink>,
+        &fake_arecord.to_string_lossy(),
+        "hw:0,4",
+        16_000,
+        1,
+        Arc::clone(&bridge),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        recover,
+        Arc::new(move |_| {
+            dead_count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    // Wait for live silent frames to flow.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let mut frame = Vec::with_capacity(640);
+    for _ in 0..320 {
+        frame.extend_from_slice(&4000_i16.to_le_bytes());
+    }
+
+    // Reply 1: 15 frames (300 ms) -> triggers recovery attempt 1 (completes synchronously with
+    // voice_reopens 0 -> 1 and on_done(false) before Reply 2 writes any frame).
+    for _ in 0..15 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    sink.finish_turn_playback().unwrap();
+    assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bridge.voice_reopen_count("1"), 1);
+    assert_eq!(dead_calls.load(Ordering::SeqCst), 0);
+
+    // Reply 2: 15 frames (300 ms) -> triggers recovery attempt 2 (voice_reopens 1 -> 2,
+    // on_done(false) before Reply 3 writes any frame).
+    for _ in 0..15 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    sink.finish_turn_playback().unwrap();
+    assert_eq!(recover_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(bridge.voice_reopen_count("1"), 2);
+    assert_eq!(dead_calls.load(Ordering::SeqCst), 0);
+
+    // Reply 3: 15 frames (300 ms) -> retry budget (2) is exhausted; must NOT reopen a 3rd time
+    // and MUST emit "the other side cannot hear" once.
+    for _ in 0..15 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    sink.finish_turn_playback().unwrap();
+    drop(sink);
+    // Clear injected failure before restoring mixer on teardown.
+    let _ = std::fs::remove_file(phone.dir.path().join("fail-cset"));
+    bridge.stop_bridge("1").unwrap();
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+
+    assert_eq!(
+        recover_calls.load(Ordering::SeqCst),
+        MAX_UPLINK_RECOVERY_ATTEMPTS as usize,
+        "post-reopen mixer failure must preserve the retry budget and never reopen beyond MAX_UPLINK_RECOVERY_ATTEMPTS"
+    );
+    assert_eq!(
+        dead_calls.load(Ordering::SeqCst),
+        1,
+        "after 2 failed-mixer recovery attempts, 'the other side cannot hear' must fire once"
+    );
+}
