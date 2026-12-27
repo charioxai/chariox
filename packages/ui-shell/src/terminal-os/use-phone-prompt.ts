@@ -23,6 +23,48 @@ export function usePhonePrompt(storage: ClientStorage, principal: string, forceS
   const [folded, setFolded] = useState(() => storage.read(visibility) === "folded")
   const effectivelyFolded = folded && !forceShown
 
+  // Track real DOM focus of the prompt field via native focusin/focusout so modal dialogs or overlays
+  // restoring focus during React's commit phase (when synthetic events are disabled) never desync
+  // data-phone-typing or keyboard inset from document.activeElement and PhoneKeyboardHost.
+  useLayoutEffect(() => {
+    const element = bar.current
+    const doc = element?.ownerDocument
+    if (!phone || !element || !doc) return
+    const isPromptInput = (node: EventTarget | null): node is Element =>
+      Boolean(
+        node &&
+        typeof (node as Element).matches === "function" &&
+        element.contains(node as Node) &&
+        (node as Element).matches("[data-prompt-input]"),
+      )
+    const sync = () => {
+      const next = isPromptInput(doc.activeElement)
+      setFocused(prev => (prev === next ? prev : next))
+    }
+    const onFocusIn = (event: FocusEvent) => {
+      if (isPromptInput(event.target)) setFocused(prev => (prev ? prev : true))
+    }
+    const onFocusOut = (event: FocusEvent) => {
+      if (isPromptInput(event.target) && !isPromptInput(event.relatedTarget)) {
+        setFocused(prev => (prev ? false : prev))
+      }
+    }
+    sync()
+    element.addEventListener("focusin", onFocusIn)
+    element.addEventListener("focusout", onFocusOut)
+    return () => {
+      element.removeEventListener("focusin", onFocusIn)
+      element.removeEventListener("focusout", onFocusOut)
+    }
+  }, [phone])
+
+  useLayoutEffect(() => {
+    const shell = bar.current?.closest<HTMLElement>(".shell")
+    if (!phone || !folded || !shell) return
+    shell.dataset.phonePromptFolded = "true"
+    return () => { delete shell.dataset.phonePromptFolded }
+  }, [phone, folded])
+
   const winHeightRef = useRef<number>(0)
 
   useLayoutEffect(() => {
@@ -125,7 +167,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string, forceS
     }
   }, [phone, focused])
 
-  return { bar, active: phone, focused, typing: phone && !effectivelyFolded && focused && keyboardOpen, setFocused, folded: effectivelyFolded,
+  return { bar, active: phone, focused, typing: phone && !effectivelyFolded && focused && keyboardOpen, folded: effectivelyFolded,
     fold(value: boolean) {
       setFolded(value)
       const saved = storage.write(visibility, value ? "folded" : "shown")

@@ -109,10 +109,8 @@ test("phone prompt typing and keyboard open scope attributes to direct elements 
       return { saved: true }
     },
   }
-  let setPromptFocused: ((value: boolean) => void) | null = null
   function Harness() {
     const phone = usePhonePrompt(storage, "test-principal")
-    setPromptFocused = phone.setFocused
     return (
       <div className="terminal-os">
         <div className="phone-home-edge" />
@@ -137,7 +135,6 @@ test("phone prompt typing and keyboard open scope attributes to direct elements 
   const input = host.querySelector<HTMLTextAreaElement>("textarea")!
 
   await act(async () => {
-    setPromptFocused?.(true)
     input.focus()
   })
 
@@ -149,7 +146,6 @@ test("phone prompt typing and keyboard open scope attributes to direct elements 
   assert.equal(bar.dataset.inappKeyboard, "true")
 
   await act(async () => {
-    setPromptFocused?.(false)
     input.blur()
   })
   assert.equal(dock.dataset.phoneTyping, undefined)
