@@ -123,8 +123,9 @@ pub fn delivery_kind(operation: &Operation) -> Option<&'static str> {
         Operation::ProcessMatched { .. }
         | Operation::ProcessExited { .. }
         | Operation::ProcessTimedOut { .. } => Some("process_occurrence"),
+        // A peer turn can end before the task's own completion is committed.
+        Operation::PeerTurnEnded { .. } => Some("peer_turn_ended"),
         Operation::SourceOutcome { .. }
-        | Operation::PeerTurnEnded { .. }
         | Operation::DelegateUnavailable { .. }
         | Operation::ClaimTaskPublication {
             terminal: Some(_), ..
