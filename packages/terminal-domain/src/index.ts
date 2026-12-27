@@ -274,7 +274,7 @@ export type { AppAgentPermission } from "./data/app-agent-permissions-resource.j
 export { feedKey, startKernelResourceFeed, type FeedParams, type FeedWatcher, type KernelResourceFeed } from "./data/kernel-feed.js"
 export { machineNameSet, setMachineNameRequest } from "./machine-name/machine-name.js"
 export { applyToMachines, type MachineApplyOutcome } from "./launch/apply-to-machines.js"
-export { pickDefaultStoreKernel, readSelectedMachine, resolveSelectedMachine, saveSelectedMachine, selectedMachineStoragePrefix } from "./launch/selected-machine.js"
+export { pickDefaultStoreKernel, readSelectedMachine, resolveSelectedMachine, retainSelectedMachineDefault, saveSelectedMachine, selectedMachineStoragePrefix } from "./launch/selected-machine.js"
 export { newRoomPicksStoragePrefix, noRememberedPicks, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, saveNewRoomPicks, type RememberedPicks } from "./launch/new-room-picks.js"
 
 export { attachmentRetryPauses, holdRoomAttachment, type RoomAttachment, type RoomAttachmentOptions } from "./platform/room-attachment.js"
