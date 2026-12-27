@@ -145,7 +145,7 @@ test("row 1360: batch dictation uses OfflineAudioContext.decodeAudioData + direc
 
   const preUploaded: Uint8Array[] = []
   const recording = await browserDictationRecorder(env)!.begin(chunk => preUploaded.push(new Uint8Array(chunk)))
-  assert.equal(startedTimeslice, 250, "uses 250 ms timeslice for fast tail flush on Stop")
+  assert.equal(startedTimeslice, 100, "uses 100 ms timeslice so piece #1 arrives quickly within 1 s on slow hardware")
 
   // Emit data while speaking -> background decode streams pre-stop PCM holding back 100 ms (3200 B) margin
   FastRecorder.last!.emitChunk(new Uint8Array([1, 2, 3, 4]))
@@ -242,4 +242,97 @@ test("row 1397: progressive batch pre-upload emits 0.5 s (16 KB) steps every 500
 
   const tail = await recording.stop()
   assert.equal(preUploaded[0]!.byteLength + preUploaded[1]!.byteLength + tail.byteLength, Math.round(1.25 * 16_000) * 2)
+})
+
+test("row 2441: hanging getUserMedia times out when granted and stops late-resolving tracks, but waits indefinitely during permission prompt", async () => {
+  let lateStopped = 0
+  let resolveLate!: (stream: unknown) => void
+  const grantedEnv = {
+    ...environment({
+      getUserMedia: () => new Promise(resolve => { resolveLate = resolve }),
+    }).env,
+    permissionsQuery: async () => ({ state: "granted" as PermissionState }),
+    startTimeoutMs: 60,
+  }
+  await assert.rejects(
+    browserDictationRecorder(grantedEnv)!.begin(),
+    (err: DictationRecorderError) => err.failure === "noAudio",
+    "hanging getUserMedia after permission granted must fail with noAudio",
+  )
+  resolveLate({ getTracks: () => [{ stop: () => { lateStopped += 1 } }] })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(lateStopped, 1, "late-resolving getUserMedia after timeout must immediately stop its tracks")
+
+  // While browser permission prompt is open, getUserMedia must NOT time out even past startTimeoutMs.
+  const promptEvents: boolean[] = []
+  let resolvePrompt!: (stream: unknown) => void
+  const promptEnv = {
+    ...environment({
+      getUserMedia: () => new Promise(resolve => { resolvePrompt = resolve }),
+    }).env,
+    permissionsQuery: async () => ({ state: "prompt" as PermissionState }),
+    startTimeoutMs: 50,
+  }
+  const pending = browserDictationRecorder(promptEnv)!.begin(undefined, undefined, {
+    onPermissionPrompt: waiting => promptEvents.push(waiting),
+  })
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.deepEqual(promptEvents, [true], "notified that browser permission prompt is open")
+  resolvePrompt({ getTracks: () => [{ stop() {} }] })
+  const recording = await pending
+  assert.deepEqual(promptEvents, [true, false], "notified when browser permission prompt settled")
+  recording.abort()
+})
+
+test("row 2441: mid-sentence stall without track ended fires onStreamEnded after pieceStallTimeoutMs", async () => {
+  let pieces = 0
+  let ended = 0
+  const { env } = environment()
+  const recording = await browserDictationRecorder({ ...env, pieceStallTimeoutMs: 70 })!.begin(undefined, undefined, {
+    onAudioPiece: () => { pieces += 1 },
+    onStreamEnded: () => { ended += 1 },
+  })
+  assert.equal(pieces, 1, "initial piece reported")
+  await new Promise(resolve => setTimeout(resolve, 110))
+  assert.equal(ended, 1, "mid-sentence stall must fire onStreamEnded so runner keeps and transcribes captured speech")
+  const pcm = await recording.stop()
+  assert.ok(pcm.byteLength > 0)
+})
+
+test("row 2441: an undecodable initial 100 ms header chunk does not disable progressive pre-upload", async () => {
+  let decodeAttempts = 0
+  class HeaderFirstRecorder {
+    static last: HeaderFirstRecorder | null = null
+    ondataavailable: ((event: { data: Blob }) => void) | null = null
+    onstop: (() => void) | null = null
+    onerror: (() => void) | null = null
+    state: "inactive" | "recording" | "paused" = "inactive"
+    constructor() { HeaderFirstRecorder.last = this }
+    static isTypeSupported() { return true }
+    start() { this.state = "recording" }
+    emitChunk(tag: number) { this.ondataavailable?.({ data: new Blob([new Uint8Array([tag])], { type: "audio/webm;codecs=opus" }) }) }
+    stop() { this.state = "inactive"; queueMicrotask(() => this.onstop?.()) }
+  }
+  class HeaderFirstOfflineAudioContext {
+    async decodeAudioData() {
+      decodeAttempts += 1
+      if (decodeAttempts === 1) throw new Error("EncodingError: header-only initial chunk")
+      return { duration: 0.7, sampleRate: 16_000, numberOfChannels: 1, getChannelData: () => new Float32Array(Math.round(16_000 * 0.7)).fill(0.2) }
+    }
+  }
+  const env = {
+    getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }),
+    MediaRecorder: HeaderFirstRecorder as never,
+    AudioContext: class { async close() {} } as never,
+    OfflineAudioContext: HeaderFirstOfflineAudioContext as never,
+  } as unknown as Parameters<typeof browserDictationRecorder>[0]
+
+  const preUploaded: Uint8Array[] = []
+  const recording = await browserDictationRecorder(env)!.begin(chunk => preUploaded.push(new Uint8Array(chunk)))
+  HeaderFirstRecorder.last!.emitChunk(1)
+  await new Promise(resolve => setTimeout(resolve, 520))
+  HeaderFirstRecorder.last!.emitChunk(2)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(preUploaded.length, 1, "progressive pre-upload recovers on the next decodable prefix chunk")
+  recording.abort()
 })
