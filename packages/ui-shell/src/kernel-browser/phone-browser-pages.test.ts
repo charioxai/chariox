@@ -23,3 +23,18 @@ test("row 2535: folded phone Browser keeps --phone-prompt-reserve so the floatin
   assert.match(rule, /padding:\s*0\s+0\s+var\(--phone-prompt-reserve/, "compact .workspace-browser must always reserve --phone-prompt-reserve")
   assert.match(rule, /box-sizing:\s*border-box/, "padding reserve must stay inside the Browser surface height")
 })
+
+test("row 2535: phone browser keeps --phone-prompt-reserve bottom padding when the prompt bar is folded so Show prompt never covers page buttons", () => {
+  assert.doesNotMatch(
+    phoneBrowserStyles,
+    /\[data-phone-prompt-folded="true"\]\s*\.workspace-browser/,
+    "workspace-browser must not drop --phone-prompt-reserve when the phone prompt bar is folded",
+  )
+  const match = phoneBrowserStyles.match(/\.terminal-os\s+\.workspace-browser\s*\{([^}]+)\}/)
+  assert.ok(match, "expected a phone .workspace-browser padding rule")
+  assert.match(
+    match[1]!,
+    /padding:\s*0\s+0\s+var\(--phone-prompt-reserve\b/,
+    "phone .workspace-browser must reserve --phone-prompt-reserve at the bottom so the folded Show prompt pill sits below page content",
+  )
+})
