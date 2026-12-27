@@ -714,6 +714,7 @@ pub fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::ConfigureRelay(_)
                 | LocalDaemonRequest::IssueCloudRelayClientToken(_)
                 | LocalDaemonRequest::ResolveKernelClientConnection(_)
+                | LocalDaemonRequest::ExportDebugBundle(_)
         )
         || matches!(request, LocalDaemonRequest::SetUserConfigValue(config)
             if protected_config(&config.path))
@@ -745,6 +746,7 @@ pub fn assistant_allowed_request(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::JoinTerminalPairingLink(_)
             | LocalDaemonRequest::JoinKernelLink(_)
             | LocalDaemonRequest::RecordPairedClient(_)
+            | LocalDaemonRequest::ExportDebugBundle(_)
     )
 }
 
