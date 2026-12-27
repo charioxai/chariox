@@ -5,12 +5,12 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { fireEvent } from "@testing-library/react"
-import type { AssistantView, KernelDirectory, KernelEntry, KernelId, PersonAssistantRow } from "@chariox/terminal-domain"
+import { createMemoryAssistantsController, type AssistantView, type KernelDirectory, type KernelEntry, type KernelId, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { initialShellState } from "@chariox/terminal-os-model"
 import { pendingAssistantStateFromParts, recipientView, UNAVAILABLE_ASSISTANT_LINE } from "./composer-recipient.js"
 import { loadingPatience } from "./loading-patience.js"
 import { openProgram } from "./programs/open-program.js"
-import { mount } from "./shell-test-support.js"
+import { id, memoryStorage, mount } from "./shell-test-support.js"
 
 const settle = async (rounds = 6) => {
   for (let i = 0; i < rounds; i++) {
@@ -209,4 +209,51 @@ test("Row 2401: a stalled machine settles out of 'Loading…' once loading patie
   assert.equal(promptBar(shell.doc).dataset.composerRecipient, "unavailable:k1/asst-slow")
   assert.equal(promptInput(shell.doc).placeholder, UNAVAILABLE_ASSISTANT_LINE)
   assert.equal(promptInput(shell.doc).readOnly, false)
+})
+
+test("closing a phone floating assistant while its switched submit is in flight keeps it closed, while a new home submit opens it", async t => {
+  const atlas: PersonAssistantRow = {
+    id: "local", name: "Atlas", kernel_id: id("k1"), machine: "Studio", is_default: true,
+    unreachable: false, status: "idle", provider: "codex", model: "small", account_profile: null, last_active_ms: null,
+    session_id: "hidden-atlas", agent_id: "agent-1",
+  }
+  const scout: PersonAssistantRow = { ...atlas, id: "two", name: "Scout", session_id: "hidden-scout", is_default: false }
+  const assistants = createMemoryAssistantsController([atlas, scout])
+  const shell = await mount(t, { compact: true, storage: memoryStorage({ freshPanel: false }), assistants })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1022 }))
+  shell.kernel.startedPromptId = "accepted"
+
+  await shell.click("[data-dock-start]")
+  await shell.click('[data-assistant="k1/local"]')
+  await shell.click(".phone-assistant .assistant-switch")
+  await shell.click('.phone-assistant-menu [aria-checked="false"]')
+
+  const field = promptInput(shell.doc)
+  assert.equal(field.placeholder, "Ask Scout…")
+
+  let release!: () => void
+  shell.kernel.submitGate = new Promise<void>(resolve => { release = resolve })
+  await act(async () => {
+    fireEvent.focus(field)
+    field.value = "Leave this closed"
+    fireEvent.input(field)
+  })
+  await shell.press({ key: "Enter" }, "[data-prompt-input]")
+  await shell.click('[aria-label="Close assistant"]')
+  assert.equal(shell.doc.querySelector(".phone-assistant") === null, true)
+
+  await act(async () => { release(); await shell.kernel.submitGate })
+  await settle(2)
+  assert.equal(shell.doc.querySelector(".phone-assistant") === null, true, "closing the floating assistant while a submit is in flight must not reopen it")
+
+  // A subsequent submit started from Home still opens the floating assistant on the chosen assistant.
+  shell.kernel.submitGate = null
+  await act(async () => {
+    fireEvent.focus(field)
+    field.value = "Open from home"
+    fireEvent.input(field)
+  })
+  await shell.press({ key: "Enter" }, "[data-prompt-input]")
+  await settle(2)
+  assert.equal(shell.doc.querySelector(".phone-assistant [data-assistant-thread]")?.getAttribute("data-assistant-thread"), "k1/two")
 })

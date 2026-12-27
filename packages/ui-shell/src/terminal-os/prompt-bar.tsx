@@ -1144,8 +1144,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     applyRecalls()
     return promptRecalls.subscribe(applyRecalls)
   }, [storage, principal])
-  const latest = useRef({ id, current, target, panel, pending: creating, activeAssistant })
-  latest.current = { id, current, target, panel, pending: creating, activeAssistant }
+  const latest = useRef({ id, current, target, panel, pending: creating, activeAssistant, assistantFocus })
+  latest.current = { id, current, target, panel, pending: creating, activeAssistant, assistantFocus }
   const dictationKernel = target.kind === "newRoom" ? newRoomSelection.kernel ?? promptTargetKernel(target) : promptTargetKernel(target)
   const voiceSpeaker = useRef<VoicePlaybackBridge | null>(null)
   const voiceConversationEndRef = useRef<(() => void) | null>(null)
@@ -1578,8 +1578,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const send = async () => {
     if (targetRestarted || loading.current.has(id) || creating || flushingDictation.current) return
     touchRecipient()
-    // After the send, its assistant opens only while it is still the composer's recipient.
+    const startedWithAssistantFocus = assistantFocus !== null
+    // After the send, its assistant opens only while it is still the composer's recipient and was not closed in flight.
     const shouldFocusAssistant = (assistant: PersonAssistantRow) => {
+      if (startedWithAssistantFocus && latest.current.assistantFocus === null) return false
       const now = recipientState.current.recipient
       return latest.current.panel !== "newRoom" && !latest.current.pending && now.kind === "assistant" && now.key === assistantKey(assistant)
     }
