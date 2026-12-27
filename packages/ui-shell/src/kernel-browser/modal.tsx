@@ -664,9 +664,9 @@ type Area = { left: number; top: number; width: number; height: number }
 export function nativeWindowBox(area: { width: number; height: number } | null, band: BrowserViewport | null, page: BrowserViewport = browserMirrorViewport, liveResize=false): { box: Area; band: number } | null {
   if (!area || area.width <= 0 || area.height <= 0) return null
   if(liveResize){
-    // BH: the shown page fills the area's width (a page bounded below it is scaled up to it; panes narrower than 320 px stay inside the area and scale the 320 px floor down to fit).
-    const width=Math.max(1,Math.floor(area.width/2)*2)
-    return {box:{left:Math.max(0,Math.floor((area.width-width)/2)),top:0,width,height:area.height},band:Math.min(band?.height??87,area.height)}
+    // BH / Row 2778: cover the full visible page area; BrowserPageSurface rounds the page up to even CSS pixels
+    // inside overflow:hidden so odd widths/heights never expose a 1 px --paper strip along the edge.
+    return {box:{left:0,top:0,width:area.width,height:area.height},band:Math.min(band?.height??87,area.height)}
   }
   const bandHeight = band && band.width === page.width ? band.height : 87
   const scale = Math.min(area.width / page.width, area.height / (bandHeight + page.height))

@@ -56,7 +56,10 @@ export const BrowserPagePlaceholder = memo(function BrowserPagePlaceholder({ cla
 })
 
 // The native window takes even sizes (video needs them), so the mirror is laid out at that same even size.
-const even=(value:number,min:number,max:number)=>Math.floor(Math.min(max,Math.max(min,Math.round(value)))/2)*2
+// Row 2778: round up to the next even CSS pixel inside the kernel bound so an odd-sized pane (e.g. 1306x635 or
+// 391x715) stays completely covered inside overflow:hidden instead of exposing a 1 px --paper strip at the edge.
+const evenFloor=(value:number,min:number,max:number)=>Math.floor(Math.min(max,Math.max(min,Math.round(value)))/2)*2
+const evenCeil=(value:number,min:number,max:number)=>Math.min(max,Math.ceil(Math.max(min,Math.round(value))/2)*2)
 // BH: the page fills the pane. The largest page a kernel lays out is 3840 per side and 3840x2400 in area (a headless browser;
 // a headed Linux one stops at 2560 per side and 2560x1600). A larger pane asks for a page of its shape inside that bound,
 // and the kernel answers the size it applied (of the same shape, smaller when its own bound is smaller): the frame is
@@ -64,7 +67,9 @@ const even=(value:number,min:number,max:number)=>Math.floor(Math.min(max,Math.ma
 const PAGE_SIDE=3840,PAGE_AREA=3840*2400
 export const browserPageWantedSize=(b:{width:number;height:number})=>{
   const k=Math.min(1,PAGE_SIDE/b.width,PAGE_SIDE/b.height,Math.sqrt(PAGE_AREA/(b.width*b.height)))
-  return {width:even(b.width*k,320,PAGE_SIDE),height:even(b.height*k,200,PAGE_SIDE)}
+  if(k<1)return {width:evenFloor(b.width*k,320,PAGE_SIDE),height:evenFloor(b.height*k,200,PAGE_SIDE)}
+  const width=evenCeil(b.width,320,PAGE_SIDE),height=evenCeil(b.height,200,PAGE_SIDE)
+  return width*height<=PAGE_AREA?{width,height}:{width:evenFloor(b.width,320,PAGE_SIDE),height:evenFloor(b.height,200,PAGE_SIDE)}
 }
 /** How much a page laid out at `page` is scaled to fit `panel`: 1 unless it exceeds `panel` on either side (narrow/short pane or refused shrink) or is smaller on both sides (bounded large pane). */
 export const browserPageFill=(panel:{width:number;height:number},page:{width:number;height:number})=>panel.width>0&&panel.height>0&&page.width>0&&page.height>0&&(page.width>panel.width+2||page.height>panel.height+2||page.width<panel.width-2&&page.height<panel.height-2)?Math.min(panel.width/page.width,panel.height/page.height):1
@@ -226,7 +231,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     const bounds=()=>{
       if (!active || !painted) return null
       const g=geometry(root.getBoundingClientRect())
-      return g ? fixedViewport ? {x:g.b.x,y:g.b.y,width:g.b.width,height:g.b.height} : {x:g.b.x+g.left,y:g.b.y+g.top,width:g.width,height:g.height} : null
+      return g ? fixedViewport ? {x:g.b.x,y:g.b.y,width:g.b.width,height:g.b.height} : {x:g.b.x+g.left,y:g.b.y+g.top,width:Math.min(g.width,Math.max(0,g.b.width-g.left)),height:Math.min(g.height,Math.max(0,g.b.height-g.top))} : null
     }
     // The window takes the area's size as soon as the area is known, before the first frame: a resize
     // after the page painted retires the band and page streams the person is about to click.
@@ -271,7 +276,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
         element.style.width=`${projection.width}px`;element.style.height=`${projection.height}px`;element.style.overflow="hidden"
         element.style.transform=projection.transform;element.style.transformOrigin="top left"
         element.style.left=`${g.left}px`;element.style.top=`${g.top}px`
-        thumbs.place({left:g.left,top:g.top,width:g.width,height:g.height})
+        thumbs.place({left:g.left,top:g.top,width:Math.min(g.width,Math.max(0,b.width-g.left)),height:Math.min(g.height,Math.max(0,b.height-g.top))})
       }
     }
     reconcileSize.current=()=>{const b=area();if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
