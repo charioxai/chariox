@@ -319,7 +319,11 @@ fn row2615_read_a_two_mib_public_answer_to_its_last_character() {
                         1,
                     )
                     .runtime_state();
-                    let text = format!("{}最終", "abcd ".repeat(420_000));
+                    let text = format!(
+                        "{}{}最終",
+                        "abcd ".repeat(420_000),
+                        "標題\\\"\n".repeat(12_000)
+                    );
                     let event = state
                         .owned
                         .operational_history_store
@@ -338,7 +342,7 @@ fn row2615_read_a_two_mib_public_answer_to_its_last_character() {
                         .unwrap();
                     let mut args = serde_json::json!({"event_ref":event.event_id});
                     let mut assembled = String::new();
-                    for _ in 0..40 {
+                    for _ in 0..100 {
                         let read = state
                             .dispatch_meta_runtime_tool_call_for_agent(
                                 room.id(),
@@ -349,14 +353,30 @@ fn row2615_read_a_two_mib_public_answer_to_its_last_character() {
                             .await
                             .unwrap();
                         assert!(read.ok);
-                        let part = read.payload["event"]["text"].as_str().unwrap();
+                        let (content, payload) =
+                            crate::runtime::state::mcp_tool_content::runtime_tool_content_ordered(
+                                read.payload,
+                                &[],
+                            );
+                        assert_ne!(
+                            payload["chariox_truncated"], true,
+                            "history must fit the MCP result including the event metadata"
+                        );
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(
+                                content[0]["text"].as_str().unwrap()
+                            )
+                            .unwrap(),
+                            payload
+                        );
+                        let part = payload["event"]["text"].as_str().unwrap();
                         assert!(!part.is_empty() && part.chars().count() <= 65536);
                         assembled.push_str(part);
-                        if let Some(next) = read.payload["next_offset"].as_u64() {
+                        if let Some(next) = payload["next_offset"].as_u64() {
                             assert_eq!(next, assembled.chars().count() as u64);
                             args["offset"] = next.into();
                         } else {
-                            assert_eq!(read.payload["event"]["truncated"], false);
+                            assert_eq!(payload["event"]["truncated"], false);
                             break;
                         }
                     }
