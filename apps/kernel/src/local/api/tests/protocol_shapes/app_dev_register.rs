@@ -59,6 +59,7 @@ fn app_dev_register_snapshot_and_default_source() {
             pending_generation: Some("2".into()),
             admission_paused: false,
             data_kept: true,
+            needs_update: false,
         },
     };
     for request in &requests {

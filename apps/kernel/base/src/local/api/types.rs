@@ -1011,6 +1011,7 @@ pub use workspace::*;
 ///   brings what several accounts of one person made on this kernel together, after an approval by each of them.
 ///
 /// Local 1100 (row 2214, relay peer unchanged): CallPolicy drops outbound_requires_confirmation and outbound_allowed_numbers.
+/// Local 1101 (row 2350, relay peer unchanged): AppInstallationSummary adds `needs_update`, and AppRequestErrorCode adds `app_update_required` for installed Apps on an older App contract.
 /// Local 1102 (row 2406, relay peer unchanged): MirrorNext adds optional `materialize` to flush scroll-gated mirror2 backfills on demand.
 /// Local 1103 (row 1409, relay peer unchanged): opt-in "Hey phone" wake word while locked (`LockCommand::SetHeyPhoneWhileLocked`, `LockState.hey_phone_while_locked`, `LockState.hey_phone_status`).
 /// Local 1110 (row 2507, relay peer unchanged): LockState.talk_to exposes the persisted target agent for this device's own unlocked screen so Home bar, Talk and double press keep the chosen assistant across kernel and page restarts.

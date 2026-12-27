@@ -132,12 +132,12 @@ export function useAppContractUpdate({
 }: {
   readonly active: boolean
   readonly developer: boolean
-  readonly navigator: Navigator
+  readonly navigator: Navigator | undefined
   readonly kernelId: KernelId
   readonly installationId: string
   readonly appId?: string
   readonly title: string
-  readonly onUpdated: () => void
+  readonly onUpdated?: () => void
 }) {
   const [state, setState] = useState<AppContractUpdateState>({ kind: "idle" })
   const runEpochRef = useRef(0)
@@ -146,7 +146,10 @@ export function useAppContractUpdate({
   onUpdatedRef.current = onUpdated
   const initialGenerationRef = useRef<string | null | undefined>(undefined)
 
-  const desktopApps = useOptionalResource(desktopAppsResource, active ? kernelId : null, undefined)
+  // Settings already has the kernel's needsUpdate flag. An open window also checks
+  // the Store and watches for the installation being updated on another device.
+  const windowOpen = active && onUpdated !== undefined
+  const desktopApps = useOptionalResource(desktopAppsResource, windowOpen ? kernelId : null, undefined)
   const currentGeneration = desktopApps.state === "data"
     ? (desktopApps.data.find(entry => entry.installationId === installationId)?.generation ?? null)
     : undefined
@@ -160,7 +163,7 @@ export function useAppContractUpdate({
 
   // If another window or device updates this installation while this placeholder is visible, reopen right away.
   useEffect(() => {
-    if (!active) {
+    if (!windowOpen) {
       initialGenerationRef.current = undefined
       return
     }
@@ -171,9 +174,9 @@ export function useAppContractUpdate({
     }
     if (currentGeneration !== null && currentGeneration !== initialGenerationRef.current) {
       initialGenerationRef.current = currentGeneration
-      onUpdatedRef.current()
+      onUpdatedRef.current?.()
     }
-  }, [active, currentGeneration])
+  }, [windowOpen, currentGeneration])
 
   const followUpdate = useCallback((
     epoch: number,
@@ -182,6 +185,7 @@ export function useAppContractUpdate({
     version: string | null,
     initialStep: StoreInstallStep = "preparing",
   ) => {
+    if (!navigator) return
     clearPoll()
     let consecutiveErrors = 0
     setState({ kind: "updating", message: stepMessages[initialStep], step: initialStep })
@@ -238,7 +242,7 @@ export function useAppContractUpdate({
         if (match.step === "installed") {
           clearPoll()
           setState({ kind: "updating", message: stepMessages.installed, step: "installed" })
-          onUpdatedRef.current()
+          onUpdatedRef.current?.()
           return
         }
         if (match.step === "cancelled") {
@@ -262,7 +266,7 @@ export function useAppContractUpdate({
       if (op.kind === "committed") {
         clearPoll()
         setState({ kind: "updating", message: stepMessages.installed, step: "installed" })
-        onUpdatedRef.current()
+        onUpdatedRef.current?.()
         return
       }
       if (op.kind === "cancelled") {
@@ -307,6 +311,7 @@ export function useAppContractUpdate({
   }, [clearPoll, kernelId, navigator, title])
 
   const checkAvailability = useCallback(async () => {
+    if (!navigator) return
     clearPoll()
     const epoch = ++runEpochRef.current
     if (developer) {
@@ -392,9 +397,11 @@ export function useAppContractUpdate({
   }, [appId, clearPoll, developer, followUpdate, installationId, kernelId, navigator, title])
 
   const startUpdate = useCallback(async () => {
-    if (state.kind !== "update-available" && state.kind !== "failed") return
-    const targetAppId = state.appId
-    const targetVersion = state.version
+    if (!active || !navigator || developer || state.kind === "updating") return
+    const offer = state.kind === "update-available" || state.kind === "failed" ? state : null
+    const targetAppId = offer?.appId ?? (windowOpen ? undefined : appId)
+    if (!targetAppId) return
+    const targetVersion = offer?.version ?? null
     clearPoll()
     const epoch = ++runEpochRef.current
     setState({ kind: "updating", message: "Starting update…", step: "starting" })
@@ -421,7 +428,7 @@ export function useAppContractUpdate({
       })
       if (runEpochRef.current !== epoch) return
       if (started.phase === "committed") {
-        onUpdatedRef.current()
+        onUpdatedRef.current?.()
         return
       }
       if (started.phase === "failed") {
@@ -481,7 +488,7 @@ export function useAppContractUpdate({
         appId: targetAppId,
       })
     }
-  }, [clearPoll, followUpdate, kernelId, navigator, state, title])
+  }, [active, appId, clearPoll, developer, followUpdate, kernelId, navigator, state, title, windowOpen])
 
   useEffect(() => {
     if (!active) {
@@ -490,12 +497,13 @@ export function useAppContractUpdate({
       setState({ kind: "idle" })
       return
     }
-    void checkAvailability()
+    if (windowOpen) void checkAvailability()
+    else setState({ kind: "idle" })
     return () => {
       runEpochRef.current += 1
       clearPoll()
     }
-  }, [active, checkAvailability, clearPoll])
+  }, [active, checkAvailability, clearPoll, windowOpen])
 
   return { state, startUpdate, checkAvailability }
 }

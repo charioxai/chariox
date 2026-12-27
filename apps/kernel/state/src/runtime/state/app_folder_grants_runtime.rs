@@ -180,13 +180,15 @@ impl KernelRuntimeState {
                     Err(AppRequestErrorCode::StorageUnavailable)
                 }
             }
-            // Untrusted/invalid publisher or transient archive/storage error: never permanently
-            // revoke existing grants; return an error so no new grants or cards are issued.
-            Err(
-                ActiveReleaseError::Untrusted
-                | ActiveReleaseError::Invalid
-                | ActiveReleaseError::IncompatibleContract,
-            ) => Err(AppRequestErrorCode::Conflict),
+            // Untrusted/invalid publisher, older App contract, or transient archive/storage error:
+            // never permanently revoke existing grants; return an error so no new grants or cards
+            // are issued.
+            Err(ActiveReleaseError::IncompatibleContract) => {
+                Err(AppRequestErrorCode::AppUpdateRequired)
+            }
+            Err(ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid) => {
+                Err(AppRequestErrorCode::Conflict)
+            }
             Err(ActiveReleaseError::Unavailable | ActiveReleaseError::Storage) => {
                 Err(AppRequestErrorCode::StorageUnavailable)
             }

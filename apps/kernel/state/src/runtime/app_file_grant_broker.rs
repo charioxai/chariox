@@ -112,9 +112,11 @@ impl AppFolderGrantBroker {
                 crate::durable_state::app_active_release::ActiveReleaseError::NotActive => {
                     error("NOT_FOUND", false)
                 }
+                crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract => {
+                    error("APP_UPDATE_REQUIRED", false)
+                }
                 crate::durable_state::app_active_release::ActiveReleaseError::Untrusted
-                | crate::durable_state::app_active_release::ActiveReleaseError::Invalid
-                | crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract => {
+                | crate::durable_state::app_active_release::ActiveReleaseError::Invalid => {
                     error("CAPABILITY_REQUIRED", false)
                 }
                 crate::durable_state::app_active_release::ActiveReleaseError::Unavailable

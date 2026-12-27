@@ -297,7 +297,7 @@ export function coded(code: string, message: string): Error {
   return Object.assign(new Error(message), { code })
 }
 
-type Opened = { readonly UserAppViewOpened?: { readonly view?: { readonly view_id?: unknown; readonly generation?: unknown } } }
+type Opened = { readonly AppRequestFailed?: { readonly code?: unknown }; readonly UserAppViewOpened?: { readonly view?: { readonly view_id?: unknown; readonly generation?: unknown } } }
 type Listed = { readonly UserAppViewsListed?: { readonly views?: readonly { readonly view_id?: unknown }[] } }
 type Leased = { readonly UserAppViewCallResult?: { readonly result?: { readonly lease_ms?: unknown } | null } }
 type Called = { readonly UserAppViewCallResult?: { readonly result?: unknown; readonly error?: { readonly code?: unknown; readonly message?: unknown } | null }; readonly AppRequestFailed?: { readonly code?: unknown } }
@@ -586,6 +586,9 @@ export async function openNativeAppView(
     }
     throw error
   }
+  if (openReply?.AppRequestFailed?.code === "app_update_required") {
+    throw new AppViewAppUpdateRequiredError()
+  }
   const opened = openReply.UserAppViewOpened?.view
   if (typeof opened?.view_id !== "string" || typeof opened.generation !== "string") throw new Error("The machine opened the App without a view")
   const viewId = opened.view_id
@@ -600,6 +603,10 @@ export async function openNativeAppView(
     const delivery = await loadClientAppView({
       rpc: async (request: unknown) => {
         const reply = await link.send<Record<string, unknown>>(request as Record<string, unknown>)
+        const failed = reply?.AppRequestFailed as { readonly code?: unknown } | undefined
+        if (failed?.code === "app_update_required") {
+          throw new AppViewAppUpdateRequiredError()
+        }
         if (
           request && typeof request === "object" && "ClientAppView" in request
           && (request as { readonly ClientAppView?: Record<string, unknown> }).ClientAppView?.Open !== undefined

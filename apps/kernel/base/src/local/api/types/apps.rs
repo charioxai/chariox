@@ -235,6 +235,10 @@ pub struct AppInstallationSummary {
     /// Protocol 363: an uninstalled installation that still holds its data; an
     /// update of it reinstalls the App into that data.
     pub data_kept: bool,
+    /// Protocol 1101 (row 2350): the installed active release uses an older App
+    /// contract and cannot run until updated to a compatible release.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_update: bool,
     /// The outgoing events its active release declares, so a notification picker can list them.
     /// Filled by `ListAppInstallations` and `GetAppInstallation`; empty without an active release.
     #[serde(default)]
@@ -251,6 +255,10 @@ fn default_has_view() -> bool {
 
 fn is_true(value: &bool) -> bool {
     *value
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +315,9 @@ pub enum AppRequestErrorCode {
     ReservedPublisher,
     /// Only the person can do this; an agent asked.
     PersonOnly,
+    /// Protocol 1101 (row 2350): the installed active release targets an older
+    /// App contract than this kernel runs and must be updated first.
+    AppUpdateRequired,
 }
 
 /// Protocol 345: owner-scoped App worker control. The kernel derives the
