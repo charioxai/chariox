@@ -3302,6 +3302,9 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
     let promoted = completion
         .started_next
         .expect("queued prompt must be promoted");
+    // Completion promotes the prompt before its background dispatch has a worker receipt.
+    wait_for_home_remote_prompt_receipt(&app_home, &session_id, &remote_agent_id, promoted.id())
+        .await;
     let state = router
         .runtime_state()
         .session_snapshot(&session_id)
