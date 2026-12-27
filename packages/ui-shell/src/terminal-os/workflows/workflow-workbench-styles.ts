@@ -263,7 +263,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 .terminal-os .react-flow__background {
   background-color: var(--xy-background-color-props, var(--xy-background-color, var(--xy-background-color-default)));
   pointer-events: none;
-  z-index: -1;
+  z-index: calc(var(--z-raised) * -1);
 }
 .terminal-os .react-flow__container {
   position: absolute;
@@ -273,7 +273,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   left: 0;
 }
 .terminal-os .react-flow__pane {
-  z-index: 1;
+  z-index: var(--z-raised);
 }
 .terminal-os .react-flow__pane.draggable {
     cursor: var(--cursor-grab);
@@ -286,14 +286,14 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   }
 .terminal-os .react-flow__viewport {
   transform-origin: 0 0;
-  z-index: 2;
+  z-index: calc(var(--z-raised) + 1);
   pointer-events: none;
 }
 .terminal-os .react-flow__renderer {
-  z-index: 4;
+  z-index: calc(var(--z-overlay) - 1);
 }
 .terminal-os .react-flow__selection {
-  z-index: 6;
+  z-index: calc(var(--z-overlay) + 1);
 }
 .terminal-os .react-flow__nodesselection-rect:focus, .terminal-os .react-flow__nodesselection-rect:focus-visible {
   outline: none;
@@ -362,7 +362,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
     animation: dashdraw calc(var(--ms) * 500) linear infinite;
   }
 .terminal-os svg.react-flow__connectionline {
-  z-index: 1001;
+  z-index: calc(var(--z-toast) * 10 + var(--z-raised));
   overflow: visible;
   position: absolute;
 }
@@ -391,7 +391,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
       cursor: var(--cursor-grabbing);
     }
 .terminal-os .react-flow__nodesselection {
-  z-index: 3;
+  z-index: calc(var(--z-raised) + 2);
   transform-origin: left top;
   pointer-events: none;
 }
@@ -448,7 +448,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .react-flow__panel {
   position: absolute;
-  z-index: 5;
+  z-index: var(--z-overlay);
   margin: calc(var(--px) * 15);
 }
 .terminal-os .react-flow__panel.top {
@@ -1187,7 +1187,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .workflow-flow-edge-hit {
   position: absolute;
-  z-index: 4;
+  z-index: calc(var(--z-overlay) - 1);
   top: 54%;
   left: 27%;
   width: var(--size-14);
@@ -1208,7 +1208,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .workflow-canvas-node {
   position: absolute;
-  z-index: 3;
+  z-index: calc(var(--z-raised) + 2);
   display: flex;
   width: calc(var(--px) * 120);
   min-height: calc(var(--px) * 58);
@@ -1258,7 +1258,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .workflow-canvas-settings, .terminal-os .workflow-canvas-add {
   position: absolute;
-  z-index: 5;
+  z-index: var(--z-overlay);
   display: inline-flex;
   width: var(--density-row);
   height: var(--density-row);
@@ -1293,7 +1293,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .workflow-canvas-controls {
   position: absolute;
-  z-index: 5;
+  z-index: var(--z-overlay);
   bottom: calc(var(--density-gap) + var(--density-pad-block) / 2);
   left: calc(var(--density-gap) + var(--density-pad-block) / 2);
   display: grid;
@@ -1328,7 +1328,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 .terminal-os .workflow-canvas-shell[data-has-inspector="true"] > .workflow-react-flow { width: auto; right: min(var(--workflow-settings-width), 45%); }
 .terminal-os .workflow-settings-tabs {
   position: sticky;
-  z-index: 2;
+  z-index: calc(var(--z-raised) + 1);
   top: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1758,7 +1758,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-radius: var(--density-radius);
   background: color-mix(in srgb, var(--desktop) 70%, var(--panel));
   color: var(--ink);
-  font-family: "SFMono-Regular", Consolas, monospace;
+  font-family: var(--mono-font);
   line-height: 1.5;
   white-space: pre-wrap;
 }
@@ -1827,7 +1827,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-top: var(--rule);
   background: var(--panel);
   color: var(--ink);
-  font-family: "SFMono-Regular", Consolas, monospace;
+  font-family: var(--mono-font);
 }
 .terminal-os .workflow-console-body > header, .terminal-os .workflow-console-row {
   display: grid;
@@ -1901,7 +1901,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 }
 .terminal-os .workflow-canvas-add {
   position: absolute;
-  z-index: 2;
+  z-index: calc(var(--z-raised) + 1);
   top: calc(var(--density-gap) + var(--density-pad-block) / 2);
   left: calc(var(--density-gap) + var(--density-pad-block) / 2);
   display: grid;
@@ -1927,7 +1927,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   color: color-mix(in srgb, var(--ink) 68%, var(--muted));
 }
 .terminal-os .window-card.room-menu-open {
-  z-index: 12;
+  z-index: calc(var(--z-sidebar) + var(--z-raised) * 2);
 }
 @media (max-width: 760px) {
   .terminal-os .workflow-command-bar {
