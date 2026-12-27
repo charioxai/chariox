@@ -1990,6 +1990,30 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const dictatedOpen = dictatedDraftId === id && current.text.trim().length > 0
   const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || dictatedOpen || hasAttachments || phoneStopBesideSend || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
   const phoneExpanded = !compact || expanded || dictation.phase !== "idle"
+  // Row 2219: tapping a collapsed phone prompt expands it upward so the bottom controls row (including
+  // "Select model") slides directly under the finger. Guard against both single-tap tap-through and a rapid
+  // same-spot follow-up tap landing on the control that just slid under the collapsed composer's coordinates.
+  const composerTapGuardRef = useRef<{
+    startedInComposer: boolean
+    sawControlPointerDown: boolean
+    expandGuardUntil: number
+    collapsedTap: { x: number; y: number; until: number } | null
+  }>({
+    startedInComposer: false,
+    sawControlPointerDown: false,
+    expandGuardUntil: 0,
+    collapsedTap: null,
+  })
+  const prevPhoneExpandedRef = useRef(phoneExpanded)
+  useLayoutEffect(() => {
+    if (compact && !prevPhoneExpandedRef.current && phoneExpanded) {
+      composerTapGuardRef.current.expandGuardUntil = Date.now() + 450
+      composerTapGuardRef.current.sawControlPointerDown = false
+    } else if (compact && !phoneExpanded) {
+      composerTapGuardRef.current.collapsedTap = null
+    }
+    prevPhoneExpandedRef.current = phoneExpanded
+  }, [compact, phoneExpanded])
   const openNewRoomSettings = useCallback(() => { setSheet(null); setActiveReturnedDraftId(null); setPanel("newRoom") }, [])
   const onNewRoomPickedRef = useRef<(kernel: KernelId, picks: NewRoomPicks, field?: "workspace" | "worktree" | "model" | "account" | "variant" | "access" | "serviceTier") => void>(() => {})
   onNewRoomPickedRef.current = (kernel, picks, field) => {
@@ -2095,10 +2119,73 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const hasPromptSettings = target.kind === "newRoom" || Boolean(agent)
   const promptBannerProblem = dictationProblem ?? voiceConversationProblem ?? unlockedTalkProblem
   return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictation.phase !== "idle" ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+    onTouchStartCapture={event => {
+      if (!compact) return
+      const targetEl = event.target as Element | null
+      if (targetEl?.closest("[data-prompt-input]")) {
+        composerTapGuardRef.current.startedInComposer = true
+        if (!phoneExpanded) {
+          const now = Date.now()
+          composerTapGuardRef.current.expandGuardUntil = now + 450
+          const touch = event.touches[0]
+          if (touch && (touch.clientX !== 0 || touch.clientY !== 0)) {
+            composerTapGuardRef.current.collapsedTap = { x: touch.clientX, y: touch.clientY, until: now + 350 }
+          }
+        }
+      } else if (targetEl?.closest(".prompt-controls button")) {
+        composerTapGuardRef.current.startedInComposer = false
+        if (phoneExpanded) composerTapGuardRef.current.sawControlPointerDown = true
+      } else {
+        composerTapGuardRef.current.startedInComposer = false
+      }
+    }}
     onPointerDownCapture={event => {
       // Keep the keyboard and the tapped control in place until its click opens the picker or sends; mic taps collapse the phone keyboard.
       const targetEl = event.target as Element
+      if (compact) {
+        if (targetEl.closest("[data-prompt-input]")) {
+          composerTapGuardRef.current.startedInComposer = true
+          if (!phoneExpanded) {
+            const now = Date.now()
+            composerTapGuardRef.current.expandGuardUntil = now + 450
+            if (event.clientX !== 0 || event.clientY !== 0) {
+              composerTapGuardRef.current.collapsedTap = { x: event.clientX, y: event.clientY, until: now + 350 }
+            }
+          }
+        } else if (targetEl.closest(".prompt-controls button")) {
+          composerTapGuardRef.current.startedInComposer = false
+          if (phoneExpanded) composerTapGuardRef.current.sawControlPointerDown = true
+        } else {
+          composerTapGuardRef.current.startedInComposer = false
+        }
+      }
       if (phone.active && phone.focused && targetEl.closest(".prompt-box button, .prompt-settings button") && !targetEl.closest("[data-action='toggle-microphone'], [data-action='cancel-dictation'], [data-action='toggle-voice-conversation']")) event.preventDefault()
+    }}
+    onClickCapture={event => {
+      if (!compact) return
+      const targetEl = event.target as Element | null
+      const controlButton = targetEl?.closest(".prompt-controls button")
+      if (!controlButton) {
+        composerTapGuardRef.current.startedInComposer = false
+        return
+      }
+      const guard = composerTapGuardRef.current
+      const now = Date.now()
+      const blockedByComposerGesture = guard.startedInComposer
+      const blockedByRecentExpand = !guard.sawControlPointerDown && event.detail > 0 && now < guard.expandGuardUntil
+      const blockedBySameSpotAfterExpand =
+        event.detail > 0
+        && guard.collapsedTap !== null
+        && now < guard.collapsedTap.until
+        && (event.clientX !== 0 || event.clientY !== 0)
+        && Math.hypot(event.clientX - guard.collapsedTap.x, event.clientY - guard.collapsedTap.y) <= 28
+      guard.startedInComposer = false
+      guard.sawControlPointerDown = false
+      if (blockedByComposerGesture || blockedByRecentExpand || blockedBySameSpotAfterExpand) {
+        event.preventDefault()
+        event.stopPropagation()
+        input.current?.focus()
+      }
     }}>
     {unlockedTalkRunning ? <UnlockedTalkGlassMark /> : null}
     {phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem ? (
