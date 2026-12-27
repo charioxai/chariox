@@ -2138,9 +2138,13 @@ mod tests {
         );
 
         // Reopen the durable SQLite database from disk and verify overflow fields persisted cleanly.
+        runtime_state
+            .shutdown_cleanup()
+            .await
+            .expect("shutdown runtime before reopening durable state store");
         drop(store);
         drop(runtime_state);
-        let reopened = crate::durable_state::DurableKernelStateStore::open(db_path)
+        let reopened = crate::durable_state::DurableKernelStateStore::open_owned(db_path)
             .expect("reopen durable state store");
         let AppInboxOutcome::Routes(reopened_routes) = reopened
             .app_inbox(AppInboxOperation::Routes {
@@ -2163,5 +2167,95 @@ mod tests {
         );
         assert_eq!(reopened_counts.pending, MAX_PENDING as u64);
         assert_eq!(reopened_counts.delivered, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_cleanup_drains_in_flight_app_pumps_before_store_reopen() {
+        let daemon_config = crate::config::DaemonConfig::for_tests();
+        let _keep_test_dir = daemon_config.clone();
+        let app =
+            crate::app::DaemonApp::bootstrap(daemon_config.clone()).expect("bootstrap test daemon");
+        let store = app.durable_state_store();
+        let db_path = store.path().to_path_buf();
+        let runtime_state = runtime_state_from_app(app);
+
+        let wake_pass = runtime_state
+            .app_control()
+            .wake_pump()
+            .try_begin_requested(crate::session::unix_epoch_ms())
+            .expect("acquire in-flight wake pump pass");
+        let validation_pass = runtime_state
+            .app_control()
+            .validation_pump()
+            .try_begin_requested(crate::session::unix_epoch_ms())
+            .expect("acquire in-flight validation pump pass");
+        let event_pass = runtime_state
+            .app_control()
+            .event_pump()
+            .try_begin()
+            .expect("acquire in-flight event pump pass");
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let held_runtime = runtime_state.clone();
+        let in_flight = tokio::spawn(async move {
+            let _ = release_rx.await;
+            // Drop runtime clone before releasing passes, matching pump task drop order.
+            drop(held_runtime);
+            drop(wake_pass);
+            drop(validation_pass);
+            drop(event_pass);
+        });
+
+        let mut shutdown = Box::pin(runtime_state.shutdown_cleanup());
+        let finished_early = tokio::select! {
+            result = &mut shutdown => Some(result),
+            () = tokio::time::sleep(Duration::from_millis(50)) => None,
+        };
+        assert!(
+            finished_early.is_none(),
+            "shutdown_cleanup returned while in-flight App pump passes still held the durable store"
+        );
+
+        let _ = release_tx.send(());
+        shutdown
+            .await
+            .expect("shutdown_cleanup should complete once in-flight pumps exit");
+        in_flight.await.expect("in-flight helper task should exit");
+
+        drop(store);
+        drop(runtime_state);
+        let reopened = crate::durable_state::DurableKernelStateStore::open_owned(db_path)
+            .expect("reopen owned durable state store immediately after shutdown_cleanup");
+        drop(reopened);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reopen_owned_store_immediately_after_requested_app_pumps_and_shutdown() {
+        let daemon_config = crate::config::DaemonConfig::for_tests();
+        let _keep_test_dir = daemon_config.clone();
+        let app =
+            crate::app::DaemonApp::bootstrap(daemon_config.clone()).expect("bootstrap test daemon");
+        let store = app.durable_state_store();
+        let db_path = store.path().to_path_buf();
+        let runtime_state = runtime_state_from_app(app);
+
+        // Two requests queue a rerun across REQUESTED_GAP_MS; schedule_app_event_pump spawns
+        // a blocking pass holding `runtime_state.owned`.
+        runtime_state.request_app_wake_pump();
+        runtime_state.request_app_wake_pump();
+        runtime_state.request_app_validation_pump();
+        runtime_state.request_app_validation_pump();
+        runtime_state.schedule_app_event_pump();
+
+        runtime_state
+            .shutdown_cleanup()
+            .await
+            .expect("shutdown_cleanup should stop and drain all App pumps");
+        drop(store);
+        drop(runtime_state);
+
+        let reopened = crate::durable_state::DurableKernelStateStore::open_owned(db_path)
+            .expect("reopen owned durable state store immediately after shutdown_cleanup");
+        drop(reopened);
     }
 }

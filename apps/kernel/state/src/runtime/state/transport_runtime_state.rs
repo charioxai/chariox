@@ -573,6 +573,7 @@ impl KernelRuntimeState {
         // First, before any waiter's card is withdrawn: what ends under them is the stop.
         self.mark_shutting_down();
         self.owned.cloud_account_sign_in.shutdown();
+        self.mark_app_pumps_stopped();
         // Before the browser host stops, which clears it.
         #[cfg(unix)]
         {
@@ -691,6 +692,8 @@ impl KernelRuntimeState {
                         .into(),
                 })?;
         }
+        crate::shutdown::stage("App pumps");
+        self.wait_app_pumps_stopped().await;
         crate::shutdown::stage("browser controller");
         let controller_result = self.shutdown_browser_controller_process().await;
         crate::shutdown::stage("provider sessions");

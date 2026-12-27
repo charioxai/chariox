@@ -183,6 +183,9 @@ impl KernelRuntimeState {
             u64,
         ) -> Option<crate::runtime::app_wake_pump::WakePass>,
     ) {
+        if self.is_shutting_down() {
+            return;
+        }
         let now_ms = crate::session::unix_epoch_ms();
         if self
             .owned
@@ -192,21 +195,30 @@ impl KernelRuntimeState {
         {
             return;
         }
-        let Some(mut pass) = begin(self.app_control().wake_pump(), now_ms) else {
+        let Some(pass) = begin(self.app_control().wake_pump(), now_ms) else {
             return;
         };
-        let runtime = self.clone();
+        struct WakePumpScope {
+            // Drop order: `runtime` drops its store handle BEFORE `pass` marks the pump idle.
+            runtime: KernelRuntimeState,
+            pass: crate::runtime::app_wake_pump::WakePass,
+        }
+        let mut scope = WakePumpScope {
+            runtime: self.clone(),
+            pass,
+        };
         tokio::spawn(async move {
             let mut now_ms = now_ms;
             loop {
-                let _ = runtime
+                let _ = scope
+                    .runtime
                     .poll_and_dispatch_scheduled_events(now_ms as i64)
                     .await;
                 let wants_rerun = deliver_before_eviction(
                     async { (false, BTreeSet::new()) },
-                    runtime.app_inbox_pass(now_ms),
+                    scope.runtime.app_inbox_pass(now_ms),
                     |owner, installation| {
-                        let runtime = &runtime;
+                        let runtime = &scope.runtime;
                         async move {
                             runtime.evict_idle_app(&owner, &installation).await;
                         }
@@ -214,22 +226,26 @@ impl KernelRuntimeState {
                 )
                 .await;
                 if wants_rerun {
-                    pass.again();
+                    scope.pass.again();
                 }
-                runtime.stop_idle_apps(now_ms).await;
-                if runtime.app_control().wake_pump().prune_due(now_ms) {
-                    runtime.prune_dormant_apps().await;
+                scope.runtime.stop_idle_apps(now_ms).await;
+                if scope.runtime.app_control().wake_pump().prune_due(now_ms) {
+                    scope.runtime.prune_dormant_apps().await;
                 }
                 // Work accepted while this pass ran gets a pass of its own.
                 let started_ms = now_ms;
-                match pass.finish(crate::session::unix_epoch_ms()) {
-                    Some(next) => pass = next,
-                    None => break,
+                if !scope.pass.try_rerun(crate::session::unix_epoch_ms()) {
+                    break;
                 }
                 let gap = crate::runtime::app_wake_pump::REQUESTED_GAP_MS
                     .saturating_sub(crate::session::unix_epoch_ms().saturating_sub(started_ms));
-                if gap > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+                if gap > 0
+                    && scope
+                        .pass
+                        .sleep_unless_stopped(std::time::Duration::from_millis(gap))
+                        .await
+                {
+                    break;
                 }
                 // Read after the handoff: the rerun's clock is never earlier
                 // than an occurrence accepted before it, so that one is due.

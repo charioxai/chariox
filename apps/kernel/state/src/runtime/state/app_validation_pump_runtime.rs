@@ -24,6 +24,9 @@ impl KernelRuntimeState {
     }
 
     fn begin_app_validation_pump(&self, begin: impl FnOnce(&AppWakePump, u64) -> Option<WakePass>) {
+        if self.is_shutting_down() {
+            return;
+        }
         let now_ms = crate::session::unix_epoch_ms();
         if self
             .owned
@@ -33,22 +36,35 @@ impl KernelRuntimeState {
         {
             return;
         }
-        let Some(mut pass) = begin(self.app_control().validation_pump(), now_ms) else {
+        let Some(pass) = begin(self.app_control().validation_pump(), now_ms) else {
             return;
         };
-        let runtime = self.clone();
+        struct ValidationPumpScope {
+            // Drop order: `runtime` drops its store handle BEFORE `pass` marks the pump idle.
+            runtime: KernelRuntimeState,
+            pass: WakePass,
+        }
+        let mut scope = ValidationPumpScope {
+            runtime: self.clone(),
+            pass,
+        };
         tokio::spawn(async move {
             let mut now_ms = now_ms;
             loop {
-                runtime.app_validation_pass(now_ms).await;
-                runtime.app_file_pick_pass(now_ms).await;
-                runtime.app_folder_request_pass().await;
+                scope.runtime.app_validation_pass(now_ms).await;
+                scope.runtime.app_file_pick_pass(now_ms).await;
+                scope.runtime.app_folder_request_pass().await;
                 // A request made while this pass ran gets a pass of its own.
-                match pass.finish(crate::session::unix_epoch_ms()) {
-                    Some(next) => pass = next,
-                    None => break,
+                if !scope.pass.try_rerun(crate::session::unix_epoch_ms()) {
+                    break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(REQUESTED_GAP_MS)).await;
+                if scope
+                    .pass
+                    .sleep_unless_stopped(std::time::Duration::from_millis(REQUESTED_GAP_MS))
+                    .await
+                {
+                    break;
+                }
                 now_ms = crate::session::unix_epoch_ms();
             }
         });
