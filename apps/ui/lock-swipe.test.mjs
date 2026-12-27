@@ -24,31 +24,35 @@ let refuses = false, held = null, root = null
 export const refuse = () => { refuses = true }
 export const hold = () => { let free; held = new Promise(done => { free = done }); return () => { free(); held = null } }
 const navigator = { watchKernelResource: () => () => {}, requestKernel: async (kernel, request) => { sent.push([kernel, request]); await held; if (refuses) throw new Error("away") } }
-export function show(cardCount, sound) {
+export function show(cardCount, sound, extra = {}) {
   const cards = Array.from({ length: cardCount }, (_, index) => ({ card_id: "card-" + index, kind: "message", title: "Messages", created_at_ms: 1_700_000_000_000 }))
-  const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true, cards, ...(sound ? { sound } : {}) }
+  const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: Boolean(extra.screenBlanked), failed_attempts: 0, enforced_for_client: true, cards, ...(sound ? { sound } : {}), ...(extra.talk ? { talk: extra.talk } : {}) }
   root ??= createRoot(document.querySelector(".shell"))
-  root.render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, idleBlankMs: 600_000 })))
+  root.render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, callActive: Boolean(extra.callActive), idleBlankMs: extra.idleBlankMs ?? 600_000 })))
 }
 `
 
-async function openLockScreen(t, cardCount, sound) {
+async function openLockScreen(t, cardCount, sound, extra = {}) {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return null }
   assert.ok(executablePath)
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
-  t.after(() => browser.close())
+  let closed = false
+  const close = async () => { if (!closed) { closed = true; await browser.close() } }
+  t.after(close)
   const page = await (await browser.newContext({ viewport: { width: 412, height: 800 }, isMobile: true, hasTouch: true })).newPage()
   await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: '<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --px: 1px; --density-gap: 8px }</style><div class="terminal-os"><div class="shell"></div></div>' }))
   await page.goto(origin)
   const bundle = await build({ stdin: { contents: lockScreen, resolveDir: join(import.meta.dirname, "../../packages/ui-shell") }, bundle: true, write: false, format: "iife", globalName: "lock", platform: "browser", target: "es2022", define: { "import.meta.url": JSON.stringify(origin + "/client.js"), "process.env.NODE_ENV": '"production"' } })
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
-  await page.evaluate(([count, sound]) => globalThis.lock.show(count, sound), [cardCount, sound])
-  await page.locator("[data-lock-cover]").waitFor()
+  await page.evaluate(([count, sound, extra]) => globalThis.lock.show(count, sound, extra), [cardCount, sound, extra])
+  await page.locator(extra.screenBlanked ? "[data-device-lock-screen]" : "[data-lock-cover]").waitFor()
   const input = await page.context().newCDPSession(page)
   const touch = (type, x, y) => input.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] })
   return {
     page,
+    close,
     stage: () => page.locator("[data-device-lock-screen]").getAttribute("data-lock-stage"),
+    blanked: () => page.locator("[data-device-lock-screen]").getAttribute("data-screen-blanked"),
     scrolled: () => page.locator("[data-lock-notifications]").evaluate(list => list.scrollTop),
     /** One finger from the middle of the element, moved by the given distance. */
     async swipe(target, dx, dy) {
@@ -56,6 +60,16 @@ async function openLockScreen(t, cardCount, sound) {
       const x = box.x + box.width / 2, y = box.y + box.height / 2
       await touch("touchStart", x, y)
       for (let step = 1; step <= 10; step++) { await touch("touchMove", x + dx * step / 10, y + dy * step / 10); await page.waitForTimeout(16) }
+      await touch("touchEnd")
+      await page.waitForTimeout(150)
+    },
+    /** One finger that drifts sideways first and then swipes up. */
+    async curvedSwipe(target, firstDx, firstDy, thenDy) {
+      const box = await target.boundingBox()
+      const x = box.x + box.width / 2, y = box.y + box.height / 2
+      await touch("touchStart", x, y)
+      for (let step = 1; step <= 4; step++) { await touch("touchMove", x + firstDx * step / 4, y + firstDy * step / 4); await page.waitForTimeout(16) }
+      for (let step = 1; step <= 10; step++) { await touch("touchMove", x + firstDx, y + firstDy + thenDy * step / 10); await page.waitForTimeout(16) }
       await touch("touchEnd")
       await page.waitForTimeout(150)
     },
@@ -159,7 +173,9 @@ test("row 1764: only a refused press says so, and only while the same is shown",
 test("the lock screen leaves the phone's status bar readable", async t => {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return }
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
-  t.after(() => browser.close())
+  let closed = false
+  const close = async () => { if (!closed) { closed = true; await browser.close() } }
+  t.after(close)
   const page = await (await browser.newContext({ viewport: { width: 412, height: 800 }, isMobile: true, hasTouch: true })).newPage()
   const styles = await build({ stdin: { contents: `
 export { lockScreenStyles } from "@chariox/ui-shell/terminal-os/lock-screen-styles"
@@ -177,5 +193,124 @@ export { phoneShellStyles } from "@chariox/ui-shell/terminal-os/phone-shell-styl
     await lock.evaluate((element, stage) => { element.hidden = false; element.style.display = ""; element.dataset.lockStage = stage }, stage)
     assert.ok(alone.equals(await bar()), `nothing of the ${stage} page lies over the status bar`)
     assert.equal(roundTenthPx(await lock.evaluate(element => element.getBoundingClientRect().bottom)), 800, `the ${stage} page ends with the screen`)
+  }
+})
+
+test("row 2380 & 1544: sideways-starting, 50-degree slanted, and card-origin upward swipes open the lock screen", async t => {
+  const sound = { title: "One", line: "The Tones", playing: true }
+  const shapes = [
+    ["straight up", async (lock, target) => lock.swipe(target, 0, -240)],
+    ["6 px across, then up", async (lock, target) => lock.curvedSwipe(target, 6, 0, -240)],
+    ["12 px across, then up", async (lock, target) => lock.curvedSwipe(target, 12, 0, -240)],
+    ["30 px across, then up", async (lock, target) => lock.curvedSwipe(target, 30, 0, -240)],
+    ["slanted 30 deg off straight up", async (lock, target) => lock.swipe(target, 138, -240)],
+    ["slanted 50 deg off at first, then up", async (lock, target) => lock.curvedSwipe(target, 36, -30, -240)],
+    ["straight 50 deg slant off vertical", async (lock, target) => lock.swipe(target, 190, -160)],
+    ["straight 50 deg above horizontal", async (lock, target) => lock.swipe(target, 160, -190)],
+  ]
+  for (const [label, run] of shapes) {
+    const lock = await openLockScreen(t, 1, sound)
+    if (!lock) return
+    try {
+      await run(lock, lock.page.locator('[data-action="lock-swipe-unlock"]'))
+      assert.equal(await lock.stage(), "pin", `${label} must open the lock screen`)
+    } finally {
+      await lock.close()
+    }
+  }
+  for (const [selector, firstDx] of [
+    ['[data-action="lock-swipe-unlock"]', -35],
+    ["[data-lock-cover]", 30],
+    ["[data-lock-sound]", 20],
+    ['[data-action="lock-open-notification"]', 30],
+  ]) {
+    const lock = await openLockScreen(t, 1, sound)
+    if (!lock) return
+    try {
+      await lock.curvedSwipe(lock.page.locator(selector), firstDx, -10, -240)
+      assert.equal(await lock.stage(), "pin", `${selector} with initial dx=${firstDx} must still open`)
+    } finally {
+      await lock.close()
+    }
+  }
+})
+
+test("row 2380 & 2371: sideways/short/call swipes stay locked, LockTalk text scrolls before unlocking, and a wake swipe never swallows the next unlock swipe", async t => {
+  const sound = { title: "One", line: "The Tones", playing: true }
+  const lock = await openLockScreen(t, 1, sound)
+  if (!lock) return
+  try {
+    const { page } = lock
+    for (const selector of ["[data-lock-cover]", '[data-action="lock-open-notification"]', "[data-lock-sound]"]) {
+      const target = page.locator(selector)
+      await lock.swipe(target, -160, 0)
+      assert.equal(await lock.stage(), "cover", `horizontal swipe on ${selector}`)
+      await lock.swipe(target, 160, -60)
+      assert.equal(await lock.stage(), "cover", `mostly-sideways diagonal swipe on ${selector}`)
+    }
+    await page.locator("[data-lock-clock]").tap()
+    assert.equal(await lock.stage(), "cover", "tap on clock does not open")
+    await lock.swipe(page.locator("[data-lock-cover]"), 0, -30)
+    assert.equal(await lock.stage(), "cover", "short upward move does not open")
+    await lock.swipe(page.locator("[data-lock-cover]"), 0, 150)
+    assert.equal(await lock.stage(), "cover", "downward swipe does not open")
+  } finally {
+    await lock.close()
+  }
+
+  const duringCall = await openLockScreen(t, 1, sound, { callActive: true })
+  if (!duringCall) return
+  try {
+    await duringCall.swipe(duringCall.page.locator("[data-lock-cover]"), 0, -240)
+    assert.equal(await duringCall.stage(), "cover", "straight upward swipe during call does not open")
+    await duringCall.curvedSwipe(duringCall.page.locator('[data-action="lock-swipe-unlock"]'), 30, 0, -240)
+    assert.equal(await duringCall.stage(), "cover", "curved upward swipe during call does not open")
+  } finally {
+    await duringCall.close()
+  }
+
+  // Long LockTalk answer must scroll back down before unlocking, and unlock once at the bottom.
+  const longAnswer = Array.from({ length: 40 }, (_, i) => `Line ${i + 1}: detailed spoken answer text that fills the talk area.`).join("\n")
+  const lockTalk = await openLockScreen(t, 0, undefined, { talk: { state: "answered", agent: "Assistant", words: "Tell me everything", answer: longAnswer } })
+  if (!lockTalk) return
+  try {
+    const textBox = lockTalk.page.locator(".device-lock-talk-text")
+    await textBox.evaluate(el => { el.scrollTop = 0 })
+    const beforeScroll = await textBox.evaluate(el => ({ top: el.scrollTop, h: el.clientHeight, sh: el.scrollHeight }))
+    assert.ok(beforeScroll.sh > beforeScroll.h + 40, `expected overflowing talk answer: ${JSON.stringify(beforeScroll)}`)
+    await lockTalk.swipe(textBox, 0, -160)
+    assert.equal(await lockTalk.stage(), "cover", "upward swipe on non-bottom LockTalk answer scrolls instead of unlocking")
+    const afterScroll = await textBox.evaluate(el => el.scrollTop)
+    assert.ok(afterScroll > 20, `expected LockTalk answer to scroll down, got scrollTop=${afterScroll}`)
+    await textBox.evaluate(el => { el.scrollTop = el.scrollHeight })
+    await lockTalk.swipe(textBox, 0, -180)
+    assert.equal(await lockTalk.stage(), "pin", "upward swipe from bottom of LockTalk answer opens PIN")
+  } finally {
+    await lockTalk.close()
+  }
+
+  // Row 2371: waking a blanked lock screen with a swipe (no click event) must NOT leave wokeOnPointerRef stuck true.
+  const blanked = await openLockScreen(t, 0, undefined, { screenBlanked: true })
+  if (!blanked) return
+  try {
+    assert.equal(await blanked.blanked(), "true")
+    await blanked.swipe(blanked.page.locator("[data-device-lock-screen]"), 0, -240)
+    assert.equal(await blanked.blanked(), null, "first swipe wakes blanked lock screen")
+    assert.equal(await blanked.stage(), "cover", "wake swipe does not unlock")
+    await blanked.swipe(blanked.page.locator('[data-action="lock-swipe-unlock"]'), 0, -240)
+    assert.equal(await blanked.stage(), "pin", "immediate straight unlock swipe after wake swipe opens")
+  } finally {
+    await blanked.close()
+  }
+
+  const blanked2 = await openLockScreen(t, 0, undefined, { screenBlanked: true })
+  if (!blanked2) return
+  try {
+    await blanked2.swipe(blanked2.page.locator("[data-device-lock-screen]"), 0, -240)
+    assert.equal(await blanked2.stage(), "cover")
+    await blanked2.curvedSwipe(blanked2.page.locator('[data-action="lock-swipe-unlock"]'), 30, 0, -240)
+    assert.equal(await blanked2.stage(), "pin", "immediate curved unlock swipe after wake swipe opens")
+  } finally {
+    await blanked2.close()
   }
 })
