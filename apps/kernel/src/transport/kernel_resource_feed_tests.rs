@@ -3077,6 +3077,204 @@ mod device {
         drop(remote_inbox);
     }
 
+    #[tokio::test]
+    async fn row_2272_remote_browser_audio_silences_host_speaker_unless_local_viewer_watches() {
+        use base64::Engine as _;
+
+        let kernel = Kernel::new();
+        let runtime = kernel.router.runtime_state();
+        let fixture_dir = crate::test_support::TestTempDir::new("browser-audio-r2272");
+        runtime.install_kernel_browser_fixture(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            fixture_dir.path(),
+        );
+
+        let audio_watch = KernelResourceWatch {
+            resource: "browser_audio".to_string(),
+            params: json!({ "tab_id": "host-tab-fixture", "generation": 1 }),
+            known_revision: None,
+        };
+
+        let phone_thumbprint = "phone-screen-r2272-thumbprint";
+        runtime
+            .device_services()
+            .record_device_screen_thumbprint(phone_thumbprint);
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone-kiosk".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some(phone_thumbprint.into()),
+            }));
+
+        // 0. Local-only (device screen watching its own page): returns local_audio, ZERO host RPCs.
+        let (own_inbox, mut own_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &own_inbox,
+            vec![audio_watch.clone()],
+            device_screen.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, own_body) = next_change(&mut own_events).await;
+        assert_eq!(own_body["snapshot"]["data"]["kind"], "local_audio");
+        assert!(!fixture_dir.path().join("audio-subscribes").exists());
+        assert!(!fixture_dir.path().join("audio-speakers").exists());
+        drop(own_inbox);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!fixture_dir.path().join("audio-speakers").exists());
+
+        // 1. Remote-only viewer: subscribes with speaker=false so host speakers stay silent.
+        let (remote_inbox, mut remote_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &remote_inbox,
+            vec![audio_watch.clone()],
+            owner(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, ready_body) = next_change(&mut remote_events).await;
+        assert_eq!(ready_body["snapshot"]["data"]["kind"], "ready");
+        let subscribes =
+            std::fs::read_to_string(fixture_dir.path().join("audio-subscribes")).unwrap();
+        assert_eq!(
+            subscribes.trim(),
+            "subscribe speaker=false",
+            "remote-only viewer must silence host speaker"
+        );
+        assert!(
+            !fixture_dir.path().join("audio-speakers").exists(),
+            "no audio_set_speaker needed before local viewer joins"
+        );
+
+        // 2. Local viewer joins while remote watches: turns host speaker ON without re-subscribing.
+        let (local1_inbox, mut local1_events) = kernel.feed();
+        let refused =
+            submit_watch_set_with_locality(&local1_inbox, vec![audio_watch.clone()], owner(), true)
+                .await
+                .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, local1_body) = next_change(&mut local1_events).await;
+        assert_eq!(local1_body["snapshot"]["data"]["kind"], "local_audio");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let log = std::fs::read_to_string(fixture_dir.path().join("audio-speakers"))
+                .unwrap_or_default();
+            if log.lines().collect::<Vec<_>>() == ["speaker=true"] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "local viewer join must send speaker=true; got {log:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 3. Second local viewer (device screen) joins, then first local viewer leaves: speaker stays ON.
+        let (local2_inbox, mut local2_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &local2_inbox,
+            vec![audio_watch.clone()],
+            device_screen.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(
+            next_change(&mut local2_events).await.1["snapshot"]["data"]["kind"],
+            "local_audio"
+        );
+        let refused = submit_watch_set_with_locality(&local1_inbox, vec![], owner(), true)
+            .await
+            .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            std::fs::read_to_string(fixture_dir.path().join("audio-speakers"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["speaker=true"],
+            "host speaker must stay on while another local viewer remains"
+        );
+
+        // 4. Last local viewer leaves while remote watches: turns host speaker OFF; Opus still streams.
+        let refused =
+            submit_watch_set_with_locality(&local2_inbox, vec![], device_screen.clone(), false)
+                .await
+                .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let log = std::fs::read_to_string(fixture_dir.path().join("audio-speakers"))
+                .unwrap_or_default();
+            if log.lines().collect::<Vec<_>>() == ["speaker=true", "speaker=false"] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "last local viewer leave must send speaker=false; got {log:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let opus_b64 = base64::engine::general_purpose::STANDARD.encode(b"OpusStillFlows2272");
+        std::fs::write(fixture_dir.path().join("audio-frame.b64"), &opus_b64).unwrap();
+        let (_, frame_body) = next_change(&mut remote_events).await;
+        assert_eq!(frame_body["snapshot"]["data"]["kind"], "frame");
+        assert_eq!(frame_body["snapshot"]["data"]["data_base64"], opus_b64);
+
+        // 5. Remote leaves, then a local viewer opens BEFORE a new remote viewer joins:
+        //    the new remote subscribe starts directly with speaker=true.
+        let refused = submit_watch_set_with_locality(&remote_inbox, vec![], owner(), false)
+            .await
+            .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !fixture_dir.path().join("audio-unsubscribes").exists() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (local3_inbox, mut local3_events) = kernel.feed();
+        submit_watch_set_with_locality(&local3_inbox, vec![audio_watch.clone()], owner(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            next_change(&mut local3_events).await.1["snapshot"]["data"]["kind"],
+            "local_audio"
+        );
+        let (remote2_inbox, mut remote2_events) = kernel.feed();
+        submit_watch_set_with_locality(&remote2_inbox, vec![audio_watch], owner(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            next_change(&mut remote2_events).await.1["snapshot"]["data"]["kind"],
+            "ready"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture_dir.path().join("audio-subscribes"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["subscribe speaker=false", "subscribe speaker=true"],
+            "remote subscribe while a local viewer is open must pass speaker=true"
+        );
+
+        drop(remote2_inbox);
+        drop(local3_inbox);
+        drop(local2_inbox);
+        drop(local1_inbox);
+        drop(remote_inbox);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn locked_screen_evicts_active_voice_conversation_watch_and_refuses_resubscribe() {
         use futures_util::{SinkExt, StreamExt};

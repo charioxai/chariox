@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1347: remote browser tab Opus audio streaming on the ordinary `WatchKernelResources`
 //! subscription (`browser_audio`).
 //!
@@ -43,6 +45,58 @@ fn authorize_browser_audio_owner(
         .map_err(|error| error.to_string())
 }
 
+struct AudioAudienceLease {
+    router: Arc<CommandRouter>,
+    user: String,
+    tab_id: String,
+    generation: u64,
+    local: bool,
+}
+
+fn spawn_speaker_sync(router: &Arc<CommandRouter>, user: &str, tab_id: &str, generation: u64) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let router = Arc::clone(router);
+        let user = user.to_owned();
+        let tab_id = tab_id.to_owned();
+        handle.spawn(async move {
+            router
+                .runtime_state()
+                .kernel_browser_audio_sync_speaker(&user, &tab_id, generation)
+                .await;
+        });
+    } else {
+        router
+            .runtime_state()
+            .kernel_browser_cancel_audio_speaker_sync(user, tab_id, generation);
+    }
+}
+
+impl Drop for AudioAudienceLease {
+    fn drop(&mut self) {
+        if self.local {
+            let needs_sync = self
+                .router
+                .runtime_state()
+                .kernel_browser_unregister_local_audio_watcher(
+                    &self.user,
+                    &self.tab_id,
+                    self.generation,
+                );
+            if needs_sync {
+                spawn_speaker_sync(&self.router, &self.user, &self.tab_id, self.generation);
+            }
+        } else {
+            self.router
+                .runtime_state()
+                .kernel_browser_unregister_remote_audio_watcher(
+                    &self.user,
+                    &self.tab_id,
+                    self.generation,
+                );
+        }
+    }
+}
+
 pub(super) struct BrowserAudioFeed {
     task: Option<tokio::task::JoinHandle<()>>,
     router: Arc<CommandRouter>,
@@ -52,6 +106,7 @@ pub(super) struct BrowserAudioFeed {
     same_computer: bool,
     subscription_id: Option<String>,
     cancellation: Option<Arc<BrowserCancellation>>,
+    _audience: AudioAudienceLease,
 }
 
 impl BrowserAudioFeed {
@@ -124,6 +179,19 @@ pub(super) async fn start(
     // already hear host speakers directly; skip capture so local speakers stay unmuted and never
     // run tabCapture/Opus loopback on the device itself.
     if local_audio {
+        let needs_sync = router
+            .runtime_state()
+            .kernel_browser_register_local_audio_watcher(&user, &parsed.tab_id, parsed.generation);
+        let audience = AudioAudienceLease {
+            router: Arc::clone(&router),
+            user: user.clone(),
+            tab_id: parsed.tab_id.clone(),
+            generation: parsed.generation,
+            local: true,
+        };
+        if needs_sync {
+            spawn_speaker_sync(&router, &user, &parsed.tab_id, parsed.generation);
+        }
         let initial = KernelEvent::KernelResourceChanged {
             resource: "browser_audio".into(),
             params,
@@ -146,16 +214,39 @@ pub(super) async fn start(
                 same_computer: true,
                 subscription_id: None,
                 cancellation: None,
+                _audience: audience,
             },
             initial,
         ));
     }
 
+    let initial_speaker = router
+        .runtime_state()
+        .kernel_browser_begin_remote_audio_watcher(&user, &parsed.tab_id, parsed.generation);
+    let audience = AudioAudienceLease {
+        router: Arc::clone(&router),
+        user: user.clone(),
+        tab_id: parsed.tab_id.clone(),
+        generation: parsed.generation,
+        local: false,
+    };
+
     let subscribed = router
         .runtime_state()
-        .kernel_browser_audio_subscribe(&user, &parsed.tab_id, parsed.generation)
+        .kernel_browser_audio_subscribe(&user, &parsed.tab_id, parsed.generation, initial_speaker)
         .await
         .map_err(|error| error.to_string())?;
+    let needs_sync = router
+        .runtime_state()
+        .kernel_browser_finish_remote_audio_subscribe(
+            &user,
+            &parsed.tab_id,
+            parsed.generation,
+            initial_speaker,
+        );
+    if needs_sync {
+        spawn_speaker_sync(&router, &user, &parsed.tab_id, parsed.generation);
+    }
     let subscription_id = subscribed["subscription_id"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -293,6 +384,7 @@ pub(super) async fn start(
             same_computer: false,
             subscription_id: Some(subscription_id),
             cancellation: Some(cancellation),
+            _audience: audience,
         },
         initial,
     ))
