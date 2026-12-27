@@ -216,7 +216,16 @@ const fakeBrowserClient = {
             const ops = synced.focusOnly
               ? []
               : [{ op: "form", id: mirrorId, form: { value: synced.value, selection_start: synced.caret, selection_end: synced.caret } }]
-            globalThis.__pushMirrorDelta(ops, { focused: mirrorId })
+            const delayMs = synced.focusOnly && mirrorId === NODE_IDS.mirrorPassword ? Number(globalThis.__passwordFocusDelayMs ?? 0) : 0
+            if (delayMs > 0) {
+              globalThis.__passwordFocusDelivered = false
+              setTimeout(() => {
+                globalThis.__pushMirrorDelta(ops, { focused: mirrorId })
+                globalThis.__passwordFocusDelivered = true
+              }, delayMs)
+            } else {
+              globalThis.__pushMirrorDelta(ops, { focused: mirrorId })
+            }
           }
         }
       }
@@ -405,14 +414,14 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
     const kind = String(action.kind ?? "")
     if (kind === "focus" || kind === "click") {
       const nodeId = String(action.node_id ?? "")
-      if (["search", "empty", "controlled", "email", "vanish", "frame-input"].includes(nodeId)) {
+      if (["search", "empty", "controlled", "email", "vanish", "frame-input", "mirror-password"].includes(nodeId)) {
         await focusRealNode(nodeId)
         return { nodeId, focusOnly: true }
       }
       return null
     }
     if (kind === "selection" && typeof action.anchor_id === "string") {
-      if (["search", "empty", "controlled", "email", "vanish", "frame-input"].includes(action.anchor_id)) {
+      if (["search", "empty", "controlled", "email", "vanish", "frame-input", "mirror-password"].includes(action.anchor_id)) {
         await focusRealNode(action.anchor_id, Number(action.anchor_offset), Number(action.focus_offset))
         return { nodeId: action.anchor_id, focusOnly: true }
       }
@@ -463,7 +472,10 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
   assert.equal(await searchMicKey.getAttribute("data-dictate-key"), "dictate", "Empty browser search field shows mic key on keyboard")
   assert.equal(await searchMicKey.locator("svg").count(), 1, "Empty browser search field renders mic icon")
-  await page.waitForTimeout(340)
+  await page.waitForFunction(() => {
+    const kb = document.querySelector("[data-phone-keyboard]")
+    return Boolean(kb && !kb.hasAttribute("hidden") && kb.getAnimations().every(a => a.playState !== "running"))
+  }, null, { timeout: 10000 })
   const emptyMicBox = await searchMicKey.boundingBox()
   assert.ok(emptyMicBox && emptyMicBox.y >= 0 && emptyMicBox.y + emptyMicBox.height <= 844, "Mic key is fully visible in empty field")
   if (shotDir) await page.screenshot({ path: join(shotDir, "1a-empty-field-light.png") })
@@ -574,15 +586,33 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   }, null, { timeout: 10000 })
 
   // 5b. Mirror2 Browser page password input (travels as type="text" chariox-password="1") has NO microphone,
+  // a delayed kernel focus answer (>200 ms over a relay) keeps focus and the 123 layer instead of jumping back to #email,
   // dynamic chariox-password attr toggle updates the focused keyboard key live WITHOUT resetting 123 layer or reopening a closed keyboard,
   // and unchanged type attr re-sets do not reset keyboard layer or reopen during dictation.
+  await page.evaluate(() => {
+    const g = globalThis as unknown as { __passwordFocusDelayMs?: number; __passwordFocusDelivered?: boolean; __passwordFocusEvents?: string[] }
+    g.__passwordFocusDelayMs = 350
+    g.__passwordFocusDelivered = false
+    g.__passwordFocusEvents = []
+    const idoc = document.querySelector<HTMLIFrameElement>(".kernel-browser-page iframe[data-mirror-visible]")?.contentDocument
+    idoc?.addEventListener("focusin", e => {
+      const id = (e.target as HTMLElement | null)?.id
+      if (id) g.__passwordFocusEvents?.push(id)
+    }, true)
+  })
   await mirrorFrame.locator("#mirror-password").evaluate(el => { (el as HTMLInputElement).focus() })
   await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
   assert.equal(await searchMicKey.getAttribute("data-dictate-key"), "at", "Mirror2 password input shows @ instead of mic")
   assert.equal(await searchMicKey.locator("svg").count(), 0, "Mirror2 password input renders no mic icon")
-  // Switch to 123 symbols layer, then re-set unchanged type="text" and toggle chariox-password: must stay on 123 layer!
+  // Switch to 123 symbols layer while the kernel's focus packet is still in flight (350 ms), wait for it to arrive,
+  // then re-set unchanged type="text" and toggle chariox-password: must stay on 123 layer throughout!
   await tapElement(page, page.locator('[data-key-action="mode-symbols"]'))
   await page.locator('[data-key-value="1"]').waitFor({ state: "visible", timeout: 10000 })
+  await page.waitForFunction(() => (globalThis as unknown as { __passwordFocusDelivered?: boolean }).__passwordFocusDelivered === true, null, { timeout: 10000 })
+  await page.evaluate(() => { (globalThis as unknown as { __passwordFocusDelayMs?: number }).__passwordFocusDelayMs = 0 })
+  const passwordFocusEvents = await page.evaluate(() => (globalThis as unknown as { __passwordFocusEvents?: string[] }).__passwordFocusEvents ?? [])
+  assert.equal(passwordFocusEvents.includes("email"), false, "Delayed kernel focus answer must not snap focus back to #email")
+  assert.equal(await page.locator('[data-key-value="1"]').isVisible(), true, "Delayed kernel focus answer keeps 123 layer instead of resetting to letters")
   await page.evaluate(() => {
     (globalThis as unknown as { __pushMirrorDelta: (ops: unknown[], extra?: Record<string, unknown>) => void }).__pushMirrorDelta([{ op: "attr", id: "n18", name: "type", value: "text" }], { focused: "n18" })
   })

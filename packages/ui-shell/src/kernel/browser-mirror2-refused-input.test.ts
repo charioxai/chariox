@@ -174,3 +174,97 @@ test('Row 1840: stale click retry delivers unique match (including visited href 
   assert.equal(otherPath.sent.length, 0)
   assert.deepEqual(otherPath.dropped, ['document'])
 })
+
+test('viewer focus choice holds past 200 ms relay latency until the kernel answers it', async () => {
+  const dom = new JSDOM('<!doctype html><body><input id="email" /><input id="pw" /></body>')
+  const doc = dom.window.document
+  doc.elementFromPoint = () => null
+  const email = doc.querySelector<HTMLInputElement>('#email')!
+  const pw = doc.querySelector<HTMLInputElement>('#pw')!
+  const iframe = {
+    style: {},
+    dataset: {},
+    setAttribute: () => {},
+    removeAttribute: () => {},
+    remove: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    contentWindow: dom.window,
+    contentDocument: doc,
+    ownerDocument: { activeElement: null as unknown, querySelector: () => null },
+  }
+  iframe.ownerDocument.activeElement = iframe
+  const container = {
+    ownerDocument: {
+      createElement: () => iframe,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      defaultView: { addEventListener: () => {}, removeEventListener: () => {} },
+    },
+    children: [],
+    append: () => {},
+    toggleAttribute: () => {},
+    contains: () => true,
+    dispatchEvent: () => true,
+  }
+  const renderer = new BrowserMirror2Renderer(container as unknown as HTMLElement, async () => ({ ok: true }))
+  const internal = renderer as unknown as {
+    doc: Document
+    sequence: number
+    documentId: string
+    kernelFocus: string | null
+    focusHold: { id: string; previous: string | null; until: number } | null
+    dom: Map<string, Node>
+    ids: WeakMap<Node, string>
+    records: Map<string, { id: string; parent: string | null; kind: 'element' | 'document'; tag?: string }>
+    holdFocus: (action: { kind: 'focus'; node_id: string }, before: string | null) => void
+    apply: (packet: Record<string, unknown>) => Promise<void>
+  }
+  internal.doc = doc
+  internal.sequence = 5
+  internal.documentId = 'doc-focus-hold'
+  internal.kernelFocus = 'n2'
+  internal.dom.set('n1', doc)
+  internal.dom.set('n2', email)
+  internal.dom.set('n3', pw)
+  internal.ids.set(doc, 'n1')
+  internal.ids.set(email, 'n2')
+  internal.ids.set(pw, 'n3')
+  internal.records.set('n1', { id: 'n1', parent: null, kind: 'document' })
+  internal.records.set('n2', { id: 'n2', parent: 'n1', kind: 'element', tag: 'input' })
+  internal.records.set('n3', { id: 'n3', parent: 'n1', kind: 'element', tag: 'input' })
+
+  pw.focus()
+  internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2')
+  assert.equal(internal.focusHold?.id, 'n3')
+
+  // Simulate 350 ms relay delay with no kernel packet yet: must NOT snap focus back to #email!
+  await new Promise(resolve => setTimeout(resolve, 350))
+  assert.equal(doc.activeElement, pw, 'focus stays on #pw while waiting for kernel answer past 200 ms')
+  assert.equal(internal.focusHold?.id, 'n3')
+
+  // Once the kernel answers with a packet moving focus away from hold.previous, the hold clears and reconciles.
+  await internal.apply({
+    wire: 2,
+    subscription_id: 'sub-1',
+    tab_id: 't1',
+    generation: 1,
+    document_id: 'doc-focus-hold',
+    sequence: 6,
+    base_sequence: 5,
+    reset: false,
+    ops: [],
+    scroll: [0, 0],
+    focused: 'n3',
+    selection: null,
+    resources: [],
+    tiles: [],
+    css_width: 390,
+    css_height: 684,
+    device_scale_factor: 1,
+  })
+  assert.equal(internal.focusHold, null)
+  assert.equal(doc.activeElement, pw)
+  renderer.close()
+  dom.window.close()
+})

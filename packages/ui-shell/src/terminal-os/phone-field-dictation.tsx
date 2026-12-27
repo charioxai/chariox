@@ -152,7 +152,7 @@ export const fieldDictationStyles = `
   left: max(var(--density-gap), env(safe-area-inset-left));
   right: max(var(--density-gap), env(safe-area-inset-right));
   bottom: env(safe-area-inset-bottom);
-  z-index: calc(var(--z-toast) * 8 + var(--z-sidebar));
+  z-index: calc(var(--z-toast) * 9 + var(--z-modal) + 1);
   display: flex;
   flex-direction: column;
   gap: var(--density-pad-block);
@@ -440,7 +440,13 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
   // Before the first picture, so it never shows at the foot of the screen first.
   useLayoutEffect(() => {
     const recordingForView = recordingTargetRef.current
-    const targetDoc = focusedField?.ownerDocument ?? (recordingForView?.kind === "field" ? recordingForView.field.ownerDocument : recordingForView?.target.element.ownerDocument)
+    const portalShell = typeof document !== "undefined" ? document.querySelector(".shell") : null
+    // The portal mounts inside the host .shell, so viewport/keyboard geometry must always come
+    // from the host document rather than a mirrored child iframe's smaller contentWindow.
+    const targetDoc = portalShell?.ownerDocument
+      ?? focusedField?.ownerDocument
+      ?? (recordingForView?.kind === "field" ? recordingForView.field.ownerDocument : null)
+      ?? (typeof document !== "undefined" ? document : null)
     const view = targetDoc?.defaultView ?? (typeof window !== "undefined" ? window : null)
     const viewport = view?.visualViewport
     if (!visible || !view || !viewport) { setViewportBottom(null); return }

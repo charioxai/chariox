@@ -83,7 +83,6 @@ const attrValue = (element: Element, name: string, value: string): string => nam
 // animated at 49 against Selkies' 60). Eight cover 60 a second up to 130 ms. The window shrinks to the old four
 // while packets are big (a typical packet above CREDIT_BYTES / 8), so an input echo never queues behind many of them.
 const CREDIT_WINDOW = 8 // credits in flight at most (attachBrowserMirror2)
-const FOCUS_HOLD_MS = 200 // bounded reconcile window when a click/focus handler keeps kernel focus at hold.previous
 const CREDIT_FLOOR = 4 // ...and at least, once packets are big
 const CREDIT_BYTES = 96 * 1024 // wire bytes one window of typical packets may hold
 const BULK_ACK_BYTES = 24 * 1024 // conservative threshold below the kernel's 32 KB bulk gate
@@ -400,9 +399,9 @@ export class BrowserMirror2Renderer {
     if (!this.disposed && target?.classList?.contains?.('kernel-browser-scroll-thumb') && this.container.parentElement?.contains?.(target)) this.wheel.cancel()
   }
   private pointerFocus: string | null = null // a focus taken by a pointer press: its click focuses in the kernel
-  // After the kernel acknowledged a viewer focus, packets already in flight (one per credit) may have been drained
-  // before it applied: those still naming the old kernel focus leave the viewer's alone (until the window passes).
-  private focusHold: { id: string, previous: string | null, until: number, timer?: ReturnType<typeof setTimeout> } | null = null
+  // After the kernel acknowledged a viewer focus, keep the person's choice until the kernel answers it
+  // (a packet moving focus away from hold.previous, a reset, or packets past the in-flight credit window).
+  private focusHold: { id: string, previous: string | null, until: number } | null = null
   private kernelFocus: string | null = null // the latest packet's focus
   private kernelFocusVisible = false // whether the page draws a focus ring on it (it matches :focus-visible there)
   private pageWheel = false // Y3-C1a: the page's own script takes the wheel; every wheel over its document goes to the kernel's page
@@ -1607,7 +1606,6 @@ export class BrowserMirror2Renderer {
     if(this.selectionFailure)throw Error('mirror selection refused')
   }
   private clearFocusHold(): void {
-    if (this.focusHold?.timer !== undefined) clearTimeout(this.focusHold.timer)
     this.focusHold = null
   }
   private applySelection(s: Mirror2Packet['selection'], selectionKey: string): void {
@@ -1641,14 +1639,7 @@ export class BrowserMirror2Renderer {
     const active = this.active(), id = active && active !== active.ownerDocument.body && active !== active.ownerDocument.documentElement ? this.ids.get(active) : undefined
     if (id && id !== this.kernelFocus && this.records.get(id)?.kind === 'element') {
       this.clearFocusHold()
-      const hold: { id: string; previous: string | null; until: number; timer?: ReturnType<typeof setTimeout> } = { id, previous: this.kernelFocus, until: this.sequence + CREDIT_WINDOW }
-      hold.timer = setTimeout(() => {
-        if (this.disposed || this.focusHold !== hold) return
-        this.focusHold = null
-        if (this.focusWithheld === undefined) this.focusWithheld = this.kernelFocus
-        this.settleFocus()
-      }, FOCUS_HOLD_MS)
-      this.focusHold = hold
+      this.focusHold = { id, previous: this.kernelFocus, until: this.sequence + CREDIT_WINDOW }
     }
   }
   // The kernel's focus in the viewer: the viewer page's own control outside the mirror keeps its focus.
@@ -4184,7 +4175,7 @@ export class BrowserMirror2Renderer {
       const selectionKey = packet.selection ? JSON.stringify({kind:'selection',anchor_id:packet.selection.anchor_id,anchor_offset:packet.selection.anchor_offset,focus_id:packet.selection.focus_id,focus_offset:packet.selection.focus_offset}) : ''
       if (this.selectionHold && (selectionKey === this.selectionHold.key || packet.sequence > this.selectionHold.until)) this.selectionHold = null
       const hold = this.focusHold
-      if (hold && (packet.focused !== hold.previous || packet.sequence > hold.until)) this.clearFocusHold()
+      if (hold && (packet.reset || packet.focused !== hold.previous || packet.sequence > hold.until)) this.clearFocusHold()
       if (this.pendingInputs || this.pointerFocus || this.focusHold || this.pointerDown) {
         this.focusWithheld = packet.focused
         this.selectionWithheld = !this.selectionHold && !rangeRestored ? { selection: packet.selection ?? null, key: selectionKey } : undefined

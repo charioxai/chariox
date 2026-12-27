@@ -12,6 +12,7 @@ import {
   registerBrowserKeyboardTarget,
   requestPhoneFieldDictation,
   setPhoneFieldDictating,
+  setPhoneKeyboardVisible,
   type BrowserKeyboardTarget,
 } from "../kernel-browser/phone-keyboard-sink.js"
 import { bindBrowserCanvasInput } from "../kernel-browser/canvas-text-input.js"
@@ -1007,4 +1008,62 @@ test("floating Dictate pill stays visible as starting during waiting, cancels on
   await settle()
   assert.equal(isPhoneFieldDictating(), false, "permission refusal clears phoneFieldDictating")
   assert.ok(doc.querySelector("[data-dictation-problem]"), "permission refusal surfaces error banner")
+})
+
+test("Browser iframe dictation anchors the Stop bar to the host viewport above an open keyboard", async t => {
+  const dom = new JSDOM(`<!doctype html><body><div class="terminal-os"><div class="shell"></div></div></body>`, { url: "https://chariox.test/", pretendToBeVisual: true })
+  const frameDom = new JSDOM(`<!doctype html><body><input id="mirror-empty" type="search" value="cats" /></body>`, { url: "about:blank", pretendToBeVisual: true })
+  const win = dom.window, doc = win.document
+  const frameWin = frameDom.window, frameDoc = frameWin.document
+  const previous = { window: globalThis.window, document: globalThis.document, HTMLElement: globalThis.HTMLElement, IS_REACT_ACT_ENVIRONMENT: (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT }
+  Object.assign(globalThis, { window: win, document: doc, HTMLElement: win.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true })
+  Object.defineProperty(win, "visualViewport", { value: Object.assign(new win.EventTarget(), { offsetTop: 0, height: 844 }) })
+  Object.defineProperty(frameWin, "visualViewport", { value: Object.assign(new frameWin.EventTarget(), { offsetTop: 0, height: 644 }) })
+  const host = doc.body.appendChild(doc.createElement("div"))
+  const root = createRoot(host)
+  t.after(() => {
+    setPhoneFieldDictating(false)
+    setPhoneKeyboardVisible(false)
+    act(() => { root.unmount() })
+    Object.assign(globalThis, previous)
+    frameDom.window.close()
+    dom.window.close()
+  })
+
+  const kb = doc.createElement("div")
+  kb.setAttribute("data-phone-keyboard", "")
+  kb.hidden = true
+  Object.defineProperty(kb, "offsetHeight", { value: 285, configurable: true })
+  kb.getBoundingClientRect = () => ({ top: 559, bottom: 844, left: 0, right: 390, width: 390, height: 285, x: 0, y: 559, toJSON() {} })
+  doc.querySelector(".shell")!.append(kb)
+
+  const deps = makeWaitingStreamingDeps("and dogs")
+  const mirrorInput = frameDoc.querySelector<HTMLInputElement>("#mirror-empty")!
+  const browserTarget = {
+    element: mirrorInput,
+    sendText: () => {},
+    sendKey: () => {},
+    isConnected: () => true,
+    isFocused: () => true,
+  }
+
+  await act(async () => {
+    root.render(<PhoneFieldDictation navigator={deps.navigator} kernelId={deps.kernelId} dictationRecorder={deps.recorder} />)
+  })
+  await settle()
+
+  await act(async () => { assert.equal(requestPhoneFieldDictation({ kind: "browser", target: browserTarget }), true) })
+  await settle()
+  await act(async () => { deps.emitPcm()?.(deps.speech) })
+  await settle()
+
+  const bar = () => doc.querySelector<HTMLElement>("[data-phone-field-dictation]")!
+  assert.equal(bar().style.top, "calc(844px - var(--phone-status-height, 0px))", "listening bar uses host viewport height, not iframe height")
+
+  await act(async () => {
+    kb.hidden = false
+    setPhoneKeyboardVisible(true)
+  })
+  await settle()
+  assert.equal(bar().style.top, "calc(559px - var(--phone-status-height, 0px))", "listening bar moves above the open keyboard in the host viewport")
 })
