@@ -4,8 +4,10 @@
 // error on the page, and node:test fails on one of those.
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { attachBrowserMirror2 } from './browser-mirror2.js'
-import { Mirror2InputStale } from './browser-mirror2-reaim.js'
+import { JSDOM } from 'jsdom'
+import { attachBrowserMirror2, BrowserMirror2Renderer } from './browser-mirror2.js'
+import { aimOf, Mirror2InputStale } from './browser-mirror2-reaim.js'
+import { notePageSite } from './mirror-input-page.js'
 
 for (const [name, message, stale] of [['stale', 'kernel_browser_failed: MP-11: stale mirror input epoch', true], ['refused', 'kernel_browser_failed: MD-2: browser operation failed: Error occluded_node', false]] as const)
   test(`row 1448 a ${name} page input goes back to its sender and raises no uncaught error`, async () => {
@@ -32,3 +34,143 @@ for (const [name, message, stale] of [['stale', 'kernel_browser_failed: MP-11: s
       assert.deepEqual(uncaught, [])
     } finally { await mirror.close(); process.off('unhandledRejection', onUncaught) }
   })
+
+test('Row 1840: stale click retry delivers unique match (including visited href change) on same-URL reload and drops repeated links (including 2->1) and different path', async () => {
+  const runCase = async ({
+    fromDoc,
+    fromUrl,
+    fromHtml,
+    toDoc,
+    toUrl,
+    toHtml,
+  }: {
+    fromDoc: string
+    fromUrl: string
+    fromHtml: string
+    toDoc: string
+    toUrl: string
+    toHtml: string
+  }) => {
+    notePageSite(fromDoc, fromUrl)
+    notePageSite(toDoc, toUrl)
+    const fromDom = new JSDOM(`<!doctype html><body>${fromHtml}</body>`)
+    const toDom = new JSDOM(`<!doctype html><body>${toHtml}</body>`)
+    const fromLink = fromDom.window.document.querySelector('a')!
+    const toLinks = [...toDom.window.document.querySelectorAll('a')]
+    const box = { left: 10, top: 10, x: 10, y: 10, width: 80, height: 24, right: 90, bottom: 34, toJSON() {} }
+    fromLink.getBoundingClientRect = () => box
+    toLinks.forEach(a => { a.getBoundingClientRect = () => box })
+    toDom.window.document.elementFromPoint = () => toLinks[0] ?? null
+
+    const iframe = {
+      style: {},
+      dataset: {},
+      setAttribute: () => {},
+      removeAttribute: () => {},
+      remove: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      contentWindow: toDom.window,
+      contentDocument: toDom.window.document,
+    }
+    const container = {
+      ownerDocument: {
+        createElement: () => iframe,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        defaultView: { addEventListener: () => {}, removeEventListener: () => {} },
+      },
+      children: [],
+      append: () => {},
+      toggleAttribute: () => {},
+      contains: () => true,
+      dispatchEvent: () => true,
+    }
+    const sent: Array<{ action: any; epoch: any }> = []
+    let calls = 0
+    const renderer = new BrowserMirror2Renderer(container as unknown as HTMLElement, async (action, epoch) => {
+      calls++
+      if (calls === 1) throw new Mirror2InputStale('stale')
+      sent.push({ action, epoch })
+    })
+    const dropped: string[] = []
+    renderer.onInputDropped = why => { dropped.push(why) }
+    const internal = renderer as unknown as {
+      doc: Document
+      sequence: number
+      documentId: string
+      ids: WeakMap<Node, string>
+      appliedWaiters: Set<() => void>
+      deliver(next: unknown, written: () => void): Promise<unknown>
+    }
+    internal.doc = toDom.window.document
+    internal.sequence = 1
+    internal.documentId = fromDoc
+    toLinks.forEach((a, i) => internal.ids.set(a, `n-new-${i}`))
+    const aim = aimOf(fromLink, [20, 20], fromDom.window.document)
+
+    const delivery = internal.deliver({
+      resetSerial: 1,
+      action: { kind: 'click', node_id: 'n-old-0', x: 10, y: 10 },
+      epoch: { sequence: 1, document_id: fromDoc },
+      aim,
+    }, () => {})
+    await new Promise(resolve => setTimeout(resolve, 10))
+    internal.sequence = 2
+    internal.documentId = toDoc
+    for (const wake of [...internal.appliedWaiters]) wake()
+
+    let failed = false
+    try { await delivery } catch { failed = true }
+    renderer.close()
+    fromDom.window.close()
+    toDom.window.close()
+    return { sent, dropped, failed }
+  }
+
+  // 1. Same-URL reload with a unique matching mirror link: delivered on the new document.
+  const delivered = await runCase({
+    fromDoc: 'r1840-a1', fromUrl: 'https://a.example/one', fromHtml: '<a id="go" href="#">go on</a>',
+    toDoc: 'r1840-a2', toUrl: 'https://a.example/one', toHtml: '<a id="go" href="#">go on</a>',
+  })
+  assert.equal(delivered.failed, false)
+  assert.equal(delivered.sent.length, 1)
+  assert.equal(delivered.sent[0]!.epoch.document_id, 'r1840-a2')
+  assert.equal(delivered.sent[0]!.action.node_id, 'n-new-0')
+
+  // 2. Same-URL reload where the mirror link's visited state changed ("#" -> ""): still delivered.
+  const visited = await runCase({
+    fromDoc: 'r1840-v1', fromUrl: 'https://a.example/feed', fromHtml: '<a href="#">Read story</a>',
+    toDoc: 'r1840-v2', toUrl: 'https://a.example/feed', toHtml: '<a href="">Read story</a>',
+  })
+  assert.equal(visited.failed, false)
+  assert.equal(visited.sent.length, 1)
+  assert.equal(visited.sent[0]!.epoch.document_id, 'r1840-v2')
+
+  // 3. Same-URL reload with two rows shrinking to one row: not unique in source doc -> dropped as ambiguous.
+  const twoToOne = await runCase({
+    fromDoc: 'r1840-s1', fromUrl: 'https://a.example/feed', fromHtml: '<a href="#">hide</a><a href="#">hide</a>',
+    toDoc: 'r1840-s2', toUrl: 'https://a.example/feed', toHtml: '<a href="#">hide</a>',
+  })
+  assert.equal(twoToOne.failed, true)
+  assert.equal(twoToOne.sent.length, 0)
+  assert.ok(twoToOne.dropped.some(d => d.startsWith('ambiguous')))
+
+  // 4. Same-URL reload with repeated identical links: dropped as ambiguous, never delivered.
+  const repeated = await runCase({
+    fromDoc: 'r1840-r1', fromUrl: 'https://a.example/feed', fromHtml: '<a href="#">hide</a><a href="#">hide</a>',
+    toDoc: 'r1840-r2', toUrl: 'https://a.example/feed', toHtml: '<a href="#">hide</a><a href="#">hide</a>',
+  })
+  assert.equal(repeated.failed, true)
+  assert.equal(repeated.sent.length, 0)
+  assert.ok(repeated.dropped.some(d => d.startsWith('ambiguous')))
+
+  // 5. Same-site different path (/one -> /two): still dropped as cross-document.
+  const otherPath = await runCase({
+    fromDoc: 'r1840-p1', fromUrl: 'https://a.example/one', fromHtml: '<a id="go" href="#">go on</a>',
+    toDoc: 'r1840-p2', toUrl: 'https://a.example/two', toHtml: '<a id="go" href="#">go on</a>',
+  })
+  assert.equal(otherPath.failed, true)
+  assert.equal(otherPath.sent.length, 0)
+  assert.deepEqual(otherPath.dropped, ['document'])
+})
