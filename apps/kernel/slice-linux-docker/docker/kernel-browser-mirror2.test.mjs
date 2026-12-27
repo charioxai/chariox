@@ -9917,7 +9917,7 @@ test('Row 2430: Mirror2 observer marks password inputs with inert chariox-passwo
     // Dynamic "Show password" toggle: type="password" -> type="text" re-serializes without chariox-password.
     pw.setAttr('type', 'text');
     observerCb([{ type: 'attributes', target: pw, attributeName: 'type' }]);
-    const showDelta = JSON.parse(JSON.stringify(obs.drain()));
+    const showDelta = JSON.parse(JSON.stringify(await obs.waitDrain(500)));
     const shownNode = showDelta.ops.flatMap(o => o.nodes ?? []).find(n => n.attrs?.id === 'pw');
     assert.ok(shownNode, 'toggling input type password -> text re-serializes input node');
     assert.equal(shownNode.attrs['chariox-password'], undefined, 'shown password input omits chariox-password');
@@ -9925,7 +9925,7 @@ test('Row 2430: Mirror2 observer marks password inputs with inert chariox-passwo
     // Dynamic hide toggle: type="text" -> type="password" re-serializes with chariox-password="1".
     pw.setAttr('type', 'password');
     observerCb([{ type: 'attributes', target: pw, attributeName: 'type' }]);
-    const hideDelta = JSON.parse(JSON.stringify(obs.drain()));
+    const hideDelta = JSON.parse(JSON.stringify(await obs.waitDrain(500)));
     const hiddenNode = hideDelta.ops.flatMap(o => o.nodes ?? []).find(n => n.attrs?.id === 'pw');
     assert.ok(hiddenNode, 'toggling input type text -> password re-serializes input node');
     assert.equal(hiddenNode.attrs.type, 'text', 'hidden password input still travels as type="text"');

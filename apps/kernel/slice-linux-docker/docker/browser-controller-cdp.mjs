@@ -621,6 +621,13 @@ export class BrowserCdpClient {
     }
     let scrollbarsCall = null;
     const setupCalls = [
+      // A page takes no room for scrollbars, in headless and headed Chrome and whatever scrollbar style it asks for: the
+      // viewer's mirror lays the page out without a gutter (browser-mirror2-scrollbar.ts in the web app), and a page sized
+      // to 100vw fits the window instead of scrolling sideways, as in the Chrome of a person on a Mac. The OverlayScrollbar
+      // launch feature does nothing in headless Chrome and leaves a page's own scrollbar skin its room. A slice's canonical
+      // display shows the Chrome window itself, so its pages keep the scrollbars a person there scrolls with; hidden
+      // scrollbars also keep a later session's native content measurement at the emulated size.
+      ...(this.applyCanonicalDisplay ? [] : [(scrollbarsCall = connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId))]),
       ...(this.focusWorldSource ? [connection.send("Page.addScriptToEvaluateOnNewDocument", {
         source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: runObserverImmediately,
       }, sessionId)] : []),
@@ -633,13 +640,6 @@ export class BrowserCdpClient {
       ...(seedFrame && targetId && !this.currentPageFrame?.(targetId) && this.seedPageFrame
         ? [connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) this.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame, tree.frameTree); }, () => {})]
         : []),
-      // A page takes no room for scrollbars, in headless and headed Chrome and whatever scrollbar style it asks for: the
-      // viewer's mirror lays the page out without a gutter (browser-mirror2-scrollbar.ts in the web app), and a page sized
-      // to 100vw fits the window instead of scrolling sideways, as in the Chrome of a person on a Mac. The OverlayScrollbar
-      // launch feature does nothing in headless Chrome and leaves a page's own scrollbar skin its room. A slice's canonical
-      // display shows the Chrome window itself, so its pages keep the scrollbars a person there scrolls with; hidden
-      // scrollbars also keep a later session's native content measurement at the emulated size.
-      ...(this.applyCanonicalDisplay ? [] : [(scrollbarsCall = connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId))]),
       this.frameSessions.start(connection, sessionId),
       ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
       ...(this.passwordCapture ? [this.passwordCapture.install(connection, sessionId)] : []),

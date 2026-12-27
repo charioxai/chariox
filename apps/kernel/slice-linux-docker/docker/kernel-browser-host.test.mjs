@@ -1208,7 +1208,7 @@ test('MP-08/MP-10/MP-11 canonical native display accepts a DPR2 viewer',()=>usin
 }));
 test('MP-08/MP-10/MP-11 canonical native 1920 display accepts a DPR2 viewer',async()=>{
  const {spawnSync}=await import('node:child_process');
- const run=spawnSync(process.execPath,['--test','--test-name-pattern=^MP-08/MP-10/MP-11 canonical native display accepts',import.meta.filename],{env:{...process.env,NODE_TEST_CONTEXT:undefined,CHARIOX_BROWSER_DISPLAY_GEOMETRY:'1920x1080'},encoding:'utf8'});
+ const run=spawnSync(process.execPath,['--test','--test-reporter=tap','--test-name-pattern=^MP-08/MP-10/MP-11 canonical native display accepts',import.meta.filename],{env:{...process.env,NODE_TEST_CONTEXT:undefined,CHARIOX_BROWSER_DISPLAY_GEOMETRY:'1920x1080'},encoding:'utf8'});
  assert.match(run.stdout,/ok 1 - MP-08\/MP-10\/MP-11 canonical native display accepts/);assert.equal(run.status,0,run.stdout+run.stderr);
 });
 
@@ -8696,6 +8696,7 @@ test("Row 2372 v4: mirror_hide arriving before show_tab releases a stale viewer 
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId, options) => {
     if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      assert.equal(sessionId, `session-${vidEntry.target_id}`, "only the background video should be paused");
       pausedCalls += 1;
       return { result: { value: { paused: 1, pausedAudible: 0, audioPlaying: 0 } } };
     }
@@ -8711,6 +8712,8 @@ test("Row 2372 v4: mirror_hide arriving before show_tab releases a stale viewer 
   host.noteMirrorHidden(vid.tab_id);
   assert.equal(host.backgroundHolds.has(vidEntry.target_id), true, "while vid is still activeTarget, noteMirrorHidden returns early");
 
+  // The new foreground viewer watches the form. Only the video is unwatched.
+  host.mirror.streams.set("mirror-form", { id: "mirror-form", tab_id: form.tab_id, hiddenAt: undefined });
   // Now show_tab(form) moves vid to background and invokes holdWatchedBackground(vidEntry.target_id).
   const switched = await host.handle({
     id: "v4-show-form",

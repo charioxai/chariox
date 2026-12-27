@@ -1692,7 +1692,7 @@ export class KernelBrowserHost {
     if (stream) stream.initial_push = true;
     // H.264 was turned off while this stream was being made.
     if (result?.codec === 'avc1.420033' && !this.h264) { await this.removeDisplay(result.subscription_id); throw new UserDomainRefusal('stale_reference', 'display_retired'); }
-    if (!command.focused_agent && !command._agent_input && typeof command.tab_id === 'string') {
+    if (!command.focused_agent && !command._agent_input && typeof command.tab_id === 'string' && !this.isDeferredUnloaded(command.tab_id)) {
       await this.wakeForViewer(this.tabs.get(command.tab_id)?.target_id);
     }
     return result;
