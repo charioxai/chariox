@@ -74,4 +74,7 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-scroll-thumb { position: absolute; top: 0; right: calc(var(--density-pad-block) / 2); width: var(--density-pad-block); border-radius: var(--density-radius); background: color-mix(in srgb, var(--muted) 52%, transparent); pointer-events: none; opacity: 0; transition: opacity var(--desk-slide-duration) ease; }
 .terminal-os .agents-scroll-thumb[data-scrolling="true"] { opacity: 1; will-change: transform, opacity; transition: opacity calc(var(--desk-slide-duration) / 3) ease; }
 @media (prefers-reduced-motion: reduce) { .terminal-os .agents-item[data-moving="true"], .terminal-os .agents-row-match[data-moving="true"], .terminal-os .agents-section-header[data-moving="true"], .terminal-os .agents-item[data-entering="true"], .terminal-os .agents-row-match[data-entering="true"], .terminal-os .agents-section-header[data-entering="true"] { transition: none !important; transform: none !important; opacity: 1 !important; } .terminal-os .agents-scroll-thumb { transition: none; } }
+@media (max-width: 700px) {
+  .terminal-os .agents-row-match { display: flex; align-items: center; height: auto; min-height: var(--touch-target); margin: 0; }
+}
 `

@@ -70,6 +70,11 @@ export const subAgentStyles = `
 /* Reduced 7-item footer on the Sub-agents sub-view. */
 .terminal-os .room-window-footer[data-sub-agents-footer] { justify-content: flex-start; }
 .terminal-os .room-window-footer[data-sub-agents-footer] .room-agent-summary { margin-left: auto; }
+@media (max-width: 700px) {
+  .terminal-os .sub-agent-tree-row,
+  .terminal-os .sub-agent-tree-open { min-height: var(--touch-target); }
+  .terminal-os .sub-agent-tree-toggle { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+}
 `
 
 const installedDocs = new WeakSet<Document>()
