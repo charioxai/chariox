@@ -2183,28 +2183,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const serializeTree = (node, parent, depth = 0, defer = null, streamWalk = false) => {
       const stack = [], later = [], walk = { then: null, defer, stream: streamWalk };
       let pending = { node, parent, depth }, fresh = true;
-      const close = frame => {
-        if (!frame.opened) return;
-        open.delete(frame.id);
-        if (partialOpen.delete(frame.id)) closedPartials.add(frame.id);
-      };
-      const flushThen = () => {
-        const then = walk.then;
-        if (!then) return false;
-        walk.then = null;
-        if (then.nested) {
-          if (nodes.get(then.id)?.contentDocument === then.nested && !mirrored(then.nested)) {
-            open.add(then.id); stack.push({ id: then.id, depth: then.depth, nested: then.nested, opened: true });
-          }
-          return true;
-        }
-        if (nodes.get(then.id) !== then.node || !then.root && kindOf.get(then.id) !== then.kind) return true;
-        if (then.root) { watch(then.node, then.id); rootSignatures.set(then.id, adoptedSignature(then.node)); }
-        open.add(then.id);
-        if (then.later) partialOpen.add(then.id);
-        (then.later ? later : stack).push({ order: later.length, node: then.node, id: then.id, kind: then.kind, depth: then.depth, list: [...then.node.childNodes], index: 0, seen: null, done: false, shadow: !then.root, opened: true });
-        return true;
-      };
+      // Row 2134: the waiting frames are ranked together, nearest last, and taken from the end. Ranking all of them again for
+      // each one taken made a list of 10,000 entries block its page for seconds per credit. A scroll or a new window size ranks
+      // again at once; other layout changes do after a moment, so ranking stays a small part of the page's time.
+      // Whenever `ranked !== null`, every entry in `later` has `rank` and `inBand` and `later` is sorted by `nearestLast`.
+      let ranked = null, rankedAt = 0, rankCost = 0;
+      const invalidateRank = () => { ranked = null; };
       const viewportRank = (el, id) => {
         if (!el?.isConnected || nodes.get(id) !== el || typeof el.getBoundingClientRect !== 'function') return [2, Infinity, 0];
         const r = el.getBoundingClientRect();
@@ -2224,6 +2208,45 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const { above, below } = bandBounds();
         return dir < 0 ? dist <= above : dist <= below;
       };
+      const rankOne = entry => {
+        entry.rank = entry.urgent ? [0, 0, 0] : viewportRank(entry.node, entry.id);
+        entry.inBand = entryInBand(entry);
+      };
+      const nearestLast = (a, b) => (a.inBand === b.inBand ? 0 : a.inBand ? 1 : -1) || b.rank[0] - a.rank[0] || (a.rank[1] === b.rank[1] ? b.order - a.order : a.rank[1] < b.rank[1] ? 1 : -1);
+      const queueLater = entry => {
+        if (ranked === null) { later.push(entry); return; }
+        rankOne(entry);
+        let lo = 0, hi = later.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (nearestLast(later[mid], entry) <= 0) lo = mid + 1;
+          else hi = mid;
+        }
+        later.splice(lo, 0, entry);
+      };
+      const close = frame => {
+        if (!frame.opened) return;
+        open.delete(frame.id);
+        if (partialOpen.delete(frame.id)) closedPartials.add(frame.id);
+      };
+      const flushThen = () => {
+        const then = walk.then;
+        if (!then) return false;
+        walk.then = null;
+        if (then.nested) {
+          if (nodes.get(then.id)?.contentDocument === then.nested && !mirrored(then.nested)) {
+            open.add(then.id); stack.push({ id: then.id, depth: then.depth, nested: then.nested, opened: true });
+          }
+          return true;
+        }
+        if (nodes.get(then.id) !== then.node || !then.root && kindOf.get(then.id) !== then.kind) return true;
+        if (then.root) { watch(then.node, then.id); rootSignatures.set(then.id, adoptedSignature(then.node)); }
+        open.add(then.id);
+        const frame = { order: later.length, node: then.node, id: then.id, kind: then.kind, depth: then.depth, list: [...then.node.childNodes], index: 0, seen: null, done: false, shadow: !then.root, opened: true };
+        if (then.later) { partialOpen.add(then.id); queueLater(frame); }
+        else stack.push(frame);
+        return true;
+      };
       // Promote any deferred ancestor of a newly focused/selected element (Tab, screen reader, anchor) immediately.
       const promoteNode = target => {
         if (!target || !later.length) return false;
@@ -2233,27 +2256,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           const idx = later.findIndex(e => e.node === cur);
           if (idx >= 0) {
             const [entry] = later.splice(idx, 1);
-            entry.urgent = true; entry.rank = [0, 0, 0];
+            entry.urgent = true; entry.rank = [0, 0, 0]; entry.inBand = true;
             later.push(entry); ranked = null;
             hit = true;
           }
         }
         return hit;
       };
-      // Row 2134: the waiting frames are ranked together, nearest last, and taken from the end. Ranking all of them again for
-      // each one taken made a list of 10,000 entries block its page for seconds per credit. A scroll or a new window size ranks
-      // again at once; other layout changes do after a moment, so ranking stays a small part of the page's time.
-      let ranked = null, rankedAt = 0, rankCost = 0;
-      const invalidateRank = () => { ranked = null; };
       const rankLater = () => {
         const now = performance.now(), b = bandBounds();
         const view = `${scrollX},${scrollY},${innerWidth},${innerHeight},${visualViewport?.scale ?? 1},${viewportScrollGen},${scrolls},${Math.round(b.above)},${Math.round(b.below)},${flushRequested ? 1 : 0}`;
         if (ranked === view && now - rankedAt < Math.max(100, rankCost * 10)) return;
-        for (const entry of later) {
-          entry.rank = entry.urgent ? [0, 0, 0] : viewportRank(entry.node, entry.id);
-          entry.inBand = entryInBand(entry);
-        }
-        later.sort((a, b) => (a.inBand === b.inBand ? 0 : a.inBand ? 1 : -1) || b.rank[0] - a.rank[0] || (a.rank[1] === b.rank[1] ? b.order - a.order : a.rank[1] < b.rank[1] ? 1 : -1));
+        for (const entry of later) rankOne(entry);
+        later.sort(nearestLast);
         ranked = view; rankedAt = performance.now(); rankCost = rankedAt - now;
       };
       const hasInBand = () => {
@@ -2270,8 +2285,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (viewportRank(stack[0].node, stack[0].id)[0] === 0) return;
         rankLater();
         if (later.at(-1).rank[0] !== 0) return;
-        later.push({ node: stack[0].node, id: stack[0].id, order: stack[0].order, frames: stack.splice(0), pending, fresh });
-        pending = null; fresh = false; ranked = null;
+        queueLater({ node: stack[0].node, id: stack[0].id, order: stack[0].order, frames: stack.splice(0), pending, fresh });
+        pending = null; fresh = false;
       };
       const hasInStack = () => stack.length > 0 || Boolean(pending);
       const iterator = {
@@ -2322,7 +2337,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             if (entry.frames) { for (const frame of entry.frames) close(frame); }
             else close(entry);
           }
-          stack.length = 0; later.length = 0; pending = null; walk.then = null; fresh = false;
+          stack.length = 0; later.length = 0; pending = null; walk.then = null; fresh = false; ranked = null;
           return { value: undefined, done: true };
         },
       };
