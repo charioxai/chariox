@@ -664,7 +664,7 @@ export class BrowserCdpClient {
       if (renderer.every(result => result.status === "fulfilled") && this.connection === connection && this.sessionsByTarget.get(targetId) === sessionId) {
         this.deferredOpenOptionsByTarget.delete(targetId);
         const noteStarted = navResult => {
-          if (navResult?.isDownload !== true && typeof navResult?.loaderId === "string" && navResult.loaderId) {
+          if (navResult?.isDownload !== true && !navResult?.errorText && typeof navResult?.loaderId === "string" && navResult.loaderId) {
             this.onNavigationStarted?.(targetId, navResult.loaderId);
           }
         };
@@ -690,8 +690,9 @@ export class BrowserCdpClient {
           ? null
           : this.inspectNavigationLoadError(targetId, navigateUrl, navResult);
         this.openNavigationOutcomesByTarget.set(targetId, {
-          loader_id: typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null,
+          loader_id: navResult?.isDownload === true ? null : (typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null),
           load_error: loadError,
+          download_started: navResult?.isDownload === true,
         });
       } catch (error) {
         this.openNavigationOutcomesByTarget.set(targetId, navigationStillLoading(error) ? { loader_id: null, still_loading: true } : {

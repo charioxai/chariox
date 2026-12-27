@@ -205,12 +205,11 @@ const GRANT_REQUESTED_PLAYBACK_EXPRESSION = `(() => {
     if (!root) return;
     for (const media of root.querySelectorAll ? root.querySelectorAll('video, audio') : []) {
       const intentionallyMuted = media.defaultMuted || media.hasAttribute('muted');
-      const scriptMutedFallback = media.muted && !intentionallyMuted && !media.ended;
-      if (scriptMutedFallback) {
+      if (media.muted && !intentionallyMuted && (!media.paused || media.autoplay)) {
         media.muted = false;
         unmuted++;
       }
-      if (media.paused && !media.ended && !intentionallyMuted && (media.autoplay || scriptMutedFallback)) {
+      if (media.paused && !media.ended && media.autoplay && !intentionallyMuted) {
         const p = media.play();
         if (p && typeof p.catch === 'function') p.catch(() => {});
         resumed++;
@@ -2069,8 +2068,9 @@ export class KernelBrowserHost {
       muted: Boolean(muted),
       audible: false,
     });
+    let grantToken = null;
     if (grantRequestedPlayback && !this.restoring && !muted && targetUrl !== "about:blank") {
-      this.armRequestedPlayback(targetId);
+      grantToken = this.armRequestedPlayback(targetId);
     }
     if (muted) await this.tabGroups?.setMuted?.(targetId, true).catch(() => {});
     this.tabHistory.noteTabCreated(tabId, quarantinedRestore ?? deferredBgRestore ?? pendingRestore ?? targetUrl);
@@ -2169,14 +2169,20 @@ export class KernelBrowserHost {
         if (awaitNavigation) {
           try {
             const navResult = await connection.send("Page.navigate", { url: targetUrl }, sessionId);
-            const loadError = navResult?.isDownload === true
+            const downloadStarted = navResult?.isDownload === true;
+            const loadError = downloadStarted
               ? null
               : (typeof browser.inspectNavigationLoadError === "function"
                 ? browser.inspectNavigationLoadError(targetId, targetUrl, navResult)
                 : classifyNavigationLoadError({ errorText: navResult?.errorText, url: targetUrl }));
+            const navLoaderId = !downloadStarted && typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null;
+            if (navLoaderId && !navResult?.errorText) {
+              this.bindRequestedPlaybackLoader(targetId, navLoaderId, grantToken);
+            }
             openNavOutcome = {
-              loader_id: typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null,
+              loader_id: navLoaderId,
               load_error: loadError,
+              download_started: downloadStarted,
             };
           } catch (navError) {
             openNavOutcome = navigationStillLoading(navError) ? { loader_id: null, still_loading: true } : {
@@ -2185,8 +2191,20 @@ export class KernelBrowserHost {
             };
           }
         } else {
-          connection.send("Page.navigate", { url: targetUrl }, sessionId).catch(() => {});
+          connection.send("Page.navigate", { url: targetUrl }, sessionId).then(navResult => {
+            if (navResult?.isDownload === true) {
+              const g = this.requestedPlaybackTargets.get(targetId);
+              if (g && (grantToken === null || g.token === grantToken)) this.requestedPlaybackTargets.delete(targetId);
+            } else if (!navResult?.errorText && typeof navResult?.loaderId === "string" && navResult.loaderId) {
+              this.bindRequestedPlaybackLoader(targetId, navResult.loaderId, grantToken);
+            }
+          }, () => {});
         }
+      }
+      if (openNavOutcome?.download_started) {
+        const g = this.requestedPlaybackTargets.get(targetId);
+        if (g && (grantToken === null || g.token === grantToken)) this.requestedPlaybackTargets.delete(targetId);
+        return { download_started: true };
       }
       if (openNavOutcome?.loader_id) {
         const currentTab = this.tabs.get(tabId);
@@ -2319,8 +2337,8 @@ export class KernelBrowserHost {
       this.requestedPlaybackTargets.delete(targetId);
       return;
     }
-    if (documentId && grant.expectedLoaderId === null) grant.expectedLoaderId = documentId;
-    if (grant.expectedLoaderId !== null && documentId && documentId !== grant.expectedLoaderId) return;
+    if (grant.requireLoaderId && grant.expectedLoaderId === null) return;
+    if (grant.expectedLoaderId !== null && (!documentId || documentId !== grant.expectedLoaderId)) return;
     // The answer to an open or navigate can come before the asked page has committed: the Tab still shows the empty or the
     // older page. The permission is not spent on that one; the commit, or at the latest the load, of the asked page takes it.
     const shown = this.browser.currentPageFrame?.(targetId)?.frame;
@@ -3448,7 +3466,7 @@ export class KernelBrowserHost {
         if (grantPlayback && tab) {
           if (loadError) this.requestedPlaybackTargets.delete(tab.target_id);
           else if (!opened.still_loading) {
-            await this.settleRequestedPlayback(tab.target_id, tab.document_id || this.browser?.documentIdsByTarget?.get(tab.target_id) || null, { failed: false });
+            await this.settleRequestedPlayback(tab.target_id, tab.document_id || null, { failed: false });
           }
         }
         if (background && tab) {
@@ -3974,7 +3992,7 @@ export class KernelBrowserHost {
         return this.observe(this.tabState(), null, scope);
       }
       if (grantPlayback && !navigated?.still_loading) {
-        await this.settleRequestedPlayback(tab.target_id, navigated?.document_id ?? this.browser?.documentIdsByTarget?.get(tab.target_id) ?? null, { failed: Boolean(loadError) });
+        await this.settleRequestedPlayback(tab.target_id, navigated?.document_id ?? null, { failed: Boolean(loadError) });
       }
       const wasDeferred = this.webBotAuthRestoreUrls.delete(tab.tab_id);
       const wasDeferredBg = this.deferredRestoreTabs.delete(tab.tab_id);

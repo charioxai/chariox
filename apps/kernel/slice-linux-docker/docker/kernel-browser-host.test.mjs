@@ -7956,7 +7956,7 @@ test("row 2532: the playback grant waits for the asked page when open or navigat
   assert.equal(playbackCalls().length, 1, "a shown asked page gets the grant at the answer");
 }, { realCdp: true }));
 
-test("row 2660: playback grant is bound to Page.navigate loaderId, ends on person click/type, flushes ahead of passive capture, and recovers paused muted-fallback audio", () => using(async ({ host, connection, handlers, sent, pages }) => {
+test("row 2660: playback grant is bound to Page.navigate loaderId, ends on person click/type, flushes ahead of passive capture, and leaves paused non-autoplay script-muted media paused", () => using(async ({ host, connection, handlers, sent, pages }) => {
   let loaderSeq = 0, asked = null, deferNavigateReply = null;
   let flushCount = 0;
   const order = [];
@@ -8085,30 +8085,32 @@ test("row 2660: playback grant is bound to Page.navigate loaderId, ends on perso
   assert.equal(playbackCalls().length, 1, "asked loaderId still gets the grant when it commits");
   await load(session);
 
-  // 5. GRANT_REQUESTED_PLAYBACK_EXPRESSION recovers paused script-muted fallback audio (<audio> refused muted autoplay)
-  //    while leaving decorative muted media muted and ordinary paused media paused.
+  // 5. GRANT_REQUESTED_PLAYBACK_EXPRESSION never force-starts paused non-autoplay media even if JS initialized muted=true,
+  //    while still unmuting playing muted-fallback media and playing blocked autoplay media.
   const expr = playbackCalls()[0]?.params?.expression;
   assert.ok(expr, "playback grant expression present");
-  let fallbackPlayCalls = 0, decoPlayCalls = 0, manualPlayCalls = 0;
+  let scriptMutedPausedPlayCalls = 0, decoPlayCalls = 0, manualPlayCalls = 0;
   const mk = ({ autoplay = false, paused = true, muted = false, defaultMuted = false, hasMutedAttr = false, onPlay = () => {} }) => ({
     autoplay, paused, ended: false, muted, defaultMuted,
     hasAttribute: attr => attr === "muted" && hasMutedAttr,
     play() { onPlay(); this.paused = false; return Promise.resolve(); },
   });
-  const pausedAudioFallback = mk({ autoplay: false, paused: true, muted: true, defaultMuted: false, hasMutedAttr: false, onPlay: () => { fallbackPlayCalls++; } });
+  const scriptMutedPaused = mk({ autoplay: false, paused: true, muted: true, defaultMuted: false, hasMutedAttr: false, onPlay: () => { scriptMutedPausedPlayCalls++; } });
+  const playingMutedFallback = mk({ autoplay: false, paused: false, muted: true, defaultMuted: false, hasMutedAttr: false });
   const decorativeMuted = mk({ autoplay: true, paused: false, muted: true, defaultMuted: true, hasMutedAttr: true, onPlay: () => { decoPlayCalls++; } });
   const manualPaused = mk({ autoplay: false, paused: true, muted: false, onPlay: () => { manualPlayCalls++; } });
   const outcome = new Function("document", `return ${expr}`)({
-    querySelectorAll: sel => (sel === "video, audio" ? [pausedAudioFallback, decorativeMuted, manualPaused] : []),
+    querySelectorAll: sel => (sel === "video, audio" ? [scriptMutedPaused, playingMutedFallback, decorativeMuted, manualPaused] : []),
   });
-  assert.equal(pausedAudioFallback.muted, false, "paused script-muted fallback audio is unmuted");
-  assert.equal(pausedAudioFallback.paused, false, "paused script-muted fallback audio is played");
-  assert.equal(fallbackPlayCalls, 1);
+  assert.equal(scriptMutedPaused.muted, true, "paused non-autoplay script-muted media must stay muted");
+  assert.equal(scriptMutedPaused.paused, true, "paused non-autoplay script-muted media must not be force-started");
+  assert.equal(scriptMutedPausedPlayCalls, 0);
+  assert.equal(playingMutedFallback.muted, false, "playing muted-fallback media is unmuted");
   assert.equal(decorativeMuted.muted, true, "decorative muted stays muted");
   assert.equal(decoPlayCalls, 0);
   assert.equal(manualPaused.paused, true, "ordinary paused media is not started");
   assert.equal(manualPlayCalls, 0);
-  assert.deepEqual(outcome, { resumed: 1, unmuted: 1 });
+  assert.deepEqual(outcome, { resumed: 0, unmuted: 1 });
 }, { realCdp: true }));
 
 test("row 2660: timed-out Page.navigate preserves exact loaderId binding through the playback grant window and rejects unrelated or stale loaders", () => using(async ({ host, connection, handlers, sent, pages }) => {
@@ -8210,6 +8212,29 @@ test("row 2660: timed-out Page.navigate preserves exact loaderId binding through
     await new Promise(setImmediate);
     assert.equal(playbackCalls().length, 1, "newer navigation's exact loaderId still receives the grant");
     await load(session);
+
+    // 3. settleRequestedPlayback does not invent expectedLoaderId on a requireLoaderId grant when Page.navigate has not bound one.
+    sent.length = 0;
+    host.armRequestedPlayback(target, { previousDocumentId: "doc-new-asked", requireLoaderId: true });
+    host.browser.pageFramesByTarget.set(target, { connection: host.browser.connection, sessionId: session, frame: { id: "frame", loaderId: "doc-ambient", url: "https://other.example.test/ambient" } });
+    await host.settleRequestedPlayback(target, "doc-ambient");
+    assert.equal(playbackCalls().length, 0, "settleRequestedPlayback must not grant or invent expectedLoaderId before Page.navigate binds one");
+    assert.equal(host.requestedPlaybackTargets.get(target)?.expectedLoaderId, null);
+    host.requestedPlaybackTargets.delete(target);
+
+    // 4. New-tab open returning isDownload: true clears the pending playback grant immediately.
+    sent.length = 0;
+    const origNavSend = connection.send;
+    connection.send = async (method, params, sess, opts) => {
+      if (method === "Page.navigate" && params?.url === "https://files.example.test/archive.zip") {
+        return { frameId: "frame", errorText: "net::ERR_ABORTED", isDownload: true };
+      }
+      return origNavSend(method, params, sess, opts);
+    };
+    const dlTab = await host.request({ op: "open", url: "https://files.example.test/archive.zip", focused_agent: true, _bring_to_front: true });
+    const dlTarget = host.tabs.get(dlTab.tab_id).target_id;
+    assert.equal(host.requestedPlaybackTargets.has(dlTarget), false, "download on open clears pending playback grant");
+    assert.equal(playbackCalls().length, 0);
   } finally {
     connection.requestTimeoutMs = prevTimeout;
   }
