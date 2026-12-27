@@ -456,3 +456,100 @@ test('Week drags land on the second 01:00 when the clock falls back', { skip: !s
   for (let n = 0; n < 30 && (await saved())[1] === utc(6, 30); n++) await page.waitForTimeout(100);
   assert.deepEqual(await saved(), [utc(6), utc(7, 15)]);
 });
+
+test(
+  'row 1447: finger drag shows the new time on the clock line in Day and Week, keeps quick swipe scrolling, and letting go outside changes nothing',
+  { skip: !stage },
+  async (t) => {
+    const browser = await chromium.launch({
+      executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+      args: ['--no-sandbox'],
+    });
+    t.after(() => browser.close());
+    const app = createCalendar({
+      file: ':memory:',
+      now: () => at(9),
+      schedule: { set() {}, cancel() {} },
+      notifications: { clear() {}, raise() {} },
+    });
+    t.after(() => app.lifecycle.shutdown());
+    await app.tools.calendar_create({
+      calendarId: 'local',
+      title: 'Focus Block',
+      startMs: at(10),
+      endMs: at(11),
+    });
+    const calls = [];
+    const { context, page } = await open(
+      browser,
+      app,
+      calls,
+      { width: 390, height: 844 },
+      { hasTouch: true },
+    );
+    t.after(() => context.close());
+    const cdp = await context.newCDPSession(page);
+    const touch = (type, x, y) =>
+      cdp.send('Input.dispatchTouchEvent', {
+        type,
+        touchPoints: type === 'touchEnd' ? [] : [{ x, y }],
+      });
+
+    // Day view: quick swipe scrolls without arming drag or showing the clock line.
+    await page.click('[data-mode=day]');
+    await page.locator('#grid.day').waitFor();
+    const hour = (await page.locator('.axis > div').first().boundingBox()).height;
+    const box = await row(page, 'Focus Block').boundingBox();
+    const sx = box.x + box.width / 2;
+    const sy = box.y + 10;
+    const beforeScroll = await page.evaluate(() => document.querySelector('.hours').scrollTop);
+    await touch('touchStart', sx, sy);
+    for (let i = 1; i <= 5; i++) await touch('touchMove', sx, sy - i * 20);
+    await touch('touchEnd');
+    await page.waitForTimeout(250);
+    assert.notEqual(await page.evaluate(() => document.querySelector('.hours').scrollTop), beforeScroll);
+    assert.equal(await page.locator('.drag-time:visible').count(), 0);
+    assert.equal((await events(app, 'Focus Block'))[0].startMs, at(10));
+
+    // Long-press drag down 1h15m shows 11:15 on the clock line; dragging outside .hours hides it and letting go changes nothing.
+    await page.waitForTimeout(600);
+    await row(page, 'Focus Block').evaluate((r) => r.scrollIntoView({ block: 'center' }));
+    const held = await row(page, 'Focus Block').boundingBox();
+    const hx = held.x + held.width / 2;
+    const hy = held.y + 10;
+    const hoursBox = await page.locator('.hours').boundingBox();
+    await touch('touchStart', hx, hy);
+    await page.waitForTimeout(550);
+    await page.locator('.drag-time').waitFor({ state: 'visible' });
+    for (let i = 1; i <= 5; i++) await touch('touchMove', hx, hy + (i * hour * 75) / 60 / 5);
+    assert.match(await page.locator('.drag-time span').textContent(), /11:15/);
+    // Move finger outside the timeline (above .hours header) and release: nothing changes.
+    await touch('touchMove', hx, Math.max(4, hoursBox.y - 30));
+    assert.equal(await page.locator('.drag-time:visible').count(), 0, 'clock line hides outside the timeline');
+    await touch('touchEnd');
+    await page.waitForTimeout(200);
+    assert.equal(calls.filter((c) => c.name === 'calendar_edit').length, 0, 'dropping outside must not commit');
+    assert.deepEqual(
+      (await events(app, 'Focus Block')).map((e) => [e.startMs, e.endMs]),
+      [[at(10), at(11)]],
+    );
+
+    // Week view: finger hold + drag down 1h30m shows 11:30 on the clock line even with event <small> hidden, and commits inside.
+    await page.click('[data-mode=week]');
+    await page.locator('#grid.week').waitFor();
+    await row(page, 'Focus Block').evaluate((r) => r.scrollIntoView({ block: 'center' }));
+    const wBox = await row(page, 'Focus Block').boundingBox();
+    const wx = wBox.x + wBox.width / 2;
+    const wy = wBox.y + 10;
+    await touch('touchStart', wx, wy);
+    await page.waitForTimeout(550);
+    for (let i = 1; i <= 6; i++) await touch('touchMove', wx, wy + (i * hour * 90) / 60 / 6);
+    await page.locator('.drag-time').waitFor({ state: 'visible' });
+    assert.match(await page.locator('.drag-time span').textContent(), /11:30/);
+    await touch('touchEnd');
+    await page.locator('#undo:not([hidden])').waitFor();
+    assert.equal(await page.locator('.drag-time:visible').count(), 0, 'clock line hides after drop');
+    const [moved] = await events(app, 'Focus Block');
+    assert.deepEqual([moved.startMs, moved.endMs], [at(11, 30), at(12, 30)]);
+  },
+);

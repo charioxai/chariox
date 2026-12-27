@@ -1494,3 +1494,79 @@ test('row 1447: Month view selects a tapped day in place for the split agenda, d
     await context.close();
   }
 });
+
+test('row 1447: tapping an empty time in Day and Week creates at :00 or :30, and tapping the empty All-day strip creates an all-day event', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = '2030-01-02T09:00:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const context = await browser.newContext({
+    timezoneId: 'UTC',
+    locale: 'en-US',
+    viewport: { width: 390, height: 844 },
+  });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(3000);
+  await page.exposeFunction('invoke', (name, input) => app.tools[name](input));
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+  await page.locator('#grid.month').waitFor();
+
+  for (const mode of ['day', 'week']) {
+    await page.click(`[data-mode="${mode}"]`);
+    await page.locator(`#grid.${mode}`).waitFor();
+
+    // Tapping the upper half of 10:00 opens at 10:00-11:00; lower half opens at 10:30-11:30.
+    const slot10 = page.locator(`#grid.${mode} .slot[aria-label*="Jan 2"][aria-label*="10:00"]`);
+    await slot10.scrollIntoViewIfNeeded();
+    const box = await slot10.boundingBox();
+    await slot10.click({ position: { x: Math.max(4, box.width / 2), y: Math.round(box.height * 0.25) } });
+    await page.locator('#editor[open]').waitFor();
+    assert.equal(await page.inputValue('#start'), '2030-01-02T10:00', `${mode} upper half starts at :00`);
+    assert.equal(await page.inputValue('#end'), '2030-01-02T11:00');
+    await page.click('#cancel');
+    await page.locator('#editor').waitFor({ state: 'hidden' });
+
+    await slot10.click({ position: { x: Math.max(4, box.width / 2), y: Math.round(box.height * 0.75) } });
+    await page.locator('#editor[open]').waitFor();
+    assert.equal(await page.inputValue('#start'), '2030-01-02T10:30', `${mode} lower half starts at :30`);
+    assert.equal(await page.inputValue('#end'), '2030-01-02T11:30');
+    await page.click('#cancel');
+    await page.locator('#editor').waitFor({ state: 'hidden' });
+
+    // Even with zero all-day events, the All-day strip stays tappable and opens an All-day editor for that day.
+    const allDaySlot = page.locator(`#grid.${mode} .all-day-slot[aria-label*="Jan 2"]`);
+    await allDaySlot.waitFor({ state: 'visible' });
+    await allDaySlot.click();
+    await page.locator('#editor[open]').waitFor();
+    assert.equal(await page.isChecked('#allDay'), true, `${mode} All-day strip opens editor with All-day checked`);
+    assert.equal(await page.inputValue('#start'), '2030-01-02');
+    assert.equal(await page.inputValue('#end'), '2030-01-03');
+    await page.click('#cancel');
+    await page.locator('#editor').waitFor({ state: 'hidden' });
+  }
+});
