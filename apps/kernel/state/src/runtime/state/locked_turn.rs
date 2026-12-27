@@ -493,6 +493,7 @@ mod tests {
         let store = StoreRequest::List {
             query: None,
             category: None,
+            refresh: false,
         };
         assert!(!request_waits(&LocalDaemonRequest::Store(store)));
         let contacts =

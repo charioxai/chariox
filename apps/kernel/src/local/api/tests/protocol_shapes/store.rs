@@ -9,6 +9,7 @@ fn store_request_and_response_shapes_roundtrip_and_reject_uninstall() {
     let list_req = LocalDaemonRequest::Store(StoreRequest::List {
         query: Some("todo".into()),
         category: Some("Productivity".into()),
+        refresh: false,
     });
     let json = serde_json::to_value(&list_req).unwrap();
     assert_eq!(

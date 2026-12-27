@@ -3,10 +3,12 @@
 import { createContext, useEffect, useRef, useState } from "react"
 import type { ClientStorage, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { reportUiError } from "../ui-error.js"
-import { pollWhileVisible } from "../visible-poll.js"
+import { pollDone, pollWhileVisible } from "../visible-poll.js"
 import { askAgainWhenMissed } from "./ask-again-when-missed.js"
 
 const EMPTY_STORES: readonly OutlineKernel[] = []
+// Minimum backoff floor for retrying a failed availability check; successful reads return pollDone and stop immediately.
+const STORE_RETRY_FLOOR_MS = 5_000
 
 export const StoreAvailable = createContext(false)
 
@@ -45,8 +47,10 @@ function readRememberedStores(storage: ClientStorage | undefined, principal: str
 // The machine checks signatures, expiry and its own registry settings. Remember the last
 // authoritative result per machine so reloads keep the Store icon in place on frame 1 and
 // transient reconnects or RPC errors never shift Home icons mid-stay (Row 1567).
+// Ask when the page opens, when a machine connects or recovers from missed events, and
+// when its Store setting changes — never on a repeating clock (Row 2621).
 export function useReachableStores(
-  navigator: Pick<Navigator, "requestKernel" | "onMissedEvents">,
+  navigator: Pick<Navigator, "requestKernel" | "onMissedEvents"> & Partial<Pick<Navigator, "onStoreSettingChanged">>,
   machines: readonly OutlineKernel[],
   storage?: ClientStorage,
   principal?: string | null,
@@ -83,9 +87,9 @@ export function useReachableStores(
     const stops = connectedIds.map(id => askAgainWhenMissed(navigator, id, async () => {
       try {
         const { listStoreApps } = await import("@chariox/terminal-domain/app-store")
-        if (closed) return
+        if (closed) return pollDone
         const catalog = await listStoreApps(request => navigator.requestKernel(id, request))
-        if (closed) return
+        if (closed) return pollDone
         const reachable = Boolean(catalog.storeUrl && !catalog.notConfiguredMessage)
         setAvailable(previous => {
           if (previous.has(id) === reachable) return previous
@@ -100,14 +104,22 @@ export function useReachableStores(
             storage.write(storageKey(principal), { ...current, [id]: reachable })
           }
         }
+        return pollDone
       } catch (error) {
         // Transient timeout or busy machine does not prove the Store is unconfigured;
         // keep the last authoritative availability so Home icons never shift mid-stay.
         if (!closed) reportUiError("store.availability", error)
-        // The failure goes on, so that the unlock of the device's screen asks again at once and not only after the next minute.
+        // The failure goes on, so that backoff retries, reconnects or unlocks ask again.
         throw error
       }
-    }, run => pollWhileVisible(run, { intervalMs: 60_000 })))
+    }, run => {
+      let stopRetry = pollWhileVisible(run, { intervalMs: STORE_RETRY_FLOOR_MS })
+      const stopSetting = navigator.onStoreSettingChanged?.(id, () => {
+        stopRetry()
+        stopRetry = pollWhileVisible(run, { intervalMs: STORE_RETRY_FLOOR_MS })
+      }) ?? (() => {})
+      return () => { stopSetting(); stopRetry() }
+    }))
     return () => { closed = true; for (const stop of stops) stop() }
   }, [navigator, connected, known, storage, principal])
   const storesRef = useRef<readonly OutlineKernel[]>(EMPTY_STORES)

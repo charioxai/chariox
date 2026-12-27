@@ -166,6 +166,8 @@ export interface Navigator {
    * It follows the Navigator's own link, also after that link was replaced.
    */
   onMissedEvents(kernelId: KernelId, listener: (event: KernelEventRecord) => void): () => void
+  /** Called when a machine's effective Store setting changes (`relay_status_changed`), so availability re-checks without polling (Row 2621). */
+  onStoreSettingChanged?(kernelId: KernelId, listener: () => void): () => void
   /** A native Files subscription owns its watch set and closes this dedicated event link. */
   openFileWatchLink(kernelId: KernelId): KernelLink
   /** What this person's client remembers (the data layer); none when nothing is remembered. */
@@ -313,6 +315,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   /** Kernels that refused the machine list: they are not asked again. */
   const machinesRefused = new Set<KernelId>()
   const missedEventListeners = new Map<KernelId, Set<(event: KernelEventRecord) => void>>()
+  const storeSettingListeners = new Map<KernelId, Set<() => void>>()
   /** Every change of the kernels also records what the machine list says of each machine. */
   const updateKernels = (change: (state: KernelsState) => KernelsState, acceptInventoryTransitions = false) => kernels.update(state => applyRemoteProtocols(applyMachinePresence(applyMachineNames(change(state), machines.get(), acceptInventoryTransitions), machines.get(), now()), machineKernelProtocols(machines.get())))
   const retryDelay = (kernelId: KernelId) => automaticKernelRetryDelay(kernels.get().byId[kernelId])
@@ -830,17 +833,27 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
 
   // Only changes of the rows the lists show are heard: the Room list reads no relay, machine, terminal or account data.
   const lastRelayMachineName = new Map<KernelId, string>()
+  const lastRelayStoreSetting = new Map<KernelId, string | null>()
   const onEvent = (kernelId: KernelId, connection: KernelConnection, event: KernelEventRecord) => {
     connection.launch.hear(event)
     if (machinesFrom === kernelId) connection.machines.hear(event)
     if (event.event === "relay_status_changed") {
-      const status = (event as { readonly status?: { readonly machine_alias?: unknown; readonly os_machine_name?: unknown } }).status
+      const status = (event as { readonly status?: { readonly machine_alias?: unknown; readonly os_machine_name?: unknown; readonly store_setting?: unknown } }).status
       const name = [status?.machine_alias, status?.os_machine_name].find((value): value is string => typeof value === "string" && Boolean(value.trim()))?.trim()
       if (name) {
         const prior = lastRelayMachineName.get(kernelId)
         lastRelayMachineName.set(kernelId, name)
         const priors = prior && prior !== name ? [prior] : []
         updateKernels(state => applyObservedMachineName(state, kernelId, name, priors))
+      }
+      if (status && "store_setting" in status) {
+        const nextStore = typeof status.store_setting === "string" && status.store_setting.trim() ? status.store_setting.trim() : null
+        const hadPrior = lastRelayStoreSetting.has(kernelId)
+        const priorStore = lastRelayStoreSetting.get(kernelId) ?? null
+        lastRelayStoreSetting.set(kernelId, nextStore)
+        if (hadPrior && priorStore !== nextStore) {
+          for (const listener of [...storeSettingListeners.get(kernelId) ?? []]) listener()
+        }
       }
       return
     }
@@ -1073,7 +1086,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     for (const mine of stars.values()) { mine.cancelRead?.(); for (const done of mine.waiting.splice(0)) done({ changed: false, reason: "This account changed." }) }
     for (const timer of [directoryRetry, statusTimer]) timer?.()
     directoryRetry = null; statusTimer = null
-    retries.clear(); failures.clear(); notBefore.clear(); observedLinks.clear(); stars.clear(); created.clear(); lastRelayMachineName.clear()
+    retries.clear(); failures.clear(); notBefore.clear(); observedLinks.clear(); stars.clear(); created.clear(); lastRelayMachineName.clear(); lastRelayStoreSetting.clear()
     launchWanted.clear(); launchWorkspaces.clear(); launchScopes.clear()
     directoryPolls = 0
     machinesFrom = null
@@ -1300,6 +1313,12 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       const held = (event: KernelEventRecord) => listener(event)
       const listeners = missedEventListeners.get(kernelId) ?? new Set()
       missedEventListeners.set(kernelId, listeners.add(held))
+      return () => { listeners.delete(held) }
+    },
+    onStoreSettingChanged(kernelId, listener) {
+      const held = () => listener()
+      const listeners = storeSettingListeners.get(kernelId) ?? new Set()
+      storeSettingListeners.set(kernelId, listeners.add(held))
       return () => { listeners.delete(held) }
     },
     openFileWatchLink: kernelId => deps.openKernelLink(kernelId),

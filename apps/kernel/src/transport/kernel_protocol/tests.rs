@@ -813,6 +813,7 @@ fn room_list_snapshot(
             machine_alias: None,
             os_machine_name: None,
             machine_name_chosen: false,
+            store_setting: None,
         },
         remote_machines: Vec::new(),
         remote_kernels: Vec::new(),

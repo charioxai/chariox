@@ -1519,6 +1519,7 @@ mod tests {
             machine_alias: None,
             os_machine_name: None,
             machine_name_chosen: false,
+            store_setting: None,
         }
     }
 
@@ -2334,6 +2335,7 @@ mod tests {
             machine_alias: None,
             os_machine_name: None,
             machine_name_chosen: false,
+            store_setting: None,
         };
         let build = |revision, generated_at_ms| {
             build_room_list_snapshot_from_cached_shared(
@@ -2467,6 +2469,7 @@ mod tests {
                 machine_alias: None,
                 os_machine_name: None,
                 machine_name_chosen: false,
+                store_setting: None,
             },
             vec![RemoteMachineRecord {
                 directory: None,

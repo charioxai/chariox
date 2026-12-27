@@ -219,6 +219,7 @@ pub(crate) async fn projected_relay_status(
     let machine_alias = config.machine_name();
     let os_machine_name = config.os_machine_name();
     let machine_name_chosen = config.machine_name_chosen();
+    let store_setting = crate::runtime::store::effective_store_setting(&config);
     RelayStatus {
         local_daemon_protocol_version: crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
         runtime_process_identity: crate::runtime::kernel_process_identity::current(),
@@ -233,6 +234,7 @@ pub(crate) async fn projected_relay_status(
         machine_alias,
         os_machine_name,
         machine_name_chosen,
+        store_setting,
     }
 }
 

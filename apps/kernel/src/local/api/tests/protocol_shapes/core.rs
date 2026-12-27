@@ -79,6 +79,7 @@ fn local_daemon_protocol_room_list_git_credentials_shape_is_versioned() {
                 machine_alias: Some("Source machine".to_string()),
                 os_machine_name: None,
                 machine_name_chosen: false,
+                store_setting: None,
             },
             remote_machines: Vec::new(),
             remote_kernels: Vec::new(),

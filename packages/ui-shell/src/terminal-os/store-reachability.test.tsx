@@ -117,3 +117,61 @@ test("row 1881: restarting while locked refuses installed apps and Store, then u
   assert.deepEqual(visibleIds, ["inst-mail", "inst-calendar", "inst-camera", "inst-github", "inst-documents", "inst-todo", "inst-sheets"], "all 7 installed apps appear immediately after unlock")
   assert.ok(shell.doc.querySelector(tile), "Store appears immediately after unlock without waiting 60s")
 })
+
+test("row 2621: switching a machine's Store setting on or off via relay_status_changed updates the Store tile immediately and opening Store sends refresh: true", async t => {
+  let storeConfigured = true
+  const storeRequests: Array<{ readonly refresh?: boolean }> = []
+  const shell = await mount(t, {
+    beforeStart: ({ kernel }) => {
+      const send = kernel.send.bind(kernel)
+      kernel.send = async <T,>(request: Parameters<typeof send>[0]): Promise<T> => {
+        if ("Store" in request) {
+          const storeReq = (request as { readonly Store?: { readonly action?: string; readonly refresh?: boolean } }).Store
+          if (storeReq?.action === "list") storeRequests.push({ refresh: storeReq.refresh })
+          if (!storeConfigured) {
+            return { Store: { result: { kind: "not_configured", message: "No Store is set up on this machine." } } } as T
+          }
+          return { Store: { result: { kind: "listed", store_url: "https://store.example", apps: [] } } } as T
+        }
+        return send<T>(request)
+      }
+    },
+  })
+
+  await act(async () => shell.kernel.setStatus(ready))
+  await settle()
+  assert.ok(shell.doc.querySelector(tile), "Store tile shows when configured")
+  assert.equal(storeRequests.length, 1, "initial connect asks once")
+  assert.equal(Boolean(storeRequests[0]?.refresh), false, "availability check reuses kernel cache")
+
+  // Initial relay_status_changed establishes baseline store_setting without a duplicate check.
+  await act(async () => {
+    shell.kernel.emit({ event: "relay_status_changed", status: { store_setting: "https://store.example" } } as never)
+  })
+  await settle()
+  assert.equal(storeRequests.length, 1, "baseline relay_status_changed does not trigger a duplicate list read")
+
+  // Turning Store off pushes store_setting: null -> hides Store tile immediately.
+  storeConfigured = false
+  await act(async () => {
+    shell.kernel.emit({ event: "relay_status_changed", status: { store_setting: null } } as never)
+  })
+  await settle()
+  assert.equal(storeRequests.length, 2, "turning Store off triggers immediate re-check")
+  assert.ok(!shell.doc.querySelector(tile), "Store tile disappears immediately when Store is turned off")
+
+  // Turning Store back on pushes store_setting: url -> shows Store tile immediately.
+  storeConfigured = true
+  await act(async () => {
+    shell.kernel.emit({ event: "relay_status_changed", status: { store_setting: "https://store.example" } } as never)
+  })
+  await settle()
+  assert.equal(storeRequests.length, 3, "turning Store back on triggers immediate re-check")
+  assert.ok(shell.doc.querySelector(tile), "Store tile reappears immediately when Store is turned back on")
+
+  // Opening the Store window sends refresh: true to revalidate with Cloud.
+  await shell.click(tile)
+  await settle()
+  assert.ok(shell.doc.querySelector("[data-store-window]"), "Store window opens")
+  assert.equal(storeRequests.at(-1)?.refresh, true, "opening Store requests a fresh catalog revalidation")
+})

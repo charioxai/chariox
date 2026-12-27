@@ -193,6 +193,11 @@ pub struct RelayStatus {
     /// The owner chose `machine_alias`; false: it is the OS's name.
     #[serde(default)]
     pub machine_name_chosen: bool,
+    /// Effective Store setting on this machine (configured URL and publisher pin, or `None`
+    /// when no Store is configured). Changes push `RelayStatusChanged` immediately so open pages
+    /// re-check Store availability without polling on a clock (row 2621).
+    #[serde(default)]
+    pub store_setting: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

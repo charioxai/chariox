@@ -47,7 +47,7 @@ use progress::StoreInstallRun;
 
 const STORE_CATALOG_SCHEMA: &str = "chariox.store.catalog.v1";
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
-const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const STORE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Package downloads: connect and first byte within the Store's 15 s, then the body runs as long as it
 /// keeps moving. A gap of `stall` with no bytes ends it, and one overall deadline (the first-byte limit
@@ -626,6 +626,25 @@ fn linked_cloud_store(config: &DaemonConfig) -> Result<Option<LinkedCloudStore>,
     }))
 }
 
+/// Stable fingerprint of the machine's effective Store setting (URL + custom publisher pin, or
+/// `None` when no Store is configured). Emitted on `RelayStatus` so open pages re-check Store
+/// availability immediately when the setting turns on, turns off, or changes (row 2621).
+pub fn effective_store_setting(config: &DaemonConfig) -> Option<String> {
+    let store_config = &config.user_config.store;
+    let url = if let Ok(Some(LinkedCloudStore { registry, .. })) = linked_cloud_store(config) {
+        registry.url
+    } else if let Ok(Some(registry)) = resolve_store(store_config) {
+        registry.url
+    } else {
+        return None;
+    };
+    let pin = store_config
+        .configured_publisher_pin()
+        .map(|pin| format!("|{}|{}", pin.publisher_id, pin.key_id))
+        .unwrap_or_default();
+    Some(format!("{url}{pin}"))
+}
+
 /// Auto-enrolls a trusted Chariox/Store publisher pin for `owner` ONLY when not yet enrolled.
 /// If the owner explicitly revoked the publisher, returns `Err(Revoked)` and never re-enrolls.
 pub fn ensure_trusted_publisher_enrolled(
@@ -857,6 +876,7 @@ fn classify_store_http_response(
 
 async fn fetch_verified_catalog(
     registry: StoreRegistry,
+    refresh: bool,
 ) -> Result<(String, SignedCatalogV1, TrustedPublisher), DaemonError> {
     let StoreRegistry {
         url: store_url,
@@ -868,13 +888,15 @@ async fn fetch_verified_catalog(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    if let Some(ref entry) = cached {
-        if entry.store_url == store_url
-            && entry.fetched_at.elapsed() < CATALOG_CACHE_TTL
-            && entry.catalog.expires_at_ms > now_ms
-            && cached_key_is_trusted(entry, &trusted)
-        {
-            return Ok((store_url, entry.catalog.clone(), entry.verified_key.clone()));
+    if !refresh {
+        if let Some(ref entry) = cached {
+            if entry.store_url == store_url
+                && entry.fetched_at.elapsed() < CATALOG_CACHE_TTL
+                && entry.catalog.expires_at_ms > now_ms
+                && cached_key_is_trusted(entry, &trusted)
+            {
+                return Ok((store_url, entry.catalog.clone(), entry.verified_key.clone()));
+            }
         }
     }
 
@@ -1263,9 +1285,10 @@ pub async fn execute(
         });
     }
     let store_config = &config.user_config.store;
+    let refresh = matches!(request, StoreRequest::List { refresh: true, .. });
     let mut linked_catalog = None;
     if let Some(LinkedCloudStore { registry, assumed }) = linked_cloud_store(config)? {
-        linked_catalog = match fetch_verified_catalog(registry).await {
+        linked_catalog = match fetch_verified_catalog(registry, refresh).await {
             // This Cloud has no Store of its own.
             Err(DaemonError::LocalTransport { message, .. })
                 if assumed && message == CATALOG_NOT_FOUND_MESSAGE =>
@@ -1285,14 +1308,18 @@ pub async fn execute(
                     },
                 });
             };
-            fetch_verified_catalog(registry).await?
+            fetch_verified_catalog(registry, refresh).await?
         }
     };
     let installed = load_installed_map(runtime, &owner).await?;
 
     match request {
         StoreRequest::Progress => unreachable!("answered before the catalog is read"),
-        StoreRequest::List { query, category } => {
+        StoreRequest::List {
+            query,
+            category,
+            refresh: _,
+        } => {
             let query_lc = query
                 .as_deref()
                 .map(str::trim)
@@ -1751,6 +1778,7 @@ pub async fn dispatch_store_tool(
             let req = LocalDaemonRequest::Store(StoreRequest::List {
                 query: args.query,
                 category: args.category,
+                refresh: false,
             });
             let mut cmd =
                 KernelCommand::from_local_request("mcp-store-list", Some(session_id), None, &req);
@@ -2613,6 +2641,7 @@ pub mod tests {
         let req = LocalDaemonRequest::Store(StoreRequest::List {
             query: None,
             category: None,
+            refresh: false,
         });
         let mut cmd = KernelCommand::from_local_request("store-unconfigured", None, None, &req);
         cmd.caller.user_id = Some("alice".into());
@@ -2759,7 +2788,7 @@ pub mod tests {
 
         // 1. With custom pin configured, catalog verifies and populates ETag cache.
         let (_, catalog, verified_key) =
-            fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap())
+            fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap(), false)
                 .await
                 .expect("catalog should verify while custom pin is configured");
         assert_eq!(catalog.publisher.id, "com.custom.revoked");
@@ -2768,7 +2797,7 @@ pub mod tests {
         // 2. Unsetting the first pin field immediately revokes trust and must not reuse
         //    the cached ETag / 304 Not Modified response.
         store_cfg.publisher_id = None;
-        let err = fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap())
+        let err = fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap(), false)
             .await
             .expect_err("revoking first custom pin field must reject cached catalog");
         assert!(
@@ -2855,9 +2884,10 @@ pub mod tests {
                     key_id: None,
                     public_key_base64: None,
                 };
-                let err = fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap())
-                    .await
-                    .expect_err("sign-in gated Store must fail");
+                let err =
+                    fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap(), false)
+                        .await
+                        .expect_err("sign-in gated Store must fail");
                 let _ = server_thread.join();
                 assert!(
                     matches!(
@@ -3037,6 +3067,7 @@ pub mod tests {
         let req = LocalDaemonRequest::Store(StoreRequest::List {
             query: None,
             category: None,
+            refresh: false,
         });
         let mut cmd = KernelCommand::from_local_request("store-cloud-linked", None, None, &req);
         cmd.caller.user_id = Some("alice".into());
@@ -3247,6 +3278,7 @@ pub mod tests {
         let req = LocalDaemonRequest::Store(StoreRequest::List {
             query: None,
             category: None,
+            refresh: false,
         });
         let mut cmd = KernelCommand::from_local_request("store-advertised", None, None, &req);
         cmd.caller.user_id = Some("alice".into());
@@ -3347,6 +3379,7 @@ pub mod tests {
         let req = LocalDaemonRequest::Store(StoreRequest::List {
             query: None,
             category: None,
+            refresh: false,
         });
         let mut cmd = KernelCommand::from_local_request("store-cloud-404", None, None, &req);
         cmd.caller.user_id = Some("alice".into());
@@ -3425,6 +3458,226 @@ pub mod tests {
         linked.cloud_store_url = Some(UserStoreConfig::public_url().unwrap());
         assert!(linked_cloud_store(&linked).unwrap().is_none());
 
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+    }
+
+    #[test]
+    fn row_2621_effective_store_setting_tracks_changes() {
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+
+        let mut config = DaemonConfig::for_tests();
+        assert_eq!(effective_store_setting(&config), None);
+
+        config.user_config.store.url = Some("https://store-a.example.test/".into());
+        assert_eq!(
+            effective_store_setting(&config).as_deref(),
+            Some("https://store-a.example.test")
+        );
+
+        config.user_config.store.url = None;
+        assert_eq!(effective_store_setting(&config), None);
+
+        config.relay_url = Some("wss://cloud-relay.example.test".into());
+        config.relay_token = Some("synthetic-cloud-token".into());
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://cloud-relay.example.test".into(),
+            ..Default::default()
+        });
+        config.cloud_store_url = Some("https://cloud.example.test/store".into());
+        assert_eq!(
+            effective_store_setting(&config).as_deref(),
+            Some("https://cloud.example.test/store")
+        );
+
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+    }
+
+    #[tokio::test]
+    async fn row_2621_catalog_stays_cached_longer_and_refreshes_on_explicit_open() {
+        use base64::Engine;
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        // SAFETY: serialized by crate::env_lock::lock() across tests.
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[73u8; 32]);
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let now_ms = crate::session::unix_epoch_ms();
+        let catalog_json = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms,
+            "expires_at_ms": now_ms + 3_600_000,
+            "publisher": { "id": "com.chariox.test", "name": "Test", "key_id": "row2621-key" },
+            "apps": [{
+                "app_id": "com.chariox.sample",
+                "display_name": "Sample",
+                "summary": "Sample app",
+                "description": "Sample app",
+                "category": "Productivity",
+                "version": "1.0.0",
+                "publisher": { "id": "com.chariox.test", "name": "Test", "key_id": "row2621-key" },
+                "min_kernel_protocol": 1000,
+                "required_features": [],
+                "runtime_engine": "node",
+                "package_url": "/v1/packages/com.chariox.sample/1.0.0/sample.chariox-app",
+                "package_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "package_bytes": 128
+            }]
+        })
+        .to_string();
+        let sig_body = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(catalog_json.as_bytes()).to_bytes());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let catalog_hits = Arc::new(AtomicUsize::new(0));
+        let conditional_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = catalog_hits.clone();
+        let cond_srv = conditional_hits.clone();
+        let cat_body = catalog_json.clone();
+        let sig_body_srv = sig_body.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    break;
+                }
+                let mut has_etag = false;
+                let mut header = String::new();
+                while reader.read_line(&mut header).is_ok() {
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if header
+                        .to_ascii_lowercase()
+                        .starts_with("if-none-match: \"etag-row2621\"")
+                    {
+                        has_etag = true;
+                    }
+                    header.clear();
+                }
+                if req_line.starts_with("GET /v1/catalog.json ") {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if has_etag {
+                        cond_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 304 Not Modified\r\nETag: \"etag-row2621\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"etag-row2621\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            cat_body.len(),
+                            cat_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                } else if req_line.starts_with("GET /v1/catalog.sig ") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sig_body_srv.len(),
+                        sig_body_srv
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: Some(format!("http://{addr}")),
+            publisher_id: Some("com.chariox.test".into()),
+            key_id: Some("row2621-key".into()),
+            public_key_base64: Some(pub_b64),
+        };
+        let runtime = build_store_test_runtime(&config);
+        let bg_req = LocalDaemonRequest::Store(StoreRequest::List {
+            query: None,
+            category: None,
+            refresh: false,
+        });
+        let mut bg_cmd = KernelCommand::from_local_request("store-2621-bg", None, None, &bg_req);
+        bg_cmd.caller.user_id = Some("alice".into());
+        let bg_inner = match &bg_req {
+            LocalDaemonRequest::Store(inner) => inner,
+            _ => unreachable!(),
+        };
+
+        // 1. First read fetches catalog once.
+        execute(&config, &runtime, &bg_cmd, bg_inner).await.unwrap();
+        assert_eq!(catalog_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Age cached entry past old 30s TTL (well inside 60m TTL):
+        //    background read reuses cache with ZERO Cloud hits.
+        assert!(CATALOG_CACHE_TTL >= Duration::from_secs(60 * 60));
+        if let Some(ref mut entry) = *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            entry.fetched_at = entry
+                .fetched_at
+                .checked_sub(Duration::from_secs(10 * 60))
+                .or_else(|| entry.fetched_at.checked_sub(Duration::from_secs(45)))
+                .unwrap_or(entry.fetched_at);
+        }
+        execute(&config, &runtime, &bg_cmd, bg_inner).await.unwrap();
+        assert_eq!(
+            catalog_hits.load(Ordering::SeqCst),
+            1,
+            "unchanged catalog stays cached across 10+ minutes without hitting Cloud"
+        );
+
+        // 3. Explicit Store open (`refresh: true`) revalidates with If-None-Match (304).
+        let open_req = LocalDaemonRequest::Store(StoreRequest::List {
+            query: None,
+            category: None,
+            refresh: true,
+        });
+        let mut open_cmd =
+            KernelCommand::from_local_request("store-2621-open", None, None, &open_req);
+        open_cmd.caller.user_id = Some("alice".into());
+        let open_inner = match &open_req {
+            LocalDaemonRequest::Store(inner) => inner,
+            _ => unreachable!(),
+        };
+        execute(&config, &runtime, &open_cmd, open_inner)
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog_hits.load(Ordering::SeqCst),
+            2,
+            "opening Store revalidates against Cloud"
+        );
+        assert_eq!(
+            conditional_hits.load(Ordering::SeqCst),
+            1,
+            "revalidation uses conditional If-None-Match ETag"
+        );
+
+        drop(std::net::TcpStream::connect(addr));
+        let _ = server.join();
         match previous {
             Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
             None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },

@@ -183,7 +183,7 @@ export function useAppStore(
       setReadErrorByScope(prev => (prev?.scope.startsWith(`${targetKernelId}\u0000`) ? null : prev))
     }
     try {
-      const listing = await listStoreApps(req => navigator.requestKernel(targetKernelId, req))
+      const listing = await listStoreApps(req => navigator.requestKernel(targetKernelId, req), { refresh: true })
       // Fence cache writes per kernel key so an older slow read can never overwrite a fresher read.
       if (catalogSeqByKernel.current.get(targetKernelId) !== seq) return
       if (dataStore) {
