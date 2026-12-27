@@ -196,7 +196,7 @@ const PAUSE_VIDEO_EXPRESSION = `(() => {
     }
   };
   visit(document);
-  return { paused, pausedAudible, audioPlaying, liveStreamPlaying };
+  return { paused, pausedAudible, audioPlaying, liveStreamPlaying, remembered: remembered.length };
 })()`;
 // Row 2532: when an agent opens or navigates a foreground page for the person (`_bring_to_front`),
 // count that as the person's press for this one document only and take back autoplay mute.
@@ -2991,10 +2991,10 @@ export class KernelBrowserHost {
     if (typeof raw === 'object' && raw !== null) {
       const pausedCount = Number(raw.paused ?? 0);
       const pausedAudibleCount = raw.pausedAudible !== undefined ? Number(raw.pausedAudible) : pausedCount;
-      return { pausedCount, pausedAudibleCount, audioPlaying: Number(raw.audioPlaying ?? 0), liveStreamPlaying: Number(raw.liveStreamPlaying ?? 0) };
+      return { pausedCount, pausedAudibleCount, audioPlaying: Number(raw.audioPlaying ?? 0), liveStreamPlaying: Number(raw.liveStreamPlaying ?? 0), rememberedCount: Number(raw.remembered ?? 0) };
     }
     const pausedCount = Number(raw ?? 0);
-    return { pausedCount, pausedAudibleCount: pausedCount, audioPlaying: 0, liveStreamPlaying: 0 };
+    return { pausedCount, pausedAudibleCount: pausedCount, audioPlaying: 0, liveStreamPlaying: 0, rememberedCount: 0 };
   }
   async pauseMediaSession(targetId, connection, sid) {
     const timedOutSentinel = Symbol('pause_media_timeout');
@@ -3013,11 +3013,11 @@ export class KernelBrowserHost {
     const childSessions = this.browser?.frameSessions?.sessionsForTarget?.(targetId, connection) ?? [];
     const sessions = [sessionId, ...childSessions.filter(sid => sid && sid !== sessionId)];
     const settled = await Promise.allSettled(sessions.map(sid => this.pauseMediaSession(targetId, connection, sid)));
-    let pausedCount = 0, pausedAudibleCount = 0, audioPlaying = 0, liveStreamPlaying = 0, succeeded = 0, timedOut = false;
+    let pausedCount = 0, pausedAudibleCount = 0, audioPlaying = 0, liveStreamPlaying = 0, rememberedCount = 0, succeeded = 0, timedOut = false;
+    const tab = [...this.tabs.values()].find(entry => entry.target_id === targetId);
     for (const [index, outcome] of settled.entries()) {
       if (outcome.status === 'fulfilled') {
-        if (outcome.value.pausedCount > 0) {
-          const tab = [...this.tabs.values()].find(tab => tab.target_id === targetId);
+        if (outcome.value.pausedCount > 0 || outcome.value.rememberedCount > 0) {
           this.rememberPausedMedia(tab, connection, sessions[index]);
         }
         succeeded++;
@@ -3025,12 +3025,14 @@ export class KernelBrowserHost {
         pausedAudibleCount += outcome.value.pausedAudibleCount;
         audioPlaying += outcome.value.audioPlaying;
         liveStreamPlaying += outcome.value.liveStreamPlaying;
+        rememberedCount += outcome.value.rememberedCount;
       } else if (outcome.reason?.code === 'browser_cdp_timeout') {
         timedOut = true;
+        this.rememberPausedMedia(tab, connection, sessions[index]);
       }
     }
     const allTimedOut = succeeded === 0 && timedOut;
-    return { pausedCount, pausedAudibleCount, audioPlaying, liveStreamPlaying, timedOut: allTimedOut };
+    return { pausedCount, pausedAudibleCount, audioPlaying, liveStreamPlaying, rememberedCount, timedOut: allTimedOut };
   }
   releaseParkedDisplayRenders(tabId) {
     if (!tabId) return Promise.resolve();

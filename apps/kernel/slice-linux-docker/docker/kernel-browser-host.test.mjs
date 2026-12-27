@@ -10443,3 +10443,301 @@ test("Row 2407: reconcile announces personSelection before activating the restor
   const actIdx = order.findIndex(([kind, target]) => kind === "activate" && target === secondTarget);
   assert.ok(psIdx >= 0 && actIdx > psIdx, `personSelection must precede Target.activateTarget for restored active tab: ${JSON.stringify(order)}`);
 }));
+
+const makeVideoPage = async (videos) => {
+  const vm = await import("node:vm");
+  const nodes = videos.map((init) => ({
+    paused: Boolean(init.paused),
+    ended: false,
+    muted: init.muted ?? true,
+    volume: init.volume ?? 1,
+    isConnected: init.isConnected ?? true,
+    srcObject: null,
+    playCalls: 0,
+    pauseCalls: 0,
+    pause() { this.pauseCalls++; this.paused = true; },
+    play() { this.playCalls++; this.paused = false; return Promise.resolve(); },
+  }));
+  const doc = {
+    querySelectorAll(sel) {
+      if (sel === "video") return nodes;
+      return [];
+    },
+  };
+  const ctx = vm.createContext({ document: doc, setTimeout });
+  ctx.globalThis = ctx;
+  return {
+    videos: nodes,
+    evalExpr(expression) { return vm.runInContext(expression, ctx); },
+  };
+};
+
+test("pauseMedia timeout: pause runs in page but replies after 600 ms still resumes on viewer return", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/timeout" });
+  const tabId = opened.tab_id;
+  const tab = host.tabs.get(tabId);
+  const targetId = tab.target_id;
+  host.activeTarget = targetId;
+  const page = await makeVideoPage([{ paused: false }]);
+  let resumeEvals = 0;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      const value = page.evalExpr(params.expression);
+      await new Promise(resolve => setTimeout(resolve, 680));
+      return { result: { value } };
+    }
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("delete globalThis[key]")) {
+      resumeEvals++;
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const stream = { id: "m-timeout", tab_id: tabId, hiddenAt: 1, left: true };
+  host.mirror.streams.set(stream.id, stream);
+  host.tabUnwatchedAt.set(tabId, Date.now() - 1_000);
+  await host.pauseUnwatchedMedia();
+
+  assert.equal(page.videos[0].paused, true, "page paused the playing video before CDP timed out");
+  assert.equal(host.pausedMedia.has(targetId), true, "host still remembers session after browser_cdp_timeout");
+
+  stream.hiddenAt = undefined;
+  stream.left = false;
+  await host.wakeForViewer(targetId);
+  assert.equal(resumeEvals, 1, "returning viewer runs RESUME_VIDEO_EXPRESSION");
+  assert.equal(page.videos[0].paused, false, "timed-out paused video resumes on viewer return");
+  assert.equal(page.videos[0].playCalls, 1);
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20 }));
+
+test("pauseMedia retry: second try finds videos already paused and remembers them via rememberedCount", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/retry" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+  const page = await makeVideoPage([{ paused: false }]);
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && (params.expression.includes("querySelectorAll('video')") || params.expression.includes("delete globalThis[key]"))) {
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // First pause pauses the video in page; simulate pausedMedia having been missed (cleared) before retry.
+  const first = await host.pauseMedia(targetId, connection, `session-${targetId}`);
+  assert.equal(first.pausedCount, 1);
+  assert.equal(page.videos[0].paused, true);
+  host.pausedMedia.clear();
+
+  // Second try sees paused === 0 because video is already paused, but remembered === 1.
+  const second = await host.pauseMedia(targetId, connection, `session-${targetId}`);
+  assert.equal(second.pausedCount, 0);
+  assert.equal(second.rememberedCount, 1, "second try reports remembered videos already paused by host");
+  assert.equal(host.pausedMedia.has(targetId), true, "second try still remembers session for viewer return");
+
+  await host.wakeForViewer(targetId);
+  assert.equal(page.videos[0].paused, false, "viewer return resumes video remembered on second try");
+  assert.equal(page.videos[0].playCalls, 1);
+}));
+
+test("pauseMedia in-flight return: viewer back while pause is under way resumes on both slow reply and timeout", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/inflight" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+  const page = await makeVideoPage([{ paused: false }]);
+  let mode = "slow";
+  let releaseSlow;
+  let resumeEvals = 0;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      const value = page.evalExpr(params.expression);
+      if (mode === "slow") {
+        await new Promise(resolve => { releaseSlow = resolve; });
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 680));
+      }
+      return { result: { value } };
+    }
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("delete globalThis[key]")) {
+      resumeEvals++;
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // Sub-case A: viewer comes back while a slow (non-timing-out) pauseMedia is in flight.
+  const stream = { id: "m-inflight", tab_id: tabId, hiddenAt: 1, left: true };
+  host.mirror.streams.set(stream.id, stream);
+  const inFlightSlow = host.pauseMedia(targetId, connection, `session-${targetId}`);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(page.videos[0].paused, true);
+  stream.hiddenAt = undefined;
+  stream.left = false;
+  releaseSlow();
+  await inFlightSlow;
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(page.videos[0].paused, false, "slow in-flight pause immediately resumes when viewer already returned");
+  assert.equal(resumeEvals, 1);
+
+  // Sub-case B: viewer comes back while a >600 ms timing-out pauseMedia is in flight.
+  mode = "timeout";
+  stream.hiddenAt = 1;
+  stream.left = true;
+  const inFlightTimeout = host.pauseMedia(targetId, connection, `session-${targetId}`);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(page.videos[0].paused, true);
+  stream.hiddenAt = undefined;
+  stream.left = false;
+  await inFlightTimeout;
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(page.videos[0].paused, false, "timed-out in-flight pause immediately resumes when viewer already returned");
+  assert.equal(resumeEvals, 2);
+}));
+
+test("pauseMedia timeout: a video paused by the person is never started on viewer return", () => using(async ({ host, connection }) => {
+  const mixed = await host.request({ op: "open", url: "https://video.example/mixed" });
+  const onlyUser = await host.request({ op: "open", url: "https://video.example/user-paused" });
+  const mixedTarget = host.tabs.get(mixed.tab_id).target_id;
+  const onlyUserTarget = host.tabs.get(onlyUser.tab_id).target_id;
+  const pages = new Map([
+    [`session-${mixedTarget}`, await makeVideoPage([{ paused: false }, { paused: true }])],
+    [`session-${onlyUserTarget}`, await makeVideoPage([{ paused: true }])],
+  ]);
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    const page = pages.get(sessionId);
+    if (page && method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      const value = page.evalExpr(params.expression);
+      await new Promise(resolve => setTimeout(resolve, 680));
+      return { result: { value } };
+    }
+    if (page && method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("delete globalThis[key]")) {
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  await host.pauseMedia(mixedTarget, connection, `session-${mixedTarget}`);
+  await host.pauseMedia(onlyUserTarget, connection, `session-${onlyUserTarget}`);
+  await host.wakeForViewer(mixedTarget);
+  await host.wakeForViewer(onlyUserTarget);
+
+  const mixedPage = pages.get(`session-${mixedTarget}`);
+  assert.equal(mixedPage.videos[0].paused, false, "host-paused video resumes after timeout");
+  assert.equal(mixedPage.videos[0].playCalls, 1);
+  assert.equal(mixedPage.videos[1].paused, true, "person-paused sibling video is never started");
+  assert.equal(mixedPage.videos[1].playCalls, 0);
+
+  const userPage = pages.get(`session-${onlyUserTarget}`);
+  assert.equal(userPage.videos[0].paused, true, "tab with only person-paused video stays paused after timeout");
+  assert.equal(userPage.videos[0].playCalls, 0);
+}));
+
+test("pauseMedia navigation: page navigated while paused or while pause is in flight never starts anything old", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/page-a" });
+  const tabId = opened.tab_id;
+  const tab = host.tabs.get(tabId);
+  const targetId = tab.target_id;
+  const pageA = await makeVideoPage([{ paused: false }]);
+  const pageB = await makeVideoPage([{ paused: true }]);
+  let activePage = pageA;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      const value = activePage.evalExpr(params.expression);
+      await new Promise(resolve => setTimeout(resolve, 680));
+      return { result: { value } };
+    }
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("delete globalThis[key]")) {
+      return { result: { value: activePage.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // Cross-document navigation: new page has its own globalThis with a paused video; nothing is started.
+  await host.pauseMedia(targetId, connection, `session-${targetId}`);
+  assert.equal(pageA.videos[0].paused, true);
+  activePage = pageB;
+  await host.wakeForViewer(targetId);
+  assert.equal(pageB.videos[0].paused, true, "new page's paused video is never started");
+  assert.equal(pageB.videos[0].playCalls, 0);
+  assert.equal(pageA.videos[0].playCalls, 0, "old page's video is never started");
+
+  // Same-document SPA navigation: old video detached (isConnected=false) is never started.
+  activePage = pageA;
+  pageA.videos[0].paused = false;
+  await host.pauseMedia(targetId, connection, `session-${targetId}`);
+  pageA.videos[0].isConnected = false;
+  await host.wakeForViewer(targetId);
+  assert.equal(pageA.videos[0].paused, true, "detached old video is never started");
+  assert.equal(pageA.videos[0].playCalls, 0);
+}));
+
+test("pauseMedia stale document_id: stored id catching up while covered or mid-pause still resumes and drains the page list (GD1-GD4)", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/stale-doc" });
+  const tabId = opened.tab_id;
+  const tab = host.tabs.get(tabId);
+  const targetId = tab.target_id;
+  const page = await makeVideoPage([{ paused: false }]);
+  let delayMs = 0;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      const value = page.evalExpr(params.expression);
+      if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+      return { result: { value } };
+    }
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("delete globalThis[key]")) {
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // GD1: pause answers in time (0 ms), state read corrects stale tab.document_id while covered, uncover resumes.
+  tab.document_id = "stale-doc-1";
+  delayMs = 0;
+  await host.pauseMedia(targetId, connection, `session-${targetId}`);
+  tab.document_id = "real-doc-1";
+  await host.wakeForViewer(targetId);
+  assert.equal(page.videos[0].paused, false, "GD1: resumes when stale document_id catches up while covered (0 ms)");
+  assert.equal(page.videos[0].playCalls, 1);
+
+  // GD2: pause answers after 680 ms timeout, state read corrects stale tab.document_id while covered, uncover resumes.
+  tab.document_id = "stale-doc-2";
+  delayMs = 680;
+  await host.pauseMedia(targetId, connection, `session-${targetId}`);
+  tab.document_id = "real-doc-2";
+  await host.wakeForViewer(targetId);
+  assert.equal(page.videos[0].paused, false, "GD2: resumes when stale document_id catches up while covered (680 ms timeout)");
+  assert.equal(page.videos[0].playCalls, 2);
+
+  // GD3: tab.document_id is corrected while pauseMedia is still under way -> uncover still resumes.
+  tab.document_id = "stale-doc-3";
+  delayMs = 80;
+  const inFlight = host.pauseMedia(targetId, connection, `session-${targetId}`);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  tab.document_id = "real-doc-3";
+  await inFlight;
+  await host.wakeForViewer(targetId);
+  assert.equal(page.videos[0].paused, false, "GD3: resumes when stale document_id catches up mid-pause");
+  assert.equal(page.videos[0].playCalls, 3);
+
+  // GD4: after GD1-GD3 drained the page's remembered list, person pauses the video themselves; cover + uncover must NOT restart it.
+  page.videos[0].paused = true;
+  delayMs = 0;
+  const second = await host.pauseMedia(targetId, connection, `session-${targetId}`);
+  assert.equal(second.pausedCount, 0);
+  assert.equal(second.rememberedCount, 0, "GD4: page list stayed drained after prior wake");
+  await host.wakeForViewer(targetId);
+  assert.equal(page.videos[0].paused, true, "GD4: person-paused video is never restarted");
+  assert.equal(page.videos[0].playCalls, 3);
+}));
