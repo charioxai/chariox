@@ -190,9 +190,10 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
       const sanitized = files.map(file => {
         const name = sanitizeExternalFileName(file.name)
         if (!name) throw new Error("One of the selected files has an invalid name.")
-        if (file.size > MAX_APP_FILE_BYTES) throw new Error(`${name} is larger than ${MAX_APP_FILE_BYTES / 1024} KB. Choose smaller files.`)
         return { file, name }
       })
+      const large = sanitized.find(({ file }) => file.size > MAX_APP_FILE_BYTES)
+      if (large) throw new Error(`${large.name} is larger than ${MAX_APP_FILE_BYTES / 1024} KB. Choose smaller files.`)
       const total = files.reduce((sum, file) => sum + file.size, 0)
       if (total > MAX_APP_TOTAL_BYTES) throw new Error(`These files are ${Math.ceil(total / 1024)} KB together. Choose files that add up to at most ${MAX_APP_TOTAL_BYTES / 1024} KB.`)
       const read = await readPromptFiles(files)
