@@ -60,4 +60,10 @@ export const machinesStyles = inventoryTableStyles + machinesDialogStyles + `
 .terminal-os .machines-status-failed { color:var(--danger); }
 .terminal-os .pane-machine-creation { display:grid; gap:var(--density-gap); padding:var(--density-pad-block) var(--density-pad-block); max-width:calc(var(--px) * 520); }
 .terminal-os .pane-machine-creation-actions { display:flex; justify-content:flex-start; gap:var(--density-gap); }
+@media (max-width: 700px) {
+  .terminal-os .health-confirmation > div,
+  .terminal-os .pane-machine-creation-actions { flex-wrap:wrap; }
+  .terminal-os .health-confirmation :is(button, button.button-inverted.button-inverted, button.workflow-settings-button),
+  .terminal-os .pane-machine-creation-actions :is(button, button.button-secondary.button-secondary, button.button-inverted.button-inverted, button.button-danger.button-danger) { height:auto; min-height:var(--touch-target); box-sizing:border-box; }
+}
 `
