@@ -655,7 +655,7 @@ async fn a_search_does_not_ask_a_failing_cloud_with_every_look() {
     metadata_discovery_config(&config).await.unwrap();
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(6)).await;
-    let mut grants = crate::runtime::cloud_api_client::SearchGrants::new();
+    let mut grants = crate::runtime::cloud_api_client::SearchGrants::default();
     for _ in 0..19 {
         assert!(grants.renew(&config, "two").await.is_some());
         tokio::time::advance(Duration::from_millis(1_250)).await;

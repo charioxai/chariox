@@ -148,7 +148,7 @@ pub async fn lists_online(
 ) -> Result<bool, DaemonError> {
     Ok(read_directory(profile, DirectoryUse::Find(wanted))
         .await?
-        .map_or(true, |directory| directory.holds(wanted)))
+        .is_none_or(|directory| directory.holds(wanted)))
 }
 
 /// The peer sweep already gates these reads once per minute. A routing snapshot

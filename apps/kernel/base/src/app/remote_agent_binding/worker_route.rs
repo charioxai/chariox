@@ -127,7 +127,7 @@ impl RemoteWorkerRoute {
                 Err(_) => {}
             }
         }
-        let mut grants = crate::runtime::cloud_api_client::SearchGrants::new();
+        let mut grants = crate::runtime::cloud_api_client::SearchGrants::default();
         let mut renewed = None;
         let mut last_error = None;
         for attempt in 0..REMOTE_KERNEL_REF_DISCOVERY_ATTEMPTS {

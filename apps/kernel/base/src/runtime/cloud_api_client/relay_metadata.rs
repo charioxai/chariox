@@ -51,11 +51,13 @@ pub struct SearchGrants {
     left: Duration,
 }
 
-impl SearchGrants {
-    pub fn new() -> Self {
+impl Default for SearchGrants {
+    fn default() -> Self {
         Self::within(Duration::from_secs(10))
     }
+}
 
+impl SearchGrants {
     pub fn within(left: Duration) -> Self {
         Self { left }
     }
