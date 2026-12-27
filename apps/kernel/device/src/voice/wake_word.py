@@ -4,8 +4,9 @@
 writes, logs and sends nothing. The kernel owns the microphone: it closes the pipe when a call begins, and this
 program ends with it.
 Input: 16 kHz mono signed 16-bit samples, without a header.
-Output: "RDY0" once the model is loaded. For every wake word "HRD0", a little-endian u32 with a length in bytes (at
-most 64,000), and that much of the sound that ended with the words."""
+Output: "RDY0" once the model is loaded. For every wake word "HRD0", a little-endian u64 stream byte offset where the
+wake phrase ended (adjusted for Zipformer right-context lookahead), a little-endian u32 length in bytes (at most
+64,000), and that much of the sound that ended with the words."""
 import os
 import resource
 import signal
@@ -15,9 +16,19 @@ import sys
 RATE = 16000
 KEEP = 2 * RATE * 2  # two seconds of 16-bit samples (64,000 bytes)
 STEP = RATE // 10 * 2  # a tenth of a second (3,200 bytes)
+STEP_SAMPLES = STEP // 2
 PAUSE = 1.0  # seconds after a wake word in which it is not reported again
-GATE_RMS = 0.002  # -54 dBFS: sleeps through quiet room noise, wakes on quiet 1.5 m speech
-PREROLL = int(0.3 * RATE) * 2  # 0.3 s fed from ring buffer on wake so initial /h/ is never clipped
+# 1-pole voice-band high-pass (~120 Hz at 16 kHz) applied ONLY to KWS input to strip DC + 50/60 Hz
+# phone-mic hum; raw unmodified s16le stays in `last` for owner-voice verification and pre-roll.
+HPF_ALPHA = 0.954
+GATE_RMS = 0.0012  # -58.4 dBFS post-HPF: sleeps through -65 dBFS Mic1 room, wakes on -46 dBFS 1 m speech
+AGC_TARGET_RMS = 0.05  # -26 dBFS nominal KWS input level (Zipformer has no online CMVN)
+AGC_FLOOR_RMS = 0.0025  # caps gain at 20x (+26 dB) so quiet room noise is never over-amplified
+AGC_MAX_GAIN = 20.0
+AGC_DECAY = 0.85  # per 100 ms active step so gain stays smooth across syllables
+AGC_QUIET_DECAY = 0.50  # per 100 ms quiet hangover step (-60 dB/s) so loud clicks release before quiet speech
+PREROLL_SAMPLES = int(0.3 * RATE)  # 0.3 s fed from HPF ring buffer on wake so initial /h/ is never clipped
+LOOKAHEAD_BYTES = int(0.12 * RATE) * 2  # 120 ms Zipformer chunk-16 emission lag after "Hey phone"
 HANGOVER = 15  # 1.5 s kept active after last above-gate frame
 
 
@@ -59,6 +70,13 @@ def serve(model, runtime, keywords, score, threshold, max_paths="6"):
         return
 
     last = bytearray()
+    hpf_ring = np.zeros(0, dtype=np.float32)
+    pow_a = HPF_ALPHA ** np.arange(STEP_SAMPLES, dtype=np.float64)
+    inv_pow_a = 1.0 / pow_a
+    hpf_prev_x = 0.0
+    hpf_prev_y = 0.0
+    agc_env = AGC_FLOOR_RMS
+    bytes_consumed = 0
     quiet_until = heard = 0.0
     awake = False
     hang = 0
@@ -67,28 +85,46 @@ def serve(model, runtime, keywords, score, threshold, max_paths="6"):
     while len(sound := source.read(STEP)) == STEP:
         last += sound
         del last[:-KEEP]
+        bytes_consumed += len(sound)
         heard += STEP / 2 / RATE
 
-        samples = np.frombuffer(sound, dtype="<i2").astype(np.float32) / 32768.0
-        rms = float(np.sqrt(np.mean(samples * samples)))
+        raw = np.frombuffer(sound, dtype="<i2").astype(np.float64) / 32768.0
+        dx = np.empty_like(raw)
+        dx[0] = raw[0] - hpf_prev_x
+        dx[1:] = raw[1:] - raw[:-1]
+        hpf = ((HPF_ALPHA * pow_a) * (hpf_prev_y + np.cumsum(dx * inv_pow_a))).astype(np.float32)
+        hpf_prev_x = float(raw[-1])
+        hpf_prev_y = float(hpf[-1])
+
+        if len(hpf_ring) >= PREROLL_SAMPLES + STEP_SAMPLES:
+            hpf_ring = np.concatenate((hpf_ring[STEP_SAMPLES:], hpf))
+        else:
+            hpf_ring = np.concatenate((hpf_ring, hpf))
+
+        rms = float(np.sqrt(np.mean(hpf * hpf)))
         if rms > GATE_RMS:
             if not awake:
-                pre_end = len(last) - STEP
-                pre_start = max(0, pre_end - PREROLL)
-                if pre_end > pre_start:
-                    pre = np.frombuffer(last[pre_start:pre_end], dtype="<i2").astype(np.float32) / 32768.0
-                    stream.accept_waveform(RATE, pre)
+                agc_env = max(rms, AGC_FLOOR_RMS)
+                gain = min(AGC_MAX_GAIN, AGC_TARGET_RMS / agc_env)
+                pre = hpf_ring[:-STEP_SAMPLES][-PREROLL_SAMPLES:]
+                if len(pre) > 0:
+                    stream.accept_waveform(RATE, np.clip(pre * gain, -1.0, 1.0))
                 awake = True
+            else:
+                agc_env = max(rms, agc_env * AGC_DECAY)
             hang = HANGOVER
         elif hang > 0:
             hang -= 1
+            agc_env = max(AGC_FLOOR_RMS, agc_env * AGC_QUIET_DECAY)
         else:
             if awake:
                 spotter.reset_stream(stream)
                 awake = False
+                agc_env = AGC_FLOOR_RMS
             continue
 
-        stream.accept_waveform(RATE, samples)
+        gain = min(AGC_MAX_GAIN, AGC_TARGET_RMS / max(agc_env, AGC_FLOOR_RMS))
+        stream.accept_waveform(RATE, np.clip(hpf * gain, -1.0, 1.0))
         found = False
         while spotter.is_ready(stream):
             spotter.decode_stream(stream)
@@ -97,8 +133,9 @@ def serve(model, runtime, keywords, score, threshold, max_paths="6"):
                 found = True
         if found and heard >= quiet_until:
             quiet_until = heard + PAUSE
+            end_offset = max(0, bytes_consumed - LOOKAHEAD_BYTES) & ~1
             try:
-                answer.write(b"HRD0" + struct.pack("<I", len(last)) + last)
+                answer.write(b"HRD0" + struct.pack("<QI", end_offset, len(last)) + last)
                 answer.flush()
             except BrokenPipeError:
                 return
