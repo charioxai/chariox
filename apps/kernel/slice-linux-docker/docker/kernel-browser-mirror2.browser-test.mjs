@@ -1906,13 +1906,29 @@ test("MP-10: while the viewer's candidate loads the image keeps the page's drawn
     assert.deepEqual(await settleImages(next, view, [['x', '0000ff', '2']]), [['x', '0000ff', '2']], 'MP-10: then the 2x once it has loaded');
   }, { ...DENSITY_ROUTES, '/two.svg': { ...SVG('0000ff'), delay_ms: 4000 } }, { device_scale_factor: 2 }));
 // The viewer's candidate on another origin (an image host) behind a cookie of that host: the page's load carries it,
-// a credential-less read of the URL gets the host's sign-in answer instead.
+// a credential-less read of the URL gets the host's sign-in answer instead. Partitioned under the page's top-level site
+// (CHIPS) so Chromium with third-party cookie blocking still sends it on the page's own cross-site image load.
 test("MP-10: a viewer candidate behind its host's cookie loads with that cookie, never as the cookie-less answer", () => mirrored(
   `<img id="x" srcset="/one.svg 1x, http://localhost:PORT/two.svg 2x" width="30" height="40">`, async ({ host, tab_id, subscribe }) => {
-    const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(tab_id).target_id), port = new URL((await connection.send('Runtime.evaluate', { expression: 'location.href', returnByValue: true }, sessionId)).result.value).port;
-    assert((await connection.send('Network.setCookie', { name: 'signed', value: '1', url: `http://localhost:${port}/`, sameSite: 'None', secure: true }, sessionId)).success);
+    const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(tab_id).target_id), url = new URL((await connection.send('Runtime.evaluate', { expression: 'location.href', returnByValue: true }, sessionId)).result.value), port = url.port;
+    const topLevelSite = `${url.protocol}//${url.hostname}`;
+    assert((await connection.send('Network.setCookie', { name: 'signed', value: '1', url: `http://localhost:${port}/`, sameSite: 'None', secure: true, partitionKey: { topLevelSite, hasCrossSiteAncestor: true } }, sessionId)).success);
     const viewer = await subscribe({ device_scale_factor: 2 });
     assert.deepEqual(await settleImages(viewer.next, imageViews(await viewer.next(), ['x']), [['x', '0000ff', '2']]), [['x', '0000ff', '2']]);
+    const { frameTree } = await connection.send('Page.getFrameTree', {}, sessionId);
+    const { resource } = await connection.send('Network.loadNetworkResource', { frameId: frameTree.frame.id, url: `http://localhost:${port}/two.svg`, options: { disableCache: true, includeCredentials: false } }, sessionId);
+    assert(resource?.success && resource.stream, 'MP-10: credential-less read returns a response stream');
+    try {
+      let body = '';
+      for (;;) {
+        const read = await connection.send('IO.read', { handle: resource.stream, size: 65536 }, sessionId);
+        body += read.base64Encoded ? Buffer.from(read.data, 'base64').toString() : read.data;
+        if (read.eof) break;
+      }
+      assert.match(body, /fill="#00ff00"/, 'MP-10: a credential-less read still gets the cookie-less denied answer');
+    } finally {
+      await connection.send('IO.close', { handle: resource.stream }, sessionId).catch(() => {});
+    }
   }, { ...DENSITY_ROUTES, '/two.svg': { ...SVG('0000ff'), cookie: 'signed=1', denied: SVG('00ff00') } }));
 test("MP-10: a viewer candidate that fails to load (not an image) leaves the image on the page's drawn candidate", () => mirrored(
   `<img id="x" srcset="/one.svg 1x, /two.svg 2x" width="30" height="40">`, async ({ next }) => {
