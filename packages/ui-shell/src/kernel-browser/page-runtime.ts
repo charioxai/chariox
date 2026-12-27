@@ -268,7 +268,7 @@ export function startBrowserPage(options: {
   // the screen or call sheet clears. (What plays is no guide: `media_playing` misses some players, and it is false between tracks.)
   let keptInDark=false
   const pageCovered=()=>pageScreenIsBlanked()||callScreenIsCovering()
-  const onCoverChange=()=>{if(keptInDark&&!pageCovered()){keptInDark=false;if(!watched.value)scheduleReleaseOnHide()}}
+  const onCoverChange=()=>{if(keptInDark&&!pageCovered()){keptInDark=false;if(!watched.value){scheduleReleaseOnHide();if(hideGraceMs()>0)mirror2?.rest?.({left:true})}}}
   const stopBlanked=onPageScreenBlanked(onCoverChange)
   const stopCovered=onCallScreenCovering(onCoverChange)
   let releaseVideoOnHide:(()=>void)|undefined
@@ -285,8 +285,9 @@ export function startBrowserPage(options: {
     if(value){restoreChromeFocus(true);mirror2?.wake?.()}
     keptInDark=!value&&pageCovered()
     if(!value&&!keptInDark)scheduleReleaseOnHide()
-    // Row 486: a hidden page keeps one long poll; a flush ends the others now (the kernel admits 64 pending replies for all viewers).
-    if(!value&&(keptInDark||hideGraceMs()>0))mirror2?.rest?.()
+    // Row 486 / 1826 / 2285: a hidden page keeps one long poll; a flush ends the others now (the kernel admits 64 pending replies for all viewers).
+    // Leaving the page (Home or lit lock: !keptInDark) sets `left: true`; a dark screen (or lock with dark screen) omits it so activeTarget stays watched.
+    if(!value&&(keptInDark||hideGraceMs()>0))mirror2?.rest?.(keptInDark?undefined:{left:true})
   })
   // Row 486: a page warmed while hidden (prefetch) never sees a hide: its grace starts now, so a hovered Tab that is not
   // shown gives its stream back like any hidden one and keeps its painted page.
@@ -1239,7 +1240,7 @@ export function startBrowserPage(options: {
     resizeApplied() {if(!display||(display.region as {resize_rebind?:unknown}|undefined)?.resize_rebind===true)return;resizedAt=performance.now();resizeRetries=0;resizeApplied=true;endedDisplay=display;void display.close({preserveFrame:true}).catch(()=>{});cadence.wake()},
     /** Row 2253: re-evaluate hideGraceMs() when suspended flips true after visibilitychange already marked watched=false. */
     syncHideGrace() {
-      if (!active || watched.value) return
+      if (!active || watched.value || keptInDark) return
       if (hideGraceMs() <= 0) {
         clearTimeout(hideTimer); hideTimer = undefined
         restartMirror?.(UNWATCHED)

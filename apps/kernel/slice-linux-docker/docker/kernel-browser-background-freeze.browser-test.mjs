@@ -32,7 +32,7 @@ function chromium(root) {
       await mkdir(profile, { recursive: true, mode: 0o700 });
       this.child = spawn(CHROME_BIN, [
         `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--no-first-run',
-        '--no-default-browser-check', '--headless=new', '--no-sandbox', 'about:blank',
+        '--no-default-browser-check', '--autoplay-policy=no-user-gesture-required', '--headless=new', '--no-sandbox', 'about:blank',
       ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
       const connection = connectCdpPipe(this.child.stdio[3], this.child.stdio[4]);
       this.child.once('exit', () => { void connection.close(); });
@@ -71,13 +71,33 @@ requestAnimationFrame(step);
 
 const STATIC_PAGE = `<!doctype html><html><head><title>FG-STATIC</title></head><body><h1>Foreground</h1></body></html>`;
 
+function silentWavBase64() {
+  const sampleRate = 8000, numSamples = 8000, dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0); buf.writeUInt32LE(36 + dataSize, 4); buf.write('WAVE', 8);
+  buf.write('fmt ', 12); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22); buf.writeUInt32LE(sampleRate, 24); buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34); buf.write('data', 36); buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < numSamples; i++) buf.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 4000), 44 + i * 2);
+  return buf.toString('base64');
+}
+
+const AUDIO_PAGE = `<!doctype html><html><head><title>R2285-AUDIO</title></head><body>
+<audio id="a" loop src="data:audio/wav;base64,${silentWavBase64()}"></audio>
+<script>
+window.__audioStarted = false;
+window.__ticks = 0;
+setInterval(() => { window.__ticks++; }, 100);
+document.getElementById('a').play().then(() => { window.__audioStarted = true; }).catch(() => {});
+</script></body></html>`;
+
 async function withHost(options, run) {
   const base = process.env.CHARIOX_MDACCESS_DRILL_ROOT || tmpdir();
   const root = await mkdtemp(path.join(base, 'r1484-'));
   const apps = await mkdtemp(path.join(base, 'r1484-apps-'));
   const server = createServer((req, res) => {
     res.setHeader('Content-Type', 'text/html');
-    res.end(req.url?.startsWith('/tick') ? TICK_PAGE : STATIC_PAGE);
+    res.end(req.url?.startsWith('/tick') ? TICK_PAGE : req.url?.startsWith('/audio') ? AUDIO_PAGE : STATIC_PAGE);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -315,6 +335,94 @@ test('Row 1826: resting Mirror2 stream on activeTarget (dark screen) stays watch
     await new Promise(resolve => setTimeout(resolve, 2_200));
     assert.equal(host.frozenTargets.has(fgTargetId), false, 'activeTarget with dark-screen resting stream must not freeze');
     await call({ op: 'mirror_close', subscription_id: fgSub.subscription_id, generation: host.generation, observed_by: 'viewer:main' });
+  },
+));
+
+test('Row 2285 + 1826: each MirrorNext signal in turn on real Chrome (dark stays alive, Home/lit-lock left:true freezes silent activeTarget and keeps audio playing)', () => withHost(
+  { shownIdleMs: 1_200, unwatchedMediaPauseMs: 250, backgroundFreezeMs: 1_200, backgroundIdleMs: 30_000 },
+  async ({ host, call, evaluate, waitFor, origin }) => {
+    // 1. Silent shown tab: dark screen (plain flush:true) stays watched & unfrozen; Home/lit-lock (flush:true, left:true) freezes & wakes cleanly.
+    const silentOpen = await call({ op: 'open', url: `${origin}/tick` });
+    const silentTabId = silentOpen.tab_id;
+    const silentTargetId = host.tabs.get(silentTabId).target_id;
+    assert.ok(await waitFor(() => evaluate(silentTabId, 'window.__ticks >= 2').catch(() => false)), 'silent tick page started');
+
+    const silentSub = await call({
+      op: 'mirror_subscribe', tab_id: silentTabId, generation: host.generation,
+      device_scale_factor: 1, wire: 2, observed_by: 'viewer:main',
+    });
+    const p1 = await call({
+      op: 'mirror_next', subscription_id: silentSub.subscription_id, generation: host.generation,
+      after_sequence: 0, drift_nodes: [], wait_ms: 2_000, observed_by: 'viewer:main',
+    });
+
+    // Signal A: dark screen / lock+dark (plain flush:true without left:true).
+    const pDark = await call({
+      op: 'mirror_next', subscription_id: silentSub.subscription_id, generation: host.generation,
+      after_sequence: p1.sequence, drift_nodes: [], wait_ms: 0, flush: true, observed_by: 'viewer:main',
+    });
+    assert.equal(host.activeTarget, silentTargetId);
+    assert.equal(host.isTabWatched(silentTabId), true, 'dark screen keeps activeTarget watched');
+    await new Promise(resolve => setTimeout(resolve, 1_800));
+    assert.equal(host.frozenTargets.has(silentTargetId), false, 'dark screen must not freeze activeTarget');
+
+    // Signal B: Home / lit-lock (flush:true, left:true) on the same silent activeTarget.
+    await evaluate(silentTabId, 'window.__maxGapMs = 0; window.__lastTick = performance.now();');
+    const pLeft = await call({
+      op: 'mirror_next', subscription_id: silentSub.subscription_id, generation: host.generation,
+      after_sequence: pDark.sequence, drift_nodes: [], wait_ms: 0, flush: true, left: true, observed_by: 'viewer:main',
+    });
+    assert.equal(host.isTabWatched(silentTabId), false, 'left:true marks activeTarget unwatched immediately');
+    assert.equal(host.watched(), false, 'host.watched() becomes false on left:true');
+
+    const froze = await waitFor(() => host.frozenTargets.has(silentTargetId), 5_000, 100);
+    assert.equal(froze, true, 'silent activeTarget freezes promptly on left:true');
+    await new Promise(resolve => setTimeout(resolve, 1_400));
+
+    // Return: 2 concurrent mirror_next credits wake the frozen activeTarget cleanly.
+    const [wA, wB] = await Promise.all([
+      call({ op: 'mirror_next', subscription_id: silentSub.subscription_id, generation: host.generation, after_sequence: pLeft.sequence, drift_nodes: [], wait_ms: 1_500, observed_by: 'viewer:main' }),
+      call({ op: 'mirror_next', subscription_id: silentSub.subscription_id, generation: host.generation, after_sequence: pLeft.sequence, drift_nodes: [], wait_ms: 1_500, observed_by: 'viewer:main' }),
+    ]);
+    assert.ok(wA.sequence >= pLeft.sequence && wB.sequence >= pLeft.sequence, 'woken activeTarget delivers live packets');
+    assert.equal(host.frozenTargets.has(silentTargetId), false, '2-credit wake unfreezes activeTarget');
+    const maxGapMs = await evaluate(silentTabId, 'Math.round(window.__maxGapMs)');
+    assert.ok(maxGapMs >= 1_000, `real Chrome timers actually froze on left:true (maxGapMs=${maxGapMs}ms)`);
+    await call({ op: 'mirror_close', subscription_id: silentSub.subscription_id, generation: host.generation, observed_by: 'viewer:main' });
+
+    // 2. Sound-playing tab on activeTarget: stays playing and unfrozen in both dark (plain flush) and Home/lit-lock (flush:true, left:true).
+    const audioOpen = await call({ op: 'open', url: `${origin}/audio` });
+    const audioTabId = audioOpen.tab_id;
+    const audioTargetId = host.tabs.get(audioTabId).target_id;
+    assert.ok(await waitFor(() => evaluate(audioTabId, 'window.__audioStarted === true && !document.getElementById("a").paused').catch(() => false), 8_000), 'real <audio> started playing');
+
+    const audioSub = await call({
+      op: 'mirror_subscribe', tab_id: audioTabId, generation: host.generation,
+      device_scale_factor: 1, wire: 2, observed_by: 'viewer:main',
+    });
+    const a1 = await call({
+      op: 'mirror_next', subscription_id: audioSub.subscription_id, generation: host.generation,
+      after_sequence: 0, drift_nodes: [], wait_ms: 2_000, observed_by: 'viewer:main',
+    });
+
+    // Dark screen on audio tab.
+    const aDark = await call({
+      op: 'mirror_next', subscription_id: audioSub.subscription_id, generation: host.generation,
+      after_sequence: a1.sequence, drift_nodes: [], wait_ms: 0, flush: true, observed_by: 'viewer:main',
+    });
+    await new Promise(resolve => setTimeout(resolve, 1_600));
+    assert.equal(host.frozenTargets.has(audioTargetId), false, 'audio tab stays unfrozen on dark screen');
+    assert.equal(await evaluate(audioTabId, '!document.getElementById("a").paused'), true, 'audio still playing on dark screen');
+
+    // Home / lit-lock (left:true) on audio tab.
+    await call({
+      op: 'mirror_next', subscription_id: audioSub.subscription_id, generation: host.generation,
+      after_sequence: aDark.sequence, drift_nodes: [], wait_ms: 0, flush: true, left: true, observed_by: 'viewer:main',
+    });
+    await new Promise(resolve => setTimeout(resolve, 1_800));
+    assert.equal(host.frozenTargets.has(audioTargetId), false, 'audio tab stays unfrozen on Home / lit-lock (left:true)');
+    assert.equal(await evaluate(audioTabId, '!document.getElementById("a").paused'), true, 'audio keeps playing on Home / lit-lock (left:true)');
+    await call({ op: 'mirror_close', subscription_id: audioSub.subscription_id, generation: host.generation, observed_by: 'viewer:main' });
   },
 ));
 

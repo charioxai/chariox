@@ -4730,17 +4730,26 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   }
   // A page that hangs answers no flush either: hiding and showing it again and again must not leave one behind each time.
   // A hide that finds one still open is told once that is answered, if the page is still hidden then.
-  let ending = false, hideUntold = false
-  const endWaits = (mirror: { synchronize(): Promise<Mirror2Packet>; rest(): void }): void => { if (ending) return; ending = true; void mirror.synchronize().catch(() => {}).finally(() => { ending = false; if (hideUntold && liveCredits?.() === 1) mirror.rest() }) }
+  let ending = false, hideUntold: { left: boolean } | null = null
+  const endWaits = (mirror: { synchronize(options?: { left?: boolean }): Promise<Mirror2Packet>; rest(options?: { left?: boolean }): void }, left = false): void => {
+    if (ending) return
+    ending = true
+    void mirror.synchronize(left ? { left: true } : undefined).catch(() => {}).finally(() => {
+      ending = false
+      const pending = hideUntold
+      hideUntold = null
+      if (pending && liveCredits?.() === 1) mirror.rest(pending)
+    })
+  }
   const firstWait=setTimeout(()=>{if(!closed&&!applied)handlers.diagnostic?.("mirror_first_packet_wait","no_applied_packet",0)},8000)
   return {
     renderer,
     // A fresh drain is queued after all earlier credits. Call only after native
     // input receipts; unlike resend it never reuses an old observer packet.
-    async synchronize(): Promise<Mirror2Packet> {
+    async synchronize(options?: { left?: boolean }): Promise<Mirror2Packet> {
       if (closed) throw Error('mirror closed')
       const includes = renderer.rootScrollIncluded
-      const asked = request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true})
+      const asked = request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true,...(options?.left?{left:true}:{})})
       askOn()
       const wire = await asked as Mirror2WirePacket
       if (!wire || wire.wire !== 2 || !Number.isSafeInteger(wire.sequence) || wire.sequence <= 0) throw Error('foreign mirror packet')
@@ -4759,12 +4768,20 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     wake() {
       if (closed) return
       activeAt = performance.now()
+      hideUntold = null
       if (outstanding.some(entry => entry.wait > waitMs)) endWaits(this)
       fill()
     },
-    /** Row 1905: the page is hidden. One flush ends the questions of its window and tells the kernel that nobody sees this copy.
+    /** Row 1905 / 2285: the page is hidden. One flush ends the questions of its window; `left: true` tells the kernel
+     * the person left the page (Home or lit lock), while omitting it keeps activeTarget watched on a dark screen (Row 1826).
      * Before the first packet it would ask for the whole page a second time; the kernel counts such a copy as never seen anyway. */
-    rest() { if (closed || !applied) return; hideUntold = ending; endWaits(this) },
+    rest(options?: { left?: boolean }) {
+      if (closed || !applied) return
+      const left = options?.left === true
+      if (ending) { hideUntold = { left }; return }
+      hideUntold = null
+      endWaits(this, left)
+    },
     async close(options?:{preserveFrame?:boolean}) { clearTimeout(refillTimer); refillTimer = undefined; releasePriority(); releaseRetention(); clearTimeout(firstWait); if (!closed) { closed = true; inflater?.close() } renderer.close(options); await closeRemote() },
     takeover: () => request({ op: 'display_takeover', tab_id: binding.tab_id, generation: binding.generation }),
     release: () => request({ op: 'display_release', tab_id: binding.tab_id, generation: binding.generation }),

@@ -9934,3 +9934,43 @@ test('Row 2430: Mirror2 observer marks password inputs with inert chariox-passwo
     obs.dispose();
   }
 });
+
+test('Row 2285 / 1826: noteHidden distinguishes dark-screen plain flush from Home left:true on activeTarget', () => {
+  const retired = [];
+  const hiddenNotified = [];
+  const host = {
+    activeTarget: 'target-fg',
+    tabs: new Map([
+      ['tab-fg', { tab_id: 'tab-fg', target_id: 'target-fg' }],
+      ['tab-bg', { tab_id: 'tab-bg', target_id: 'target-bg' }],
+    ]),
+    noteMirrorHidden: tabId => { hiddenNotified.push(tabId); },
+  };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  const origRetire = mirror.regions.retireStream.bind(mirror.regions);
+  mirror.regions.retireStream = (stream, reason) => {
+    retired.push({ id: stream.id, reason });
+    return origRetire(stream, reason);
+  };
+
+  // Dark screen (plain flush without left:true) on activeTarget keeps region leases and does not set stream.left.
+  const fgStream = { id: 'm-fg', tab_id: 'tab-fg' };
+  mirror.noteHidden(fgStream);
+  assert.ok(fgStream.hiddenAt !== undefined, 'dark-screen flush marks hiddenAt for credit fairness');
+  assert.equal(Boolean(fgStream.left), false, 'dark-screen flush does not mark stream left');
+  assert.deepEqual(retired, [], 'dark-screen flush on activeTarget does not retire region leases');
+
+  // Home / lit lock (flush:true, left:true) on activeTarget immediately sets stream.left and retires region leases.
+  mirror.noteHidden(fgStream, { left: true });
+  assert.equal(fgStream.left, true, 'left:true marks stream left');
+  assert.deepEqual(retired, [{ id: 'm-fg', reason: 'stream_hidden' }], 'left:true retires region leases immediately');
+
+  // Background tab plain flush still retires region leases immediately.
+  const bgStream = { id: 'm-bg', tab_id: 'tab-bg' };
+  mirror.noteHidden(bgStream);
+  assert.deepEqual(retired, [
+    { id: 'm-fg', reason: 'stream_hidden' },
+    { id: 'm-bg', reason: 'stream_hidden' },
+  ], 'background tab flush retires region leases');
+  assert.deepEqual(hiddenNotified, ['tab-fg', 'tab-fg', 'tab-bg'], 'host notified on each hide');
+});

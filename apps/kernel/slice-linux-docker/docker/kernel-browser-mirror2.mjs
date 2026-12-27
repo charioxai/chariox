@@ -1229,7 +1229,7 @@ export class Mirror2 {
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
-    if (command.flush) { this.endQueued(stream); this.noteHidden(stream); }
+    if (command.flush) { this.endQueued(stream); this.noteHidden(stream, { left: command.left === true }); }
     const hurry = stream.hurry;
     // The credit's own clock starts here: waiting behind an earlier credit of the subscription spends it too.
     const hard = arrival + Math.min(wait + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), KERNEL_CONTROLLER_DEADLINE_MS - 1000);
@@ -1283,32 +1283,29 @@ export class Mirror2 {
       for (const place of before) if (place.queued && stream.queued.has(place)) place.end();
     }, QUEUED_CREDIT_MS).unref?.();
   }
-  // Row 1905: which copies a person sees, for the choice of the one that gives its place up. A viewer sends a flush when it
-  // hides a page and then keeps to one question; a page that is seen has several open, also after any other flush. So a flush
-  // counts as a hide until two questions that came after it are open together.
-  noteHidden(stream) {
+  // Row 1905 / 1826 / 2285: which copies a person sees. A plain flush (dark screen, lock+dark, or synchronize)
+  // marks hiddenAt for credit fairness while keeping activeTarget watched (Row 1826, music goes on); a flush with
+  // left:true (Home or lock with lit screen) immediately retires region leases and marks the stream left so even
+  // activeTarget stops capture and silent tabs rest after 5 s.
+  noteHidden(stream, { left = false } = {}) {
     stream.hiddenAt = this.hides = (this.hides ?? 0) + 1;
+    if (left) stream.left = true;
     stream.asked = new Set();
+    const tab = this.host.tabs?.get(stream.tab_id);
+    if (left || !tab || tab.target_id !== this.host.activeTarget) {
+      this.regions.retireStream(stream, 'stream_hidden');
+    }
     this.host.noteMirrorHidden?.(stream.tab_id);
   }
   noteAsked(stream, place) {
     const asked = stream.asked ??= new Set(); asked.add(place);
     if (asked.size > 1) {
       const wasHidden = stream.hiddenAt !== undefined;
-      stream.seen = true; stream.hiddenAt = undefined;
+      stream.seen = true; stream.hiddenAt = undefined; stream.left = false;
       if (wasHidden) {
         stream.frozenWake?.();
         void this.service.ensureRenderHold?.(stream);
-        this.host.tabUnwatchedAt?.delete(stream.tab_id);
-        const tab = this.host.tabs?.get(stream.tab_id);
-        if (tab?.target_id) {
-          this.host.mediaPausedTargets?.delete(tab.target_id);
-          // Row 665: a hidden background pane woken via 2-credit mirror2.wake() without show_tab must restore its background hold.
-          if (this.host.activeTarget && tab.target_id !== this.host.activeTarget) void this.host.holdBackground?.(tab).catch(() => {});
-          if (this.host.frozenTargets?.has(tab.target_id) || this.host.freezingTargets?.has(tab.target_id) || this.host.pausedMedia?.has(tab.target_id)) {
-            void (this.host.wakeForViewer ?? this.host.wakeTarget)?.call(this.host, tab.target_id).catch(() => {});
-          }
-        }
+        this.host.onMirrorStreamShown?.(stream.tab_id);
       }
     }
     return () => { asked.delete(place); };

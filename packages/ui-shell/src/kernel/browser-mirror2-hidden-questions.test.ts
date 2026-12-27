@@ -102,3 +102,31 @@ test('row 1905: a page hidden before its first packet is not asked for as a whol
   assert.equal(copy.open.length, 1, JSON.stringify(copy.open.map(entry => entry.command)))
   await copy.mirror.close()
 })
+
+test('row 2285 / 1826: rest({ left: true }) sends flush:true + left:true while plain rest() and synchronize() omit left', async () => {
+  const copy = await hangingCopy()
+  // Dark screen: plain rest() omits left.
+  copy.hide(); await pause(20)
+  const darkFlush = flushes(copy).at(-1)!
+  assert.equal(darkFlush.command.flush, true)
+  assert.equal(darkFlush.command.left, undefined, 'plain rest() (dark screen) omits left')
+  for (const entry of [...copy.open]) entry.end()
+  await pause(20)
+
+  // Wake then leave (Home / lit lock): rest({ left: true }) sends flush:true and left:true.
+  copy.show(); await pause(20)
+  copy.mirror.rest({ left: true }); await pause(20)
+  const leftFlush = flushes(copy).at(-1)!
+  assert.equal(leftFlush.command.flush, true)
+  assert.equal(leftFlush.command.left, true, 'rest({ left: true }) sends left:true')
+  for (const entry of [...copy.open]) entry.end()
+  await pause(20)
+
+  // Handover synchronize() omits left.
+  copy.show(); await pause(20)
+  void copy.mirror.synchronize().catch(() => {}); await pause(20)
+  const syncFlush = flushes(copy).at(-1)!
+  assert.equal(syncFlush.command.flush, true)
+  assert.equal(syncFlush.command.left, undefined, 'synchronize() omits left')
+  await copy.mirror.close()
+})
