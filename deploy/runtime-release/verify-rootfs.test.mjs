@@ -51,9 +51,16 @@ async function makeRootfsFixture(t, {
     ['com.chariox.mail.chariox-app', Buffer.from('signed-mail-archive\n')],
     ['com.chariox.mail.publisher.json', Buffer.from('{"publisher_id":"com.chariox","key_id":"k1","public_key_base64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}\n')],
   ],
+  includeGateway = false,
+  attestedGateway = includeGateway,
+  gatewayFiles = [
+    ['agent-trigger-main.mjs', Buffer.from('export const gateway = 1\n')],
+    ['agent-trigger-assets/viewer.js', Buffer.from('export const viewer = 1\n')],
+  ],
   corruptAttestationDigestFor = null,
   tamperDiskFile = null,
   tamperBuiltinApps = false,
+  tamperGateway = false,
 } = {}) {
   const base = await mkdtemp(join(tmpdir(), 'chariox-verify-rootfs-codecs-'))
   t.after(() => rm(base, { recursive: true, force: true }))
@@ -95,6 +102,17 @@ async function makeRootfsFixture(t, {
     }
     builtinAppsDigest = await shaTree(appsDir)
   }
+  let gatewayDigest = null
+  const gatewayPath = '/usr/local/share/chariox/agent-trigger-gateway'
+  if (includeGateway) {
+    const gatewayDir = join(rootfs, gatewayPath.slice(1))
+    await mkdir(gatewayDir, { recursive: true, mode: 0o755 })
+    await chmod(gatewayDir, 0o755)
+    for (const [name, bytes] of gatewayFiles) {
+      await put(rootfs, `${gatewayPath}/${name}`, bytes, 0o644)
+    }
+    gatewayDigest = await shaTree(gatewayDir)
+  }
   const attestation = Buffer.from(JSON.stringify({
     schemaVersion: 1,
     sourceCommit,
@@ -111,6 +129,10 @@ async function makeRootfsFixture(t, {
       ...(attestedBuiltinApps ? [{
         name: 'chariox-builtin-apps',
         sha256: corruptAttestationDigestFor === 'chariox-builtin-apps' ? `sha256:${'f'.repeat(64)}` : (builtinAppsDigest ?? `sha256:${'0'.repeat(64)}`),
+      }] : []),
+      ...(attestedGateway ? [{
+        name: 'chariox-agent-trigger-gateway',
+        sha256: corruptAttestationDigestFor === 'chariox-agent-trigger-gateway' ? `sha256:${'f'.repeat(64)}` : (gatewayDigest ?? `sha256:${'0'.repeat(64)}`),
       }] : []),
     ],
   }))
@@ -134,11 +156,17 @@ async function makeRootfsFixture(t, {
   if (includeBuiltinApps) {
     artifacts.push({ name: 'chariox-builtin-apps', path: builtinAppsPath, sha256: builtinAppsDigest })
   }
+  if (includeGateway) {
+    artifacts.push({ name: 'chariox-agent-trigger-gateway', path: gatewayPath, sha256: gatewayDigest })
+  }
   if (tamperDiskFile) {
     await put(rootfs, `/usr/local/lib/chariox/display-codecs/${tamperDiskFile}`, Buffer.from('tampered\n'), 0o644)
   }
   if (tamperBuiltinApps) {
     await put(rootfs, `${builtinAppsPath}/com.chariox.mail.chariox-app`, Buffer.from('tampered-mail\n'), 0o644)
+  }
+  if (tamperGateway) {
+    await put(rootfs, `${gatewayPath}/agent-trigger-assets/viewer.js`, Buffer.from('tampered-viewer\n'), 0o644)
   }
 
   const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, sourceCommit, sourceTree, artifacts }))
@@ -217,4 +245,24 @@ test('verify-rootfs requires attested flat built-in Apps and refuses absence, in
   }))()
   assert.notEqual(nested.status, 0)
   assert.match(nested.stderr, /flat|built-in Apps/)
+})
+
+test('row 2661: verify-rootfs authenticates attested agent-trigger-gateway tree and rejects tamper or missing entrypoints', async t => {
+  const valid = (await makeRootfsFixture(t, { includeGateway: true }))()
+  assert.equal(valid.status, 0, valid.stderr)
+
+  const unattested = (await makeRootfsFixture(t, { includeGateway: true, attestedGateway: false }))()
+  assert.notEqual(unattested.status, 0)
+  assert.match(unattested.stderr, /builder attestation/)
+
+  const tampered = (await makeRootfsFixture(t, { includeGateway: true, tamperGateway: true }))()
+  assert.notEqual(tampered.status, 0)
+  assert.match(tampered.stderr, /release artifact chariox-agent-trigger-gateway is corrupted/)
+
+  const missingViewer = (await makeRootfsFixture(t, {
+    includeGateway: true,
+    gatewayFiles: [['agent-trigger-main.mjs', Buffer.from('export {}\n')]],
+  }))()
+  assert.notEqual(missingViewer.status, 0)
+  assert.match(missingViewer.stderr, /agent-trigger-assets\/viewer\.js/)
 })

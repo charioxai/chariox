@@ -2,7 +2,8 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto'
 import { lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve, sep } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { bootArtifacts } from '../deploy/runtime-release/boot-release.mjs'
 import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs'
 
@@ -12,6 +13,8 @@ import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs'
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const ATTESTATION_SIG_NAME = 'chariox-build-attestation-signature'
+const GATEWAY_ARCHIVE_NAME = 'chariox-agent-trigger-gateway.tar.gz'
+const GATEWAY_REL_PATH = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/
 // The built-in App files of a boot release: no other file, and none missing.
 const BUILTIN_APP_FILES = [...bootArtifacts].filter(([, path]) => path.startsWith('/usr/local/share/chariox/apps/')).map(([name]) => name).sort()
 const SUPPORTED_TARGETS = new Set(['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'])
@@ -20,7 +23,7 @@ const SHARED_OPTIONS = [
   'app-package', 'worker', 'node-worker', 'relay',
   'avcodec', 'avutil', 'libva', 'libva-drm', 'libdrm',
   'ffmpeg-license', 'vaapi-license', 'ffmpeg-notice',
-  'builtin-apps-dir', 'source', 'output',
+  'builtin-apps-dir', 'agent-trigger-gateway', 'source', 'output',
 ]
 
 const shaHex = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -86,6 +89,88 @@ function decodeSignatureBase64(bytes, label) {
   return { raw: decoded, canonicalBytes: Buffer.from(`${text}\n`) }
 }
 
+function encodeUstarEntry(relPath, bytes, isDir) {
+  const header = Buffer.alloc(512)
+  let name = relPath
+  let prefix = ''
+  if (Buffer.byteLength(name) > 100) {
+    const slash = name.lastIndexOf('/')
+    if (slash <= 0) throw new Error(`--agent-trigger-gateway path is too long for USTAR: ${relPath}`)
+    prefix = name.slice(0, slash)
+    name = name.slice(slash + 1)
+    if (Buffer.byteLength(prefix) > 155 || Buffer.byteLength(name) > 100) {
+      throw new Error(`--agent-trigger-gateway path is too long for USTAR: ${relPath}`)
+    }
+  }
+  header.write(name, 0, 100, 'utf8')
+  header.write(isDir ? '0000755\0' : '0000644\0', 100, 8, 'ascii')
+  header.write('0000000\0', 108, 8, 'ascii')
+  header.write('0000000\0', 116, 8, 'ascii')
+  header.write(`${(isDir ? 0 : bytes.length).toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii')
+  header.write('00000000000\0', 136, 12, 'ascii')
+  header.fill(0x20, 148, 156)
+  header.write(isDir ? '5' : '0', 156, 1, 'ascii')
+  header.write('ustar\0', 257, 6, 'ascii')
+  header.write('00', 263, 2, 'ascii')
+  if (prefix) header.write(prefix, 345, 155, 'utf8')
+  let sum = 0
+  for (const byte of header) sum += byte
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii')
+  if (isDir || bytes.length === 0) return header
+  const pad = (512 - (bytes.length % 512)) % 512
+  return Buffer.concat([header, bytes, Buffer.alloc(pad)])
+}
+
+async function packAgentTriggerGateway(gatewayDir) {
+  const meta = await lstat(gatewayDir)
+  if (meta.isSymbolicLink() || !meta.isDirectory()) throw new Error('--agent-trigger-gateway must be a real directory')
+  const treeHash = createHash('sha256')
+  treeHash.update(`directory:1:.:${0o755}:`)
+  const blocks = []
+  const files = new Set()
+  let totalBytes = 0
+  async function walk(current) {
+    const entries = (await readdir(current)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+    for (const name of entries) {
+      const full = join(current, name)
+      const rel = relative(gatewayDir, full).split(sep).join('/')
+      if (!GATEWAY_REL_PATH.test(rel) || rel.split('/').some(part => part === '.' || part === '..')) {
+        throw new Error(`--agent-trigger-gateway contains unsafe path: ${rel}`)
+      }
+      const stat = await lstat(full)
+      if (stat.isSymbolicLink()) throw new Error(`--agent-trigger-gateway contains a symbolic link: ${rel}`)
+      if (stat.isDirectory()) {
+        treeHash.update(`directory:${Buffer.byteLength(rel)}:${rel}:${0o755}:`)
+        blocks.push(encodeUstarEntry(rel, Buffer.alloc(0), true))
+        await walk(full)
+      } else if (stat.isFile()) {
+        const bytes = await readFile(full)
+        totalBytes += bytes.length
+        if (files.size >= 2048 || totalBytes > 64 * 1024 * 1024) {
+          throw new Error('--agent-trigger-gateway exceeds size or file count limit')
+        }
+        treeHash.update(`file:${Buffer.byteLength(rel)}:${rel}:${0o644}:${bytes.length}:`)
+        treeHash.update(bytes)
+        blocks.push(encodeUstarEntry(rel, bytes, false))
+        files.add(rel)
+      } else {
+        throw new Error(`--agent-trigger-gateway contains an unsupported file type: ${rel}`)
+      }
+    }
+  }
+  await walk(gatewayDir)
+  for (const required of ['agent-trigger-main.mjs', 'agent-trigger-assets/viewer.js']) {
+    if (!files.has(required)) {
+      throw new Error(`--agent-trigger-gateway is missing required file ${required}`)
+    }
+  }
+  const tar = Buffer.concat([...blocks, Buffer.alloc(1024)])
+  const archive = gzipSync(tar, { level: 9 })
+  archive[4] = archive[5] = archive[6] = archive[7] = 0
+  archive[9] = 3
+  return { archive, treeDigest: `sha256:${treeHash.digest('hex')}` }
+}
+
 async function collectArtifacts(options, publicKeyBase64) {
   const source = resolve(options['--source'])
   const git = args => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim()
@@ -148,6 +233,7 @@ async function collectArtifacts(options, publicKeyBase64) {
     builtinTreeHash.update(bytes)
   }
   const builtinAppsTreeDigest = `sha256:${builtinTreeHash.digest('hex')}`
+  const gateway = await packAgentTriggerGateway(resolve(options['--agent-trigger-gateway']))
   const attestation = Buffer.from(JSON.stringify({
     schemaVersion: 1,
     sourceCommit,
@@ -164,6 +250,7 @@ async function collectArtifacts(options, publicKeyBase64) {
       { name: 'libva.so.2', sha256: sha(libva) }, { name: 'libva-drm.so.2', sha256: sha(libvaDrm) }, { name: 'libdrm.so.2', sha256: sha(libdrm) },
       { name: 'COPYING.LGPLv2.1', sha256: sha(ffmpegLicense) }, { name: 'COPYING.VAAPI-MIT', sha256: sha(vaapiLicense) }, { name: 'FFMPEG-NOTICE.txt', sha256: sha(ffmpegNotice) },
       { name: 'chariox-builtin-apps', sha256: builtinAppsTreeDigest },
+      { name: 'chariox-agent-trigger-gateway', sha256: gateway.treeDigest },
     ],
   }) + '\n')
 
@@ -174,6 +261,7 @@ async function collectArtifacts(options, publicKeyBase64) {
     ['libva.so.2', libva], ['libva-drm.so.2', libvaDrm], ['libdrm.so.2', libdrm],
     ['COPYING.LGPLv2.1', ffmpegLicense], ['COPYING.VAAPI-MIT', vaapiLicense], ['FFMPEG-NOTICE.txt', ffmpegNotice],
     ...builtinApps,
+    [GATEWAY_ARCHIVE_NAME, gateway.archive],
     ['LICENSE', await readFile(join(source, 'LICENSE'))], ['THIRD_PARTY_LICENSES.md', await readFile(join(source, 'THIRD_PARTY_LICENSES.md'))],
     ['chariox-enrollment-observer', await readFile(options['--enrollment-observer'])],
     ['chariox-managed-bootstrap.service', await readFile(options['--bootstrap-unit'])],

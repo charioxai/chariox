@@ -79,11 +79,14 @@ async function makeFixture(root) {
   const home = join(root, "docker-home")
   const output = join(root, "output")
   const builtinApps = join(root, "builtin-apps")
+  const agentTriggerGateway = join(root, "agent-trigger-gateway")
   const keyPath = join(root, "builder-key.pem")
   const trace = join(root, "docker-trace")
-  await Promise.all([mkdir(bin), mkdir(source), mkdir(temp), mkdir(home), mkdir(builtinApps)])
+  await Promise.all([mkdir(bin), mkdir(source), mkdir(temp), mkdir(home), mkdir(builtinApps), mkdir(join(agentTriggerGateway, "agent-trigger-assets"), { recursive: true })])
   await writeFile(join(builtinApps, "com.chariox.mail.chariox-app"), "signed-mail-archive\n", { mode: 0o600 })
   await writeFile(join(builtinApps, "com.chariox.mail.publisher.json"), '{"publisher_id":"com.chariox","key_id":"k1","public_key_base64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}\n', { mode: 0o644 })
+  await writeFile(join(agentTriggerGateway, "agent-trigger-main.mjs"), "export const gateway = 1\n", { mode: 0o600 })
+  await writeFile(join(agentTriggerGateway, "agent-trigger-assets", "viewer.js"), "export const viewer = 1\n", { mode: 0o644 })
 
   const keys = generateKeyPairSync("ed25519", {
     privateKeyEncoding: { format: "pem", type: "pkcs8" },
@@ -284,6 +287,7 @@ exit 98
     root,
     bin,
     builtinApps,
+    agentTriggerGateway,
     home,
     keys,
     output,
@@ -313,13 +317,14 @@ exit 98
         "source-commit": sourceCommit,
         "builder-signing-key": keyPath,
         "builtin-apps-dir": builtinApps,
+        "agent-trigger-gateway": agentTriggerGateway,
         output,
         builder: builderName,
         "preflight-timeout-seconds": 5,
         "build-timeout-seconds": 30,
       }
     },
-    run(extraArguments = [], includeBuilder = true, executionTimeoutMs, cwd, includeBuiltinApps = true) {
+    run(extraArguments = [], includeBuilder = true, executionTimeoutMs, cwd, includeBuiltinApps = true, includeGateway = true) {
       return spawnSync(process.execPath, [
         builderScript,
         "--source-repository", source,
@@ -327,6 +332,7 @@ exit 98
         "--builder-signing-key", keyPath,
         ...(includeBuilder ? ["--builder", builderName] : []),
         ...(includeBuiltinApps ? ["--builtin-apps-dir", builtinApps] : []),
+        ...(includeGateway ? ["--agent-trigger-gateway", agentTriggerGateway] : []),
         "--output", output,
         ...extraArguments,
       ], {
@@ -336,7 +342,7 @@ exit 98
         env: this.environment(),
       })
     },
-    start(extraArguments = [], includeBuilder = true, includeBuiltinApps = true) {
+    start(extraArguments = [], includeBuilder = true, includeBuiltinApps = true, includeGateway = true) {
       const child = spawn(process.execPath, [
         builderScript,
         "--source-repository", source,
@@ -344,6 +350,7 @@ exit 98
         "--builder-signing-key", keyPath,
         ...(includeBuilder ? ["--builder", builderName] : []),
         ...(includeBuiltinApps ? ["--builtin-apps-dir", builtinApps] : []),
+        ...(includeGateway ? ["--agent-trigger-gateway", agentTriggerGateway] : []),
         "--output", output,
         ...extraArguments,
       ], {
@@ -609,7 +616,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
   assert.doesNotMatch(trace.join("\n"), /--bootstrap|buildx create|buildx stop|buildx rm/)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
-    "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
+    "agent-trigger-gateway", "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59", "libdrm.so.2", "libva-drm.so.2", "libva.so.2",
@@ -622,6 +629,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
     "libavcodec.so.61", "libavutil.so.59", "libva.so.2", "libva-drm.so.2", "libdrm.so.2",
     "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
     "chariox-builtin-apps",
+    "chariox-agent-trigger-gateway",
   ])
   assert.equal((await lstat(join(fixture.output, "libavcodec.so.61"))).mode & 0o777, 0o644)
   assert.equal((await lstat(join(fixture.output, "libavutil.so.59"))).mode & 0o777, 0o644)
@@ -714,7 +722,7 @@ test("a post-rename directory-sync failure retains a prepared barrier for safe r
   assert.equal(await lstat(barrier.sourceDirectory).then(() => true, () => false), false)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
-    "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
+    "agent-trigger-gateway", "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59", "libdrm.so.2", "libva-drm.so.2", "libva.so.2",
@@ -852,7 +860,7 @@ syncBuiltinESMExports();
   assert.equal(await readFile(join(fixture.bin, "build-cancelled"), "utf8"), "cancelled")
   assert.equal(await readFile(builderBarrierPath(fixture.home)).then(() => true, () => false), false)
   assert.equal(await readFile(fixture.output).then(() => true, () => false), false)
-  assert.deepEqual((await readdir(root)).filter(name => name !== "interrupt-spawn.mjs"), ["bin", "builder-key.pem", "builtin-apps", "docker-home", "docker-trace", "source-repository", "tmp"])
+  assert.deepEqual((await readdir(root)).filter(name => name !== "interrupt-spawn.mjs"), ["agent-trigger-gateway", "bin", "builder-key.pem", "builtin-apps", "docker-home", "docker-trace", "source-repository", "tmp"])
 })
 
 test("managed release restart keeps the builder leased until the exact prior source and builder history settles", async (context) => {
@@ -901,7 +909,7 @@ test("managed release restart keeps the builder leased until the exact prior sou
   assert.equal(await readFile(originalSourceFile).then(() => true, () => false), false)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
-    "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
+    "agent-trigger-gateway", "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59", "libdrm.so.2", "libva-drm.so.2", "libva.so.2",
@@ -963,12 +971,37 @@ test("managed release build requires flat paired built-in Apps and attests their
   }
   const attestationBytes = await readFile(join(fixture.output, "build-attestation.json"))
   const attestation = JSON.parse(attestationBytes)
-  assert.deepEqual(attestation.artifacts.at(-1), {
+  assert.deepEqual(attestation.artifacts.at(-2), {
     name: "chariox-builtin-apps",
     sha256: `sha256:${expectedTreeHash.digest("hex")}`,
   })
+  assert.equal(attestation.artifacts.at(-1).name, "chariox-agent-trigger-gateway")
   const signature = Buffer.from((await readFile(join(fixture.output, "build-attestation.sig"), "utf8")).trim(), "base64")
   assert.equal(verify(null, attestationBytes, fixture.keys.publicKey, signature), true)
+})
+
+test("row 2661: managed release build requires valid --agent-trigger-gateway and attests its tree digest", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "chariox-managed-build-gateway-"))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  const fixture = await makeFixture(root)
+
+  const missingFlag = fixture.run([], true, undefined, undefined, true, false)
+  assert.equal(missingFlag.status, 1, missingFlag.stderr)
+  assert.match(missingFlag.stderr, /usage:/)
+
+  const badGateway = join(root, "bad-gateway")
+  await mkdir(badGateway)
+  await writeFile(join(badGateway, "agent-trigger-main.mjs"), "export {}\n")
+  const missingViewer = fixture.run(["--agent-trigger-gateway", badGateway], true, undefined, undefined, true, false)
+  assert.equal(missingViewer.status, 1)
+  assert.match(missingViewer.stderr, /agent-trigger-assets\/viewer\.js/)
+  assert.doesNotMatch(await readFile(fixture.trace, "utf8"), /buildx build/)
+
+  const ok = fixture.run()
+  assert.equal(ok.status, 0, ok.stderr)
+  assert.equal(await readFile(join(fixture.output, "agent-trigger-gateway", "agent-trigger-main.mjs"), "utf8"), "export const gateway = 1\n")
+  assert.equal((await lstat(join(fixture.output, "agent-trigger-gateway", "agent-trigger-main.mjs"))).mode & 0o7777, 0o644)
+  assert.equal((await lstat(join(fixture.output, "agent-trigger-gateway", "agent-trigger-assets"))).mode & 0o7777, 0o755)
 })
 
 test("managed release build closes inherited pipes after a detached descendant survives cancellation", async (context) => {

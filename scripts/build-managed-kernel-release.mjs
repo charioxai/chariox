@@ -5,7 +5,7 @@ import { createHash, createPrivateKey, createPublicKey, randomUUID, sign } from 
 import { spawnSync } from "node:child_process"
 import { chmod, copyFile, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises"
 import { constants } from "node:fs"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   acquireManagedReleaseBuilderLease,
@@ -54,7 +54,8 @@ const LIBRARY_ARTIFACTS = new Set([
   "libva-drm.so.2",
   "libva.so.2",
 ])
-const REQUIRED_OPTIONS = ["source-repository", "source-commit", "builder-signing-key", "builtin-apps-dir", "output", "builder"]
+const REQUIRED_OPTIONS = ["source-repository", "source-commit", "builder-signing-key", "builtin-apps-dir", "agent-trigger-gateway", "output", "builder"]
+const GATEWAY_REL_PATH = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/
 const BUILDER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/
 const NODE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,255}$/
 const DEFAULT_PREFLIGHT_TIMEOUT_SECONDS = 15
@@ -90,7 +91,7 @@ async function verifyExportedKernelSourceCommit(recordPath, expectedCommit) {
 }
 
 function usage() {
-  return "usage: build-managed-kernel-release --source-repository <git-worktree> --source-commit <40-hex-commit> --builder-signing-key <ed25519-key> --builtin-apps-dir <directory> --builder <name> --output <new-directory> [--target <x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu>] [--preflight-timeout-seconds <1-60>] [--build-timeout-seconds <1-14400>] [--cargo-jobs <1|2>]"
+  return "usage: build-managed-kernel-release --source-repository <git-worktree> --source-commit <40-hex-commit> --builder-signing-key <ed25519-key> --builtin-apps-dir <directory> --agent-trigger-gateway <directory> --builder <name> --output <new-directory> [--target <x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu>] [--preflight-timeout-seconds <1-60>] [--build-timeout-seconds <1-14400>] [--cargo-jobs <1|2>]"
 }
 
 function parseBoundedSeconds(value, name, maximum) {
@@ -691,6 +692,72 @@ async function sha256FlatTree(directory) {
   return `sha256:${hash.digest("hex")}`
 }
 
+async function validateAgentTriggerGatewayDirectory(directory) {
+  const metadata = await lstat(directory).catch((error) => {
+    throw new Error(`agent trigger gateway directory cannot be read: ${error.message}`)
+  })
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+    throw new Error("agent trigger gateway directory must be a directory, not a symlink")
+  }
+  const files = []
+  async function walk(current) {
+    const entries = (await readdir(current)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+    for (const name of entries) {
+      const full = join(current, name)
+      const rel = relative(directory, full).split(sep).join("/")
+      if (!GATEWAY_REL_PATH.test(rel) || rel.split("/").some((part) => part === "." || part === "..")) {
+        throw new Error(`agent trigger gateway directory contains unsupported path: ${rel}`)
+      }
+      const stat = await lstat(full)
+      if (stat.isSymbolicLink()) throw new Error(`agent trigger gateway directory contains a symbolic link: ${rel}`)
+      if (stat.isDirectory()) {
+        await walk(full)
+      } else if (stat.isFile()) {
+        files.push(rel)
+      } else {
+        throw new Error(`agent trigger gateway directory contains an unsupported file type: ${rel}`)
+      }
+    }
+  }
+  await walk(directory)
+  if (!files.includes("agent-trigger-main.mjs") || !files.includes("agent-trigger-assets/viewer.js")) {
+    throw new Error("agent trigger gateway directory must include agent-trigger-main.mjs and agent-trigger-assets/viewer.js")
+  }
+  return files
+}
+
+async function sha256Tree(directory) {
+  const metadata = await lstat(directory)
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+    throw new Error("agent trigger gateway directory must be a directory, not a symlink")
+  }
+  const hash = createHash("sha256")
+  hash.update(`directory:1:.:${metadata.mode & 0o7777}:`)
+  async function walk(current, prefix = "") {
+    const entries = (await readdir(current)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+    for (const name of entries) {
+      const full = join(current, name)
+      const rel = prefix ? `${prefix}/${name}` : name
+      const entryMeta = await lstat(full)
+      if (entryMeta.isSymbolicLink()) {
+        throw new Error(`agent trigger gateway directory contains a symbolic link: ${rel}`)
+      }
+      if (entryMeta.isDirectory()) {
+        hash.update(`directory:${Buffer.byteLength(rel)}:${rel}:${entryMeta.mode & 0o7777}:`)
+        await walk(full, rel)
+      } else if (entryMeta.isFile()) {
+        const bytes = await readFile(full)
+        hash.update(`file:${Buffer.byteLength(rel)}:${rel}:${entryMeta.mode & 0o7777}:${bytes.length}:`)
+        hash.update(bytes)
+      } else {
+        throw new Error(`agent trigger gateway directory contains an unsupported file type: ${rel}`)
+      }
+    }
+  }
+  await walk(directory)
+  return `sha256:${hash.digest("hex")}`
+}
+
 async function captureOwnedScratchDirectory(path) {
   const metadata = await lstat(path)
   if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
@@ -733,6 +800,8 @@ export async function runManagedKernelReleaseBuild(options, {
   const signingKey = await requirePrivateKey(options["builder-signing-key"])
   if (!options["builtin-apps-dir"]) throw new Error(usage())
   await validateBuiltinAppsDirectory(options["builtin-apps-dir"])
+  if (!options["agent-trigger-gateway"]) throw new Error(usage())
+  await validateAgentTriggerGatewayDirectory(options["agent-trigger-gateway"])
 
   const dockerEnvironment = Object.fromEntries(
     ["PATH", "HOME", "DOCKER_HOST"].flatMap((name) => environment[name] ? [[name, environment[name]]] : []),
@@ -928,6 +997,18 @@ export async function runManagedKernelReleaseBuild(options, {
       await chmod(destination, 0o644)
     }
     const builtinAppsDigest = await sha256FlatTree(stagedBuiltinApps)
+    const gatewayFiles = await validateAgentTriggerGatewayDirectory(options["agent-trigger-gateway"])
+    const stagedGateway = join(pending, "agent-trigger-gateway")
+    await mkdir(stagedGateway, { mode: 0o755 })
+    await chmod(stagedGateway, 0o755)
+    for (const rel of gatewayFiles) {
+      const destination = join(stagedGateway, rel)
+      await mkdir(dirname(destination), { recursive: true, mode: 0o755 })
+      await chmod(dirname(destination), 0o755)
+      await copyFile(join(options["agent-trigger-gateway"], rel), destination, constants.COPYFILE_EXCL)
+      await chmod(destination, 0o644)
+    }
+    const gatewayDigest = await sha256Tree(stagedGateway)
     const attestation = Buffer.from(JSON.stringify({
       schemaVersion: 1,
       sourceCommit: commit,
@@ -950,6 +1031,7 @@ export async function runManagedKernelReleaseBuild(options, {
         { name: "COPYING.VAAPI-MIT", sha256: await sha256File(join(pending, "COPYING.VAAPI-MIT")) },
         { name: "FFMPEG-NOTICE.txt", sha256: await sha256File(join(pending, "FFMPEG-NOTICE.txt")) },
         { name: "chariox-builtin-apps", sha256: builtinAppsDigest },
+        { name: "chariox-agent-trigger-gateway", sha256: gatewayDigest },
       ],
     }))
     await writeFile(join(pending, "build-attestation.json"), attestation, { flag: "wx", mode: 0o644 })

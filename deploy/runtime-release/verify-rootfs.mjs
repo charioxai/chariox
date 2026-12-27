@@ -9,8 +9,44 @@ const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex")
 const BUILD_TARGET = "x86_64-unknown-linux-gnu"
 const SLICE_RELAY_PATH = "/usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/prebuilt/chariox-relay"
 const BUILTIN_APPS_PATH = "/usr/local/share/chariox/apps"
+const AGENT_TRIGGER_GATEWAY_PATH = "/usr/local/share/chariox/agent-trigger-gateway"
+const GATEWAY_REL_PATH = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/
 function fail(message) {
   throw new Error(message)
+}
+
+async function validateAgentTriggerGatewayTree(directory) {
+  const metadata = await lstat(directory).catch((error) =>
+    fail(`agent trigger gateway tree cannot be read: ${error.message}`),
+  )
+  if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+    fail("agent trigger gateway tree must be a directory, not a symlink")
+  }
+  const files = new Set()
+  async function walk(current, prefix = "") {
+    for (const name of (await readdir(current)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0)) {
+      const full = join(current, name)
+      const rel = prefix ? `${prefix}/${name}` : name
+      if (!GATEWAY_REL_PATH.test(rel) || rel.split("/").some((part) => part === "." || part === "..")) {
+        fail(`agent trigger gateway tree contains unsupported path: ${rel}`)
+      }
+      const stat = await lstat(full)
+      if (stat.isSymbolicLink()) fail(`agent trigger gateway tree contains a symbolic link: ${rel}`)
+      if (stat.isDirectory()) {
+        await walk(full, rel)
+      } else if (stat.isFile()) {
+        files.add(rel)
+      } else {
+        fail(`agent trigger gateway tree contains unsupported file type: ${rel}`)
+      }
+    }
+  }
+  await walk(directory)
+  for (const required of ["agent-trigger-main.mjs", "agent-trigger-assets/viewer.js"]) {
+    if (!files.has(required)) {
+      fail(`agent trigger gateway tree is missing required file ${required}`)
+    }
+  }
 }
 
 async function validateBuiltinAppsTree(directory) {
@@ -239,7 +275,8 @@ async function verifyBuilderAttestation(
   if (!verifiedArtifactDigests.has("chariox-builtin-apps")) {
     fail("release manifest is missing required built-in Apps tree chariox-builtin-apps")
   }
-  const expectedCount = 3 + (attestsAppBinaries ? 3 : 0) + (attestsDisplayCodecs ? codecNames.length : 0) + 1
+  const attestsGateway = verifiedArtifactDigests.has("chariox-agent-trigger-gateway")
+  const expectedCount = 3 + (attestsAppBinaries ? 3 : 0) + (attestsDisplayCodecs ? codecNames.length : 0) + 1 + (attestsGateway ? 1 : 0)
   if (
     attestation.schemaVersion !== 1 ||
     attestation.sourceCommit !== manifest.sourceCommit ||
@@ -264,6 +301,7 @@ async function verifyBuilderAttestation(
     ] : []),
     ...(attestsDisplayCodecs ? codecNames.map((name) => [name, verifiedArtifactDigests.get(name)]) : []),
     ["chariox-builtin-apps", verifiedArtifactDigests.get("chariox-builtin-apps")],
+    ...(attestsGateway ? [["chariox-agent-trigger-gateway", verifiedArtifactDigests.get("chariox-agent-trigger-gateway")]] : []),
   ]
   for (const [index, artifact] of attestation.artifacts.entries()) {
     validateObjectKeys(artifact, ["name", "sha256"], "builder attestation artifact")
@@ -364,6 +402,12 @@ async function verifyRootfs(rootfs, expectedDigest, trustedKeyPath, trustedBuild
         fail("chariox-builtin-apps must be a directory at /usr/local/share/chariox/apps")
       }
       await validateBuiltinAppsTree(path)
+    }
+    if (artifact.name === "chariox-agent-trigger-gateway") {
+      if (artifact.path !== AGENT_TRIGGER_GATEWAY_PATH || !metadata.isDirectory()) {
+        fail("chariox-agent-trigger-gateway must be a directory at /usr/local/share/chariox/agent-trigger-gateway")
+      }
+      await validateAgentTriggerGatewayTree(path)
     }
     const digest = metadata.isDirectory() ? await sha256Tree(path) : await readRegularFile(path, "release artifact", Number.MAX_SAFE_INTEGER).then(() => sha256File(path))
     if (digest !== artifact.sha256) fail(`release artifact ${artifact.name} is corrupted`)
