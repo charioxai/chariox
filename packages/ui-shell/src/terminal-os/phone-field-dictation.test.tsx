@@ -906,3 +906,105 @@ test("waiting microphone in phone field cancels on typing before first sound and
   assert.equal(doc.querySelector("[data-dictation-inline]"), null, "late sound after typing must not start listening")
   assert.equal(input.value, "hello edited world", "person's typed text must stay intact")
 })
+
+test("floating Dictate pill stays visible as starting during waiting, cancels on second tap, and clears target on Escape or permission refusal", async t => {
+  const dom = new JSDOM(`<!doctype html><body><div class="terminal-os"><div class="shell"><input id="q" type="search" /></div></div></body>`, { url: "https://chariox.test/", pretendToBeVisual: true })
+  const win = dom.window, doc = win.document
+  const previous = { window: globalThis.window, document: globalThis.document, HTMLElement: globalThis.HTMLElement, IS_REACT_ACT_ENVIRONMENT: (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT }
+  Object.assign(globalThis, { window: win, document: doc, HTMLElement: win.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true })
+  const viewport = Object.assign(new win.EventTarget(), { offsetTop: 0, height: 844 })
+  Object.defineProperty(win, "visualViewport", { value: viewport })
+  const host = doc.body.appendChild(doc.createElement("div"))
+  const root = createRoot(host)
+  t.after(() => {
+    setPhoneFieldDictating(false)
+    act(() => { root.unmount() })
+    Object.assign(globalThis, previous)
+    dom.window.close()
+  })
+
+  const deps = makeWaitingStreamingDeps("urgent")
+  const input = doc.querySelector<HTMLInputElement>("#q")!
+  input.value = "hello world"
+
+  await act(async () => {
+    root.render(<PhoneFieldDictation navigator={deps.navigator} kernelId={deps.kernelId} dictationRecorder={deps.recorder} />)
+  })
+  await settle()
+
+  // Focus field -> idle floating Dictate pill appears at its anchored position.
+  await act(async () => {
+    input.focus()
+    input.setSelectionRange(5, 5)
+    input.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }))
+  })
+  await settle()
+  const pillBefore = doc.querySelector<HTMLButtonElement>("[data-phone-field-dictation] [data-action='field-dictation-mic']")
+  assert.ok(pillBefore, "floating Dictate pill mounts on focus")
+  const topBefore = doc.querySelector<HTMLElement>("[data-phone-field-dictation]")?.style.top
+
+  // Tap floating Dictate pill -> enters "starting"; pill MUST stay visible in its place saying mic is starting.
+  await act(async () => { pillBefore.click() })
+  await settle()
+  const pillStarting = doc.querySelector<HTMLButtonElement>("[data-phone-field-dictation] [data-action='field-dictation-mic']")
+  assert.ok(pillStarting, "floating Dictate pill must remain visible during starting so the person can cancel")
+  assert.equal(pillStarting.getAttribute("data-dictation-phase"), "starting")
+  assert.match(pillStarting.textContent ?? "", /starting/i, "pill says the microphone is starting")
+  assert.equal(doc.querySelector<HTMLElement>("[data-phone-field-dictation]")?.style.top, topBefore, "pill stays in the same place during starting")
+  assert.equal(doc.querySelector("[data-dictation-inline]"), null, "no listening waveform before first sound")
+
+  // Second tap on the starting pill cancels cleanly, clears state, and ignores late sound.
+  const staleEmit1 = deps.emitPcm()
+  assert.ok(staleEmit1, "recorder is waiting before first sound")
+  await act(async () => { pillStarting.click() })
+  await settle()
+  assert.equal(deps.aborted(), 1, "second tap on starting pill aborts waiting microphone")
+  assert.equal(isPhoneFieldDictating(), false, "phoneFieldDictating clears on second tap")
+  assert.equal(doc.querySelector("[data-phone-field-dictation]"), null, "pill hides once cancelled from blurred field")
+  await act(async () => { staleEmit1(deps.speech) })
+  await settle()
+  assert.equal(input.value, "hello world", "late audio after cancel does not alter field")
+
+  // Escape during starting cancels cleanly and clears saved target/anchor/base text.
+  await act(async () => {
+    input.focus()
+    input.setSelectionRange(5, 5)
+    input.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }))
+  })
+  await settle()
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-mic']")!.click() })
+  await settle()
+  const staleEmit2 = deps.emitPcm()
+  assert.ok(doc.querySelector("[data-action='field-dictation-mic'][data-dictation-phase='starting']"))
+  await act(async () => {
+    doc.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+  await settle()
+  assert.equal(deps.aborted(), 2, "Escape aborts waiting microphone")
+  assert.equal(isPhoneFieldDictating(), false, "Escape clears phoneFieldDictating")
+  assert.equal(doc.querySelector("[data-phone-field-dictation]"), null, "pill hides after Escape")
+  await act(async () => { staleEmit2?.(deps.speech) })
+  await settle()
+  assert.equal(input.value, "hello world")
+
+  // Microphone refused during starting clears state and shows the plain error banner.
+  const refuseRecorder: DictationRecorder = {
+    async begin() { throw Object.assign(new Error("Permission denied"), { name: "NotAllowedError" }) },
+    async beginLive() { throw Object.assign(new Error("Permission denied"), { name: "NotAllowedError" }) },
+  }
+  await act(async () => {
+    root.render(<PhoneFieldDictation navigator={deps.navigator} kernelId={deps.kernelId} dictationRecorder={refuseRecorder} />)
+  })
+  await settle()
+  await act(async () => {
+    input.focus()
+    input.setSelectionRange(5, 5)
+    input.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }))
+  })
+  await settle()
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-mic']")!.click() })
+  await settle()
+  await settle()
+  assert.equal(isPhoneFieldDictating(), false, "permission refusal clears phoneFieldDictating")
+  assert.ok(doc.querySelector("[data-dictation-problem]"), "permission refusal surfaces error banner")
+})

@@ -293,8 +293,13 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     } else if (wasDictatingRef.current || !recordingTargetRef.current) {
       wasDictatingRef.current = false
       setPhoneFieldDictating(false)
+      if (!wrotePartialRef.current && !dictation.micMuted) {
+        recordingTargetRef.current = null
+        anchorRef.current = null
+        baseTextRef.current = null
+      }
     }
-  }, [dictation.phase])
+  }, [dictation.phase, dictation.micMuted])
 
   useEffect(() => () => {
     setPhoneFieldDictating(false)
@@ -425,14 +430,18 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
   }, [])
 
   const livePhase = isDictationLive(dictation.phase) ? dictation.phase : null
+  const showStartingPill = dictation.phase === "starting" && !keyboardVisible && !problem
   const showIdlePill = Boolean(focusedField) && !keyboardVisible && dictation.phase === "idle" && !problem
-  const visible = showIdlePill || livePhase !== null || Boolean(problem)
+  const showPill = showIdlePill || showStartingPill
+  const visible = showPill || livePhase !== null || Boolean(problem)
 
   // Anchor from the visual viewport bottom via `top` (matching PhoneSheetControls's coordinate system)
   // so the pill sits directly above Wayland squeekboard / mobile OSKs even when innerHeight === visualViewport.height.
   // Before the first picture, so it never shows at the foot of the screen first.
   useLayoutEffect(() => {
-    const view = focusedField?.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null)
+    const recordingForView = recordingTargetRef.current
+    const targetDoc = focusedField?.ownerDocument ?? (recordingForView?.kind === "field" ? recordingForView.field.ownerDocument : recordingForView?.target.element.ownerDocument)
+    const view = targetDoc?.defaultView ?? (typeof window !== "undefined" ? window : null)
     const viewport = view?.visualViewport
     if (!visible || !view || !viewport) { setViewportBottom(null); return }
     let raf = 0
@@ -561,18 +570,20 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
           }}
         />
       ) : null}
-      {showIdlePill ? (
+      {showPill ? (
         <button
           type="button"
           className="phone-field-dictation-pill"
           data-action="field-dictation-mic"
-          aria-label="Dictate into field"
+          data-dictation-phase={dictation.phase}
+          aria-label={showStartingPill ? "Cancel starting microphone" : "Dictate into field"}
+          aria-busy={showStartingPill || undefined}
           onMouseDown={event => event.preventDefault()}
           onPointerDown={event => event.preventDefault()}
-          onClick={startDictating}
+          onClick={showStartingPill ? cancelDictating : startDictating}
         >
           <Icon name="mic" />
-          <span>Dictate</span>
+          <span>{showStartingPill ? "Starting microphone…" : "Dictate"}</span>
         </button>
       ) : null}
     </div>,
