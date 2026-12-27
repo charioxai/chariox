@@ -35,6 +35,7 @@ import { ActionNoticeProvider, DataProvider } from "../data/data-context.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { SelectedMachineContext, type SelectedMachine } from "../selected-machine.js"
 import { customizeChunk, SettingsWindow, type SettingsServices } from "../settings-window.js"
+import { terminalOsStyles } from "../styles.js"
 import { captureUiErrors } from "../test-ui-errors.js"
 
 // Settings draws here without its chunk, which loads the window resources' decoders before the window's first read.
@@ -1237,5 +1238,42 @@ test("row 1399: Power panel explains why a plugged-in device is not charging for
 
   await pushPower({ battery_percent: 86, state: "discharging", on_external_power: false, warning: "none" })
   assert.ok(!reasonRow(), "no not-charging reason while unplugged on battery")
+  assert.deepEqual(errors.scopes(), [])
+})
+
+test("row 2583: Settings > Location wraps toggle descriptions instead of truncating them with ellipsis", async t => {
+  const errors = captureUiErrors(t)
+  const desktop = makeKernel("k-desktop", "ns3042610", 1103)
+  const harness = makeHarness(t, { kernels: [desktop], areasByKernel: { "k-desktop": fullAreas } })
+  const style = document.createElement("style")
+  style.textContent = terminalOsStyles
+  document.head.append(style)
+  t.after(() => style.remove())
+
+  await harness.render(desktop.id)
+  await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-settings-section='location']")!.click())
+  await flush()
+  await act(async () => {
+    harness.pushSnapshot(desktop.id, "device_area", "location", {
+      result: { op: "location", location: { enabled: false, allow_agents: false, in_use: false, tracking: false, actor: null, interval_s: null, issue: null } },
+    })
+  })
+  await flush()
+
+  const panel = harness.shell.querySelector<HTMLElement>("[data-device-panel='location']")
+  assert.ok(panel, "Location panel rendered")
+  const rows = [...panel.querySelectorAll<HTMLLabelElement>("label.status-row.settings-kernel")]
+  assert.equal(rows.length, 2, "Location panel renders both toggle rows")
+  const descriptions = rows.map(row => row.querySelector<HTMLElement>(".kernel-choice-name > small"))
+  assert.match(descriptions[0]?.textContent ?? "", /Turning this off stops tracking and clears the last run\./)
+  assert.match(descriptions[1]?.textContent ?? "", /When Location is on, all agents and Assistants can get a fix, start or stop tracking and read the last run\. They may share results with their providers\./)
+
+  for (const [index, row] of rows.entries()) {
+    assert.equal(row.classList.contains("settings-row-wraps"), true, `Location toggle row ${index} must opt into settings-row-wraps`)
+    const small = descriptions[index]!
+    const computed = window.getComputedStyle(small)
+    assert.equal(computed.whiteSpace, "normal", `Location description ${index} must wrap (white-space: normal)`)
+    assert.equal(computed.overflow, "visible", `Location description ${index} must not clip (overflow: visible)`)
+  }
   assert.deepEqual(errors.scopes(), [])
 })
