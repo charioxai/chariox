@@ -1991,6 +1991,28 @@ async fn row_2265_agent_hang_up_busy_keeps_conversation_open_and_retry_ends_call
     );
 }
 
+#[test]
+fn row_2269_provider_failure_wins_the_race_to_queue_a_farewell() {
+    let conversation = AgentConversation::new(
+        "call-2269-handover".into(),
+        "session-2269".into(),
+        "agent-1".into(),
+        "Take a message.".into(),
+        Box::new(|| {}),
+    );
+    // The provider can fail after say_goodbye checked the call but before it
+    // acquires the speech queue. Only the handover line belongs in the queue.
+    assert!(conversation.agent_failed("The call agent stopped responding."));
+    conversation.queue_farewell("Thanks, goodbye.");
+    assert_eq!(
+        conversation.take_speech_after_caller(false).as_deref(),
+        Some("One moment, please.")
+    );
+    assert_eq!(conversation.take_speech_after_caller(false), None);
+    assert!(!conversation.farewell_queued());
+    assert!(conversation.ended().is_none());
+}
+
 #[tokio::test]
 async fn row_2269_provider_failure_during_say_goodbye_never_queues_farewell() {
     let phone = Phone::new("calls-agent-2269-failed-during-goodbye").await;
