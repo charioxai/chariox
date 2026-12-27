@@ -3663,6 +3663,25 @@ test('the shown Tab freezes while nobody watches or acts, and the next request w
 
 for (const position of ['shown', 'background']) {
   const grace = 120_000;
+  test(`an unwatched ${position} agent Tab schedules one check before its freeze deadline`, () => using(async ({ host }) => {
+    const opened = await host.request({ op: 'open', url: 'https://example.com/counter' });
+    const tab = host.tabs.get(opened.tab_id);
+    const other = await host.request({ op: 'open', url: 'https://example.com/other' });
+    host.activeTarget = position === 'shown' ? tab.target_id : host.tabs.get(other.tab_id).target_id;
+    host.mirror.streams.set('viewer', { tab_id: other.tab_id });
+    const now = Date.now();
+    host.noteAgentTabActivity(tab, now - 40_000);
+    host.usedAt = now - 40_000;
+    host.tabUnwatchedAt.set(tab.tab_id, now - 10_000);
+    let checks = 0;
+    const check = host.freezeIdleShown.bind(host);
+    host.freezeIdleShown = () => { checks++; return check(); };
+    host.scheduleUnwatchedCheck();
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(checks, 1, 'check for media once without polling for the freeze');
+    assert.equal(host.unwatchedTimerAt, now - 40_000 + grace);
+  }));
+
   test(`an unwatched ${position} agent Tab runs between reads for ${grace} ms without a capture lease`, () => using(async ({ host }) => {
     const opened = await host.request({ op: 'open', url: 'https://example.com/counter' });
     const tab = host.tabs.get(opened.tab_id);

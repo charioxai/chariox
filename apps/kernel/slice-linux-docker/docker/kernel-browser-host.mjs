@@ -2843,9 +2843,8 @@ export class KernelBrowserHost {
   isTabTransferring(tab) {
     return this.hasActiveDownload(tab) || this.hasActiveUpload(tab);
   }
-  withinAgentFreezeGrace(tab, now = Date.now()) {
-    const lastAgent = this.agentActivity.get(tab.tab_id);
-    return lastAgent !== undefined && now - lastAgent < AGENT_FREEZE_IDLE_MS;
+  agentFreezeDeadline(tabId) {
+    return (this.agentActivity.get(tabId) ?? -Infinity) + AGENT_FREEZE_IDLE_MS;
   }
   noteAgentTabActivity(tab, now = Date.now()) {
     if (!tab) return;
@@ -2877,7 +2876,7 @@ export class KernelBrowserHost {
         } else if (!this.isTabPlayingBackgroundAudio(tab)) {
           const freezeGrace = tab.target_id === this.activeTarget ? this.shownIdleMs : this.backgroundFreezeMs;
           const baseAt = tab.target_id === this.activeTarget ? Math.max(this.usedAt, unwatchedSince) : unwatchedSince;
-          nextAt = Math.min(nextAt, baseAt + freezeGrace);
+          nextAt = Math.min(nextAt, Math.max(baseAt + freezeGrace, this.agentFreezeDeadline(tabId)));
         }
       }
     }
@@ -3154,7 +3153,7 @@ export class KernelBrowserHost {
         continue;
       }
       if (now - unwatchedSince < this.backgroundFreezeMs) continue;
-      if (this.withinAgentFreezeGrace(tab, now)) continue;
+      if (now < this.agentFreezeDeadline(tab.tab_id)) continue;
       try {
         await this.withTargetFreeze(tab.target_id, async () => {
           const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
@@ -3213,7 +3212,7 @@ export class KernelBrowserHost {
         ? Math.max(this.usedAt, activeUnwatchedBefore)
         : this.usedAt;
       if (this.frozenTargets.has(target) || this.running || !this.browser || !target || this.watched() || Date.now() - idleSince < this.shownIdleMs) return;
-      if (activeTab && this.withinAgentFreezeGrace(activeTab)) return;
+      if (activeTab && Date.now() < this.agentFreezeDeadline(activeTab.tab_id)) return;
       if (activeTab && this.isTabTransferring(activeTab)) {
         const now = Date.now();
         this.tabUnwatchedAt.set(activeTab.tab_id, now);
