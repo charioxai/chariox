@@ -1757,3 +1757,72 @@ test("row 2575: Store explains a locked phone, keeps it selected, and reloads au
   for (let i = 0; i < 20 && shell.doc.querySelector("[data-store-action-error]"); i++) await settle()
   assert.equal(shell.doc.querySelector("[data-store-action-error]"), null, "lock install error clears automatically on unlock")
 })
+
+test("Store search shows an accessible Clear search button while non-empty and clears and refocuses on press", async t => {
+  const shell = await mount(t)
+  const orig = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async <T,>(request: Parameters<typeof orig>[0]): Promise<T> => {
+    if ("Store" in request && (request.Store as { action?: string }).action === "list") {
+      return {
+        Store: {
+          result: {
+            kind: "listed",
+            store_url: "https://store.example",
+            generated_at_ms: 1_800_000_000_000,
+            expires_at_ms: 1_802_592_000_000,
+            publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+            apps: [
+              {
+                app_id: "com.chariox.mail",
+                display_name: "Mail",
+                summary: "Email",
+                category: "Communication",
+                version: "1.0.0",
+                publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+                runtime_engine: "node",
+                icon_data_url: null,
+                status: "not_installed",
+              },
+              {
+                app_id: "com.chariox.calendar",
+                display_name: "Calendar",
+                summary: "Schedule",
+                category: "Productivity",
+                version: "1.0.0",
+                publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+                runtime_engine: "node",
+                icon_data_url: null,
+                status: "not_installed",
+              },
+            ],
+          },
+        },
+      } as T
+    }
+    return orig<T>(request)
+  }
+  await openStore(shell)
+  const input = shell.doc.querySelector<HTMLInputElement>("[data-store-search]")!
+  assert.ok(input, "Store search input present")
+  assert.equal(shell.doc.querySelector("[data-store-search-clear]"), null, "Clear search button hidden when empty")
+  assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.mail']"))
+  assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.calendar']"))
+
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input, "Mail")
+    input.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await settle()
+  const clearBtn = shell.doc.querySelector<HTMLButtonElement>("button[data-store-search-clear]")
+  assert.ok(clearBtn, "Clear search button appears when text is entered")
+  assert.equal(clearBtn.getAttribute("aria-label"), "Clear search")
+  assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.mail']"))
+  assert.equal(shell.doc.querySelector("[data-store-card='com.chariox.calendar']"), null, "filtered while query is set")
+
+  await act(async () => { clearBtn.click() })
+  await settle()
+  assert.equal(input.value, "", "query cleared")
+  assert.equal(shell.doc.querySelector("[data-store-search-clear]"), null, "Clear search button hidden after clearing")
+  assert.equal(shell.doc.activeElement, input, "focus returns to search input after clearing")
+  assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.calendar']"), "all apps restored after clearing")
+})
