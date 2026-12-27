@@ -666,7 +666,7 @@ async fn first_prompt_after_restart_asks_for_the_vault_unlock_and_starts() {
     let agent = KernelSessionService::new(&mut app)
         .spawn_agent(
             CreateAgentRequest::new(session.id(), "claude")
-                .with_model("claude-sonnet")
+                .with_model("claude-sonnet-4-6")
                 .with_account_profile(profile.profile_id.clone()),
         )
         .expect("Claude agent should create");
