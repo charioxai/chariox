@@ -54,9 +54,9 @@ def rgb(colour):
     return tuple(int(part) for part in colour[4:-1].split(", "))
 
 
-def place(box, letters=32):
-    """`letters` is the size of the name's letters: a long name makes them smaller, and what is below it moves up."""
-    return {edge: (a * WIDTH + b * HEIGHT + c * STATUS + d * letters + e) * SCALE for edge, (a, b, c, d, e) in box.items()}
+def place(box, second_line=0):
+    """`second_line` is 1 for a name that takes two lines: everything around it moves."""
+    return {edge: (a * WIDTH + b * HEIGHT + c * STATUS + d * second_line + e) * SCALE for edge, (a, b, c, d, e) in box.items()}
 
 
 def ink(picture, box):
@@ -70,13 +70,13 @@ def near(one, other):
     return all(abs(a - b) <= 2 for a, b in zip(one, other))
 
 
-def parts_in_place(what, picture, screen, base):
+def parts_in_place(what, picture, screen, base, second_line=0):
     """Each filled part: its colour just inside its left and right edges, the ground just outside."""
     ground = rgb(LOOK[screen]["ground"][base]["background"])
     for part, look in LOOK[screen].items():
         if "box" not in look or not look[base].get("background", "rgba").startswith("rgb("):
             continue
-        box, fill = place(look["box"]), rgb(look[base]["background"])
+        box, fill = place(look["box"], second_line), rgb(look[base]["background"])
         middle = box["y"] + box["height"] / 2
         seen = [picture.getpixel((round(x), round(middle))) for x in (box["x"] - 4, box["x"] + 5, box["x"] + box["width"] - 6, box["x"] + box["width"] + 3)]
         check(f"{what}: {part}", all(map(near, seen, (ground, fill, fill, ground))), seen)
@@ -129,28 +129,39 @@ said = [picture._labels[part].get_text() for part in ("name", "status")]
 check("a caller who hides the number", said == ["Unknown caller", "Incoming call"], said)
 glass("hidden")
 picture.show(ringing=True, call={**CALL, "name": None}, dark=False)
-glass("number")
+parts_in_place("a caller without a name: the phone sign", glass("number"), "ringing_unknown", "light")
+check("a caller without a name has no initials", "avatar" not in picture._labels)
 check("a caller without a name: the number", picture._labels["name"].get_text() == "+358 401 234567", picture._labels["name"].get_text())
 
-# The same names as in the pictures of the page (apps/ui/phone-call-look.mjs).
-for screen in ("ringing", "answered"):
+# The same callers as in the pictures of the page (apps/ui/phone-call-look.mjs).
+LONG_NAMES = [({"name": "Maximiliane von Hohenstein"}, "long", False), ({"name": "Maximiliane Alexandra Philippa von Hohenstein-Example"}, "longest", True)]
+LONG_NUMBER = [({"name": " ", "number": "+358401234567890123456"}, "long", False)]
+for screen, callers in (("ringing", LONG_NAMES), ("answered", LONG_NAMES), ("ringing_unknown", LONG_NUMBER)):
     look = LOOK[screen]
     call = {**CALL, "answered_at_ms": round((time.time() - 72) * 1000) if screen == "answered" else None}
-    for name, picture_name, cut in (("Maximiliane von Hohenstein", "long", False), ("Maximiliane Alexandra von Hohenstein-Example", "longest", True)):
-        picture.show(ringing=screen == "ringing", call={**call, "name": name}, dark=False)
+    for caller, picture_name, cut in callers:
+        picture.show(ringing=screen != "answered", call={**call, **caller}, dark=False)
+        if screen == "answered":
+            turn(own.HANG_UP_AFTER_SECS)
         seen = glass(f"{screen}-light-{picture_name}")
+        what = f"{screen}, {picture_name} caller"
+        parts_in_place(what, seen, screen, "light", second_line=1)
+        layout = picture._labels["name"].get_layout()
+        check(f"{what}: two lines", layout.get_line_count() == 2, layout.get_line_count())
+        check(f"{what}: cut only after the second", layout.is_ellipsized() == cut)
         letters = {part: label.get_style_context().get_property("font-size", Gtk.StateFlags.NORMAL) for part, label in picture._labels.items()}
-        what = f"{screen}, {picture_name} name"
-        size = letters["name"]
-        check(f"{what}: the size of its letters", abs(size - look["name"]["smallest"]) < 0.01 if cut else look["name"]["smallest"] < size < look["name"]["largest"], size)
-        check(f"{what}: cut only at the smallest size", picture._labels["name"].get_layout().is_ellipsized() == cut)
-        box = place(look["name"]["box"], size)
-        left, _top, right, _bottom = ink(seen, box)
-        check(f"{what}: from edge to edge", left <= 10 and -40 <= right - box["width"] <= 0, (left, right, box["width"]))
-        box = place(look["status"]["box"], size)
+        check(f"{what}: no letters get smaller", (letters["name"], letters["status"]) == (32, 14), letters)
+        # Both lines have ink where the page has them: from a capital's top to the line's foot.
+        box = place(look["name"]["box"], 1)
+        height = look["name"]["lineHeight"] * SCALE
+        sign = place(look["avatar" if "avatar" in look else "badge"]["box"], 1)
+        check(f"{what}: the round sign ends above the letters", sign["y"] + sign["height"] <= box["line"] - height - 50, (sign, box))
+        for number, foot in enumerate((box["line"] - height, box["line"]), 1):
+            left, top, right, bottom = ink(seen, {"x": box["x"], "width": box["width"], "y": foot - 50, "height": 50})
+            check(f"{what}: line {number}", left >= 0 and right <= box["width"] and 0 <= top <= 6 and abs(left - (box["width"] - right)) <= (40 if cut else 12), (left, top, right, bottom))
+        box = place(look["status"]["box"], 1)
         _left, top, _right, bottom = ink(seen, {**box, "y": box["y"] - 8, "height": box["height"] + 16})
         check(f"{what}: the line below it", 8 <= top and bottom <= box["height"] + 8, (top, bottom, box["height"]))
-        check(f"{what}: the other letters stay", letters["status"] == 14, letters)
 
 picture.show(ringing=True, call=CALL, dark=False)
 turn(0.1)
