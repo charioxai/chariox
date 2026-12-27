@@ -428,7 +428,7 @@ impl AgentServiceStore {
 
     /// Syncs an agent's durable runtime profile from a provider run that just finished launching.
     /// Preserves explicit effort when a same-family run carries no variant, and never reverts a
-    /// newer profile update that already marked this run stale while it was starting.
+    /// newer profile update that already marked this run stale or ended it while it was starting.
     pub fn sync_agent_profile_from_launched_run_durably(
         &self,
         durable_state_store: &DurableKernelStateStore,
@@ -439,15 +439,18 @@ impl AgentServiceStore {
         let account_selection =
             crate::account_profile::provider_account_selection_for_run(run).to_string();
         let (mut agents, previous, updated) = {
-            // Re-check live `settings_stale` under `provider_store` before acquiring
+            // Re-check live `settings_stale` and `Ended` under `provider_store` before acquiring
             // `agent_store` (matching `provider_store` -> `agent_store` lock order), then
             // release `provider_store` before appending to SQLite.
             let providers = provider_store.map(crate::provider::ProviderProcessServiceStore::read);
             let run_settings_stale = run.settings_stale()
-                || providers
-                    .as_ref()
-                    .and_then(|service| service.get_run(run.id()).ok())
-                    .is_some_and(|live| live.settings_stale());
+                || run.state() == crate::provider::ProviderRunState::Ended
+                || providers.as_ref().is_some_and(|service| {
+                    service.get_run(run.id()).map_or(true, |live| {
+                        live.settings_stale()
+                            || live.state() == crate::provider::ProviderRunState::Ended
+                    })
+                });
             let mut agents = self.write();
             let previous = agents.get_agent(agent_id)?;
             let updated = if run_settings_stale {
@@ -485,9 +488,12 @@ impl AgentServiceStore {
                     &account_selection,
                     model.as_deref(),
                 );
-                let merged_resume = run
-                    .resume_state()
-                    .with_preserved_remembered_sessions(&transitioned);
+                let merged_resume = if run.resume_state().is_empty() {
+                    transitioned
+                } else {
+                    run.resume_state()
+                        .with_preserved_remembered_sessions(&transitioned)
+                };
                 agents.set_agent_runtime_profile_with_account_profile(
                     agent_id,
                     run.provider(),

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1134 (`docs/ASSISTANTS.md`): assistants through the real router. The first one is made the
 //! default, a second can take over the default, its thread is a hidden Room that no Rooms list shows,
 //! and the thread has only one root.
@@ -2697,4 +2700,294 @@ async fn locked_press_finds_default_assistant_before_sign_in_has_been_checked() 
     task.abort();
     let _ = task.await;
     state.shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2611_ended_prewarm_launch_sync_does_not_revert_provider_or_lose_conversation_link() {
+    let home = crate::test_support::TestWorktree::new("row_2611_ended_prewarm_launch_sync");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let (provider, initial_model) = CHOICES;
+
+    let AssistantsResult::Ensured { assistant, .. } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "ensure_default", "provider": provider, "model": initial_model,
+        }),
+    )
+    .await
+    else {
+        panic!("expected ensured default assistant")
+    };
+
+    // Wait for the real background prewarm run to reach Running, then capture its pre-termination
+    // snapshot (the exact `run` value held inside `finish_provider_launch_success` between
+    // `finish_current_launch` and `sync_agent_profile_from_launched_run_durably`).
+    let mut running_prewarm = None;
+    for _ in 0..200 {
+        if let Some(run) = session_runs(&app, &assistant.thread.session_id)
+            .await
+            .into_iter()
+            .find(|run| {
+                run.agent_instance_id() == Some(assistant.thread.agent_id.as_str())
+                    && run.state() == crate::provider::ProviderRunState::Running
+            })
+        {
+            running_prewarm = Some(run);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let running_prewarm = running_prewarm.expect("assistant prewarm run should reach Running");
+    assert!(!running_prewarm.settings_stale());
+
+    offer_models(&app, "claude", &["opus", "sonnet"]).await;
+    offer_models(&app, "codex", &["gpt-5.5"]).await;
+
+    // Idle switch to Claude terminates the prewarm run (`Ended`, `settings_stale == false`) and
+    // commits the Claude profile.
+    owner(
+        &router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "claude",
+                "model": "sonnet",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant to claude should succeed");
+
+    // Replaying the delayed `sync_agent_profile_from_launched_run_durably` with the pre-termination
+    // `Running` snapshot must observe the live `Ended` state and leave Claude intact.
+    {
+        let guard = app.lock().await;
+        let live_prewarm = guard.providers().get_run(running_prewarm.id()).unwrap();
+        assert_eq!(
+            live_prewarm.state(),
+            crate::provider::ProviderRunState::Ended
+        );
+        assert!(!live_prewarm.settings_stale());
+        let durable = guard.durable_state_store();
+        guard
+            .agents()
+            .sync_agent_profile_from_launched_run_durably(
+                &durable,
+                Some(guard.providers()),
+                &assistant.thread.agent_id,
+                &running_prewarm,
+            )
+            .expect("ended launch sync should be a no-op");
+        let after_sync = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap();
+        assert_eq!(
+            after_sync.provider(),
+            "claude",
+            "ended prewarm launch sync must not revert assistant provider back to dev-stub"
+        );
+        let claude_account = after_sync.provider_account_profile().to_string();
+        guard
+            .agents()
+            .set_agent_provider_resume_state_durably(
+                &durable,
+                &assistant.thread.agent_id,
+                crate::provider::ProviderResumeState::from_claude_session_id("claude-conv-2611"),
+                "claude-run-2611",
+                ("claude", claude_account.as_str()),
+            )
+            .unwrap();
+    }
+
+    owner(
+        &router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "codex",
+                "model": "gpt-5.5",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant to codex should succeed");
+    owner(
+        &router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "claude",
+                "model": "opus",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant back to claude should succeed");
+
+    let guard = app.lock().await;
+    let agent = guard
+        .agents()
+        .get_agent(&assistant.thread.agent_id)
+        .unwrap();
+    assert_eq!(
+        agent.provider_resume_state().claude_session_id(),
+        Some("claude-conv-2611"),
+        "switching back to claude must restore its conversation link after ended prewarm sync"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2611_empty_resume_launch_sync_preserves_active_conversation_link() {
+    let home = crate::test_support::TestWorktree::new("row_2611_empty_resume_launch_sync");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let (provider, initial_model) = CHOICES;
+
+    let AssistantsResult::Ensured { assistant, .. } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "ensure_default", "provider": provider, "model": initial_model,
+        }),
+    )
+    .await
+    else {
+        panic!("expected ensured default assistant")
+    };
+
+    offer_models(&app, "claude", &["opus", "sonnet"]).await;
+    offer_models(&app, "codex", &["gpt-5.5"]).await;
+
+    owner(
+        &router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "claude",
+                "model": "sonnet",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant to claude should succeed");
+    let claude_account = {
+        let guard = app.lock().await;
+        let durable = guard.durable_state_store();
+        let claude_account = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap()
+            .provider_account_profile()
+            .to_string();
+        guard
+            .agents()
+            .set_agent_provider_resume_state_durably(
+                &durable,
+                &assistant.thread.agent_id,
+                crate::provider::ProviderResumeState::from_claude_session_id("claude-conv-2611b"),
+                "claude-run-2611b",
+                ("claude", claude_account.as_str()),
+            )
+            .unwrap();
+        claude_account
+    };
+
+    owner(
+        &router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "codex",
+                "model": "gpt-5.5",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant to codex should succeed");
+
+    // Simulate a same-provider Codex run (such as a deferred-start prewarm) whose launch finishes
+    // with an empty `resume_state` after the agent already recorded its active Codex thread link.
+    {
+        let guard = app.lock().await;
+        let durable = guard.durable_state_store();
+        let codex_account = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap()
+            .provider_account_profile()
+            .to_string();
+        guard
+            .agents()
+            .set_agent_provider_resume_state_durably(
+                &durable,
+                &assistant.thread.agent_id,
+                crate::provider::ProviderResumeState::from_codex_thread_id("codex-thread-2611b"),
+                "codex-run-2611b",
+                ("codex", codex_account.as_str()),
+            )
+            .unwrap();
+
+        let empty_codex_request = crate::provider::LaunchProviderRequest::new(
+            &assistant.thread.session_id,
+            "codex",
+            "codex",
+            &codex_account,
+            "gpt-5.5",
+        )
+        .with_assistant()
+        .with_agent_id(assistant.thread.agent_id.clone());
+        let empty_codex_run = crate::provider::RuntimeProviderRun::new(
+            "codex-prewarm-run-2611b",
+            &empty_codex_request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: "codex-prewarm-run-2611b".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        assert!(empty_codex_run.resume_state().is_empty());
+
+        guard
+            .agents()
+            .sync_agent_profile_from_launched_run_durably(
+                &durable,
+                None,
+                &assistant.thread.agent_id,
+                &empty_codex_run,
+            )
+            .expect("empty-resume launch sync should succeed");
+
+        let after_sync = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap();
+        assert_eq!(
+            after_sync.provider_resume_state().codex_thread_id(),
+            Some("codex-thread-2611b"),
+            "an empty-resume launch sync must not wipe the agent's active codex conversation link"
+        );
+        assert_eq!(
+            after_sync
+                .provider_resume_state()
+                .remembered_session_id("claude", &claude_account),
+            Some("claude-conv-2611b"),
+            "remembered claude conversation link must remain intact"
+        );
+    }
 }
