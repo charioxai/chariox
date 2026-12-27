@@ -5,6 +5,8 @@
 // a single speech-gated uplink leveler (lifts quiet speech toward -26 dBFS without lifting silence or downlink echo),
 // and gap-free playback of PCM frames directly to a persistent hardware audio context with a small jitter lead.
 import { reportUiError } from "../ui-error.js"
+import { dictationMessage, DictationRecorderError } from "@chariox/terminal-domain"
+import { openRealMicrophoneStream } from "@chariox/ui-web-platform/browser-microphone"
 import { UplinkVoiceLeveler } from "./uplink-voice-leveler.js"
 
 export interface LiveVoicePageTelemetry {
@@ -187,14 +189,21 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       if (!mediaDevices?.getUserMedia) {
         throw new Error("This browser does not expose a microphone.")
       }
-      const stream = await mediaDevices.getUserMedia({
-        audio: {
+      let stream: MediaStream
+      try {
+        stream = await openRealMicrophoneStream({
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: false,
           channelCount: 1,
-        },
-      })
+        })
+      } catch (error) {
+        if (error instanceof DictationRecorderError) {
+          const notice = error.failure === "aborted" || error.failure === "modelNeeded" ? "stopped" : error.failure
+          throw new Error(dictationMessage(notice))
+        }
+        throw error
+      }
       const AudioCtx = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
         ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
       if (!AudioCtx) {
