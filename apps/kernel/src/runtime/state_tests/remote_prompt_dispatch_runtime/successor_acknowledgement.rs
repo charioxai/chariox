@@ -918,13 +918,17 @@ async fn a_settings_update_written_over_an_acknowledgement_keeps_the_acknowledge
     );
 }
 
-/// Whoever finds a message recorded as taken by the other machine finds it in the open windows
-/// too. The commit that stores the receipt shows it, a commit that fails does not, and a later
-/// acknowledgement does not show it again.
-#[tokio::test]
-async fn the_receipt_of_a_message_and_its_echo_are_visible_together_and_once() {
-    use crate::runtime::state::remote_prompt_owned_state::RemotePromptDispatchSettlement;
-    for queued in [true, false] {
+/// A message that has started on the other machine, with two open windows, before its receipt.
+struct StartedRemoteMessage {
+    app: Arc<Mutex<DaemonApp>>,
+    runtime: KernelRuntimeState,
+    dispatch: crate::app::KernelRemotePromptDispatch,
+    /// The sender's window and another one.
+    windows: [String; 2],
+}
+
+impl StartedRemoteMessage {
+    async fn new(queued: bool) -> Self {
         let mut app = crate::test_support::bootstrap_authenticated_app(
             crate::config::DaemonConfig::for_tests(),
         )
@@ -990,16 +994,35 @@ async fn the_receipt_of_a_message_and_its_echo_are_visible_together_and_once() {
         }
         .remote_dispatch
         .expect("the message starts on the other machine");
-        let echoes = || {
-            [&sender, &other].map(|window| {
-                owned
-                    .terminal_stream
-                    .drain_output_records(session.id(), window.id())
-                    .into_iter()
-                    .filter(|record| record.kind == crate::terminal::TerminalOutputKind::PromptEcho)
-                    .collect::<Vec<_>>()
-            })
-        };
+        Self {
+            app,
+            windows: [sender, other].map(|window| window.id().to_string()),
+            dispatch,
+            runtime,
+        }
+    }
+
+    fn echoes(&self, window: &str) -> Vec<crate::terminal::TerminalOutputRecord> {
+        self.runtime
+            .owned
+            .terminal_stream
+            .drain_output_records(&self.dispatch.session_id, window)
+            .into_iter()
+            .filter(|record| record.kind == crate::terminal::TerminalOutputKind::PromptEcho)
+            .collect()
+    }
+}
+
+/// Whoever finds a message recorded as taken by the other machine finds it in the open windows
+/// too. The commit that stores the receipt shows it, a commit that fails does not, and a later
+/// acknowledgement does not show it again.
+#[tokio::test]
+async fn the_receipt_of_a_message_and_its_echo_are_visible_together_and_once() {
+    use crate::runtime::state::remote_prompt_owned_state::RemotePromptDispatchSettlement;
+    for queued in [true, false] {
+        let message = StartedRemoteMessage::new(queued).await;
+        let (owned, dispatch) = (&message.runtime.owned, &message.dispatch);
+        let echoes = || [0, 1].map(|window| message.echoes(&message.windows[window]));
         let database = rusqlite::Connection::open(owned.durable_state_store.path()).unwrap();
         database
             .execute_batch(
@@ -1009,7 +1032,7 @@ async fn the_receipt_of_a_message_and_its_echo_are_visible_together_and_once() {
             )
             .unwrap();
         owned
-            .settle_remote_dispatch_if_current(&dispatch, Ok(SUCCESSOR_RUN))
+            .settle_remote_dispatch_if_current(dispatch, Ok(SUCCESSOR_RUN))
             .expect_err("the receipt cannot be stored yet");
         assert!(echoes().iter().all(Vec::is_empty), "queued={queued}");
         database
@@ -1018,7 +1041,7 @@ async fn the_receipt_of_a_message_and_its_echo_are_visible_together_and_once() {
 
         assert!(matches!(
             owned
-                .settle_remote_dispatch_if_current(&dispatch, Ok(SUCCESSOR_RUN))
+                .settle_remote_dispatch_if_current(dispatch, Ok(SUCCESSOR_RUN))
                 .unwrap(),
             RemotePromptDispatchSettlement::Settled(_)
         ));
@@ -1027,7 +1050,7 @@ async fn the_receipt_of_a_message_and_its_echo_are_visible_together_and_once() {
         assert_eq!(to_other.len(), 1, "queued={queued}");
         let echo = &to_other[0];
         assert_eq!(echo.prompt_id.as_deref(), Some(dispatch.prompt_id.as_str()));
-        assert_eq!(echo.agent_id.as_deref(), Some(agent.id()));
+        assert_eq!(echo.agent_id.as_deref(), Some(dispatch.agent_id.as_str()));
         assert!(echo.sequence.is_some(), "the echo names its history row");
         let run = if queued {
             crate::provider::projected_leased_provider_run_id("leased-agent-1", SUCCESSOR_RUN)
@@ -1038,14 +1061,108 @@ async fn the_receipt_of_a_message_and_its_echo_are_visible_together_and_once() {
 
         assert!(matches!(
             owned
-                .settle_remote_dispatch_if_current(&dispatch, Ok(SUCCESSOR_RUN))
+                .settle_remote_dispatch_if_current(dispatch, Ok(SUCCESSOR_RUN))
                 .unwrap(),
             RemotePromptDispatchSettlement::Superseded
         ));
-        runtime
-            .finish_remote_prompt_dispatch(dispatch, Ok(SUCCESSOR_RUN.to_string()))
+        message
+            .runtime
+            .finish_remote_prompt_dispatch(dispatch.clone(), Ok(SUCCESSOR_RUN.to_string()))
             .await
             .unwrap();
         assert!(echoes().iter().all(Vec::is_empty), "queued={queued}");
+    }
+}
+
+/// Two things that can fall between reading what an echo needs and storing the receipt. A window
+/// opened there has the message from the history, not from the echo as well. A stop pressed
+/// before or in that moment changes nothing: once with the receipt, not at all without one.
+#[tokio::test]
+async fn a_window_opened_or_a_stop_pressed_just_before_the_receipt_shows_the_message_once() {
+    use crate::runtime::prompt_state::RemotePromptDelivery;
+    use crate::runtime::state::remote_prompt_owned_state::RemotePromptDispatchSettlement;
+    for stop_first in [true, false] {
+        let message = StartedRemoteMessage::new(true).await;
+        let (owned, dispatch) = (&message.runtime.owned, &message.dispatch);
+        let stop = || {
+            owned
+                .begin_remote_prompt_cancellation(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.source_attachment_id,
+                )
+                .expect("the stop is accepted")
+        };
+        if stop_first {
+            stop();
+        }
+        let echo = owned.prepare_remote_dispatch_echo(dispatch, SUCCESSOR_RUN);
+        assert!(echo.is_some(), "stop_first={stop_first}");
+        let late = crate::app::KernelSessionService::new(&mut *message.app.lock().await)
+            .attach(crate::attachment::AttachRequest::new(
+                &dispatch.session_id,
+                "late",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        if !stop_first {
+            stop();
+        }
+        // The other machine refuses it: the stop ends the turn, nothing is shown.
+        assert!(matches!(
+            owned
+                .settle_remote_dispatch_if_current(
+                    dispatch,
+                    Err(&DaemonError::RemotePromptRejected {
+                        reason: crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+                    }),
+                )
+                .unwrap(),
+            RemotePromptDispatchSettlement::Stopping
+        ));
+        assert!(message
+            .windows
+            .iter()
+            .all(|window| message.echoes(window).is_empty()));
+
+        match owned
+            .commit_remote_dispatch_if_current(
+                dispatch,
+                RemotePromptDelivery::Delivered(SUCCESSOR_RUN),
+                None,
+                echo.as_ref(),
+            )
+            .unwrap()
+        {
+            RemotePromptDispatchSettlement::Settled(prompt) => {
+                assert_eq!(prompt.status(), crate::session::PromptStatus::Cancelling)
+            }
+            _ => panic!("the receipt is stored under the stop"),
+        }
+        for window in &message.windows {
+            assert_eq!(message.echoes(window).len(), 1, "stop_first={stop_first}");
+        }
+        assert!(message.echoes(late.id()).is_empty());
+        assert_eq!(
+            owned
+                .operational_history_store
+                .load_latest_user_prompt_events(&dispatch.session_id, &dispatch.agent_id, None, 8)
+                .unwrap()
+                .iter()
+                .filter(|row| row.prompt_id.as_deref() == Some(dispatch.prompt_id.as_str()))
+                .count(),
+            1,
+            "the late window reads the message once"
+        );
+        assert!(matches!(
+            owned
+                .settle_remote_dispatch_if_current(dispatch, Ok(SUCCESSOR_RUN))
+                .unwrap(),
+            RemotePromptDispatchSettlement::Superseded
+        ));
+        assert!(message
+            .windows
+            .iter()
+            .all(|window| message.echoes(window).is_empty()));
     }
 }
