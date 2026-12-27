@@ -802,7 +802,7 @@ impl AgentConversation {
     /// The closing words are part of hang-up and never start another turn.
     pub fn queue_farewell(&self, text: &str) {
         let mut state = self.lock();
-        if state.ended.is_none() {
+        if state.ended.is_none() && state.agent_failed.is_none() {
             state.speech.push_back(text.trim().to_string());
             state.farewell = true;
             self.speech_ready.notify_one();
@@ -1131,6 +1131,17 @@ impl AgentConversation {
     /// True once after the caller's words called the goodbye off: a voice that holds it drops it.
     pub(super) fn goodbye_called_off(&self) -> bool {
         std::mem::take(&mut self.lock().goodbye_called_off)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_caller_turn_for_test(&self) {
+        self.set_turn_open(true);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn waiting_for_caller_at_hangup(&self) -> bool {
+        let state = self.lock();
+        state.hanging_up && state.turn_open && !state.farewell
     }
 
     /// The live voice's view of the caller's turn.

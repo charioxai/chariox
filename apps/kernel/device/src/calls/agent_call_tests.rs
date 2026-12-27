@@ -2022,12 +2022,18 @@ async fn row_2269_provider_failure_during_say_goodbye_never_queues_farewell() {
     phone.until_quiet(&conversation).await;
 
     // Caller starts speaking so `say_goodbye` enters `caller_goes_on` wait.
-    conversation.set_speaking(false, Some(true));
+    conversation.hold_caller_turn_for_test();
     let goodbye_task = {
         let conversation = Arc::clone(&conversation);
         tokio::spawn(async move { conversation.say_goodbye(Some("Thanks, goodbye!")).await })
     };
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !conversation.waiting_for_caller_at_hangup() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("hang_up waiting for the caller");
 
     // Provider fails mid-wait: kernel takes over with "One moment, please." for handover.
     assert!(conversation.agent_failed("The call agent stopped responding."));
@@ -2057,7 +2063,7 @@ async fn row_2269_provider_failure_during_say_goodbye_never_queues_farewell() {
         let conv_b = Arc::clone(&conv_b);
         tokio::spawn(async move { conv_b.say_goodbye(Some("See you later.")).await })
     };
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    phone_b.until_spoken("See you later.").await;
     assert!(conv_b.agent_failed("The call agent stopped responding."));
     let _ = release.send(());
     assert_eq!(goodbye_b.await.unwrap(), None);

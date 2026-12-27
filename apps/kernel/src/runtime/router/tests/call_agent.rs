@@ -7443,13 +7443,16 @@ fn row_2269_provider_failure_during_hang_up_refuses_and_keeps_call_active() {
         !rig.spoken().is_empty() && !conversation.is_agent_speaking()
     });
 
-    // Hold `say_goodbye` inside `caller_goes_on`, then fail the agent mid-wait.
-    conversation.set_speaking(false, Some(true));
+    // The audio loop writes the speaking bit on every event. Hold an open caller
+    // turn so that silence from the fixture cannot start the farewell.
+    conversation.hold_caller_turn_for_test();
     let hang_up = rig.tool(
         "chariox.call.hang_up",
         serde_json::json!({"farewell": "Thanks, goodbye.", "summary": "Done."}),
     );
-    std::thread::sleep(Duration::from_millis(80));
+    rig.until("hang_up waiting for the caller", || {
+        conversation.waiting_for_caller_at_hangup()
+    });
     assert!(conversation.agent_failed("The call agent stopped responding."));
 
     let error = rig
