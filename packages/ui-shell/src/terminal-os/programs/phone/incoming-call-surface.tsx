@@ -555,7 +555,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
             data-action="minimize-agent-call"
             onClick={onMinimize}
           >
-            <Icon name="chevron-down" />
+            <Icon name="down" />
             <span>Use phone</span>
           </button>
         </div>
@@ -1160,7 +1160,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       </small>
                     </span>
                     <span className="person-call-banner-chevron" aria-hidden="true">
-                      <Icon name="chevron-right" />
+                      <Icon name="chevron" />
                     </span>
                   </button>
                   <div className="person-call-banner-actions">
