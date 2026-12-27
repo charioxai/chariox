@@ -1698,6 +1698,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           hidden={Boolean(enforcedLock || popouts.child)}
           compact={compact}
           targets={bannerTargets}
+          storage={storage}
         />
       ) : null}
       <ShellToasts
