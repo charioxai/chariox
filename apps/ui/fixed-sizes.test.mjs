@@ -9,6 +9,7 @@ import { build } from "esbuild"
 import { chromium } from "playwright-core"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 import { filesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
+import { contactsProgramStyles } from "@chariox/ui-shell/terminal-os/programs/contacts/contacts-styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 
@@ -55,4 +56,43 @@ test("Files keeps the path's row while the folder is still being asked for", { t
   const [before, after] = await opened.heights(waiting + known, ".files-path")
   assert.ok(before > 20)
   assert.equal(before, after)
+})
+
+test("Contacts empty state centers horizontally without index rail and hides Notes resize grip on phone", { timeout: 60_000 }, async t => {
+  const opened = await openPage(t)
+  if (!opened) return
+  await opened.page.setViewportSize({ width: 390, height: 844 })
+  await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}${contactsProgramStyles}</style>
+    <div class="terminal-os"><div class="shell"><div class="contacts-root" data-mode="standalone">
+      <div class="contacts-list-wrap" data-wrap="empty">
+        <div class="contacts-scroll" data-contacts-scroll>
+          <div class="contacts-empty-box"><p>No contacts yet.</p><button type="button" class="contacts-pill-btn">Import from iPhone or Android (.vcf)</button></div>
+        </div>
+      </div>
+      <div class="contacts-list-wrap" data-wrap="populated" data-has-index-rail="true">
+        <div class="contacts-scroll" data-contacts-scroll>
+          <div class="contacts-empty-box"><p>Row</p></div>
+        </div>
+      </div>
+      <textarea class="contacts-field-textarea" aria-label="Notes"></textarea>
+    </div></div></div>`)
+  const m = await opened.page.evaluate(() => {
+    const cx = el => { const r = el.getBoundingClientRect(); return r.left + r.width / 2 }
+    const emptyWrap = document.querySelector('[data-wrap="empty"]')
+    const emptyBtn = emptyWrap.querySelector(".contacts-pill-btn")
+    const emptyScroll = emptyWrap.querySelector("[data-contacts-scroll]")
+    const popScroll = document.querySelector('[data-wrap="populated"] [data-contacts-scroll]')
+    const notes = document.querySelector(".contacts-field-textarea")
+    return {
+      centerDiff: Math.abs(cx(emptyBtn) - cx(emptyWrap)),
+      emptyPadLeft: parseFloat(getComputedStyle(emptyScroll).paddingLeft),
+      emptyPadRight: parseFloat(getComputedStyle(emptyScroll).paddingRight),
+      popPadRight: parseFloat(getComputedStyle(popScroll).paddingRight),
+      notesResize: getComputedStyle(notes).resize,
+    }
+  })
+  assert.ok(m.centerDiff <= 1, `empty state button centered horizontally, diff=${m.centerDiff.toFixed(1)}px (${JSON.stringify(m)})`)
+  assert.equal(m.emptyPadLeft, m.emptyPadRight, `symmetric padding without index rail: ${JSON.stringify(m)}`)
+  assert.ok(m.popPadRight >= 28, `populated list reserves 28px for index rail: ${m.popPadRight}`)
+  assert.equal(m.notesResize, "none", `Notes textarea hides resize grip on phone: ${m.notesResize}`)
 })

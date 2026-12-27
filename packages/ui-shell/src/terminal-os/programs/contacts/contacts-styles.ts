@@ -301,8 +301,11 @@ export const contactsProgramStyles = `
   min-width: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 0 calc(var(--px) * 28) calc(var(--px) * 16) calc(var(--px) * 16);
+  padding: 0 calc(var(--px) * 16) calc(var(--px) * 16);
   scroll-padding-bottom: calc(var(--px) * 16);
+}
+.terminal-os .contacts-list-wrap[data-has-index-rail="true"] > .contacts-scroll {
+  padding-right: calc(var(--px) * 28);
 }
 .terminal-os .contacts-root[data-mode="standalone"] .contacts-scroll {
   padding-bottom: calc(var(--px) * 84);
@@ -769,6 +772,9 @@ ${contactAvatarStyles}
     content-visibility: auto;
     contain-intrinsic-size: auto calc(var(--px) * 60);
     contain: layout style;
+  }
+  .terminal-os .contacts-field-textarea {
+    resize: none;
   }
   .terminal-os .contacts-window {
     box-sizing: border-box;

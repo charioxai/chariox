@@ -597,7 +597,7 @@ const ContactsScreens = memo(function ContactsScreens({
         </div>
       ) : null}
 
-      <div className="contacts-list-wrap">
+      <div className="contacts-list-wrap" data-has-index-rail={grouped.sections.length > 0 ? "true" : undefined}>
         <div ref={scrollRef} className="contacts-scroll" data-contacts-scroll>
           {!isSearching ? (
             <button
