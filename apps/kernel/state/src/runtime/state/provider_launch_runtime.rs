@@ -919,6 +919,7 @@ impl KernelRuntimeState {
             }
         }
         let mut retry_metaagent_event_dispatches = WorkflowPromptDispatches::default();
+        let mut launched_run = None;
         {
             let owned = &self.owned;
             let result = owned.finish_provider_launch_success(started, binding);
@@ -943,11 +944,18 @@ impl KernelRuntimeState {
                         owned.log_ready_run_queue_look(&run, agent_id);
                         let _ = owned.session_snapshot(run.session_id());
                     }
+                    launched_run = Some(run);
                 }
                 Err(error) => {
                     self.fail_provider_launch_in_lane(started, &error).await;
                 }
             }
+        }
+        if let Some(run) = launched_run {
+            self.with_app_side_effect(|app| {
+                app.retain_leased_provider_run_if_leased(&run);
+            })
+            .await;
         }
         self.spawn_workflow_prompt_dispatches(retry_metaagent_event_dispatches);
     }
