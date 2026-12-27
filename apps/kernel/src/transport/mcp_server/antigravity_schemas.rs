@@ -55,10 +55,6 @@ const STRIP_SCHEMA_KEYS: &[&str] = &[
     "deprecated",
 ];
 
-/// Shortest tool description kept before nested parameter objects are pruned:
-/// below it a description no longer says what the tool is for.
-const MIN_DESCRIPTION_CHARS: usize = 24;
-
 /// Normalizes every tool's `input_schema` for Antigravity and compacts wire
 /// descriptions if needed so the full catalog stays within
 /// [`ANTIGRAVITY_WIRE_BUDGET_BYTES`].
@@ -536,48 +532,30 @@ fn fit_wire_budget(tools: &mut [RuntimeToolSpec], budget_bytes: usize) {
         return;
     }
 
-    // Pass 2: shorten tool descriptions to the longest cap that fits while
-    // every nested parameter stays declared. Pruning deep object schemas
-    // (depth 4, then 3; array->items wrappers do not count as object depth) is
-    // only the overflow fallback when the shortest useful descriptions still
-    // do not fit.
+    // Parameter names are required to make a call. Spend the remaining bytes
+    // on descriptions before pruning an object such as popup verification.
     let original_descs: Vec<String> = tools.iter().map(|tool| tool.description.clone()).collect();
     let longest = original_descs
         .iter()
         .map(|desc| desc.chars().count())
         .max()
-        .unwrap_or(0)
-        .max(MIN_DESCRIPTION_CHARS);
-    for prune_depth in [None, Some(4usize), Some(3usize)] {
-        if let Some(max_obj_depth) = prune_depth {
-            for tool in tools.iter_mut() {
-                prune_object_depth(&mut tool.input_schema, max_obj_depth, 0);
-            }
+        .unwrap_or(0);
+    if fit_description_cap(tools, &original_descs, longest, budget_bytes) {
+        return;
+    }
+
+    // Only prune when the parameters alone exceed the budget. Array items
+    // do not count as another object depth.
+    for max_obj_depth in [4, 3] {
+        for tool in tools.iter_mut() {
+            prune_object_depth(&mut tool.input_schema, max_obj_depth, 0);
         }
-        if fit_description_cap(
-            tools,
-            &original_descs,
-            MIN_DESCRIPTION_CHARS,
-            longest,
-            budget_bytes,
-        ) {
+        if fit_description_cap(tools, &original_descs, longest, budget_bytes) {
             return;
         }
     }
 
-    // Pass 3: descriptions below the useful minimum on the pruned catalog.
-    if fit_description_cap(
-        tools,
-        &original_descs,
-        0,
-        MIN_DESCRIPTION_CHARS,
-        budget_bytes,
-    ) {
-        return;
-    }
-
-    // Pass 4 (safety net for very large catalogs with browser + computer + app
-    // tools): prune nested objects at depth 2 on the largest tools first while
+    // For very large catalogs prune at depth 2 on the largest tools first while
     // keeping every tool's top-level parameters intact.
     let mut order: Vec<usize> = (0..tools.len()).collect();
     order.sort_by(|&a, &b| tool_wire_bytes(&tools[b]).cmp(&tool_wire_bytes(&tools[a])));
@@ -589,13 +567,11 @@ fn fit_wire_budget(tools: &mut [RuntimeToolSpec], budget_bytes: usize) {
     }
 }
 
-/// Truncates every tool description to the longest cap in `shortest..=longest`
-/// under which the catalog fits `budget_bytes`, and returns false (leaving the
-/// `shortest` cap applied) when even `shortest` does not fit.
+/// Keep the longest descriptions that fit. If even empty descriptions
+/// overflow, leave them empty for the next structural pass.
 fn fit_description_cap(
     tools: &mut [RuntimeToolSpec],
     original_descs: &[String],
-    shortest: usize,
     longest: usize,
     budget_bytes: usize,
 ) -> bool {
@@ -604,11 +580,11 @@ fn fit_description_cap(
             tool.description = truncate_description(original, cap);
         }
     };
-    apply(tools, shortest);
+    apply(tools, 0);
     if serialized_wire_bytes(tools) > budget_bytes {
         return false;
     }
-    let (mut fits, mut over) = (shortest, longest + 1);
+    let (mut fits, mut over) = (0, longest + 1);
     while over - fits > 1 {
         let cap = fits + (over - fits) / 2;
         apply(tools, cap);
