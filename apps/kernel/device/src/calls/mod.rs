@@ -1266,14 +1266,22 @@ impl CallService {
             .unwrap_or_default()
     }
 
+    pub fn emergency_dial_number(&self, number: &str) -> Option<String> {
+        emergency::emergency_dial_number(number, &self.emergency_numbers())
+    }
+
     pub fn is_emergency_number(&self, number: &str) -> bool {
-        emergency::is_emergency_number(number, &self.emergency_numbers())
+        self.emergency_dial_number(number).is_some()
     }
 
     async fn dial(&self, modem_id: &str, number: &str) -> Result<ModemCall, DaemonError> {
         // A SIM swap can leave the watched modem voice-capable but unregistered.
-        // Never delay an emergency dial on an ordinary service check.
-        if !self.is_emergency_number(number) {
+        // Never delay an emergency dial on an ordinary service check, and pass the
+        // modem the short listed emergency number it accepts without network
+        // registration while keeping what the person typed on CallSnapshot/Recents.
+        let modem_number = if let Some(short_emergency) = self.emergency_dial_number(number) {
+            short_emergency
+        } else {
             let modems = self.backend.list_modems().await.map_err(|_| {
                 refuse(
                     "call_service_unavailable",
@@ -1301,8 +1309,11 @@ impl CallService {
                     true,
                 ));
             }
-        }
-        self.backend.create_and_start_call(modem_id, number).await
+            number.to_string()
+        };
+        self.backend
+            .create_and_start_call(modem_id, &modem_number)
+            .await
     }
 
     /// Hangs up a call and tears down its audio bridge without leaking state.

@@ -556,7 +556,19 @@ case "$*" in
     ;;
   "-J -m 0 --voice-list-calls") echo '{"modem.voice.call":[]}' ;;
   *--voice-create-call=*)
-    echo "dial:$*" >> log
+    STATE=$(cat state 2>/dev/null || echo searching)
+    NUM=""
+    for arg in "$@"; do
+      case "$arg" in
+        --voice-create-call=number=*) NUM="${arg#--voice-create-call=number=}" ;;
+        number=*) NUM="${arg#number=}" ;;
+      esac
+    done
+    echo "dial:state=$STATE number=$NUM" >> log
+    if [ "$STATE" != "registered" ] && [ "$NUM" != "5550198" ]; then
+      echo "error: unregistered modem only accepts short emergency number 5550198, got $NUM" >&2
+      exit 1
+    fi
     echo /org/freedesktop/ModemManager1/Call/4
     ;;
   *"--start"*) : ;;
@@ -638,12 +650,38 @@ esac
 
     // 3. Person's dial of SIM-listed emergency number (plain, formatted, +country, 00country)
     //    goes out immediately WITHOUT the service check and WITHOUT re-reading the SIM.
+    //    The unregistered stand-in modem ONLY accepts the short listed form (`5550198`), while
+    //    CallSnapshot keeps the person's typed (normalized) number for the call card and Recents.
     let mut last_call_id = String::new();
-    for raw in ["5550198", " 555-0198 ", "+358 555-0198", "00358 555-0198"] {
+    for (raw, expected_shown) in [
+        ("5550198", "5550198"),
+        (" 555-0198 ", "5550198"),
+        ("+358 555-0198", "+3585550198"),
+        ("00358 555-0198", "003585550198"),
+    ] {
         let placed = service.place(raw, person("phone")).await.unwrap();
+        assert_eq!(
+            placed.number.as_deref(),
+            Some(expected_shown),
+            "call card/Recents must keep what the person typed for `{raw}`"
+        );
         last_call_id = placed.call_id;
     }
     let log_after_person = std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
+    let searching_dials: Vec<&str> = log_after_person
+        .lines()
+        .filter(|line| line.starts_with("dial:state=searching "))
+        .collect();
+    assert_eq!(
+        searching_dials,
+        vec![
+            "dial:state=searching number=5550198",
+            "dial:state=searching number=5550198",
+            "dial:state=searching number=5550198",
+            "dial:state=searching number=5550198",
+        ],
+        "unregistered modem must receive only the short listed emergency number"
+    );
     let sim_reads_after = log_after_person
         .lines()
         .filter(|line| *line == "sim_read")
@@ -667,7 +705,7 @@ esac
     );
 
     // 5. If SIM emergency list cannot be read (`mmcli -i` fails), watch_modem() still succeeds
-    //    and an ordinary registered dial is never delayed or broken.
+    //    and ordinary registered dials go to the modem unchanged without delay.
     std::fs::write(dir.path().join("sim_fail"), "1").unwrap();
     std::fs::write(dir.path().join("state"), "registered").unwrap();
     let modem2 = Arc::new(MmcliModemBackend::with_binary(
@@ -683,7 +721,26 @@ esac
         service2.watch_modem().await,
         CallModemState::Watching { .. }
     ));
-    service2.place("5550100", person("phone")).await.unwrap();
+    let ord1 = service2
+        .place("+49 170 1234567", person("phone"))
+        .await
+        .unwrap();
+    assert_eq!(ord1.number.as_deref(), Some("+491701234567"));
+    let ord2 = service2.place("5550100", person("phone")).await.unwrap();
+    assert_eq!(ord2.number.as_deref(), Some("5550100"));
+    let final_log = std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
+    let registered_dials: Vec<&str> = final_log
+        .lines()
+        .filter(|line| line.starts_with("dial:state=registered "))
+        .collect();
+    assert_eq!(
+        registered_dials,
+        vec![
+            "dial:state=registered number=+491701234567",
+            "dial:state=registered number=5550100",
+        ],
+        "ordinary numbers must reach the modem unchanged"
+    );
 }
 
 #[tokio::test]

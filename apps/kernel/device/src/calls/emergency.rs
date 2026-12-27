@@ -30,23 +30,30 @@ pub fn normalize_dial_number(raw: &str) -> Result<String, String> {
     Ok(dial)
 }
 
-fn matches_listed(candidate: &str, sim_numbers: &[String]) -> bool {
-    BUILT_IN_EMERGENCY_NUMBERS.contains(&candidate)
-        || sim_numbers.iter().any(|listed| {
-            normalize_dial_number(listed)
-                .map(|n| n.trim_start_matches('+').to_string())
-                .unwrap_or_else(|_| listed.trim().trim_start_matches('+').to_string())
-                == candidate
-        })
+fn listed_match(candidate: &str, sim_numbers: &[String]) -> Option<String> {
+    if let Some(&built_in) = BUILT_IN_EMERGENCY_NUMBERS
+        .iter()
+        .find(|&&listed| listed == candidate)
+    {
+        return Some(built_in.to_string());
+    }
+    sim_numbers.iter().find_map(|listed| {
+        let normalized = normalize_dial_number(listed)
+            .map(|n| n.trim_start_matches('+').to_string())
+            .unwrap_or_else(|_| listed.trim().trim_start_matches('+').to_string());
+        (normalized == candidate).then_some(normalized)
+    })
 }
 
-/// Whether `number` (normalized or raw, including spaces/dashes or an international country prefix
-/// like `+358112` or `00358112`) is an emergency number, built in or listed by the SIM.
-pub fn is_emergency_number(number: &str, sim_numbers: &[String]) -> bool {
+/// If `number` (normalized or raw, including spaces/dashes or an international country prefix
+/// like `+358112` or `00358112`) is an emergency number (built in or listed by the SIM),
+/// returns the short listed form the modem accepts without network registration
+/// (e.g. `"112"` for `"+358 112"`, `"5550198"` for `"00358 555-0198"`).
+pub fn emergency_dial_number(number: &str, sim_numbers: &[String]) -> Option<String> {
     let normalized = normalize_dial_number(number).unwrap_or_else(|_| number.trim().to_string());
     let plain = normalized.trim_start_matches('+');
-    if matches_listed(plain, sim_numbers) {
-        return true;
+    if let Some(listed) = listed_match(plain, sim_numbers) {
+        return Some(listed);
     }
     let intl = normalized
         .strip_prefix('+')
@@ -60,18 +67,25 @@ pub fn is_emergency_number(number: &str, sim_numbers: &[String]) -> bool {
             .is_some_and(|b| matches!(b, b'1'..=b'9'))
         {
             for cc_len in 1..=3 {
-                if let Some(rest) = body.get(cc_len..) {
-                    if !rest.is_empty()
-                        && body[..cc_len].bytes().all(|b| b.is_ascii_digit())
-                        && matches_listed(rest, sim_numbers)
-                    {
-                        return true;
-                    }
+                let Some(rest) = body.get(cc_len..) else {
+                    continue;
+                };
+                if rest.is_empty() || !body[..cc_len].bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Some(listed) = listed_match(rest, sim_numbers) {
+                    return Some(listed);
                 }
             }
         }
     }
-    false
+    None
+}
+
+/// Whether `number` (normalized or raw, including spaces/dashes or an international country prefix
+/// like `+358112` or `00358112`) is an emergency number, built in or listed by the SIM.
+pub fn is_emergency_number(number: &str, sim_numbers: &[String]) -> bool {
+    emergency_dial_number(number, sim_numbers).is_some()
 }
 
 #[cfg(test)]
@@ -111,27 +125,58 @@ mod tests {
 
     #[test]
     fn row_2636_emergency_numbers_match_with_separators_sim_and_country_prefix() {
-        assert!(is_emergency_number(" 1-1-2 ", &[]));
-        assert!(is_emergency_number("+358112", &[]));
-        assert!(is_emergency_number("+358 112", &[]));
-        assert!(is_emergency_number("00358 112", &[]));
-        assert!(is_emergency_number("00358112", &[]));
-        assert!(is_emergency_number("+49-112", &[]));
-        assert!(is_emergency_number("+1 911", &[]));
-        assert!(is_emergency_number(
-            "+358 555-0198",
-            &["5550198".to_string()]
-        ));
-        assert!(is_emergency_number(
-            "00358 555-0198",
-            &["5550198".to_string()]
-        ));
+        assert_eq!(
+            emergency_dial_number(" 1-1-2 ", &[]).as_deref(),
+            Some("112")
+        );
+        assert_eq!(emergency_dial_number("+112", &[]).as_deref(), Some("112"));
+        assert_eq!(
+            emergency_dial_number("+358112", &[]).as_deref(),
+            Some("112")
+        );
+        assert_eq!(
+            emergency_dial_number("+358 112", &[]).as_deref(),
+            Some("112")
+        );
+        assert_eq!(
+            emergency_dial_number("00358 112", &[]).as_deref(),
+            Some("112")
+        );
+        assert_eq!(
+            emergency_dial_number("00358112", &[]).as_deref(),
+            Some("112")
+        );
+        assert_eq!(
+            emergency_dial_number("+49-112", &[]).as_deref(),
+            Some("112")
+        );
+        assert_eq!(emergency_dial_number("+1 911", &[]).as_deref(), Some("911"));
+        let sim = vec!["5550198".to_string()];
+        assert_eq!(
+            emergency_dial_number("5550198", &sim).as_deref(),
+            Some("5550198")
+        );
+        assert_eq!(
+            emergency_dial_number(" 555-0198 ", &sim).as_deref(),
+            Some("5550198")
+        );
+        assert_eq!(
+            emergency_dial_number("+358 555-0198", &sim).as_deref(),
+            Some("5550198")
+        );
+        assert_eq!(
+            emergency_dial_number("00358 555-0198", &sim).as_deref(),
+            Some("5550198")
+        );
+        assert!(is_emergency_number("+358 555-0198", &sim));
+        assert!(is_emergency_number("00358 555-0198", &sim));
         // Real subscriber numbers ending in 112 or containing extra digits stay ordinary.
-        assert!(!is_emergency_number("+491701234567", &[]));
-        assert!(!is_emergency_number("+491701234112", &[]));
-        assert!(!is_emergency_number("0049 170 1234112", &[]));
-        assert!(!is_emergency_number("+358401234112", &[]));
-        assert!(!is_emergency_number("1121", &[]));
-        assert!(!is_emergency_number("5550100", &["5550198".to_string()]));
+        assert_eq!(emergency_dial_number("+491701234567", &[]), None);
+        assert_eq!(emergency_dial_number("+491701234112", &[]), None);
+        assert_eq!(emergency_dial_number("0049 170 1234112", &[]), None);
+        assert_eq!(emergency_dial_number("+358401234112", &[]), None);
+        assert_eq!(emergency_dial_number("+358405550101", &[]), None);
+        assert_eq!(emergency_dial_number("1121", &[]), None);
+        assert_eq!(emergency_dial_number("5550100", &sim), None);
     }
 }
