@@ -175,7 +175,7 @@ test('Row 1840: stale click retry delivers unique match (including visited href 
   assert.deepEqual(otherPath.dropped, ['document'])
 })
 
-test('viewer focus choice holds past 200 ms relay latency until the kernel answers it', async () => {
+function makeFocusHoldHarness() {
   const dom = new JSDOM('<!doctype html><body><input id="email" /><input id="pw" /></body>')
   const doc = dom.window.document
   doc.elementFromPoint = () => null
@@ -233,29 +233,18 @@ test('viewer focus choice holds past 200 ms relay latency until the kernel answe
   internal.records.set('n1', { id: 'n1', parent: null, kind: 'document' })
   internal.records.set('n2', { id: 'n2', parent: 'n1', kind: 'element', tag: 'input' })
   internal.records.set('n3', { id: 'n3', parent: 'n1', kind: 'element', tag: 'input' })
-
-  pw.focus()
-  internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2')
-  assert.equal(internal.focusHold?.id, 'n3')
-
-  // Simulate 350 ms relay delay with no kernel packet yet: must NOT snap focus back to #email!
-  await new Promise(resolve => setTimeout(resolve, 350))
-  assert.equal(doc.activeElement, pw, 'focus stays on #pw while waiting for kernel answer past 200 ms')
-  assert.equal(internal.focusHold?.id, 'n3')
-
-  // Once the kernel answers with a packet moving focus away from hold.previous, the hold clears and reconciles.
-  await internal.apply({
+  const packet = (sequence: number, focused: string | null) => ({
     wire: 2,
     subscription_id: 'sub-1',
     tab_id: 't1',
     generation: 1,
     document_id: 'doc-focus-hold',
-    sequence: 6,
-    base_sequence: 5,
+    sequence,
+    base_sequence: sequence - 1,
     reset: false,
     ops: [],
     scroll: [0, 0],
-    focused: 'n3',
+    focused,
     selection: null,
     resources: [],
     tiles: [],
@@ -263,8 +252,52 @@ test('viewer focus choice holds past 200 ms relay latency until the kernel answe
     css_height: 684,
     device_scale_factor: 1,
   })
-  assert.equal(internal.focusHold, null)
-  assert.equal(doc.activeElement, pw)
-  renderer.close()
-  dom.window.close()
+  return { dom, doc, email, pw, renderer, internal, packet }
+}
+
+test('viewer focus choice holds past 200 ms relay latency until the kernel answers it', async () => {
+  const { dom, doc, pw, renderer, internal, packet } = makeFocusHoldHarness()
+  try {
+    pw.focus()
+    internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2')
+    assert.equal(internal.focusHold?.id, 'n3')
+
+    // Simulate 800 ms relay delay with no kernel packet yet: must NOT snap focus back to #email!
+    await new Promise(resolve => setTimeout(resolve, 800))
+    assert.equal(doc.activeElement, pw, 'focus stays on #pw while waiting for kernel answer past 200 ms')
+    assert.equal(internal.focusHold?.id, 'n3')
+
+    // Once the kernel answers with a packet moving focus away from hold.previous, the hold clears and reconciles.
+    await internal.apply(packet(6, 'n3'))
+    assert.equal(internal.focusHold, null)
+    assert.equal(doc.activeElement, pw)
+  } finally {
+    renderer.close()
+    dom.window.close()
+  }
 })
+
+for (const [label, packets] of [
+  ['no packet arrives (quiet refusal)', 0],
+  ['one packet keeps previous focus, then quiet', 1],
+  ['eight packets keep previous focus, then quiet', 8],
+] as const) {
+  test(`focus hold reconciles back to kernel focus when ${label}`, async () => {
+    const { dom, doc, email, pw, renderer, internal, packet } = makeFocusHoldHarness()
+    try {
+      pw.focus()
+      internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2')
+      assert.equal(internal.focusHold?.id, 'n3')
+      for (let i = 1; i <= packets; i += 1) {
+        await internal.apply(packet(5 + i, 'n2'))
+      }
+      assert.equal(doc.activeElement, pw, 'viewer keeps focus while hold window is active')
+      await new Promise(resolve => setTimeout(resolve, 2200))
+      assert.equal(internal.focusHold, null, 'focus hold expires after bounded window')
+      assert.equal(doc.activeElement, email, 'focus reconciles back to kernel focus so typed secrets never land in #email')
+    } finally {
+      renderer.close()
+      dom.window.close()
+    }
+  })
+}
