@@ -127,6 +127,37 @@ fn matches(part: &Part, event: &OutsideEvent) -> bool {
                 ))
     })
 }
+const INBOX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+// The stored cursor may grow to 19 digits on delivery. Reserve space for it
+// and the event separator. Never present a shortened set of choices.
+fn oversized_decision(event: &OutsideEvent, encoded_bytes: usize) -> Option<OutsideEvent> {
+    if encoded_bytes + 20 <= INBOX_PAGE_BYTES {
+        return None;
+    }
+    let OutsideEventValue::Interaction { state, .. } = event.value else {
+        return None;
+    };
+    Some(OutsideEvent {
+        value: OutsideEventValue::Interaction {
+            state,
+            question: None,
+            resolution: None,
+            pointer: None,
+            shown_in: None,
+        },
+        summary: "This decision is too large for the inbox. Open the Room on the source machine."
+            .into(),
+        cursor: event.cursor,
+        kernel: event.kernel.clone(),
+        machine: event.machine.clone(),
+        session_id: event.session_id.clone(),
+        agent_id: event.agent_id.clone(),
+        at_ms: event.at_ms,
+        refs: event.refs.clone(),
+    })
+}
+
 fn append(
     tx: &Transaction<'_>,
     part: &mut Part,
@@ -141,11 +172,13 @@ fn append(
     // acknowledgement retires only the reference. Never store unprojected text.
     let payload = stored_event(event)?;
     let decision = matches!(event.value, OutsideEventValue::Interaction { .. });
-    let row = if decision {
-        r#"{"type":"interaction"}"#
-    } else {
-        &payload
-    };
+    // A previous kernel reads the inbox without joining the archive. Keep
+    // the complete projected decision in history even if it cannot be sent.
+    let notice = oversized_decision(event, payload.len())
+        .as_ref()
+        .map(stored_event)
+        .transpose()?;
+    let row = notice.as_deref().unwrap_or(&payload);
     let inserted = tx
         .execute(
             "INSERT OR IGNORE INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload)
@@ -758,6 +791,7 @@ impl DurableKernelStateStore {
                 "SELECT i.sequence,coalesce(h.payload,i.payload)
              FROM agent_inbox i LEFT JOIN agent_outside_interaction_history h
                ON h.sequence=i.sequence AND h.subscription_id=i.agent_id
+               AND i.payload='{\"type\":\"interaction\"}'
              WHERE i.room_id='' AND i.agent_id=?1 AND i.sequence>?2
              ORDER BY i.sequence LIMIT ?3",
             )
@@ -774,17 +808,20 @@ impl DurableKernelStateStore {
         let mut bytes = 0;
         for (cursor, payload) in rows {
             let mut event = read_event(&payload)?;
+            if let Some(notice) = oversized_decision(&event, payload.len()) {
+                event = notice;
+            }
             event.cursor = cursor;
             let length = serde_json::to_vec(&event)
                 .map_err(|_| error("outside event encoding failed"))?
                 .len()
                 + 1;
-            if length > 2 * 1024 * 1024 {
+            if length > INBOX_PAGE_BYTES {
                 return Err(error(
                     "outside event exceeds the transport budget; inspect the source kernel",
                 ));
             }
-            if bytes + length > 2 * 1024 * 1024 {
+            if bytes + length > INBOX_PAGE_BYTES {
                 break;
             }
             bytes += length;

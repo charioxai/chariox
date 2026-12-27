@@ -1391,6 +1391,86 @@ fn room_questions() -> Fixture {
     f
 }
 
+// The previous release reads only agent_inbox. Its decoder and wire limit are unchanged.
+fn v012_inbox(db: &Connection) -> Vec<OutsideEvent> {
+    let mut query = db.prepare("SELECT sequence,payload FROM agent_inbox WHERE room_id='' AND agent_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3").unwrap();
+    let rows = query
+        .query_map(params!["grant", 0, 1000], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap();
+    rows.map(|row| {
+        let (cursor, payload) = row.unwrap();
+        let mut event = outside::read_event(&payload).unwrap();
+        event.cursor = cursor.try_into().unwrap();
+        assert!(serde_json::to_vec(&event).unwrap().len() < 2 * 1024 * 1024);
+        event
+    })
+    .collect()
+}
+
+#[test]
+fn v012_inbox_reads_an_unacknowledged_question_and_the_following_event() {
+    let f = room_questions();
+    publish(&f, "next", event("x", "agent"));
+    let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+    let current = list(&f, "grant").events;
+    assert_eq!(current.len(), 4);
+    assert_eq!(v012_inbox(&db), current);
+    // Mix a short reference from a trial kernel with new inline rows.
+    assert_eq!(
+        db.execute(
+            "UPDATE agent_inbox SET payload=?1 WHERE sequence=?2",
+            params![r#"{"type":"interaction"}"#, current[0].cursor as i64]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(list(&f, "grant").events, current);
+}
+
+#[test]
+fn v012_inbox_can_advance_past_an_oversized_resolution() {
+    let f = Fixture::new();
+    subscribe(&f, "grant", true, vec![target("x", None)]);
+    let mut answer = event("x", "agent");
+    answer.refs.interaction_id = Some("decision".into());
+    let large = "é".repeat(1024 * 1024);
+    answer.value = OutsideEventValue::Interaction {
+        state: EventInteractionState::Resolved,
+        pointer: None,
+        question: None,
+        resolution: Some(EventResolution {
+            via: EventResolutionVia::Terminal,
+            choice_id: Some(large.clone()),
+        }),
+        shown_in: None,
+    };
+    publish(&f, "answer", answer);
+    publish(&f, "next", event("x", "agent"));
+    let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+    let old = v012_inbox(&db);
+    assert_eq!(old.len(), 2);
+    assert_eq!(old[0].refs.interaction_id.as_deref(), Some("decision"));
+    assert!(old[0].summary.contains("too large"));
+    assert_eq!(old[1].summary, "idle");
+    assert_eq!(list(&f, "grant").events, old);
+    let archived: String = db
+        .query_row(
+            "SELECT payload FROM agent_outside_interaction_history WHERE subscription_id='grant'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(archived.contains(&large));
+    db.execute(
+        "UPDATE agent_inbox SET payload=?1 WHERE sequence=?2",
+        params![r#"{"type":"interaction"}"#, old[0].cursor as i64],
+    )
+    .unwrap();
+    assert_eq!(list(&f, "grant").events, old);
+}
+
 fn delete_room_x(f: &Fixture) {
     f.store
         .append_event(
