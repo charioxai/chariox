@@ -1476,7 +1476,10 @@ export class BrowserCdpClient {
         skipDocumentCheck: recoveringCrashed || rawRequest?.anyDocument === true,
         reportLoadError: rawRequest?.reportLoadError === true,
         getDocumentHttpStatus: (loaderId) => this.documentHttpStatusFor(targetId, loaderId),
-        onNavigationStarted: (loaderId) => this.onNavigationStarted?.(targetId, loaderId),
+        onNavigationStarted: typeof rawRequest?.onNavigationStarted === "function"
+          ? rawRequest.onNavigationStarted
+          : (loaderId) => this.onNavigationStarted?.(targetId, loaderId),
+        loaderWaitMs: rawRequest?.loaderWaitMs ?? null,
         timeoutMs: rawRequest?.timeout_ms,
       });
       if (recoveringCrashed) this.rendererRecovery.forget(targetId);

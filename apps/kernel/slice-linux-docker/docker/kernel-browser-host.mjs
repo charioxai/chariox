@@ -2202,8 +2202,10 @@ export class KernelBrowserHost {
     }
   }
   armRequestedPlayback(targetId, { previousDocumentId = null, requireLoaderId = false } = {}) {
-    if (!targetId || !this.browser) return;
+    if (!targetId || !this.browser) return null;
+    const token = (this.requestedPlaybackSeq = (this.requestedPlaybackSeq ?? 0) + 1);
     this.requestedPlaybackTargets.set(targetId, {
+      token,
       browser: this.browser,
       previousDocumentId,
       expectedLoaderId: null,
@@ -2213,10 +2215,12 @@ export class KernelBrowserHost {
       appliedCount: 0,
       expiresAt: Date.now() + REQUESTED_PLAYBACK_GRANT_TTL_MS,
     });
+    return token;
   }
-  bindRequestedPlaybackLoader(targetId, loaderId) {
+  bindRequestedPlaybackLoader(targetId, loaderId, grantToken = null) {
     const grant = this.requestedPlaybackTargets.get(targetId);
     if (!grant || !loaderId) return;
+    if (grantToken !== null && grant.token !== grantToken) return;
     if (grant.browser !== this.browser || Date.now() > grant.expiresAt) {
       this.requestedPlaybackTargets.delete(targetId);
       return;
@@ -3937,12 +3941,23 @@ export class KernelBrowserHost {
       const deferredBg = this.deferredRestoreTabs.get(tab.tab_id);
       const targetUrl = requestedUrl === "about:blank" ? (this.quarantinedRestoreUrls.get(tab.tab_id) ?? deferredBg?.url ?? requestedUrl) : requestedUrl;
       const grantPlayback = Boolean(agentRequest && bringToFront && !tab.muted && targetUrl !== "about:blank");
+      let grantToken = null;
       if (grantPlayback) {
-        this.armRequestedPlayback(tab.target_id, { previousDocumentId: this.browser.documentIdsByTarget?.get(tab.target_id) ?? tab.document_id ?? null, requireLoaderId: true });
+        grantToken = this.armRequestedPlayback(tab.target_id, { previousDocumentId: this.browser.documentIdsByTarget?.get(tab.target_id) ?? tab.document_id ?? null, requireLoaderId: true });
       } else {
         this.requestedPlaybackTargets.delete(tab.target_id);
       }
-      const navigated = await this.browser.navigate({ ...binding, url: targetUrl, anyDocument, reportLoadError: Boolean(agentRequest), ...(!agentRequest ? { timeout_ms: HUMAN_NAVIGATE_TIMEOUT_MS } : {}) }, { signal })
+      const navigated = await this.browser.navigate({
+        ...binding,
+        url: targetUrl,
+        anyDocument,
+        reportLoadError: Boolean(agentRequest),
+        ...(grantPlayback ? {
+          loaderWaitMs: REQUESTED_PLAYBACK_GRANT_TTL_MS,
+          onNavigationStarted: loaderId => this.bindRequestedPlaybackLoader(tab.target_id, loaderId, grantToken),
+        } : {}),
+        ...(!agentRequest ? { timeout_ms: HUMAN_NAVIGATE_TIMEOUT_MS } : {}),
+      }, { signal })
         .catch(error => {
           if (!navigationStillLoading(error)) {
             if (grantPlayback) this.requestedPlaybackTargets.delete(tab.target_id);

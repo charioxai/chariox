@@ -8111,6 +8111,110 @@ test("row 2660: playback grant is bound to Page.navigate loaderId, ends on perso
   assert.deepEqual(outcome, { resumed: 1, unmuted: 1 });
 }, { realCdp: true }));
 
+test("row 2660: timed-out Page.navigate preserves exact loaderId binding through the playback grant window and rejects unrelated or stale loaders", () => using(async ({ host, connection, handlers, sent, pages }) => {
+  const { BrowserCompatibilityError } = await import("./browser-controller-compatibility.mjs");
+  const emit = event => { for (const fn of handlers) fn(event); };
+  const commit = (session, loaderId, url) => {
+    const target = session.replace("session-", "");
+    if (pages.has(target)) pages.set(target, { ...pages.get(target), document_id: loaderId, url });
+    emit({ method: "Page.frameNavigated", sessionId: session, params: { frame: { id: "frame", loaderId, url } } });
+  };
+  const load = async session => { emit({ method: "Page.loadEventFired", sessionId: session, params: {} }); await new Promise(setImmediate); };
+  const playbackCalls = () => sent.filter(call => call.method === "Runtime.evaluate" && call.params?.userGesture === true && call.params.expression?.includes("defaultMuted"));
+
+  let nextSlowReply = null;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session, options) => {
+    if (method === "Page.navigate" && session && nextSlowReply) {
+      const wait = nextSlowReply;
+      nextSlowReply = null;
+      const res = await origSend(method, params, session, options);
+      const effectiveTimeout = options?.timeoutMs === undefined ? (connection.requestTimeoutMs ?? 5000) : options.timeoutMs;
+      const loaderId = await new Promise((resolve, reject) => {
+        const timer = effectiveTimeout === null ? null : setTimeout(() => {
+          reject(new BrowserCompatibilityError("browser_cdp_timeout", `browser CDP method Page.navigate timed out after ${effectiveTimeout}ms`));
+        }, effectiveTimeout);
+        wait().then(id => { clearTimeout(timer); resolve(id); }, err => { clearTimeout(timer); reject(err); });
+      });
+      return { ...res, loaderId };
+    }
+    const res = await origSend(method, params, session, options);
+    if (method === "Page.navigate" && session) return { ...res, loaderId: `doc-init-${Math.random().toString(36).slice(2, 8)}` };
+    return res;
+  };
+
+  await host.request({ op: "start" });
+  const film = await host.request({ op: "open", url: "https://video.example.test/start", focused_agent: true, _bring_to_front: true });
+  const target = host.tabs.get(film.tab_id).target_id;
+  const session = host.browser.sessionsByTarget.get(target);
+  commit(session, "doc-start-1", "https://video.example.test/start");
+  await load(session);
+
+  // Shrink the caller's default CDP deadline so the slow server exceeds it while staying inside the 15 s grant window.
+  const prevTimeout = connection.requestTimeoutMs;
+  connection.requestTimeoutMs = 40;
+  try {
+    // 1. Slow server exceeds the caller's CDP timeout -> navigate returns still_loading, unrelated loader is rejected,
+    //    and once the slow server replies with loaderId, its commit and load receive the playback grant.
+    sent.length = 0;
+    let resolveSlow;
+    nextSlowReply = () => new Promise(resolve => { resolveSlow = resolve; });
+    const navRes = await host.request({
+      op: "navigate", tab_id: film.tab_id, generation: film.generation,
+      url: "https://video.example.test/slow-server", focused_agent: true, _bring_to_front: true,
+    });
+    assert.equal(navRes.still_loading, true, "caller times out cleanly as still_loading");
+    assert.ok(host.requestedPlaybackTargets.has(target), "grant stays armed past caller timeout");
+
+    // Unrelated navigation while still waiting for the slow server gets nothing.
+    commit(session, "doc-unrelated-while-slow", "https://other.example.test/unrelated");
+    await load(session);
+    assert.equal(playbackCalls().length, 0, "unrelated loader gets no playback grant while slow navigation is pending");
+
+    // Slow server finally replies with its exact loaderId, then commits and loads.
+    resolveSlow("doc-slow-asked");
+    await new Promise(setImmediate);
+    commit(session, "doc-slow-asked", "https://video.example.test/slow-server");
+    await new Promise(setImmediate);
+    assert.equal(playbackCalls().length, 1, "late commit of timed-out navigation receives playback grant");
+    sent.length = 0;
+    await load(session);
+    assert.equal(playbackCalls().length, 1, "load of timed-out navigation runs the second try and retires grant");
+    assert.equal(host.requestedPlaybackTargets.has(target), false);
+
+    // 2. A stale reply from an older timed-out navigation cannot hijack a newer navigation's grant.
+    sent.length = 0;
+    let resolveOldSlow;
+    nextSlowReply = () => new Promise(resolve => { resolveOldSlow = resolve; });
+    const oldRes = await host.request({
+      op: "navigate", tab_id: film.tab_id, generation: film.generation,
+      url: "https://video.example.test/old-slow", focused_agent: true, _bring_to_front: true,
+    });
+    assert.equal(oldRes.still_loading, true);
+
+    let resolveNewSlow;
+    nextSlowReply = () => new Promise(resolve => { resolveNewSlow = resolve; });
+    const newPending = host.request({
+      op: "navigate", tab_id: film.tab_id, generation: film.generation,
+      url: "https://video.example.test/new-asked", focused_agent: true, _bring_to_front: true,
+    });
+    // Old timed-out reply arrives while the newer navigation is still waiting for its loaderId.
+    resolveOldSlow("doc-stale-old");
+    await new Promise(setImmediate);
+    commit(session, "doc-stale-old", "https://video.example.test/old-slow");
+    assert.equal(playbackCalls().length, 0, "stale loaderId from older timed-out navigation must not bind newer grant");
+
+    resolveNewSlow("doc-new-asked");
+    await newPending;
+    commit(session, "doc-new-asked", "https://video.example.test/new-asked");
+    await new Promise(setImmediate);
+    assert.equal(playbackCalls().length, 1, "newer navigation's exact loaderId still receives the grant");
+    await load(session);
+  } finally {
+    connection.requestTimeoutMs = prevTimeout;
+  }
+}, { realCdp: true }));
+
 test("Row 2016: slow-disk Extensions.loadUnpacked timeout at startup keeps tabGroups recoverable for headed setLayout, display, and resize", () => using(async ({ host, chromium, connection, pages }) => {
   const { TAB_GROUPS_EXTENSION_ID, TAB_GROUPS_REVISION_CHECK } = await import("./kernel-browser-tab-groups.mjs");
   chromium.desktop = { binding: () => ({ display: ":99" }), isLive: () => true };
