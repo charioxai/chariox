@@ -629,9 +629,17 @@ impl PlaybackPauses {
     }
 }
 
+/// Player starts attributed to the reply (`turn`) whose write or warm caused them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct TurnSpawns {
+    pub turn: u64,
+    pub count: u64,
+}
+
 enum WriterCommand {
     Warm {
         generation: u64,
+        turn: u64,
         ack: std::sync::mpsc::SyncSender<Result<(), String>>,
     },
     ResetFinished {
@@ -640,6 +648,7 @@ enum WriterCommand {
     },
     Write {
         generation: u64,
+        turn: u64,
         pcm: Vec<u8>,
     },
     FinishTurn {
@@ -819,11 +828,12 @@ fn run_aplay_writer(
     pauses: Arc<PlaybackPauses>,
     epoch: Instant,
     spawns: Arc<AtomicU64>,
+    turn_spawns: Arc<Mutex<TurnSpawns>>,
     last_error: Arc<Mutex<Option<String>>>,
     player: RunningPlayer,
 ) {
     let mut active: Option<ActivePlayback> = None;
-    let ensure_ready = |active: &mut Option<ActivePlayback>| -> Result<(), String> {
+    let ensure_ready = |active: &mut Option<ActivePlayback>, turn: u64| -> Result<(), String> {
         if let Some(proc) = active.as_mut() {
             let ended = {
                 let mut running = lock_player(&player);
@@ -844,6 +854,14 @@ fn run_aplay_writer(
                     *lock_player(&player) = Some(proc.child.id());
                     *active = Some(proc);
                     spawns.fetch_add(1, Ordering::Relaxed);
+                    let mut recorded = turn_spawns
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if recorded.turn == turn {
+                        recorded.count += 1;
+                    } else {
+                        *recorded = TurnSpawns { turn, count: 1 };
+                    }
                 }
                 Err(error) => return Err(error.to_string()),
             }
@@ -854,12 +872,13 @@ fn run_aplay_writer(
         match cmd {
             WriterCommand::Warm {
                 generation: cmd_gen,
+                turn,
                 ack,
             } => {
                 let res = if cmd_gen != generation.load(Ordering::Acquire) {
                     Ok(())
                 } else {
-                    ensure_ready(&mut active)
+                    ensure_ready(&mut active, turn)
                 };
                 let _ = ack.send(res);
             }
@@ -876,13 +895,14 @@ fn run_aplay_writer(
             }
             WriterCommand::Write {
                 generation: cmd_gen,
+                turn,
                 pcm,
             } => {
                 queued_writes.fetch_sub(1, Ordering::AcqRel);
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
-                if let Err(message) = ensure_ready(&mut active) {
+                if let Err(message) = ensure_ready(&mut active, turn) {
                     *last_error
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
@@ -942,6 +962,7 @@ pub struct AlsaCallAudioSink {
     queued_writes: Arc<AtomicUsize>,
     underruns: Arc<AtomicU64>,
     spawns: Arc<AtomicU64>,
+    turn_spawns: Arc<Mutex<TurnSpawns>>,
     last_error: Arc<Mutex<Option<String>>>,
     player: RunningPlayer,
 }
@@ -955,12 +976,14 @@ impl AlsaCallAudioSink {
         let pauses = Arc::new(PlaybackPauses::default());
         let epoch = Instant::now();
         let spawns = Arc::new(AtomicU64::new(0));
+        let turn_spawns = Arc::new(Mutex::new(TurnSpawns::default()));
         let last_error = Arc::new(Mutex::new(None));
         let thread_gen = Arc::clone(&generation);
         let thread_queued = Arc::clone(&queued_writes);
         let thread_underruns = Arc::clone(&underruns);
         let thread_pauses = Arc::clone(&pauses);
         let thread_spawns = Arc::clone(&spawns);
+        let thread_turn_spawns = Arc::clone(&turn_spawns);
         let thread_err = Arc::clone(&last_error);
         let player = RunningPlayer::default();
         let thread_player = Arc::clone(&player);
@@ -976,6 +999,7 @@ impl AlsaCallAudioSink {
                     thread_pauses,
                     epoch,
                     thread_spawns,
+                    thread_turn_spawns,
                     thread_err,
                     thread_player,
                 );
@@ -988,20 +1012,20 @@ impl AlsaCallAudioSink {
             queued_writes,
             underruns,
             spawns,
+            turn_spawns,
             last_error,
             player,
         }
     }
 
-    fn tx_lock(&self) -> MutexGuard<'_, Option<std::sync::mpsc::Sender<WriterCommand>>> {
-        self.tx
+    pub(super) fn turn_spawns(&self) -> TurnSpawns {
+        *self
+            .turn_spawns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-}
 
-impl CallAudioSink for AlsaCallAudioSink {
-    fn warm_playback(&self) -> Result<(), DaemonError> {
+    pub(super) fn warm_playback_for_turn(&self, turn: u64) -> Result<(), DaemonError> {
         let Some(sender) = self.tx_lock().clone() else {
             return Err(super::refuse(
                 "calls_audio_playback_failed",
@@ -1014,6 +1038,7 @@ impl CallAudioSink for AlsaCallAudioSink {
         sender
             .send(WriterCommand::Warm {
                 generation,
+                turn,
                 ack: ack_tx,
             })
             .map_err(|_| {
@@ -1030,25 +1055,11 @@ impl CallAudioSink for AlsaCallAudioSink {
         }
     }
 
-    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
-        let Some(sender) = self.tx_lock().clone() else {
-            return Ok(());
-        };
-        let generation = self.generation.load(Ordering::Acquire);
-        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-        if sender
-            .send(WriterCommand::ResetFinished {
-                generation,
-                ack: ack_tx,
-            })
-            .is_ok()
-        {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
-        }
-        Ok(())
-    }
-
-    fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+    pub(super) fn write_16khz_pcm_for_turn(
+        &self,
+        turn: u64,
+        pcm_16khz_s16le: &[u8],
+    ) -> Result<(), DaemonError> {
         if pcm_16khz_s16le.is_empty() {
             return Ok(());
         }
@@ -1082,6 +1093,7 @@ impl CallAudioSink for AlsaCallAudioSink {
         if sender
             .send(WriterCommand::Write {
                 generation,
+                turn,
                 pcm: pcm_16khz_s16le.to_vec(),
             })
             .is_err()
@@ -1094,6 +1106,40 @@ impl CallAudioSink for AlsaCallAudioSink {
             ));
         }
         Ok(())
+    }
+
+    fn tx_lock(&self) -> MutexGuard<'_, Option<std::sync::mpsc::Sender<WriterCommand>>> {
+        self.tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl CallAudioSink for AlsaCallAudioSink {
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        self.warm_playback_for_turn(0)
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        let Some(sender) = self.tx_lock().clone() else {
+            return Ok(());
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if sender
+            .send(WriterCommand::ResetFinished {
+                generation,
+                ack: ack_tx,
+            })
+            .is_ok()
+        {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        }
+        Ok(())
+    }
+
+    fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+        self.write_16khz_pcm_for_turn(0, pcm_16khz_s16le)
     }
 
     fn finish_turn_playback(&self) -> Result<(), DaemonError> {
