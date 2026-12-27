@@ -500,17 +500,20 @@ impl CommandRouter {
         let guard = state.machine_state_guard();
         let request = request.clone();
         // Hashing and copying a large file must not stall the request loop.
-        let outcome = tokio::task::spawn_blocking(move || {
-            let _operation = operation;
-            match &request {
-                LocalDaemonRequest::StatKernelFile(r) => files::stat(r, &guard),
-                LocalDaemonRequest::ListKernelDirectory(r) => files::list(r, &guard),
-                LocalDaemonRequest::ReadKernelFile(r) => files::read(r, &guard),
-                LocalDaemonRequest::WriteKernelFile(r) => files::write(r, &guard),
-                LocalDaemonRequest::TrashKernelFiles(r) => trash::trash(r, &guard),
-                LocalDaemonRequest::RestoreKernelTrash(r) => trash::restore(r, &guard),
-                _ => unreachable!("filtered above"),
+        let outcome = tokio::task::spawn_blocking(move || match &request {
+            LocalDaemonRequest::StatKernelFile(r) => files::stat(r, &guard),
+            LocalDaemonRequest::ListKernelDirectory(r) => files::list(r, &guard),
+            LocalDaemonRequest::ReadKernelFile(r) => files::read(r, &guard),
+            LocalDaemonRequest::WriteKernelFile(r) => {
+                let result = files::write(r, &guard)?;
+                if let LocalDaemonResponse::KernelFileWritten { complete, .. } = &result {
+                    operation.record_upload(r.upload_id, *complete);
+                }
+                Ok(result)
             }
+            LocalDaemonRequest::TrashKernelFiles(r) => trash::trash(r, &guard),
+            LocalDaemonRequest::RestoreKernelTrash(r) => trash::restore(r, &guard),
+            _ => unreachable!("filtered above"),
         })
         .await;
         outcome.unwrap_or_else(|join| Err(error(format!("kernel file task failed: {join}"))))
