@@ -1018,6 +1018,7 @@ pub use workspace::*;
 /// (`notice_kind`: `status` | `error` | `internal`) on `SessionHistoryEntry`, `RuntimeNoticeRecord`, and
 /// `RelayProjectedNotice`, plus `SessionHistoryNoticeReason::{SteerUnconfirmed, PromptUnconfirmed}` so
 /// clients render notices without text regexes.
+/// Local 1109 (rows 2240, 2432, 2498, relay peer unchanged): `VoiceConversationState::Reconnecting` emitted while Talk reconnects across outages.
 /// Local 1110 (row 2507, relay peer unchanged): LockState.talk_to exposes the persisted target agent for this device's own unlocked screen so Home bar, Talk and double press keep the chosen assistant across kernel and page restarts.
 /// Local 1114 (row 2542, relay peer unchanged): `CallSnapshot` adds optional typed `end_cause` (`CallEndCause`: `busy`, `declined`, `busy_or_refused`, `no_answer`, `credit_or_barred`, `network`).
 /// Local 1115 (row 2409, relay peer 483): `RuntimeInteraction.file_request` and `RespondToInteractionRequest.files` let agents ask the person for files on a Question card.

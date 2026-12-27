@@ -316,10 +316,14 @@ impl CallTranscriber for ScriptedTranscriber {
 #[derive(Default)]
 pub struct RecordingTts {
     pub calls: Mutex<Vec<String>>,
+    /// Clips attempted while [`Self::broken`] was set.
+    pub failed_calls: Mutex<Vec<String>>,
     /// What the call has loaded, in order.
     pub loads: Mutex<Vec<&'static str>>,
-    /// Synthesis fails from now on (a broken voice).
+    /// Synthesis fails transiently (retryable outage) while set.
     pub broken: std::sync::atomic::AtomicBool,
+    /// Synthesis fails permanently (non-retryable, no voice can come back) while set.
+    pub permanent_broken: std::sync::atomic::AtomicBool,
     held: Mutex<Option<(String, Receiver<()>)>>,
 }
 
@@ -346,10 +350,22 @@ impl TtsEngine for RecordingTts {
         _voice: &VoiceSpec,
         text: &str,
     ) -> Result<SynthesizedAudio, DaemonError> {
+        if self
+            .permanent_broken
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.failed_calls.lock().unwrap().push(text.to_string());
+            return Err(super::refuse(
+                "voice_model_missing",
+                "The local voice model is not downloaded. Download it, then try again.",
+                false,
+            ));
+        }
         if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            self.failed_calls.lock().unwrap().push(text.to_string());
             return Err(super::refuse(
                 "calls_tts_failed",
-                "the voice is broken",
+                "the voice is temporarily unavailable",
                 true,
             ));
         }

@@ -31,6 +31,7 @@ export interface PromptVoiceConversationProps {
 
 function stateTooltip(state: VoiceConversationState | "connecting", speakerOn: boolean): string {
   if (state === "connecting") return "Connecting — press to end"
+  if (state === "reconnecting") return "Reconnecting — press to end"
   if (state === "listening") return "Listening — press to end"
   if (state === "thinking") return "Thinking — press to end"
   return speakerOn ? "Speaking — press to end" : "Speaking (speaker muted) — press to end"

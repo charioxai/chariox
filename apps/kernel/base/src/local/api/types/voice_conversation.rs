@@ -43,6 +43,7 @@ pub enum VoiceConversationState {
     Listening,
     Thinking,
     Speaking,
+    Reconnecting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

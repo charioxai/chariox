@@ -380,6 +380,8 @@ struct ConversationState {
     answer_said: bool,
     /// The caller's words before the live voice's question, which reaches the agent at once.
     words_before_question: Vec<String>,
+    /// Sentences the phone's voice could not synthesize and skipped since the agent last heard.
+    unsaid_sentences: Vec<String>,
     /// Where the answer to the live voice's open question goes.
     question: Option<tokio::sync::oneshot::Sender<String>>,
     /// Compares the caller's voice on a call from the owner's number.
@@ -659,10 +661,9 @@ impl AgentConversation {
             } else {
                 state.question.take()
             };
-            let answered = question.is_some();
-            if let Some(question) = question {
-                let _ = question.send(text.to_string());
-            }
+            let answered = question
+                .map(|question| question.send(text.to_string()).is_ok())
+                .unwrap_or(false);
             if !text.is_empty() && state.live {
                 state.open_words.clear();
                 state.person_steered = false;
@@ -1495,6 +1496,22 @@ impl AgentConversation {
         std::mem::take(&mut self.lock().voice_lines)
     }
 
+    /// Records a sentence the phone's voice could not synthesize so the transcript notes it and
+    /// the agent learns it was not said on its next `chariox.call.speak` result.
+    pub fn sentence_not_said(&self, sentence: &str) {
+        let sentence = crate::secret_redaction::redact_secrets(sentence.trim()).into_owned();
+        if sentence.is_empty() {
+            return;
+        }
+        self.note(&format!("Could not speak sentence: {sentence}"));
+        self.lock().unsaid_sentences.push(sentence);
+    }
+
+    /// Sentences of the agent's reply that the phone's voice had to skip since the last `speak` result.
+    pub fn take_unsaid_sentences(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().unsaid_sentences)
+    }
+
     /// The voice's question to the agent: its waiting `speak` gets it, its next words answer it.
     pub async fn ask(&self, question: &str) -> Result<String, DaemonError> {
         let (answer, answered) = tokio::sync::oneshot::channel();
@@ -1645,6 +1662,10 @@ impl DuplexConversation for LoopHook {
             }
             LoopStage::ReplyFinished => self.0.time(|timer| timer.reply_finished()),
         }
+    }
+
+    fn on_sentence_not_said(&mut self, sentence: &str, _reason: &str) {
+        self.0.sentence_not_said(sentence);
     }
 
     fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool) {
@@ -1819,12 +1840,18 @@ pub fn start_voice(
                     let started = tokio::time::Instant::now();
                     let deadline =
                         started + Duration::from_secs(u64::from(config.max_call_duration_secs));
+                    let local_hold = super::live_voice::LocalHoldVoice {
+                        tts: Arc::clone(&tts),
+                        voice_dir: config.voice_dir.clone(),
+                        voice: config.voice.clone(),
+                    };
                     match runtime.block_on(run_live_voice(
                         conversation.clone(),
                         live,
                         capture,
                         sink.clone(),
                         deadline,
+                        local_hold,
                     )) {
                         LiveEnd::Ended => {
                             conversation.attach_sink(None);

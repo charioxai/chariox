@@ -9,6 +9,7 @@ pub mod gemini_live;
 mod held_reply;
 pub mod live_setting;
 pub mod manager;
+pub mod reconnect;
 
 #[cfg(test)]
 mod manager_tests;

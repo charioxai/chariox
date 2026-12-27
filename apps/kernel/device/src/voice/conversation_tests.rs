@@ -4,9 +4,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use tokio::sync::broadcast;
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, Notify};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::Message;
 
-use super::{pump_actions, pump_session_actions, read_aloud, Captions, Shared};
+use super::{read_aloud, Captions, NewConversation, Shared, VoiceConversations};
+use crate::config::UserCredentialVaultConfig;
+use crate::device::{DeviceEnvironment, DeviceServices};
 use crate::error::DaemonError;
 use crate::local::{
     VoiceCaptionSpeaker, VoiceConversationEngine, VoiceConversationFeedEvent,
@@ -17,8 +26,9 @@ use crate::voice::catalog::{FileSpec, RuntimeSpec, VoiceCatalog, VoiceSpec};
 use crate::voice::engine::{SynthesizedAudio, TtsEngine};
 use crate::voice::remote::CloudVoiceServices;
 use crate::voice::VoiceService;
-use crate::voice_capabilities::duplex::{DuplexAction, ReplyUsage};
+use crate::voice_capabilities::duplex::{AgentToolInvoker, BoxFuture, DuplexAction, ReplyUsage};
 use crate::voice_capabilities::DuplexMark;
+use crate::voice_capabilities::{DuplexSessionManager, VaultKeyResolver};
 
 fn caption(event: Option<VoiceConversationFeedEvent>) -> (u64, VoiceCaptionSpeaker, String) {
     match event {
@@ -67,8 +77,8 @@ fn the_voice_line_grows_in_place_and_each_person_utterance_is_its_own_line() {
     );
 }
 
-#[tokio::test]
-async fn response_finished_closes_caption_line_and_returns_speaking_to_listening() {
+#[test]
+fn response_finished_closes_caption_line_and_returns_speaking_to_listening() {
     let shared = Shared::new(
         "conv-response-finished",
         VoiceConversationTarget {
@@ -82,29 +92,30 @@ async fn response_finished_closes_caption_line_and_returns_speaking_to_listening
         },
     );
     let mut feed = shared.feed.subscribe();
-    let (actions_tx, actions_rx) = broadcast::channel(16);
-    let pump = tokio::spawn(pump_actions(
-        Weak::new(),
-        "conv-response-finished".to_owned(),
-        actions_rx,
-        shared.clone(),
-    ));
+    let mut replies = super::TalkReplies::default();
 
-    let _ = actions_tx.send(DuplexAction::PlayAudio {
-        pcm: vec![0u8; 320],
-        sample_rate_hz: 24_000,
-    });
-    let _ = actions_tx.send(DuplexAction::Transcript {
-        role: "assistant".to_owned(),
-        text: "First reply.".to_owned(),
-    });
-    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::ResponseFinished));
-    let _ = actions_tx.send(DuplexAction::Transcript {
-        role: "assistant".to_owned(),
-        text: "Second reply.".to_owned(),
-    });
-    drop(actions_tx);
-    pump.await.expect("pump finishes when channel closes");
+    replies.apply(
+        &shared,
+        DuplexAction::PlayAudio {
+            pcm: vec![0u8; 320],
+            sample_rate_hz: 24_000,
+        },
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "First reply.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Second reply.".to_owned(),
+        },
+    );
 
     let mut events = Vec::new();
     while let Ok(event) = feed.try_recv() {
@@ -508,6 +519,406 @@ async fn read_aloud_interrupted_turn_is_not_read_to_the_end() {
     );
 }
 
+struct TestKeys;
+
+impl VaultKeyResolver for TestKeys {
+    fn resolve_key(
+        &self,
+        _owner_id: &str,
+        _provider_id: &str,
+        _vault: Option<&UserCredentialVaultConfig>,
+    ) -> Result<zeroize::Zeroizing<String>, DaemonError> {
+        Ok(zeroize::Zeroizing::new(
+            "sk-conversation-test-key".to_owned(),
+        ))
+    }
+}
+
+struct SlowPaneAgent {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    reply: String,
+}
+
+impl AgentToolInvoker for SlowPaneAgent {
+    fn invoke_agent<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _agent_id: &'a str,
+        _prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        let started = Arc::clone(&self.started);
+        let release = Arc::clone(&self.release);
+        let reply = self.reply.clone();
+        Box::pin(async move {
+            started.notify_one();
+            release.notified().await;
+            Ok(reply)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScriptMode {
+    Normal,
+    RejectTurnDetection,
+    RejectAllSettings,
+    HoldHandshake,
+}
+
+struct StandInRealtime {
+    url: String,
+    send: broadcast::Sender<Value>,
+    received: Arc<Mutex<Vec<Value>>>,
+}
+
+impl StandInRealtime {
+    async fn start(modes: &[ScriptMode]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (send, _) = broadcast::channel::<Value>(64);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let modes = modes.to_vec();
+        let send_task = send.clone();
+        let recv_task = Arc::clone(&received);
+        tokio::spawn(async move {
+            let mut idx = 0usize;
+            while let Ok((stream, _)) = listener.accept().await {
+                let mode = modes
+                    .get(idx)
+                    .copied()
+                    .or_else(|| modes.last().copied())
+                    .unwrap_or(ScriptMode::Normal);
+                idx += 1;
+                let mut rx = send_task.subscribe();
+                let recv_log = Arc::clone(&recv_task);
+                tokio::spawn(async move {
+                    if matches!(mode, ScriptMode::HoldHandshake) {
+                        let _held = stream;
+                        let _ = rx.recv().await;
+                        return;
+                    }
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    loop {
+                        tokio::select! {
+                            incoming = ws.next() => {
+                                let Some(Ok(msg)) = incoming else { break };
+                                let Message::Text(text) = msg else { continue };
+                                let Ok(val) = serde_json::from_str::<Value>(&text) else { continue };
+                                let kind = val["type"].as_str().unwrap_or_default().to_owned();
+                                recv_log.lock().unwrap().push(val.clone());
+                                if kind == "session.update" {
+                                    let has_td = val["session"]["audio"]["input"]
+                                        .get("turn_detection")
+                                        .is_some();
+                                    let reject = matches!(mode, ScriptMode::RejectAllSettings)
+                                        || (matches!(mode, ScriptMode::RejectTurnDetection) && has_td);
+                                    if reject {
+                                        let err = json!({
+                                            "type": "error",
+                                            "error": {
+                                                "type": "invalid_request_error",
+                                                "code": "unsupported_value",
+                                                "param": "session.audio.input.turn_detection",
+                                                "message": "Unsupported value: semantic_vad"
+                                            }
+                                        });
+                                        let _ = ws.send(Message::Text(err.to_string().into())).await;
+                                        let _ = ws.send(Message::Close(Some(CloseFrame {
+                                            code: CloseCode::Policy,
+                                            reason: "unsupported setting".into(),
+                                        }))).await;
+                                        break;
+                                    }
+                                } else if kind == "response.create" {
+                                    let delta = base64::engine::general_purpose::STANDARD
+                                        .encode(vec![0x10u8; 4800]);
+                                    for frame in [
+                                        json!({ "type": "response.created" }),
+                                        json!({ "type": "response.output_audio.delta", "delta": delta }),
+                                        json!({ "type": "response.output_audio_transcript.done", "transcript": "Spoken on reconnected session." }),
+                                        json!({ "type": "response.done" }),
+                                    ] {
+                                        if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            cmd = rx.recv() => {
+                                let Ok(frame) = cmd else { break };
+                                if frame["type"] == "__drop" {
+                                    break;
+                                }
+                                if frame["type"] == "__close" {
+                                    let code = frame["code"].as_u64().unwrap_or(1000) as u16;
+                                    let reason = frame["reason"].as_str().unwrap_or("bye").to_owned();
+                                    let _ = ws.send(Message::Close(Some(CloseFrame {
+                                        code: CloseCode::from(code),
+                                        reason: reason.into(),
+                                    }))).await;
+                                    break;
+                                }
+                                if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            url: format!("ws://{addr}/v1/realtime"),
+            send,
+            received,
+        }
+    }
+
+    fn received(&self, kind: &str) -> Vec<Value> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["type"].as_str() == Some(kind))
+            .cloned()
+            .collect()
+    }
+}
+
+async fn until(label: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("timed out waiting for: {label}");
+}
+
+fn voiced_pcm_b64() -> String {
+    let mut pcm = Vec::with_capacity(640);
+    for i in 0..320 {
+        let s: i16 = if i % 16 < 8 { 7000 } else { -7000 };
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(pcm)
+}
+
+#[tokio::test]
+async fn conversation_reconnects_on_clean_closes_error_and_setting_refusal() {
+    let dir = TestTempDir::new("conv-reconnect-cases");
+    let standin = StandInRealtime::start(&[
+        ScriptMode::Normal,
+        ScriptMode::Normal,
+        ScriptMode::Normal,
+        ScriptMode::Normal,
+        ScriptMode::Normal,
+        ScriptMode::RejectTurnDetection,
+        ScriptMode::Normal,
+    ])
+    .await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10), Duration::from_millis(20)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Assistant".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("initial session.update", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    // Clean closes 1000, 1008, 1011, 1013 + error event then close -> stays open and replays speech.
+    for (idx, code) in [1000u16, 1008, 1011, 1013].into_iter().enumerate() {
+        // Mark session healthy before next close.
+        let _ = standin.send.send(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": format!("Turn {idx}")
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        conversations
+            .push_audio(
+                "owner-1",
+                &view.conversation_id,
+                (idx as u64) + 1,
+                &voiced_pcm_b64(),
+            )
+            .await
+            .unwrap();
+        let _ = standin
+            .send
+            .send(json!({ "type": "__close", "code": code, "reason": "peer close" }));
+        let target = idx + 2;
+        until(&format!("reconnected after {code}"), || {
+            standin.received("session.update").len() >= target
+        })
+        .await;
+    }
+
+    // Setting refusal triggers TurnEnd::Minimal escalation (omits turn_detection/noise_reduction/reasoning).
+    let _ = standin.send.send(json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "code": "unsupported_value",
+            "param": "session.audio.input.turn_detection",
+            "message": "Unsupported value: semantic_vad"
+        }
+    }));
+    until("minimal setup reconnected", || {
+        standin.received("session.update").len() >= 6
+    })
+    .await;
+    let minimal_update = standin.received("session.update").last().unwrap().clone();
+    assert!(minimal_update["session"]["audio"]["input"]
+        .get("turn_detection")
+        .is_none());
+    assert!(minimal_update["session"]["audio"]["input"]
+        .get("noise_reduction")
+        .is_none());
+    assert!(minimal_update["session"].get("reasoning").is_none());
+    assert_eq!(conversations.list("owner-1").len(), 1);
+    // The provider may enable interruption by default when it rejects turn_detection.
+    standin
+        .send
+        .send(json!({"type": "response.created"}))
+        .unwrap();
+    let delta = base64::engine::general_purpose::STANDARD.encode(vec![0x10u8; 4800]);
+    standin
+        .send
+        .send(json!({"type":"response.output_audio.delta","delta":delta}))
+        .unwrap();
+    until("minimal session speaking", || {
+        conversations
+            .list("owner-1")
+            .iter()
+            .any(|v| v.state == VoiceConversationState::Speaking)
+    })
+    .await;
+    let before = standin.received("input_audio_buffer.append").len();
+    conversations
+        .push_audio("owner-1", &view.conversation_id, 5, &voiced_pcm_b64())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(standin.received("input_audio_buffer.append").len(), before);
+    standin.send.send(json!({"type":"response.done"})).unwrap();
+    until("speech sent when minimal session finishes replying", || {
+        standin.received("input_audio_buffer.append").len() > before
+    })
+    .await;
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn conversation_stops_cleanly_when_minimal_setup_is_also_refused() {
+    let dir = TestTempDir::new("conv-minimal-refused");
+    let standin =
+        StandInRealtime::start(&[ScriptMode::Normal, ScriptMode::RejectAllSettings]).await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Assistant".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let mut watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("conn 1 ready", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    let _ = standin.send.send(json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "code": "unsupported_value",
+            "param": "session.audio.input.turn_detection",
+            "message": "Unsupported value: semantic_vad"
+        }
+    }));
+
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(VoiceConversationFeedEvent::Ended { reason }) = watch.events.recv().await {
+                return reason;
+            }
+        }
+    })
+    .await
+    .expect("conversation must end cleanly when minimal setup is also refused");
+    assert!(
+        ended.contains("OpenAI rejected a session setting"),
+        "{ended}"
+    );
+    assert_eq!(
+        standin.received("session.update").len(),
+        2,
+        "must attempt minimal setup once and stop"
+    );
+}
+
 #[tokio::test]
 async fn read_aloud_tool_pause_mid_answer_continues_reading() {
     let (_tmp, voice, engine) = test_voice_service(Duration::ZERO);
@@ -563,6 +974,312 @@ async fn read_aloud_tool_pause_mid_answer_continues_reading() {
         *engine.spoken.lock().unwrap(),
         vec!["Checking the workspace.", "All tests passed."]
     );
+}
+
+#[tokio::test]
+async fn conversation_delivers_in_flight_pane_agent_answer_after_mid_work_drop() {
+    let dir = TestTempDir::new("conv-in-flight-agent");
+    let standin = StandInRealtime::start(&[ScriptMode::Normal, ScriptMode::Normal]).await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10), Duration::from_millis(20)],
+    );
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        reply: "The quarterly report is ready in docs/q4.md.".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Assistant".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let mut watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    let mut mirror = conversations
+        .subscribe_history_mirror("owner-1", &view.conversation_id)
+        .unwrap();
+    until("conn 1 ready", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    // Live model calls ask_chariox_agent; pane agent begins working.
+    let _ = standin.send.send(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call-work-1",
+        "name": "ask_chariox_agent",
+        "arguments": "{\"prompt\":\"Check the quarterly report status\"}"
+    }));
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("pane agent must start working");
+
+    // Line drops while pane agent is still working!
+    let _ = standin
+        .send
+        .send(json!({ "type": "__close", "code": 1011, "reason": "drop while working" }));
+    until("reconnected while agent works", || {
+        standin.received("session.update").len() >= 2
+    })
+    .await;
+    // Reconnected session instructions must note that the agent is working.
+    let reconnect_update = &standin.received("session.update")[1];
+    assert!(
+        reconnect_update["session"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("currently working"),
+        "reconnect instructions should note in-flight agent work: {reconnect_update}"
+    );
+
+    assert_eq!(
+        reconnect_update["session"]["audio"]["input"]["turn_detection"]["interrupt_response"],
+        false
+    );
+    // Now pane agent finishes! Its answer must be delivered to conn 2 and spoken aloud on the feed.
+    release.notify_one();
+    until("reconnected session received agent answer guidance", || {
+        standin
+            .received("conversation.item.create")
+            .iter()
+            .any(|v| v.to_string().contains("quarterly report is ready"))
+    })
+    .await;
+
+    let mut got_audio = false;
+    let mut got_caption = false;
+    let mut saw_speaking = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !(got_audio && got_caption) {
+            match watch.events.recv().await {
+                Ok(VoiceConversationFeedEvent::Audio { .. }) => got_audio = true,
+                Ok(VoiceConversationFeedEvent::State {
+                    state: VoiceConversationState::Speaking,
+                }) => saw_speaking = true,
+                Ok(VoiceConversationFeedEvent::Caption { text, .. })
+                    if text.contains("Spoken on reconnected session.") =>
+                {
+                    got_caption = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("reconnected session must speak the agent's answer aloud on the feed");
+
+    while let Ok(event) = mirror.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                VoiceConversationFeedEvent::Caption {
+                    speaker: VoiceCaptionSpeaker::Voice,
+                    ..
+                }
+            ),
+            "detached answer already in the pane must not be stored twice"
+        );
+    }
+    // Must not stay stuck in Thinking while speaking or after the detached answer finishes.
+    assert!(
+        saw_speaking,
+        "conversation must transition out of Thinking to Speaking when detached answer plays"
+    );
+    until(
+        "conversation returns to Listening after detached answer finishes",
+        || {
+            conversations
+                .list("owner-1")
+                .into_iter()
+                .find(|v| v.conversation_id == view.conversation_id)
+                .is_some_and(|v| v.state == VoiceConversationState::Listening)
+        },
+    )
+    .await;
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn conversation_end_succeeds_when_duplex_session_is_already_removed() {
+    let dir = TestTempDir::new("conv-end-unknown-session");
+    let standin = StandInRealtime::start(&[ScriptMode::Normal]).await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        Arc::clone(&sessions),
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Assistant".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    until("conn 1 ready", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    // Simulate the race where DuplexSessionManager already removed the dropped session
+    // before run_live_conversation clears active_session_id (e.g. during resolve_drop_reason).
+    let open = conversations
+        .owned("owner-1", &view.conversation_id)
+        .unwrap();
+    let sid = open
+        .shared
+        .active_session_id()
+        .expect("active session id must be set");
+    sessions.stop_session("owner-1", &sid).await.unwrap();
+    open.shared.set_active_session_id(Some(sid));
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .expect("ending a conversation whose duplex session was already removed must return Ok");
+}
+
+#[tokio::test]
+async fn conversation_emits_reconnecting_state_recovers_and_ends_promptly_during_outage() {
+    let dir = TestTempDir::new("conv-reconnecting-state");
+    let standin = StandInRealtime::start(&[
+        ScriptMode::Normal,
+        ScriptMode::Normal,
+        ScriptMode::HoldHandshake,
+    ])
+    .await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        Arc::clone(&sessions),
+        device,
+        vec![Duration::from_millis(20)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Assistant".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let mut watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("conn 1 ready", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    let _ = standin.send.send(json!({
+        "type": "response.output_audio.delta",
+        "delta": base64::engine::general_purpose::STANDARD.encode(vec![1u8; 640]),
+    }));
+    let _ = standin.send.send(json!({ "type": "__drop" }));
+
+    let mut saw_reconnecting = false;
+    let mut saw_listening_after = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_listening_after {
+        if let Ok(Ok(VoiceConversationFeedEvent::State { state })) =
+            tokio::time::timeout(Duration::from_millis(200), watch.events.recv()).await
+        {
+            if state == VoiceConversationState::Reconnecting {
+                saw_reconnecting = true;
+            } else if saw_reconnecting && state == VoiceConversationState::Listening {
+                saw_listening_after = true;
+            }
+        }
+    }
+    assert!(
+        saw_reconnecting,
+        "feed must emit Reconnecting state on drop"
+    );
+    assert!(
+        saw_listening_after,
+        "feed must leave Reconnecting and return to Listening once reconnected"
+    );
+
+    let _ = standin.send.send(json!({ "type": "__drop" }));
+    until("entered reconnecting on second drop", || {
+        conversations
+            .list("owner-1")
+            .first()
+            .is_some_and(|v| v.state == VoiceConversationState::Reconnecting)
+    })
+    .await;
+
+    let end_at = std::time::Instant::now();
+    conversations
+        .end("owner-1", &view.conversation_id, "user ended")
+        .await
+        .unwrap();
+    assert!(
+        end_at.elapsed() < Duration::from_secs(1),
+        "ending Talk during outage took {:?}",
+        end_at.elapsed()
+    );
+    assert!(conversations.list("owner-1").is_empty());
+    assert_eq!(sessions.active_session_count(), 0);
 }
 
 struct Row2567TestKeys;
@@ -1122,6 +1839,137 @@ async fn row2567_talk_gemini_sets_no_interruption_ignores_interrupted_and_preser
         .unwrap();
 }
 
+#[test]
+fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_reply() {
+    let shared = Shared::new(
+        "conv-readback-overlap",
+        VoiceConversationTarget {
+            session_id: "sess-1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+        },
+        "Home".to_owned(),
+        VoiceConversationEngine::Live {
+            provider_id: "openai".to_owned(),
+            stand_in: true,
+        },
+    );
+    let mut mirror = shared.history_mirror.subscribe();
+    let mut replies = super::TalkReplies::default();
+
+    // 1) Direct response starts; slow agent completes mid-response; direct transcript must still
+    //    mirror, and the subsequent readback response must be suppressed.
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::AgentToolCompleted {
+            call_id: "call_1".to_owned(),
+            prompt: "Run audit".to_owned(),
+            reply: "Audit passed.".to_owned(),
+            stored_in_pane: true,
+        },
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Noon is twelve.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Audit passed.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // 2) Barge-in after AgentToolCompleted before ResponseStarted must not lose pending readback.
+    replies.apply(
+        &shared,
+        DuplexAction::AgentToolCompleted {
+            call_id: "call_2".to_owned(),
+            prompt: "Check stock".to_owned(),
+            reply: "In stock.".to_owned(),
+            stored_in_pane: true,
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::CallerSpeechStarted));
+    replies.apply(&shared, DuplexAction::StopPlayback);
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "In stock.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // 3) Spoken-only outcome (stored_in_pane = false) mirrors into pane history.
+    replies.apply(
+        &shared,
+        DuplexAction::AgentToolCompleted {
+            call_id: "call_3".to_owned(),
+            prompt: "Deploy".to_owned(),
+            reply: "The agent stopped without an answer.".to_owned(),
+            stored_in_pane: false,
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "The agent stopped without an answer.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    let mut mirrored_voice = Vec::new();
+    while let Ok(event) = mirror.try_recv() {
+        if let VoiceConversationFeedEvent::Caption {
+            speaker: VoiceCaptionSpeaker::Voice,
+            text,
+            ..
+        } = event
+        {
+            mirrored_voice.push(text);
+        }
+    }
+    assert_eq!(
+        mirrored_voice,
+        vec![
+            "Noon is twelve.".to_owned(),
+            "The agent stopped without an answer.".to_owned(),
+        ],
+        "in-flight direct reply and spoken-only failure mirror once; both readbacks are suppressed"
+    );
+}
+
+async fn pump_actions(mut actions: broadcast::Receiver<DuplexAction>, shared: Arc<Shared>) {
+    pump_session_actions(&mut super::TalkReplies::default(), &mut actions, &shared).await;
+}
+
+async fn pump_session_actions(
+    replies: &mut super::TalkReplies,
+    actions: &mut broadcast::Receiver<DuplexAction>,
+    shared: &Shared,
+) -> String {
+    let reason = loop {
+        match actions.recv().await {
+            Ok(DuplexAction::Closed { reason }) => break reason.unwrap_or_default(),
+            Ok(action) => replies.apply(shared, action),
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break "closed".to_owned(),
+        }
+    };
+    replies.end_playback(shared);
+    reason
+}
+
 fn live_shared(id: &str) -> Arc<Shared> {
     Shared::new(
         id,
@@ -1152,12 +2000,7 @@ async fn mid_reply_closed_action_stops_playback_and_leaves_speaking() {
     let shared = live_shared("conv-mid-reply-closed");
     let mut feed = shared.feed.subscribe();
     let (actions_tx, actions_rx) = broadcast::channel(16);
-    let pump = tokio::spawn(pump_actions(
-        Weak::new(),
-        "conv-mid-reply-closed".to_owned(),
-        actions_rx,
-        shared.clone(),
-    ));
+    let pump = tokio::spawn(pump_actions(actions_rx, shared.clone()));
 
     let _ = actions_tx.send(DuplexAction::PlayAudio {
         pcm: vec![0x11u8; 320],
@@ -1207,12 +2050,7 @@ async fn mid_reply_channel_drop_stops_playback_and_leaves_speaking() {
     let shared = live_shared("conv-mid-reply-recv-closed");
     let mut feed = shared.feed.subscribe();
     let (actions_tx, actions_rx) = broadcast::channel(16);
-    let pump = tokio::spawn(pump_actions(
-        Weak::new(),
-        "conv-mid-reply-recv-closed".to_owned(),
-        actions_rx,
-        shared.clone(),
-    ));
+    let pump = tokio::spawn(pump_actions(actions_rx, shared.clone()));
 
     let _ = actions_tx.send(DuplexAction::PlayAudio {
         pcm: vec![0x11u8; 320],
@@ -1244,7 +2082,7 @@ async fn mid_reply_channel_drop_stops_playback_and_leaves_speaking() {
 async fn mid_reply_drop_followed_by_reconnected_session_emits_fresh_speaking() {
     let shared = live_shared("conv-mid-reply-reconnect");
     let mut feed = shared.feed.subscribe();
-    let mut captions = Captions::default();
+    let mut replies = super::TalkReplies::default();
 
     // Connection 1 begins speaking, then drops mid-reply before ResponseFinished.
     let (tx1, mut rx1) = broadcast::channel(16);
@@ -1259,7 +2097,7 @@ async fn mid_reply_drop_followed_by_reconnected_session_emits_fresh_speaking() {
     let _ = tx1.send(DuplexAction::Closed {
         reason: Some("connection reset".to_owned()),
     });
-    let reason1 = pump_session_actions(&mut captions, &mut rx1, &shared, None).await;
+    let reason1 = pump_session_actions(&mut replies, &mut rx1, &shared).await;
     assert_eq!(reason1, "connection reset");
     assert_eq!(shared.view().state, VoiceConversationState::Listening);
 
@@ -1275,7 +2113,7 @@ async fn mid_reply_drop_followed_by_reconnected_session_emits_fresh_speaking() {
     });
     let _ = tx2.send(DuplexAction::Mark(DuplexMark::ResponseFinished));
     drop(tx2);
-    let _ = pump_session_actions(&mut captions, &mut rx2, &shared, None).await;
+    let _ = pump_session_actions(&mut replies, &mut rx2, &shared).await;
 
     let events = drain_feed(&mut feed);
     let states: Vec<VoiceConversationState> = events
@@ -1321,12 +2159,7 @@ async fn reply_dropped_leaves_speaking_and_next_reply_emits_speaking() {
     let shared = live_shared("conv-reply-dropped");
     let mut feed = shared.feed.subscribe();
     let (actions_tx, actions_rx) = broadcast::channel(16);
-    let pump = tokio::spawn(pump_actions(
-        Weak::new(),
-        "conv-reply-dropped".to_owned(),
-        actions_rx,
-        shared.clone(),
-    ));
+    let pump = tokio::spawn(pump_actions(actions_rx, shared.clone()));
 
     let _ = actions_tx.send(DuplexAction::PlayAudio {
         pcm: vec![0x44u8; 320],
@@ -1367,12 +2200,7 @@ async fn mid_reply_drop_preserves_thinking_while_agent_tool_is_running() {
     shared.set_state(VoiceConversationState::Thinking);
     let mut feed = shared.feed.subscribe();
     let (actions_tx, actions_rx) = broadcast::channel(16);
-    let pump = tokio::spawn(pump_actions(
-        Weak::new(),
-        "conv-thinking-drop".to_owned(),
-        actions_rx,
-        shared.clone(),
-    ));
+    let pump = tokio::spawn(pump_actions(actions_rx, shared.clone()));
 
     let _ = actions_tx.send(DuplexAction::Closed {
         reason: Some("transient drop".to_owned()),

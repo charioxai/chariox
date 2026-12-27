@@ -642,6 +642,7 @@ impl KernelRuntimeState {
                     heard,
                     Heard::Ended(crate::calls::agent_call::ConversationEnd::CallEnded)
                 );
+                let unsaid = conversation.take_unsaid_sentences();
                 let mut payload = heard_payload(heard, spoken, conversation.take_voice_lines());
                 if is_call_ended {
                     if let Some(cause) = conversation.end_cause() {
@@ -655,7 +656,17 @@ impl KernelRuntimeState {
                 if !caller.is_empty() {
                     payload["caller"] = serde_json::json!(caller.join(" "));
                 }
-                if not_said {
+                if !unsaid.is_empty() {
+                    let skipped = format!(
+                        "The phone's voice could not say part of your reply: {}",
+                        unsaid.join(" ")
+                    );
+                    payload["not_said"] = serde_json::json!(if not_said {
+                        format!("{NOT_SAID} {skipped}")
+                    } else {
+                        skipped
+                    });
+                } else if not_said {
                     payload["not_said"] = serde_json::json!(NOT_SAID);
                 }
                 payload

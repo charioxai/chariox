@@ -435,8 +435,12 @@ microphone and speaker.
     the caller says meanwhile (10 s at most) goes to that voice first. Without a kept sound the call waits for the
     voice's own opening line as before. The phone's own voice keeps its first sentences in memory the same way.
   - **Fallback**: a live voice that cannot connect at answer time starts the cascade (`audit.voice_fallback` says
-    why); one that fails mid-call hands the same streams to the cascade, which says a short apology, and the agent
-    gets `voice_changed` and talks itself from then on. The caller is never hung up on for a voice failure.
+    why); when a live voice drops mid-call for a transient network or transport error, the kernel keeps the call
+    open and retries with staggered concurrent reconnects (playing one local hold phrase after 2 s of mid-answer
+    silence while waiting). Only an unrecoverable live-voice failure hands the same streams to the cascade, which
+    says a short apology and notifies the agent with `voice_changed`. In the cascade, transient fallback voice
+    outages keep the call open and queued sentences in order until voice recovers; only an unrecoverable voice
+    error (no voice can come back) ends the call with a clear reason.
   - **What the person is told** (row 1965, `runtime/state/call_voice_notice.rs`): one inbox notice per call when the
     live voice could not start, stopped during the call or was not used (Vault locked, key missing), with the true
     reason. A person who chose no live voice and never had one on a call is not told about a missing key or a locked
