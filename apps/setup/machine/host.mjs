@@ -126,7 +126,6 @@ function elevate([program, ...args]) {
 const system = () => ({
   invoke: command, uid: process.getuid(), user: userInfo().username, path: process.env.PATH, profiles: PROFILES,
   browserMark: SETUP_BROWSER, browserReady, terminal, elevate, notice: message => process.stderr.write(`${message}\n`),
-  release: () => readFile("/etc/os-release", "utf8").catch(() => ""),
   restricted: () => readFile(RESTRICTION, "utf8").then(value => value.trim() === "1", () => false),
 })
 // A system without sudo has an administrator who works as root.
@@ -140,23 +139,15 @@ async function browserReady(files) {
     return true
   } catch { return false } finally { await rm(kit, { recursive: true, force: true }) }
 }
-// Ubuntu 22.04 and Debian 11 have a python3-xlib without the part that the kernel's keyboard helper needs.
-async function tooOld(host) {
-  const text = await host.release()
-  const value = name => new RegExp(`^${name}="?([^"\\n]*)`, "m").exec(text)?.[1]
-  return parseFloat(value("VERSION_ID")) < ({ ubuntu: 24.04, debian: 12 }[value("ID")] ?? 0)
-}
 /** What stands between this system and a working Browser: null when nothing does, else "apt" when Setup can bring it. */
 async function browserNeed(host) {
   const { browser, notice } = host
   // Setup looks twice in one run; the Browser gets one try and one message.
   if (!browser?.files || browser.done) return null
   if (await host.browserReady(browser.files)) return null
-  const apt = browser.platform === "linux-x64" && await onPath("apt-get", host.path), old = apt && await tooOld(host)
-  if (apt && !old) return "apt"
+  if (browser.platform === "linux-x64" && await onPath("apt-get", host.path)) return "apt"
   browser.done = true
-  notice(old ? "The Browser needs a newer system, Ubuntu 24.04 or Debian 13 for example, so it will not start on this one. Everything else works."
-    : browser.platform === "linux-x64"
+  notice(browser.platform === "linux-x64"
     ? "Setup can bring what the Browser needs only on Ubuntu and Debian, so the Browser will not start on this system. Everything else works."
     : "This version of Chariox brings no Browser for ARM computers. Everything else works.")
   return null

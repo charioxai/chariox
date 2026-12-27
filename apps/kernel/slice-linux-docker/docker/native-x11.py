@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """MP-08 / MP-11: owned virtual displays use their shared abstract X11 socket.
 
 Xvfb has a private filesystem /tmp. Python Xlib otherwise prefers a host
@@ -6,9 +8,16 @@ kernel. Keep normal Xauthority authentication; never fall back to that socket.
 """
 import importlib
 import os
+from pathlib import Path
 import socket
 import sys
 import threading
+
+# Row 2315: use the kernel's private python-xlib 0.33 bundle (LGPL-2.1-or-later) so Ubuntu 22.04
+# and Debian 11 (system python3-xlib 0.29, no Xlib.ext.res) start without altering system Python.
+_BUNDLED_XLIB = Path(__file__).with_name('python-xlib.zip')
+if _BUNDLED_XLIB.is_file() and str(_BUNDLED_XLIB) not in sys.path:
+    sys.path.insert(0, str(_BUNDLED_XLIB))
 
 
 def open_display(display_module):
