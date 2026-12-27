@@ -145,7 +145,7 @@ test("row 1360: batch dictation uses OfflineAudioContext.decodeAudioData + direc
 
   const preUploaded: Uint8Array[] = []
   const recording = await browserDictationRecorder(env)!.begin(chunk => preUploaded.push(new Uint8Array(chunk)))
-  assert.equal(startedTimeslice, 250, "uses 250 ms timeslice for fast tail flush on Stop")
+  assert.equal(startedTimeslice, 100, "uses 100 ms timeslice so piece #1 arrives quickly within 1 s on slow hardware")
 
   // Emit data while speaking -> background decode streams pre-stop PCM holding back 100 ms (3200 B) margin
   FastRecorder.last!.emitChunk(new Uint8Array([1, 2, 3, 4]))
