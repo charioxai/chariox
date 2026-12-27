@@ -25,7 +25,7 @@ export const notificationCenterStyles = `
 .terminal-os .center-section-actions { display:inline-flex; align-items:center; gap:calc(var(--density-gap) * 0.75); }
 .terminal-os .center-group-header { display:flex; align-items:center; justify-content:space-between; gap:var(--density-gap); min-width:0; }
 .terminal-os .center-origin-badge { display:flex; flex-direction:column; gap:calc(var(--density-pad-block) * 0.35); min-width:0; width:100%; }
-.terminal-os .center-origin-primary { display:inline-flex; align-items:center; gap:calc(var(--density-pad-block) * 0.75); min-width:0; }
+.terminal-os .center-origin-head { display:inline-flex; max-width:100%; align-items:center; gap:calc(var(--density-pad-block) * 0.75); min-width:0; }
 .terminal-os .center-origin-icon { width:var(--nav-compact-icon-size); height:var(--nav-compact-icon-size); flex:0 0 auto; color:var(--muted); }
 .terminal-os .center-origin-app-icon { border-radius:calc(var(--density-radius) / 2); object-fit:cover; display:block; }
 .terminal-os .center-origin-label { color:var(--ink); font-weight:600; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -52,14 +52,14 @@ export const notificationCenterStyles = `
 .terminal-os .center-card-top[data-has-origin-badge="true"] > .center-card-kind,
 .terminal-os .center-card-top[data-has-origin-badge="true"] .center-origin,
 .terminal-os .center-card-top[data-has-origin-badge="true"] .center-origin-badge { display:contents; }
-.terminal-os .center-card-top[data-has-origin-badge="true"] .center-origin-primary { grid-column:1; grid-row:1; }
+.terminal-os .center-card-top[data-has-origin-badge="true"] .center-origin-head { grid-column:1; grid-row:1; }
 .terminal-os .center-card-top[data-has-origin-badge="true"] > .center-card-meta { grid-column:2; grid-row:1; justify-self:end; }
 .terminal-os .center-card-top[data-has-origin-badge="true"] .center-origin-context { grid-column:1 / -1; grid-row:2; display:flex; width:100%; }
-.terminal-os .center-card-kind { display:flex; flex:1 1 auto; align-items:flex-start; gap:calc(var(--density-gap) * 0.75); min-width:0; }
+.terminal-os .center-card-kind { display:flex; flex:1 1 0; max-width:100%; flex-wrap:wrap; align-items:flex-start; gap:calc(var(--density-gap) * 0.75); min-width:0; }
 .terminal-os .center-card .work-kind { color:var(--muted); font-weight:400; line-height:1.2; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .terminal-os .center-card-meta { display:inline-flex; align-items:center; gap:calc(var(--density-pad-block) / 2); flex:0 0 auto; margin-right:calc(var(--density-pad-block) * -1); }
 .terminal-os .center-card-time { color:var(--muted); font-variant-numeric:tabular-nums; line-height:1; white-space:nowrap; padding-right:calc(var(--density-pad-block) / 2); }
-.terminal-os .center-card .center-origin { display:block; width:100%; min-width:0; color:var(--ink); line-height:1.35; }
+.terminal-os .center-card .center-origin { display:block; width:100%; min-width:0; max-width:100%; color:var(--ink); line-height:1.35; }
 .terminal-os .center-card-labels { display:flex; flex-wrap:wrap; gap:calc(var(--density-pad-block) * 1.25); margin-top:calc(var(--density-pad-block) / 2); min-width:0; }
 .terminal-os .center-card-label { display:inline-flex; align-items:center; max-width:100%; padding:calc(var(--density-pad-block) / 4) calc(var(--density-pad-block) * 1.5); border:var(--rule); border-radius:calc(var(--density-radius) * 0.75); background:color-mix(in srgb, var(--desktop) 55%, var(--panel)); color:var(--muted); line-height:1.35; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .terminal-os .center-card-body { display:block; width:100%; min-width:0; margin:0; padding:0; border:0; border-radius:calc(var(--density-radius) / 2); background:transparent; color:var(--ink); font:inherit; text-align:left; line-height:1.45; overflow-wrap:anywhere; }

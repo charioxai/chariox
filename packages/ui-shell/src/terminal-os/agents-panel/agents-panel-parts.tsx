@@ -8,6 +8,7 @@ import { AgentDot } from "../agent-dot.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { KernelStatus, rowConnectivity } from "../kernel-status.js"
+import { MachineName } from "../machine-name.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 
@@ -102,7 +103,7 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
   const waitText = !row.unreachable && row.status === "waiting" ? waitingForText(row.waiting_on, now) : null
   const noProvider = !hasProviderIcon(row.provider)
   const routeChip = chip ? <span className="room-agent-route agents-route"><KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
-    <span>{where.machine ?? where.room}</span>{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null
+    <MachineName name={where.machine ?? where.room ?? ""} />{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null
   const inlineRoute = !row.worktree && routeChip !== null
   return (
     <div className={`room-agent-item has-agent-menu agents-item${menuOpen ? " menu-open" : ""}`}>
@@ -164,7 +165,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
             aria-expanded={machineMenuOpen}
             onClick={event => onMachineMenu?.(event.currentTarget)}
           >
-            <span className="assistants-machine-chip-value">{machineLabel}</span>
+            <MachineName name={machineLabel} className="assistants-machine-chip-value" />
             <Icon name="chevron" />
           </button>
           <button
@@ -203,7 +204,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
                     <span className="room-agent-secondary">
                       <span className="room-agent-route agents-route">
                         <KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
-                        <span>{row.machine}</span>
+                        <MachineName name={row.machine} />
                       </span>
                       <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
                     </span>
