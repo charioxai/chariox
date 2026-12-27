@@ -217,7 +217,8 @@ function makeFocusHoldHarness() {
     dom: Map<string, Node>
     ids: WeakMap<Node, string>
     records: Map<string, { id: string; parent: string | null; kind: 'element' | 'document'; tag?: string }>
-    holdFocus: (action: { kind: 'focus'; node_id: string }, before: string | null) => void
+    holdFocus: (action: { kind: 'focus' | 'click' | 'selection'; node_id: string }, before: string | null, reply?: unknown) => void
+    settleFocus: () => void
     apply: (packet: Record<string, unknown>) => Promise<void>
   }
   internal.doc = doc
@@ -301,3 +302,59 @@ for (const [label, packets] of [
     }
   })
 }
+
+test('kernel mirror_focused reply reconciles a refused focus or button return immediately without waiting for timer', async () => {
+  const { dom, doc, email, pw, renderer, internal } = makeFocusHoldHarness()
+  try {
+    pw.focus()
+    internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2', { mirror_focused: 'n2' })
+    internal.settleFocus()
+    assert.equal(internal.focusHold, null, 'refused focus must not arm a 2 s hold once the kernel answered')
+    assert.equal(doc.activeElement, email, 'focus reconciles back to #email immediately on kernel reply')
+  } finally {
+    renderer.close()
+    dom.window.close()
+  }
+})
+
+test('kernel mirror_focused reply confirming the new field still shields against stale in-flight packets', async () => {
+  const { dom, doc, pw, renderer, internal, packet } = makeFocusHoldHarness()
+  try {
+    pw.focus()
+    internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2', { mirror_focused: 'n3' })
+    assert.equal(internal.focusHold?.id, 'n3', 'confirmed focus keeps bounded hold until stream catches up')
+    await internal.apply(packet(6, 'n2'))
+    assert.equal(doc.activeElement, pw, 'stale in-flight packet must not snap focus back to #email')
+    await internal.apply(packet(7, 'n3'))
+    assert.equal(internal.focusHold, null, 'confirming stream packet clears hold')
+    assert.equal(doc.activeElement, pw)
+  } finally {
+    renderer.close()
+    dom.window.close()
+  }
+})
+
+test('packet changing selection on previous focus clears focusHold immediately on an idle page', async () => {
+  const { dom, doc, email, pw, renderer, internal, packet } = makeFocusHoldHarness()
+  try {
+    ;(internal as unknown as { navigation: { present: () => void } }).navigation.present = () => {}
+    const label = doc.createElement('div')
+    const txt = doc.createTextNode('ALPHA BETA')
+    label.appendChild(txt)
+    doc.body.appendChild(label)
+    internal.dom.set('n4', txt)
+    internal.ids.set(txt, 'n4')
+    pw.focus()
+    internal.holdFocus({ kind: 'click', node_id: 'n3' }, 'n2')
+    assert.equal(internal.focusHold?.id, 'n3')
+    await internal.apply({
+      ...packet(6, 'n2'),
+      selection: { anchor_id: 'n4', anchor_offset: 6, focus_id: 'n4', focus_offset: 10 },
+    })
+    assert.equal(internal.focusHold, null, 'new selection on previous focus clears hold immediately')
+    assert.equal(doc.activeElement, email, 'focus reconciles back to #email without waiting for 2 s timer')
+  } finally {
+    renderer.close()
+    dom.window.close()
+  }
+})

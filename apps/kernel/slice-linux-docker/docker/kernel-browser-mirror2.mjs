@@ -3325,6 +3325,27 @@ export class Mirror2 {
     const hosts = entry => { const chain = []; for (let at = entry; at;) { chain.unshift(at); if (!at.hostSlot) break; at = stream.frameSlots.get(at.hostSlot); if (!at) throw new Error('MP-11: changed mirror input target'); } return chain; };
     const onHost = (entry, expression) => entry.hostSlot ? inFrame(stream.frameSlots.get(entry.hostSlot), expression) : call(expression);
     const ownerOf = entry => entry.hostSlot ? localId(entry.owner) : entry.owner;
+    const readFocused = async () => {
+      try {
+        let cur = await call(`${m}.focusedNode()`);
+        if (!cur) return null;
+        for (let depth = 0; depth < 16; depth++) {
+          let nextEntry = null;
+          for (const childEntry of stream.frameSlots.values()) {
+            if (childEntry.owner === cur) { nextEntry = childEntry; break; }
+          }
+          if (!nextEntry) break;
+          const inner = await inFrame(nextEntry, `${m}.focusedNode()`).catch(() => null);
+          if (!inner) break;
+          cur = rebaseId(inner, nextEntry.slot);
+        }
+        return cur;
+      } catch { return undefined; }
+    };
+    const focusAfter = async () => {
+      const focused = await readFocused();
+      return focused !== undefined ? { mirror_focused: focused } : undefined;
+    };
     if (action.kind === 'selection' && slotOf(action.anchor_id) !== slotOf(action.focus_id)) throw new Error('MP-11: invalid mirror selection');
     // A viewer scrolled ahead of the native page (smooth scrolling still animating): the point comes into range within a moment.
     const retryOffscreen = async resolve => { for (let attempt = 0; ; attempt++) { try { return await resolve(); } catch (error) { if (error?.mirrorReason !== 'offscreen_node' || attempt >= 3) throw error; assertNotCancelled(signal); await new Promise(done => setTimeout(done, 150)); } } };
@@ -3395,6 +3416,7 @@ export class Mirror2 {
           input: { kind: 'click' }, fenced: true,
           aim: async again => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); const at = await askPage(); recheck = again; return pt = { x: at.x, y: at.y }; },
           guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; },
+          after: focusAfter,
         };
       }
       let at, local = null;
@@ -3459,7 +3481,7 @@ export class Mirror2 {
           }
         },
       };
-      if (action.kind === 'click') return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, ...(visible ? { visible: true } : {}), guard };
+      if (action.kind === 'click') return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, ...(visible ? { visible: true } : {}), guard, after: focusAfter };
       if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
       return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), guard };
     }
@@ -3529,9 +3551,10 @@ export class Mirror2 {
         // Protocol 492: a committed control state names a control the viewer saw, inside a document it saw.
         if (action.kind === 'set' && !earlier) { if (entry) { seen((await inFrame(entry, `${m}.ancestry(${JSON.stringify(request.node_id)})`)).map(id => rebaseId(id, entry.slot))); for (const level of hosts(entry)) seen((await onHost(level, `${m}.ancestry(${JSON.stringify(ownerOf(level))})`)).map(id => rebaseId(id, level.hostSlot))); } else seen(await call(`${m}.ancestry(${JSON.stringify(action.node_id)})`)); }
         await (entry ? inFrame(entry, expression) : call(expression));
+        if (action.kind === 'focus') return await focusAfter();
       } };
     }
-    if (action.kind === 'selection') { const entry = frameOf(action.anchor_id); return { perform: async () => { if (entry) await inFrame(entry, `${m}.select(${JSON.stringify({ ...action, anchor_id: localId(action.anchor_id), focus_id: localId(action.focus_id) })})`); else await call(`${m}.select(${JSON.stringify(action)})`); } }; }
+    if (action.kind === 'selection') { const entry = frameOf(action.anchor_id); return { perform: async () => { if (entry) await inFrame(entry, `${m}.select(${JSON.stringify({ ...action, anchor_id: localId(action.anchor_id), focus_id: localId(action.focus_id) })})`); else await call(`${m}.select(${JSON.stringify(action)})`); return await focusAfter(); } }; }
     // MP-08/MP-10/MP-11: user input follows Chromium's live focus. A canvas
     // editor may focus a new field before its mirror packet reaches the viewer.
     // Observation protection stays on model-bound output; input is not a leak.

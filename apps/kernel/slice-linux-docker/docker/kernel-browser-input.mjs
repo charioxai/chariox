@@ -299,9 +299,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         if(resolved.perform) {
           if(!resolved.fenced)await check();
           if (["scroll_to", "blur", "set", "text", "selection"].includes(input.action?.kind)) clearLastClick();
-          await resolved.perform(sendInput,onDispatch);
+          const performed = await resolved.perform(sendInput,onDispatch);
           await check();
-          return;
+          return performed;
         }
         input=resolved.input;
         // Row 1448: the page names the point now, and the press follows without another question unless a further guard waits in between.

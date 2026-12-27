@@ -4105,7 +4105,7 @@ export class KernelBrowserHost {
         return this.observe(await this.reconcile(), null, scope);
       }
       const at = timestamp();
-      let dispatched = false, uploadResult, historyUrl = null, stillLoading = false, contextMenu = null;
+      let dispatched = false, uploadResult, historyUrl = null, stillLoading = false, contextMenu = null, hasMirrorFocused = false, mirrorFocused = null;
       // MD-DISPLAY-02/04: input retires exact verification through its epoch.
       // MP-08/MP-10: all physical input keeps bounded video dependencies.
       // Retiring an encoded row on each key forces an IDR and can delay echo
@@ -4188,6 +4188,10 @@ export class KernelBrowserHost {
           if (historyKey && typeof result?.history_url === 'string' && result.history_url) historyUrl = result.history_url;
           if (historyKey) stillLoading = result?.still_loading === true;
           if (result?.context_menu && typeof result.context_menu === 'object') contextMenu = result.context_menu;
+          if (result && Object.prototype.hasOwnProperty.call(result, 'mirror_focused')) {
+            hasMirrorFocused = true;
+            mirrorFocused = typeof result.mirror_focused === 'string' ? result.mirror_focused : null;
+          }
           rememberSelection();
           return result;
         });
@@ -4228,12 +4232,13 @@ export class KernelBrowserHost {
       if (command.input.kind === 'mirror' && activeMirrorFront) {
         if (selection && this.pendingActive === selection) this.pendingActive = null;
         const actionKind = command.input.action?.kind;
+        const mirrorExtra = hasMirrorFocused ? { mirror_focused: mirrorFocused } : {};
         if (['key', 'text', 'composition', 'set', 'scroll', 'scroll_to', 'selection', 'move', 'leave', 'focus', 'blur'].includes(actionKind)) {
-          return this.observe(this.tabState(), null, scope);
+          return this.observe(hasMirrorFocused ? { ...this.tabState(), ...mirrorExtra } : this.tabState(), null, scope);
         }
         const timer = setTimeout(() => { void this.reconcile().catch(() => {}); }, 100);
         timer.unref?.();
-        return this.observe({ ...this.tabState(), ...(contextMenu ? { context_menu: contextMenu } : {}) }, null, scope);
+        return this.observe({ ...this.tabState(), ...(contextMenu ? { context_menu: contextMenu } : {}), ...mirrorExtra }, null, scope);
       }
       // History navigation navigates in-place and commits asynchronously; return history_url immediately
       // so the viewer can reveal a warm BFCache iframe, and trigger a full metadata reconcile immediately on commit.
@@ -4296,6 +4301,7 @@ export class KernelBrowserHost {
       if (uploadResult) result.upload = { file_count: uploadResult.file_count, total_bytes: uploadResult.total_bytes };
       if (historyUrl && !agentRequest) result.history_url = historyUrl;
       if (contextMenu && !agentRequest) result.context_menu = contextMenu;
+      if (hasMirrorFocused && !agentRequest) result.mirror_focused = mirrorFocused;
       return result;
     }
     if (command.op === "screenshot") {
