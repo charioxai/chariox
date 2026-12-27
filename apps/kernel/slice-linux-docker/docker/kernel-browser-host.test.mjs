@@ -11380,3 +11380,45 @@ test("audible video on a computer (last viewer not phone): pauses and freezes as
   await host.wakeForViewer(bgTarget);
   assert.equal(page.videos[0].paused, false, "computer video resumes on viewer return");
 }, { shownIdleMs: 120, unwatchedMediaPauseMs: 40, backgroundFreezeMs: 80, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));
+
+test("computer pause during active upload clears tab.audible immediately and freezes once transfer ends", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/comp-upload-race" });
+  const tabId = opened.tab_id;
+  const tab = host.tabs.get(tabId);
+  const targetId = tab.target_id;
+  host.activeTarget = targetId;
+  tab.audible = true;
+  let audibleCalls = 0;
+  host.tabGroups = { audibleTargets: async () => { audibleCalls++; return []; } };
+  const page = await makeVideoPage([{ paused: false, muted: false, volume: 1, currentTime: 3.0, webkitAudioDecodedByteCount: 20_000, webkitDecodedFrameCount: 90 }]);
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (sessionId === `session-${targetId}` && method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      const value = page.evalExpr(params.expression);
+      // Simulate a page's `pause` handler starting an in-flight POST upload right as video.pause() runs.
+      if (value.paused > 0) host.activeUploads.add(tabId);
+      return { result: { value } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  host.noteMirrorViewer(tabId, false);
+  host.noteTabUnwatched(tabId);
+  await new Promise(r => setTimeout(r, 80));
+  await host.freezeIdleShown();
+
+  assert.equal(page.videos[0].paused, true, "computer pauses unwatched video even if onpause starts a POST");
+  assert.equal(audibleCalls, 0, "skip extra audibleTargets() round-trip when pauseMedia already paused an audible video");
+  assert.equal(tab.audible, false, "tab.audible clears immediately when audible video is paused, even while upload defers freeze");
+  assert.equal(host.audioPlayingTargets.has(targetId), false);
+  assert.equal(host.frozenTargets.has(targetId), false, "freeze waits while upload is active");
+
+  // Upload finishes -> next idle check must NOT misclassify as keepsAudio=true, and freezes once idle grace elapses.
+  host.activeUploads.delete(tabId);
+  await host.freezeIdleShown();
+  assert.equal(host.audioPlayingTargets.has(targetId), false, "paused tab must never flip back to audioPlayingTargets after upload finishes");
+  await new Promise(r => setTimeout(r, 150));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(targetId), true, "tab freezes cleanly once upload ends and idle grace elapses");
+}, { shownIdleMs: 120, unwatchedMediaPauseMs: 40, backgroundFreezeMs: 80, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));

@@ -3185,7 +3185,7 @@ export class KernelBrowserHost {
             this.silentSince.delete(tab.target_id);
           } else {
             this.domAudioTargets.delete(tab.target_id);
-            if (res.liveStreamPlaying > 0 || !tab.audible || tab.muted) {
+            if (res.liveStreamPlaying > 0 || !tab.audible || tab.muted || pausedAudibleCount > 0) {
               this.silentSince.delete(tab.target_id);
             } else if (typeof this.tabGroups?.audibleTargets === 'function') {
               const nativeAudible = await this.tabGroups.audibleTargets().catch(() => null);
@@ -3216,6 +3216,10 @@ export class KernelBrowserHost {
             this.audioPlayingTargets.add(tab.target_id);
           } else {
             this.audioPlayingTargets.delete(tab.target_id);
+            if (pausedAudibleCount > 0 && tab.audible) {
+              tab.audible = false;
+              this.stateSignal.notify();
+            }
             if (wasPlayingAudio) {
               const silentNow = Date.now();
               if (tab.target_id === this.activeTarget) this.usedAt = silentNow;
