@@ -108,7 +108,7 @@ export function SlicesWindow({
       <div className="slices-toolbar">
         <span className="slices-summary slices-sub">
           {ordered.length === 0
-            ? loadError ? "Could not load slices" : loaded ? "No slices yet" : "Loading slices…"
+            ? loadError ? "Could not load slices" : loaded ? "" : "Loading slices…"
             : `${ordered.length} ${ordered.length === 1 ? "slice" : "slices"}`}
         </span>
         <button
