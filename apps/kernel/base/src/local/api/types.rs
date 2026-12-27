@@ -1022,4 +1022,5 @@ pub use workspace::*;
 /// Local 1114 (row 2542, relay peer unchanged): `CallSnapshot` adds optional typed `end_cause` (`CallEndCause`: `busy`, `declined`, `busy_or_refused`, `no_answer`, `credit_or_barred`, `network`).
 /// Local 1115 (row 2409, relay peer 483): `RuntimeInteraction.file_request` and `RespondToInteractionRequest.files` let agents ask the person for files on a Question card.
 /// Local 1116 (row 2426, relay peer unchanged) removes the obsolete Room App Tab open request and reply.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1116;
+/// Local 1117 (row 2534, relay peer unchanged): `SmsDeliveryState::Uncertain` for an outbound SMS handed to the modem whose outcome is not confirmed yet.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1117;

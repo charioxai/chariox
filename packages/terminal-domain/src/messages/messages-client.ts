@@ -15,7 +15,7 @@ import {
 } from "./kernel-messages.js"
 
 const smsDirection = oneOf<SmsDirection>("inbound", "outbound")
-const smsState = oneOf<SmsDeliveryState>("received", "sending", "sent", "failed")
+const smsState = oneOf<SmsDeliveryState>("received", "sending", "uncertain", "sent", "failed")
 const smsSender = oneOf<SmsSenderKind>("person", "agent", "peer")
 
 export const smsMessageOf: Read<SmsMessageRecord> = value => {
