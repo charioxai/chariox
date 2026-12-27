@@ -84,6 +84,11 @@ pub async fn execute_remote_agent_binding_refresh(
     })
 }
 
+/// A worker that restarted answers on the relay a moment before Cloud lists it online. One
+/// kept list plus a second, so the last look is always at a newer list.
+const WORKER_RETURN_WAIT: Duration =
+    Duration::from_millis(crate::config::DEFAULT_RELAY_HEARTBEAT_MS + 1_000);
+
 async fn find_refresh_worker(
     plan: &RemoteAgentBindingRefreshPlan,
 ) -> Result<RelayKernelPresence, DaemonError> {
@@ -122,8 +127,12 @@ async fn find_refresh_worker(
         discovery_config = relay_discovery::with_metadata_token(&discovery_config, token.token);
     } else if direct.is_none() {
         discovery_config =
-            crate::runtime::cloud_api_client::relay_metadata_discovery_config(&discovery_config)
-                .await?;
+            crate::runtime::cloud_api_client::relay_metadata_discovery_config_to_find(
+                &discovery_config,
+                &old_worker_ref,
+                WORKER_RETURN_WAIT,
+            )
+            .await?;
     }
 
     let machine_ref =

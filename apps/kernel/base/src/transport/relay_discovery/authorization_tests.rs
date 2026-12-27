@@ -483,6 +483,11 @@ async fn counted_directory(
                     "200 OK",
                     r#"{"accountId":"other","targets":[{"daemonId":"here","machineId":"m","status":"ONLINE"}]}"#,
                 )
+            } else if refuse == "late" && method == "GET" && counters.0.load(Ordering::SeqCst) > 1 {
+                (
+                    "200 OK",
+                    r#"{"targets":[{"daemonId":"one","status":"ONLINE"},{"daemonId":"two","machineId":"machine-two","status":"ONLINE"}]}"#,
+                )
             } else if refuse == method {
                 ("429 Too Many Requests\r\nRetry-After: 37", "{}")
             } else {
@@ -554,6 +559,97 @@ async fn row2596_follow_sweeps_wait_out_each_cloud_refusal() {
     for second in 0..180 {
         assert!(authorization::visible_directory(profile).await.is_err());
         assert_eq!(reads.load(Ordering::SeqCst), 1 + second / 37);
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+}
+
+// Both kernels were restarted: the first list was read before the other one connected.
+#[tokio::test]
+async fn a_kept_list_without_the_wanted_kernel_is_asked_again() {
+    for wanted in ["two", "machine-two"] {
+        let (config, reads, grants) = counted_directory("late").await;
+        metadata_discovery_config(&config).await.unwrap();
+        assert_eq!(
+            (reads.load(Ordering::SeqCst), grants.load(Ordering::SeqCst)),
+            (1, 1)
+        );
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        for _ in 0..3 {
+            crate::runtime::cloud_api_client::relay_metadata_discovery_config_for(&config, wanted)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "one new question finds {wanted}"
+        );
+        assert_eq!(
+            grants.load(Ordering::SeqCst),
+            2,
+            "the grant names {wanted} now"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_search_for_a_returning_worker_waits_for_a_newer_list() {
+    let (config, reads, grants) = counted_directory("late").await;
+    crate::runtime::cloud_api_client::relay_metadata_discovery_config_to_find(
+        &config,
+        "two",
+        Duration::from_secs(6),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        grants.load(Ordering::SeqCst),
+        1,
+        "no grant without the worker"
+    );
+}
+
+// A machine that is really off: its searches share a few extra questions, never one each.
+#[tokio::test]
+async fn searches_for_a_machine_that_is_off_ask_cloud_a_bounded_number_of_times() {
+    let (config, reads, _) = counted_directory("").await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    metadata_discovery_config(&config).await.unwrap();
+    for _ in 0..50 {
+        assert!(!authorization::lists_online(profile, "two").await.unwrap());
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "not twice within a second");
+    tokio::time::pause();
+    for minute in 0..3 {
+        let before = reads.load(Ordering::SeqCst);
+        for _ in 0..600 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert!(!authorization::lists_online(profile, "two").await.unwrap());
+        }
+        let asked = reads.load(Ordering::SeqCst) - before;
+        assert!(
+            (12..=18).contains(&asked),
+            "minute {minute}: {asked} questions"
+        );
+    }
+    // Off for an hour: the next search asks at once, not only when the kept list ends.
+    tokio::time::advance(Duration::from_secs(3_600)).await;
+    metadata_discovery_config(&config).await.unwrap();
+    let before = reads.load(Ordering::SeqCst);
+    tokio::time::advance(Duration::from_millis(1_100)).await;
+    assert!(!authorization::lists_online(profile, "two").await.unwrap());
+    assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+}
+
+#[tokio::test]
+async fn a_missing_kernel_does_not_ask_during_clouds_wait() {
+    let (config, reads, _) = counted_directory("GET").await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    tokio::time::pause();
+    for second in 0..30 {
+        assert!(authorization::lists_online(profile, "two").await.is_err());
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "second {second}");
         tokio::time::advance(Duration::from_secs(1)).await;
     }
 }

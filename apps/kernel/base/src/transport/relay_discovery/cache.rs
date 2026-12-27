@@ -64,11 +64,55 @@ type Grant = (String, Option<BTreeSet<String>>);
 pub(super) struct Discovery {
     pub directory: Option<(Instant, VisibleDirectory)>,
     pub pending_membership: Option<DirectoryMembership>,
+    asked_at: Option<Instant>,
+    /// Extra questions asked for a kernel or machine Cloud does not list online, and since when.
+    missing: BTreeMap<String, (Instant, u8)>,
     grants: BTreeMap<Grant, (i64, String)>,
     retry_at: Option<Instant>,
 }
 
+/// A machine that stays off costs this many extra questions a minute; between them the ordinary
+/// list, renewed every heartbeat, still finds it.
+const MISSING_QUESTIONS: u8 = 5;
+const MISSING_WINDOW: Duration = Duration::from_secs(60);
+const MISSING_QUESTION_GAP: Duration = Duration::from_secs(1);
+
 impl Discovery {
+    /// A kept list without `wanted` is no answer: the machine may have connected since. Ask
+    /// Cloud again, at most once a second for the whole enrollment and `MISSING_QUESTIONS`
+    /// times a minute for `wanted`; never while Cloud's 429 wait runs. The count starts again
+    /// when Cloud lists `wanted` online.
+    pub fn ask_again_for(&mut self, wanted: &str) -> bool {
+        let too_soon = self
+            .asked_at
+            .is_some_and(|at| at.elapsed() < MISSING_QUESTION_GAP);
+        if too_soon || self.admit().is_err() {
+            return false;
+        }
+        if self.missing.len() >= 64 && !self.missing.contains_key(wanted) {
+            self.missing.clear();
+        }
+        let now = Instant::now();
+        let (since, asked) = self.missing.entry(wanted.to_owned()).or_insert((now, 0));
+        if since.elapsed() >= MISSING_WINDOW {
+            (*since, *asked) = (now, 0);
+        }
+        if *asked >= MISSING_QUESTIONS {
+            return false;
+        }
+        *asked += 1;
+        true
+    }
+
+    pub fn asking(&mut self) {
+        self.asked_at = Some(Instant::now());
+    }
+
+    pub fn answered(&mut self, until: Instant, directory: VisibleDirectory) {
+        self.missing.retain(|wanted, _| !directory.holds(wanted));
+        self.directory = Some((until, directory));
+    }
+
     pub fn admit(&self) -> Result<(), DaemonError> {
         if let Some(at) = self.retry_at {
             let wait = at.saturating_duration_since(Instant::now());

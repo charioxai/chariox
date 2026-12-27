@@ -1,6 +1,7 @@
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
-use crate::transport::relay_discovery::authorization::GrantedKernels;
+use crate::transport::relay_discovery::authorization::{lists_online, GrantedKernels};
+use std::time::Duration;
 
 // MP-08 / MP-10 / MP-11: hosted metadata reads use the client-scoped grant
 // (owner-visible targets); peer registration keeps the kernel grant. A
@@ -21,6 +22,27 @@ pub async fn relay_metadata_discovery_config_granting(
         .as_deref()
         .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
     scoped_metadata_config(config, hosted.then_some(granted)).await
+}
+
+/// `relay_metadata_discovery_config` to reach `wanted`, a kernel or machine. A grant names the
+/// kernels Cloud lists online, so a kept list without `wanted` is asked again first, for up to
+/// `wait`; the grant is then made as always.
+pub async fn relay_metadata_discovery_config_to_find(
+    config: &DaemonConfig,
+    wanted: &str,
+    wait: Duration,
+) -> Result<DaemonConfig, DaemonError> {
+    let hosted = config
+        .relay_url
+        .as_deref()
+        .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
+    if let Some(profile) = config.cloud_relay.as_ref().filter(|_| hosted) {
+        let deadline = tokio::time::Instant::now() + wait;
+        while !lists_online(profile, wanted).await? && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    relay_metadata_discovery_config(config).await
 }
 
 // A read of one named target. A hosted slice worker never reports presence to
@@ -45,7 +67,7 @@ pub async fn relay_metadata_discovery_config_for(
                 grant.token,
             ))
         }
-        _ => relay_metadata_discovery_config(config).await,
+        _ => relay_metadata_discovery_config_to_find(config, target_ref, Duration::ZERO).await,
     }
 }
 

@@ -101,8 +101,22 @@ pub struct VisibleDirectory {
     pub linked: std::collections::BTreeSet<String>,
     /// Canonical display names Cloud assigns to linked kernels (`daemonId` -> `name`).
     pub names: std::collections::BTreeMap<String, String>,
+    /// The machines of the online kernels.
+    pub online_machines: std::collections::BTreeSet<String>,
     /// Only a successful fetch provides new evidence of what the account still links.
     pub fresh_membership: Option<DirectoryMembership>,
+}
+
+impl VisibleDirectory {
+    /// Whether an online kernel has this kernel id, machine id or Cloud name.
+    pub fn holds(&self, wanted: &str) -> bool {
+        self.online.contains(wanted)
+            || self.online_machines.contains(wanted)
+            || self
+                .online
+                .iter()
+                .any(|id| self.names.get(id).is_some_and(|name| name == wanted))
+    }
 }
 
 #[derive(Clone)]
@@ -126,6 +140,17 @@ pub async fn routing_directory(
     read_directory(profile, DirectoryUse::Routing).await
 }
 
+/// Whether Cloud lists `wanted` online now. A kept list without it is asked again, within the
+/// bound of `Discovery::ask_again_for`; the grants made next use that newer list.
+pub async fn lists_online(
+    profile: &crate::config::PersistedCloudRelayProfile,
+    wanted: &str,
+) -> Result<bool, DaemonError> {
+    Ok(read_directory(profile, DirectoryUse::Find(wanted))
+        .await?
+        .map_or(true, |directory| directory.holds(wanted)))
+}
+
 /// The peer sweep already gates these reads once per minute. A routing snapshot
 /// from before this sweep must not hide an unlink for another whole sweep.
 pub async fn peer_follow_membership(
@@ -136,24 +161,35 @@ pub async fn peer_follow_membership(
         .and_then(|directory| directory.fresh_membership))
 }
 
-enum DirectoryUse {
+enum DirectoryUse<'a> {
     PeerFollow,
     Inventory,
     Routing,
+    /// Routing to this kernel or machine.
+    Find(&'a str),
 }
 
 async fn read_directory(
     profile: &crate::config::PersistedCloudRelayProfile,
-    usage: DirectoryUse,
+    usage: DirectoryUse<'_>,
 ) -> Result<Option<VisibleDirectory>, DaemonError> {
     if profile.kernel_credential.is_none() {
         return Ok(None);
     }
     let shared = cache::shared(profile);
     let mut cache = shared.lock().await;
-    if let Some((until, directory)) = &cache.directory {
-        if !matches!(usage, DirectoryUse::PeerFollow) && *until > tokio::time::Instant::now() {
-            let mut answer = directory.clone();
+    let kept = cache
+        .directory
+        .as_ref()
+        .filter(|(until, _)| *until > tokio::time::Instant::now())
+        .map(|(_, directory)| directory.clone());
+    if let Some(mut answer) = kept {
+        let current = match usage {
+            DirectoryUse::PeerFollow => false,
+            DirectoryUse::Inventory | DirectoryUse::Routing => true,
+            DirectoryUse::Find(wanted) => answer.holds(wanted) || !cache.ask_again_for(wanted),
+        };
+        if current {
             if matches!(usage, DirectoryUse::Inventory) {
                 answer.fresh_membership = cache.pending_membership.take();
             }
@@ -161,6 +197,7 @@ async fn read_directory(
         }
     }
     cache.admit()?;
+    cache.asking();
     let directory =
         match crate::runtime::cloud_api_client::get_cloud_kernel_directory(profile).await {
             Ok(directory) => directory,
@@ -196,12 +233,13 @@ async fn read_directory(
         online: cloud_directory_discovery_targets(&directory)?,
         linked: linked.clone(),
         names: cloud_directory_names(&directory),
+        online_machines: cloud_directory_online_machines(&directory),
         fresh_membership: None,
     };
     // Cloud gives the directory no expiry. Resample after one presence heartbeat.
     let until = tokio::time::Instant::now()
         + std::time::Duration::from_millis(crate::config::DEFAULT_RELAY_HEARTBEAT_MS);
-    cache.directory = Some((until, visible.clone()));
+    cache.answered(until, visible.clone());
     cache.pending_membership = Some(DirectoryMembership {
         linked,
         linked_machines: cloud_directory_linked_machines(&directory),
@@ -209,7 +247,7 @@ async fn read_directory(
     visible.fresh_membership = match usage {
         DirectoryUse::Inventory => cache.pending_membership.take(),
         DirectoryUse::PeerFollow => cache.pending_membership.clone(),
-        DirectoryUse::Routing => None,
+        DirectoryUse::Routing | DirectoryUse::Find(_) => None,
     };
     Ok(Some(visible))
 }
@@ -286,6 +324,19 @@ fn cloud_directory_linked_machines(
                 .filter(|id| !id.trim().is_empty())
                 .map(str::to_string)
         })
+        .collect()
+}
+
+fn cloud_directory_online_machines(
+    directory: &serde_json::Value,
+) -> std::collections::BTreeSet<String> {
+    directory
+        .get("targets")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|target| target.get("status").and_then(serde_json::Value::as_str) == Some("ONLINE"))
+        .filter_map(|target| target.get("machineId")?.as_str().map(str::to_string))
         .collect()
 }
 
