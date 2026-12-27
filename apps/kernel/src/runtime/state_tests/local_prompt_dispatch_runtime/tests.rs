@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 mod brief_dispatch_review;
 #[cfg(unix)]
 mod ended_turn_steer;
@@ -2473,6 +2475,145 @@ async fn the_process_sweep_ends_a_run_whose_claude_process_exited_while_idle() {
         None,
         "the next run must not resume a session the CLI could not open"
     );
+}
+
+/// A `Parked` run (for example parked when another agent took focus in a multi-agent Room) whose
+/// idle provider process exits must still be ended cleanly by prompt submission instead of leaving
+/// the parked run attached and wedging prompt dispatch in a retry loop.
+#[tokio::test]
+async fn parked_run_whose_idle_process_exited_ends_cleanly_on_prompt_submission() {
+    let root = crate::test_support::TestTempDir::new("parked-idle-exit-prompt");
+    let config = DaemonConfig::for_tests();
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let (session_id, agent_id, attachment_id) = {
+        let mut app = app.lock().await;
+        let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                root.path().display().to_string(),
+                root.path().display().to_string(),
+            ))
+            .unwrap();
+        let agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_account_profile("acct-a")
+                    .with_model("model-a"),
+            )
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "parked-idle-exit-client",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        (
+            session.id().to_string(),
+            agent.id().to_string(),
+            attachment.id().to_string(),
+        )
+    };
+    let runtime = owned_runtime_state(&app).await;
+    let pid_file = root.path().join("parked-idle-exit.pid");
+    let exit_flag = root.path().join("allow-exit");
+    let run = start_fixture_claude_run(
+        &runtime,
+        root.path(),
+        &session_id,
+        &agent_id,
+        "parked-idle-exit-run",
+        &format!(
+            "echo $$ > '{}'; while [ ! -f '{}' ]; do sleep 0.05; done; exit 1",
+            pid_file.display(),
+            exit_flag.display()
+        ),
+        None,
+    );
+    let pid = wait_for_pid(&pid_file);
+
+    let parked = runtime
+        .owned
+        .provider_store
+        .park_run_provider_only(&session_id, run.id())
+        .expect("run should park");
+    runtime
+        .owned
+        .provider_run_projection
+        .update(parked.into_run());
+    assert_eq!(
+        runtime
+            .owned
+            .provider_store
+            .get_run(run.id())
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Parked
+    );
+
+    std::fs::write(&exit_flag, "exit\n").unwrap();
+    let mut exited_seen = false;
+    for _ in 0..100 {
+        if runtime
+            .owned
+            .provider_store
+            .provider_child_exited_while_idle(run.id())
+        {
+            exited_seen = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        exited_seen,
+        "provider_child_exited_while_idle must detect the exited parked child"
+    );
+
+    let prompt = crate::session::PromptQueueItem::new(
+        "prompt-after-parked-idle-exit",
+        &attachment_id,
+        &agent_id,
+        "hello after parked child exited",
+        crate::session::PromptStatus::Queued,
+    );
+    let submission = runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt,
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("prompt submission must end the dead Parked run and launch a fresh run");
+    let dispatch = submission
+        .dispatch
+        .expect("prompt must dispatch locally on a fresh run");
+    assert_ne!(
+        dispatch.provider_run_id,
+        run.id(),
+        "prompt must launch a new run rather than reusing the dead Parked run"
+    );
+    assert_eq!(
+        runtime
+            .owned
+            .provider_store
+            .get_run(run.id())
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Ended,
+        "dead Parked run must transition to Ended"
+    );
+    assert!(
+        !is_zombie_or_running(pid),
+        "the exited parked process must be reaped"
+    );
+    let runs: Vec<String> = runtime
+        .owned
+        .provider_store
+        .list_runs()
+        .into_iter()
+        .map(|r| r.id().to_string())
+        .collect();
+    runtime.remove_terminated_provider_processes(runs).await;
 }
 
 /// An idle Claude CLI process that exceeds `provider_process_idle_ttl_ms`

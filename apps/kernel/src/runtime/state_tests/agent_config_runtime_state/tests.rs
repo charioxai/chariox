@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;
 mod dev_apps;
@@ -57,6 +59,9 @@ mod room_browser_manifest_sync;
 
 #[path = "tests/effort_restart_persistence.rs"]
 mod effort_restart_persistence;
+
+#[path = "tests/waiting_agent_profile_switch.rs"]
+mod waiting_agent_profile_switch;
 
 #[test]
 fn remote_extension_manifest_pending_revoke_uses_explicit_intent_not_hash_change() {
