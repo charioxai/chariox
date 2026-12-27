@@ -1712,6 +1712,53 @@ sys.exit(0)
             models_in(&catalog).iter().any(|m| m == "model-v4"),
             "case (c): picker open after binary upgrade must return updated model-v4"
         );
+
+        // An agent requesting this list has the same freshness requirement as
+        // a person opening it, even when no page is open.
+        crate::provider::invalidate_opencode_account_endpoint(&owner, &profile_id);
+        projection.age_all_for_test(Duration::from_secs(600));
+        crate::provider::age_opencode_catalog_cache_for_test(
+            &cache_root,
+            &owner,
+            &profile_id,
+            Duration::from_secs(600),
+        );
+        std::fs::write(&model_file, "model-v5").unwrap();
+        reset_log();
+        assert!(
+            peek_held_catalog(&projection, &registry, &owner, &opencode_only, true).needs_refresh,
+            "agent must refresh a ten-minute-old list"
+        );
+        let HeldCatalog::Held(held) = held_catalog(
+            &projection,
+            &config,
+            &registry,
+            &owner,
+            opencode_only.clone(),
+            true,
+        ) else {
+            panic!("agent should still see the held list")
+        };
+        assert!(models_in(&held).iter().any(|m| m == "model-v4"));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            projection.wait_for_refreshes_to_finish(),
+        )
+        .await
+        .expect("agent refresh must complete");
+        let (updated, stale) = load_catalog_with_freshness(
+            &projection,
+            &config,
+            &registry,
+            &owner,
+            opencode_only,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!stale);
+        assert!(models_in(&updated).iter().any(|m| m == "model-v5"));
+        assert_eq!(read_starts().0, 1, "agent discovery should refresh once");
     }
 
     #[tokio::test]
