@@ -333,7 +333,7 @@ min-height: 0;
 position: relative;
 padding: 0;
 overflow: hidden;
-font-family: "SFMono-Regular", Consolas, monospace;
+font-family: var(--mono-font);
 }
 .terminal-os .room-terminal-screens > .terminal-screen > .room-terminal-surface {
 position: absolute;

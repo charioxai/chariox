@@ -15,6 +15,13 @@ export const slicesStyles = `
   justify-content: space-between;
   gap: var(--density-gap);
 }
+.slices-toolbar-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--density-gap);
+  min-width: 0;
+}
 .slices-summary {
   color: var(--muted);
 }

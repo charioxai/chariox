@@ -1758,7 +1758,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-radius: var(--density-radius);
   background: color-mix(in srgb, var(--desktop) 70%, var(--panel));
   color: var(--ink);
-  font-family: "SFMono-Regular", Consolas, monospace;
+  font-family: var(--mono-font);
   line-height: 1.5;
   white-space: pre-wrap;
 }
@@ -1827,7 +1827,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-top: var(--rule);
   background: var(--panel);
   color: var(--ink);
-  font-family: "SFMono-Regular", Consolas, monospace;
+  font-family: var(--mono-font);
 }
 .terminal-os .workflow-console-body > header, .terminal-os .workflow-console-row {
   display: grid;

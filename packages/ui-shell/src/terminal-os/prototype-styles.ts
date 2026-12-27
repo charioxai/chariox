@@ -37,7 +37,7 @@ export const prototypeStyles = `
 
 .terminal-os .project-view { min-height: 100%; padding: var(--size-7); background: color-mix(in srgb, var(--desktop) 40%, var(--paper)); }
 .terminal-os .project-room-grid { display: grid; grid-template-columns: repeat(auto-fill, calc(var(--px) * 116)); grid-auto-rows: calc(var(--px) * 126); align-content: start; gap: var(--size-18) var(--size-12); }
-.terminal-os .project-room-tile { font-family: "Instrument Sans", "Avenir Next", sans-serif; }
+.terminal-os .project-room-tile { font-family: var(--ui-font); }
 .terminal-os { position: fixed; inset: 0; color-scheme: light; ${tokenDeclarations()} ${layerDeclarations()} ${structureDeclarations()} }
 .terminal-os * { box-sizing: border-box; }
 .terminal-os *, .terminal-os *::before, .terminal-os *::after { box-shadow: none !important; text-shadow: none !important; }
@@ -109,10 +109,10 @@ export const prototypeStyles = `
 .terminal-os .project-tree-row[data-dimmed] .tree-name, .terminal-os .project-tree-row[data-dimmed] .project-session-count { opacity: .55; }
 .terminal-os .project-session-list.collapsed { display: none; }
 .terminal-os .tree-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .avatar { display: grid; width: var(--size-30); height: var(--size-30); flex: 0 0 auto; place-items: center; border-radius: calc(var(--px) * 9); background: var(--ink); color: var(--paper); font-family: "Newsreader", Georgia, serif; }
+.terminal-os .avatar { display: grid; width: var(--size-30); height: var(--size-30); flex: 0 0 auto; place-items: center; border-radius: calc(var(--px) * 9); background: var(--ink); color: var(--paper); font-family: var(--serif-font); }
 .terminal-os .desktop { grid-area: desktop; position: relative; min-width: 0; min-height: 0; overflow: hidden; background: var(--desktop); }
 .variant-a .desktop::before { display: none; }
-.terminal-os .desktop-home { position: absolute; inset: 0; z-index: 1; padding: var(--size-24); overflow: auto; font-family: "Instrument Sans", "Avenir Next", sans-serif; pointer-events: auto; }
+.terminal-os .desktop-home { position: absolute; inset: 0; z-index: 1; padding: var(--size-24); overflow: auto; font-family: var(--ui-font); pointer-events: auto; }
 .terminal-os .desktop-home[inert] { visibility: hidden; }
 .terminal-os .desktop-icon-grid { display: grid; grid-template-columns: repeat(auto-fill, calc(var(--px) * 116)); grid-auto-rows: calc(var(--px) * 126); align-content: start; gap: var(--size-18) var(--size-12); }
 .terminal-os .desktop-tile { position: relative; display: grid; width: calc(var(--px) * 116); min-width: 0; height: calc(var(--px) * 126); grid-template-rows: calc(var(--px) * 86) minmax(0, 1fr); align-items: start; justify-items: center; padding: var(--size-4) var(--size-3) var(--size-2); border: 0; border-radius: var(--radius-12); background: transparent; color: var(--ink); cursor: var(--cursor-pointer); text-align: center; }
@@ -375,7 +375,7 @@ export const prototypeStyles = `
 .terminal-os .pane-miniature-head .agent-dot { width: var(--size-5); height: var(--size-5); margin-left: auto; }
 .terminal-os .pane-miniature-head .agent-dot.working { width: var(--size-7); height: var(--size-7); border-width: var(--line-1); }
 .terminal-os .pane-miniature-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .pane-miniature-body { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: var(--size-2); padding: var(--size-4) var(--size-5); overflow: hidden; font-family: "SFMono-Regular", Consolas, monospace; line-height: 1.35; }
+.terminal-os .pane-miniature-body { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: var(--size-2); padding: var(--size-4) var(--size-5); overflow: hidden; font-family: var(--mono-font); line-height: 1.35; }
 .terminal-os .pane-miniature-body span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .pane-miniature-body .icon { width: 1em; height: 1em; vertical-align: middle; }
 .terminal-os .pane-miniature-body .dim { color: var(--muted); }
@@ -450,7 +450,7 @@ export const prototypeStyles = `
 .terminal-os .room-agent-state time { justify-self: end; overflow: hidden; max-width: 100%; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .room-agent-state .agent-dot { grid-area: 1 / 2; justify-self: center; }
 .terminal-os .compact-item-initial { display: none; font-weight: 700; }
-.shell-overlay { position: fixed; z-index: 180; inset: 0; box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 1fr); padding: calc(var(--px) * 38); place-items: center; background: rgba(29,25,22,.38); backdrop-filter: blur(var(--size-5)); animation: overlay-in var(--motion-160) ease both; }
+.shell-overlay { position: fixed; z-index: 180; inset: 0; box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 1fr); padding: calc(var(--px) * 38); place-items: center; background: var(--sheet-shade); backdrop-filter: blur(var(--size-5)); animation: overlay-in var(--motion-160) ease both; }
 .terminal-os .app-popup-layer { background: color-mix(in srgb, var(--chrome) 52%, transparent); backdrop-filter: blur(var(--size-8)) saturate(.9); }
 .terminal-os .app-popup { width: min(calc(var(--px) * 530), calc(100vw - var(--size-32))); max-height: min(calc(var(--px) * 700), calc(100vh - var(--top-h) - var(--prompt-h) - var(--size-32))); overflow: auto; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); background: var(--paper); box-shadow: var(--window-shadow) !important; }
 .terminal-os .app-popup-body { display: grid; gap: var(--density-gap); padding: calc(var(--density-gap) + var(--density-pad-block)); }

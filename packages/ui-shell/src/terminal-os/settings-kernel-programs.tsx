@@ -28,7 +28,7 @@ export const KernelProgramSection = memo(function KernelProgramSection({ program
   readonly kernelId: KernelId | null
 }) {
   return <div className={`settings-window settings-kernel-program settings-${program}`} data-settings-program={program} data-selected-machine={kernelId ?? ""} {...(kernelId === null ? cachedViewMarks("settings", true) : {})}>
-    <h3 className="settings-window-section">{title}</h3>
+    {kernelId === null || program !== "slices" ? <h3 className="settings-window-section">{title}</h3> : null}
     {kernelId === null ? <p className="settings-accounts-note">Add a machine in Settings &gt; Machines to see its {title.toLowerCase()}.</p>
       : program === "extensions" ? <ExtensionsWindow key={kernelId} navigator={programs.navigator} shell={programs.shell} kernelId={kernelId} title={title} current={programs.current} cachedKind="settings" open={app => programs.openApp(kernelId, app)} />
       : program === "skills" ? <SkillsWindow key={kernelId} navigator={programs.navigator} shell={programs.shell} kernelId={kernelId} title={title} current={programs.current} cachedKind="settings" />

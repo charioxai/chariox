@@ -182,3 +182,41 @@ test("a refused slice removal keeps the row and explains why", async t => {
   assert.doesNotMatch(view.notices[0]!, /It’s back to/)
   assert.ok(view.dom.window.document.querySelector("[data-slice-row='slice-1']"))
 })
+
+test("row 2648: empty Slices toolbar does not repeat 'No slices yet' above the empty placeholder", async t => {
+  const dom = new JSDOM(`<!doctype html><div id="root"></div>`, { url: "https://chariox.test/" })
+  const globals = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Element: dom.window.Element, Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true }
+  const before = Object.fromEntries(Object.keys(globals).map(key => [key, (globalThis as Record<string, unknown>)[key]]))
+  Object.assign(globalThis, globals)
+  t.mock.method(console, "error", () => {})
+  t.mock.method(console, "debug", () => {})
+  const root = createRoot(dom.window.document.getElementById("root")!)
+  t.after(async () => { await act(async () => root.unmount()); dom.window.close(); Object.assign(globalThis, before) })
+  const navigator = {
+    requestKernel: async (_kernel: KernelId, request: Record<string, unknown>) => {
+      if ("ListSlices" in request) return { SlicesListed: { slices: [], starts: [] } }
+      return {}
+    },
+  } as unknown as Navigator
+  await act(async () => {
+    root.render(
+      <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+        <ActionNoticeProvider notify={() => {}}>
+          <SlicesWindow navigator={navigator} kernelId={"kernel-1" as KernelId} title="Slices" current cachedKind="settings" />
+        </ActionNoticeProvider>
+      </DataProvider>,
+    )
+  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  const toolbar = dom.window.document.querySelector(".slices-toolbar")
+  const heading = toolbar?.querySelector("h3.settings-window-section")
+  const refreshBtn = toolbar?.querySelector("[data-slices-refresh]")
+  const summary = dom.window.document.querySelector(".slices-summary")
+  const placeholder = dom.window.document.querySelector("[data-slices-empty]")
+  assert.ok(heading, "Settings > Slices renders the section heading inside the toolbar row")
+  assert.equal(heading.textContent, "Slices")
+  assert.ok(refreshBtn, "Refresh button sits in the same toolbar row as the Slices heading")
+  assert.ok(placeholder, "empty placeholder renders when there are no slices")
+  assert.match(placeholder.textContent ?? "", /No slices yet/)
+  assert.equal((summary?.textContent ?? "").trim(), "", "toolbar summary does not repeat 'No slices yet' above PlaceholderView")
+})
