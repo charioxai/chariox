@@ -113,6 +113,7 @@ test('owned desktop failures retain fixed prerequisite and readiness causes priv
  assert.equal(machineCannotStart({message:'MP-08: desktop executable unavailable'}),true);
  assert.equal(machineCannotStart({message:'MP-08: physical key channel unavailable (Pillow missing)'}),true);
  assert.equal(machineCannotStart({message:'MP-08: physical key channel unavailable (Xlib missing)'}),true);
+ assert.equal(machineCannotStart({message:'MP-08: desktop readiness timeout'}),false,'transient readiness timeout is not a lasting refusal');
  assert.match(hostFailureMessage({message:'MP-08: desktop child exited before readiness'}),/desktop_child_exited_before_readiness/);
  assert.match(hostFailureMessage({message:'MP-08: AT-SPI bus configuration unavailable'}),/desktop_at_spi_configuration_unavailable/);
  assert.match(hostFailureMessage({message:'MP-08: desktop failed to become ready (openbox, exit 1)'}),/desktop_openbox_failed_to_start/);
