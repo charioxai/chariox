@@ -9,7 +9,7 @@ import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, realpat
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import test from "node:test"
-import { completionText, installLocal, openPage, targetPlatform, publicUrl } from "./installer.mjs"
+import { completionText, deviceEnroll, installLocal, openPage, targetPlatform, publicUrl } from "./installer.mjs"
 import { setupFixture } from "./fixture.mjs"
 import { privateUserGroup } from "./node.mjs"
 import { linuxNodeArtifact } from "../../scripts/build-chariox-setup.mjs"
@@ -928,4 +928,54 @@ test("row 2344: --prepare-opencode installs or replaces managed OpenCode 1.x wit
   await runSetup({ home: h.home, providerArtifacts }, ["--prepare-opencode"])
   assert.equal(execFileSync(managedOpencode, ["--version"], { encoding: "utf8" }).trim(), "opencode v2.6.7")
   assert.deepEqual(await readFile(userOpencode), beforeUser)
+})
+
+
+test("row 2316: expired sign-in code says the code expired and to run Setup again for a new one", async t => {
+  const dir = await mkdtemp(join(state, "setup-expired-")); t.after(() => rm(dir, { recursive: true, force: true }))
+  const fakeKernel = join(dir, "chariox-kernel")
+  await writeFile(fakeKernel, [
+    "#!/bin/sh",
+    "cat >/dev/null",
+    "printf '{\"verificationUrl\":\"http://127.0.0.1:1/approve\",\"userCode\":\"ABCD-1234\"}\\n'",
+    "printf '{\"error\":\"code_expired\"}\\n'",
+    "exit 1",
+  ].join("\n") + "\n", { mode: 0o700 })
+  const notices = []
+  await assert.rejects(
+    deviceEnroll(fakeKernel, { apiUrl: "http://127.0.0.1:1" }, process.env, async () => {}, msg => notices.push(msg)),
+    error => {
+      assert.match(error.message, /expired/i)
+      assert.match(error.message, /run Setup again/i)
+      assert.doesNotMatch(error.message, /kernel enrollment refused/i)
+      return true
+    },
+  )
+  assert.equal(notices.length, 1)
+})
+
+test("row 2316: --upgrade on an unsigned-in machine says it must be signed in first and changes nothing", async t => {
+  const fakeUnsignedKernel = Buffer.from([
+    "#!/bin/sh",
+    "if [ \"$1\" = \"--print-local-daemon-protocol-version\" ]; then printf '1100\\n'; exit 0; fi",
+    "if [ \"$1\" = \"--owner-managed-ready\" ]; then printf '{\"error\":\"not_signed_in\"}\\n'; exit 1; fi",
+    "exit 1",
+  ].join("\n") + "\n")
+  const h = await harness(t, { kernel: fakeUnsignedKernel })
+  assert.equal((await installLocal(h.options)).status, "installed")
+  const beforeMarker = await readFile(join(h.root, "install.json"), "utf8")
+  const beforeCurrent = await readlink(join(h.root, "current"))
+  const nextDir = join(h.dir, "next"); await mkdir(nextDir)
+  const next = await setupFixture(nextDir, { version: "0.2.0", keys: h.f.keys, kernel: fakeUnsignedKernel })
+  await h.serve(next)
+  await assert.rejects(
+    installLocal({ ...h.options, version: next.version, action: "upgrade", installOnly: false }),
+    error => {
+      assert.match(error.message, /signed in/i)
+      assert.doesNotMatch(error.message, /target install command failed/i)
+      return true
+    },
+  )
+  assert.equal(await readFile(join(h.root, "install.json"), "utf8"), beforeMarker, "install marker unchanged")
+  assert.equal(await readlink(join(h.root, "current")), beforeCurrent, "active release unchanged")
 })

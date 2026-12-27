@@ -79,7 +79,7 @@ export async function deviceEnroll(binary, input, env, openBrowser, notice) {
   }
   child.stdin.on("error", () => {})
   child.stdin.end(JSON.stringify(input))
-  let buffer = "", identity, failure, total = 0
+  let buffer = "", identity, failure, total = 0, sawCode = false
   let pending = Promise.resolve()
   child.stdout.on("data", chunk => {
     total += chunk.length
@@ -93,20 +93,35 @@ export async function deviceEnroll(binary, input, env, openBrowser, notice) {
         if (value.verificationUrl) {
           const url = new URL(value.verificationUrl), api = new URL(input.apiUrl)
           if (url.origin !== api.origin || url.username || url.password || typeof value.userCode !== "string") fail("invalid device approval URL")
+          sawCode = true
           notice(`Approve this machine: ${value.verificationUrl}\nCode: ${value.userCode}`)
           await openBrowser(value.verificationUrl)
+        } else if (value.error === "code_expired") {
+          failure = new Error("the sign-in code expired; run Setup again for a new one")
+          stop()
+        } else if (value.error === "access_denied") {
+          failure = new Error("the sign-in request was declined; run Setup again to try again")
+          stop()
         } else if (value.kernelId && value.machineId && value.userId && value.publicKeyThumbprint) identity = value
         else fail("invalid enrollment output")
       }).catch(() => { failure = new Error("device enrollment failed"); stop() })
     }
   })
-  const timer = setTimeout(() => { failure = new Error("device enrollment timed out"); stop() }, 660_000)
+  const timer = setTimeout(() => {
+    failure = new Error(sawCode ? "the sign-in code expired; run Setup again for a new one" : "device enrollment timed out")
+    stop()
+  }, 660_000)
   // The person may stop here, or lose the connection. End the wait, so that Setup puts everything back in order.
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"]
   const stopped = () => { failure = new Error("Setup was stopped before this machine was approved. Start it again at any time."); stop() }
   for (const signal of signals) process.once(signal, stopped)
   try {
-    await new Promise((yes, no) => { child.once("error", () => no(new Error("kernel could not start enrollment"))); child.once("close", code => code === 0 ? yes() : no(failure ?? new Error("kernel enrollment refused"))) })
+    await new Promise((yes, no) => {
+      child.once("error", () => no(new Error("kernel could not start enrollment")))
+      child.once("close", code => {
+        void pending.then(() => code === 0 ? yes() : no(failure ?? new Error("kernel enrollment refused")))
+      })
+    })
     await pending
     if (failure || !identity || buffer.trim()) throw failure ?? new Error("kernel enrollment incomplete")
     return identity

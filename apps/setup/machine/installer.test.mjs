@@ -291,6 +291,8 @@ test("a kernel killed outside a stop systemd asked for is restarted by both kern
   const machine = unitFor("/home/u", { installId: "byom-test", port: 55129 }, "/home/u/.local/share/chariox/machines/byom-test")
   const local = await readFile(new URL("../../../deploy/local-linux/chariox-kernel.service", import.meta.url), "utf8")
   for (const unit of [machine, local]) {
+    assert.match(unit, /^StartLimitIntervalSec=300$/m)
+    assert.match(unit, /^StartLimitBurst=5$/m)
     assert.match(unit, /^Restart=on-failure$/m)
     // The stop deadline kills the kernel inside a stop systemd asked for: clean, never restarted.
     assert.match(unit, /^SuccessExitStatus=SIGKILL$/m)

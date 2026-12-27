@@ -55,9 +55,29 @@ export async function recoverUpgrade({ root, markerPath, marker, r, service, uni
       }
   return marker
 }
+function readBootstrapError(error) {
+  if (typeof error?.stdout !== "string" || !error.stdout.trim()) return null
+  try {
+    const parsed = JSON.parse(error.stdout.trim())
+    return typeof parsed?.error === "string" ? parsed.error : null
+  } catch {
+    return null
+  }
+}
 export async function upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env, service, unitPath, nextUnit }) {
       const invoke = kernelCommand ?? (async args => JSON.parse(await command(join(root, "current", kernelPath), args, true, undefined, env)))
-      const previousIdentity = await invoke(["--owner-managed-ready"])
+      let previousIdentity
+      try {
+        previousIdentity = await invoke(["--owner-managed-ready"])
+      } catch (error) {
+        if (readBootstrapError(error) === "not_signed_in") {
+          fail("this machine must be signed in before it can be upgraded; run Setup to sign it in first")
+        }
+        throw error
+      }
+      if (previousIdentity?.error === "not_signed_in") {
+        fail("this machine must be signed in before it can be upgraded; run Setup to sign it in first")
+      }
       if (!previousIdentity?.connected) fail("current kernel must be ready before upgrade")
       const journalPath = join(root, "upgrade.json")
       const destination = join(root, "releases", r.releaseDigest.slice(7))
