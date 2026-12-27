@@ -58,6 +58,7 @@ test('launch failures retain specific safe namespace, sandbox and executable cau
  for(const [stderr,spawnCode,reason]of [
   ['unshare: write failed /proc/self/uid_map: Operation not permitted\n',undefined,'browser_namespace_permission_denied'],
   ['unshare: unshare failed: Operation not permitted',undefined,'browser_namespace_permission_denied'],
+  ['unshare: unshare failed: No space left on device\n',undefined,'browser_user_namespaces_disabled'],
   ['mount: /etc: permission denied.',undefined,'browser_policy_mount_denied'],
   ['No usable sandbox! private-canary',undefined,'browser_sandbox_unavailable'],
   ['Missing X server or $DISPLAY',undefined,'browser_display_unavailable'],
