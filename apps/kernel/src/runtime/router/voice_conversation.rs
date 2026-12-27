@@ -429,7 +429,7 @@ enum StreamCoverage {
     Diverged,
 }
 
-fn stream_coverage(streamed: &[String], final_reply: &str) -> StreamCoverage {
+fn stream_coverage(streamed: &[String], final_reply: &str, raw: &str) -> StreamCoverage {
     if streamed.is_empty() {
         return StreamCoverage::Diverged;
     }
@@ -437,6 +437,13 @@ fn stream_coverage(streamed: &[String], final_reply: &str) -> StreamCoverage {
     let target = normalize_spoken_whitespace(final_reply);
     if spoken == target {
         return StreamCoverage::Complete;
+    }
+    // Speech is budgeted per sentence. The tool result has one budget for the whole turn.
+    if spoken.len() > target.len() {
+        let full = prepare_spoken_prose(raw, usize::MAX);
+        if spoken == normalize_spoken_whitespace(&full.text) {
+            return StreamCoverage::Complete;
+        }
     }
     if let Some(rest) = target.strip_prefix(&spoken) {
         if rest.is_empty() || rest.starts_with(char::is_whitespace) {
@@ -556,7 +563,8 @@ impl PromptTheAgent {
                         emit_spoken_sentences(tail, on_sentence.as_ref(), &mut streamed_sentences);
                     }
                     let final_reply = spoken_answer_or_fallback(&text);
-                    let streamed_all = match stream_coverage(&streamed_sentences, &final_reply) {
+                    let coverage = stream_coverage(&streamed_sentences, &final_reply, &text);
+                    let streamed_all = match coverage {
                         StreamCoverage::Complete => true,
                         StreamCoverage::MissingTail(missing) => {
                             let before = streamed_sentences.len();
@@ -802,6 +810,69 @@ mod tests {
         });
     }
 
+    fn wait_for_active_prompt<F: std::future::Future>(
+        harness: &LocalRouterTestHarness,
+        session_id: &str,
+        agent_id: &str,
+        fut: &mut std::pin::Pin<&mut F>,
+    ) {
+        for _ in 0..200 {
+            assert!(
+                harness
+                    .block_on(async {
+                        let p = poll_once(fut);
+                        tokio::task::yield_now().await;
+                        p
+                    })
+                    .is_pending(),
+                "prompt must remain pending before agent writes"
+            );
+            let active = harness.with_app(|app| {
+                app.sessions()
+                    .get_session(session_id)
+                    .is_ok_and(|s| s.active_prompt_for_agent(agent_id).is_some())
+            });
+            if active {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("prompt did not become active");
+    }
+
+    #[test]
+    fn row2505_fully_streamed_long_answer_does_not_request_another_response() {
+        let (harness, session_id, agent_id, provider_run_id, _, invoker) = setup_prompt_harness();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let fut = invoker.ask_streaming(&session_id, &agent_id, "Check all stations.", Some(tx));
+        tokio::pin!(fut);
+        wait_for_active_prompt(&harness, &session_id, &agent_id, &mut fut);
+
+        let sentences: Vec<_> = (1..=12)
+            .map(|n| format!("The train at station {n} is running on schedule today."))
+            .collect();
+        let answer = sentences.join(" ");
+        write_agent_text(&harness, &session_id, &provider_run_id, &agent_id, &answer);
+        harness
+            .dispatch(LocalDaemonRequest::FocusAgent(FocusAgentRequest {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+            }))
+            .unwrap();
+        harness
+            .dispatch(LocalDaemonRequest::CompletePrompt(CompletePromptRequest {
+                session_id: session_id.clone(),
+            }))
+            .unwrap();
+
+        let outcome = harness.block_on(fut).unwrap();
+        let spoken: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(spoken.join(" "), answer);
+        assert!(outcome.reply.chars().count() <= DEFAULT_MAX_SPOKEN_CHARS);
+        assert!(outcome.reply.len() < answer.len());
+        assert!(outcome.streamed_all, "Talk would request a second answer");
+    }
+
     #[test]
     fn row2505_lagged_stream_after_first_sentence_does_not_drop_unspoken_tail() {
         let (harness, session_id, agent_id, provider_run_id, _attachment_id, invoker) =
@@ -815,28 +886,7 @@ mod tests {
         );
         tokio::pin!(fut);
 
-        // Step 1: poll until SubmitPrompt completes and prompt is active.
-        for _ in 0..200 {
-            assert!(
-                harness
-                    .block_on(async {
-                        let p = poll_once(&mut fut);
-                        tokio::task::yield_now().await;
-                        p
-                    })
-                    .is_pending(),
-                "prompt must remain pending before agent writes"
-            );
-            let active = harness.with_app(|app| {
-                app.sessions()
-                    .get_session(&session_id)
-                    .is_ok_and(|s| s.active_prompt_for_agent(&agent_id).is_some())
-            });
-            if active {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_for_active_prompt(&harness, &session_id, &agent_id, &mut fut);
 
         // Step 2: write sentence 1 and poll until it streams out.
         write_agent_text(
