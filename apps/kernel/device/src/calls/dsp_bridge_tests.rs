@@ -2946,8 +2946,10 @@ impl super::agent_loop::CallAudioSink for BenchUplinkSink {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
         self.inner.write_16khz_pcm(pcm_16khz_s16le)?;
         let peak = pcm_16khz_s16le
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b).unsigned_abs())
             .max()
             .unwrap_or(0);
         if peak < 200 {

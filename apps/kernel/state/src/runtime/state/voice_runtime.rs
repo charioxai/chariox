@@ -89,47 +89,49 @@ impl KernelRuntimeState {
             self.set_owner_voice(owner, &command).await?;
         }
 
+        let status_result = |status| VoiceResult::Status {
+            status: Box::new(status),
+        };
         let mut result = match command {
             VoiceCommand::Status
             | VoiceCommand::RecordOwnerVoice { .. }
-            | VoiceCommand::DeleteOwnerVoice => Ok(VoiceResult::Status {
-                status: self.owned.voice.status(owner, Some(&config)),
-            }),
-            VoiceCommand::DownloadModel => Ok(VoiceResult::Status {
-                status: self.owned.voice.download_model(owner, Some(&config))?,
-            }),
-            VoiceCommand::SetService { service } => Ok(VoiceResult::Status {
-                status: self
-                    .owned
+            | VoiceCommand::DeleteOwnerVoice => {
+                Ok(status_result(self.owned.voice.status(owner, Some(&config))))
+            }
+            VoiceCommand::DownloadModel => Ok(status_result(
+                self.owned.voice.download_model(owner, Some(&config))?,
+            )),
+            VoiceCommand::SetService { service } => Ok(status_result(
+                self.owned
                     .voice
                     .set_service(owner, service, Some(&config))?,
-            }),
-            VoiceCommand::ClearService => Ok(VoiceResult::Status {
-                status: self.owned.voice.clear_service(owner, Some(&config))?,
-            }),
-            VoiceCommand::SetVoice { voice } => Ok(VoiceResult::Status {
-                status: self.owned.voice.set_voice(owner, voice, Some(&config))?,
-            }),
+            )),
+            VoiceCommand::ClearService => Ok(status_result(
+                self.owned.voice.clear_service(owner, Some(&config))?,
+            )),
+            VoiceCommand::SetVoice { voice } => Ok(status_result(self.owned.voice.set_voice(
+                owner,
+                voice,
+                Some(&config),
+            )?)),
             VoiceCommand::SetLiveVoice { live_voice } => {
                 let status = self
                     .owned
                     .voice
                     .set_live_voice(owner, live_voice, Some(&config))?;
                 self.owned.calls.clear_call_no_voice_reasons();
-                Ok(VoiceResult::Status { status })
+                Ok(status_result(status))
             }
-            VoiceCommand::SetTalkLiveVoice { live_voice } => Ok(VoiceResult::Status {
-                status: self
-                    .owned
+            VoiceCommand::SetTalkLiveVoice { live_voice } => Ok(status_result(
+                self.owned
                     .voice
                     .set_talk_live_voice(owner, live_voice, Some(&config))?,
-            }),
-            VoiceCommand::SetLanguage { language } => Ok(VoiceResult::Status {
-                status: self
-                    .owned
+            )),
+            VoiceCommand::SetLanguage { language } => Ok(status_result(
+                self.owned
                     .voice
                     .set_language(owner, language, Some(&config))?,
-            }),
+            )),
             VoiceCommand::SpeakText { text, raw, .. } => {
                 let ready = self
                     .owned

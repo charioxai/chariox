@@ -280,6 +280,12 @@ impl fmt::Debug for StartDuplexSessionRequest {
     }
 }
 
+struct DuplexTurnSettings<'a> {
+    turn_end: TurnEnd,
+    interrupt_response: bool,
+    tool_description: Option<&'a str>,
+}
+
 /// One reserved capacity slot + resolved Vault key shared across staggered reconnect dials
 /// so racing tries never consume multiple owner slots or hammer the Vault, and only one
 /// winning transport is ever committed as a live session.
@@ -331,9 +337,11 @@ impl PreparedDuplexConnect {
                     api_key.as_str(),
                     &voice,
                     instructions,
-                    turn_end,
-                    interrupt_response,
-                    tool_description.as_deref(),
+                    DuplexTurnSettings {
+                        turn_end,
+                        interrupt_response,
+                        tool_description: tool_description.as_deref(),
+                    },
                 )
                 .await
         }
@@ -723,9 +731,11 @@ impl DuplexSessionManager {
                 &api_key,
                 voice,
                 instructions,
-                turn_end,
-                interrupt_response,
-                tool_description,
+                DuplexTurnSettings {
+                    turn_end,
+                    interrupt_response,
+                    tool_description,
+                },
             )
             .await?;
         let uplink = transport.uplink();
@@ -1153,10 +1163,13 @@ impl DuplexSessionManager {
         api_key: &str,
         voice: &str,
         instructions: &str,
-        turn_end: TurnEnd,
-        interrupt_response: bool,
-        tool_description: Option<&str>,
+        settings: DuplexTurnSettings<'_>,
     ) -> Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError> {
+        let DuplexTurnSettings {
+            turn_end,
+            interrupt_response,
+            tool_description,
+        } = settings;
         let override_url = self.endpoint_overrides.get(&front);
         if let Some(url) = override_url {
             tracing::info!(

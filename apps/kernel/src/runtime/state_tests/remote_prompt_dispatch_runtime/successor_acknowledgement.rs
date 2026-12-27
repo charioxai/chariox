@@ -648,6 +648,7 @@ async fn a_successor_acknowledgement_whose_write_fails_binds_its_accepted_run_on
                 worker.answer_successor_receipt(request).await;
             }
         })
+        .abort_handle()
     })
     .await;
 

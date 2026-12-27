@@ -351,7 +351,7 @@ fn code_end(code: &str, fence: Fence) -> Option<usize> {
 /// Whether a line may be cut between these two: only where every Markdown mark that began has ended, because a link or
 /// code in two halves is no longer known as one, and not at the end of the line.
 fn may_cut(before: &str, after: &str) -> bool {
-    let ended = |mark: &str| before.matches(mark).count() % 2 == 0;
+    let ended = |mark: &str| before.matches(mark).count().is_multiple_of(2);
     let closed =
         |open: char, close: char| before.matches(open).count() == before.matches(close).count();
     let gap = &after[..after.len() - after.trim_start().len()];

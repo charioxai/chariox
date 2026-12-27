@@ -129,7 +129,7 @@ impl VoiceCapabilityProvider {
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum VoiceResult {
     Status {
-        status: crate::device_shared::voice_types::VoiceStatus,
+        status: Box<crate::device_shared::voice_types::VoiceStatus>,
     },
     UtteranceReady {
         utterance_id: String,

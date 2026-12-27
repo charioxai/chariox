@@ -455,7 +455,7 @@ impl KernelRuntimeState {
                     // For unlocked Talk (#4585), any presses.changed() (Stop/Power/new press) ends it.
                     let press_interrupt = async {
                         if started_unlocked {
-                            presses.changed().await.map(|()| ())
+                            presses.changed().await
                         } else {
                             presses
                                 .wait_for(|next| next.is_some() && *next != pressed)

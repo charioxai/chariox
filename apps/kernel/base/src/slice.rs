@@ -353,8 +353,7 @@ mod tests {
         drop(restoring);
         let error = store
             .try_begin_operation(&slice.id, "slice.stop")
-            .err()
-            .expect("a pending restore blocks other operations")
+            .expect_err("a pending restore blocks other operations")
             .to_string();
         assert!(error.contains("start the slice to roll it back"), "{error}");
         assert!(start().is_ok());

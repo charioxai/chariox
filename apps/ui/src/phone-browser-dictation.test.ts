@@ -440,7 +440,8 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   // Neighbour 1: Prompt bar dictation on phone keyboard works end-to-end.
   await page.evaluate(() => { (globalThis as unknown as { __setNextDictationWords: (w: string) => void }).__setNextDictationWords("open youtube") })
   const promptInput = page.locator("[data-prompt-input]")
-  await tapElement(page, promptInput)
+  // The dock can move the input between measuring its box and sending a touch.
+  await promptInput.tap({ timeout: 10000 })
   await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
   await tapElement(page, page.locator('[data-key-action="dictate"]'))
   await page.locator("[data-prompt-bar][data-dictating='true']").waitFor({ timeout: 10000 })

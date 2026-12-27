@@ -190,6 +190,7 @@ impl KernelRuntimeState {
         match signal {
             DeviceSignal::Present => self.ensure_device_source().map(drop),
             DeviceSignal::Event(event) => {
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
                 if event == DeviceEvent::ConnectivityRegained {
                     crate::outbound_dial::notify_network_regained();
                 }

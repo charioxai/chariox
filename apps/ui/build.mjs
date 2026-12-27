@@ -25,6 +25,11 @@ const outputOf = module => {
   return found
 }
 const entry = outputOf("src/main.ts")
+// The reload test needs the chunk containing the screen, even if a shared dialog uses the same selectors.
+const callScreen = Object.keys(outputs).find(path => Object.keys(outputs[path].inputs).some(input => input.endsWith("/programs/phone/incoming-call-surface.js")))
+if (!callScreen) throw new Error("Missing incoming call screen in UI build")
+await mkdir(join(import.meta.dirname, "dist-test"), { recursive: true })
+await writeFile(join(import.meta.dirname, "dist-test/device-screens.json"), JSON.stringify({ callScreen: basename(callScreen) }))
 // Chrome otherwise compiles a function when it is first called, so a slow phone does it inside the tap. This line has it compile a file's functions
 // while the file loads. It costs memory, so only what every start and the first Room need has it.
 const compiledWhileLoading = new Set()

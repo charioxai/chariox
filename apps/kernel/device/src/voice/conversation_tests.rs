@@ -1418,6 +1418,7 @@ async fn row2567_talk_openai_noise_and_voice_never_stop_reply_real_sentence_answ
     let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
         dir.path(),
     )));
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     device.set_own_screen_for_test();
     let conversations = VoiceConversations::new(sessions, Arc::clone(&device));
     let view = conversations
@@ -1717,15 +1718,18 @@ async fn row2567_talk_openai_noise_and_voice_never_stop_reply_real_sentence_answ
         "mute must still emit StopPlayback immediately"
     );
 
-    device.lock_to_talk().await;
-    assert!(
-        device.is_locked(),
-        "Power/screen lock must engage on a device with a screen"
-    );
-    wait_until("screen lock / Power ends device-screen Talk", || {
-        conversations.list("owner-1").is_empty()
-    })
-    .await;
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    {
+        device.lock_to_talk().await;
+        assert!(
+            device.is_locked(),
+            "Power/screen lock must engage on a device with a screen"
+        );
+        wait_until("screen lock / Power ends device-screen Talk", || {
+            conversations.list("owner-1").is_empty()
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

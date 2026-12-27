@@ -84,8 +84,8 @@ impl ReplyLeadingSilenceTrimmer {
             self.pending_byte = aligned.pop();
         }
 
-        for (idx, pair) in aligned.chunks_exact(2).enumerate() {
-            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+        for (idx, pair) in aligned.as_chunks::<2>().0.iter().enumerate() {
+            let sample = i16::from_le_bytes(*pair);
             if sample.unsigned_abs() >= SOUND_PEAK_THRESHOLD {
                 return self.release_with_tail(&aligned[idx * 2..]);
             }

@@ -6804,10 +6804,14 @@ async fn reply_leading_silence_is_trimmed_keeping_60ms_lead_and_first_word_intac
     }
 
     fn first_sound_sample_16k(pcm: &[u8]) -> Option<usize> {
-        pcm.chunks_exact(2).enumerate().find_map(|(idx, pair)| {
-            let sample = i16::from_le_bytes([pair[0], pair[1]]);
-            (sample.unsigned_abs() >= 16).then_some(idx)
-        })
+        pcm.as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .find_map(|(idx, pair)| {
+                let sample = i16::from_le_bytes(*pair);
+                (sample.unsigned_abs() >= 16).then_some(idx)
+            })
     }
 
     let voice = LoopbackVoice::start(Service::Talks).await;
