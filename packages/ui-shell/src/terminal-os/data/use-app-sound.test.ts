@@ -90,9 +90,14 @@ test("a Cloud tab names itself in sessionStorage so a reload keeps the same tab 
     }
   }
   const before = Object.getOwnPropertyDescriptor(globalThis.window, "sessionStorage")
+  const beforeLocks = Object.getOwnPropertyDescriptor(globalThis.navigator, "locks")
   t.after(() => {
     if (before) Object.defineProperty(globalThis.window, "sessionStorage", before)
+    if (beforeLocks) Object.defineProperty(globalThis.navigator, "locks", beforeLocks)
+    else Reflect.deleteProperty(globalThis.navigator, "locks")
   })
+  // Node 24 ships a global navigator.locks; clear it here so this test exercises the sync sessionStorage-only fallback.
+  Object.defineProperty(globalThis.navigator, "locks", { configurable: true, value: undefined })
 
   const tabOneStorage = makeStorage()
   Object.defineProperty(globalThis.window, "sessionStorage", { configurable: true, value: tabOneStorage })
