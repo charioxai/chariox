@@ -671,6 +671,7 @@ pub async fn run_live_voice(
         }
     };
 
+    let mut leading_silence = super::reply_trim::ReplyLeadingSilenceTrimmer::new();
     let mut outbound: VecDeque<u8> = VecDeque::new();
     let mut pacer = PlaybackPacer::new();
     let audio_verbose = call_audio_verbose_enabled();
@@ -1057,6 +1058,7 @@ pub async fn run_live_voice(
                                         &mut pacer,
                                         &mut downlink_resampler,
                                         &mut outbound_hpf,
+                                        &mut leading_silence,
                                         &mut response_active,
                                         &mut reply_playing,
                                         &mut caller_turn,
@@ -1181,6 +1183,7 @@ pub async fn run_live_voice(
                                     &mut pacer,
                                     &mut downlink_resampler,
                                     &mut outbound_hpf,
+                                    &mut leading_silence,
                                     &mut response_active,
                                     &mut reply_playing,
                                     &mut caller_turn,
@@ -1192,6 +1195,7 @@ pub async fn run_live_voice(
                             session_healthy = true;
                             if reply.replaced_by_the_new_one() {
                                 outbound.truncate(reply.earlier);
+                                leading_silence.reset();
                             }
                             conversation.time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, Instant::now()));
                             last_downlink_in_hz = sample_rate_hz;
@@ -1208,8 +1212,11 @@ pub async fn run_live_voice(
                             let in_bytes = pcm.len();
                             let mut resampled = resampler.process(&pcm);
                             outbound_hpf.process_in_place(&mut resampled);
-                            let out_bytes = resampled.len();
-                            outbound.extend(resampled);
+                            let out_bytes = push_trimmed_outbound(
+                                &conversation.call_id,
+                                leading_silence.process(&resampled),
+                                &mut outbound,
+                            );
                             if audio_verbose {
                                 crate::logging::info_with_fields(
                                     "calls.audio.verbose",
@@ -1347,6 +1354,7 @@ pub async fn run_live_voice(
                                     resampler.reset();
                                 }
                                 outbound_hpf.reset();
+                                leading_silence.reset();
                                 if !was_paused_locally {
                                     if was_playing {
                                         let _ = sink.stop_playback();
@@ -1378,6 +1386,7 @@ pub async fn run_live_voice(
                                             &mut pacer,
                                             &mut downlink_resampler,
                                             &mut outbound_hpf,
+                                            &mut leading_silence,
                                             &mut response_active,
                                             &mut reply_playing,
                                             &mut caller_turn,
@@ -1391,6 +1400,7 @@ pub async fn run_live_voice(
                                         only_first_words = false;
                                         if reply.outdated_by_words(response_active) {
                                             outbound.truncate(reply.earlier);
+                                            leading_silence.reset();
                                         }
                                     }
                                 } else {
@@ -1402,6 +1412,7 @@ pub async fn run_live_voice(
                                     only_first_words = false;
                                     if reply.outdated_by_words(response_active) {
                                         outbound.truncate(reply.earlier);
+                                        leading_silence.reset();
                                     }
                                 }
                             } else {
@@ -1421,6 +1432,7 @@ pub async fn run_live_voice(
                                             &mut pacer,
                                             &mut downlink_resampler,
                                             &mut outbound_hpf,
+                                            &mut leading_silence,
                                             &mut response_active,
                                             &mut reply_playing,
                                             &mut caller_turn,
@@ -1467,6 +1479,7 @@ pub async fn run_live_voice(
                                                 &mut pacer,
                                                 &mut downlink_resampler,
                                                 &mut outbound_hpf,
+                                                &mut leading_silence,
                                                 &mut response_active,
                                                 &mut reply_playing,
                                                 &mut caller_turn,
@@ -1487,6 +1500,7 @@ pub async fn run_live_voice(
                                     turn_tracker.on_user_speech_activity();
                                     if reply.outdated_by_words(response_active) {
                                         outbound.truncate(reply.earlier);
+                                        leading_silence.reset();
                                     }
                                 }
                                 DuplexMark::CallerWordless => {
@@ -1506,6 +1520,7 @@ pub async fn run_live_voice(
                                             &mut pacer,
                                             &mut downlink_resampler,
                                             &mut outbound_hpf,
+                                            &mut leading_silence,
                                             &mut response_active,
                                             &mut reply_playing,
                                             &mut caller_turn,
@@ -1524,6 +1539,7 @@ pub async fn run_live_voice(
                                     local_pause = None;
                                     local_barge_in.reset();
                                     reply.started(outbound.len());
+                                    leading_silence.reset();
                                     conversation.voice_reply_began();
                                     if outbound.is_empty() && hold_outbound.is_empty() {
                                         pacer.reset_burst();
@@ -1537,9 +1553,18 @@ pub async fn run_live_voice(
                                     if let Some(resampler) = downlink_resampler.as_mut() {
                                         let mut tail = resampler.flush();
                                         outbound_hpf.process_in_place(&mut tail);
-                                        outbound.extend(tail);
+                                        push_trimmed_outbound(
+                                            &conversation.call_id,
+                                            leading_silence.process(&tail),
+                                            &mut outbound,
+                                        );
                                         resampler.reset();
                                     }
+                                    push_trimmed_outbound(
+                                        &conversation.call_id,
+                                        leading_silence.finish(),
+                                        &mut outbound,
+                                    );
                                     outbound_hpf.reset();
                                     if outbound.is_empty() {
                                         local_pause = None;
@@ -1729,6 +1754,7 @@ pub async fn run_live_voice(
                 }
                 downlink_resampler = None;
                 outbound_hpf.reset();
+                leading_silence.reset();
                 pending_resume = turn_tracker.plan_resume(early_frames.voiced, was_mid_reply);
                 schedule_warm_sink(&mut warm_task, &sink);
                 continue 'session;
@@ -2089,6 +2115,26 @@ fn reconnect_instructions(base: &str, lines: &[crate::local::CallTranscriptLine]
 
 fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn push_trimmed_outbound(
+    call_id: &str,
+    trimmed: super::reply_trim::TrimOutput,
+    outbound: &mut VecDeque<u8>,
+) -> usize {
+    if let Some(trimmed_ms) = trimmed.trimmed_leading_silence_ms {
+        crate::logging::info_with_fields(
+            "calls.audio.trim",
+            "reply leading silence trimmed",
+            serde_json::json!({
+                "call_id": call_id,
+                "trimmed_leading_silence_ms": trimmed_ms,
+            }),
+        );
+    }
+    let out_bytes = trimmed.pcm.len();
+    outbound.extend(trimmed.pcm);
+    out_bytes
 }
 
 /// Pre-opens `aplay` on a blocking thread while the line is quiet or the caller is talking so
@@ -2545,6 +2591,7 @@ fn confirm_pending_backchannel_interrupt(
     pacer: &mut PlaybackPacer,
     downlink_resampler: &mut Option<Pcm16Resampler>,
     outbound_hpf: &mut TelephonyHighPass,
+    leading_silence: &mut super::reply_trim::ReplyLeadingSilenceTrimmer,
     response_active: &mut bool,
     reply_playing: &mut bool,
     caller_turn: &mut CallerTurn,
@@ -2562,6 +2609,7 @@ fn confirm_pending_backchannel_interrupt(
         resampler.reset();
     }
     outbound_hpf.reset();
+    leading_silence.reset();
     *response_active = false;
     *reply_playing = false;
     if let Some(held_text) = held_transcript {
