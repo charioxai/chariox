@@ -149,9 +149,11 @@ const SHOWN_IDLE_CHECK_MS = 5_000;
 const PAUSE_MEDIA_TIMEOUT_MS = 600;
 // Row 2701: how long an agent's Open waits, after Chrome's answer, to hear that the page is shown.
 const OPEN_COMMIT_WAIT_MS = 500;
-// Unwatched Tabs pause playing <video> elements (stopping background video playback/30fps decode)
-// while leaving <audio>, Web Audio music, and live MediaStream calls running on Home or behind another tab (Row 1566 / 2285).
-const PAUSE_VIDEO_EXPRESSION = `(() => {
+// Unwatched Tabs pause playing silent/muted <video> elements (stopping background muted video decode)
+// while leaving audible <video>, <audio>, Web Audio music, and live MediaStream calls running on Home or behind another tab (Row 1566 / 2285).
+const pauseVideoExpression = (pauseAudible = false, tabAudible = false) => `(() => {
+  const pauseAudible = ${pauseAudible ? 'true' : 'false'};
+  const tabAudible = ${tabAudible ? 'true' : 'false'};
   let paused = 0;
   let pausedAudible = 0;
   let audioPlaying = 0;
@@ -168,16 +170,29 @@ const PAUSE_VIDEO_EXPRESSION = `(() => {
       return Boolean(typeof src.getTracks === 'function' && src.getTracks().some(t => t.readyState === 'live'));
     } catch { return false; }
   };
+  const hasNoAudioTrack = (video) => {
+    try {
+      if (video.audioTracks && typeof video.audioTracks.length === 'number' && video.audioTracks.length === 0) return true;
+      if (typeof video.webkitAudioDecodedByteCount === 'number' && video.webkitAudioDecodedByteCount === 0 && !tabAudible) {
+        if (video.currentTime > 0.25 || (video.webkitDecodedFrameCount ?? 0) > 5) return true;
+      }
+    } catch {}
+    return false;
+  };
   const visit = (doc) => {
     if (!doc) return;
     for (const video of doc.querySelectorAll('video')) {
       try {
-        if (!video.paused) {
+        if (!video.paused && !video.ended) {
           if (isLiveStream(video)) {
             liveStreamPlaying++;
             continue;
           }
-          const audible = !video.muted && (video.volume ?? 1) > 0;
+          const audible = !video.muted && (video.volume ?? 1) > 0 && !hasNoAudioTrack(video);
+          if (audible && !pauseAudible) {
+            audioPlaying++;
+            continue;
+          }
           video.pause();
           if (!remembered.includes(video)) remembered.push(video);
           paused++;
@@ -187,7 +202,7 @@ const PAUSE_VIDEO_EXPRESSION = `(() => {
     }
     for (const audio of doc.querySelectorAll('audio')) {
       try {
-        if (!audio.paused && (!audio.muted || isLiveStream(audio))) {
+        if (!audio.paused && !audio.ended && ((!audio.muted && (audio.volume ?? 1) > 0) || isLiveStream(audio))) {
           if (isLiveStream(audio)) liveStreamPlaying++;
           else audioPlaying++;
         }
@@ -203,6 +218,7 @@ const PAUSE_VIDEO_EXPRESSION = `(() => {
   visit(document);
   return { paused, pausedAudible, audioPlaying, liveStreamPlaying, remembered: remembered.length };
 })()`;
+const PAUSE_VIDEO_EXPRESSION = pauseVideoExpression(false);
 // Row 2532: when an agent opens or navigates a foreground page for the person (`_bring_to_front`),
 // count that as the person's press for this one document only and take back autoplay mute.
 const REQUESTED_PLAYBACK_GRANT_TTL_MS = 15_000;
@@ -3061,10 +3077,11 @@ export class KernelBrowserHost {
     const pausedCount = Number(raw ?? 0);
     return { pausedCount, pausedAudibleCount: pausedCount, audioPlaying: 0, liveStreamPlaying: 0, rememberedCount: 0 };
   }
-  async pauseMediaSession(targetId, connection, sid) {
+  async pauseMediaSession(targetId, connection, sid, pauseAudible = false, tabAudible = false) {
     const timedOutSentinel = Symbol('pause_media_timeout');
+    const expression = pauseAudible || tabAudible ? pauseVideoExpression(pauseAudible, tabAudible) : PAUSE_VIDEO_EXPRESSION;
     const evalResult = await withinMs(
-      connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sid, { timeoutMs: PAUSE_MEDIA_TIMEOUT_MS }),
+      connection.send('Runtime.evaluate', { expression, returnByValue: true }, sid, { timeoutMs: PAUSE_MEDIA_TIMEOUT_MS }),
       PAUSE_MEDIA_TIMEOUT_MS,
     ).then(value => (value === null ? timedOutSentinel : value));
     if (evalResult === timedOutSentinel) {
@@ -3072,14 +3089,16 @@ export class KernelBrowserHost {
     }
     return this.parsePauseVideoResult(evalResult);
   }
-  // Pauses playing <video> elements across the top document and any cross-origin OOPIF child sessions
-  // (leaving <audio>, Web Audio music, and live MediaStream calls running per Row 1566 / 2285).
+  // Pauses playing silent/muted <video> elements across the top document and any cross-origin OOPIF child sessions
+  // (leaving audible <video>, <audio>, Web Audio music, and live MediaStream calls running per Row 1566 / 2285).
   async pauseMedia(targetId, connection, sessionId) {
+    const tab = [...this.tabs.values()].find(entry => entry.target_id === targetId);
+    const pauseAudible = Boolean(tab?.muted);
+    const tabAudible = Boolean(tab?.audible && !tab?.muted);
     const childSessions = this.browser?.frameSessions?.sessionsForTarget?.(targetId, connection) ?? [];
     const sessions = [sessionId, ...childSessions.filter(sid => sid && sid !== sessionId)];
-    const settled = await Promise.allSettled(sessions.map(sid => this.pauseMediaSession(targetId, connection, sid)));
+    const settled = await Promise.allSettled(sessions.map(sid => this.pauseMediaSession(targetId, connection, sid, pauseAudible, tabAudible)));
     let pausedCount = 0, pausedAudibleCount = 0, audioPlaying = 0, liveStreamPlaying = 0, rememberedCount = 0, succeeded = 0, timedOut = false;
-    const tab = [...this.tabs.values()].find(entry => entry.target_id === targetId);
     for (const [index, outcome] of settled.entries()) {
       if (outcome.status === 'fulfilled') {
         if (outcome.value.pausedCount > 0 || outcome.value.rememberedCount > 0) {
@@ -3152,19 +3171,33 @@ export class KernelBrowserHost {
           if (!this.browser || this.isTabBusy(tab) || this.isTabActiveOrProtected(tab) || this.isTabTransferring(tab)) return;
           const res = await this.pauseMedia(tab.target_id, connection, sessionId);
           const { pausedCount, pausedAudibleCount, timedOut } = res;
-          // Keep a tab that has confirmed background audio (<audio>, Web Audio, or live MediaStream call) unfrozen
-          // even when a later <video> (e.g. ad) is paused or a sibling OOPIF detaches; once Chrome reports audible=false
-          // or muted=true, protection drops. Never misclassify an unconfirmed all-timed-out pegged renderer as audio.
+          if (tab.audible && !tab.muted && res.audioPlaying === 0 && res.liveStreamPlaying === 0 && typeof this.tabGroups?.audibleTargets === 'function') {
+            const nativeAudible = await this.tabGroups.audibleTargets().catch(() => null);
+            if (Array.isArray(nativeAudible) && !nativeAudible.includes(tab.target_id)) {
+              tab.audible = false;
+              this.stateSignal.notify();
+            }
+          }
+          // Keep a tab that has confirmed background audio (audible <video>, <audio>, Web Audio, or live MediaStream call) unfrozen
+          // even when a muted <video> (e.g. ad) is paused or a sibling OOPIF detaches; once audio ends, is paused, or muted,
+          // start the normal idle grace from then. Never misclassify an unconfirmed all-timed-out pegged renderer as audio.
+          const wasPlayingAudio = this.audioPlayingTargets.has(tab.target_id);
           const keepsAudio = this.shouldKeepBackgroundAudio(tab, res);
           if (keepsAudio) {
             this.audioPlayingTargets.add(tab.target_id);
           } else {
             this.audioPlayingTargets.delete(tab.target_id);
+            if (wasPlayingAudio) {
+              const silentNow = Date.now();
+              if (tab.target_id === this.activeTarget) this.usedAt = silentNow;
+              else this.tabUnwatchedAt.set(tab.tab_id, silentNow);
+              this.scheduleUnwatchedCheck(undefined, silentNow);
+            }
           }
           if (!timedOut || !tab.audible || tab.muted) {
             this.mediaCheckedTargets.add(tab.target_id);
           }
-          if (pausedCount > 0 && !keepsAudio && this.browser && !this.isTabBusy(tab) && !this.isTabActiveOrProtected(tab) && !this.isTabTransferring(tab)) {
+          if (pausedCount > 0 && !keepsAudio && !wasPlayingAudio && this.browser && !this.isTabBusy(tab) && !this.isTabActiveOrProtected(tab) && !this.isTabTransferring(tab)) {
             this.freezingTargets.add(tab.target_id);
             try {
               await this.mirror.releaseHiddenRender?.(tab.tab_id);
@@ -3920,7 +3953,14 @@ export class KernelBrowserHost {
       if (tab.muted) {
         tab.audible = false;
         this.audioPlayingTargets.delete(tab.target_id);
+        this.mediaCheckedTargets.delete(tab.target_id);
         this.requestedPlaybackTargets.delete(tab.target_id);
+        if (!this.isTabWatched(tab.tab_id)) {
+          const muteNow = Date.now();
+          if (tab.target_id === this.activeTarget) this.usedAt = muteNow;
+          else this.tabUnwatchedAt.set(tab.tab_id, muteNow);
+          this.scheduleUnwatchedCheck(undefined, muteNow);
+        }
       }
       this.stateSignal.notify();
       void this.save().catch(() => {});

@@ -10456,9 +10456,13 @@ const makeVideoPage = async (videos) => {
   const vm = await import("node:vm");
   const nodes = videos.map((init) => ({
     paused: Boolean(init.paused),
-    ended: false,
+    ended: Boolean(init.ended),
     muted: init.muted ?? true,
     volume: init.volume ?? 1,
+    currentTime: init.currentTime ?? 0,
+    ...(init.webkitAudioDecodedByteCount !== undefined ? { webkitAudioDecodedByteCount: init.webkitAudioDecodedByteCount } : {}),
+    ...(init.webkitDecodedFrameCount !== undefined ? { webkitDecodedFrameCount: init.webkitDecodedFrameCount } : {}),
+    ...(init.audioTracks !== undefined ? { audioTracks: init.audioTracks } : {}),
     isConnected: init.isConnected ?? true,
     srcObject: null,
     playCalls: 0,
@@ -11051,3 +11055,223 @@ test("LK6 both look, computer covered first, phone closes without a word; and th
   await t.poll(d, {}); await t.poll(p, { left: false }); await t.poll(p, { flush: true, left: true }); await t.end(d);
   assert.equal(t.host.isTabLastViewedByPhone(t.a), false, "computer last"); await t.end(p); assert.equal(t.host.isTabLastViewedByPhone(t.a), false, "computer still last");
 }));
+
+test("audible video on phone Home: audible video keeps playing unfrozen while muted video on the same page pauses and resumes", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/both" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+  const page = await makeVideoPage([
+    { paused: false, muted: false, volume: 1 },
+    { paused: false, muted: true, volume: 1 },
+    { paused: false, muted: false, volume: 0 },
+  ]);
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && (params.expression.includes("querySelectorAll('video')") || params.expression.includes("delete globalThis[key]"))) {
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const stream = { id: "m-phone-both", tab_id: tabId, hiddenAt: 1, left: true, phone: true };
+  host.mirror.streams.set(stream.id, stream);
+  host.noteMirrorHidden(tabId, stream);
+  await new Promise(r => setTimeout(r, 80));
+  await host.freezeIdleShown();
+
+  assert.equal(page.videos[0].paused, false, "audible video is passed over on phone Home");
+  assert.equal(page.videos[0].pauseCalls, 0);
+  assert.equal(page.videos[1].paused, true, "muted video on same page still pauses");
+  assert.equal(page.videos[2].paused, true, "zero-volume video on same page still pauses");
+  assert.equal(host.audioPlayingTargets.has(targetId), true, "audible video keeps page protected in audioPlayingTargets");
+  assert.equal(host.frozenTargets.has(targetId), false, "page with audible video is not frozen");
+
+  stream.hiddenAt = undefined;
+  stream.left = false;
+  await host.wakeForViewer(targetId);
+  assert.equal(page.videos[0].paused, false);
+  assert.equal(page.videos[0].playCalls, 0, "audible video was never paused so never needed play()");
+  assert.equal(page.videos[1].paused, false, "muted video resumes on return");
+  assert.equal(page.videos[1].playCalls, 1);
+  assert.equal(page.videos[2].paused, false, "zero-volume video resumes on return");
+  assert.equal(page.videos[2].playCalls, 1);
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));
+
+test("audible video on phone background tab: keeps playing unfrozen like Home", () => using(async ({ host, connection }) => {
+  const bg = await host.request({ op: "open", url: "https://video.example/bg-sound" });
+  const fg = await host.request({ op: "open", url: "https://video.example/fg-other" });
+  const bgId = bg.tab_id;
+  const bgTarget = host.tabs.get(bgId).target_id;
+  host.activeTarget = host.tabs.get(fg.tab_id).target_id;
+  const page = await makeVideoPage([{ paused: false, muted: false, volume: 1 }]);
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (sessionId === `session-${bgTarget}` && method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  host.noteMirrorViewer(bgId, true);
+  host.noteTabUnwatched(bgId);
+  await new Promise(r => setTimeout(r, 90));
+  await host.freezeIdleShown();
+
+  assert.equal(page.videos[0].paused, false, "audible video in phone background tab keeps playing");
+  assert.equal(host.audioPlayingTargets.has(bgTarget), true);
+  assert.equal(host.frozenTargets.has(bgTarget), false, "phone background tab with audible video stays unfrozen");
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));
+
+test("audible video ends, pauses, or mutes while at Home: usual phone idle grace counts from then before freezing", () => using(async ({ host, connection }) => {
+  for (const stopMode of ["ended", "paused", "muted"]) {
+    const opened = await host.request({ op: "open", url: `https://video.example/stop-${stopMode}` });
+    const tabId = opened.tab_id;
+    const tab = host.tabs.get(tabId);
+    const targetId = tab.target_id;
+    host.activeTarget = targetId;
+    tab.audible = true;
+    const page = await makeVideoPage([{ paused: false, muted: false, volume: 1 }]);
+    let nativeAudible = [targetId];
+    host.tabGroups = { audibleTargets: async () => nativeAudible };
+
+    const origSend = connection.send.bind(connection);
+    connection.send = async (method, params = {}, sessionId) => {
+      if (sessionId === `session-${targetId}` && method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+        return { result: { value: page.evalExpr(params.expression) } };
+      }
+      return origSend(method, params, sessionId);
+    };
+
+    const stream = { id: `m-stop-${stopMode}`, tab_id: tabId, hiddenAt: 1, left: true, phone: true };
+    host.mirror.streams.set(stream.id, stream);
+    host.noteMirrorHidden(tabId, stream);
+    await new Promise(r => setTimeout(r, 160));
+    await host.freezeIdleShown();
+    assert.equal(host.frozenTargets.has(targetId), false, `${stopMode}: stays unfrozen while playing`);
+    assert.equal(host.audioPlayingTargets.has(targetId), true);
+
+    if (stopMode === "ended") { page.videos[0].ended = true; page.videos[0].paused = true; }
+    else if (stopMode === "paused") { page.videos[0].paused = true; }
+    else if (stopMode === "muted") { page.videos[0].muted = true; }
+    nativeAudible = [];
+
+    await host.freezeIdleShown();
+    assert.equal(host.audioPlayingTargets.has(targetId), false, `${stopMode}: audio protection drops once silent`);
+    assert.equal(host.frozenTargets.has(targetId), false, `${stopMode}: does not freeze immediately when audio ends; counts grace from then`);
+    if (stopMode === "muted") {
+      assert.equal(page.videos[0].paused, true, "muted: newly muted video is paused right away");
+    }
+
+    await new Promise(r => setTimeout(r, 160));
+    await host.freezeIdleShown();
+    assert.equal(host.frozenTargets.has(targetId), true, `${stopMode}: freezes once phone idle grace elapses after audio stopped`);
+
+    host.mirror.streams.delete(stream.id);
+    await host.request({ op: "close", tab_id: tabId, generation: host.generation });
+  }
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 120, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 120 }));
+
+test("audible video inside a muted tab (tab.muted=true) still pauses and freezes on phone Home", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/tab-muted" });
+  const tabId = opened.tab_id;
+  const tab = host.tabs.get(tabId);
+  const targetId = tab.target_id;
+  host.activeTarget = targetId;
+  tab.muted = true;
+  const page = await makeVideoPage([{ paused: false, muted: false, volume: 1 }]);
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const stream = { id: "m-tab-muted", tab_id: tabId, hiddenAt: 1, left: true, phone: true };
+  host.mirror.streams.set(stream.id, stream);
+  host.noteMirrorHidden(tabId, stream);
+  await new Promise(r => setTimeout(r, 90));
+  await host.freezeIdleShown();
+
+  assert.equal(page.videos[0].paused, true, "video in muted tab is paused");
+  assert.equal(host.frozenTargets.has(targetId), true, "muted tab freezes");
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));
+
+test("audible video without a sound track: unmuted trackless video pauses and freezes on phone Home and resumes on return", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://video.example/no-audio-track" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+  // Unmuted autoplay hero video with no audio track: 0 decoded audio bytes past 0.25 s / >5 frames, plus explicit empty audioTracks.
+  const page = await makeVideoPage([
+    { paused: false, muted: false, volume: 1, currentTime: 0.6, webkitAudioDecodedByteCount: 0, webkitDecodedFrameCount: 18 },
+    { paused: false, muted: false, volume: 1, currentTime: 0.05, audioTracks: [] },
+  ]);
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && (params.expression.includes("querySelectorAll('video')") || params.expression.includes("delete globalThis[key]"))) {
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const stream = { id: "m-no-audio", tab_id: tabId, hiddenAt: 1, left: true, phone: true };
+  host.mirror.streams.set(stream.id, stream);
+  host.noteMirrorHidden(tabId, stream);
+  await new Promise(r => setTimeout(r, 90));
+  await host.freezeIdleShown();
+
+  assert.equal(page.videos[0].paused, true, "unmuted video without audio track pauses on phone Home");
+  assert.equal(page.videos[1].paused, true, "unmuted video with audioTracks.length===0 pauses on phone Home");
+  assert.equal(host.audioPlayingTargets.has(targetId), false, "trackless video must not count as background audio");
+  assert.equal(host.frozenTargets.has(targetId), true, "tab with only trackless videos freezes on phone Home");
+
+  stream.hiddenAt = undefined;
+  stream.left = false;
+  await host.wakeForViewer(targetId);
+  assert.equal(page.videos[0].paused, false, "trackless video resumes on return");
+  assert.equal(page.videos[1].paused, false, "empty-audioTracks video resumes on return");
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));
+
+test("audible video with late sound or play begun just before Home keeps playing unfrozen", () => using(async ({ host, connection }) => {
+  const justStarted = await host.request({ op: "open", url: "https://video.example/just-started" });
+  const silentIntro = await host.request({ op: "open", url: "https://video.example/silent-intro" });
+  const justTarget = host.tabs.get(justStarted.tab_id).target_id;
+  const introTarget = host.tabs.get(silentIntro.tab_id).target_id;
+  host.activeTarget = justTarget;
+
+  // justStarted: play() called right before Home -> currentTime <= 0.25 and <= 5 frames, audio bytes still 0.
+  // silentIntro: film with real audio track whose opening seconds are silent -> Chromium decoded audio bytes > 0 while tab.audible is false.
+  const pages = new Map([
+    [`session-${justTarget}`, await makeVideoPage([{ paused: false, muted: false, volume: 1, currentTime: 0.1, webkitAudioDecodedByteCount: 0, webkitDecodedFrameCount: 2 }])],
+    [`session-${introTarget}`, await makeVideoPage([{ paused: false, muted: false, volume: 1, currentTime: 2.0, webkitAudioDecodedByteCount: 8192, webkitDecodedFrameCount: 60 }])],
+  ]);
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    const page = pages.get(sessionId);
+    if (page && method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const sJust = { id: "m-just", tab_id: justStarted.tab_id, hiddenAt: 1, left: true, phone: true };
+  host.mirror.streams.set(sJust.id, sJust);
+  host.noteMirrorHidden(justStarted.tab_id, sJust);
+  host.noteMirrorViewer(silentIntro.tab_id, true);
+  host.noteTabUnwatched(silentIntro.tab_id);
+
+  await new Promise(r => setTimeout(r, 90));
+  await host.freezeIdleShown();
+
+  assert.equal(pages.get(`session-${justTarget}`).videos[0].paused, false, "film begun just before Home is not paused prematurely");
+  assert.equal(host.frozenTargets.has(justTarget), false, "tab with film begun just before Home stays unfrozen");
+  assert.equal(pages.get(`session-${introTarget}`).videos[0].paused, false, "film with silent opening seconds (decoded audio track) keeps playing");
+  assert.equal(host.frozenTargets.has(introTarget), false, "tab with silent-opening audio-track film stays unfrozen");
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));
