@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! EA2-86: a planned in-place upgrade (hot reload, SIGUSR2) keeps a running
 //! terminal command alive, and its output continues at the same offsets; a
 //! running agent turn continues in the same provider process.
@@ -21,6 +23,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use chariox_kernel_base::test_temp_dir::TestTempDir;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
@@ -184,9 +187,6 @@ impl Drop for Kernel {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(short_socket_path(self.port).parent().unwrap());
-        if std::env::var_os("CHARIOX_HOT_RELOAD_KEEP").is_none() {
-            let _ = std::fs::remove_dir_all(&self.scratch);
-        }
     }
 }
 
@@ -443,8 +443,7 @@ async fn terminal(socket: &mut Socket, session_id: &str, operation: Value) -> Va
 
 #[test]
 fn a_hot_reload_keeps_a_running_terminal_command_and_its_output() {
-    let scratch = std::env::temp_dir().join(format!("hr-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr");
     let mut kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -565,8 +564,7 @@ fn a_hot_reload_keeps_a_running_terminal_command_and_its_output() {
 
 #[test]
 fn a_reload_to_a_program_that_cannot_take_the_handover_changes_nothing() {
-    let scratch = std::env::temp_dir().join(format!("hr-refused-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-refused");
     let kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -639,8 +637,7 @@ fn a_reload_with_the_previous_terminal_record_format_keeps_scrollback_and_input(
             .sum()
     }
 
-    let scratch = std::env::temp_dir().join(format!("hr-terminal-format-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-terminal-format");
     let kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -717,9 +714,7 @@ fn a_reload_with_the_previous_terminal_record_format_keeps_scrollback_and_input(
 /// deleted it; the new program must still accept the same token.
 #[test]
 fn a_kernel_whose_token_came_from_a_file_keeps_it_across_a_hot_reload() {
-    let scratch = std::env::temp_dir().join(format!("hr-token-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).unwrap();
+    let scratch = TestTempDir::new("hr-token");
     let token_file = scratch.join("kernel.token");
     let kernel = start_kernel_with(
         &scratch,
@@ -753,9 +748,7 @@ fn a_kernel_whose_token_came_from_a_file_keeps_it_across_a_hot_reload() {
 // O3 (queue row 372): the kernel itself names the running kernel in its pid file.
 #[test]
 fn the_pid_file_names_the_running_kernel_after_start_and_after_a_hot_reload() {
-    let scratch = std::env::temp_dir().join(format!("hr-pid-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).unwrap();
+    let scratch = TestTempDir::new("hr-pid");
     let mut kernel = start_kernel(&scratch);
     let pid_file = scratch
         .join("home/.chariox/state/kernel-pid")
@@ -803,8 +796,7 @@ fn the_pid_file_names_the_running_kernel_after_start_and_after_a_hot_reload() {
 /// output again.
 #[test]
 fn a_client_keeps_its_attachment_across_a_hot_reload() {
-    let scratch = std::env::temp_dir().join(format!("hr-attach-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-attach");
     let kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -860,9 +852,7 @@ fn a_client_keeps_its_attachment_across_a_hot_reload() {
 /// relay, not at its next presence heartbeat (10 s later in the web drill).
 #[test]
 fn a_reloaded_kernel_publishes_that_it_is_back_on_the_relay() {
-    let scratch = std::env::temp_dir().join(format!("hr-presence-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).unwrap();
+    let scratch = TestTempDir::new("hr-presence");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -943,9 +933,7 @@ fn a_reloaded_kernel_publishes_that_it_is_back_on_the_relay() {
 /// an ordinary stop stays unmarked (they back off as for an outage).
 #[test]
 fn a_hot_reload_tells_the_relay_it_is_a_reload() {
-    let scratch = std::env::temp_dir().join(format!("hr-relay-close-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).unwrap();
+    let scratch = TestTempDir::new("hr-relay-close");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1068,9 +1056,7 @@ fn a_hot_reload_tells_the_relay_it_is_a_reload() {
 /// start is still under way. It still tells the relay why it leaves.
 #[test]
 fn a_stop_during_the_relay_registration_still_closes_the_connection() {
-    let scratch = std::env::temp_dir().join(format!("hr-relay-stop-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).unwrap();
+    let scratch = TestTempDir::new("hr-relay-stop");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1144,8 +1130,7 @@ fn a_stop_during_the_relay_registration_still_closes_the_connection() {
 fn a_hot_reload_keeps_the_managed_slice_broker_connection() {
     use std::io::Read;
     use std::os::fd::AsRawFd;
-    let scratch = std::env::temp_dir().join(format!("hr-broker-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-broker");
     let (kernel_end, mut broker) = std::os::unix::net::UnixStream::pair().unwrap();
     let fd = kernel_end.as_raw_fd();
     let kernel = start_kernel_inheriting(
@@ -1187,8 +1172,7 @@ fn a_hot_reload_keeps_the_managed_slice_broker_connection() {
 
 #[test]
 fn work_that_is_not_handed_over_stops_as_for_a_restart() {
-    let scratch = std::env::temp_dir().join(format!("hr-exec-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-exec");
     let kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1384,8 +1368,7 @@ async fn session_in(socket: &mut Socket, scratch: &Path) -> String {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_hot_reload_keeps_a_job_an_exited_terminal_left_running_and_it_stays_controllable() {
-    let scratch = std::env::temp_dir().join(format!("hr-released-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-released");
     let kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1455,8 +1438,7 @@ fn a_hot_reload_keeps_a_job_an_exited_terminal_left_running_and_it_stays_control
 #[cfg(target_os = "linux")]
 #[test]
 fn a_hot_reload_keeps_the_child_a_released_job_forked_just_before_it_ended() {
-    let scratch = std::env::temp_dir().join(format!("hr-forked-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-forked");
     let kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1569,8 +1551,7 @@ fn a_hot_reload_keeps_the_child_a_released_job_forked_just_before_it_ended() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_real_shutdown_still_stops_the_jobs_an_exited_terminal_left_running() {
-    let scratch = std::env::temp_dir().join(format!("hr-shutdown-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-shutdown");
     let mut kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1603,8 +1584,7 @@ fn a_real_shutdown_still_stops_the_jobs_an_exited_terminal_left_running() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_hot_reload_that_cannot_hand_over_stops_the_jobs_like_a_restart() {
-    let scratch = std::env::temp_dir().join(format!("hr-nohandover-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-nohandover");
     let mut kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1644,8 +1624,7 @@ fn a_hot_reload_that_cannot_hand_over_stops_the_jobs_like_a_restart() {
 
 #[test]
 fn a_terminal_takes_input_after_a_hot_reload() {
-    let scratch = std::env::temp_dir().join(format!("hr-input-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-input");
     let kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1717,8 +1696,7 @@ fn a_terminal_takes_input_after_a_hot_reload() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_adopted_terminal_keeps_its_memory_domain() {
-    let scratch = std::env::temp_dir().join(format!("hr-domain-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-domain");
     let kernel = start_kernel(&scratch);
     let joined = scratch.join("cgroup");
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1783,8 +1761,7 @@ fn an_adopted_terminal_keeps_its_memory_domain() {
 
 #[test]
 fn connections_during_a_hot_reload_are_not_refused() {
-    let scratch = std::env::temp_dir().join(format!("hr-listen-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-listen");
     let kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1998,8 +1975,7 @@ async fn run_calls_its_tools(record: &Path, when: &str) {
 }
 
 fn claude_turn_across_a_hot_reload(login: Login) {
-    let scratch = std::env::temp_dir().join(format!("hr-claude-{}-{login:?}", std::process::id(),));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-claude");
     let record = scratch.join("record");
     std::fs::create_dir_all(&record).unwrap();
     let claude = scratch.join("claude");
@@ -2228,8 +2204,7 @@ fn claude_launch_receipts(scratch: &Path) -> std::io::Result<Vec<Value>> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_hot_reload_keeps_a_job_an_ended_claude_process_left_and_it_stays_controllable() {
-    let scratch = std::env::temp_dir().join(format!("hr-agentjob-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-agentjob");
     let record = scratch.join("record");
     std::fs::create_dir_all(&record).unwrap();
     std::fs::write(record.join("detach"), "").unwrap();
@@ -2411,12 +2386,7 @@ fn codex_turn_across_a_hot_reload(
     corruption: Corruption,
 ) {
     let corrupt_codex_part = corruption == Corruption::CodexPart;
-    let scratch = std::env::temp_dir().join(format!(
-        "hr-codex-{}-{finish_in_gap}-{beside_claude}-{}",
-        std::process::id(),
-        corruption as u8
-    ));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-codex");
     let record = scratch.join("record");
     std::fs::create_dir_all(&record).unwrap();
     std::fs::write(scratch.join("fake_codex.py"), FAKE_CODEX).unwrap();
@@ -3080,8 +3050,7 @@ fn logged_after(scratch: &Path, message: &str, after_ms: u64) -> u64 {
 /// hears the real exit code rather than `process_lost`.
 #[test]
 fn a_watched_process_still_wakes_its_agent_after_a_hot_reload() {
-    let scratch = std::env::temp_dir().join(format!("hr-watched-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-watched");
     let record = scratch.join("record");
     std::fs::create_dir_all(&record).unwrap();
     std::fs::write(scratch.join("fake_codex.py"), FAKE_CODEX).unwrap();
@@ -3311,8 +3280,7 @@ async fn vault_is_unlocked(socket: &mut Socket) -> bool {
 /// unlocked through it, and only a real stop locks it.
 #[test]
 fn a_vault_unlocked_until_the_kernel_stops_survives_a_hot_reload_and_a_real_stop_locks_it() {
-    let scratch = std::env::temp_dir().join(format!("hr-vault-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-vault");
     std::fs::create_dir_all(scratch.join("home/.chariox")).unwrap();
     std::fs::write(
         scratch.join("home/.chariox/config.toml"),
@@ -3398,8 +3366,7 @@ fn leave_reload_deadline(scratch: &Path, within: Duration) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_reload_whose_deadline_passes_with_a_busy_turn_is_refused_and_a_second_attempt_works() {
-    let scratch = std::env::temp_dir().join(format!("hr-busy-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = TestTempDir::new("hr-busy");
     let record = scratch.join("record");
     std::fs::create_dir_all(&record).unwrap();
     std::fs::write(record.join("stuck"), "").unwrap();
@@ -3578,4 +3545,41 @@ fn a_reload_whose_deadline_passes_with_a_busy_turn_is_refused_and_a_second_attem
 
 fn kernel_still_running(kernel: &Kernel) -> bool {
     unsafe { libc::kill(kernel.child.id() as i32, 0) == 0 }
+}
+
+/// Row 2519: a hot-reload test whose setup panics after copying the kernel
+/// binary must leave no scratch directory behind.
+#[test]
+fn hot_reload_scratch_is_removed_when_setup_panics() {
+    let probe = TestTempDir::new("hr-panic-probe");
+    let source = probe.join("dummy-kernel");
+    std::fs::write(&source, b"not-an-elf").unwrap();
+    let scratch_path = std::sync::Mutex::new(None::<PathBuf>);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let scratch = TestTempDir::new("hr-codex");
+        *scratch_path.lock().unwrap() = Some(scratch.to_path_buf());
+        std::fs::create_dir_all(scratch.join("bin")).unwrap();
+        let installed = scratch.join("bin/chariox-kernel");
+        install(
+            |staged| {
+                std::fs::copy(&source, staged).unwrap();
+            },
+            &installed,
+        );
+        assert!(
+            installed.exists(),
+            "copied binary should exist before panic"
+        );
+        panic!("simulated setup failure before Kernel construction");
+    }));
+    assert!(result.is_err(), "expected simulated setup panic");
+    let path = scratch_path
+        .into_inner()
+        .unwrap()
+        .expect("scratch path recorded");
+    assert!(
+        !path.exists(),
+        "TestTempDir should remove scratch directory {} after panic",
+        path.display()
+    );
 }
