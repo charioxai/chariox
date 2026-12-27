@@ -1,5 +1,5 @@
 //! Asynchronous folder-sync coordinator and per-folder reconciliation worker.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Notify};
 
 use super::reconcile::{plan_reconcile, SyncAction};
-use super::scan::{apply_local_scan, scan_disk, sha256_file, validate_rel_path};
+use super::scan::{apply_local_scan, scan_disk, sha256_file, validate_rel_path, HashCache};
 use super::state::{
     delete_record, load_records, now_ms, save_record, validate_sync_root, BaselineEntry,
     FolderSyncEntryRecord, FolderSyncRecord,
@@ -66,7 +66,7 @@ pub trait FolderSyncPeerBridge: Send + Sync {
 
 struct SyncSlot {
     record: Mutex<FolderSyncRecord>,
-    cached_hashes: Mutex<HashMap<String, (u64, u64, String)>>,
+    cached_hashes: Mutex<HashCache>,
     notify: Notify,
     stop: watch::Sender<bool>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -120,7 +120,7 @@ impl FolderSyncService {
         let (stop, _) = watch::channel(false);
         let slot = Arc::new(SyncSlot {
             record: Mutex::new(record),
-            cached_hashes: Mutex::new(HashMap::new()),
+            cached_hashes: Mutex::new(HashCache::new()),
             notify: Notify::new(),
             stop,
             task: Mutex::new(None),
@@ -184,7 +184,7 @@ impl FolderSyncService {
         self.check_no_overlap(&canonical, Some(&record.sync_id))?;
 
         record.local_path = canonical_str;
-        let mut cached = HashMap::new();
+        let mut cached = HashCache::new();
         let disk = scan_disk(
             &canonical,
             machine.guard(),
@@ -843,15 +843,12 @@ impl FolderSyncService {
         rel_path: &str,
         remote: &FolderSyncManifestEntry,
     ) {
-        let local_root = PathBuf::from(&slot.record.lock().expect("sync record").local_path);
-        let disk_path = local_root.join(rel_path);
-        let (size, modified_ms) = disk_size_and_mtime(&disk_path, remote.size, remote.modified_ms);
-        if let Some(sha) = remote.sha256.as_ref() {
-            slot.cached_hashes
-                .lock()
-                .expect("cached hashes")
-                .insert(rel_path.to_owned(), (size, modified_ms, sha.clone()));
-        }
+        // The published bytes can be edited before we record the pull. Only
+        // a scan can associate a digest with the local file's timestamps.
+        slot.cached_hashes
+            .lock()
+            .expect("cached hashes")
+            .remove(rel_path);
         let mut rec = slot.record.lock().expect("sync record");
         let prev_local_sha = rec
             .entries
@@ -873,7 +870,7 @@ impl FolderSyncService {
             FolderSyncEntryRecord {
                 rel_path: rel_path.to_owned(),
                 sha256: remote.sha256.clone(),
-                size,
+                size: remote.size,
                 modified_ms: remote.modified_ms,
                 deleted: false,
                 rev_clock: remote.rev_clock,
@@ -941,15 +938,10 @@ impl FolderSyncService {
         conflict_rel_path: &str,
         local: &FolderSyncEntryRecord,
     ) {
-        let local_root = PathBuf::from(&slot.record.lock().expect("sync record").local_path);
-        let disk_path = local_root.join(conflict_rel_path);
-        let (size, modified_ms) = disk_size_and_mtime(&disk_path, local.size, local.modified_ms);
-        if let Some(sha) = local.sha256.as_ref() {
-            slot.cached_hashes.lock().expect("cached hashes").insert(
-                conflict_rel_path.to_owned(),
-                (size, modified_ms, sha.clone()),
-            );
-        }
+        slot.cached_hashes
+            .lock()
+            .expect("cached hashes")
+            .remove(conflict_rel_path);
         let mut rec = slot.record.lock().expect("sync record");
         rec.next_clock = rec.next_clock.saturating_add(1);
         let clock = rec.next_clock;
@@ -958,7 +950,7 @@ impl FolderSyncService {
             FolderSyncEntryRecord {
                 rel_path: conflict_rel_path.to_owned(),
                 sha256: local.sha256.clone(),
-                size,
+                size: local.size,
                 modified_ms: local.modified_ms,
                 deleted: false,
                 rev_clock: clock,
@@ -976,15 +968,10 @@ impl FolderSyncService {
         conflict_rel_path: &str,
         remote: &FolderSyncManifestEntry,
     ) {
-        let local_root = PathBuf::from(&slot.record.lock().expect("sync record").local_path);
-        let disk_path = local_root.join(conflict_rel_path);
-        let (size, modified_ms) = disk_size_and_mtime(&disk_path, remote.size, remote.modified_ms);
-        if let Some(sha) = remote.sha256.as_ref() {
-            slot.cached_hashes.lock().expect("cached hashes").insert(
-                conflict_rel_path.to_owned(),
-                (size, modified_ms, sha.clone()),
-            );
-        }
+        slot.cached_hashes
+            .lock()
+            .expect("cached hashes")
+            .remove(conflict_rel_path);
         let mut rec = slot.record.lock().expect("sync record");
         rec.next_clock = rec.next_clock.saturating_add(1);
         let clock = rec.next_clock;
@@ -993,7 +980,7 @@ impl FolderSyncService {
             FolderSyncEntryRecord {
                 rel_path: conflict_rel_path.to_owned(),
                 sha256: remote.sha256.clone(),
-                size,
+                size: remote.size,
                 modified_ms: remote.modified_ms,
                 deleted: false,
                 rev_clock: clock,
@@ -1135,20 +1122,6 @@ fn join_remote_path(root: &str, rel: &str) -> String {
     } else {
         format!("{trimmed}/{rel}")
     }
-}
-
-fn disk_size_and_mtime(path: &Path, fallback_size: u64, fallback_ms: u64) -> (u64, u64) {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return (fallback_size, fallback_ms);
-    };
-    let size = meta.len();
-    let modified_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(fallback_ms);
-    (size, modified_ms)
 }
 
 fn prune_empty_parents(root: &Path, mut current: Option<&Path>) {
