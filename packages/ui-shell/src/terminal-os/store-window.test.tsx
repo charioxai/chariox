@@ -1997,3 +1997,17 @@ test("Row 1600: catalog and detail read errors stay scoped independently without
   assert.ok(host.querySelector("[data-store-error]"), "returning Back after catalog failure on Gamma must show error instead of hanging Loading Store")
   assert.doesNotMatch(host.textContent ?? "", /Loading Store…/)
 })
+
+test("Row 1600: compact Store keeps above-the-fold cards out of content-visibility:auto so cards do not jump on frame 1", async () => {
+  const { storeStyles } = await import("./programs/store-styles.js")
+  assert.doesNotMatch(
+    storeStyles,
+    /\.store-window\[data-compact="true"\]\s+\.store-card\s*\{[^}]*content-visibility\s*:\s*auto/,
+    "above-the-fold compact store cards must not use content-visibility:auto with a stand-in height that shifts cards after frame 1",
+  )
+  assert.match(
+    storeStyles,
+    /\.store-window\[data-compact="true"\]\s+\.store-card:nth-child\(n\s*\+\s*9\)\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/,
+    "off-screen compact store cards below the initial fold retain content-visibility:auto and contain-intrinsic-size",
+  )
+})
