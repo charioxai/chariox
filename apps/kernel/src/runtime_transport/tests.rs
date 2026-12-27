@@ -2431,10 +2431,13 @@ async fn dispatch_transport_test_request_on_connection(
         priority_rx.close();
     }
     let (close_tx, _close_rx) = mpsc::unbounded_channel();
-    let connection_class = if matches!(&request, LocalDaemonRequest::KernelBrowser(_)) {
-        KernelConnectionClass::Terminal
-    } else {
-        KernelConnectionClass::Unauthenticated
+    // The save replay test needs the owner's terminal to reach capture
+    // preflight. Unauthenticated callers are refused before slice lookup.
+    let connection_class = match &request {
+        LocalDaemonRequest::KernelBrowser(_) | LocalDaemonRequest::SaveSliceState(_) => {
+            KernelConnectionClass::Terminal
+        }
+        _ => KernelConnectionClass::Unauthenticated,
     };
     let payload = serde_json::to_vec(&KernelIncomingFrame::Request {
         request_id: request_id.to_string(),
