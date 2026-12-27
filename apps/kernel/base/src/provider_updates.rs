@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Provider CLI updates (row 989): each kernel finds the installs it launches its provider CLIs
 //! from, checks their official release channels at start, every six hours and when a client
 //! asks, and reports one row per install and one for itself. The person decides: only their
@@ -602,16 +604,47 @@ fn offered_release(install: &Install, record: &InstallRecord) -> Option<String> 
     .then(|| latest.to_string())
 }
 
-/// Dotted numeric releases only: a pre-release or an unreadable version is never newer.
-fn newer(candidate: &str, installed: &str) -> bool {
-    let numeric = |version: &str| {
-        version
-            .split('.')
-            .map(|part| part.parse::<u64>().ok())
-            .collect::<Option<Vec<_>>>()
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum EndingPart {
+    Number(u64),
+    Text(String),
+}
+
+/// Ranks `0.1.0-staging.16` < `0.1.1-staging.1` < `0.1.1`; none for an unreadable version. The
+/// middle part says whether the version has no ending, because such a release ends its series.
+fn rank(version: &str) -> Option<(Vec<u64>, bool, Vec<EndingPart>)> {
+    let (numbers, ending) = match version.split_once('-') {
+        Some((numbers, ending)) => (numbers, Some(ending)),
+        None => (version, None),
     };
-    match (numeric(candidate), numeric(installed)) {
-        (Some(candidate), Some(installed)) => candidate > installed,
+    let numbers = numbers
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let ending_parts = ending
+        .into_iter()
+        .flat_map(|ending| ending.split('.'))
+        .map(|part| {
+            let readable = !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+            readable.then(|| match part.parse() {
+                Ok(number) => EndingPart::Number(number),
+                Err(_) => EndingPart::Text(part.to_string()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((numbers, ending.is_none(), ending_parts))
+}
+
+/// A version with an ending is newer only than another one with an ending (row 2317): who runs a
+/// plain release is never offered a pre-release. An unreadable version is never newer.
+fn newer(candidate: &str, installed: &str) -> bool {
+    match (rank(candidate), rank(installed)) {
+        (Some(candidate), Some(installed)) => {
+            (candidate.1 || !installed.1) && candidate > installed
+        }
         _ => false,
     }
 }
