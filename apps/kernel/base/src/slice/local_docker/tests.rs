@@ -3247,6 +3247,49 @@ fn release_kernel_finds_its_installed_slice_build_context_without_a_source_tree(
         installed_slice_script(Some(&link), &system).expect("bundled context"),
         bundled
     );
+
+    // Row 2416: a BYOM runtime rootfs install (`<release>/usr/local/bin/chariox-kernel`
+    // with `<release>/usr/lib/chariox/slice-build-context` and `release-manifest.json`,
+    // also reached through a `current` symlink) resolves its own rootfs context first.
+    let rootfs = root.join(
+        "machines/byom/releases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    let rootfs_kernel = rootfs.join("usr/local/bin/chariox-kernel");
+    let rootfs_manifest = rootfs.join("usr/lib/chariox/release-manifest.json");
+    let rootfs_current = root.join("machines/byom/current");
+    let rootfs_link = rootfs_current.join("usr/local/bin/chariox-kernel");
+    std::fs::create_dir_all(rootfs_kernel.parent().expect("rootfs bin")).expect("rootfs bin");
+    std::fs::create_dir_all(rootfs_manifest.parent().expect("rootfs lib")).expect("rootfs lib");
+    std::fs::write(&rootfs_kernel, "").expect("rootfs kernel");
+    std::fs::write(&rootfs_manifest, "{}").expect("rootfs manifest");
+    symlink(&rootfs, &rootfs_current).expect("rootfs current symlink");
+    let missing_system = root.join("absent-system-context");
+    let rootfs_context_script = std::fs::canonicalize(&rootfs)
+        .expect("rootfs should canonicalize")
+        .join("usr/lib/chariox/slice-build-context")
+        .join(provisioner);
+    let rootfs_missing_error = installed_slice_script(Some(&rootfs_link), &missing_system)
+        .expect_err("rootfs without context should name its usr/lib path")
+        .to_string();
+    assert!(
+        rootfs_missing_error.contains(&rootfs_context_script.display().to_string()),
+        "{rootfs_missing_error}"
+    );
+    assert!(
+        !rootfs_missing_error.contains("usr/local/share/chariox/slice-build-context"),
+        "{rootfs_missing_error}"
+    );
+    install(&rootfs_context_script);
+    assert_eq!(
+        installed_slice_script(Some(&rootfs_kernel), &missing_system)
+            .expect("rootfs context direct"),
+        rootfs_context_script
+    );
+    assert_eq!(
+        installed_slice_script(Some(&rootfs_link), &missing_system)
+            .expect("rootfs context via current symlink"),
+        rootfs_context_script
+    );
     std::fs::remove_dir_all(root).expect("fixture root should remove");
 }
 
