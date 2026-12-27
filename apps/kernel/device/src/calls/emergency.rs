@@ -45,6 +45,48 @@ fn listed_match(candidate: &str, sim_numbers: &[String]) -> Option<String> {
     })
 }
 
+/// Returns the single ITU-T E.164 country calling code length (1, 2, or 3 digits) for `body`
+/// (digits after `+` or `00`). Splitting at exactly one length prevents a 2-digit country code
+/// such as `+49` from being split as `+4` + `911` or `+495` + `110`.
+fn itu_country_calling_code_len(body: &str) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let first = *bytes.first()?;
+    if !matches!(first, b'1'..=b'9') {
+        return None;
+    }
+    if matches!(first, b'1' | b'7') {
+        return Some(1);
+    }
+    let second = *bytes.get(1)?;
+    if !second.is_ascii_digit() {
+        return None;
+    }
+    let cc2 = (first - b'0') * 10 + (second - b'0');
+    let is_two_digit = matches!(
+        cc2,
+        20 | 27
+            | 30..=34
+            | 36
+            | 39
+            | 40
+            | 41
+            | 43..=49
+            | 51..=58
+            | 60..=66
+            | 81
+            | 82
+            | 84
+            | 86
+            | 90..=95
+            | 98
+    );
+    if is_two_digit {
+        return Some(2);
+    }
+    let third = *bytes.get(2)?;
+    third.is_ascii_digit().then_some(3)
+}
+
 /// If `number` (normalized or raw, including spaces/dashes or an international country prefix
 /// like `+358112` or `00358112`) is an emergency number (built in or listed by the SIM),
 /// returns the short listed form the modem accepts without network registration
@@ -55,31 +97,15 @@ pub fn emergency_dial_number(number: &str, sim_numbers: &[String]) -> Option<Str
     if let Some(listed) = listed_match(plain, sim_numbers) {
         return Some(listed);
     }
-    let intl = normalized
+    let body = normalized
         .strip_prefix('+')
-        .or_else(|| normalized.strip_prefix("00"));
-    if let Some(body) = intl {
-        // An explicit international prefix (+ or 00) followed by a 1-3 digit country calling code
-        // (never starting with 0) and an exact emergency number, e.g. +358112, +1911, 0049112.
-        if body
-            .as_bytes()
-            .first()
-            .is_some_and(|b| matches!(b, b'1'..=b'9'))
-        {
-            for cc_len in 1..=3 {
-                let Some(rest) = body.get(cc_len..) else {
-                    continue;
-                };
-                if rest.is_empty() || !body[..cc_len].bytes().all(|b| b.is_ascii_digit()) {
-                    continue;
-                }
-                if let Some(listed) = listed_match(rest, sim_numbers) {
-                    return Some(listed);
-                }
-            }
-        }
+        .or_else(|| normalized.strip_prefix("00"))?;
+    let cc_len = itu_country_calling_code_len(body)?;
+    let rest = body.get(cc_len..)?;
+    if rest.is_empty() {
+        return None;
     }
-    None
+    listed_match(rest, sim_numbers)
 }
 
 /// Whether `number` (normalized or raw, including spaces/dashes or an international country prefix
@@ -178,5 +204,27 @@ mod tests {
         assert_eq!(emergency_dial_number("+358405550101", &[]), None);
         assert_eq!(emergency_dial_number("1121", &[]), None);
         assert_eq!(emergency_dial_number("5550100", &sim), None);
+        // ITU-T E.164 single-split regressions: short international numbers and foreign numbers
+        // whose digits happen to contain 112/110/911/999 must never be misclassified or rewritten.
+        for ordinary in [
+            "+49 11",
+            "+49 5110",
+            "+49 5112",
+            "0049 5110",
+            "+44 7999",
+            "+1 23 911",
+            "+31 12",
+            "+39 99",
+            "+41 10",
+            "+49 112 34567",
+            "+358 112 9999",
+            "+1 911 555 0100",
+        ] {
+            assert_eq!(
+                emergency_dial_number(ordinary, &sim),
+                None,
+                "ordinary `{ordinary}` must never be classified as emergency"
+            );
+        }
     }
 }

@@ -639,7 +639,23 @@ esac
         .filter(|line| *line == "sim_read")
         .count();
     assert_eq!(sim_reads_after_watch, 1, "watch_modem reads SIM once");
-    for ordinary in ["+491701234567", "+491701234112", "1121", "5550100"] {
+    for ordinary in [
+        "+491701234567",
+        "+491701234112",
+        "1121",
+        "5550100",
+        "+49 11",
+        "+49 5110",
+        "+49 5112",
+        "+44 7999",
+        "+1 23 911",
+        "+31 12",
+        "+39 99",
+        "+41 10",
+        "+49 112 34567",
+        "+358 112 9999",
+        "+1 911 555 0100",
+    ] {
         let err = service.place(ordinary, person("phone")).await.unwrap_err();
         assert!(
             err.to_string()
@@ -721,24 +737,37 @@ esac
         service2.watch_modem().await,
         CallModemState::Watching { .. }
     ));
-    let ord1 = service2
-        .place("+49 170 1234567", person("phone"))
-        .await
-        .unwrap();
-    assert_eq!(ord1.number.as_deref(), Some("+491701234567"));
-    let ord2 = service2.place("5550100", person("phone")).await.unwrap();
-    assert_eq!(ord2.number.as_deref(), Some("5550100"));
+    let ordinary_cases = [
+        ("+49 170 1234567", "+491701234567"),
+        ("5550100", "5550100"),
+        ("+49 11", "+4911"),
+        ("+49 5110", "+495110"),
+        ("+49 5112", "+495112"),
+        ("+44 7999", "+447999"),
+        ("+1 23 911", "+123911"),
+        ("+31 12", "+3112"),
+        ("+39 99", "+3999"),
+        ("+41 10", "+4110"),
+    ];
+    for (raw, expected) in ordinary_cases {
+        let placed = service2.place(raw, person("phone")).await.unwrap();
+        assert_eq!(placed.number.as_deref(), Some(expected));
+    }
     let final_log = std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
     let registered_dials: Vec<&str> = final_log
         .lines()
         .filter(|line| line.starts_with("dial:state=registered "))
         .collect();
+    let expected_registered: Vec<String> = ordinary_cases
+        .iter()
+        .map(|(_, expected)| format!("dial:state=registered number={expected}"))
+        .collect();
     assert_eq!(
         registered_dials,
-        vec![
-            "dial:state=registered number=+491701234567",
-            "dial:state=registered number=5550100",
-        ],
+        expected_registered
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         "ordinary numbers must reach the modem unchanged"
     );
 }
