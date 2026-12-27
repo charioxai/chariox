@@ -95,7 +95,6 @@ pub async fn granted_targets(
 
 #[derive(Clone)]
 pub struct VisibleDirectory {
-    pub revoked: std::collections::BTreeSet<String>,
     pub online: std::collections::BTreeSet<String>,
     /// Every kernel the account links, online or not; the last answer when Cloud does not
     /// answer now. It grants and filters; only `fresh_membership` is evidence of removal.
@@ -114,7 +113,7 @@ pub struct DirectoryMembership {
     pub linked_machines: Option<std::collections::BTreeSet<String>>,
 }
 
-/// Only an inventory pass can count a Cloud answer toward unlink confirmation.
+/// Each fresh read can be counted once by the inventory, even if a different caller fetched it.
 pub async fn visible_directory(
     profile: &crate::config::PersistedCloudRelayProfile,
 ) -> Result<Option<VisibleDirectory>, DaemonError> {
@@ -129,17 +128,16 @@ pub async fn routing_directory(
 
 /// The peer sweep already gates these reads once per minute. A routing snapshot
 /// from before this sweep must not hide an unlink for another whole sweep.
-pub async fn revoked_kernels(
+pub async fn peer_follow_membership(
     profile: &crate::config::PersistedCloudRelayProfile,
-) -> Result<std::collections::BTreeSet<String>, DaemonError> {
-    Ok(read_directory(profile, DirectoryUse::Revocations)
+) -> Result<Option<DirectoryMembership>, DaemonError> {
+    Ok(read_directory(profile, DirectoryUse::PeerFollow)
         .await?
-        .map(|d| d.revoked)
-        .unwrap_or_default())
+        .and_then(|directory| directory.fresh_membership))
 }
 
 enum DirectoryUse {
-    Revocations,
+    PeerFollow,
     Inventory,
     Routing,
 }
@@ -154,7 +152,7 @@ async fn read_directory(
     let shared = cache::shared(profile);
     let mut cache = shared.lock().await;
     if let Some((until, directory)) = &cache.directory {
-        if !matches!(usage, DirectoryUse::Revocations) && *until > tokio::time::Instant::now() {
+        if !matches!(usage, DirectoryUse::PeerFollow) && *until > tokio::time::Instant::now() {
             let mut answer = directory.clone();
             if matches!(usage, DirectoryUse::Inventory) {
                 answer.fresh_membership = cache.pending_membership.take();
@@ -168,7 +166,7 @@ async fn read_directory(
             Ok(directory) => directory,
             Err(error) => {
                 let error = cache.failure(error);
-                if matches!(usage, DirectoryUse::Revocations)
+                if matches!(usage, DirectoryUse::PeerFollow)
                     || matches!(error, DaemonError::CloudDiscoveryLimited { .. })
                 {
                     return Err(error);
@@ -198,13 +196,6 @@ async fn read_directory(
         online: cloud_directory_discovery_targets(&directory)?,
         linked: linked.clone(),
         names: cloud_directory_names(&directory),
-        revoked: directory["targets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|target| target["status"] == "REVOKED")
-            .filter_map(|target| target["daemonId"].as_str().map(str::to_owned))
-            .collect(),
         fresh_membership: None,
     };
     // Cloud gives the directory no expiry. Resample after one presence heartbeat.
@@ -215,9 +206,11 @@ async fn read_directory(
         linked,
         linked_machines: cloud_directory_linked_machines(&directory),
     });
-    if matches!(usage, DirectoryUse::Inventory) {
-        visible.fresh_membership = cache.pending_membership.take();
-    }
+    visible.fresh_membership = match usage {
+        DirectoryUse::Inventory => cache.pending_membership.take(),
+        DirectoryUse::PeerFollow => cache.pending_membership.clone(),
+        DirectoryUse::Routing => None,
+    };
     Ok(Some(visible))
 }
 
@@ -230,7 +223,7 @@ pub fn cloud_directory_key(profile: &crate::config::PersistedCloudRelayProfile) 
     )
 }
 
-/// Canonical display names (`daemonId` -> trimmed `name`) Cloud assigns to non-revoked kernels.
+/// Canonical display names (`daemonId` -> trimmed `name`) Cloud assigns to linked kernels.
 fn cloud_directory_names(
     directory: &serde_json::Value,
 ) -> std::collections::BTreeMap<String, String> {
@@ -239,9 +232,6 @@ fn cloud_directory_names(
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|target| {
-            target.get("status").and_then(serde_json::Value::as_str) != Some("REVOKED")
-        })
         .filter_map(|target| {
             let daemon_id = target.get("daemonId").and_then(serde_json::Value::as_str)?;
             let name = target
@@ -254,8 +244,7 @@ fn cloud_directory_names(
         .collect()
 }
 
-/// Every kernel the account still links, whatever its status: an offline kernel stays; only a
-/// kernel that was removed (absent) or revoked is gone for good.
+/// Cloud omits removed kernels and keeps offline kernels in the list.
 fn cloud_directory_linked_targets(
     directory: &serde_json::Value,
 ) -> std::collections::BTreeSet<String> {
@@ -264,9 +253,6 @@ fn cloud_directory_linked_targets(
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|target| {
-            target.get("status").and_then(serde_json::Value::as_str) != Some("REVOKED")
-        })
         .filter_map(|target| {
             target
                 .get("daemonId")
@@ -285,9 +271,6 @@ fn cloud_directory_linked_machines(
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|target| {
-            target.get("status").and_then(serde_json::Value::as_str) != Some("REVOKED")
-        })
         .map(|target| {
             target
                 .get("daemonId")?
@@ -346,12 +329,11 @@ mod tests {
     }
 
     #[test]
-    fn the_directory_links_the_machines_of_every_kernel_not_revoked() {
+    fn the_directory_links_the_machines_of_every_listed_kernel() {
         let linked = cloud_directory_linked_machines(&serde_json::json!({
             "targets": [
                 {"daemonId": "a", "machineId": "m-a", "status": "ONLINE"},
                 {"daemonId": "b", "machineId": "m-b", "status": "OFFLINE"},
-                {"daemonId": "c", "machineId": "m-c", "status": "REVOKED"}
             ]
         }));
         assert_eq!(linked, Some(["m-a".to_string(), "m-b".to_string()].into()));
@@ -370,7 +352,6 @@ mod tests {
             "targets": [
                 {"daemonId": "owner", "status": "ONLINE"},
                 {"daemonId": "sibling", "status": "OFFLINE"},
-                {"daemonId": "unlinked", "status": "REVOKED"},
                 {"daemonId": "sibling", "status": "STALE"},
                 {"status": "ONLINE"}
             ]
@@ -380,13 +361,12 @@ mod tests {
     }
 
     #[test]
-    fn cloud_directory_keeps_offline_kernels_linked_and_drops_revoked_ones() {
+    fn cloud_directory_keeps_offline_kernels_linked_when_others_are_removed() {
         let linked = cloud_directory_linked_targets(&serde_json::json!({
             "targets": [
                 {"daemonId": "owner", "status": "ONLINE"},
                 {"daemonId": "asleep", "status": "OFFLINE"},
                 {"daemonId": "stale", "status": "STALE"},
-                {"daemonId": "unlinked", "status": "REVOKED"},
                 {"status": "ONLINE"}
             ]
         }));
@@ -450,7 +430,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0_u8; 2048];
             let _ = stream.read(&mut request).unwrap();
-            let body = r#"{"targets":[{"daemonId":"k-online","status":"ONLINE"},{"daemonId":"k-offline","status":"OFFLINE"},{"daemonId":"k-revoked","status":"REVOKED"}]}"#;
+            let body = r#"{"targets":[{"daemonId":"k-online","status":"ONLINE"},{"daemonId":"k-offline","status":"OFFLINE"}]}"#;
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -507,13 +487,12 @@ mod tests {
     }
 
     #[test]
-    fn cloud_directory_names_extracts_trimmed_non_empty_names_for_non_revoked_targets() {
+    fn cloud_directory_names_extracts_trimmed_non_empty_names_for_linked_targets() {
         let names = cloud_directory_names(&serde_json::json!({
             "targets": [
                 {"daemonId": "k-aee8", "name": " ns3042610-7 (AEE8) ", "status": "ONLINE"},
                 {"daemonId": "k-offline", "name": "ns3042610-2", "status": "OFFLINE"},
                 {"daemonId": "k-stale", "name": "ns3042610-5", "status": "STALE"},
-                {"daemonId": "k-revoked", "name": "ns3042610-1", "status": "REVOKED"},
                 {"daemonId": "k-blank", "name": "   ", "status": "ONLINE"},
                 {"daemonId": "k-unnamed", "status": "ONLINE"},
                 {"name": "orphan", "status": "ONLINE"}

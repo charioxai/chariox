@@ -271,9 +271,6 @@ pub mod visible_region_capture;
 pub mod web_bot_auth_runtime;
 pub use runtime_tool_call_activity::RuntimeToolCallActivity;
 
-/// When Cloud's kernel directory was read, and the kernels it listed as unlinked.
-pub type UnlinkedKernels = (u64, BTreeSet<String>);
-
 #[cfg(any(test, feature = "test-support"))]
 pub struct InboxDeliveryTracker {
     pub in_flight: std::sync::atomic::AtomicUsize,
@@ -395,8 +392,7 @@ pub struct KernelRuntimeState {
     pub created_peer_release: Arc<tokio::sync::Mutex<()>>,
     /// The mark of the phone sign-in notices this machine read last.
     pub phone_sign_in_notices_read: crate::runtime::person_inbox::phone_sign_in::NoticesRead,
-    /// When Cloud's kernel directory was last read, and the kernels it listed as unlinked.
-    pub unlinked_kernels: Arc<std::sync::Mutex<Option<UnlinkedKernels>>>,
+    pub peer_directory: Arc<std::sync::Mutex<peer_agent_follow::PeerDirectory>>,
     pub lifecycle_sweeps: lifecycle_sweep_flight::SweepFlight,
     pub slice_auth_inspections: slice_auth_inspection::SliceAuthInspections,
     /// Parents holding a finished child's wake for the siblings still working.
@@ -1556,7 +1552,7 @@ impl KernelRuntimeState {
             peer_file_watches: Default::default(),
             created_peer_release: Default::default(),
             phone_sign_in_notices_read: Default::default(),
-            unlinked_kernels: Default::default(),
+            peer_directory: Default::default(),
             lifecycle_sweeps: Default::default(),
             slice_auth_inspections: Default::default(),
             sibling_windows: Default::default(),
