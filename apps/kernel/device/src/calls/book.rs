@@ -63,6 +63,8 @@ pub struct TrackedCall {
     /// The call rings on until the call agent has finished its turn for the call before. Any action on this call ends
     /// the wait: whoever acts first has it.
     pub agent_waits: bool,
+    /// Why no voice could speak when the agent tried to answer this ringing call (row 2224).
+    pub no_voice_reason: Option<String>,
 }
 
 /// What a `Place` request led to.
@@ -417,6 +419,50 @@ impl CallService {
         Some(tracked.snapshot.clone())
     }
 
+    /// No voice could speak when the agent tried to answer this ringing call (row 2224): the call
+    /// stays ringing and remembers the reason for this ringing card until a voice becomes ready.
+    pub fn mark_call_no_voice(&self, call_id: &str, reason: &str) -> Option<CallSnapshot> {
+        let mut state = self.lock();
+        let tracked = state
+            .calls
+            .get_mut(call_id)
+            .filter(|tracked| tracked.snapshot.state == CallState::RingingIn && !tracked.acting)?;
+        tracked.snapshot.agent_unavailable = Some(reason.to_string());
+        tracked.no_voice_reason = Some(reason.to_string());
+        Some(tracked.snapshot.clone())
+    }
+
+    /// Remembered per-call no-voice reason while this call still rings and the local voice is not ready.
+    pub fn call_no_voice_reason(&self, call_id: &str) -> Option<String> {
+        if self.local_voice_ready() {
+            return None;
+        }
+        self.lock().calls.get(call_id).and_then(|tracked| {
+            (tracked.snapshot.state == CallState::RingingIn)
+                .then(|| tracked.no_voice_reason.clone())
+                .flatten()
+        })
+    }
+
+    /// Clears remembered per-call no-voice refusals on ringing calls after voice or Vault state
+    /// changes (row 2224) so a still-ringing call can re-check readiness immediately.
+    pub fn clear_call_no_voice_reasons(&self) {
+        let changed = {
+            let mut state = self.lock();
+            let mut changed = false;
+            for tracked in state.calls.values_mut() {
+                if tracked.no_voice_reason.take().is_some() {
+                    tracked.snapshot.agent_unavailable = None;
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.changes.record_change();
+        }
+    }
+
     /// The ringing call now waits for the call agent; none when it does not ring or somebody acts on it already.
     pub fn begin_agent_wait(&self, call_id: &str) -> Option<CallSnapshot> {
         let mut state = self.lock();
@@ -659,6 +705,7 @@ impl CallService {
                         screen_drawn: false,
                         answer: AnswerStep::None,
                         agent_waits: false,
+                        no_voice_reason: None,
                     },
                 );
             }
@@ -699,6 +746,7 @@ impl CallService {
                                 screen_drawn: false,
                                 answer: AnswerStep::None,
                                 agent_waits: false,
+                                no_voice_reason: None,
                             },
                         );
                     }
@@ -734,6 +782,7 @@ impl CallService {
                                 screen_drawn: false,
                                 answer: AnswerStep::None,
                                 agent_waits: false,
+                                no_voice_reason: None,
                             },
                         );
                     }
@@ -906,6 +955,7 @@ impl CallService {
                 screen_drawn: false,
                 answer: AnswerStep::None,
                 agent_waits: false,
+                no_voice_reason: None,
             },
         );
         snapshot
@@ -1748,6 +1798,7 @@ impl CallService {
                 screen_drawn: false,
                 answer: AnswerStep::None,
                 agent_waits: false,
+                no_voice_reason: None,
             },
         );
         (snapshot, false)

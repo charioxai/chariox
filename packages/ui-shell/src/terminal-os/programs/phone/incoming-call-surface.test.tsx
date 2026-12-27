@@ -322,6 +322,69 @@ for (const [where, compact, surfaceName] of [["on the phone", true, "fullscreen"
   })
 }
 
+test("row 2224: pressing Let agent answer when kernel re-opens card with agent_unavailable reveals reason immediately", async t => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  const phoneId = id("phone-2224")
+  const kernel = { id: phoneId, name: "Phone", shared: false, connectivity: { state: "connected", protocol: 1066 }, availability: { listed: true } } as unknown as OutlineKernel
+  const reason = "Live voice was unavailable: Your OpenAI account has no API credit. The phone's own voice is not downloaded."
+  const answered: string[] = []
+  const makeEntry = (unavailable: boolean) => ({
+    key: `${phoneId}:call-ring-2224`,
+    kernel,
+    answerable: true,
+    reconnecting: false,
+    card: {
+      kind: "needs_you" as const,
+      roomId: "kernel-access",
+      interaction: {
+        id: "call-ring-2224",
+        cardType: "incoming_call",
+        title: "+1 202 555 2224",
+        message: "Incoming call",
+        createdAtMs: 1_000,
+        choices: unavailable
+          ? [{ id: "answer", label: "Answer", style: "primary" as const, requiresPasskey: false, unlock: null }, { id: "decline", label: "Decline", style: "danger" as const, requiresPasskey: false, unlock: null }]
+          : [{ id: "agent_answers", label: "Let agent answer", style: null, requiresPasskey: false, unlock: null }, { id: "answer", label: "Answer", style: "primary" as const, requiresPasskey: false, unlock: null }, { id: "decline", label: "Decline", style: "danger" as const, requiresPasskey: false, unlock: null }],
+        customChoice: null,
+        call: {
+          number: "+12025552224",
+          contactName: null,
+          machineId: "oneplus",
+          machineName: "Phone",
+          ...(unavailable ? { agentUnavailable: { reason, remedy: "call_agent" as const } } : {}),
+        },
+      },
+    },
+  })
+  const renderWith = (entries: ReturnType<typeof makeEntry>[]) => act(async () => {
+    root.render(
+      <IncomingCallSurface
+        entries={entries as never}
+        device="phone"
+        compact
+        localKernelId={phoneId}
+        pendingKeys={new Set()}
+        onAnswer={(_entry, choiceId) => { answered.push(choiceId) }}
+      />,
+    )
+  })
+  await renderWith([makeEntry(false)])
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>("[data-incoming-call-fullscreen='call-ring-2224'] [data-choice-id='agent_answers']")!.click()
+  })
+  assert.deepEqual(answered, ["agent_answers"])
+  // Card closes briefly (unmounting IncomingCallSurface just like index.tsx) while the kernel
+  // probes live voice, then re-opens with agent_unavailable.
+  await act(async () => { root.render(null) })
+  await renderWith([makeEntry(true)])
+  const why = host.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-2224'] [data-call-agent-why]")
+  assert.ok(why, "reason must appear immediately after kernel re-opens card with agent_unavailable")
+  assert.equal(why.textContent, reason)
+})
+
 test("row 2241: locked ringing screen stays quiet until pressed, shows short reason itself, and works if Wi-Fi returns", async t => {
   const host = document.createElement("div")
   document.body.appendChild(host)

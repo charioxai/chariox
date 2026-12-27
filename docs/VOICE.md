@@ -415,10 +415,14 @@ microphone and speaker.
   or "Standard" (`off`). Each says when Live cannot talk because the key is missing or the Vault is locked, and the
   call row also says, after a call whose live voice failed, what the machine said about it: whether an account has
   credit is only known from a call. A call that runs keeps its voice.
-  - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` before the call
-    is answered or placed, for the owner of the call agent's Room): `auto` (default) uses the chosen live provider,
-    or with none chosen the first one whose key is saved; without that key, or with the Vault locked, the call talks
-    through the cascade and the audit's `voice_fallback` says why. `off` always uses the cascade.
+  - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` and
+    `CallService::check_call_voice_ready` before the call is answered, handed over, or placed, for the owner of the
+    call agent's Room): `auto` (default) uses the chosen live provider, or with none chosen the first one whose key is
+    saved; without that key, or with the Vault locked, the call talks through the cascade when the phone's own local
+    voice (Piper runtime + model) is downloaded, and the audit's `voice_fallback` says why. `off` uses the cascade.
+    When the phone's own local voice is not downloaded and live voice cannot be used (row 2224), the call agent is not
+    offered on the ringing card and the card explains why; no call is accepted, dialed, or handed over without a voice
+    that can speak.
   - **On the call** (`calls/live_voice.rs`): the voice gets the disclosure as its first words, the person's
     instruction and the call rules; the caller's number is not sent. Caller audio streams to the service; its
     replies are paced onto the line in 20 ms frames, and caller speech flushes them at once (barge-in). The call
@@ -439,13 +443,14 @@ microphone and speaker.
     nothing about the call. At the hand-over the phone plays it at once and the call's voice connects behind it; what
     the caller says meanwhile (10 s at most) goes to that voice first. Without a kept sound the call waits for the
     voice's own opening line as before. The phone's own voice keeps its first sentences in memory the same way.
-  - **Fallback**: a live voice that cannot connect at answer time starts the cascade (`audit.voice_fallback` says
-    why); when a live voice drops mid-call for a transient network or transport error, the kernel keeps the call
-    open and retries with staggered concurrent reconnects (playing one local hold phrase after 2 s of mid-answer
-    silence while waiting). Only an unrecoverable live-voice failure hands the same streams to the cascade, which
-    says a short apology and notifies the agent with `voice_changed`. In the cascade, transient fallback voice
-    outages keep the call open and queued sentences in order until voice recovers; only an unrecoverable voice
-    error (no voice can come back) ends the call with a clear reason.
+  - **Fallback** (row 2224). If live voice cannot start, the kernel uses the phone's downloaded voice
+    and records why in `audit.voice_fallback`. Without a downloaded voice, it returns `call_no_voice_ready`
+    before answering, dialing or taking the microphone away from the person.
+    During a call, transient outages keep the call open. The kernel staggers reconnect attempts and plays
+    one local hold phrase after 2 seconds of mid-answer silence when available. If live voice cannot recover,
+    the downloaded voice takes over the same streams, says a short apology and notifies the agent with
+    `voice_changed`. During a temporary outage of that voice, queued sentences keep their order until it
+    recovers. If no voice can recover, the kernel ends the call and tells the person why.
   - **What the person is told** (row 1965, `runtime/state/call_voice_notice.rs`): one inbox notice per call when the
     live voice could not start, stopped during the call or was not used (Vault locked, key missing), with the true
     reason. A person who chose no live voice and never had one on a call is not told about a missing key or a locked

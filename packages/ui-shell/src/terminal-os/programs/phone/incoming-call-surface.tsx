@@ -91,6 +91,19 @@ const callChoices = (interaction: RoomInteraction): readonly RoomInteractionChoi
     ? [...interaction.choices, { id: "agent_answers", label: runtimeCardCopy.incoming_call.agent_answers, style: null, requiresPasskey: false, unlock: null }]
     : interaction.choices
 
+// Survives IncomingCallSurface unmounting in index.tsx during the brief gap while the kernel
+// closes the ringing card to probe live voice and re-opens it with agentUnavailable (row 2224).
+const recentTriedAgentKeys: string[] = []
+const MAX_RECENT_TRIED_AGENT_KEYS = 8
+function rememberTriedAgentKey(key: string): void {
+  const existing = recentTriedAgentKeys.indexOf(key)
+  if (existing >= 0) recentTriedAgentKeys.splice(existing, 1)
+  recentTriedAgentKeys.push(key)
+  if (recentTriedAgentKeys.length > MAX_RECENT_TRIED_AGENT_KEYS) {
+    recentTriedAgentKeys.splice(0, recentTriedAgentKeys.length - MAX_RECENT_TRIED_AGENT_KEYS)
+  }
+}
+
 /** Extract the call id from an `incoming_call` interaction id (`call-ring-<call_id>`), when present. */
 export function callIdFromIncomingInteraction(interactionId: string): string | null {
   const match = /^call-ring-(.+)$/.exec(interactionId.trim())
@@ -863,6 +876,11 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
       })
     }
   }, [navigator?.kernels, navigator?.requestKernel, remoteCallKeySummary, bannerRemoteCalls])
+  const [triedAgentKeys, setTriedAgentKeys] = useState<ReadonlySet<string>>(() => new Set(recentTriedAgentKeys))
+  const markTriedAgentKey = (key: string) => {
+    rememberTriedAgentKey(key)
+    setTriedAgentKeys(new Set(recentTriedAgentKeys))
+  }
   const incomingKeys = entries.map(entry => entry.key).join("\n")
   const unavailableIncomingKeys = entries
     .filter(entry => entry.card.kind === "needs_you" && Boolean(entry.card.interaction.call?.agentUnavailable))
@@ -871,9 +889,10 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   const revealWhy = useCallback((key: string) => {
     setRevealedWhyKeys(current => current.has(key) ? current : new Set(current).add(key))
   }, [])
-  const isWhyRevealed = (key: string) => revealedWhyKeys.has(key) || Boolean(requestedAgentKeys?.has(key))
+  const isWhyRevealed = (key: string) => revealedWhyKeys.has(key) || triedAgentKeys.has(key) || Boolean(requestedAgentKeys?.has(key))
   useEffect(() => {
-    if (minimizedIncomingKey && !incomingKeys.split("\n").includes(minimizedIncomingKey)) setMinimizedIncomingKey(null)
+    const activeIncoming = new Set(incomingKeys.split("\n").filter(Boolean))
+    if (minimizedIncomingKey && !activeIncoming.has(minimizedIncomingKey)) setMinimizedIncomingKey(null)
   }, [minimizedIncomingKey, incomingKeys])
   useEffect(() => {
     const activeKeys = new Set(incomingKeys.split("\n").filter(Boolean))
@@ -1122,8 +1141,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       disabled={pending}
                       onClick={() => {
                         if (choice.id === "agent_answers") {
-                          revealWhy(activeFullIncoming.key)
-                          if (why) return
+                          markTriedAgentKey(activeFullIncoming.key)
+                        if (why) return
                         }
                         onAnswer(activeFullIncoming, choice.id, true)
                       }}
@@ -1145,6 +1164,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   onOpenDictationSettings={onOpenDictationSettings}
                   onSubmit={text => {
                     revealWhy(activeFullIncoming.key)
+                    markTriedAgentKey(activeFullIncoming.key)
                     return onGuideIncoming
                       ? onGuideIncoming(activeFullIncoming, text, true)
                       : onAnswer(activeFullIncoming, "agent_answers", true)
@@ -1306,8 +1326,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                     onRead: () => {},
                     onSend: choice => {
                       if (choice.id === "agent_answers") {
-                        revealWhy(entry.key)
-                        if (why) return
+                        markTriedAgentKey(entry.key)
+                      if (why) return
                       }
                       onAnswer(entry, choice.id, onThisDevice(entry.kernel))
                     },
@@ -1344,6 +1364,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                             onOpenDictationSettings={onOpenDictationSettings}
                             onSubmit={text => {
                               revealWhy(entry.key)
+                              markTriedAgentKey(entry.key)
                               return onGuideIncoming
                                 ? onGuideIncoming(entry, text, false)
                                 : onAnswer(entry, "agent_answers", false)
