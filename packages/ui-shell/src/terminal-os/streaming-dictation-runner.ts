@@ -283,6 +283,8 @@ export function createStreamingDictationCapture(params: {
     if (!live || stopRequested) return
     sawAudioPiece = true
     clearFirstPieceTimer()
+    // PCM may be the first piece after begin resolves, without a separate recorder event.
+    if (batchRecording || liveRecording) settleCaptureReady()
     markListening()
   }
 
@@ -327,7 +329,6 @@ export function createStreamingDictationCapture(params: {
         let captureError: unknown = null
         if (liveRecording) {
           noteAudioPiece()
-          settleCaptureReady()
         } else {
           const startBatch = isCompactPhoneViewport() && !handoff
           const isRetryableStartFailure = (error: unknown): boolean => {
@@ -340,7 +341,6 @@ export function createStreamingDictationCapture(params: {
               return
             }
             const token = ++attemptToken
-            let attemptResolved = false
             clearFirstPieceTimer()
             const armFirstPieceTimer = () => {
               clearFirstPieceTimer()
@@ -382,7 +382,6 @@ export function createStreamingDictationCapture(params: {
               onAudioPiece: () => {
                 if (!live || stopRequested || token !== attemptToken) return
                 noteAudioPiece()
-                if (attemptResolved) settleCaptureReady()
               },
               onStreamEnded: () => {
                 if (!live || stopRequested || token !== attemptToken) return
@@ -406,7 +405,6 @@ export function createStreamingDictationCapture(params: {
                   }
                   usedBatchRecording = true
                   batchRecording = begun
-                  attemptResolved = true
                   if (sawAudioPiece) settleCaptureReady()
                 })
               : recorder.beginLive!(
@@ -419,7 +417,6 @@ export function createStreamingDictationCapture(params: {
                     return
                   }
                   liveRecording = begun
-                  attemptResolved = true
                   if (sawAudioPiece) settleCaptureReady()
                 })
             void attemptPromise.catch(error => {
