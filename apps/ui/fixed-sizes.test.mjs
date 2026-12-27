@@ -9,6 +9,8 @@ import { build } from "esbuild"
 import { chromium } from "playwright-core"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 import { filesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
+import { phoneServiceStyles } from "@chariox/ui-shell/terminal-os/phone-service-styles"
+import { phoneWorkSheetStyles } from "@chariox/ui-shell/terminal-os/phone-work-sheet-styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 
@@ -55,4 +57,55 @@ test("Files keeps the path's row while the folder is still being asked for", { t
   const [before, after] = await opened.heights(waiting + known, ".files-path")
   assert.ok(before > 20)
   assert.equal(before, after)
+})
+
+test("phone sheet CTAs, form inputs, search fields, and placeholder buttons meet 44px touch targets at 390px", { timeout: 60_000 }, async t => {
+  const opened = await openPage(t)
+  if (!opened) return
+  await opened.page.setViewportSize({ width: 390, height: 844 })
+  await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}${phoneServiceStyles}${phoneWorkSheetStyles}</style>
+    <div class="terminal-os"><div class="shell">
+      <div class="shell-overlay" data-has-phone-sheet="true">
+        <div class="new-room-popup" data-phone-sheet="true">
+          <p class="new-room-status"><span>No provider is signed in on this machine</span><button type="button" class="new-room-retry">Accounts</button></p>
+          <button type="submit" class="create-room-button"><span>Create Room</span></button>
+        </div>
+      </div>
+      <div class="shell-overlay" data-has-phone-sheet="true">
+        <div class="app-popup" data-phone-sheet="true">
+          <input class="ui-input" type="password" aria-label="Vault passphrase">
+          <select class="ui-select" aria-label="Duration"><option>1 hour</option></select>
+        </div>
+      </div>
+      <div class="shell-overlay apps-launcher" data-has-phone-sheet="true">
+        <div class="shortcut-sheet apps-launcher-sheet" data-phone-sheet="true">
+          <label class="command-search"><input type="search" aria-label="Search apps" placeholder="Search apps"></label>
+        </div>
+      </div>
+      <div class="placeholder-view vault-placeholder">
+        <button type="button" class="button-inverted vault-unlock-button">Create Vault</button>
+      </div>
+      <div class="kernel-browser-page-placeholder">
+        <button type="button" class="button-secondary">Try again</button>
+      </div>
+    </div></div>`)
+  const heights = await opened.page.evaluate(() => {
+    const h = sel => Math.round(document.querySelector(sel).getBoundingClientRect().height)
+    return {
+      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      createRoom: h(".create-room-button"),
+      newRoomRetry: h(".new-room-retry"),
+      vaultInput: h(".app-popup .ui-input"),
+      vaultSelect: h(".app-popup .ui-select"),
+      commandSearchLabel: h(".command-search"),
+      commandSearchInput: h(".command-search input"),
+      vaultUnlock: h(".vault-unlock-button"),
+      browserRetry: h(".kernel-browser-page-placeholder .button-secondary"),
+    }
+  })
+  assert.equal(heights.overflowX, 0, `no horizontal overflow: ${JSON.stringify(heights)}`)
+  for (const [name, px] of Object.entries(heights)) {
+    if (name === "overflowX") continue
+    assert.ok(px >= 44, `${name} must be >=44px on phone, got ${px}px (${JSON.stringify(heights)})`)
+  }
 })

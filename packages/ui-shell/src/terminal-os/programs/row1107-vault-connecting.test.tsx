@@ -145,7 +145,7 @@ function mountVault(t: test.TestContext) {
     dom.window.close()
     Object.assign(globalThis, prev)
   })
-  return { host, sent, render, setConnectivity, setOffline }
+  return { host, sent, vault, render, setConnectivity, setOffline }
 }
 
 test("Row 1107 Gap 2: Vault actions stay enabled while connecting and queue through whenKernelReady", async t => {
@@ -202,4 +202,26 @@ test("Row 1107 Gap 2: Vault entry mutations queue while reconnecting and fail cl
   await settle()
   assert.equal(v.sent.length, 0, "offline Delete is never sent")
   assert.match(v.host.querySelector("[role=alert]")?.textContent ?? "", /Could not reach home\. Try again when it is back\./)
+})
+
+test("Row 2672: locked or uncreated Vault does not render an empty toolbar strip", async t => {
+  const v = mountVault(t)
+  await v.render()
+  assert.ok(v.host.querySelector('.vault-window-toolbar[role="toolbar"]') !== null, "unlocked Vault renders its toolbar")
+
+  await act(async () => {
+    v.vault.show({
+      locked: true,
+      expiresAt: null,
+      singleUse: false,
+      awaitingPassphrase: true,
+      lockable: true,
+      volatile: false,
+      unlockAtStart: false,
+      options: { durations: [{ kind: "once" }], default: { kind: "once" } },
+      copyUnlockRequests: [],
+    } as unknown as Parameters<KernelVaultModel["show"]>[0])
+  })
+  await v.render()
+  assert.equal(v.host.querySelector('.vault-window-toolbar[role="toolbar"]'), null, "uncreated/locked Vault omits the empty toolbar strip")
 })

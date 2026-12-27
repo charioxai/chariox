@@ -7,6 +7,7 @@ export const phoneServiceStyles = `
   .terminal-os .shell .phone-service-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--touch-target); height: auto; overflow-wrap: anywhere; white-space: normal; }
   .terminal-os .shell .phone-service-row > span { flex: 1 1 auto; min-width: 0; text-align: left; }
   .terminal-os .shell .phone-service-row > .icon { flex: none; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
+  .terminal-os .shell :is(.placeholder-view,.kernel-browser-page-placeholder) :is(button.button-inverted,button.button-secondary,button.button-danger,button.button-ghost,button,a[href]) { height: auto; min-height: var(--touch-target); }
   .terminal-os .phone-service-section :is(button,input:not([type=checkbox]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
   .terminal-os .phone-service-section :is(dl > div,.workflow-edge-turn-schema) { display: flex; justify-content: space-between; gap: var(--density-gap); overflow-wrap: anywhere; }
   .terminal-os .shell .skills-design :is(.skills-button,.skills-state,.skills-row-main,.window-action,.skills-tab) { min-height: var(--touch-target); }
