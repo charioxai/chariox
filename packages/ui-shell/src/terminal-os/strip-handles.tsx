@@ -4,7 +4,7 @@
 // released near it), and one between stacked panes (drag to trade height).
 import { memo, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 
-import { dragBoundary, dragDivider, nearPreset, snapToPreset, stripGap, stripPadding, type PresetResult, type StripLayout } from "@chariox/terminal-os-model"
+import { dragBoundary, dragDivider, nearPreset, snapToPreset, stripGap, stripPadding, type PresetResult, type StripLayout } from "@chariox/terminal-os-model/dist/pane-strip.js"
 import type { RoomStrip } from "./use-room-strip.js"
 
 function track(event: ReactPointerEvent, move: (event: PointerEvent) => void, end: () => void): void {

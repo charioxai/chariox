@@ -11,9 +11,10 @@ import { endOwnerViewSession } from "@chariox/terminal-domain/dist/data/owner-vi
 import { setRoomAgentExtension, setRoomRemoteJobPolicy } from "@chariox/terminal-domain/dist/data/room-ui-actions.js"
 import { answerRoomInteraction, changeAgentTrigger, changeVisitorAccess, decideAgentUsageLimit, revokeRoomSudo, stopRoomProcess } from "@chariox/terminal-domain/dist/data/pane-ui-actions.js"
 import {
-  activeDesk, activeTabForFrame, arrangeWindowTabs, assignWindowToSlot, closeWindowTab, focusWindow, makeArrangementDraft, minimizeWindow, moveWindowInTiling, openRoomView, removeDesk, removeRoomView, resizeCustomArrangement, revealWindow, runDeskShortcut, selectArrangement, selectRoomView, selectWindowPromptTarget, selectWindowTab, settingsSections, shortcutLabels, switchDesk, addDesk, tabArrangementOf, tabsForFrame, toggleWindowMaximized,
+  activeDesk, activeTabForFrame, arrangeWindowTabs, closeWindowTab, focusWindow, minimizeWindow, moveWindowInTiling, openRoomView, removeDesk, removeRoomView, revealWindow, runDeskShortcut, selectRoomView, selectWindowPromptTarget, selectWindowTab, settingsSections, shortcutLabels, switchDesk, addDesk, tabArrangementOf, tabsForFrame, toggleWindowMaximized,
   type RoomCatalogView, type SettingsSection, type ShellState, type ShortcutAction, type WindowFrame, type WindowTab,
 } from "@chariox/terminal-os-model"
+import { assignWindowToSlot, makeArrangementDraft, resizeCustomArrangement, selectArrangement } from "@chariox/terminal-os-model/dist/desk-arrangement.js"
 
 import type { AgentPaneCommand, AgentPaneCommandResult } from "../agent-pane-commands.js"
 import type { BrowserRestartHost } from "@chariox/terminal-domain/dist/data/settings-ui-actions.js"

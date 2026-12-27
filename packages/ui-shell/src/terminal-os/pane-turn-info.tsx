@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useRef, type ReactNode } from "react"
-import { formatSentAt, formatTurnDuration, lastActivityText, liveActivityStep, runningStepWaitNote, type RoomLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
+import { lastActivityText, liveActivityStep, runningStepWaitNote, type RoomLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
+import { formatSentAt, formatTurnDuration } from "@chariox/terminal-domain/dist/transcript/turn-line.js"
 import { Icon } from "./icon.js"
 import { useWorkspaceRelative } from "./pane-activity.js"
 import { usePaneNow } from "./pane-tick.js"

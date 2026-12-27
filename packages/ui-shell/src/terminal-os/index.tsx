@@ -132,7 +132,6 @@ import { startTalkEvent, unfoldPromptEvent } from "./use-phone-prompt.js"
 import { dockApp } from "./dock-apps.js"
 import { useTalkWhileLocked } from "./talk-while-locked.js"
 import { sendDeviceLockAction, useDeviceAutoLock, useEnforcedDeviceLock, useEnforcedDeviceTalkNotice, useEnforcedScreenBlanked } from "./data/use-lock-enforcement.js"
-import { DeviceTalkNotice } from "./device-talk-notice.js"
 import { deviceKind, deviceKindKey, usePersonLayout } from "./person-layout.js"
 import { useFullscreen } from "./use-fullscreen.js"
 import { useShellState, type ShellSession } from "./use-shell-state.js"
@@ -173,7 +172,7 @@ import { useStartupTarget } from "./use-startup-target.js"
 import { Overlay as InviteOverlay } from "./overlay.js"
 import type { InviteHost } from "./startup-target.js"
 import type { CallScreenDrawn } from "./programs/phone/use-call-screen-drawn.js"
-import { AppsLauncher, DeskOverview, IncomingCallSurface, LazyOwnerViewIndicator, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, UninstallAppConfirm, WorkflowWindows } from "./lazy-surfaces.js"
+import { AppsLauncher, DeskOverview, DeviceLockScreen, DeviceTalkNotice, IncomingCallSurface, LazyOwnerViewIndicator, loadDeviceLockScreen, loadDeviceTalkNotice, loadIncomingCallSurface, loadPromptSound, loadPromptVoiceConversation, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, UninstallAppConfirm, WorkflowWindows } from "./lazy-surfaces.js"
 
 
 export type TerminalOsOptions = {
@@ -1718,36 +1717,34 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       />
     </div>
     {screenLocked && enforcedLock ? (
-      <Suspense fallback={<div className="device-lock-wait" aria-hidden="true" />}>
-        <LazyDeviceLockScreen
-          navigator={navigator}
-          kernelId={enforcedLock.kernel.id}
-          machineName={enforcedLock.kernel.name}
-          initialState={enforcedLock.state}
-          notificationTargets={{
-            openMessages,
-            openPhone: kernelId => openPhone(kernelId, "recents"),
-            openNotifications: () => actions.openApp("notifications"),
-            openCard: (kernelId, cardId, cardKind) => {
-              setPendingLockCard({ kernelId, cardId, cardKind, deadlineMs: Date.now() + 5_000, inboxAtTap: servedInboxes.get(kernelId) })
-            },
-          }}
-          onPhone={Boolean(kiosk)}
-          onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
-          onEmergencyCallChange={handleLockEmergencyCallChange}
-          callActive={callOfLock}
-          unlockRequest={unlockOverCall}
-          onCancelUnlockRequest={() => setUnlockOverCall(null)}
-          onUnlocked={({ startTalk: wantsTalk }) => {
-            const unlockedCallId = unlockOverCall?.callId ?? null
-            if (unlockedCallId) setMinimizedAgentCallId(unlockedCallId)
-            setUnlockOverCall(null)
-            previousLockedKernelRef.current = null
-            passkeys.wake(enforcedLock.kernel.id)
-            if (wantsTalk) startTalk()
-          }}
-        />
-      </Suspense>
+      <DeviceLockScreen
+        navigator={navigator}
+        kernelId={enforcedLock.kernel.id}
+        machineName={enforcedLock.kernel.name}
+        initialState={enforcedLock.state}
+        notificationTargets={{
+          openMessages,
+          openPhone: kernelId => openPhone(kernelId, "recents"),
+          openNotifications: () => actions.openApp("notifications"),
+          openCard: (kernelId, cardId, cardKind) => {
+            setPendingLockCard({ kernelId, cardId, cardKind, deadlineMs: Date.now() + 5_000, inboxAtTap: servedInboxes.get(kernelId) })
+          },
+        }}
+        onPhone={Boolean(kiosk)}
+        onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
+        onEmergencyCallChange={handleLockEmergencyCallChange}
+        callActive={callOfLock}
+        unlockRequest={unlockOverCall}
+        onCancelUnlockRequest={() => setUnlockOverCall(null)}
+        onUnlocked={({ startTalk: wantsTalk }) => {
+          const unlockedCallId = unlockOverCall?.callId ?? null
+          if (unlockedCallId) setMinimizedAgentCallId(unlockedCallId)
+          setUnlockOverCall(null)
+          previousLockedKernelRef.current = null
+          passkeys.wake(enforcedLock.kernel.id)
+          if (wantsTalk) startTalk()
+        }}
+      />
     ) : null}
     {screenLocked ? incomingCallSurface : null}
     {!popouts.child && deviceTalkNotice && (!screenLocked || callOfLock) ? (
@@ -1779,7 +1776,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
 
 const PhoneStatusBar = lazy(() => withWindowDecoders(import("./phone-status-bar.js")))
 const LazyBrowserAudioPill = lazy(() => import("./browser-audio-indicator.js").then(m => ({ default: m.BrowserAudioPill })))
-const LazyDeviceLockScreen = lazy(() => import("./lock-screen.js"))
 const phoneAssistantHost = deferredChunk("phone-assistant-host", () => import("./phone-assistant-host.js"))
 export const loadPhoneAssistantHost = phoneAssistantHost.load
 const PhoneAssistantHostSlot = memo(function PhoneAssistantHostSlot(props: Omit<ComponentProps<typeof import("./phone-assistant-host.js")["default"]>, "waitingSessions">) {
@@ -1787,7 +1783,7 @@ const PhoneAssistantHostSlot = memo(function PhoneAssistantHostSlot(props: Omit<
   const waitingSessions = useWaitingAssistantSessions()
   return chunk === "loading" || chunk === "failed" ? null : <chunk.default {...props} waitingSessions={waitingSessions} />
 })
-const phoneWarmup = [loadPhoneSheetControls, loadPhoneModelSheet, loadPhoneAssistantHost, loadAgentsPanelChunk, loadSettingsWindow, loadNotificationCenter]
+const phoneWarmup = [loadIncomingCallSurface, loadDeviceLockScreen, loadPromptVoiceConversation, loadPromptSound, loadDeviceTalkNotice, loadPhoneSheetControls, loadPhoneModelSheet, loadPhoneAssistantHost, loadAgentsPanelChunk, loadSettingsWindow, loadNotificationCenter]
 
 function closeAppViewTabs(state: ShellState, kernelId: KernelId, installationId: string): ShellState {
   let next = state

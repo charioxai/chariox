@@ -6,10 +6,11 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { flushSync } from "react-dom"
 
 import type { ClientStorage, ClientStorageKey } from "@chariox/terminal-domain"
+import { loadRoomLayout, saveRoomLayout } from "@chariox/terminal-os-model"
 import {
-  columnIndexOf, cycleWidth, emptyStrip, loadRoomLayout, moveColumn, neighbourPane, planStrip, reconcileStrip, reorderColumn, replacePane, revealColumn, revealPane, saveRoomLayout, resizeView, setFullScreen,
+  columnIndexOf, cycleWidth, emptyStrip, moveColumn, neighbourPane, planStrip, reconcileStrip, reorderColumn, replacePane, revealColumn, revealPane, resizeView, setFullScreen,
   stackNeighbour, stackOrUnstack, stepStrip, stripGeometry, viewFromColumn, type StripGeometry, type StripLayout, type StripSize,
-} from "@chariox/terminal-os-model"
+} from "@chariox/terminal-os-model/dist/pane-strip.js"
 import { reportUiError } from "./ui-error.js"
 
 export interface RoomStripInput {

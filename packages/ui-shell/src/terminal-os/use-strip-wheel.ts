@@ -5,13 +5,13 @@
 // code blocks, tables, or terminals stay untouched.
 import { useEffect, useRef } from "react"
 
+import { stripPanes } from "@chariox/terminal-os-model/dist/pane-strip.js"
 import {
   advanceWheelGesture,
   hasNestedHorizontalScroller,
-  stripPanes,
   wheelDefaultPaneWidthPx,
   type WheelGesture,
-} from "@chariox/terminal-os-model"
+} from "@chariox/terminal-os-model/dist/room-canvas-wheel.js"
 import type { RoomStrip } from "./use-room-strip.js"
 
 const pinchThreshold = 30

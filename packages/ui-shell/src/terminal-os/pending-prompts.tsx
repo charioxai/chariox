@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { formatSentAt, type PendingUserPrompt, type PromptAttachment } from "@chariox/terminal-domain"
+import type { PendingUserPrompt, PromptAttachment } from "@chariox/terminal-domain"
+import { formatSentAt } from "@chariox/terminal-domain/dist/transcript/turn-line.js"
 import { PaneImage } from "./pane-images.js"
 import { PromptWithCode, promptHasCode } from "./room-transcript.js"
 import { memo, useEffect, useState } from "react"

@@ -4,7 +4,7 @@
 // pointer for moving the view and the panes, and zooms the whole strip out for the Overview.
 import { memo, useMemo, useState, type ReactNode } from "react"
 
-import { overviewMetrics, stripPadding } from "@chariox/terminal-os-model"
+import { overviewMetrics, stripPadding } from "@chariox/terminal-os-model/dist/pane-strip.js"
 import { PaneOverview, type OverviewAgent } from "./pane-overview.js"
 import { StripHandles } from "./strip-handles.js"
 import { useCompact } from "./use-compact.js"

@@ -4,7 +4,7 @@
 // The drag is drawn directly (a ghost under the pointer and a marker where the pane would land) because it lasts one gesture.
 import { useCallback, useRef, type PointerEvent as ReactPointerEvent } from "react"
 
-import { columnIndexOf, dropPane, stripGap, stripMaxStack, stripPadding, type DropTarget, type StripGeometry } from "@chariox/terminal-os-model"
+import { columnIndexOf, dropPane, stripGap, stripMaxStack, stripPadding, type DropTarget, type StripGeometry } from "@chariox/terminal-os-model/dist/pane-strip.js"
 import type { RoomStrip } from "./use-room-strip.js"
 
 const threshold = 6

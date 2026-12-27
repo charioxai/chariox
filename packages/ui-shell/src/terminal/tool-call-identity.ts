@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { parseToolSnapshotRecord, readNonEmptyString } from "@chariox/terminal-domain"
+import { parseToolSnapshotRecord, readNonEmptyString } from "@chariox/terminal-domain/dist/transcript/tool-call-records.js"
 
 export function terminalToolCallKeyPart(text: string): string | null {
   const id = terminalToolCallId(text)
