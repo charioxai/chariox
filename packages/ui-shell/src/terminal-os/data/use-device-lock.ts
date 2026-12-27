@@ -22,7 +22,7 @@ import { createKernelPhoneClient } from "@chariox/terminal-domain/phone"
 import { loadDeviceLockKernel, saveDeviceLockKernel } from "@chariox/terminal-os-model"
 import { reportUiError } from "../ui-error.js"
 import { useDataStore } from "./data-context.js"
-import { useAction, useKeyedAction } from "./use-action.js"
+import { useAction, useKeyedAction, useOptimisticMultiResourceAction } from "./use-action.js"
 import { useHolders, useOptionalResource, useResource } from "./use-resource.js"
 import { lockFeedParams } from "./use-lock-enforcement.js"
 
@@ -164,11 +164,67 @@ export function useDeviceLock(
     // The feed brings "Listening" within milliseconds. This answer was taken before that: kept, it would hide that the phone records.
     latestTalk.current = await runMutation(api => api.talk(on), false)
   })
-  const talkWhileLockedAction = useAction("device.lock.talk_while_locked", async (on: boolean) => {
-    latestResult.current = await runMutation(api => api.setTalkWhileLocked(on))
-  })
-  const heyPhoneWhileLockedAction = useAction("device.lock.hey_phone_while_locked", async (on: boolean) => {
-    latestResult.current = await runMutation(api => api.setHeyPhoneWhileLocked(on))
+  const lockSettingAction = useOptimisticMultiResourceAction<
+    DeviceLockState,
+    undefined,
+    [
+      | {
+          readonly field: "talk_while_locked"
+          readonly value: boolean
+          readonly label: string
+          readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState>
+          readonly onResult: (result: DeviceLockMutationResult) => void
+        }
+      | {
+          readonly field: "hey_phone_while_locked"
+          readonly value: boolean
+          readonly label: string
+          readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState>
+          readonly onResult: (result: DeviceLockMutationResult) => void
+        }
+      | {
+          readonly field: "auto_lock_secs"
+          readonly value: number | null
+          readonly label: string
+          readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState>
+          readonly onResult: (result: DeviceLockMutationResult) => void
+        },
+    ]
+  >("device.lock.setting", {
+    resource: deviceLockResource,
+    target: () => (kernelId ? { kernel: kernelId, params: undefined } : null),
+    itemKey: call => call.field,
+    predict: (previous, call) => {
+      if (!previous) return undefined
+      if (call.field === "auto_lock_secs") {
+        const { auto_lock_secs: _dropped, ...rest } = previous
+        return call.value === null ? rest : { ...rest, auto_lock_secs: call.value }
+      }
+      return { ...previous, [call.field]: call.value }
+    },
+    send: async call => {
+      if (!client || !kernelId) {
+        const refusal: DeviceLockRefusal = { code: "kernel_unavailable", message: "Connect to this device before changing lock settings." }
+        call.onResult({ ok: false, refusal })
+        throw new Error(refusal.message)
+      }
+      try {
+        const next = await call.run(client)
+        setError(null)
+        call.onResult({ ok: true, state: next })
+        return next
+      } catch (err) {
+        call.onResult({ ok: false, refusal: deviceLockRefusal(err) })
+        throw err
+      }
+    },
+    failureMessage: call => `Couldn’t update ${call.label}`,
+    failureDetails: (previous, call) => {
+      if (!previous) return undefined
+      if (call.field === "talk_while_locked") return { revertedTo: previous.talk_while_locked ? "On" : "Off" }
+      if (call.field === "hey_phone_while_locked") return { revertedTo: previous.hey_phone_while_locked ? "On" : "Off" }
+      return { revertedTo: previous.auto_lock_secs && previous.auto_lock_secs > 0 ? `${previous.auto_lock_secs} seconds` : "Off" }
+    },
   })
   const setPinAction = useAction("device.lock.set_pin", async (params: { readonly currentPin?: string; readonly newPin: string }) => {
     latestResult.current = await runMutation(api => api.setPin(params))
@@ -176,13 +232,24 @@ export function useDeviceLock(
   const clearPinAction = useAction("device.lock.clear_pin", async (currentPin: string) => {
     latestResult.current = await runMutation(api => api.clearPin(currentPin))
   })
-  const autoLockAction = useAction("device.lock.auto_lock", async (seconds: number | null) => {
-    latestResult.current = await runMutation(api => api.setAutoLock(seconds))
-  })
 
   const state = view.state === "data" ? view.data : null
   const loading = Boolean(active && kernelId && state === null && error === null)
-  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy || autoLockAction.busy || talkWhileLockedAction.busy || heyPhoneWhileLockedAction.busy
+  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy
+
+  const runLockSetting = async (
+    call:
+      | { readonly field: "talk_while_locked"; readonly value: boolean; readonly label: string; readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState> }
+      | { readonly field: "hey_phone_while_locked"; readonly value: boolean; readonly label: string; readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState> }
+      | { readonly field: "auto_lock_secs"; readonly value: number | null; readonly label: string; readonly run: (api: NonNullable<typeof client>) => Promise<DeviceLockState> },
+  ): Promise<DeviceLockMutationResult> => {
+    if (!client || !kernelId) {
+      return { ok: false, refusal: { code: "kernel_unavailable", message: "Connect to this device before changing lock settings." } }
+    }
+    let result: DeviceLockMutationResult = { ok: false }
+    await lockSettingAction.run({ ...call, onResult: settled => { result = settled } })
+    return result
+  }
 
   return {
     state,
@@ -205,16 +272,18 @@ export function useDeviceLock(
       await talkAction.run(on)
       return latestTalk.current
     },
-    setTalkWhileLocked: async on => {
-      latestResult.current = { ok: false }
-      await talkWhileLockedAction.run(on)
-      return latestResult.current
-    },
-    setHeyPhoneWhileLocked: async on => {
-      latestResult.current = { ok: false }
-      await heyPhoneWhileLockedAction.run(on)
-      return latestResult.current
-    },
+    setTalkWhileLocked: on => runLockSetting({
+      field: "talk_while_locked",
+      value: on,
+      label: "Talk while locked",
+      run: api => api.setTalkWhileLocked(on),
+    }),
+    setHeyPhoneWhileLocked: on => runLockSetting({
+      field: "hey_phone_while_locked",
+      value: on,
+      label: "“Hey phone” while locked",
+      run: api => api.setHeyPhoneWhileLocked(on),
+    }),
     setPin: async params => {
       latestResult.current = { ok: false }
       await setPinAction.run(params)
@@ -225,11 +294,12 @@ export function useDeviceLock(
       await clearPinAction.run(currentPin)
       return latestResult.current
     },
-    setAutoLock: async seconds => {
-      latestResult.current = { ok: false }
-      await autoLockAction.run(seconds)
-      return latestResult.current
-    },
+    setAutoLock: seconds => runLockSetting({
+      field: "auto_lock_secs",
+      value: seconds,
+      label: "Auto-lock",
+      run: api => api.setAutoLock(seconds),
+    }),
   }
 }
 
@@ -393,26 +463,59 @@ export function useLockEmergencyCall(
   }
 }
 
+// Strictly in-memory per navigator session (GC'd with navigator, never persisted or shared across sessions).
+const ownerVoiceRecordedCache = new WeakMap<object, Map<KernelId, boolean>>()
+
+function readCachedOwnerVoice(navigator: object, kernelId: KernelId | null): boolean {
+  if (!kernelId) return false
+  return ownerVoiceRecordedCache.get(navigator)?.get(kernelId) ?? false
+}
+
+function writeCachedOwnerVoice(navigator: object, kernelId: KernelId, recorded: boolean): void {
+  let byKernel = ownerVoiceRecordedCache.get(navigator)
+  if (!byKernel) {
+    byKernel = new Map()
+    ownerVoiceRecordedCache.set(navigator, byKernel)
+  }
+  byKernel.set(kernelId, recorded)
+}
+
 /** Reads whether the kernel has a recorded owner voice print for "Hey phone" while locked. */
 export function useOwnerVoiceRecorded(navigator: Navigator, kernelId: KernelId | null): boolean {
-  const [hasVoicePrint, setHasVoicePrint] = useState(false)
+  const [entry, setEntry] = useState<{ readonly navigator: object; readonly kernelId: KernelId | null; readonly recorded: boolean }>(() => ({
+    navigator,
+    kernelId,
+    recorded: readCachedOwnerVoice(navigator, kernelId),
+  }))
   useEffect(() => {
-    if (!kernelId) {
-      setHasVoicePrint(false)
-      return
-    }
+    if (!kernelId) return
     let cancelled = false
     void navigator.requestKernel(kernelId, { Voice: { command: { op: "status" } } })
       .then(reply => {
-        if (cancelled) return
         const voice = (reply as { Voice?: { result?: { status?: { owner_voice?: { recorded_at_ms?: number | null } } } } })
           ?.Voice?.result?.status?.owner_voice
-        setHasVoicePrint(typeof voice?.recorded_at_ms === "number")
+        const recorded = typeof voice?.recorded_at_ms === "number"
+        writeCachedOwnerVoice(navigator, kernelId, recorded)
+        if (!cancelled) {
+          setEntry(previous => (
+            previous.navigator === navigator && previous.kernelId === kernelId && previous.recorded === recorded
+              ? previous
+              : { navigator, kernelId, recorded }
+          ))
+        }
       })
       .catch(() => {
-        if (!cancelled) setHasVoicePrint(false)
+        if (!cancelled && !ownerVoiceRecordedCache.get(navigator)?.has(kernelId)) {
+          setEntry(previous => (
+            previous.navigator === navigator && previous.kernelId === kernelId && !previous.recorded
+              ? previous
+              : { navigator, kernelId, recorded: false }
+          ))
+        }
       })
     return () => { cancelled = true }
   }, [navigator, kernelId])
-  return hasVoicePrint
+  return entry.navigator === navigator && entry.kernelId === kernelId
+    ? entry.recorded
+    : readCachedOwnerVoice(navigator, kernelId)
 }
