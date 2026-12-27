@@ -180,6 +180,13 @@ export const structure = {
   "cursor-col-resize": "col-resize",
   "cursor-row-resize": "row-resize",
   "cursor-ns-resize": "ns-resize",
+  "cursor-not-allowed": "not-allowed",
+  "cursor-progress": "progress",
+  "cursor-crosshair": "crosshair",
+  "cursor-move": "move",
+  "cursor-text": "text",
+  "cursor-zoom-in": "zoom-in",
+  "cursor-zoom-out": "zoom-out",
   "grid-main": "16%",
   "grid-cross": "12%",
   // Opal Glass material system defaults & registered custom-property slots (re-evaluated on .terminal-os[data-look]).

@@ -14,7 +14,7 @@ export const screenshotEditorStyles = `.ds-modal.screenshot-editor[data-size="lg
 .screenshot-editor-stage[data-actual-size="true"] > img { max-width: none; max-height: none; }
 .screenshot-editor-image { position: relative; max-width: 100%; width: fit-content; }
 .screenshot-editor-image[style] { width: min(100%, calc(var(--shot-w) * var(--px) * 3), calc((100dvh - (var(--px) * 210)) * var(--shot-w) / var(--shot-h))); }
-.screenshot-editor-image > canvas:not(.screenshot-editor-preview) { display: block; max-width: 100%; max-height: calc(100dvh - (var(--px) * 210)); width: auto; height: auto; touch-action: none; cursor: crosshair; }
+.screenshot-editor-image > canvas:not(.screenshot-editor-preview) { display: block; max-width: 100%; max-height: calc(100dvh - (var(--px) * 210)); width: auto; height: auto; touch-action: none; cursor: var(--cursor-crosshair); }
 .screenshot-editor .ds-button[aria-pressed="true"] { outline: calc(var(--px)*2) solid var(--accent); outline-offset: calc(var(--px)*-2); }
 .screenshot-editor-tool-group { display: flex; align-items: center; gap: var(--ap-gap-small); padding-right: var(--density-gap); border-right: var(--rule); }
 .screenshot-editor-swatches { display: grid; grid-template-columns: repeat(5, auto); gap: var(--ap-gap-small); }
@@ -22,7 +22,7 @@ export const screenshotEditorStyles = `.ds-modal.screenshot-editor[data-size="lg
 .screenshot-editor-current-color { width: calc(var(--px)*24); height: calc(var(--px)*24); border: var(--rule); border-radius: var(--tooltip-radius); }
 .screenshot-editor-preview { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .screenshot-editor-image[style] > canvas:not(.screenshot-editor-preview) { width: 100%; }
-.screenshot-editor-image canvas[data-tool="select"] { cursor: move; }
-.screenshot-editor-image canvas[data-tool="text"] { cursor: text; }
+.screenshot-editor-image canvas[data-tool="select"] { cursor: var(--cursor-move); }
+.screenshot-editor-image canvas[data-tool="text"] { cursor: var(--cursor-text); }
 .screenshot-editor-text { position: absolute; box-sizing: border-box; margin: 0; padding: 0; border: 0; border-radius: 0; outline: calc(var(--px)*2) solid var(--accent); outline-offset: var(--px); min-height: 0; min-width: 0; resize: none; background: transparent; font-family: var(--ui-font); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; overflow: auto; }
 .screenshot-editor-swatch { display: block; width: var(--ap-gap); height: var(--ap-gap); border: var(--rule); border-radius: 50%; }`

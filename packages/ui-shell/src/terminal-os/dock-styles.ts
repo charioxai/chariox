@@ -15,10 +15,10 @@ export const dockStyles = `
 @media (max-width:680px){.terminal-os .shell{--panel-compact:min(var(--workflow-settings-width),calc(100vw - var(--dock-room) - var(--density-gap)));}}
 .terminal-os .shell.dock-hidden{--dock-room:0px;}
 .terminal-os .system-bar>.system-dock-slot{display:flex;flex:none;align-items:center;width:calc(var(--dock-w) - var(--size-2));padding-left:calc(var(--dock-w) / 2 - var(--size-18));box-sizing:border-box;}
-.terminal-os .dock{position:fixed;z-index:150;top:var(--system-row-h);bottom:0;left:0;display:flex;flex-direction:column;justify-content:space-between;width:var(--dock-w);padding:var(--size-10) 0;box-sizing:border-box;overflow:visible;transition:transform calc(var(--ms) * 260) cubic-bezier(.2,.8,.2,1),background-color var(--motion-200),box-shadow var(--motion-200);}
+.terminal-os .dock{position:fixed;z-index:calc(var(--z-toast) + var(--z-modal));top:var(--system-row-h);bottom:0;left:0;display:flex;flex-direction:column;justify-content:space-between;width:var(--dock-w);padding:var(--size-10) 0;box-sizing:border-box;overflow:visible;transition:transform calc(var(--ms) * 260) cubic-bezier(.2,.8,.2,1),background-color var(--motion-200),box-shadow var(--motion-200);}
 .terminal-os .dock.auto-hidden{transform:translateX(calc(-100% - var(--size-16)));}
 .terminal-os .dock.auto-hidden.revealed{transform:none;border-right:var(--rule);background:var(--chrome);box-shadow:var(--window-shadow) !important;}
-.terminal-os .dock-edge{position:fixed;z-index:160;top:var(--system-row-h);bottom:0;left:0;width:var(--size-2);}
+.terminal-os .dock-edge{position:fixed;z-index:calc(var(--z-toast) + var(--z-modal) + var(--z-sidebar));top:var(--system-row-h);bottom:0;left:0;width:var(--size-2);}
 .terminal-os .dock-list{display:flex;flex-direction:column;align-items:center;margin:0;padding:0;list-style:none;}
 .terminal-os .dock-list[data-dock-kept]{flex:0 1 auto;min-height:0;overflow:hidden auto;scrollbar-width:none;}
 .terminal-os .dock-list[data-dock-kept]::-webkit-scrollbar{display:none;}
@@ -45,22 +45,22 @@ export const dockStyles = `
 .terminal-os .dock-tile, .terminal-os .desktop-builtin-tile, .terminal-os .desktop-app-tile { touch-action: pan-x pan-y; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-user-drag: none; }
 .terminal-os .dock-tile, .terminal-os .desktop-builtin-tile { touch-action: none; }
 .terminal-os .dock .dock-tile { touch-action: pan-y; }
-.terminal-os .dock-drag-ghost { position: fixed; z-index: 600; top: 0; left: 0; margin: -22px 0 0 -22px; pointer-events: none; opacity: .92; filter: drop-shadow(0 var(--size-8) var(--size-14) color-mix(in srgb, var(--ink) 18%, transparent)); }
+.terminal-os .dock-drag-ghost { position: fixed; z-index: calc(var(--z-toast) * 6); top: 0; left: 0; margin: -22px 0 0 -22px; pointer-events: none; opacity: .92; filter: drop-shadow(0 var(--size-8) var(--size-14) color-mix(in srgb, var(--ink) 18%, transparent)); }
 .terminal-os .dock-drag-ghost.removing .desktop-icon-bubble { opacity: .5; transform: scale(.9); }
 .terminal-os .dock-drag-ghost .dock-remove-label { position: absolute; top: calc(var(--px) * 50); left: var(--size-22); translate: -50% 0; }
 .terminal-os.dock-drag, .terminal-os.dock-drag * { user-select: none !important; cursor: var(--cursor-grabbing) !important; }
-.terminal-os .dock-tile-menu { position: fixed; z-index: 400; width: calc(var(--px) * 200); padding: var(--density-pad-block); }
+.terminal-os .dock-tile-menu { position: fixed; z-index: calc(var(--z-toast) * 4); width: calc(var(--px) * 200); padding: var(--density-pad-block); }
 .terminal-os .dock-tile-menu .agent-option-row { grid-template-columns: minmax(0, 1fr) auto; }
 .terminal-os .dock-tile-menu [data-action="tile-remove"], .terminal-os .dock-tile-menu [data-action="tile-delete"] { margin-top: var(--density-pad-block); border-top: var(--rule); border-top-left-radius: 0; border-top-right-radius: 0; }
 .terminal-os .dock-tile-menu [data-action="tile-remove"]:hover, .terminal-os .dock-tile-menu [data-action="tile-delete"] { color: var(--danger); }
 .terminal-os .settings-app-more { width: var(--density-row-compact); padding: 0; }
 .terminal-os .provider-menu .nav-row.danger { color: var(--danger); }
 .terminal-os .provider-menu.settings-app-uninstall-menu { width: auto; min-width: calc(var(--density-gap) * 18); padding: var(--density-pad-block); }
-.terminal-os .agents-panel { position: fixed; z-index: 140; top: var(--system-row-h); bottom: 0; left: var(--dock-room); display: flex; flex-direction: column; width: var(--panel-compact); overflow: hidden; border-right: var(--rule); background: var(--paper); color: var(--ink); transition: width calc(var(--ms) * 320) cubic-bezier(.2, .8, .2, 1), box-shadow calc(var(--ms) * 320); }
+.terminal-os .agents-panel { position: fixed; z-index: calc(var(--z-toast) + var(--z-dropdown) * 2); top: var(--system-row-h); bottom: 0; left: var(--dock-room); display: flex; flex-direction: column; width: var(--panel-compact); overflow: hidden; border-right: var(--rule); background: var(--paper); color: var(--ink); transition: width calc(var(--ms) * 320) cubic-bezier(.2, .8, .2, 1), box-shadow calc(var(--ms) * 320); }
 .terminal-os .agents-panel:not(.pinned), .terminal-os .agents-panel[data-width="expanded"] { bottom: calc(var(--prompt-h) + var(--prompt-overlay-extra) + var(--density-gap) * 2); box-shadow: var(--window-shadow) !important; }
 .terminal-os .agents-panel[data-width="expanded"] { width: var(--panel-expanded); border-bottom: var(--rule); border-bottom-right-radius: calc(var(--density-radius) + var(--density-pad-block) / 2); }
 @media (max-width: 960px) { .terminal-os .agents-panel { border-bottom: var(--rule); border-bottom-right-radius: calc(var(--density-radius) + var(--density-pad-block) / 2); } .terminal-os .agents-panel [data-action="pin-panel"] { display: none; } }
-.terminal-os .app-tile-badge { position: absolute; z-index: 1; display: grid; min-width: var(--size-18); height: var(--size-18); padding: 0 var(--size-5); place-items: center; border-radius: var(--radius-999); background: color-mix(in srgb, var(--status-unread) 76%, var(--ink)); color: var(--paper); font-weight: 650; line-height: 1; font-variant-numeric: tabular-nums; outline: var(--line-2) solid var(--chrome); pointer-events: none; }
+.terminal-os .app-tile-badge { position: absolute; z-index: var(--z-raised); display: grid; min-width: var(--size-18); height: var(--size-18); padding: 0 var(--size-5); place-items: center; border-radius: var(--radius-999); background: color-mix(in srgb, var(--status-unread) 76%, var(--ink)); color: var(--paper); font-weight: 650; line-height: 1; font-variant-numeric: tabular-nums; outline: var(--line-2) solid var(--chrome); pointer-events: none; }
 :root[data-theme="dark"] .terminal-os .app-tile-badge { background: var(--status-unread); color: var(--paper); }
 .terminal-os .app-tile-badge:not(.pill) { width: var(--size-18); padding: 0; }
 .terminal-os .dock-tile > .app-tile-badge { top: -3px; right: -4px; }

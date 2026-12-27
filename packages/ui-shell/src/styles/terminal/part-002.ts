@@ -7,7 +7,7 @@ dialog.passkey-popup .ds-modal-inner {display: grid;width: min(calc(var(--px)*72
 dialog.passkey-popup .ds-modal-footer {display: flex;align-items: center;justify-content: space-between;gap: calc(var(--px)*16);}
 .sidebar-create-session-dialog header button,
 .sidebar-create-session-dialog footer button,
-dialog.passkey-popup .ds-modal-footer button {border: var(--px) solid color-mix(in srgb, var(--line) 80%, transparent);border-radius: calc(var(--px)*3);padding: var(--density-pad-inline) var(--density-gap);color: var(--text);background: color-mix(in srgb, var(--panel) 74%, transparent);font-family: var(--ui-font);font-size: var(--ui-text-small);cursor: pointer;}
+dialog.passkey-popup .ds-modal-footer button {border: var(--px) solid color-mix(in srgb, var(--line) 80%, transparent);border-radius: calc(var(--px)*3);padding: var(--density-pad-inline) var(--density-gap);color: var(--text);background: color-mix(in srgb, var(--panel) 74%, transparent);font-family: var(--ui-font);font-size: var(--ui-text-small);cursor: var(--cursor-pointer);}
 .sidebar-create-session-dialog header button:hover,
 .sidebar-create-session-dialog footer button:hover,
 dialog.passkey-popup .ds-modal-footer button:hover:not(:disabled) {border-color: color-mix(in srgb, var(--text) 54%, transparent);}
@@ -18,6 +18,6 @@ dialog.passkey-popup .ds-modal-footer button[data-variant="ghost"] { background:
 dialog.passkey-popup .ds-modal-body {display: grid;align-content: start;gap: var(--ap-gap);padding: var(--ap-gap-small);margin: calc(var(--px)*-4);color: var(--text);font-size: var(--ui-text-small);}
 dialog.passkey-popup section { display: grid; gap: var(--ap-gap); }
 dialog.passkey-popup section p { margin: 0; }
-dialog.passkey-popup summary { cursor: pointer; }
+dialog.passkey-popup summary { cursor: var(--cursor-pointer); }
 .drawer-empty,
 .drawer-muted {margin: 0;color: var(--muted);font-family: var(--ui-font);font-size: var(--ui-text-small);line-height: 1.5;}`

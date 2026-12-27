@@ -11242,7 +11242,7 @@ test("1394 Wave 111: remove last non-desktop :has() selectors in tokens, screens
   assert.doesNotMatch(tokensPart001, /:has\(/)
   assert.doesNotMatch(screenshotStyles, /:has\(/)
   assert.doesNotMatch(phoneKeyboardStyles, /:has\(/)
-  assert.match(screenshotStyles, /\.kernel-browser-mirror\[data-mirror-busy\]\s*\{\s*cursor:\s*progress;\s*\}/)
+  assert.match(screenshotStyles, /\.kernel-browser-mirror\[data-mirror-busy\]\s*\{\s*cursor:\s*var\(--cursor-progress\);\s*\}/)
   assert.match(phoneKeyboardStyles, /dialog\.ds-modal\[data-phone-kbd-open="true"\] > \.ds-modal-inner\[data-phone-sheet\]/)
   assert.match(keyboardViewSource, /modalHost\.dataset\.phoneKbdOpen = "true"/)
   assert.match(keyboardViewSource, /delete modalHost\.dataset\.phoneKbdOpen/)
