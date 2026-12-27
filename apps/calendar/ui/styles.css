@@ -94,9 +94,49 @@ main > footer {
   border-top: 1px solid var(--chariox-line);
   grid-row: 4;
 }
-#status {
+#statusBar {
   grid-column: 1/-1;
   grid-row: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 24px;
+}
+#statusBar:has(#status:empty):has(#retry[hidden]) {
+  display: none;
+}
+#status {
+  flex: 1 1 auto;
+}
+#retry {
+  flex: 0 0 auto;
+}
+main:has(#retry:not([hidden])) .dates,
+main:has(#retry:not([hidden])) aside {
+  display: none;
+}
+main:has(#retry:not([hidden])) nav {
+  opacity: 0.45;
+}
+main:has(#retry:not([hidden])) #statusBar {
+  grid-row: 2 / 4;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  gap: 16px;
+  padding: 24px;
+}
+main:has(#retry:not([hidden])) #status {
+  flex: 0 0 auto;
+  max-width: 44ch;
+  color: var(--chariox-muted);
+  line-height: 1.45;
+}
+main:has(#retry:not([hidden])) #retry {
+  background: var(--chariox-action-fill);
+  color: var(--chariox-action-label);
+  padding: 8px 20px;
 }
 nav {
   display: flex;

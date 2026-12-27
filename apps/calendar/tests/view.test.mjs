@@ -1235,3 +1235,54 @@ test('a short timed entry shows its title and time on one line, never half a lin
     await page.close();
   }
 });
+
+test('Row 2225: initial load failure shows what happened with Try again and recovers on click', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.UTC(2030, 0, 2, 10, 0),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  let failBoot = true;
+  const page = await browser.newPage({ timezoneId: 'UTC', locale: 'en-US', viewport: { width: 1280, height: 800 } });
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => {
+    if (failBoot) {
+      throw new Error('Not enough free memory to start the App right now. Close another App or try again.');
+    }
+    return app.tools[name](input);
+  });
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+
+  await page.locator('#status').getByText('Not enough free memory to start the App right now.').waitFor();
+  await page.locator('#retry').waitFor({ state: 'visible' });
+  // Clicking a view button while still unloaded must keep Try again visible.
+  await page.click('[data-mode=week]');
+  await page.locator('#retry').waitFor({ state: 'visible' });
+  failBoot = false;
+  await page.locator('#retry').click();
+  await page.locator('#grid.week').waitFor();
+  await page.locator('#retry').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#status').innerText(), '');
+  await page.close();
+});

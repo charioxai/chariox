@@ -22,7 +22,9 @@ const grid = el('grid'),
 let selected = day(new Date()),
   mode = 'month',
   calendars = [],
-  sequence = 0;
+  sequence = 0,
+  loaded = false,
+  following = false;
 const sheet = eventSheet(invoke, async (event) => {
   if (event.startMs != null) selected = displayDay(event);
   await render();
@@ -39,8 +41,13 @@ function element(tag, text, cls) {
   return item;
 }
 function showError(error) {
-  (panel.open ? el('feedback') : el('status')).textContent =
+  const target = panel.open ? el('feedback') : el('status');
+  target.textContent =
     error.message || 'Unable to update Calendar. Try again.';
+  if (!panel.open) {
+    const retry = el('retry');
+    if (retry) retry.hidden = loaded;
+  }
 }
 function openDate(date, view = mode) {
   selected = day(date);
@@ -273,6 +280,9 @@ async function render() {
     Array.from({ length: 7 }, (_, i) => plus(selected, i + 1)),
     events,
   );
+  loaded = true;
+  const retry = el('retry');
+  if (retry) retry.hidden = true;
   el('status').textContent = list.uncertain ? 'A change is unconfirmed. Sync Calendars before retrying.' : '';
 }
 const showingCalendars = () => panel.open && !el('sync').hidden;
@@ -495,11 +505,26 @@ async function follow() {
   while (window.chariox.changes) {
     try {
       const feed = await window.chariox.changes(revision, 25000);
-      if (feed.latest !== revision || feed.dropped) await render();
+      if (!loaded || feed.latest !== revision || feed.dropped) await render();
       revision = feed.latest;
     } catch {
       await new Promise((resolve) => setTimeout(resolve, 5000));
     }
   }
 }
-render().then(follow).catch(showError);
+function startFollow() {
+  if (following) return;
+  following = true;
+  void follow();
+}
+function loadCalendar() {
+  const retry = el('retry');
+  if (retry) retry.hidden = true;
+  el('status').textContent = '';
+  render().then(startFollow, (error) => {
+    showError(error);
+    startFollow();
+  });
+}
+el('retry')?.addEventListener('click', loadCalendar);
+loadCalendar();

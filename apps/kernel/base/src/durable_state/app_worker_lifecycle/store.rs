@@ -117,6 +117,14 @@ pub fn reset_after_kernel_start(connection: &Connection) -> Result<()> {
         "UPDATE app_worker_lifecycle SET phase='stopped',updated_ms=?1 WHERE phase='running'",
         params![now],
     ))?;
+    // A prior run's crash should not lock an enabled App out forever after a fresh
+    // kernel start; revoked-publisher failures (`app_lifecycle_authority`) and user
+    // stops (`desired_running=0`) remain untouched.
+    sql(connection.execute(
+        "UPDATE app_worker_lifecycle SET phase='stopped',dormant=0,failure=NULL,failures=0,updated_ms=?1
+         WHERE phase='failed' AND desired_running=1 AND (failure IS NULL OR failure!='app_lifecycle_authority')",
+        params![now],
+    ))?;
     Ok(())
 }
 
@@ -369,14 +377,30 @@ pub fn candidates(
     connection: &Connection,
     after: Option<(&str, &str)>,
 ) -> Result<Vec<(String, String)>> {
-    let mut statement=sql(connection.prepare("SELECT i.owner_id,i.installation_id FROM app_installations i LEFT JOIN app_worker_lifecycle h ON h.installation_id=i.installation_id
-        WHERE i.active_json IS NOT NULL AND i.admission_paused=0 AND (h.installation_id IS NULL OR h.generation!=i.generation OR (h.desired_running=1 AND h.dormant=0 AND h.phase!='failed'))
-        AND (?1 IS NULL OR (i.owner_id,i.installation_id)>(?1,?2)) ORDER BY i.owner_id,i.installation_id LIMIT 8"))?;
-    let rows = sql(
-        statement.query_map(params![after.map(|v| v.0), after.map(|v| v.1)], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        }),
-    )?;
+    let now = checked(crate::session::unix_epoch_ms())?;
+    let mut statement = sql(connection.prepare(
+        "SELECT i.owner_id,i.installation_id FROM app_installations i LEFT JOIN app_worker_lifecycle h ON h.installation_id=i.installation_id
+        WHERE i.active_json IS NOT NULL AND i.admission_paused=0 AND (
+            h.installation_id IS NULL
+            OR h.generation!=i.generation
+            OR (h.desired_running=1 AND h.dormant=0 AND (
+                h.phase!='failed'
+                OR (h.failures<=?3
+                    AND (h.failure IS NULL OR h.failure!='app_lifecycle_authority')
+                    AND ?4>=h.updated_ms+CASE WHEN h.failures<=1 THEN 1000 WHEN h.failures=2 THEN 4000 ELSE 16000 END)
+            ))
+        )
+        AND (?1 IS NULL OR (i.owner_id,i.installation_id)>(?1,?2)) ORDER BY i.owner_id,i.installation_id LIMIT 8",
+    ))?;
+    let rows = sql(statement.query_map(
+        params![
+            after.map(|v| v.0),
+            after.map(|v| v.1),
+            i64::from(RESTARTS),
+            now
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ))?;
     sql(rows.collect())
 }
 
