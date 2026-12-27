@@ -268,7 +268,9 @@ impl KernelRuntimeState {
         let target_peer_protocol = crate::provider_account_copy::check_target_peer_protocol(
             &binding.target_kernel_id,
             &probe,
-            crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            // Not this kernel's own number: a borrowed agent on a machine that was not updated yet
+            // needs its account there too, and the copy messages are the same since 481.
+            crate::transport::relay_peer::MINIMUM_RELAY_PEER_RUNTIME_VERSION,
         )?;
         let read_receipt = {
             let state = self.clone();
