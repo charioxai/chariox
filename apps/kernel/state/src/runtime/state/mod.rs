@@ -642,6 +642,7 @@ pub struct KernelRuntimeOwnedState {
     pub address_book: Arc<address_book::AddressBookLive>,
     pub contact_sync: Arc<contact_sync::ContactSyncLive>,
     pub person_contacts: Arc<person_contacts::PersonContactsLive>,
+    pub low_space_card: Arc<crate::runtime::person_inbox::low_space::LowSpaceCard>,
     pub saving_stopped_card: Arc<crate::runtime::person_inbox::saving_stopped::SavingStoppedCard>,
     pub person_doc: Arc<person_doc::PersonDocLive>,
     pub workflow_design_events: WorkflowDesignEventStore,
@@ -1772,6 +1773,7 @@ impl KernelRuntimeState {
                 address_book: Arc::default(),
                 contact_sync: Arc::default(),
                 person_contacts: Arc::default(),
+                low_space_card: Arc::default(),
                 saving_stopped_card: Arc::default(),
                 person_doc: Arc::new(person_doc::PersonDocLive::new(
                     crate::person_assets::PersonAssetStore::new(config.person_asset_root()),

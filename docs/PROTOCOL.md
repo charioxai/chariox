@@ -7312,10 +7312,10 @@ kernel's other targets from being pulled: the home kernel drops it and records
 agent target) for it, with an empty `machine`. Any other permanent error of the install
 is a health failure of the kernel and ends no target. A kernel that holds no part of the
 subscription settles the cleanup the home kernel owes it.
-An ended subscription keeps its unread events and ending receipt for 24 hours;
-after that it is deleted with its events, unless a remote cleanup it owes is still
-pending, and a request for it is answered like one for a subscription that never
-existed.
+An ended subscription keeps its ending receipt for at least 24 hours. Unread
+events and pending remote cleanup each keep the subscription alive beyond that
+window. Once both are clear and the window has elapsed, maintenance removes
+the subscription. Later requests see the same result as for an unknown subscription.
 The relay remains an opaque carrier and clients need no health polling.
 
 File writes and file transfers alone are not inbox events. Lane coordination

@@ -348,7 +348,7 @@ microphone and speaker.
   `status | call {call, lines, next_seq} | history {calls} | emergency_number {number}`. An agent never calls an
   emergency number (112, 110, 911, 999, 000 and the SIM's list): `place` with an agent handler answers
   `emergency_number` and dials nothing; the person's own call is never blocked. Every change is stored in the
-  `durable_calls` history (one audit row per call, one year; no audio) and moves the `calls` kernel resource.
+  `durable_calls` history (one row per call until the owner deletes it, without audio) and moves the `calls` kernel resource.
   The person's call starts with the microphone live. Mute cuts the codec microphone and unmute restores the
   saved input. The bridge checks the mixer after each change, including speaker switches through callaudiod.
   An agent's call starts with the microphone cut.

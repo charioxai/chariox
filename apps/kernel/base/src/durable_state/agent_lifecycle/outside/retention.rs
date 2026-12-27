@@ -2,8 +2,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-/// How long an ended part keeps its rows and its ending receipt. Its holder has read the
-/// ending by then, or never will.
+/// Keep the ending receipt for a day, and longer while delivery or cleanup is pending.
 const ENDED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 struct Dropped {
@@ -174,7 +173,7 @@ pub fn expire_notifications(tx: &Transaction<'_>, now_ms: u64) -> Result<(), Dae
         let Some(mut part) = read(tx, id)? else {
             continue;
         };
-        // An ended part keeps its rows for the day it has left and then drops them.
+        // An ended part cannot publish an expiry notice. Keep its unread rows.
         if part.ended.is_some() {
             continue;
         }
@@ -212,8 +211,7 @@ pub fn expire_notifications(tx: &Transaction<'_>, now_ms: u64) -> Result<(), Dae
     Ok(())
 }
 
-/// Deletes the parts that ended more than a day ago, with their unread rows. A home part
-/// whose remote cleanup is still owed stays until its pump has finished it.
+/// Acknowledging the last unread row and finishing remote cleanup allow the part to expire.
 pub fn prune_ended(tx: &Transaction<'_>, now_ms: u64) -> Result<(), DaemonError> {
     for part in parts(tx)? {
         let expired = part
@@ -223,12 +221,8 @@ pub fn prune_ended(tx: &Transaction<'_>, now_ms: u64) -> Result<(), DaemonError>
             continue;
         }
         tx.execute(
-            "DELETE FROM agent_inbox WHERE room_id='' AND agent_id=?1",
-            [&part.id],
-        )
-        .map_err(sql)?;
-        tx.execute(
-            "DELETE FROM agent_outside_subscriptions WHERE id=?1",
+            "DELETE FROM agent_outside_subscriptions WHERE id=?1
+             AND NOT EXISTS (SELECT 1 FROM agent_inbox WHERE room_id='' AND agent_id=?1)",
             [&part.id],
         )
         .map_err(sql)?;

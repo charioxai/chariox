@@ -504,16 +504,6 @@ impl DaemonConfig {
         limits
     }
 
-    pub fn operational_history_max_size_bytes(&self) -> u64 {
-        self.user_config
-            .history
-            .operational
-            .max_size_mb
-            .map(|value| value as u64 * 1024 * 1024)
-            .unwrap_or(crate::history::OPERATIONAL_HISTORY_HARD_MAX_BYTES)
-            .clamp(1, crate::history::OPERATIONAL_HISTORY_HARD_MAX_BYTES)
-    }
-
     pub fn set_user_config_value(
         &mut self,
         key_path: impl AsRef<str>,
@@ -1007,7 +997,6 @@ fn load_user_config_from_path(path: &PathBuf) -> CharioxUserConfig {
             "existing Chariox user configuration is invalid; refusing to default security policy"
         )
     });
-    clamp_operational_history_config(&mut config);
     if let Some(notice) = config.kernel_access.clamp_legacy() {
         eprintln!("warning: {notice} ({})", path.display());
         crate::logging::warn_with_fields(
@@ -1065,12 +1054,6 @@ fn user_config_payload(path: &PathBuf, config: &CharioxUserConfig) -> Result<Str
             message: error.to_string(),
         })?;
     Ok(payload)
-}
-
-fn clamp_operational_history_config(config: &mut CharioxUserConfig) {
-    if let Some(max_size_mb) = config.history.operational.max_size_mb.as_mut() {
-        *max_size_mb = (*max_size_mb).min(crate::history::OPERATIONAL_HISTORY_HARD_MAX_MB);
-    }
 }
 
 fn reject_test_persistence_paths_in_default_user_config(

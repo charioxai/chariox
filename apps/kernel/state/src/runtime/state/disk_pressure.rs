@@ -137,6 +137,29 @@ impl KernelRuntimeState {
                 storage = Some(run);
             }
             let volume_floor = state.disk_volume_floor();
+            // The history and state files can live on different volumes, even on a
+            // machine with no open Rooms. A failed probe cannot confirm recovery.
+            let mut low = Some(false);
+            for path in [
+                state.durable_state_store().path(),
+                state.operational_history_store().path(),
+            ] {
+                if cancelled.load(Ordering::Acquire) {
+                    low = None;
+                    break;
+                }
+                match volume_floor(path) {
+                    Some((_, free, floor)) if free < floor => {
+                        low = Some(true);
+                        break;
+                    }
+                    None => low = None,
+                    _ => {}
+                }
+            }
+            if let Some(low) = low {
+                state.observe_low_space(low);
+            }
             let short = state.volumes_below_floor(|path| {
                 (!cancelled.load(Ordering::Acquire))
                     .then(|| volume_floor(path))
@@ -145,7 +168,7 @@ impl KernelRuntimeState {
             if cancelled.load(Ordering::Acquire) || short.is_empty() {
                 return DiskScanOutcome {
                     unhelped_short: Vec::new(),
-                    pressure_active: false,
+                    pressure_active: low == Some(true),
                     storage,
                 };
             }

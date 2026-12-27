@@ -1138,7 +1138,7 @@ fn inbox_rows(f: &Fixture, id: &str) -> i64 {
 }
 
 #[test]
-fn ended_parts_are_pruned_after_a_day_and_live_or_cleaning_parts_stay() {
+fn ended_parts_keep_unread_inbox_words_after_a_day() {
     let f = Fixture::new();
     f.store
         .outside_mutate(Mutation::Identity {
@@ -1156,7 +1156,9 @@ fn ended_parts_are_pruned_after_a_day_and_live_or_cleaning_parts_stay() {
             vec![target("x", None), remote.clone()],
         );
     }
-    publish(&f, "one", event("x", "agent-1"));
+    let mut original = event("x", "agent-1");
+    original.summary = "Keep the first question".into();
+    publish(&f, "one", original);
     for id in ["unacked", "acked", "recent", "cleaning"] {
         end_part(&f, id);
     }
@@ -1182,13 +1184,12 @@ fn ended_parts_are_pruned_after_a_day_and_live_or_cleaning_parts_stay() {
     // Ending another part is the moment a bound is enforced.
     subscribe(&f, "last", false, vec![target("x", None)]);
     end_part(&f, "last");
-    for id in ["unacked", "acked"] {
-        assert!(
-            f.store.outside_part(id).unwrap().is_none(),
-            "{id} part was not pruned"
-        );
-        assert_eq!(inbox_rows(&f, id), 0, "{id} rows were not pruned");
-    }
+    assert_eq!(
+        list(&f, "unacked").events[0].summary,
+        "Keep the first question"
+    );
+    assert!(f.store.outside_part("acked").unwrap().is_none());
+    assert_eq!(inbox_rows(&f, "acked"), 0);
     for id in ["recent", "live", "cleaning", "last"] {
         assert!(
             f.store.outside_part(id).unwrap().is_some(),

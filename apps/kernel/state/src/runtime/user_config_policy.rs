@@ -181,7 +181,6 @@ pub fn user_config_path_is_unwired(path: &str) -> bool {
             | "ui.max_agents_per_screen"
             | "relay.url"
             | "history.operational.retention_days"
-            | "history.operational.max_size_mb"
             | "history.operational.keep_pinned_sessions"
             | "history.operational.archive_inactive_after_days"
             | "history.operational.archive_deleted_agents"

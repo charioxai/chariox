@@ -52,9 +52,8 @@ Status meanings:
 | `history.handoff.claude_brief_model` | Yes | keep | Model for Claude provider-switch briefs; unset uses a same-family source model, otherwise the target model. | Live; applies at the next handoff refresh. | No. |
 | `history.operational.backend` | Set only, unset blocked | keep as placeholder | Only legal value is `sqlite`; store opens on daemon boot. | Keep if backend expansion is planned; otherwise hide from command help. | No. Restart required for backend changes. |
 | `history.operational.path` | Yes | keep/restart | Used to open the operational history SQLite DB on daemon boot. | Keep, but surface restart-required. | No. Restart required. |
-| `history.operational.retention_days` | Yes | fix/remove | Parsed and validated; no clear pruning job using it was found. | Wire retention pruning or remove. | No. |
-| `history.operational.max_size_mb` | Yes | fix/remove | Parsed and validated; no clear size pruning job using it was found. | Wire size pruning or remove. | No. |
-| `history.operational.keep_pinned_sessions` | Yes | fix/remove | Parsed; no clear pruning logic using it was found. | Wire into pruning or remove with retention keys. | No. |
+| `history.operational.retention_days` | Yes | fix/remove | Parsed and validated; no clear pruning job using it was found. | Retire this unused key. Preserve conversation history. | No. |
+| `history.operational.keep_pinned_sessions` | Yes | fix/remove | Parsed; no clear pruning logic using it was found. | Retire this unused key. Preserve conversation history. | No. |
 | `history.operational.archive_inactive_after_days` | Yes | fix/remove | Parsed; no clear automatic inactive archival job using it was found. | Wire archival scheduler or remove. | No. |
 | `history.operational.archive_deleted_agents` | Yes | fix/remove | Parsed; no clear behavior using it was found. | Wire or remove. | No. |
 | `history.archive.mode` | Yes | keep | Enables external archive queue/search behavior when set to `external`. | Keep. | No. |
@@ -63,7 +62,7 @@ Status meanings:
 | `history.archive.require_durable_acceptance` | Yes | keep | Used by archive client to require every event be accepted. | Keep. | No. |
 | `history.archive.archive_deleted_agents` | Yes | fix/remove | Parsed; no clear use found. | Wire into deletion/archive flow or remove. | No. |
 | `history.archive.archive_before_delete` | Yes | fix/remove | Parsed; no clear use found. | Wire into deletion/archive flow or remove. | No. |
-| `history.archive.delete_operational_after_verified_archive` | Yes | fix/remove | Parsed; no clear use found. | Wire into archive flush/prune flow or remove. | No. |
+| `history.archive.delete_operational_after_verified_archive` | Yes | fix/remove | Parsed; no clear use found. | Retire this unused key. Preserve conversation history. | No. |
 | `artifacts.operational.backend` | Set only, unset blocked | keep as placeholder | Only legal value is `filesystem`; artifact store opens when used. | Keep if backend expansion is planned; otherwise hide from command help. | No. |
 | `artifacts.operational.root` | Yes | keep | Filesystem root for operational artifacts. Used when storing transferred artifacts. | Keep. | No provider reload. Existing store calls use current config at operation time. |
 | `artifacts.operational.index_path` | Yes | keep | SQLite index path for operational artifacts. | Keep. | No provider reload. |
@@ -86,5 +85,5 @@ Status meanings:
 3. Decide ownership for provider defaults. If kernel owns them, wire `providers.default/model/account_profile/effort` into session/provider launch defaulting and track whether values were inherited. If CLI owns them, remove the kernel config keys.
 4. Delete or wire kernel `ui.*`. Right now CLI preferences appear to be the real owner.
 5. Delete or wire user-config `relay.*` and `kernel.*`; the runtime currently uses top-level env/persisted daemon config for these.
-6. Either implement pruning/archive jobs for retention and deletion-policy keys, or remove those keys until the behavior exists.
+6. Remove unused deletion-policy keys. Archive export must preserve conversation history.
 7. Keep provider hot reload narrow for now: `providers.workspace_live_sync`, MCP grants, and future live credential-handle edits. Do not hot reload providers for UI, history, artifact, relay, state, or daemon socket/websocket settings.

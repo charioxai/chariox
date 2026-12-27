@@ -526,7 +526,6 @@ export type CharioxUserConfig = {
       backend?: "sqlite"
       path?: string
       retention_days?: number
-      max_size_mb?: number
       keep_pinned_sessions?: boolean
       archive_inactive_after_days?: number
       archive_deleted_agents?: boolean
