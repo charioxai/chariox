@@ -95,7 +95,8 @@ async function checkRestoredHistory(firstAction) {
   let holdNext = false;
   let holdBack = false;
   const server = createServer((request, response) => {
-    if (slowRestore && request.url === '/page-c') {
+    if (slowRestore && request.url === slowRestore) {
+      response.setHeader('Content-Type', 'text/html; charset=utf-8');
       slowRestore = false;
       setTimeout(() => response.end('<title>Slow page C</title>'), 2_000);
       return;
@@ -141,6 +142,8 @@ async function checkRestoredHistory(firstAction) {
     const publicImgUrl = `${origin}/qr.png?data=public-qr`;
     const secretValue = 'synthetic-vault-secret-664';
     const secretImgUrl = `${origin}/qr.png?data=${secretValue}`;
+    const single = firstAction === 'no earlier page' && await host.request({ op: 'open', url: `${origin}/single` });
+    if (single) await waitForTab(host, single.tab_id, t => t.title === 'Page /single', 'single page loaded');
     const publicImgTab = (await host.request({ op: 'open', url: publicImgUrl })).tab_id;
     await waitForTab(host, publicImgTab, t => t.url === publicImgUrl, 'public image tab loaded');
     const secretImgTab = (await host.request({ op: 'open', url: secretImgUrl })).tab_id;
@@ -167,7 +170,19 @@ async function checkRestoredHistory(firstAction) {
     // 4. Verify A -> B -> C tab restored on C with full Back/Forward traversal (never about:blank), including via _display_input toolbar path.
     await waitForTab(host, tabId, t => t.url === `${origin}/page-c` && t.can_go_back === true && t.can_go_forward === false, 'restored on page-c with can_go_back=true');
     const agent = { focused_agent: true, observed_by: 'agent:history-restore' };
-    slowRestore = firstAction === 'slow';
+    if (single) {
+      slowRestore = '/single';
+      const showing = host.request({ op: 'show_tab', tab_id: single.tab_id, generation: started.generation });
+      for (let i = 0; slowRestore && i < 100; i++) await delay(20);
+      assert.equal(slowRestore, false, 'single page is loading');
+      await host.request({
+        op: 'input', tab_id: single.tab_id, generation: started.generation, _display_input: true,
+        input: { kind: 'key', key: 'BrowserBack' },
+      });
+      await showing;
+      await waitForTab(host, single.tab_id, t => t.title === 'Slow page C' && !t.can_go_back, 'Back with no history lets the page arrive');
+    }
+    slowRestore = firstAction === 'slow' && '/page-c';
     if (firstAction === 'show' || slowRestore) {
       await host.request({ op: 'show_tab', tab_id: tabId, generation: host.generation });
       await waitForTab(host, tabId, t => t.url === `${origin}/page-c` && t.can_go_back && !t.can_go_forward, 'opening the restored tab shows page-c');
@@ -282,7 +297,7 @@ async function checkRestoredHistory(firstAction) {
   }
 }
 
-for (const firstAction of ['show', 'toolbar', 'agent', 'silent', 'opening', 'timed out', 'second Back', 'slow']) {
+for (const firstAction of ['show', 'toolbar', 'agent', 'silent', 'opening', 'timed out', 'second Back', 'slow', 'no earlier page']) {
   test(`row 664: Tab back/forward history survives restart without synthetic about:blank, and MD-5 redaction holds (${firstAction})`,
     { timeout: 120_000 }, () => checkRestoredHistory(firstAction));
 }

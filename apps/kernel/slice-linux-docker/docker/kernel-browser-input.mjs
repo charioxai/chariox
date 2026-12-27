@@ -164,12 +164,23 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       const cache = browser.navigationHistoryByTarget;
       const revisions = (browser.historyRevisionByTarget ??= new Map());
       const RETRY_HISTORY_READ = Symbol("retry_history_read");
-      const readLive = async () => {
+      const readLive = async attempt => {
         const liveBefore = liveCommittedDocumentId(browser, tab.target_id);
         if (liveBefore && liveBefore !== tab.document_id) {
           throw new BrowserActionError("stale_document_reference", "browser document changed before reading history");
         }
-        const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+        let history;
+        try {
+          history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+        } catch (error) {
+          // A committed page may still be attaching. Recheck the document and
+          // revision on the next attempt, before any navigation has been sent.
+          if (attempt === 3 || error.code !== "browser_cdp_command_failed"
+            || error.message !== "Page.getNavigationHistory: Not attached to an active page") throw error;
+          await new Promise(resolve => setTimeout(resolve, 25 * 2 ** attempt));
+          assertNotCancelled(signal);
+          return RETRY_HISTORY_READ;
+        }
         const liveAfter = liveCommittedDocumentId(browser, tab.target_id);
         if (liveAfter && liveAfter !== tab.document_id) {
           throw new BrowserActionError("stale_document_reference", "browser document changed while reading history");
@@ -193,8 +204,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         revisions.set(tab.target_id, claimedRevision);
         const rawHistory = hit
           ? { currentIndex: cached.currentIndex, entries: cached.entries }
-          : await readLive();
-        if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
+          : await readLive(attempt);
+        if (rawHistory === RETRY_HISTORY_READ || (revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
           allowCache = false;
           continue;
         }

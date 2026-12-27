@@ -603,6 +603,30 @@ test('MP-08/MP-10: the toolbar history keys navigate Chromium history without in
   assert(!sent.some(x=>x.method==='Input.dispatchKeyEvent'));
  }
 });
+test('Back retries only the history read while Chrome attaches the current page', async () => {
+  for (const outcome of ['ready', 'changed', 'detached', 'other']) {
+    const { browser, sent } = fixture();
+    const { connection } = await browser.resolvePageTarget();
+    const send = connection.send;
+    const refusal = Object.assign(new Error(outcome === 'other'
+      ? 'Page.getNavigationHistory: another error'
+      : 'Page.getNavigationHistory: Not attached to an active page'), { code: 'browser_cdp_command_failed' });
+    let reads = 0;
+    connection.send = async (method, params) => {
+      if (method !== 'Page.getNavigationHistory') return send(method, params);
+      reads++;
+      if (outcome === 'changed') browser.documentIdsByTarget = new Map([[tab.target_id, 'other']]);
+      if (reads === 1 || outcome === 'detached') throw refusal;
+      return { currentIndex: 1, entries: [{ id: 11 }, { id: 22 }] };
+    };
+    const back = inputHostTab(browser, tab, { kind: 'key', key: 'BrowserBack' });
+    if (outcome === 'ready') await back;
+    else if (outcome === 'changed') await assert.rejects(back, { code: 'stale_document_reference' });
+    else await assert.rejects(back, error => error === refusal);
+    assert.equal(reads, outcome === 'ready' ? 2 : outcome === 'detached' ? 4 : 1);
+    assert.equal(sent.filter(item => item.method === 'Page.navigateToHistoryEntry').length, outcome === 'ready' ? 1 : 0);
+  }
+});
 test('MP-08/MP-10: Alt-arrow in a page (macOS Option-arrow caret movement) stays page input, never history', async () => {
  for (const key of ['ArrowLeft', 'ArrowRight']) {
   const {browser,sent}=fixture();

@@ -3689,9 +3689,13 @@ export class KernelBrowserHost {
     // An agent's address does the same while the next page is still on its way: no page is there to be named.
     const arriving = this.browser?.arrivingTargets?.has(this.tabs.get(command.tab_id)?.target_id) === true;
     const anyDocument = command.op === "navigate" && (!agentRequest || arriving) && typeof command.document_id !== "string";
+    // Only interrupt a restore for a key that can actually move this tab.
     // A renderer waiting on the saved URL cannot answer Page.getFrameTree.
-    const opening = historyKey && this.resumingRestoreTabs?.get(command.tab_id);
-    if (historyKey && (opening || this.deferredRestoreTabs?.get(command.tab_id)?.navigated)) {
+    const saved = historyKey && this.tabHistory.savedNavigationState(command.tab_id);
+    const historyStep = saved && (inputKey === 'BrowserBack' ? saved.can_go_back : saved.can_go_forward)
+      && (typeof command.document_id !== 'string' || command.document_id === this.tabs.get(command.tab_id)?.document_id);
+    const opening = historyStep && this.resumingRestoreTabs?.get(command.tab_id);
+    if (historyStep && (opening || this.deferredRestoreTabs?.get(command.tab_id)?.navigated)) {
       const owned = this.ownedTab(command);
       try {
         await this.waitForDeferredCommit(owned.tab_id, signal, INPUT_DOCUMENT_WAIT_MS);
@@ -3723,7 +3727,7 @@ export class KernelBrowserHost {
       // can follow this wake to the restored page.
       const resting = historyKey && typeof command.document_id === "string" && this.isDeferredUnloaded(tab.tab_id)
         && command.document_id === this.deferredRestoreTabs.get(tab.tab_id).blankDocId;
-      const resumed = await this.resumeDeferredRestore(tab.tab_id, { waitForCommit, historyKey, signal });
+      const resumed = await this.resumeDeferredRestore(tab.tab_id, { waitForCommit, historyKey: historyStep, signal });
       tab = this.tabs.get(tab.tab_id) ?? tab;
       const liveDoc = this.browser.documentIdsByTarget?.get(tab.target_id);
       if (typeof liveDoc === "string" && liveDoc && tab.document_id !== liveDoc) tab.document_id = liveDoc;
