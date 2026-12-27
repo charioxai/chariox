@@ -21,12 +21,8 @@ import { Icon } from "../../icon.js"
 import { displayParty, muteLabel } from "./caller-heading.js"
 import { CallAgentConnecting, CallAgentWhy } from "./call-agent-why.js"
 import { handOverInstructionMaxLength } from "./phone-in-call.js"
-import { audioRouteFailureMessage, callActionErrorDismissMs, isStickyCallAudioWarning, PhoneWindow } from "./phone-window.js"
+import { audioRouteFailureMessage, callActionErrorDismissMs, isStickyCallAudioWarning, phoneActionFailureMessage, PhoneWindow } from "./phone-window.js"
 import { useHandOver } from "./use-hand-over.js"
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
 
 export const personCallBannerStyles = `
 .terminal-os .shell.variant-a:not(.browser-popout-shell)[data-has-call-dock="true"] { grid-template-areas: "system system" "dock call-bar" "dock desktop" "dock prompt"; grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
@@ -165,7 +161,11 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     return () => clearTimeout(timer)
   }, [actionError])
 
-  const perform = async (action: () => Promise<PhoneActionOutcome | null>, stillShown = () => true) => {
+  const perform = async (
+    action: () => Promise<PhoneActionOutcome | null>,
+    stillShown = () => true,
+    fallback = "Couldn’t update the call",
+  ) => {
     setActionError(null)
     try {
       const outcome = await action()
@@ -180,12 +180,12 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
         await resync()
         return
       }
-      showActionError(errorMessage(err))
+      showActionError(phoneActionFailureMessage(err, fallback))
       throw err
     }
   }
-  const callAction = useAction("phone.banner-action", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown))
-  const hangupAction = useAction("phone.banner-hangup", (action: () => Promise<PhoneActionOutcome | null>, stillShown?: () => boolean) => perform(action, stillShown))
+  const callAction = useAction("phone.banner-action", (action: () => Promise<PhoneActionOutcome>, stillShown?: () => boolean) => perform(action, stillShown, "Couldn’t update the call"))
+  const hangupAction = useAction("phone.banner-hangup", (action: () => Promise<PhoneActionOutcome | null>, stillShown?: () => boolean) => perform(action, stillShown, "Couldn’t end the call"))
   const handOverAction = useHandOver(activeCallId, perform)
 
   if (!activeCall) return null

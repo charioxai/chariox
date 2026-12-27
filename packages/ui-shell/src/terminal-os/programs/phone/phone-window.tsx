@@ -26,7 +26,7 @@ import {
   missedCallsCount,
 } from "@chariox/terminal-domain/phone"
 import { readKernelDefaultInputMuted, unmuteKernelDefaultInput } from "../../data/device-input-mute.js"
-import { useAction, useKeyedAction } from "../../data/use-action.js"
+import { useAction, useKeyedAction, isBrowserFetchError } from "../../data/use-action.js"
 import { useRecentCallDetail } from "../../data/use-call-transcript.js"
 import { useContactsData } from "../../data/use-contacts-client.js"
 import { ContactPhotosContext } from "../../data/use-contact-photo.js"
@@ -98,6 +98,13 @@ function withoutPage(unavailable: CallAgentUnavailable | null | undefined): Call
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Replaces raw browser fetch/network text with a plain sentence while preserving real machine/modem answers. */
+export function phoneActionFailureMessage(error: unknown, fallback: string): string {
+  const raw = errorMessage(error).trim()
+  if (!raw || isBrowserFetchError(error)) return `${fallback}. Try again.`
+  return raw
 }
 
 export function audioRouteFailureMessage(
@@ -285,7 +292,11 @@ export const PhoneWindow = memo(function PhoneWindow({
     }
   }
 
-  const perform = async (action: () => Promise<PhoneActionOutcome>, stillShown = () => true) => {
+  const perform = async (
+    action: () => Promise<PhoneActionOutcome>,
+    stillShown = () => true,
+    fallback = "Couldn’t update the call",
+  ) => {
     setActionError(null)
     try {
       const outcome = await action()
@@ -306,18 +317,18 @@ export const PhoneWindow = memo(function PhoneWindow({
         setSourceMicMuted(true)
         return
       }
-      showActionError(errorMessage(err))
+      showActionError(phoneActionFailureMessage(err, fallback))
       throw err
     }
   }
-  const placeAction = useAction("phone.place", (action: () => Promise<PhoneActionOutcome>) => perform(action))
+  const placeAction = useAction("phone.place", (action: () => Promise<PhoneActionOutcome>) => perform(action, () => true, "Couldn’t start the call"))
   const callAction = useKeyedAction(
     "phone.action",
-    (callId: string, _action: () => Promise<PhoneActionOutcome>) => callId,
-    async (callId: string, action: () => Promise<PhoneActionOutcome>) => {
+    (callId: string, _action: () => Promise<PhoneActionOutcome>, _fallback?: string) => callId,
+    async (callId: string, action: () => Promise<PhoneActionOutcome>, fallback?: string) => {
       setPendingCallIds(current => current.includes(callId) ? current : [...current, callId])
       try {
-        await perform(action, () => shownCallRef.current === callId)
+        await perform(action, () => shownCallRef.current === callId, fallback)
       } finally {
         setPendingCallIds(current => current.filter(id => id !== callId))
       }
@@ -329,7 +340,7 @@ export const PhoneWindow = memo(function PhoneWindow({
     async (callId: string, action: () => Promise<PhoneActionOutcome>) => {
       setHangingUpCallIds(current => current.includes(callId) ? current : [...current, callId])
       try {
-        await perform(action, () => shownCallRef.current === callId)
+        await perform(action, () => shownCallRef.current === callId, "Couldn’t end the call")
       } finally {
         setHangingUpCallIds(current => current.filter(id => id !== callId))
       }
@@ -339,7 +350,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   const callBusy = activeCallId !== null && pendingCallIds.includes(activeCallId)
   const hangingUp = activeCallId !== null && hangingUpCallIds.includes(activeCallId)
   const dialBusy = placeAction.busy
-  const runCallAction = (callId: string, action: () => Promise<PhoneActionOutcome>) => callAction.run(callId, action)
+  const runCallAction = (callId: string, action: () => Promise<PhoneActionOutcome>, fallback?: string) => callAction.run(callId, action, fallback)
   // A modem can accept the request and fail later. Only explain the attempt where the person dialled,
   // and let it go when they open Calls or the call itself where the list and detail already show it.
   const ended = attempt && client === attempt.client && !activeCall
@@ -419,7 +430,7 @@ export const PhoneWindow = memo(function PhoneWindow({
     })
   }
 
-  const runClaimedAction = (callId: string, action: () => Promise<PhoneActionOutcome>) => {
+  const runClaimedAction = (callId: string, action: () => Promise<PhoneActionOutcome>, fallback?: string) => {
     if (!client || pendingCallIds.includes(callId)) return
     const kernelId = client.kernelId
     onClaimRemoteCall?.({ kernelId, callId })
@@ -441,7 +452,7 @@ export const PhoneWindow = memo(function PhoneWindow({
         onReleaseRemoteCall?.(kernelId, callId)
         throw err
       }
-    })
+    }, fallback)
   }
 
   useEffect(() => {
@@ -581,7 +592,7 @@ export const PhoneWindow = memo(function PhoneWindow({
               const callId = activeCall.call_id
               void runCallAction(callId, () => client.sendDtmf(callId, tone))
             }}
-            onAnswer={() => runClaimedAction(activeCall.call_id, () => client.answer(activeCall.call_id, { kind: "person" }))}
+            onAnswer={() => runClaimedAction(activeCall.call_id, () => client.answer(activeCall.call_id, { kind: "person" }), "Couldn’t answer the call")}
             onDecline={() => {
               const callId = activeCall.call_id
               const kernelId = client.kernelId
@@ -594,7 +605,7 @@ export const PhoneWindow = memo(function PhoneWindow({
                   if (isCallMovedOn(err)) onReleaseRemoteCall?.(kernelId, callId)
                   throw err
                 }
-              })
+              }, "Couldn’t decline the call")
             }}
             onHangup={() => {
               const callId = activeCall.call_id

@@ -11,6 +11,12 @@ const recordKey = <T, P>(kernel: KernelId | null, resource: Resource<T, P>, para
 const internalIdentifier = /`[^`]*[0-9a-f]{8,}[^`]*`|\b[0-9a-f]{12,}\b/i
 const browserFetchError = /^(?:typeerror:\s*)?(?:failed to fetch|load failed|networkerror(?:\s+when\s+attempting\s+to\s+fetch\s+resource)?|the network connection was lost|network request failed)\.?$/i
 
+/** True when an error carries only the browser's raw network/fetch text rather than a machine answer. */
+export function isBrowserFetchError(error: unknown): boolean {
+  const raw = (error instanceof Error ? error.message : typeof error === "string" ? error : "").trim()
+  return browserFetchError.test(raw)
+}
+
 export interface RollbackNoticeDetails {
   readonly machineName?: string | null | undefined
   readonly revertedTo?: string | null | undefined
@@ -52,7 +58,7 @@ export function formatRollbackReason(fallback: string, error: unknown, details?:
   const summary = fallback.replace(/[.:\s]+$/, "")
   const raw = (error instanceof Error ? error.message : typeof error === "string" ? error : "").trim()
   const back = details?.revertedTo?.trim()
-  if (browserFetchError.test(raw)) {
+  if (isBrowserFetchError(error)) {
     const base = `${summary}. Try again.`
     return back ? `${base} It’s back to ${back}.` : base
   }

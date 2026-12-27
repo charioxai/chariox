@@ -2256,3 +2256,26 @@ test("Row 2259: waiting Mute/Speaker/Hang up buttons render visible waiting indi
     "battery-saving selector for full-screen Hang up strictly beats lazy phone-conversation specificity",
   )
 })
+
+test("row 2212: placing a call when the machine connection drops shows plain guidance instead of raw Failed to fetch", async t => {
+  const client = new FakePhoneClient()
+  client.place = async () => { throw new TypeError("Failed to fetch") }
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+
+  await click("[data-dial-key='5']")
+  await click("[data-dial-key='5']")
+  await click("[data-dial-key='5']")
+  await click("[data-action='phone-place-call']")
+  await settle()
+
+  const notice = host.querySelector("[data-phone-error] .phone-error-text")?.textContent
+  assert.equal(notice, "Couldn’t start the call. Try again.")
+  assert.doesNotMatch(notice ?? "", /Failed to fetch/i)
+
+  // Real machine/modem messages remain intact.
+  client.place = async () => { throw new Error("No SIM card inserted.") }
+  await click("[data-action='phone-place-call']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error] .phone-error-text")?.textContent, "No SIM card inserted.")
+})
