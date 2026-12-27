@@ -332,7 +332,7 @@ jobs:
 
       - name: Download kernel library test binaries
         # Row 2551: actions/download-artifact@v4 can stop halfway and still exit 0;
-        # Azure Blob throttling to self-hosted runners runs ~0.74 MiB/s (~19m for 847 MB),
+        # GitHub artifact storage throttling to self-hosted runners runs ~0.74 MiB/s (~19m for 847 MB),
         # so cap each attempt at 30 min, verify manifest.json and every binary it names,
         # clear and retry once, then fail closed in the verify step before tests run.
         uses: actions/download-artifact@v4
