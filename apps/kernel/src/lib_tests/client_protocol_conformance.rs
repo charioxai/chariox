@@ -110,17 +110,34 @@ fn client_protocol_conformance_gate_covers_required_surfaces_and_axes() {
             "test \"$(claude --version)\" = \"2.1.296 (Claude Code)\"",
             "cargo test --locked -p chariox-kernel --no-default-features --features test-group-surface client_protocol_conformance",
             "cargo test --workspace",
-            "node --test scripts/*.test.mjs scripts/checks/*.test.mjs scripts/drills/live-drill-record.test.mjs",
-            "pnpm run test:review-regressions",
-            "pnpm run test:slice-provisioner",
-            "pnpm -r --no-bail --workspace-concurrency=1 run test",
+            "node scripts/run-node-tests.mjs --no-bail",
+        ],
+        &mut failures,
+    );
+    assert_file_contains(
+        "scripts/run-node-tests.mjs",
+        &[
+            "listTests(\"scripts\")",
+            "listTests(\"scripts/checks\")",
+            "scripts/drills/live-drill-record.test.mjs",
+            "test:review-regressions",
+            "test:slice-provisioner",
+            "--no-bail",
+            "--workspace-concurrency=1",
         ],
         &mut failures,
     );
     let ci_yaml = read_repo_file(".github/workflows/ci.yml");
     let runner_py = read_repo_file("scripts/ci/run-rust-tests.py");
     validate_ci_rust_test_coverage(&ci_yaml, &runner_py, &mut failures);
-    assert_file_contains("package.json", &["\"protocol:conformance\""], &mut failures);
+    assert_file_contains(
+        "package.json",
+        &[
+            "\"protocol:conformance\"",
+            "node scripts/run-node-tests.mjs",
+        ],
+        &mut failures,
+    );
 
     assert!(
         failures.is_empty(),

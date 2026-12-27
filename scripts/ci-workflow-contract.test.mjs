@@ -484,15 +484,24 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
 })
 
 test("node CI job runs workspace tests with --no-bail and fails non-zero listing all failing packages", async t => {
+  const { nodeTestGroups } = await import("./run-node-tests.mjs")
+  const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
   const nodeJobStart = workflow.indexOf("\n  node:\n")
   const nextJobStart = workflow.indexOf("\n  python:\n", nodeJobStart + 1)
   assert.ok(nodeJobStart >= 0 && nextJobStart > nodeJobStart, "node job block must exist in ci.yml")
   const nodeJob = workflow.slice(nodeJobStart, nextJobStart)
-  assert.match(nodeJob, /node --test scripts\/\*\.test\.mjs scripts\/checks\/\*\.test\.mjs scripts\/drills\/live-drill-record\.test\.mjs/)
-  assert.match(nodeJob, /pnpm run test:review-regressions/)
-  assert.match(nodeJob, /pnpm run test:slice-provisioner/)
-  assert.match(nodeJob, /pnpm run test:browser-session-import/)
-  assert.match(nodeJob, /pnpm -r --no-bail --workspace-concurrency=1 run test/)
+  assert.match(nodeJob, /node scripts\/run-node-tests\.mjs --no-bail/)
+  assert.equal(pkg.scripts.test, "node scripts/run-node-tests.mjs")
+  const groups = nodeTestGroups({ noBail: true })
+  assert.deepEqual(
+    groups.map(group => group.name),
+    ["root-scripts", "review-regressions", "slice-provisioner", "browser-session-import", "workspace-packages"],
+  )
+  assert.ok(groups[0].args.includes("scripts/drills/live-drill-record.test.mjs"))
+  assert.deepEqual(groups[1].args, ["run", "test:review-regressions"])
+  assert.deepEqual(groups[2].args, ["run", "test:slice-provisioner"])
+  assert.deepEqual(groups[3].args, ["run", "test:browser-session-import"])
+  assert.deepEqual(groups[4].args, ["-r", "--no-bail", "--workspace-concurrency=1", "run", "test"])
 
   const root = await mkdtemp(join(tmpdir(), "pnpm-no-bail-proof-"))
   t.after(() => rm(root, { recursive: true, force: true }))

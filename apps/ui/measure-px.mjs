@@ -7,14 +7,14 @@ export function roundTenthPx(value) {
   return Math.round(value * 10) / 10 + 0
 }
 
-/** True when `value` is at least `minimum` after rounding to a tenth of a pixel. */
+/** True when `value` is at least `minimum` within a tenth-of-a-pixel tolerance on their difference. */
 export function atLeastPx(value, minimum) {
-  return roundTenthPx(value) >= minimum
+  return roundTenthPx(value - minimum) >= 0
 }
 
-/** True when `value` is at most `maximum` after rounding to a tenth of a pixel. */
+/** True when `value` is at most `maximum` within a tenth-of-a-pixel tolerance on their difference. */
 export function atMostPx(value, maximum) {
-  return roundTenthPx(value) <= maximum
+  return roundTenthPx(value - maximum) <= 0
 }
 
 /** Wait until all finite running animations on the element's document have ended. */
