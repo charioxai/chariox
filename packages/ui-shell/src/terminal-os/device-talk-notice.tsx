@@ -22,7 +22,6 @@ export const deviceTalkNoticeStyles = `
   border: 1px solid var(--line, rgba(255, 255, 255, 0.18));
   background: var(--panel, #1b1d22);
   color: var(--ink, #f5f5f7);
-  font-size: var(--ui-text-small, 14px);
   font-weight: 600;
   line-height: 1.3;
   text-align: center;
