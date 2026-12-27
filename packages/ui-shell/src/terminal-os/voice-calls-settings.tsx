@@ -245,6 +245,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
             ? `${formatTime(policy.quiet_hours.start_hour, policy.quiet_hours.start_minute)}–${formatTime(policy.quiet_hours.end_hour, policy.quiet_hours.end_minute)}`
             : "Off"}
         </small>
+        <span data-menu-anchor><Icon name="chevron" className="choice-row-chevron" /></span>
       </NavRowButton>
 
       {policy.quiet_hours ? (
