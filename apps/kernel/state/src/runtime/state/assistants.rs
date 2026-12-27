@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1134: the person's assistants on this machine (`docs/ASSISTANTS.md`). An assistant's thread is
 //! a hidden Room of its own; this module keeps the records on those Rooms: who is the default, names,
 //! and what clients see. Creating the thread's Room goes through `CreateSession`
@@ -555,6 +558,7 @@ impl KernelRuntimeState {
             execution_mode: effective_config.mode,
             permission_level: effective_config.permission_level,
             working_directory: directory,
+            resume_state: agent.provider_resume_state().for_launch(),
         }
     }
 
@@ -609,7 +613,8 @@ impl KernelRuntimeState {
                 Some(&session),
             ),
         )
-        .with_working_directory(PathBuf::from(&profile.working_directory));
+        .with_working_directory(PathBuf::from(&profile.working_directory))
+        .with_resume_state(profile.resume_state.clone());
         Some((request, profile))
     }
 
@@ -843,6 +848,7 @@ struct AssistantPrewarmProfile {
     execution_mode: crate::provider::AgentExecutionMode,
     permission_level: crate::provider::AgentPermissionLevel,
     working_directory: String,
+    resume_state: crate::provider::ProviderResumeState,
 }
 
 #[allow(clippy::large_enum_variant)]

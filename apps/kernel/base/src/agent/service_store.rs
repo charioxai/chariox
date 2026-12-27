@@ -482,9 +482,12 @@ impl AgentServiceStore {
                     &account_selection,
                     model.as_deref(),
                 );
-                let merged_resume = run
-                    .resume_state()
-                    .with_preserved_remembered_sessions(&transitioned);
+                let merged_resume = if run.resume_state().is_empty() {
+                    transitioned
+                } else {
+                    run.resume_state()
+                        .with_preserved_remembered_sessions(&transitioned)
+                };
                 agents.set_agent_runtime_profile_with_account_profile(
                     agent_id,
                     run.provider(),
