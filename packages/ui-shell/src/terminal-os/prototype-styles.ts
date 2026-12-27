@@ -580,7 +580,8 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
   .files-sync-peer,
   .files-sync-note,
   .files-sync-field,
-  .slices-sub
+  .slices-sub,
+  .center-card-command-approval .ap-code pre
 ) {
   font-size: var(--ui-text-small) !important;
   line-height: 1.33;

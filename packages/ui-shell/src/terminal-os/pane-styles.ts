@@ -38,6 +38,7 @@
 // - An image keeps its own aspect ratio inside the reading column and a viewport-sized height, with nothing drawn around it.
 // - A drawn figure (an svg block, a Mermaid diagram) has text to read: it takes the reading column's width, so its labels grow with it, and a tall one keeps its shape inside the cap.
 export const paneStyles = `
+.shell :is(.ap-code, .ap-code *),
 .shell .agent-pane .ap :is(.ap-code, .ap-code *, code, code *, .ap-mono, a.ap-path) { font-family: "Bitstream Vera Sans Mono", monospace !important; }
 .terminal-os {
 interpolate-size: allow-keywords;
