@@ -4,9 +4,9 @@
 export const phoneServiceStyles = `
 @media (max-width: 700px) {
   .terminal-os .shell :is(.shell-overlay:not([data-leaving]),.workflow-canvas-shell,.inventory-table-scroll)[hidden] { display: none; }
-  .terminal-os .shell .phone-service-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--touch-target); height: auto; overflow-wrap: anywhere; white-space: normal; }
-  .terminal-os .shell .phone-service-row > span { flex: 1 1 auto; min-width: 0; text-align: left; }
-  .terminal-os .shell .phone-service-row > .icon { flex: none; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
+  .terminal-os :is(.shell, .phone-machine-detail) .phone-service-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--touch-target); height: auto; overflow-wrap: anywhere; white-space: normal; }
+  .terminal-os :is(.shell, .phone-machine-detail) .phone-service-row > span { flex: 1 1 auto; min-width: 0; text-align: left; }
+  .terminal-os :is(.shell, .phone-machine-detail) .phone-service-row > .icon { flex: none; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os .phone-service-section :is(button,input:not([type=checkbox]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
   .terminal-os .phone-service-section :is(dl > div,.workflow-edge-turn-schema) { display: flex; justify-content: space-between; gap: var(--density-gap); overflow-wrap: anywhere; }
   .terminal-os .shell .skills-design :is(.skills-button,.skills-state,.skills-row-main,.window-action,.skills-tab) { min-height: var(--touch-target); }
@@ -75,6 +75,17 @@ export const phoneServiceStyles = `
   .terminal-os .shell .machines-view { padding: 0 var(--density-gap) var(--phone-prompt-reserve,4rem); }
   .terminal-os .shell .machines-view :is(.window-action,.room-setup-row,.center-row-open,.window-tab,.nav-row,.machines-removed-row button) { min-height: var(--touch-target); }
   .terminal-os .shell .machines-view .window-action { min-width: var(--touch-target); }
+  .terminal-os .shell .machines-view [data-inventory-table] > tbody > tr[data-machine-node="machine"] > th,
+  .terminal-os .shell .machines-view [data-inventory-table] > tbody > tr[data-machine-node="machine"] > td:last-child { padding: 0; }
+  .terminal-os .shell .machines-view .machines-menu-slot { display: none; }
+  .terminal-os .shell .machines-view .phone-machine-row { display: flex; align-items: center; gap: var(--density-gap); min-height: var(--touch-target); height: auto; padding: var(--density-gap) var(--density-pad-inline); border-radius: 0; color: var(--ink); white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os .shell .machines-view .phone-machine-row-main { flex: 1 1 auto; min-width: 0; display: grid; gap: calc(var(--density-pad-block) / 2); }
+  .terminal-os .shell .machines-view .phone-machine-row-head { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: calc(var(--density-pad-block) / 2) var(--density-gap); min-width: 0; }
+  .terminal-os .shell .machines-view .phone-machine-row-name { color: var(--ink); font-weight: 500; min-width: 0; }
+  .terminal-os .shell .machines-view .phone-machine-row-state { color: var(--muted); font-size: var(--ui-text-small); flex: 0 1 auto; min-width: 0; }
+  .terminal-os .shell .machines-view .phone-machine-row-state .machines-status { gap: calc(var(--density-pad-block) * 1.5); }
+  .terminal-os .shell .machines-view .phone-machine-row-detail, .terminal-os .shell .machines-view .phone-machine-row-notes small { display: block; color: var(--muted); font-size: var(--ui-text-small); line-height: 1.35; }
+  .terminal-os .shell .machines-view .phone-machine-row > .icon { flex: none; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os .phone-machine-detail dl > div { display: flex; justify-content: space-between; padding: var(--density-radius) 0; border-bottom: var(--rule); }
   .terminal-os .phone-machine-detail :is(.nav-row,.window-action), .terminal-os .phone-workflow-picker .nav-row { min-height: var(--touch-target); }
   .terminal-os .phone-machine-detail :is(.nav-row,strong,p), .terminal-os .phone-workflow-picker .nav-row { overflow-wrap: anywhere; white-space: normal; }

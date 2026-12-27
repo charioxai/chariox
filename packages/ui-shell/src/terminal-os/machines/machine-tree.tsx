@@ -273,11 +273,24 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
   </tr>{!collapsed.has(node.id) && ordered(node.children).map(child => render(child, depth + 1, row))}</Fragment>
   const machine = (row: Row) => {
     const open = expanded.has(row.id)
+    const rowDetail = detail(row)
+    const rowState = state(row, waitingCount(row.node))
+    const notes = screenNotes(row)
     return <Fragment key={row.id}><tr onContextMenu={openActions} data-machine-id={row.id} data-machine-name={row.name} data-machine-status={row.status ?? undefined} data-machine-node="machine" data-node-id={row.node.id}>
-      <th scope="row">{phone ? <ActionControl action="machine.view"><button className="nav-row" data-phone-machine-open onClick={event => {
+      <th scope="row">{phone ? <ActionControl action="machine.view"><button className="nav-row phone-machine-row" data-phone-machine-open onClick={event => {
         event.currentTarget.focus(); setPhonePath([row.node.id])
-      }}>{row.name}</button></ActionControl> : identity(row.node, open, () => setExpanded(before => toggle(before, row.id)), 0, row.name, detail(row), screenNotes(row))}</th>
-      <td>{state(row, waitingCount(row.node))}</td>{metrics(row.node)}
+      }}>
+        <span className="phone-machine-row-main">
+          <span className="phone-machine-row-head">
+            <span className="phone-machine-row-name">{row.name}</span>
+            {rowState && <span className="phone-machine-row-state">{rowState}</span>}
+          </span>
+          {rowDetail && <small className="phone-machine-row-detail">{rowDetail}</small>}
+          {notes.length > 0 && <span className="phone-machine-row-notes">{notes}</span>}
+        </span>
+        <Icon name="chevron"/>
+      </button></ActionControl> : identity(row.node, open, () => setExpanded(before => toggle(before, row.id)), 0, row.name, rowDetail, notes)}</th>
+      <td>{phone ? null : rowState}</td>{metrics(row.node)}
       <td>{menu(row)}</td>
     </tr>{open && ordered(row.node.children).map(child => render(child, 1, row))}</Fragment>
   }
@@ -295,7 +308,7 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
         {depth === 0 ? <>{state(pathRow, waitingCount(current))}{screenNotes(pathRow).map(note => <p key={note.key}>{note}</p>)}</> : stateCell(current, waitingCount(current), pathRow)}
         <dl>{load(current).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
         {depth === 0 ? menu(pathRow) : actions(current)}
-        {ordered(current.children).map(child => <ActionControl key={child.id} action="machine.view"><button key={child.id} className="nav-row" onClick={event => { event.currentTarget.focus(); setPhonePath(path => [...path.slice(0, depth + 1), child.id]) }}>{child.label}</button></ActionControl>)}
+        {ordered(current.children).map(child => <ActionControl key={child.id} action="machine.view"><button key={child.id} className="nav-row phone-service-row" onClick={event => { event.currentTarget.focus(); setPhonePath(path => [...path.slice(0, depth + 1), child.id]) }}><span>{child.label}</span><Icon name="chevron"/></button></ActionControl>)}
       </Overlay>)
       node = current.children.find(child => child.id === phonePath[depth + 1])
     }
