@@ -70,6 +70,7 @@ export async function navigateBrowser({
   skipDocumentCheck = false,
   reportLoadError = false,
   getDocumentHttpStatus = null,
+  onNavigationStarted = null,
   timeoutMs = undefined,
 }) {
   assertNotCancelled(signal);
@@ -84,6 +85,7 @@ export async function navigateBrowser({
   );
   // An attachment keeps the current document; Chrome reports ERR_ABORTED with isDownload.
   if (result?.isDownload === true) return { target_id: targetId, document_id: documentId, url: normalizedUrl, download_started: true };
+  if (typeof result?.loaderId === "string" && result.loaderId) onNavigationStarted?.(result.loaderId);
   // Chrome shows an error page for a failed load (an HTTP error without a body, an unknown host): that is the page now.
   // An aborted load keeps the current document and stays a failure.
   const hasErrorText = typeof result?.errorText === "string" && result.errorText.length > 0;

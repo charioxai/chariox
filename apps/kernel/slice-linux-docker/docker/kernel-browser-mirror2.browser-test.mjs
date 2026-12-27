@@ -8186,6 +8186,95 @@ test("Row 2532: agent foreground open/navigate grants one-document audible playb
   }
 });
 
+test("Row 2660: a person clicking a link while an agent navigation is under way gets no sound grant", async () => {
+  const sampleRate = 8000, samples = Math.floor(sampleRate * 0.8), dataBytes = samples * 2;
+  const wav = Buffer.alloc(44 + dataBytes);
+  wav.write("RIFF", 0); wav.writeUInt32LE(36 + dataBytes, 4); wav.write("WAVE", 8);
+  wav.write("fmt ", 12); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24); wav.writeUInt32LE(sampleRate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write("data", 36); wav.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < samples; i++) wav.writeInt16LE(Math.round(Math.sin(2 * Math.PI * 440 * i / sampleRate) * 16000), 44 + i * 2);
+
+  let releaseSlow = null;
+  const server = createServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/tone.wav") {
+      res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": wav.length, "Cache-Control": "no-store" });
+      res.end(wav);
+      return;
+    }
+    if (u.pathname === "/start") {
+      const linkTarget = u.searchParams.get("link") || "";
+      res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><body style="margin:0"><a id="go" href=${JSON.stringify(linkTarget)} style="display:block;width:240px;height:120px;background:#ccc">Go</a></body>`);
+      return;
+    }
+    if (u.pathname === "/slow-agent") {
+      const finish = () => {
+        if (res.writableEnded) return;
+        res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+        res.end(`<!doctype html><audio id="a" src="/tone.wav" autoplay loop></audio>`);
+      };
+      releaseSlow = finish;
+      setTimeout(finish, 1500);
+      return;
+    }
+    if (u.pathname === "/person-autoplay") {
+      res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><audio id="a" src="/tone.wav" autoplay loop></audio>`);
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise(resolve => server.listen(0, "0.0.0.0", resolve));
+  const port = server.address().port;
+  const dir = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2660-link-"));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2660-apps-"));
+  const host = new KernelBrowserHost(dir, { appStorageRoot: apps, chromium: new HostChromium(dir, { appStorageRoot: apps, environment: process.env }) });
+  const evalTab = async (tabId, expression) => {
+    const tab = host.tabs.get(tabId);
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    const r = await connection.send("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+    return r?.result?.value;
+  };
+  try {
+    const linkUrl = `http://127.0.0.2:${port}/person-autoplay`;
+    const tab = await host.request({ op: "open", url: `http://127.0.0.1:${port}/start?link=${encodeURIComponent(linkUrl)}` });
+    for (let i = 0; i < 60; i++) {
+      if (await evalTab(tab.tab_id, "document.readyState === 'complete' && !!document.getElementById('go')")) break;
+      await settle(50);
+    }
+    // Start a slow agent foreground navigate; while it is in flight, the person clicks the link on the old page.
+    const agentNav = host.request({
+      op: "navigate", tab_id: tab.tab_id, generation: tab.generation,
+      url: `http://127.0.0.3:${port}/slow-agent`, focused_agent: true, _bring_to_front: true,
+    }).catch(() => null);
+    for (let i = 0; i < 40 && !releaseSlow; i++) await settle(25);
+    await host.request({ op: "input", tab_id: tab.tab_id, generation: tab.generation, input: { kind: "click", x: 80, y: 40 } });
+    // Wait until the person's link page loads on 127.0.0.2 and verify it received no sound grant.
+    let state = null;
+    for (let i = 0; i < 60; i++) {
+      const href = await evalTab(tab.tab_id, "location.href").catch(() => "");
+      if (href === linkUrl) {
+        await settle(500);
+        state = await evalTab(tab.tab_id, `(() => { const a = document.getElementById('a'); return a ? { paused: a.paused, active: Boolean(navigator.userActivation?.hasBeenActive) } : null; })()`);
+        break;
+      }
+      await settle(50);
+    }
+    assert.ok(state, "person link page loaded");
+    assert.equal(state.paused, true, `person link page must stay silent: ${JSON.stringify(state)}`);
+    assert.equal(state.active, false, "person link page must not receive agent user activation");
+    releaseSlow?.();
+    await agentNav;
+  } finally {
+    await host.stop().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});
+
 test("Row 2564: scrolling a new card under a stationary pointer refreshes both JS mouseenter (.hover) and CSS :hover on the kernel page", () => mirrored(
   `<style>
     body { margin: 0; }
