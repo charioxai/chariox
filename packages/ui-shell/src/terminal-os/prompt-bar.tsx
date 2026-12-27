@@ -2208,7 +2208,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             </span>
             {unlockedTalk.talk.state === "listening" ? <DictationWaveform phase="listening" levels={unlockedTalkWaveLevels} /> : null}
           </div>
-        ) : dictation.phase !== "idle" ? <DictationWaveform phase={dictation.phase} levels={dictation.levels} /> : null}
+        ) : dictation.phase !== "idle" ? <DictationWaveform phase={dictation.phase} levels={dictation.levels} levelFeed={dictation.levelFeed} /> : null}
         <span className="prompt-toolbar">
           <PromptFileInput inputRef={fileInput} onFiles={onFileInput} />
           <Suspense fallback={null}><PromptSound navigator={navigator} storage={storage} principal={principal} focusedAgent={agent} kernelId={dictationKernel} openVoiceSettings={openDictationSettings} notify={notify} player={voicePlayer} dictationRecorder={dictationRecorder} speakerBridgeRef={voiceSpeaker} isDictating={dictation.phase !== "idle"} suspended={voiceConversationActive || unlockedTalkRunning || deferReadAloudAfterDoublePress} liveTalkSpeaker={voiceConversationSpeaker} liveTalkSpeakerControlRef={voiceConversationSpeakerControlRef} voiceQuestionNonce={voiceQuestionNonce} onVoiceQuestionHandled={acknowledgeVoiceQuestion} onUserToggle={clearDoublePressReadAloudDefer} onSilenceUnlockedTalk={unlockedTalkRunning ? stopUnlockedTalk : undefined} onBargeIn={handoff => { if (phone.active) input.current?.blur(); else input.current?.focus(); dictation.startFromBargeIn(handoff) }} /></Suspense>

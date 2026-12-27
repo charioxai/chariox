@@ -310,6 +310,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
         <DictationInlineControls
           phase={dictation.phase}
           levels={dictation.levels}
+          levelFeed={dictation.levelFeed}
           cancelAction="messages-dictation-cancel"
           onCancel={cancelFieldDictation}
           stopAction="messages-dictation-stop"
