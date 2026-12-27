@@ -49,11 +49,11 @@ export const phoneQuickStyles = `
   :root[data-theme="dark"] .terminal-os .quick-tile[aria-checked=true] svg { color: color-mix(in srgb, var(--accent) 18%, var(--on-accent)); }
   .terminal-os .device-switch-row { padding: 0 var(--density-pad-inline); }
   .terminal-os .device-switch-row label { min-height: var(--touch-target); justify-content: space-between; }
-  .terminal-os .device-switch { appearance: none; display: inline-flex; align-items: center; box-sizing: border-box; width: calc(var(--density-row-compact) + var(--density-gap) * 2); height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: calc(var(--density-pad-block) / 2); margin: 0; border: var(--rule); border-radius: var(--density-row-compact); background: var(--panel); flex: 0 0 auto; }
-  .terminal-os .device-switch::before { content: ""; height: 100%; aspect-ratio: 1; border-radius: 50%; background: var(--muted); }
-  .terminal-os .device-switch:checked { justify-content: flex-end; background: var(--accent); border-color: var(--accent); }
-  .terminal-os .device-switch:checked::before { background: var(--paper); }
-  .terminal-os .device-switch:disabled { opacity: 0.5; }
+  .terminal-os :is(.device-switch, input[type="checkbox"][role="switch"]) { appearance: none; display: inline-flex; align-items: center; box-sizing: border-box; width: calc(var(--density-row-compact) + var(--density-gap) * 2); height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: calc(var(--density-pad-block) / 2); margin: 0; border: var(--rule); border-radius: var(--density-row-compact); background: var(--panel); flex: 0 0 auto; }
+  .terminal-os :is(.device-switch, input[type="checkbox"][role="switch"])::before { content: ""; height: 100%; aspect-ratio: 1; border-radius: 50%; background: var(--muted); }
+  .terminal-os :is(.device-switch, input[type="checkbox"][role="switch"]):checked { justify-content: flex-end; background: var(--accent); border-color: var(--accent); }
+  .terminal-os :is(.device-switch, input[type="checkbox"][role="switch"]):checked::before { background: var(--paper); }
+  .terminal-os :is(.device-switch, input[type="checkbox"][role="switch"]):disabled { opacity: 0.5; }
   .terminal-os .quick-level { display: grid; grid-template-columns: auto 1fr auto; align-items: center; column-gap: calc(10 * var(--px)); padding: calc(10 * var(--px)) calc(14 * var(--px)) 0; background: var(--panel); border-radius: calc(18 * var(--px)); font-variant-numeric: tabular-nums; }
   .terminal-os .quick-level input[type=range] { grid-column: 1/-1; width: 100%; min-height: var(--touch-target); margin: 0; accent-color: var(--accent); }
   .terminal-os .quick-grip { height: calc(28 * var(--px)); display: grid; place-items: center; }

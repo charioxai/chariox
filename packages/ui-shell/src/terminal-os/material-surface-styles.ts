@@ -145,7 +145,7 @@ ${shell} .center-view .machines-tabs {
 ${shell} :is(.settings-notif-head, .settings-notif-switch-row + .settings-notif-switch-row) {
   border-color: var(--edge);
 }
-${shell} .device-switch:not(:checked) {
+${shell} :is(.device-switch, input[type="checkbox"][role="switch"]):not(:checked) {
   background: var(--mist);
   border-color: var(--edge);
   box-shadow: var(--glass-shine-top);

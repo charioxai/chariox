@@ -316,11 +316,11 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .device-setting-row { display: grid; gap: calc(var(--density-pad-block) / 2); }
 .terminal-os .device-switch-row { padding: 0 var(--density-pad-inline); }
 .terminal-os .device-switch-row label { justify-content: space-between; }
-.terminal-os .device-switch { appearance: none; display: inline-flex; align-items: center; box-sizing: border-box; width: calc(var(--density-row-compact) + var(--density-gap) * 2); height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: calc(var(--density-pad-block) / 2); margin: 0; border: var(--rule); border-radius: var(--density-row-compact); background: var(--panel); flex: 0 0 auto; }
-.terminal-os .device-switch::before { content: ""; height: 100%; aspect-ratio: 1; border-radius: 50%; background: var(--muted); }
-.terminal-os .device-switch:checked { justify-content: flex-end; background: var(--accent); border-color: var(--accent); }
-.terminal-os .device-switch:checked::before { background: var(--paper); }
-.terminal-os .device-switch:disabled { opacity: 0.5; }
+.terminal-os :is(.device-switch, input[type="checkbox"][role="switch"]) { appearance: none; display: inline-flex; align-items: center; box-sizing: border-box; width: calc(var(--density-row-compact) + var(--density-gap) * 2); height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: calc(var(--density-pad-block) / 2); margin: 0; border: var(--rule); border-radius: var(--density-row-compact); background: var(--panel); flex: 0 0 auto; }
+.terminal-os :is(.device-switch, input[type="checkbox"][role="switch"])::before { content: ""; height: 100%; aspect-ratio: 1; border-radius: 50%; background: var(--muted); }
+.terminal-os :is(.device-switch, input[type="checkbox"][role="switch"]):checked { justify-content: flex-end; background: var(--accent); border-color: var(--accent); }
+.terminal-os :is(.device-switch, input[type="checkbox"][role="switch"]):checked::before { background: var(--paper); }
+.terminal-os :is(.device-switch, input[type="checkbox"][role="switch"]):disabled { opacity: 0.5; }
 .terminal-os .device-secret-field-row { display: flex; align-items: center; gap: var(--density-gap); width: 100%; }
 .terminal-os .device-secret-field-row .ui-input { flex: 1 1 auto; min-width: 0; }
 .terminal-os [data-menu-anchor] { display: inline-flex; align-items: center; color: var(--muted); }

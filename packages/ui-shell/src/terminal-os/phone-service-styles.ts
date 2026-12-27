@@ -48,7 +48,10 @@ export const phoneServiceStyles = `
   .terminal-os .settings-shell [data-phone-page-back]:focus-visible { outline-offset: calc(var(--px) * -2); }
   .terminal-os .settings-shell [data-phone-page-back] .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os [data-phone-page-back] .icon { transform: rotate(180deg); }
-  .terminal-os .shell .settings-shell :is(.nav-row,.nav-row-trailing-action,.theme-card,summary,.settings-accounts-kernel,button:not(.settings-app-action),.button-compact.button-compact,input:not([type=checkbox]),select,.device-switch-row) { min-height: var(--touch-target); max-width: 100%; }
+  .terminal-os .shell .settings-shell :is(.nav-row,.nav-row-trailing-action,.theme-card,summary,.settings-accounts-kernel,button,.button-compact.button-compact,input:not([type=checkbox]),select,.device-switch-row) { min-height: var(--touch-target); max-width: 100%; }
+  .terminal-os .shell .settings-shell :is(.nav-row-trailing-action, .settings-app-more) { min-width: var(--touch-target); }
+  .terminal-os .shell .settings-shell .settings-account .nav-row-trailing-action { right: 0; }
+  .terminal-os .shell .settings-shell .settings-account .status-row.settings-account-body { padding-right: calc(var(--touch-target) + var(--density-pad-block)); }
   .terminal-os .shell .settings-shell .settings-kernel-management-row { flex-wrap: wrap; }
   .terminal-os .shell .settings-shell .theme-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .terminal-os .shell .settings-shell .appearance-row { flex-wrap: wrap; }
@@ -66,7 +69,7 @@ export const phoneServiceStyles = `
   .terminal-os .shell .settings-shell .settings-kernel-inventory .settings-kernel-management-row .kernel-choice-name { flex: 1 1 calc(var(--density-row) * 5); }
   .terminal-os .shell .settings-shell .settings-kernel-inventory .settings-kernel-management-row .kernel-choice-name > small { white-space: normal; overflow: visible; text-overflow: clip; }
   .terminal-os .shell .settings-shell .settings-kernel-management-row.settings-app-row { flex-wrap: nowrap; }
-  .terminal-os .shell .settings-shell .settings-kernel-management-row > button:not(:where(.settings-app-action)) { min-height: var(--density-row); padding-inline: calc(var(--density-pad-inline) + var(--density-pad-block)); }
+  .terminal-os .shell .settings-shell .settings-kernel-management-row > button:not(:where(.settings-app-action)) { min-height: var(--touch-target); padding-inline: calc(var(--density-pad-inline) + var(--density-pad-block)); }
   .terminal-os .settings-shell :is(.settings-account-text,.nav-row span,.settings-window-section) { white-space: normal; overflow-wrap: anywhere; }
   .terminal-os .shell .settings-shell .settings-account-top-agents { padding-left: var(--density-pad-inline); }
   .terminal-os .shell .settings-shell .settings-account-top-agent-name { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
