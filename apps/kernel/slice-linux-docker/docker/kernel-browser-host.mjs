@@ -26,7 +26,7 @@ import { DesktopDisplay } from './kernel-desktop-display.mjs';
 import {displayGeometry as geometry,hostViewport,featureOn,chromeBandHeight,pageBound,pageLimit} from './kernel-browser-geometry.mjs';
 import {DisplayCpuGovernor} from './kernel-browser-cpu-governor.mjs';
 // MD-2: sessionless host adapter over the shared controller/CDP implementation.
-import { classifyNavigationLoadError, navigationStillLoading, sendNavigation } from "./browser-controller-compatibility.mjs";
+import { arrivingLoaderId, classifyNavigationLoadError, navigationStillLoading, sendNavigation } from "./browser-controller-compatibility.mjs";
 import { AgentToolRefusal, CaptureRefusal, PointerOutsideViewport, ResizeRefusal, UserDomainRefusal, isTransientTabGroupsError } from "./kernel-browser-refusal.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -144,6 +144,8 @@ export const UNWATCHED_MEDIA_PAUSE_MS = 250;
 export const BACKGROUND_FREEZE_MS = 5_000;
 const SHOWN_IDLE_CHECK_MS = 5_000;
 const PAUSE_MEDIA_TIMEOUT_MS = 600;
+// Row 2701: how long an agent's Open waits, after Chrome's answer, to hear that the page is shown.
+const OPEN_COMMIT_WAIT_MS = 500;
 // Unwatched Tabs pause playing <video> elements (stopping background video playback/30fps decode)
 // while leaving <audio>, Web Audio music, and live MediaStream calls running on Home or behind another tab (Row 1566 / 2285).
 const PAUSE_VIDEO_EXPRESSION = `(() => {
@@ -293,7 +295,7 @@ export class KernelBrowserHost {
     this.backgroundFreezeMs = backgroundFreezeMs;
     this.usedAt = Date.now(); this.running = 0; this.tabRunning = new Map(); this.frozen = null; this.freezing = null; this.freezingShown = null; this.freezingByTarget = new Map();
     this.agentActivity = new Map(); this.tabUnwatchedAt = new Map();
-    this.frozenTargets = new Map(); this.freezingTargets = new Set(); this.mediaPausedTargets = new Set(); this.pausedMedia = new Map(); this.mediaCheckedTargets = new Set(); this.audioPlayingTargets = new Set();
+    this.commitsToRead = new Set(); this.frozenTargets = new Map(); this.freezingTargets = new Set(); this.mediaPausedTargets = new Set(); this.pausedMedia = new Map(); this.mediaCheckedTargets = new Set(); this.audioPlayingTargets = new Set();
     this.activeUploads = new Set();
     this.unwatchedTimer = null; this.unwatchedTimerAt = Infinity;
     this.shownTimer = setInterval(() => { this.freezing ??= this.freezeIdleShown().catch(() => {}).finally(() => { this.freezing = null; }); }, SHOWN_IDLE_CHECK_MS);
@@ -647,7 +649,11 @@ export class KernelBrowserHost {
     this.browser.onPasswordSaveChanged = () => this.stateSignal.notify();
     this.browser.onFrameStoppedLoading = () => this.busyInputs.wake();
     this.requestedPlaybackTargets.clear();
-    this.browser.onDocumentCommitted = (targetId, documentId, sessionId, url) => this.handleRequestedPlaybackCommit(targetId, documentId, sessionId, url);
+    this.commitsToRead.clear();
+    this.browser.onDocumentCommitted = (targetId, documentId, sessionId, url) => {
+      this.noteCommittedDocument(targetId, documentId, url);
+      this.handleRequestedPlaybackCommit(targetId, documentId, sessionId, url);
+    };
     this.browser.onDocumentLoaded = (targetId, documentId, sessionId) => this.handleRequestedPlaybackLoad(targetId, documentId, sessionId);
     this.browser.visitedLinks = this.visitedLinks;
     connection.presentationFence?.bindOwner?.(this.browser, this.timing);
@@ -1839,6 +1845,10 @@ export class KernelBrowserHost {
         }
       }
       this.tabs.set(id, merged);
+      // A page that committed while this read was under way is newer than what the read saw.
+      this.commitsToRead?.delete(tab.target_id);
+      const shown = browser.currentPageFrame?.(tab.target_id)?.frame;
+      if (shown?.loaderId && tab.document_id && shown.loaderId !== tab.document_id) this.noteCommittedDocument(tab.target_id, shown.loaderId, shown.url);
     }
     const nativeAudio = typeof this.tabGroups?.audioStates === "function"
       ? await this.tabGroups.audioStates().catch(() => null)
@@ -2175,7 +2185,7 @@ export class KernelBrowserHost {
                 ? browser.inspectNavigationLoadError(targetId, targetUrl, navResult)
                 : classifyNavigationLoadError({ errorText: navResult?.errorText, url: targetUrl }));
             openNavOutcome = {
-              loader_id: typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null,
+              loader_id: arrivingLoaderId(navResult),
               load_error: loadError,
             };
           } catch (navError) {
@@ -2192,6 +2202,8 @@ export class KernelBrowserHost {
         const currentTab = this.tabs.get(tabId);
         if (currentTab && currentTab.target_id === targetId) currentTab.document_id = openNavOutcome.loader_id;
       }
+      // Row 2701: Chrome's answer to Page.navigate can come before its word that this page (or its error page) is shown.
+      if (openNavOutcome?.loader_id) await this.documentShown(targetId, openNavOutcome.loader_id, signal);
       if (openNavOutcome?.load_error) return { load_error: openNavOutcome.load_error };
       if (openNavOutcome?.still_loading) return { still_loading: true };
     } catch (error) {
@@ -2237,6 +2249,30 @@ export class KernelBrowserHost {
       ).catch(() => null),
       1000,
     );
+  }
+  // Until the browser has heard of the commit, every input that names the new page is refused.
+  async documentShown(targetId, documentId, signal) {
+    const browser = this.browser, deadline = Date.now() + OPEN_COMMIT_WAIT_MS;
+    if (typeof browser?.whenDocumentMoves !== "function") return;
+    while (browser === this.browser && !signal?.aborted) {
+      const now = browser.documentIdsByTarget.get(targetId), left = deadline - Date.now();
+      if (now === documentId || left <= 0) return;
+      const moved = browser.whenDocumentMoves(targetId, now);
+      try { await withinMs(moved.promise, left); } finally { moved.cancel(); }
+    }
+  }
+  // Row 2701: the stored Tab names the page Chrome shows from its commit on, for every reader, not only after the next state
+  // read. The record is replaced, as reconcile does, never changed: a request already under way keeps the page it was checked
+  // against and is refused on the new one. Title and saving still come from the next read (`commitsToRead`).
+  noteCommittedDocument(targetId, documentId, url) {
+    for (const [id, tab] of this.tabs) {
+      if (tab.target_id !== targetId) continue;
+      if (tab.document_id === documentId) return;
+      // An empty page keeps the address the Tab is waiting to open or to restore.
+      this.tabs.set(id, { ...tab, document_id: documentId, ...(url && url !== "about:blank" ? { url } : {}) });
+      this.commitsToRead.add(targetId);
+      return;
+    }
   }
   handleRequestedPlaybackCommit(targetId, documentId, sessionId, url) {
     const grant = this.requestedPlaybackTargets.get(targetId);
@@ -3436,7 +3472,7 @@ export class KernelBrowserHost {
           if (!opened.still_loading) await held;
         }
         if (wantInlineMirror && !deferredSession && tab) {
-          if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
+          if (this.browser === browserAtStart && this.tabs.get(tab.tab_id)?.target_id === tab.target_id && !signal?.aborted) {
             const totalBudgetMs = Number.isFinite(this.inlineOpenMirrorMs) ? Math.max(0, this.inlineOpenMirrorMs) : 220;
             const deadline = performance.now() + totalBudgetMs;
             const abortPromise = signal
@@ -3452,7 +3488,7 @@ export class KernelBrowserHost {
               try { return await Promise.race(racers); } finally { clearTimeout(timer); }
             };
             const remainingMs = deadline - performance.now();
-            if (remainingMs >= 20 && this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
+            if (remainingMs >= 20 && this.browser === browserAtStart && this.tabs.get(tab.tab_id)?.target_id === tab.target_id && !signal?.aborted) {
               // Bound optional Mirror2 registration (including renderer focus-emulation hold and inline snapshot)
               // so a busy renderer or cancellation never stalls Open or reaches Open's browser-reset path.
               const subPromise = Promise.resolve().then(() => this.mirror.subscribe({
@@ -3465,14 +3501,14 @@ export class KernelBrowserHost {
                 generation: this.generation,
               }, scope));
               const settled = await raceBounded(subPromise, remainingMs);
-              if (!settled.timedOut && settled.value && !signal?.aborted && this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab) {
+              if (!settled.timedOut && settled.value && !signal?.aborted && this.browser === browserAtStart && this.tabs.get(tab.tab_id)?.target_id === tab.target_id) {
                 mirrorSubscription = settled.value;
               } else {
                 // Release any subscription that finishes after the bound or after cancellation.
                 void subPromise.then(late => { if (late?.subscription_id) this.mirror.drop(late.subscription_id); }, () => {});
               }
             }
-            if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab) opened = { ...this.tabState(), tab_id: tab.tab_id };
+            if (this.browser === browserAtStart && this.tabs.get(tab.tab_id)?.target_id === tab.target_id) opened = { ...this.tabState(), tab_id: tab.tab_id };
           }
         }
       } finally {

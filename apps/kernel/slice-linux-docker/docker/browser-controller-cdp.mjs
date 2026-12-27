@@ -45,6 +45,7 @@ import {
 } from "./browser-controller-events.mjs";
 import {
   BrowserCompatibilityError,
+  arrivingLoaderId,
   classifyNavigationLoadError,
   navigateBrowser,
   navigationStillLoading,
@@ -684,7 +685,7 @@ export class BrowserCdpClient {
           ? null
           : this.inspectNavigationLoadError(targetId, navigateUrl, navResult);
         this.openNavigationOutcomesByTarget.set(targetId, {
-          loader_id: typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null,
+          loader_id: arrivingLoaderId(navResult),
           load_error: loadError,
         });
       } catch (error) {

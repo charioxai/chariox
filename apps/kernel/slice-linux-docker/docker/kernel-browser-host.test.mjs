@@ -4505,7 +4505,7 @@ test('closing the active tab activates an adjacent remaining user tab before Tar
   assert.deepEqual(order, [['manageTab', 'close', secondTarget, true]], 'Target.activateTarget(firstTarget) must precede manageTab(close, secondTarget)');
 }));
 
-test('history moveWatch dispatches history traversal and leaves stored document_id untouched on displayTarget failure before reconcile runs', () => using(async ({ host, connection, handlers, pages }) => {
+test('history moveWatch dispatches history traversal and keeps the repair of the Tab due on displayTarget failure before reconcile runs', () => using(async ({ host, connection, handlers, pages }) => {
   const opened = await host.request({ op: 'open', url: 'https://example.com/page-a' });
   const tab = host.tabs.get(opened.tab_id);
   const origDoc = tab.document_id;
@@ -4547,7 +4547,10 @@ test('history moveWatch dispatches history traversal and leaves stored document_
   await new Promise(resolve => setTimeout(resolve, 120));
   // BEFORE reconcile runs, failed displayTarget lookups must leave stored document_id untouched.
   assert.equal(lookupCalls, 2, 'watcher must attempt displayTarget and retry once');
-  assert.equal(host.tabs.get(tab.tab_id).document_id, origDoc, 'failed lookups must preserve prior stored loader so repair is not skipped');
+  // Row 2701: the commit itself stores the id; failed lookups must leave the title and the saving due, so repair is not skipped.
+  assert.equal(host.tabs.get(tab.tab_id).document_id, 'doc-prev', 'the stored Tab names the page that is shown');
+  assert.notEqual(host.tabs.get(tab.tab_id).title, 'Previous Page', 'failed lookups cannot have read the title');
+  assert.equal(host.commitsToRead.has(tab.target_id), true, 'failed lookups must keep the repair due');
   // Subsequent healthy displayTarget call sees the mismatch and updates document_id, url, and title together.
   const repaired = await host.displayTarget({ tab_id: tab.tab_id, generation: opened.generation });
   assert.equal(repaired.document_id, 'doc-prev');
@@ -10741,3 +10744,105 @@ test("pauseMedia stale document_id: stored id catching up while covered or mid-p
   assert.equal(page.videos[0].paused, true, "GD4: person-paused video is never restarted");
   assert.equal(page.videos[0].playCalls, 3);
 }));
+
+// Row 2701: the stored Tab follows the page from its commit on.
+const committing = ({ host, connection, handlers, pages }) => {
+  const emit = event => { for (const fn of handlers) fn(event); };
+  const commit = (target, loaderId, url) => {
+    if (pages.has(target)) pages.set(target, { ...pages.get(target), document_id: loaderId, url, title: `Title of ${loaderId}` });
+    emit({ method: "Page.frameNavigated", sessionId: `session-${target}`, params: { frame: { id: "frame", loaderId, url } } });
+  };
+  return { commit, targetOf: tab => host.tabs.get(tab.tab_id).target_id, connection };
+};
+
+const answering = (context, answer, arrive) => {
+  const { connection } = context, send = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method !== "Page.navigate" || !session) return send(method, params, session);
+    await send(method, params, session);
+    arrive?.(session.replace("session-", ""), params.url);
+    return answer;
+  };
+};
+for (const delay of [0, 40]) test(`row 2701: an agent acts with the id of the open reply when Chrome names the shown page ${delay} ms after its answer`, () => using(async context => {
+  const { host } = context, { commit } = committing(context);
+  await host.request({ op: "start" });
+  answering(context, { frameId: "frame", loaderId: "doc-arrived" }, (target, url) => setTimeout(() => commit(target, "doc-arrived", url), delay));
+  const scope = { observed_by: "agent:a", _agent_input: true };
+  const opened = await host.request({ op: "open", url: "https://form.example.test/", ...scope });
+  assert.equal(opened.tabs.find(tab => tab.tab_id === opened.tab_id).document_id, "doc-arrived", "the reply names the page that is there");
+  assert.equal(host.observedDocuments.get("agent:a").get(opened.tab_id), "doc-arrived", "and so does the id kept for an input without one");
+  const target = host.tabs.get(opened.tab_id).target_id;
+  assert.equal(host.browser.documentIdsByTarget.get(target), "doc-arrived", "the browser has heard of it, so the first input is not refused");
+  const shown = await host.displayTarget({ tab_id: opened.tab_id, generation: host.generation, document_id: "doc-arrived" });
+  assert.equal(shown.document_id, "doc-arrived");
+}, { realCdp: true }));
+
+test("row 2701: an open that ends in a download does not wait for a page, and one whose page is never named answers with the shown one", () => using(async context => {
+  const { host } = context, scope = { observed_by: "agent:a", _agent_input: true };
+  await host.request({ op: "start" });
+  let began;
+  answering(context, { frameId: "frame", loaderId: "doc-file", isDownload: true, errorText: "net::ERR_ABORTED" }, () => { began = Date.now(); });
+  const file = await host.request({ op: "open", url: "https://files.example.test/a.zip", ...scope });
+  assert(Date.now() - began < 400, "no wait");
+  assert.notEqual(host.tabs.get(file.tab_id).document_id, "doc-file");
+  answering(context, { frameId: "frame", loaderId: "doc-never" });
+  const other = await host.request({ op: "open", url: "https://slow.example.test/", ...scope });
+  assert.equal(host.tabs.get(other.tab_id).document_id, host.browser.documentIdsByTarget.get(host.tabs.get(other.tab_id).target_id));
+  assert.equal(host.browser.commitWaiters.size, 0, "nothing is left waiting");
+}, { realCdp: true }));
+
+test("row 2701: every reader of the stored Tab sees the committed page without a state read", () => using(async context => {
+  const { host } = context, { commit, targetOf } = committing(context);
+  await host.request({ op: "start" });
+  const opened = await host.request({ op: "open", url: "https://one.example.test/" }), target = targetOf(opened);
+  const before = host.tabs.get(opened.tab_id), other = { ...before };
+  commit(target, "doc-two", "https://two.example.test/");
+  assert.equal(host.tabs.get(opened.tab_id).document_id, "doc-two");
+  assert.equal(host.tabs.get(opened.tab_id).url, "https://two.example.test/", "the address never belongs to another page than the id");
+  assert.deepEqual(before, other, "a request that holds the old record keeps the old page");
+  assert.deepEqual([...host.tabs.keys()], [opened.tab_id], "same Tab, same place");
+  commit(target, "doc-empty", "about:blank");
+  assert.equal(host.tabs.get(opened.tab_id).url, "https://two.example.test/", "an empty page does not take the waiting address");
+  commit("no-such-target", "doc-x", "https://x.example.test/");
+  assert.equal(host.tabs.get(opened.tab_id).document_id, "doc-empty");
+}, { realCdp: true }));
+
+test("row 2701: a page that commits during a secret read never becomes the page that is read", () => using(async context => {
+  const { host } = context, { commit, targetOf } = committing(context);
+  await host.request({ op: "start" });
+  const opened = await host.request({ op: "open", url: "https://bank.example.test/" }), target = targetOf(opened);
+  const state = await host.request({ op: "state" }), document_id = state.tabs.find(tab => tab.tab_id === opened.tab_id).document_id;
+  const asked = [], wake = host.wakeTarget.bind(host);
+  host.wakeTarget = async (...args) => { await wake(...args); commit(target, "doc-other-site", "https://other.example.test/"); };
+  host.browser.captureValue = async request => { asked.push(request.document_id); return "value"; };
+  await host.captureSecret({ tab_id: opened.tab_id, generation: host.generation, document_id, node_id: "n1" }, {}).catch(() => {});
+  assert.equal(host.tabs.get(opened.tab_id).document_id, "doc-other-site");
+  assert.deepEqual(asked, [document_id], "the read still names the page it was allowed on, so the browser refuses it on the new one");
+}, { realCdp: true }));
+
+test("row 2701: title and saving still follow the commit, once", () => using(async context => {
+  const { host, sent } = context, { commit, targetOf } = committing(context);
+  await host.request({ op: "start" });
+  const opened = await host.request({ op: "open", url: "https://one.example.test/" }), target = targetOf(opened);
+  await host.request({ op: "state" });
+  commit(target, "doc-two", "https://two.example.test/");
+  let saves = 0; const save = host.save.bind(host); host.save = async () => { saves++; return save(); };
+  const looked = () => sent.filter(call => call.method === "Target.getTargetInfo" && call.params?.targetId === target).length, before = looked();
+  const command = { tab_id: opened.tab_id, generation: host.generation };
+  assert.equal((await host.displayTarget(command)).title, "Title of doc-two");
+  assert.equal((await host.displayTarget(command)).document_id, "doc-two");
+  assert.equal(looked() - before, 1, "one look for the title");
+  assert.equal(saves, 1, "one save");
+}, { realCdp: true }));
+
+test("row 2701: a state read that began before the commit does not bring the old page back", () => using(async context => {
+  const { host } = context, { commit, targetOf } = committing(context);
+  await host.request({ op: "start" });
+  const opened = await host.request({ op: "open", url: "https://one.example.test/" }), target = targetOf(opened);
+  const read = host.browser.reconcile.bind(host.browser);
+  host.browser.reconcile = async (...args) => { const seen = await read(...args); commit(target, "doc-two", "https://two.example.test/"); return seen; };
+  await host.reconcile();
+  assert.equal(host.tabs.get(opened.tab_id).document_id, "doc-two");
+  assert.equal(host.tabs.get(opened.tab_id).url, "https://two.example.test/");
+}, { realCdp: true }));

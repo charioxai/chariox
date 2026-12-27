@@ -119,13 +119,14 @@ export async function resolveDisplayTarget(host, command, native = false, wait =
   owner?.assertCurrent();
  };
  current();
- if(host.tabs.get(command.tab_id).document_id!==document_id){
+ // Row 2701: the commit has already stored the id and the address; its title and the saving are still due here.
+ if(host.tabs.get(command.tab_id).document_id!==document_id||host.commitsToRead?.has(target)){
   const {targetInfo}=await connection.send('Target.getTargetInfo',{targetId:target});current();
   const url=targetInfo.url||frame?.frame?.url||'';
   if(host.deferredRestoreTabs?.has(command.tab_id)&&(!url||url==='about:blank')){
    host.tabs.get(command.tab_id).document_id=document_id;
   }else{
-   Object.assign(host.tabs.get(command.tab_id),{document_id,url,title:targetInfo.title});await host.save();
+   Object.assign(host.tabs.get(command.tab_id),{document_id,url,title:targetInfo.title});host.commitsToRead?.delete(target);await host.save();
   }
  }
  current();return {...host.tabs.get(command.tab_id),document_id};
