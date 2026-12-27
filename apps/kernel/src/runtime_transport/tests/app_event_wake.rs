@@ -177,19 +177,10 @@ async fn an_idle_kernel_shows_an_apps_request_and_the_next_in_line_at_once() {
         }
     };
 
-    // File picks still require the owner. Fill all four prompt slots so the
-    // next pick must wait for an answer even if the pump runs immediately.
-    for id in ["file-pick-1", "file-pick-2", "file-pick-3", "file-pick-4"] {
-        pick(id);
-    }
-    for card in [
-        "app_file_pick_file-pick-1",
-        "app_file_pick_file-pick-2",
-        "app_file_pick_file-pick-3",
-        "app_file_pick_file-pick-4",
-    ] {
-        shown(card).await;
-    }
+    // Only the oldest pending file pick of an installation is shown.
+    just_after_an_idle_tick(&state).await;
+    pick("file-pick-1");
+    shown("app_file_pick_file-pick-1").await;
     pick("file-pick-next");
     just_after_an_idle_tick(&state).await;
     assert!(!state
