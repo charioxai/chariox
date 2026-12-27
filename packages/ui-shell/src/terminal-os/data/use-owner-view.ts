@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { ownerViewResource, type KernelId, type Navigator, type OwnerViewStatus, type OwnerViewWatcher } from "@chariox/terminal-domain"
 import { ownerViewMutationNeedsPublish, ownerViewRows, ownerViewTargets } from "../owner-view-rows.js"
 import { ownerViewBrowserStats, ownerViewPictureRequests, ownerViewSnapshot, type OwnerViewPath, type OwnerViewSnapshot } from "../owner-view-browser-stats.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "../page-screen-blank.js"
 import { reportUiError } from "../ui-error.js"
 import { useOptimisticAction } from "./use-action.js"
 
@@ -57,12 +58,12 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
     let frame = 0
     let stopped = false
     const schedule = () => {
-      if (stopped || frame || host.ownerDocument.visibilityState !== "visible") return
+      if (stopped || frame || host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()) return
       frame = window.requestAnimationFrame(() => { void publish() })
     }
     const publish = async () => {
       frame = 0
-      if (host.ownerDocument.visibilityState !== "visible") return
+      if (host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()) return
       const rows = ownerViewRows(host)
       const key = JSON.stringify(rows)
       for (const target of targets) {
@@ -82,8 +83,9 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
           // (no pane ready yet, a failed conversion or a failed publication is tried again on the next pass).
           pictures.current.begin(target.kernelId)
           const picture = await ownerViewSnapshot(host.ownerDocument).catch(() => null)
-          if (stopped || !picture) pictures.current.end(target.kernelId)
-          if (stopped) return
+          const hiddenOrBlanked = host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()
+          if (stopped || !picture || hiddenOrBlanked) pictures.current.end(target.kernelId)
+          if (stopped || hiddenOrBlanked) return
           if (picture) snapshot = { request: wanted!, ...picture }
           else if (target.last === key && !statsDue) continue
         }
@@ -108,7 +110,7 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
 
     let statsTimer = 0
     const startStats = () => {
-      if (!stats || statsTimer || host.ownerDocument.visibilityState !== "visible") return
+      if (!stats || statsTimer || host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()) return
       statsTimer = window.setInterval(schedule, statsEveryMs)
     }
     const stopStats = () => {
@@ -117,8 +119,10 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
       statsTimer = 0
     }
     const onVisibility = () => {
-      if (host.ownerDocument.visibilityState !== "visible") stopStats()
-      else {
+      if (host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()) {
+        stopStats()
+        if (frame) { window.cancelAnimationFrame(frame); frame = 0 }
+      } else {
         startStats()
         schedule()
       }
@@ -126,6 +130,7 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
     const observer = new window.MutationObserver(records => { if (ownerViewMutationNeedsPublish(records, window)) schedule() })
     observer.observe(host, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["aria-hidden", "class", "hidden", "inert", "style"] })
     host.ownerDocument.addEventListener("visibilitychange", onVisibility)
+    const stopBlanked = onPageScreenBlanked(onVisibility)
     window.addEventListener("focus", schedule)
     window.addEventListener("resize", schedule)
     const stopWatchingKernels = navigator.kernels.subscribe(() => schedule())
@@ -134,6 +139,7 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
     return () => {
       stopped = true
       stopStats()
+      stopBlanked()
       observer.disconnect()
       stopWatchingKernels()
       if (frame) window.cancelAnimationFrame(frame)
