@@ -37,9 +37,40 @@ const sharedSend = (shared: Pick<Navigator, "requestKernel">, id: KernelId): Ker
 const hasKnownSites = (state: BrowserSitesState | undefined): boolean =>
   state?.status === "ready" || state?.status === "stopped"
 
+interface HostSitesCache {
+  readonly byKernel: Map<KernelId, BrowserSitesState>
+  readonly seq: Map<KernelId, number>
+  readonly signOutQueue: Map<KernelId, Promise<void>>
+  readonly listeners: Set<(id: KernelId, state: BrowserSitesState) => void>
+}
+
+// Strictly in-memory per RoomBrowserHost session (GC'd with the host, never persisted or shared across hosts).
+const hostCaches = new WeakMap<RoomBrowserHost, HostSitesCache>()
+
+function cacheForHost(host: RoomBrowserHost): HostSitesCache {
+  let cache = hostCaches.get(host)
+  if (!cache) {
+    cache = { byKernel: new Map(), seq: new Map(), signOutQueue: new Map(), listeners: new Set() }
+    hostCaches.set(host, cache)
+  }
+  return cache
+}
+
+function seedFromHostCache(host: RoomBrowserHost | undefined, ids: readonly KernelId[]): Map<KernelId, BrowserSitesState> {
+  const seeded = new Map<KernelId, BrowserSitesState>()
+  if (!host) return seeded
+  const cache = hostCaches.get(host)
+  if (!cache) return seeded
+  for (const id of ids) {
+    const known = cache.byKernel.get(id)
+    if (known && hasKnownSites(known)) seeded.set(id, known)
+  }
+  return seeded
+}
+
 /** Row 745: read signed-in sites from each connected kernel browser and sign out one site on demand. */
 export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kernelIds: readonly KernelId[], navigator?: Pick<Navigator, "requestKernel">) {
-  const [byKernel, setByKernel] = useState<ReadonlyMap<KernelId, BrowserSitesState>>(new Map())
+  const [byKernel, setByKernel] = useState<ReadonlyMap<KernelId, BrowserSitesState>>(() => seedFromHostCache(host, kernelIds))
   const [signingOut, setSigningOut] = useState<ReadonlySet<string>>(new Set())
   const idsKey = kernelIds.join("\0")
 
@@ -47,8 +78,6 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
   const hostRef = useRef(host)
   const activeIdsRef = useRef<ReadonlySet<KernelId>>(new Set())
   const requestedIdsRef = useRef<Set<KernelId>>(new Set())
-  const seqRef = useRef<Map<KernelId, number>>(new Map())
-  const signOutQueueRef = useRef<Map<KernelId, Promise<void>>>(new Map())
 
   useEffect(() => {
     mountedRef.current = true
@@ -66,15 +95,35 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
     })
   }, [])
 
+  const publishKnownState = useCallback((targetHost: RoomBrowserHost, id: KernelId, next: BrowserSitesState) => {
+    const cache = cacheForHost(targetHost)
+    if (hasKnownSites(next)) {
+      cache.byKernel.set(id, next)
+      for (const listener of cache.listeners) listener(id, next)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!host) return
+    const cache = cacheForHost(host)
+    const onUpdate = (id: KernelId, next: BrowserSitesState) => {
+      if (!mountedRef.current || hostRef.current !== host || !activeIdsRef.current.has(id)) return
+      updateKernelState(id, () => next)
+    }
+    cache.listeners.add(onUpdate)
+    return () => { cache.listeners.delete(onUpdate) }
+  }, [host, updateKernelState])
+
   /**
    * Says whether the machine answered. A repeated read goes over the connection that is open anyway (`shared`) and
    * shows nothing until its answer is there.
    */
   const loadOne = useCallback(async (id: KernelId, shared?: Pick<Navigator, "requestKernel">): Promise<boolean> => {
     if (!host) return false
-    const seq = (seqRef.current.get(id) ?? 0) + 1
-    seqRef.current.set(id, seq)
-    const isCurrent = () => mountedRef.current && hostRef.current === host && activeIdsRef.current.has(id) && seqRef.current.get(id) === seq
+    const cache = cacheForHost(host)
+    const seq = (cache.seq.get(id) ?? 0) + 1
+    cache.seq.set(id, seq)
+    const isCurrent = () => mountedRef.current && hostRef.current === host && activeIdsRef.current.has(id) && cache.seq.get(id) === seq
     // Keep last-known site rows visible during background refreshes instead of flashing empty loading.
     if (!shared) updateKernelState(id, previous => (hasKnownSites(previous) ? previous! : { status: "loading", sites: [] }))
     const link = shared ? undefined : host.open(id)
@@ -82,9 +131,11 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
       const reply = link
         ? await (await link.client).send(browserSignedInSitesRequest, { timeoutMs: readLimitMs, retryOnTimeout: false })
         : await boundedSend({ send: sharedSend(shared!, id) }, runAfter)(browserSignedInSitesRequest)
-      if (!isCurrent()) return true
+      if (cache.seq.get(id) !== seq) return true
       const parsed = parseBrowserSignedInSitesReply(reply)
-      updateKernelState(id, () => ({ status: parsed.state, sites: parsed.sites }))
+      const next: BrowserSitesState = { status: parsed.state, sites: parsed.sites }
+      publishKnownState(host, id, next)
+      if (isCurrent()) updateKernelState(id, () => next)
       return true
     } catch {
       if (!isCurrent()) return false
@@ -94,41 +145,43 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
     } finally {
       await link?.close().catch(() => {})
     }
-  }, [host, updateKernelState])
+  }, [host, publishKnownState, updateKernelState])
 
   useEffect(() => {
+    const nextIds = idsKey ? (idsKey.split("\0") as KernelId[]) : []
+    const nextSet = new Set<KernelId>(nextIds)
     if (hostRef.current !== host) {
       hostRef.current = host
       requestedIdsRef.current.clear()
-      seqRef.current.clear()
-      setByKernel(new Map())
+      setByKernel(seedFromHostCache(host, nextIds))
     }
-    const nextIds = idsKey ? (idsKey.split("\0") as KernelId[]) : []
-    const nextSet = new Set<KernelId>(nextIds)
     activeIdsRef.current = nextSet
     if (!host || nextIds.length === 0) {
       requestedIdsRef.current.clear()
-      seqRef.current.clear()
       setByKernel(previous => (previous.size === 0 ? previous : new Map()))
       return
     }
     for (const id of [...requestedIdsRef.current]) {
-      if (!nextSet.has(id)) {
-        requestedIdsRef.current.delete(id)
-        seqRef.current.delete(id)
-      }
+      if (!nextSet.has(id)) requestedIdsRef.current.delete(id)
     }
     setByKernel(previous => {
+      const cache = hostCaches.get(host)
       let changed = false
-      for (const id of previous.keys()) {
-        if (!nextSet.has(id)) { changed = true; break }
+      const next = new Map<KernelId, BrowserSitesState>()
+      for (const id of nextIds) {
+        const existing = previous.get(id)
+        if (existing) {
+          next.set(id, existing)
+        } else {
+          const cached = cache?.byKernel.get(id)
+          if (cached && hasKnownSites(cached)) {
+            next.set(id, cached)
+            changed = true
+          }
+        }
       }
-      if (!changed) return previous
-      const pruned = new Map<KernelId, BrowserSitesState>()
-      for (const [id, state] of previous) {
-        if (nextSet.has(id)) pruned.set(id, state)
-      }
-      return pruned
+      if (!changed && next.size === previous.size) return previous
+      return next
     })
     for (const id of nextIds) {
       if (!requestedIdsRef.current.has(id)) {
@@ -156,35 +209,40 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
 
   const signOutAction = useKeyedAction("apps.browser-sign-out", (id: KernelId, site: string) => `${id}:${site}`, async (id: KernelId, site: string) => {
     if (!host) return
+    const targetHost = host
+    const cache = cacheForHost(targetHost)
     const key = `${id}:${site}`
     markSigningOut(key, true)
-    // Serialize per-kernel sign-outs while preserving both requested actions so an overlapping
+    // Serialize per-kernel sign-outs across mounts while preserving both requested actions so an overlapping
     // second sign-out (which may fail) can never discard the first sign-out's authoritative reply.
-    const previous = signOutQueueRef.current.get(id) ?? Promise.resolve()
+    const previous = cache.signOutQueue.get(id) ?? Promise.resolve()
     let releaseQueue!: () => void
     const current = new Promise<void>(resolve => { releaseQueue = resolve })
     const tail = previous.then(() => current)
-    signOutQueueRef.current.set(id, tail)
+    cache.signOutQueue.set(id, tail)
     try {
       await previous
-      if (!mountedRef.current || hostRef.current !== host || !activeIdsRef.current.has(id)) return
-      seqRef.current.set(id, (seqRef.current.get(id) ?? 0) + 1)
-      const link = host.open(id)
+      cache.seq.set(id, (cache.seq.get(id) ?? 0) + 1)
+      const link = targetHost.open(id)
       try {
         const client = await link.client
         const reply = await client.send(browserSignOutSiteRequest(site), { timeoutMs: 30_000, retryOnTimeout: false })
-        if (!mountedRef.current || hostRef.current !== host || !activeIdsRef.current.has(id)) return
-        // Advance sequence on commit so any read started before or during this sign-out cannot overwrite it.
-        seqRef.current.set(id, (seqRef.current.get(id) ?? 0) + 1)
+        // Advance sequence on commit so any read started before or during this sign-out cannot overwrite it,
+        // and update the shared host cache even if Settings closed while sign-out was in flight.
+        cache.seq.set(id, (cache.seq.get(id) ?? 0) + 1)
         const parsed = parseBrowserSignedInSitesReply(reply)
-        updateKernelState(id, () => ({ status: parsed.state, sites: parsed.sites }))
+        const nextState: BrowserSitesState = { status: parsed.state, sites: parsed.sites }
+        publishKnownState(targetHost, id, nextState)
+        if (mountedRef.current && hostRef.current === targetHost && activeIdsRef.current.has(id)) {
+          updateKernelState(id, () => nextState)
+        }
       } finally {
         await link.close().catch(() => {})
       }
     } finally {
-      markSigningOut(key, false)
+      if (mountedRef.current) markSigningOut(key, false)
       releaseQueue()
-      if (signOutQueueRef.current.get(id) === tail) signOutQueueRef.current.delete(id)
+      if (cache.signOutQueue.get(id) === tail) cache.signOutQueue.delete(id)
     }
   })
 

@@ -24,7 +24,9 @@ import {
 } from "@chariox/terminal-domain"
 import { callSetPolicyRequest, readPhoneStatusResponse } from "@chariox/terminal-domain/phone"
 import { useProviderRegistry } from "../use-provider-registry.js"
+import { useOptionalDataStore } from "./data-context.js"
 import { useAction } from "./use-action.js"
+import { useOptionalResource } from "./use-resource.js"
 
 export interface CallAgentOption {
   readonly id: string
@@ -82,8 +84,13 @@ export function useCallAgentSettings(
     () => (kernelId ? launchOf(navigator.launch.get(), kernelId) : null),
   )
   const providerRegistry = useProviderRegistry()
-  const [status, setStatus] = useState<PhoneStatus | null>(null)
-  const [loaded, setLoaded] = useState(false)
+  const store = useOptionalDataStore()
+  const storeView = useOptionalResource(phoneStatusResource, kernelId, undefined)
+  const [fallback, setFallback] = useState<{ readonly kernel: KernelId | null; readonly status: PhoneStatus | null; readonly loaded: boolean }>(() => ({
+    kernel: kernelId,
+    status: null,
+    loaded: false,
+  }))
   const [error, setError] = useState<string | null>(null)
   const activeKernelRef = useRef(kernelId)
   activeKernelRef.current = kernelId
@@ -95,15 +102,21 @@ export function useCallAgentSettings(
   }, [])
 
   useEffect(() => {
-    setStatus(null)
-    setLoaded(false)
+    if (!store) setFallback(current => (current.kernel === kernelId ? current : { kernel: kernelId, status: null, loaded: false }))
     setError(null)
     if (!kernelId) return
     return navigator.watchKernelResource(kernelId, phoneStatusResource, undefined, {}, next => {
-      setStatus(next)
-      setLoaded(true)
+      if (store) store.put(phoneStatusResource, kernelId, undefined, next)
+      else setFallback({ kernel: kernelId, status: next, loaded: true })
     })
-  }, [navigator, kernelId])
+  }, [navigator, kernelId, store])
+
+  const status: PhoneStatus | null = store
+    ? (storeView.state === "data" ? storeView.data : null)
+    : (fallback.kernel === kernelId ? fallback.status : null)
+  const loaded = store
+    ? storeView.state === "data"
+    : (fallback.kernel === kernelId && fallback.loaded)
 
   const catalog = launch?.catalog?.catalog ?? null
   const accounts = launch?.catalog?.accounts ?? null
@@ -180,14 +193,22 @@ export function useCallAgentSettings(
           if (Object.keys(cleaned).length > 0) basePolicy.agent_prompt_additions = cleaned
           else delete basePolicy.agent_prompt_additions
         }
+        const beforeView = store ? store.view(phoneStatusResource, targetKernel, undefined) : null
+        const beforeStatus = status
         const response = await navigator.requestKernel(
           targetKernel,
           callSetPolicyRequest({ ...basePolicy, call_agent: cleanCallAgentForWire(next) }),
         )
         const confirmed = readPhoneStatusResponse(response)
         // A newer feed update or a switch to another phone wins over a late reply.
-        if (mountedRef.current && activeKernelRef.current === targetKernel) {
-          setStatus(current => current === status ? confirmed : current)
+        if (store) {
+          if (store.view(phoneStatusResource, targetKernel, undefined) === beforeView) {
+            store.put(phoneStatusResource, targetKernel, undefined, confirmed)
+          }
+        } else if (mountedRef.current && activeKernelRef.current === targetKernel) {
+          setFallback(current => (current.kernel === targetKernel && current.status === beforeStatus
+            ? { kernel: targetKernel, status: confirmed, loaded: true }
+            : current))
         }
       } catch (err) {
         if (mountedRef.current && activeKernelRef.current === targetKernel) {
