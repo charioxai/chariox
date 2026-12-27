@@ -69,10 +69,27 @@ test("row 2705: phone Notification Center and notification picker controls meet 
         import { notificationStyles } from "./notification-styles.js"
         import { notificationCenterStyles } from "./notification-center/notification-center-styles.js"
         import { inventoryTableStyles } from "./table-styles.js"
+        import { machinesDialogStyles } from "./machines/machines-dialog-styles.js"
+        import { MachineRowMenu } from "./machines/row-menu.js"
+        import { NoticeRow } from "./notification-center/notice-row.js"
         import { NotificationSourceMenu } from "./notification-source-menu.js"
         const noop = () => {}
         const sources = [{ id: "src-1", group: "Apps", name: "Build Watcher", kernelId: "k1", roomId: "", available: true }]
-        export const styles = inventoryTableStyles + "\\n" + notificationStyles + "\\n" + notificationCenterStyles
+        const centerNotice = {
+          cardType: "notify_person_notice_origin_agent",
+          title: "Watcher notified you: Nightly build finished",
+          body: "All checks passed on studio-box.",
+          origin: "agent",
+          agentId: "a1",
+          agentName: "Watcher",
+          read: false,
+          folded: 0,
+          createdAtMs: Date.now() - 60_000,
+          seenAtMs: null,
+          link: "https://example.test/build/42",
+          action: { kind: "open_app", label: "Open" },
+        }
+        export const styles = inventoryTableStyles + "\\n" + machinesDialogStyles + "\\n" + notificationStyles + "\\n" + notificationCenterStyles
         export function mount(host) {
           const shell = document.createElement("div")
           shell.className = "shell"
@@ -84,7 +101,7 @@ test("row 2705: phone Notification Center and notification picker controls meet 
           host.append(shell)
           flushSync(() => {
             createRoot(container).render(createElement("div", null,
-              createElement("div", { className: "center-view" },
+              createElement("div", { className: "machines-view center-view" },
                 createElement("div", { className: "center-list" },
                   createElement("div", { className: "center-group-header" },
                     createElement("h3", { className: "center-group" }, "studio-box"),
@@ -99,12 +116,21 @@ test("row 2705: phone Notification Center and notification picker controls meet 
                       ),
                     ),
                     createElement("div", { className: "center-card-grid" },
+                      createElement(NoticeRow, {
+                        cardId: "notice-1",
+                        notice: centerNotice,
+                        origin: "Release · studio-box",
+                        held: false,
+                        menu: createElement(MachineRowMenu, { label: "More for this card" }, () => null),
+                        onOpenLink: noop,
+                        onAction: noop,
+                        onDismiss: noop,
+                      }),
                       createElement("article", { className: "center-card" },
                         createElement("div", { className: "center-card-foot" },
-                          createElement("div", { className: "center-card-actions" },
-                            createElement("a", { className: "button-secondary button-compact", href: "https://example.test", "data-action": "open-link" }, "Open link"),
-                            createElement("button", { type: "button", className: "button-inverted button-compact", "data-action": "notice-action" }, "Open"),
-                            createElement("button", { type: "button", className: "button-secondary button-compact", "data-action": "dismiss-notice" }, "Dismiss"),
+                          createElement("form", { className: "center-card-reply" },
+                            createElement("input", { type: "text", placeholder: "Reply", "data-action": "reply-input" }),
+                            createElement("button", { type: "submit", className: "work-icon-action work-choice primary", "data-action": "reply-send" }, "Send"),
                           ),
                         ),
                       ),
@@ -191,6 +217,9 @@ test("row 2705: phone Notification Center and notification picker controls meet 
       openLink: rect('[data-action="open-link"]'),
       noticeAction: rect('[data-action="notice-action"]'),
       dismissNotice: rect('[data-action="dismiss-notice"]'),
+      cardMenu: rect('[aria-label="More for this card"]'),
+      replyInput: rect('[data-action="reply-input"]'),
+      replySend: rect('[data-action="reply-send"]'),
       rowOpen: rect(".center-row-open"),
       rowMenu: rect('[data-inventory-table] .window-action'),
       inspectorClose: rect('[aria-label="Close inspector"]'),
@@ -209,7 +238,7 @@ test("row 2705: phone Notification Center and notification picker controls meet 
     if (name === "overflowX") continue
     assert.ok(box, `expected rendered Notification control ${name}`)
     assert.ok(box.h >= 44, `phone Notification ${name} height ${box.h} < 44`)
-    if (["rowMenu", "inspectorClose", "listRemove", "exitInfo"].includes(name)) {
+    if (["cardMenu", "rowMenu", "inspectorClose", "listRemove", "exitInfo"].includes(name)) {
       assert.ok(box.w >= 44, `phone Notification ${name} width ${box.w} < 44`)
     }
   }
@@ -217,10 +246,12 @@ test("row 2705: phone Notification Center and notification picker controls meet 
   await opened.page.setViewportSize({ width: 1440, height: 900 })
   const desktop = await opened.page.evaluate(() => ({
     readAllH: Math.round(document.querySelector('[data-action="read-all"]').getBoundingClientRect().height),
+    openLinkH: Math.round(document.querySelector('[data-action="open-link"]').getBoundingClientRect().height),
     listRemoveH: Math.round(document.querySelector('[aria-label="Remove Build Watcher"]').getBoundingClientRect().height),
     sourceSearchH: Math.round(document.querySelector(".notification-source-search").getBoundingClientRect().height),
   }))
   assert.ok(desktop.readAllH <= 32, `desktop Mark all read should stay compact, got ${desktop.readAllH}`)
+  assert.ok(desktop.openLinkH <= 32, `desktop Notice Open link should stay compact, got ${desktop.openLinkH}`)
   assert.ok(desktop.listRemoveH <= 32, `desktop notification list remove should stay compact, got ${desktop.listRemoveH}`)
   assert.ok(desktop.sourceSearchH <= 32, `desktop source search should stay compact, got ${desktop.sourceSearchH}`)
 })
