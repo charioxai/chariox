@@ -4,7 +4,7 @@ import "../../test-dom.js"
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import test from "node:test"
-import { act } from "react"
+import { act, useState } from "react"
 import { createRoot } from "react-dom/client"
 
 import { stylesheet } from "../../../styles.js"
@@ -14,6 +14,7 @@ import { phoneTypeStyles } from "../../phone-type-styles.js"
 import { float32ToPcm16LeBase64 } from "@chariox/terminal-domain/phone/call-audio-pcm"
 import { createDataStore, phoneStatusResource, type CallSnapshot, type FeedWatcher, type KernelEntry, type KernelRequest, type Navigator, type OutlineKernel, type PhoneStatus } from "@chariox/terminal-domain"
 import { remoteCallAudioMinimumProtocolVersion } from "@chariox/terminal-domain/phone"
+import { useRequestedIncomingAgentCalls } from "../../data/use-inbox-answer.js"
 import { DataProvider } from "../../data/data-context.js"
 import { FakeKernel, id, mount } from "../../shell-test-support.js"
 import { appears } from "../../appears-test-support.js"
@@ -359,17 +360,32 @@ test("row 2224: pressing Let agent answer when kernel re-opens card with agent_u
       },
     },
   })
-  const renderWith = (entries: ReturnType<typeof makeEntry>[]) => act(async () => {
-    root.render(
+  // The shell owns the request across removal and remount of the ringing surface.
+  function Shell({ entries }: { entries: ReturnType<typeof makeEntry>[] }) {
+    const [answering, setAnswering] = useState<ReadonlySet<string>>(() => new Set())
+    const requested = useRequestedIncomingAgentCalls({
+      incomingCalls: entries as never, answeringCalls: answering, activeAgentCalls: [], answeredCalls: [], orphanDismissMs: 5000,
+    })
+    return entries.length ? (
       <IncomingCallSurface
         entries={entries as never}
         device="phone"
         compact
         localKernelId={phoneId}
-        pendingKeys={new Set()}
-        onAnswer={(_entry, choiceId) => { answered.push(choiceId) }}
-      />,
-    )
+        pendingKeys={entries[0]?.card.interaction.call.agentUnavailable ? new Set() : answering}
+        requestedAgentKeys={requested.keys}
+        onAnswer={(entry, choiceId) => {
+          answered.push(choiceId)
+          if (choiceId === "agent_answers") {
+            setAnswering(new Set([entry.key]))
+            requested.mark(entry)
+          }
+        }}
+      />
+    ) : null
+  }
+  const renderWith = (entries: ReturnType<typeof makeEntry>[]) => act(async () => {
+    root.render(<Shell entries={entries} />)
   })
   await renderWith([makeEntry(false)])
   await act(async () => {
@@ -378,7 +394,8 @@ test("row 2224: pressing Let agent answer when kernel re-opens card with agent_u
   assert.deepEqual(answered, ["agent_answers"])
   // Card closes briefly (unmounting IncomingCallSurface just like index.tsx) while the kernel
   // probes live voice, then re-opens with agent_unavailable.
-  await act(async () => { root.render(null) })
+  await renderWith([])
+  assert.equal(host.childElementCount, 0, "ringing card unmounted during probe")
   await renderWith([makeEntry(true)])
   const why = host.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-2224'] [data-call-agent-why]")
   assert.ok(why, "reason must appear immediately after kernel re-opens card with agent_unavailable")

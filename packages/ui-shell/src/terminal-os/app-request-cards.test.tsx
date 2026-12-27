@@ -67,6 +67,8 @@ function machine() {
     forKernel: () => undefined,
     requestKernel: async (_kernel: string, request: Record<string, any>) => {
       sent.push(request)
+      if (request.AcceptAppHostAction) return { AppHostActionAccepted: { operation_id: request.AcceptAppHostAction.operation_id, action: { kind: "open_link", url: "https://example.org/a" } } }
+      if (request.SaveAppFileExport) return { AppFileExport: { operation_id: request.SaveAppFileExport.operation_id, name: "notes.md", contents_base64: "aGk=" } }
       // As the machine does it: an answer sent to a Room needs one, and these cards belong to none.
       if (request.RespondToInteraction) { if (!request.RespondToInteraction.session_id) throw new Error("session `` was not found"); return { InteractionResponded: request.RespondToInteraction } }
       if (request.AnswerUserDomainInteraction) return { UserDomainInteractionAnswered: { interaction_id: request.AnswerUserDomainInteraction.interaction_id } }
