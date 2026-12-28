@@ -84,7 +84,7 @@ export const phoneWorkSheetStyles = `
   /* The invite's access rights take the whole width, so their lines stay short and Create link stays in view. */
   .terminal-os [data-phone-sheet] [data-room-invite] .agent-option-choices { grid-column: 1 / -1; }
   /* Skip off-screen card layout/paint and drop multi-card shadows in phone overview sheets (Rooms/Workflows/Desks). */
-  .terminal-os .overview-sheet[data-phone-sheet] .overview-grid > .window-card { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 280); box-shadow: none !important; }
+  .terminal-os .overview-sheet[data-phone-sheet] .overview-grid > .window-card { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 259); box-shadow: none !important; }
   /* A sheet stands unseen in its place for its first picture: what is on it is then drawn before it moves. Below the edge of the screen it would be
    * drawn while it comes up, and the graphics thread would miss pictures of the movement. Both properties stay announced: a layer that changes its kind
    * at the end is drawn once more. */
