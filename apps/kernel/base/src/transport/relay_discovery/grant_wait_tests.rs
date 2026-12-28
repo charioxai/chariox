@@ -3,7 +3,7 @@
 
 use super::authorization::{self, GrantedKernels};
 use super::authorization_tests::hosted_config;
-use super::get_live_kernel;
+use super::{find_kernel_or_machine, get_live_kernel};
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::runtime::cloud_api_client::{
@@ -488,4 +488,62 @@ async fn a_look_for_a_kernel_waits_for_one_silent_grant_question() {
     assert!(looked.is_err());
     assert!(from.elapsed() <= Duration::from_secs(21));
     assert_eq!((lists(&asked), grants(&asked)), (1, TRIES));
+}
+
+fn silent_after_the_first_list(question: &Question) -> (u64, Answer) {
+    match question.grant {
+        None if question.before == 0 => (0, Answer::Good),
+        None => (20, Answer::Nothing),
+        Some(_) => (6, Answer::Nothing),
+    }
+}
+
+// An agent names a machine that is off while Cloud takes every question and never answers. Each
+// step of the look asked for the list and for a grant that could not name that machine: 128 s.
+#[tokio::test]
+async fn a_look_for_a_machine_that_is_off_waits_for_a_silent_cloud_once() {
+    let (config, asked) = cloud(silent_after_the_first_list).await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    authorization::routing_directory(profile).await.unwrap();
+    advance(Duration::from_secs(6)).await;
+    let from = Instant::now();
+    // A start looks once more in each of its next steps, right after the first look.
+    for _ in 0..3 {
+        let looked = timeout(
+            Duration::from_secs(600),
+            find_kernel_or_machine(&config, "two", true),
+        )
+        .await
+        .expect("the caller hangs");
+        assert!(looked.is_err());
+        assert!(authorization::cloud_is_silent(&config));
+    }
+    assert!(
+        from.elapsed() <= Duration::from_secs(23),
+        "{:?}",
+        from.elapsed()
+    );
+    assert_eq!((lists(&asked), grants(&asked)), (2, 0));
+}
+
+// Silence is no answer about a kernel on the list: its grant is still asked for.
+#[tokio::test]
+async fn a_kernel_on_the_last_list_is_asked_for_while_cloud_is_silent() {
+    let (config, asked) = cloud(|question| match question.grant {
+        None if question.before == 0 => (0, Answer::Good),
+        None => (20, Answer::Nothing),
+        Some(_) => (0, Answer::Good),
+    })
+    .await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    authorization::routing_directory(profile).await.unwrap();
+    advance(Duration::from_secs(6)).await;
+    let (waited, granted) = message(&config).await;
+    assert_eq!(granted.unwrap().as_deref(), Some("one"));
+    assert!(waited <= Duration::from_secs(21));
+    assert_eq!((lists(&asked), grants(&asked)), (2, 1));
+    assert!(
+        !authorization::cloud_is_silent(&config),
+        "it answered since"
+    );
 }

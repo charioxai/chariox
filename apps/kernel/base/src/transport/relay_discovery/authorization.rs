@@ -215,6 +215,34 @@ pub async fn lists_online_for_start(
         .is_none_or(|directory| directory.holds(wanted)))
 }
 
+/// Whether Cloud left a question of this enrollment unanswered for a while, up to 5 s ago. Asks
+/// nothing and does not wait for a running question.
+pub fn cloud_is_silent(config: &DaemonConfig) -> bool {
+    shared_list(config).is_some_and(|shared| shared.common.silent())
+}
+
+/// The settings to look for a kernel that Cloud does not list online while Cloud is silent: with
+/// the grant there is. A new one would not name that kernel, and asking for it could take as long
+/// as the question that went unanswered.
+pub async fn config_with_kept_grant(config: &DaemonConfig) -> Result<DaemonConfig, DaemonError> {
+    let Some((profile, shared)) = config.cloud_relay.as_ref().zip(shared_list(config)) else {
+        return Ok(config.clone());
+    };
+    let targets = visible_targets(profile).await?;
+    // The query asks for the grants of so many kernels itself, in parts.
+    if targets.as_ref().is_some_and(|targets| targets.len() > 64) {
+        return Ok(config.clone());
+    }
+    let mut grants = shared.grants.lock().await;
+    grants
+        .kept(&config.daemon_id, targets, &shared.common)
+        .map(|token| super::with_metadata_token(config, token))
+        .map_err(|_| DaemonError::LocalTransport {
+            operation: "cloud relay request",
+            message: "Cloud does not answer now".into(),
+        })
+}
+
 /// For a look for a kernel that began at `since` and has one attempt left: how long until that
 /// attempt can ask Cloud for a newer list than the one without `wanted`, at most a second. Zero
 /// if there is nothing to wait for.
@@ -258,7 +286,7 @@ pub async fn peer_follow_membership(
 }
 
 /// One presence heartbeat.
-const KEPT: std::time::Duration =
+pub(super) const KEPT: std::time::Duration =
     std::time::Duration::from_millis(crate::config::DEFAULT_RELAY_HEARTBEAT_MS);
 
 enum DirectoryUse<'a> {
@@ -317,8 +345,12 @@ async fn read_directory(
         Some(error) => Err(error),
         None => {
             cache.asking();
+            let asked_at = tokio::time::Instant::now();
             let asked = crate::runtime::cloud_api_client::get_cloud_kernel_directory(profile).await;
             cache.asked(asked.as_ref().err());
+            if let Err(error) = &asked {
+                shared.common.unanswered(asked_at, error);
+            }
             asked
         }
     };

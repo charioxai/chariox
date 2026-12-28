@@ -305,8 +305,21 @@ impl KernelRuntimeState {
             Ok(None) => Ok(None),
             Err(error @ DaemonError::CloudDiscoveryLimited { .. }) => Err(error),
             Err(error) if error.to_string().contains(AMBIGUOUS_MACHINE) => Err(error),
+            // This look waited for a Cloud that does not answer; the next ones would do so too.
+            Err(error) if self.only_a_silent_cloud_could_find(name).await => Err(error),
             Ok(Some(_)) | Err(_) => Ok(kernel_ref),
         }
+    }
+
+    async fn only_a_silent_cloud_could_find(&self, kernel_ref: &str) -> bool {
+        let config = self.owned.config_projection.snapshot();
+        if !crate::transport::relay_discovery::authorization::cloud_is_silent(&config) {
+            return false;
+        }
+        let route = self
+            .with_app_side_effect(|app| app.remote_worker_route())
+            .await;
+        !route.is_found_without_cloud(kernel_ref.trim()).await
     }
 
     /// Messages, steers or cancels `agent` of `room` on `kernel`; answers the target's stamp and

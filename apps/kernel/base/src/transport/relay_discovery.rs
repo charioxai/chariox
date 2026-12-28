@@ -372,6 +372,13 @@ pub async fn find_kernel_or_machine(
         match get_live_kernel(config, named).await {
             Ok(kernel) => return Ok(NamedPeer::Kernel(Box::new(kernel))),
             Err(error @ DaemonError::CloudDiscoveryLimited { .. }) => return Err(error),
+            // The look for a machine would ask the same silent Cloud.
+            Err(
+                error @ DaemonError::LocalTransport {
+                    operation: "cloud relay request",
+                    ..
+                },
+            ) if authorization::cloud_is_silent(config) => return Err(error),
             Err(_) => {}
         }
         let looked = tokio::time::Instant::now();
@@ -475,7 +482,7 @@ async fn get_live_kernel_attempts(
             }
             Err(error) => {
                 let give_up =
-                    is_admission_refusal(&error) || cloud_was_silent(&error, asked.elapsed());
+                    is_admission_refusal(&error) || cache::went_unanswered(&error, asked.elapsed());
                 last_error = Some(error);
                 if give_up {
                     break;
@@ -508,18 +515,6 @@ async fn pause_after_attempt(
         let more = authorization::until_last_attempt(config, kernel_ref, began).await;
         tokio::time::sleep(more).await;
     }
-}
-
-/// Cloud gave no answer for so long that another attempt could hold its caller up as long again.
-fn cloud_was_silent(error: &DaemonError, took: Duration) -> bool {
-    took >= cache::MISSING_QUESTION_GAP
-        && matches!(
-            error,
-            DaemonError::LocalTransport {
-                operation: "cloud relay request",
-                message,
-            } if !message.starts_with("cloud relay request failed with ")
-        )
 }
 
 /// The settings to look for `peer_ref` with, which may be the worker of a hosted slice. Cloud

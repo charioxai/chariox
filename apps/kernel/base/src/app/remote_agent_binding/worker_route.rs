@@ -364,6 +364,19 @@ impl RemoteWorkerRoute {
         }
     }
 
+    /// Whether `kernel_ref` can be reached without asking Cloud: the worker of a slice of this
+    /// kernel or a machine paired directly.
+    pub async fn is_found_without_cloud(&self, kernel_ref: &str) -> bool {
+        self.resolve_slice_by_connected_worker_ref(kernel_ref)
+            .is_some()
+            || self.relay_state.direct_worker(kernel_ref).await.is_some()
+            || self
+                .relay_state
+                .discover_paired_worker(&self.config, kernel_ref)
+                .await
+                .is_ok_and(|worker| worker.is_some())
+    }
+
     pub async fn remote_worker_discovery_config(
         &self,
         kernel_ref: &str,

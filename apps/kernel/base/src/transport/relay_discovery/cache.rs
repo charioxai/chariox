@@ -78,6 +78,9 @@ pub(super) struct Common(Mutex<Known>);
 struct Known {
     retry_at: Option<Instant>,
     linked: Option<BTreeSet<String>>,
+    /// Until when Cloud counts as silent: a question for the list or for a grant went unanswered
+    /// for a while, and none was answered since.
+    silent_until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -113,7 +116,7 @@ pub(super) struct Grants {
 /// list, renewed every heartbeat, still finds it.
 const MISSING_QUESTIONS: u8 = 5;
 const MISSING_WINDOW: Duration = Duration::from_secs(60);
-pub(super) const MISSING_QUESTION_GAP: Duration = Duration::from_secs(1);
+const MISSING_QUESTION_GAP: Duration = Duration::from_secs(1);
 /// What all ordered starts of the enrollment together may ask in such a minute besides.
 const START_QUESTIONS: u8 = 6;
 
@@ -184,6 +187,7 @@ impl Discovery {
         });
         if used_up
             || self.after_silence()
+            || common.silent()
             || self.listed_since(since)
             || self.holds(wanted)
             || common.admit().is_err()
@@ -276,6 +280,18 @@ impl Discovery {
     }
 }
 
+/// Cloud gave no answer for so long that another question could hold its caller up as long again.
+pub(super) fn went_unanswered(error: &DaemonError, took: Duration) -> bool {
+    took >= MISSING_QUESTION_GAP
+        && matches!(
+            error,
+            DaemonError::LocalTransport {
+                operation: "cloud relay request",
+                message,
+            } if !message.starts_with("cloud relay request failed with ")
+        )
+}
+
 impl Common {
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
         self.0
@@ -284,7 +300,24 @@ impl Common {
     }
 
     pub fn listed(&self, linked: BTreeSet<String>) {
-        self.known().linked = Some(linked);
+        let mut known = self.known();
+        known.linked = Some(linked);
+        known.silent_until = None;
+    }
+
+    /// Whoever looks for a kernel that Cloud does not list online need not ask a silent Cloud
+    /// again for each step. It holds nobody else's question back.
+    pub fn silent(&self) -> bool {
+        self.known()
+            .silent_until
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    /// A question asked at `asked_at` failed with `error`.
+    pub fn unanswered(&self, asked_at: Instant, error: &DaemonError) {
+        if went_unanswered(error, asked_at.elapsed()) {
+            self.known().silent_until = Some(Instant::now() + super::authorization::KEPT);
+        }
     }
 
     /// `targets` without the kernels that a newer list no longer links: that list may have come
@@ -372,6 +405,25 @@ impl Grants {
         self.failed.insert(of, (Instant::now(), message.clone()));
     }
 
+    /// The grant for `targets` that is still good, without a question to Cloud.
+    pub fn kept(
+        &mut self,
+        daemon: &str,
+        targets: Option<BTreeSet<String>>,
+        common: &Common,
+    ) -> Result<String, Grant> {
+        let now = chrono::Utc::now().timestamp_millis();
+        // Leave one heartbeat for clock skew and admission at the relay.
+        let admit_by = now + crate::config::DEFAULT_RELAY_HEARTBEAT_MS as i64;
+        self.grants.retain(|_, (until, _)| *until > admit_by);
+        let targets = targets.map(|targets| common.still_linked(targets));
+        let scope = (daemon.to_owned(), targets);
+        match self.grants.get(&scope) {
+            Some((_, token)) => Ok(token.clone()),
+            None => Err(scope),
+        }
+    }
+
     pub async fn token(
         &mut self,
         profile: &PersistedCloudRelayProfile,
@@ -380,19 +432,15 @@ impl Grants {
         common: &Common,
         waiting_since: Instant,
     ) -> Result<String, DaemonError> {
-        let now = chrono::Utc::now().timestamp_millis();
-        // Leave one heartbeat for clock skew and admission at the relay.
-        let admit_by = now + crate::config::DEFAULT_RELAY_HEARTBEAT_MS as i64;
-        self.grants.retain(|_, (until, _)| *until > admit_by);
-        let targets = targets.map(|targets| common.still_linked(targets));
-        let scope = (daemon.to_owned(), targets);
-        if let Some((_, token)) = self.grants.get(&scope) {
-            return Ok(token.clone());
-        }
+        let scope = match self.kept(daemon, targets, common) {
+            Ok(token) => return Ok(token),
+            Err(scope) => scope,
+        };
         common.admit()?;
         if let Some(error) = self.failed_while_waiting(&scope, waiting_since) {
             return Err(error);
         }
+        let asked_at = Instant::now();
         let grant = match issue_cloud_relay_inventory_discovery_token(
             profile,
             daemon,
@@ -402,11 +450,13 @@ impl Grants {
         {
             Ok(grant) => grant,
             Err(error) => {
+                common.unanswered(asked_at, &error);
                 let error = common.failure(error);
                 self.refused(scope, &error);
                 return Err(error);
             }
         };
+        common.known().silent_until = None;
         if let Ok(expiry) = chrono::DateTime::parse_from_rfc3339(&grant.expires_at) {
             self.grants
                 .insert(scope, (expiry.timestamp_millis(), grant.token.clone()));
