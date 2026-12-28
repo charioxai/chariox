@@ -296,3 +296,132 @@ fn explicitly_read_deferred_urgent_message_waits_only_for_acknowledgement() {
         );
     }
 }
+
+#[test]
+fn row2987_delayed_urgent_message_notifies_sender_when_delivered_or_read() {
+    // 1. Immediate urgent delivery (not marked delayed) must NOT emit a redundant notice.
+    let f = Fixture::new();
+    f.begin("p");
+    let immediate = message(&f, "urgent-now", true, false);
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: immediate.sequence,
+        prompt: "p-now".into(),
+        target: None,
+        run: Some("run-1".into()),
+        now: 2,
+        work: None,
+        through: 0,
+    });
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: immediate.sequence,
+        state: "accepted".into(),
+        now: 3,
+    });
+    assert!(
+        f.store
+            .agent_inbox(ROOM, "parent", 0)
+            .unwrap()
+            .into_iter()
+            .all(|event| event.kind != MESSAGE_DELIVERED),
+        "immediate urgent delivery must not spam the sender with a delayed-arrival notice"
+    );
+
+    // 2. Deferred urgent message marked for arrival notice emits ONE message_delivered event
+    //    on the sender when it is accepted for the recipient's next turn.
+    let delayed = message(&f, "urgent-wait", true, false);
+    f.apply(Operation::Defer {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        now: 4,
+    });
+    f.apply(Operation::MarkDeliveryNotice {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+    });
+    assert!(
+        f.store.agent_inbox(ROOM, "parent", 0).unwrap().is_empty(),
+        "no arrival notice before the delayed message is accepted"
+    );
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        prompt: "p-next".into(),
+        target: None,
+        run: Some("run-1".into()),
+        now: 5,
+        work: None,
+        through: 0,
+    });
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+        state: "accepted".into(),
+        now: 6,
+    });
+    // Repeat MarkDeliveryNotice after acceptance is idempotent (no duplicate notice).
+    f.apply(Operation::MarkDeliveryNotice {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: delayed.sequence,
+    });
+    let delivered_notices: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == MESSAGE_DELIVERED)
+        .collect();
+    assert_eq!(delivered_notices.len(), 1, "{delivered_notices:?}");
+    assert_eq!(delivered_notices[0].source_id, AGENT);
+    assert_eq!(
+        delivered_notices[0].payload["message_sequence"],
+        delayed.sequence
+    );
+    assert_eq!(
+        delivered_notices[0].payload["delivery"],
+        "started_next_turn"
+    );
+    assert!(delivered_notices[0].payload["summary"]
+        .as_str()
+        .is_some_and(|s| s.contains(&delayed.sequence.to_string())));
+
+    // 3. Deferred urgent message read directly via MarkRead also notifies the sender once.
+    let read_delayed = message(&f, "urgent-read", true, false);
+    f.apply(Operation::Defer {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: read_delayed.sequence,
+        now: 7,
+    });
+    f.apply(Operation::MarkDeliveryNotice {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: read_delayed.sequence,
+    });
+    f.apply(Operation::MarkRead {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequences: vec![read_delayed.sequence],
+        reader: None,
+    });
+    let read_notices: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == MESSAGE_DELIVERED
+                && event.payload["message_sequence"] == read_delayed.sequence
+        })
+        .collect();
+    assert_eq!(read_notices.len(), 1, "{read_notices:?}");
+    assert_eq!(read_notices[0].payload["delivery"], "read_in_inbox");
+}

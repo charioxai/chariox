@@ -207,18 +207,6 @@ impl AntigravitySteerChannel {
             .steer_not_submitted(true));
         }
 
-        let continuation_paused = self.continuation_paused_path();
-        if continuation_paused.exists() {
-            return Err(DaemonError::ProviderProtocol {
-                provider_run_id: provider_run_id.to_string(),
-                operation: "antigravity_steer",
-                message:
-                    "active Antigravity turn is paused on a background continuation and cannot claim steering right now"
-                        .to_string(),
-            }
-            .steer_not_submitted(true));
-        }
-
         let seq = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
         let payload = json!({
@@ -246,17 +234,19 @@ impl AntigravitySteerChannel {
             .steer_not_submitted(true));
         }
 
-        // Dekker fence: if Stop published stop-allowed or continuation-paused concurrently, try
-        // to retract our file. Retraction succeeding means Stop did not claim it; NotFound means
-        // Stop already claimed it.
-        if is_fresh_stop_allowed(provider_run_id, &stop_allowed) || continuation_paused.exists() {
+        // Dekker fence: if a final Stop published stop-allowed concurrently, try to retract our
+        // file. Retraction succeeding means Stop did not claim it; NotFound means Stop already
+        // claimed it. Mid-turn `continuation-paused` is intentionally allowed: `PreInvocation`
+        // (or `Stop` / unclaimed-steer continuation) claims `pending/` as soon as the background
+        // command finishes, while `continuation-paused` stays on disk for stall accounting.
+        if is_fresh_stop_allowed(provider_run_id, &stop_allowed) {
             match fs::remove_file(&final_path) {
                 Ok(()) => {
                     return Err(DaemonError::ProviderProtocol {
                         provider_run_id: provider_run_id.to_string(),
                         operation: "antigravity_steer",
                         message:
-                            "active Antigravity turn paused or settled before steering could be injected"
+                            "active Antigravity turn settled before steering could be injected"
                                 .to_string(),
                     }
                     .steer_not_submitted(true));

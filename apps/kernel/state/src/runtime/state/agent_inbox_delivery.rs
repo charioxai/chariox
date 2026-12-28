@@ -1652,6 +1652,9 @@ impl KernelRuntimeState {
             }
             return Ok(());
         }
+        if state == "accepted" && event.state != "pending" {
+            self.wake_delayed_message_senders(room, std::iter::once(&event).chain(&batch));
+        }
         let (notice_kind, notice_text) = if state == "failed" {
             (
                 crate::history::RuntimeNoticeKind::Error,
@@ -1675,6 +1678,41 @@ impl KernelRuntimeState {
             notice_text,
         );
         Ok(())
+    }
+
+    /// Wakes local senders whose delayed urgent message just reached its recipient.
+    pub fn wake_delayed_message_senders<'a>(
+        &self,
+        room: &str,
+        events: impl IntoIterator<Item = &'a ledger::InboxEvent>,
+    ) {
+        let mut woken = std::collections::BTreeSet::<(String, String)>::new();
+        for event in events {
+            if event.kind != "message"
+                || !event.urgent
+                || event.payload[ledger::NOTIFY_SENDER_ON_DELIVERY] != true
+                || !event.payload["sender_kernel_id"].is_null()
+                || event.source_id == event.agent_id
+            {
+                continue;
+            }
+            let sender_room = event.payload["sender_room_id"]
+                .as_str()
+                .unwrap_or(room)
+                .to_owned();
+            let sender_id = event.source_id.clone();
+            if !woken.insert((sender_room.clone(), sender_id.clone())) {
+                continue;
+            }
+            let live = self
+                .owned
+                .agent_store
+                .get_agent(&sender_id)
+                .is_ok_and(|sender| !sender.archived() && sender.session_id() == sender_room);
+            if live {
+                drop(self.spawn_agent_inbox_delivery(sender_room, sender_id, event.sequence));
+            }
+        }
     }
     // Called by the shared dispatch path, including authorized substitute reruns.
     pub fn record_agent_event_dispatch_result(

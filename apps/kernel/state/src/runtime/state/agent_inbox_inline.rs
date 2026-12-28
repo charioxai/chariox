@@ -31,6 +31,11 @@ fn body(event: &InboxEvent) -> String {
             return message.to_owned();
         }
     }
+    if event.kind == ledger::MESSAGE_DELIVERED {
+        if let Some(summary) = event.payload["summary"].as_str() {
+            return summary.to_owned();
+        }
+    }
     let mut payload = ledger::work_payload(event.payload.clone());
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("attachments");

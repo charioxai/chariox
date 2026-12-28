@@ -1557,3 +1557,98 @@ fn row_1609_repro_30x_under_load() {
         "ROW1609_GREEN SUMMARY: started={started_count} queued={queued_count} other={other_count}"
     );
 }
+
+#[test]
+fn row2987_unsteerable_urgent_message_gives_way_out_honest_resend_and_arrival_notice() {
+    run_peer_test("row2987-unsteerable-urgent-wayout", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        // Make peer's running turn unable to accept a mid-turn steer (provider run not running).
+        {
+            let app = rooms.app.lock().await;
+            let old = app
+                .providers()
+                .get_run_for_agent(&rooms.peer_room, rooms.peer.id())
+                .unwrap();
+            let request = crate::provider::LaunchProviderRequest::new(
+                &rooms.peer_room,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "model",
+            )
+            .with_agent_id(rooms.peer.id());
+            let run = crate::provider::RuntimeProviderRun::new(
+                old.id(),
+                &request,
+                crate::provider::ProviderLaunchResult {
+                    endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                    process_label: "unsteerable-turn".into(),
+                    pty_target: None,
+                    pty_program: None,
+                    pty_args: Vec::new(),
+                    pty_env: std::collections::BTreeMap::new(),
+                    pty_env_remove: Vec::new(),
+                    working_directory: None,
+                    structured_endpoint: None,
+                },
+            );
+            app.providers_mut().insert_run_for_test(run.clone());
+            app.update_provider_run_projection(run);
+        }
+
+        let key = serde_json::json!({"urgent": true, "idempotency_key": "r2987-wayout"});
+        let sent = send_to(&rooms, "peer", key.clone()).await;
+        assert_eq!(sent["status"], "undelivered", "{sent}");
+        let note = sent["note"].as_str().unwrap_or("");
+        assert!(
+            note.contains("could not accept a steer")
+                && note.contains("Stop peer's running turn")
+                && note.contains("start its next turn")
+                && note.contains("notice when it arrives"),
+            "plain-word way out and arrival promise missing: {sent}"
+        );
+        let seq = sent["sequence"].as_u64().unwrap();
+
+        // Resending with the same idempotency key and urgent:true must stay honestly undelivered
+        // with the same way-out note, not flip to "Delivery has not been confirmed".
+        let resent = send_to(&rooms, "peer", key).await;
+        assert_eq!(resent["sequence"], seq);
+        assert_eq!(resent["status"], "undelivered", "{resent}");
+        assert!(
+            resent["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Stop peer's running turn")),
+            "resend must keep the plain-word way out: {resent}"
+        );
+
+        // Once the recipient reads or starts its next turn for the delayed urgent message, the
+        // sender receives a `message_delivered` arrival line in its inbox.
+        rooms
+            .router
+            .runtime_state
+            .read_agent_inbox(
+                &rooms.peer_room,
+                rooms.peer.id(),
+                None,
+                &serde_json::json!({"sequence": seq}),
+            )
+            .expect("peer reads the delayed urgent message");
+        let sender_inbox = rooms.inbox(&rooms.home, rooms.sender.id()).await;
+        let delivered = sender_inbox
+            .iter()
+            .find(|event| {
+                event.kind == crate::durable_state::agent_lifecycle::MESSAGE_DELIVERED
+                    && event.payload["message_sequence"] == seq
+            })
+            .unwrap_or_else(|| {
+                panic!("sender must receive a message_delivered line: {sender_inbox:?}")
+            });
+        assert_eq!(delivered.source_id, rooms.peer.id());
+        assert!(
+            delivered.payload["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains(&seq.to_string()) && s.contains("arrived")),
+            "arrival notice summary must be plain words naming sequence {seq}: {delivered:?}"
+        );
+    });
+}

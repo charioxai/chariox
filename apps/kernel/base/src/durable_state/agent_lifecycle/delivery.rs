@@ -472,6 +472,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     event.state = "accepted".into();
                     save_event(tx, &event)?;
                     super::wakes::record_delivery(tx, &event)?;
+                    notify_delayed_message_delivered(tx, &event, true)?;
                 }
             }
             Ok(Outcome::Saved)
@@ -558,6 +559,26 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             e.attempted_at_ms.get_or_insert(now);
             save_event(tx, &e)?;
             super::wakes::record_delivery(tx, &e)?;
+            Ok(Outcome::Event(e))
+        }
+        Operation::MarkDeliveryNotice {
+            room,
+            agent,
+            sequence,
+        } => {
+            let Some(mut e) = find_event(tx, &room, &agent, sequence)? else {
+                return Ok(Outcome::Saved);
+            };
+            if e.kind != "message" || !e.urgent || !e.payload["sender_kernel_id"].is_null() {
+                return Ok(Outcome::Event(e));
+            }
+            if e.payload[super::NOTIFY_SENDER_ON_DELIVERY] != true {
+                e.payload[super::NOTIFY_SENDER_ON_DELIVERY] = true.into();
+                save_event(tx, &e)?;
+            }
+            if matches!(e.state.as_str(), "accepted" | "acknowledged" | "handled") {
+                notify_delayed_message_delivered(tx, &e, false)?;
+            }
             Ok(Outcome::Event(e))
         }
         Operation::BindSubmission {
@@ -735,6 +756,9 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
             }
             replies::reconcile_event(tx, &e)?;
+            if e.state == "accepted" {
+                notify_delayed_message_delivered(tx, &e, false)?;
+            }
             if e.state == "accepted" && settles_on_receipt(tx, &e)? {
                 if let Outcome::Event(acked) = apply_row(
                     tx,
@@ -1362,4 +1386,84 @@ fn admit(
     t.state = ExecutionState::Working;
     t.revision += 1;
     save(tx, &t)
+}
+
+/// Emits one idempotent `message_delivered` inbox row on the local sender when an urgent message
+/// that had to wait for its recipient finally arrives (accepted for a turn or read from inbox).
+fn notify_delayed_message_delivered(
+    tx: &Transaction<'_>,
+    e: &InboxEvent,
+    via_inbox_read: bool,
+) -> Result<bool, DaemonError> {
+    if e.kind != "message"
+        || !e.urgent
+        || e.payload[super::NOTIFY_SENDER_ON_DELIVERY] != true
+        || !e.payload["sender_kernel_id"].is_null()
+        || e.source_id == e.agent_id
+    {
+        return Ok(false);
+    }
+    let sender_room = e.payload["sender_room_id"].as_str().unwrap_or(&e.room_id);
+    let known: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE room_id=?1 AND agent_id=?2)",
+            params![sender_room, e.source_id],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if !known {
+        return Ok(false);
+    }
+    let occurrence_id = format!("message-delivered-{}", e.sequence);
+    let told: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND occurrence_id=?4)",
+            params![sender_room, e.source_id, e.agent_id, occurrence_id],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if told {
+        return Ok(false);
+    }
+    let delivery = if via_inbox_read {
+        "read_in_inbox"
+    } else if e.target_prompt_id.is_some() {
+        "steered"
+    } else {
+        "started_next_turn"
+    };
+    let summary = match delivery {
+        "read_in_inbox" => format!(
+            "Your delayed urgent message (sequence {}) arrived: the recipient read it from its inbox.",
+            e.sequence
+        ),
+        "steered" => format!(
+            "Your delayed urgent message (sequence {}) arrived in the recipient's running turn.",
+            e.sequence
+        ),
+        _ => format!(
+            "Your delayed urgent message (sequence {}) arrived and started the recipient's next turn.",
+            e.sequence
+        ),
+    };
+    event(
+        tx,
+        occurrence(
+            sender_room,
+            &e.source_id,
+            &e.agent_id,
+            &occurrence_id,
+            super::MESSAGE_DELIVERED,
+            serde_json::json!({
+                "agent_id": e.agent_id,
+                "room_id": e.room_id,
+                "message_sequence": e.sequence,
+                "delivery": delivery,
+                "prompt_id": e.prompt_id,
+                "target_prompt_id": e.target_prompt_id,
+                "summary": summary,
+            }),
+        ),
+    )?;
+    Ok(true)
 }

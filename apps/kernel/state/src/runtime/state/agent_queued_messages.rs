@@ -414,7 +414,7 @@ impl KernelRuntimeState {
                     ));
                 }
                 return Ok(format!(
-                    "Message was not delivered: {name}'s running turn could not accept a steer; this message stays pending for its next turn."
+                    "Message was not delivered: {name}'s running turn could not accept a steer; this message stays pending for its next turn. Stop {name}'s running turn if it cannot wait, and this message will start its next turn; you will get a notice when it arrives."
                 ));
             }
             if self
@@ -433,6 +433,49 @@ impl KernelRuntimeState {
         ))
     }
 
+    pub fn mark_delayed_urgent_delivery_notice(
+        &self,
+        event: &InboxEvent,
+    ) -> Result<(), DaemonError> {
+        if event.kind != "message" || !event.urgent || !event.payload["sender_kernel_id"].is_null()
+        {
+            return Ok(());
+        }
+        if let ledger::Outcome::Event(updated) =
+            self.owned
+                .durable_state_store
+                .agent_lifecycle(Operation::MarkDeliveryNotice {
+                    room: event.room_id.clone(),
+                    agent: event.agent_id.clone(),
+                    sequence: event.sequence,
+                })?
+        {
+            if matches!(
+                updated.state.as_str(),
+                "accepted" | "acknowledged" | "handled"
+            ) {
+                self.wake_delayed_message_senders(&updated.room_id, std::iter::once(&updated));
+            }
+        }
+        Ok(())
+    }
+
+    fn resent_urgent_attempt(
+        &self,
+        first: &InboxEvent,
+    ) -> Result<UrgentDeliveryAttempt, DaemonError> {
+        let current = self
+            .owned
+            .durable_state_store
+            .agent_inbox_event(first.sequence)?;
+        let event = current.as_ref().map_or(first, |(event, _)| event);
+        if event.state == "pending" && event.attempted_at_ms.is_some() {
+            Ok(UrgentDeliveryAttempt::Finished)
+        } else {
+            Ok(UrgentDeliveryAttempt::InFlight)
+        }
+    }
+
     pub fn urgent_agent_message_receipt(
         &self,
         event: &InboxEvent,
@@ -440,6 +483,12 @@ impl KernelRuntimeState {
     ) -> Result<serde_json::Value, DaemonError> {
         use crate::transport::relay_peer_agents::AgentMessageDelivery;
         let (delivery, prompt_id) = self.urgent_agent_message_delivery(event, attempt)?;
+        if matches!(
+            delivery,
+            AgentMessageDelivery::Queued | AgentMessageDelivery::Undelivered
+        ) {
+            self.mark_delayed_urgent_delivery_notice(event)?;
+        }
         let mut receipt = serde_json::json!({
             "status": delivery,
             "message_id": event.sequence.to_string(),
@@ -468,7 +517,11 @@ impl KernelRuntimeState {
         urgent: bool,
         target_name: &str,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
-        let mut attempt = UrgentDeliveryAttempt::InFlight;
+        let mut attempt = if first.urgent {
+            self.resent_urgent_attempt(first)?
+        } else {
+            UrgentDeliveryAttempt::InFlight
+        };
         if urgent && !first.urgent {
             let promotion = self.promote_queued_message(first).await?;
             // Cancelled by the person before its recipient read it: nothing was sent.
@@ -493,7 +546,11 @@ impl KernelRuntimeState {
         &self,
         first: &InboxEvent,
     ) -> Result<crate::transport::relay_peer_agents::AgentMessageDelivery, DaemonError> {
-        let mut attempt = UrgentDeliveryAttempt::InFlight;
+        let mut attempt = if first.urgent {
+            self.resent_urgent_attempt(first)?
+        } else {
+            UrgentDeliveryAttempt::InFlight
+        };
         if !first.urgent {
             let promotion = self.promote_queued_message(first).await?;
             if let Promotion::Promoted(promoted_attempt) = promotion {
@@ -527,6 +584,13 @@ impl KernelRuntimeState {
         let promotion = self.promote_queued_message(&event).await?;
         if let Promotion::Promoted(ref attempt) = promotion {
             let (delivery, _) = self.urgent_agent_message_delivery(&event, attempt)?;
+            if matches!(
+                delivery,
+                crate::transport::relay_peer_agents::AgentMessageDelivery::Queued
+                    | crate::transport::relay_peer_agents::AgentMessageDelivery::Undelivered
+            ) {
+                self.mark_delayed_urgent_delivery_notice(&event)?;
+            }
             if delivery == crate::transport::relay_peer_agents::AgentMessageDelivery::Undelivered {
                 let note = self.urgent_not_delivered_note(&event, attempt)?;
                 return Ok(crate::transport::runtime_tools::RuntimeToolResult {

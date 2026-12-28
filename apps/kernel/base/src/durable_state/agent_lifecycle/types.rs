@@ -983,6 +983,13 @@ pub enum Operation {
         sequence: u64,
         now: u64,
     },
+    /// Marks a delayed urgent message so the sender receives a `message_delivered` notice once the
+    /// recipient accepts or reads it (or immediately if it already arrived in the meantime).
+    MarkDeliveryNotice {
+        room: String,
+        agent: String,
+        sequence: u64,
+    },
     /// The person sends a queued message now: it becomes urgent, so it starts its recipient's
     /// turn or steers the running one.
     ReleaseQueuedMessage {

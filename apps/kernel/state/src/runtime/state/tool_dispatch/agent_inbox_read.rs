@@ -151,12 +151,19 @@ impl KernelRuntimeState {
             } else {
                 Vec::new()
             };
+            let shown_len = shown.len();
             store.agent_lifecycle(Operation::MarkRead {
                 room: room.into(),
                 agent: actor.into(),
                 sequences: shown,
                 reader: turn,
             })?;
+            self.wake_delayed_message_senders(
+                room,
+                open.iter()
+                    .take(shown_len)
+                    .filter(|event| event.state == "pending"),
+            );
             if let Some(reader_task) = reader_task.as_deref() {
                 if !payment_approvals.is_empty() {
                     self.owned
@@ -205,6 +212,9 @@ impl KernelRuntimeState {
                 sequences: vec![sequence],
                 reader: turn,
             })?;
+            if event.state == "pending" {
+                self.wake_delayed_message_senders(room, std::iter::once(&event));
+            }
             if let Some(reader_task) = reader_task.as_deref() {
                 if event.payload["after_turn"] == true
                     && super::super::vault_use::is_vault_payment_decision(&event.source_id)

@@ -3,6 +3,10 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: home-owned task/inbox transactions.
 //! No provider I/O occurs here. Intent commits precede every dispatch.
 pub const ROOM_ENDED_OR_AGENT_REMOVED_REASON: &str = "Room ended or agent removed";
+/// The inbox kind a sender gets when an urgent message that had to wait finally arrives.
+pub const MESSAGE_DELIVERED: &str = "message_delivered";
+/// Internal payload flag on a delayed urgent message requesting a `MESSAGE_DELIVERED` notice.
+pub const NOTIFY_SENDER_ON_DELIVERY: &str = "notify_sender_on_delivery";
 
 pub mod answer_excerpt;
 #[cfg(test)]

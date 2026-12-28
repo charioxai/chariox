@@ -1357,6 +1357,9 @@ impl KernelRuntimeState {
             ),
         );
         if waiting_for_usage && !(event.urgent && self.resume_for_urgent_message(target).await?) {
+            if event.urgent {
+                self.mark_delayed_urgent_delivery_notice(&event)?;
+            }
             self.publish_task_change(target_room);
             let name = target.alias().unwrap_or(target.agent_ref());
             let (status, note) = if event.urgent {
