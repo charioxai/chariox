@@ -377,3 +377,58 @@ test("row 2739: away default grace window expires if the machine stays gone past
     await nav.close()
   }
 })
+
+test("row2739: clearDefault reports when clearing an older default on another connected machine fails", async () => {
+  const k1 = kernelId("k-1")
+  const k2 = kernelId("k-2")
+  const k1Chief = sampleView({ assistant_id: "a-chief", name: "Chief", is_default: true, default_since_ms: 100, thread: { session_id: "hidden-chief", agent_id: "ag-chief" } })
+  const k2Orch = sampleView({ assistant_id: "a-orch", name: "Orch", machine_alias: "Desk", is_default: true, default_since_ms: 200, thread: { session_id: "hidden-orch", agent_id: "ag-orch" } })
+  const directory = new FakeDirectory()
+  directory.entries = [
+    { kernelId: k1, displayName: "Studio", issuer: "cloud", presence: "online" },
+    { kernelId: k2, displayName: "Desk", issuer: "cloud", presence: "online" },
+  ]
+  const links = new Map<string, FakeLink>()
+
+  const nav = startNavigator({
+    directory,
+    openKernelLink: kid => {
+      const link = new FakeLink(kid)
+      link.answer = request => {
+        if ("GetRoomListSnapshot" in request) {
+          return reply({ ...snapshot([]), assistants: kid === k1 ? [k1Chief] : [k2Orch] })
+        }
+        if ("Assistants" in request) {
+          if (kid === k2) {
+            return {
+              Assistants: {
+                result: {
+                  kind: "updated",
+                  assistant: sampleView({ assistant_id: "a-orch", name: "Orch", machine_alias: "Desk", is_default: false, default_since_ms: null, thread: { session_id: "hidden-orch", agent_id: "ag-orch" } }),
+                },
+              },
+            }
+          }
+          throw new Error("temporary network drop")
+        }
+        return {}
+      }
+      links.set(kid, link)
+      return link
+    },
+  })
+  const controller = createKernelAssistantsController(nav)
+  try {
+    await settle()
+    links.get(k1)!.setStatus({ state: "ready", protocol: 1127 })
+    links.get(k2)!.setStatus({ state: "ready", protocol: 1127 })
+    await settle()
+    await assert.rejects(
+      async () => { await controller.clearDefault?.(`${k2}/a-orch`) },
+      /could not clear an older default on Studio/i,
+    )
+  } finally {
+    controller.dispose()
+    await nav.close()
+  }
+})

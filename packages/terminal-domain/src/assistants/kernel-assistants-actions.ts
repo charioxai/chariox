@@ -137,19 +137,30 @@ export async function clearDefaultKernelAssistant(
   // machines so an older machine's mark does not resurface. Each call goes client -> kernel directly (no cross-kernel dependency).
   if (clearingWinner) {
     const staleOthers = currentRows.filter(row => row.is_default && assistantKey(row) !== key && !row.unreachable)
+    const failedMachines: string[] = []
     for (const stale of staleOthers) {
       const entry = navigator.kernels.get().byId[stale.kernel_id]
       if (!entry || entry.connectivity.state !== "connected" || !kernelEntrySupportsAssistants(entry)) continue
+      const label = entry.name || stale.machine || stale.kernel_id
       try {
         const otherReply = await navigator.requestKernel(stale.kernel_id, assistantsRequest({
           action: "clear_default",
           assistant_id: stale.id,
         }))
         const otherResult = readAssistantsResult(otherReply)
-        if (otherResult?.kind === "updated") navigator.applyAssistantResult(stale.kernel_id, otherResult)
+        if (otherResult?.kind === "updated") {
+          navigator.applyAssistantResult(stale.kernel_id, otherResult)
+        } else {
+          failedMachines.push(label)
+        }
       } catch {
-        // Best effort for older kernels; the requested default is already cleared.
+        failedMachines.push(label)
       }
+    }
+    if (failedMachines.length > 0) {
+      throw new Error(
+        `Cleared this machine's default, but could not clear an older default on ${failedMachines.join(", ")}. Try again.`,
+      )
     }
   }
 }
