@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MD-N2 / MP-08 / MP-10 / MP-11: fake transport tests only; browser drill is separate.
 import assert from 'node:assert/strict';
 import test from 'node:test';

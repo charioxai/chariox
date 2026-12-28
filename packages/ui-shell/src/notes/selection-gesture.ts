@@ -15,10 +15,34 @@ export function isNoteResizeGesture(event: GestureEvent, pressedAt: { x: number;
   return matchesSelector(event.target, resizeHandle) || matchesSelector(pressedAt?.target, resizeHandle)
 }
 
+const blockedHostTargetSelector = 'input,textarea,select,[contenteditable]:not([contenteditable="false"]),[data-prompt-bar],.prompt-bar,.prompt-box,.window-header,.window-resize-handle,.phone-sheet-controls,.kernel-browser-toolbar,.kernel-browser-bar,.kernel-browser-band'
+const allowedHostContainerSelector = '.window-frame:not([hidden]):not([inert]),[data-agent-id].freeform-agent-pane:not([hidden]):not([inert]),.kernel-browser-page-surface'
+
+function hostElement(target: unknown): Element | null {
+  if (!target || typeof target !== "object" || typeof document === "undefined") return null
+  const node = target as { nodeType?: number; ownerDocument?: Document | null; parentElement?: Element | null }
+  if (typeof node.nodeType !== "number" || node.ownerDocument !== document) return null
+  return node.nodeType === 1 ? (target as Element) : node.parentElement ?? null
+}
+
+/** True when a host-document event targets an editable field, prompt bar, window chrome, or region outside window content (row 2925). */
+export function isNoteBlockedTarget(target: unknown): boolean {
+  const el = hostElement(target)
+  if (!el) return false
+  if (el.closest(blockedHostTargetSelector)) return true
+  const frame = el.closest('.window-frame:not([hidden]):not([inert])')
+  if (frame) {
+    if (frame.querySelector('.window-body') && !el.closest('.window-body:not([hidden]):not([inert])')) return true
+    return false
+  }
+  return !el.closest(allowedHostContainerSelector)
+}
+
 /** Whether an input event is a person selecting text, so a note that cannot open for it deserves a visible reason.
  * A screenshot click (on the capture overlay), non-primary clicks, and Shift+letter shortcuts such as Ctrl+Shift+S are not selections. */
 export function isSelectionGesture(event: GestureEvent, pressedAt: { x: number; y: number; target?: unknown } | null): boolean {
   if (isNoteResizeGesture(event, pressedAt)) return false
+  if (isNoteBlockedTarget(event.target) || (event.type === "pointerup" && isNoteBlockedTarget(pressedAt?.target))) return false
   if (matchesSelector(event.target, "[data-screenshot-overlay]")
     || (event.type === "pointerup" && matchesSelector(pressedAt?.target, "[data-screenshot-overlay]"))) return false
   if (event.type === "pointerup") {

@@ -314,7 +314,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
       onNavigation:(phase,document)=>{if(active){setContextMenu(null);if(phase==="committed")zoom?.reset();root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
       onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&((value==="mirror"&&!runtime.current?.isParked)||value==="video"))suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
-        const next=runtime.current?.hasSelection;if(next!==selected){selected=next;notifyNoteSelectionChanged()}
+        const next=runtime.current?.hasSelection;if(next!==selected){selected=next;notifyNoteSelectionChanged(next===true)}
       }},onError:message=>{if(active){setFailure(message);onError(message,view)}},onTypingLost:message=>{if(active)setLostTyping(message)},
       onInputLost:message=>{if(active)onInputLost?.(message,view)},
       onChanged:()=>{if(active)root.dispatchEvent(new Event("chariox:browser-painted",{bubbles:true}))},

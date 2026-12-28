@@ -88,12 +88,18 @@ function installNoteObserver() {
     dirty=false;
     protectedVariants=variants;
     const selection = document.getSelection();
-    if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
-    let range = selection.getRangeAt(0);
+    if (!selection) return null;
+    let range = null;
     if (typeof selection.getComposedRanges==='function') {
       const composed=selection.getComposedRanges({shadowRoots:roots().filter(root=>root instanceof ShadowRoot)});
-      if (composed.length!==1) return null;
-      range=document.createRange();range.setStart(composed[0].startContainer,composed[0].startOffset);range.setEnd(composed[0].endContainer,composed[0].endOffset);
+      if (composed.length===1 && !composed[0].collapsed) {
+        if (composed[0].startContainer.getRootNode()!==composed[0].endContainer.getRootNode()) return null;
+        range=document.createRange();range.setStart(composed[0].startContainer,composed[0].startOffset);range.setEnd(composed[0].endContainer,composed[0].endOffset);
+      }
+    }
+    if (!range) {
+      if (selection.isCollapsed || selection.rangeCount !== 1) return null;
+      range = selection.getRangeAt(0);
     }
     const root=range.startContainer.getRootNode();
     if (root!==range.endContainer.getRootNode()) return null;

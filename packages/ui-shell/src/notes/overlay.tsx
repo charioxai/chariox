@@ -3,7 +3,7 @@
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { overlayParent } from "./overlay-parent.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
-import { isNoteResizeGesture, isSelectionGesture, type GestureEvent } from "./selection-gesture.js"
+import { isNoteBlockedTarget, isNoteResizeGesture, isSelectionGesture, type GestureEvent } from "./selection-gesture.js"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
 import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
@@ -129,7 +129,14 @@ export function mountNotesOverlay(deps: {
   const selectionLayer = new NoteSelectionLayer({ ...deps, changed: invalidate => { if (!active) return; if (invalidate) controller.cancel(); else void controller.refresh() } })
   const surface = () => selectionLayer.surface()
   const controller = new NotesController({ ...deps, surface }), root = createRoot(element)
-  const stopSelectionUpdates = subscribeNoteSelection(() => { if (controller.hasLiveState()) flushSync(() => controller.syncSelection()) })
+  const stopSelectionUpdates = subscribeNoteSelection(hasSelection => {
+    if (hasSelection === true) {
+      wake()
+      void controller.refresh().then(ensurePoll)
+      return
+    }
+    if (controller.hasLiveState()) flushSync(() => controller.syncSelection())
+  })
   root.render(<NotesOverlay controller={controller} surface={surface} attach={deps.attach} report={deps.report} />)
   const place = () => {
     const parent = overlayParent(document, deps.container?.() ?? null)
@@ -162,12 +169,28 @@ export function mountNotesOverlay(deps: {
   const needsTracking = () => hasNoteSurfaces() || hasOverlayWork() || selectionLayer.hasActiveSelection()
   // A new press (also inside the mirrored page) ends a cancelled selection's dismissal: selecting the same text again shows the bubble again.
   const frames = new Map<Document, MutationObserver>(), pressed = (event: Event) => { if (event.isTrusted) controller.forgetDismissal() }
+  let frameSelectionTimer: ReturnType<typeof setTimeout> | undefined
+  const clearFrameSelectionTimer = () => {
+    if (frameSelectionTimer !== undefined) { clearTimeout(frameSelectionTimer); frameSelectionTimer = undefined }
+  }
   const selectionCleared = (event: Event) => {
     const doc = event.currentTarget as Document, frame = doc.defaultView?.frameElement
-    // An empty local range retires the affordance before the input's round trip.
-    // No selected text is read here, and hidden or retired pages cannot clear the visible page's bubble.
-    if (!frame?.closest('.kernel-browser-layer:not([inert]):not([data-background])') || frame.closest('[aria-hidden="true"]') || doc.getSelection()?.isCollapsed !== true) return
-    flushSync(() => controller.clearLocalSelection())
+    // An empty local range retires the affordance before the input's round trip; a non-collapsed range
+    // (such as touch long-press or handle drags on phone) schedules a settled capture without waiting 1 s.
+    // No selected text is read here, and hidden or retired pages cannot affect the visible page's bubble.
+    if (!frame?.closest('.kernel-browser-layer:not([inert]):not([data-background])') || frame.closest('[aria-hidden="true"]')) return
+    const sel = doc.getSelection()
+    if (!sel || sel.isCollapsed) {
+      clearFrameSelectionTimer()
+      if (sel?.isCollapsed === true) flushSync(() => controller.clearLocalSelection())
+      return
+    }
+    clearFrameSelectionTimer()
+    frameSelectionTimer = setTimeout(() => {
+      frameSelectionTimer = undefined
+      if (!active || !frame.isConnected || !frame.closest('.kernel-browser-layer:not([inert]):not([data-background])') || frame.closest('[aria-hidden="true"]')) return
+      void controller.refresh(true).then(ensurePoll)
+    }, 120)
   }
   const unhookFrame = (doc: Document) => {
     doc.removeEventListener("selectionchange", selectionCleared, true)
@@ -232,6 +255,10 @@ export function mountNotesOverlay(deps: {
     if (!event.isTrusted) return
     const press = pressedAt
     if (event.type === "pointerup" || event.type === "pointercancel") pressedAt = null
+    if (isNoteBlockedTarget(event.target) || (event.type === "pointerup" && isNoteBlockedTarget(press?.target))) {
+      controller.setSelecting(false, false)
+      return
+    }
     // Events of a mirrored page's own document belong to another realm: test by shape, not instanceof.
     const gesture = isSelectionGesture(event as unknown as GestureEvent, press)
     controller.setSelecting(false, gesture)
@@ -253,11 +280,12 @@ export function mountNotesOverlay(deps: {
     if (!event.isTrusted) return
     if ((event.target as Element | null)?.closest?.(privateOverlaySelector)) return
     pressedAt = { x: event.clientX, y: event.clientY, target: event.target }
-    if (needsTracking()) controller.setSelecting(true)
+    if (needsTracking() && !isNoteBlockedTarget(event.target)) controller.setSelecting(true)
   }
   const selectionKeyDown = (event: KeyboardEvent) => {
     if (event.isTrusted && event.shiftKey && /^(?:Arrow|Home$|End$|Page)/.test(event.key)
-      && !(event.target as Element | null)?.closest?.(privateOverlaySelector)) controller.setSelecting(true)
+      && !(event.target as Element | null)?.closest?.(privateOverlaySelector)
+      && !isNoteBlockedTarget(event.target)) controller.setSelecting(true)
   }
   window.addEventListener("pointerdown", pressStart, { capture: true, passive: true })
   window.addEventListener("pointerup", settled, { capture: true, passive: true })
@@ -313,7 +341,7 @@ export function mountNotesOverlay(deps: {
   wake()
   void poll()
   return () => {
-    active = false; cancelAnimationFrame(frame); if (timer) clearTimeout(timer); noteComposer.close(); controller.dispose(); observer.disconnect(); document.removeEventListener("load", onFrameLoad, true); document.removeEventListener("visibilitychange", onVisibility)
+    active = false; clearFrameSelectionTimer(); cancelAnimationFrame(frame); if (timer) clearTimeout(timer); noteComposer.close(); controller.dispose(); observer.disconnect(); document.removeEventListener("load", onFrameLoad, true); document.removeEventListener("visibilitychange", onVisibility)
     for (const type of moves) window.removeEventListener(type, wake, { capture: true })
     window.removeEventListener("pointerdown", pressStart, { capture: true }); window.removeEventListener("pointerup", settled, { capture: true }); window.removeEventListener("pointercancel", settled, { capture: true }); window.removeEventListener("keyup", settled, { capture: true }); window.removeEventListener("keydown", selectionKeyDown, { capture: true })
     window.removeEventListener("pointerdown", pressed, true); for (const doc of frames.keys()) unhookFrame(doc)

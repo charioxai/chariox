@@ -131,14 +131,15 @@ export class NotesController {
       id = this.refreshId
       // A note lands on the draft of an agent's Room: with no target there is nowhere to put it.
       if (!this.deps.client()) throw new Error("Select a Room to leave a note")
-      // The applied mirror is authoritative about an empty selection. Retire the
-      // bubble now, fencing a slower capture that could otherwise bring it back.
-      if (!this.composing && !this.composePending && c.surface.hasSelection === false) {
+      // The applied mirror is authoritative about an empty selection during idle polling,
+      // not right after a local selection gesture whose mirror input may still be in flight (row 2925).
+      if (!afterGesture && !this.composing && !this.composePending && c.surface.hasSelection === false) {
         this.locallyCleared = false
         ++this.refreshId
         if (this.selection) { this.selection = null; this.changed() }
         return
       }
+      if (afterGesture) this.locallyCleared = false
       // One kernel selection mutation at a time; composition owns the frozen selection.
       if (this.locallyCleared || this.selecting || this.composePending || this.composing || this.selectionFlight) return
       id = ++this.refreshId
@@ -148,7 +149,7 @@ export class NotesController {
         c.check()
         if (id !== this.refreshId || this.composing || this.composePending) return
         result = selection ? await this.capture({ op: "report_selection", ...selection }, c) : { event: "selection_changed", selection: null }
-      } else if (c.surface.hasSelection === false) result = { event: "selection_changed", selection: null }
+      } else if (!afterGesture && c.surface.hasSelection === false) result = { event: "selection_changed", selection: null }
       else {
         // The gesture's own input may still be on its way to the page: read after it landed.
         if (afterGesture && c.surface.settleSelection) {

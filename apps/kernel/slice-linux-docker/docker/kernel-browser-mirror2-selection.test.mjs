@@ -108,7 +108,7 @@ test('row 2925: mirror2 observer snaps element-endpoint selections across headin
     const h2TextId = snap1.nodes.find(n => n.kind === 'text' && n.text === 'Breaking headline')?.id;
     const pTextId = snap1.nodes.find(n => n.kind === 'text' && n.text === 'First paragraph of the article.')?.id;
     assert.ok(h2TextId && pTextId, 'expected text nodes in snapshot');
-    assert.deepEqual(snap1.selection, {
+    assert.deepEqual({ ...snap1.selection }, {
       anchor_id: h2TextId, anchor_offset: 0,
       focus_id: h2TextId, focus_offset: h2Text.length,
     }, 'element-endpoint selection ending at <figure> must snap to enclosed heading text');
@@ -121,7 +121,7 @@ test('row 2925: mirror2 observer snaps element-endpoint selections across headin
       getRangeAt: () => ({ startContainer: article, startOffset: 0, endContainer: pText, endOffset: 15, collapsed: false }),
     };
     const snap2 = obs.snapshot([]);
-    assert.deepEqual(snap2.selection, {
+    assert.deepEqual({ ...snap2.selection }, {
       anchor_id: pTextId, anchor_offset: 15,
       focus_id: h2TextId, focus_offset: 0,
     }, 'backward element-endpoint selection across picture and heading must snap to enclosed text');

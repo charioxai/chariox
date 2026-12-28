@@ -2546,6 +2546,93 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return node;
     };
+    const snapElementSelection = (doc, range, backward) => {
+      const root = doc.documentElement ?? doc.body;
+      if (!root || !range) return null;
+      const texts = [];
+      let state = 0;
+      const isMirroredHost = node => node?.nodeType === 1 && !!node.shadowRoot && !!mirrored(node.shadowRoot);
+      let partialHost = null, includedHostChildren = null, excludedHostChildren = null;
+      if (isMirroredHost(range.startContainer) && range.startContainer === range.endContainer) {
+        const len = range.startContainer.childNodes.length;
+        if (range.startOffset > 0 || range.endOffset < len) {
+          partialHost = range.startContainer;
+          includedHostChildren = new Set(Array.from(partialHost.childNodes).slice(range.startOffset, range.endOffset));
+        }
+      } else {
+        if (isMirroredHost(range.startContainer) && range.startOffset > 0 && range.startOffset < range.startContainer.childNodes.length) {
+          partialHost = range.startContainer;
+          includedHostChildren = new Set(Array.from(partialHost.childNodes).slice(range.startOffset));
+        }
+        if (isMirroredHost(range.endContainer) && range.endOffset > 0 && range.endOffset < range.endContainer.childNodes.length) {
+          excludedHostChildren = new Set(Array.from(range.endContainer.childNodes).slice(range.endOffset));
+        }
+      }
+      const visit = (node, depth) => {
+        if (state === 2 || depth > 512 || !node) return;
+        if (node === doc.head && !doc.head.contains(range.startContainer) && !doc.head.contains(range.endContainer)) return;
+        if (excludedHostChildren?.has(node)) return;
+        if (state === 0 && includedHostChildren?.has(node)) {
+          state = 1;
+          visit(node, depth);
+          if (state < 2) state = 0;
+          return;
+        }
+        if (node.nodeType === 3) {
+          const isStart = node === range.startContainer, isEnd = node === range.endContainer;
+          if (isStart) state = 1;
+          if (state === 1) {
+            const startOff = isStart ? range.startOffset : 0;
+            const endOff = isEnd ? range.endOffset : node.length;
+            const id = mirrored(node);
+            if (id && kindOf.get(id) === 'text' && node.data.trim() && endOff > startOff) texts.push({ id, node });
+          }
+          if (isEnd) state = 2;
+          return;
+        }
+        if (node.nodeType === 1) {
+          const id = mirrored(node);
+          if (id && kindOf.get(id) === 'mask') return;
+        }
+        const isStart = node === range.startContainer, isEnd = node === range.endContainer;
+        if (isEnd && range.endOffset === 0) { state = 2; return; }
+        const shadow = node.nodeType === 1 ? node.shadowRoot : null;
+        if (shadow && mirrored(shadow)) {
+          if (isStart && range.startOffset === 0 && node !== partialHost) state = 1;
+          visit(shadow, depth + 1);
+          if (isStart && state === 0) state = 1;
+          if (isEnd) state = 2;
+          return;
+        }
+        if (node.nodeType === 1 && node.localName === 'slot') {
+          const assigned = node.assignedNodes?.();
+          if (assigned && assigned.length) {
+            if (isStart && range.startOffset === 0) state = 1;
+            for (let i = 0; i < assigned.length && state < 2; i++) visit(assigned[i], depth + 1);
+            if (isStart && range.startOffset > 0) state = 1;
+            if (isEnd) state = 2;
+            return;
+          }
+        }
+        const children = node.childNodes;
+        for (let i = 0; i < children.length && state < 2; i++) {
+          if (isStart && i === range.startOffset) state = 1;
+          if (isEnd && i === range.endOffset) { state = 2; return; }
+          visit(children[i], depth + 1);
+        }
+        if (isStart && range.startOffset >= children.length) state = 1;
+        if (isEnd && range.endOffset >= children.length) state = 2;
+      };
+      visit(root, 0);
+      const first = texts[0], last = texts[texts.length - 1];
+      if (!first || !last) return null;
+      const start = first.node === range.startContainer ? range.startOffset : 0;
+      const end = last.node === range.endContainer ? range.endOffset : last.node.length;
+      if (first === last && start === end) return null;
+      return backward
+        ? { anchor_id: last.id, anchor_offset: end, focus_id: first.id, focus_offset: start }
+        : { anchor_id: first.id, anchor_offset: start, focus_id: last.id, focus_offset: end };
+    };
     const focusState = (deferStyleFlush = false) => {
       const focused = deepActive();
       // Same-origin child documents have their own selection: the one changed last, else any observed one (top first).
@@ -2563,6 +2650,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           const selected = doc?.nodeType === 9 ? doc.getSelection() : null;
           if (!selected) continue;
           let anchorNode = selected.anchorNode, anchorOffset = selected.anchorOffset, focusNode = selected.focusNode, focusOffset = selected.focusOffset, collapsed = selected.isCollapsed, hasRange = selected.rangeCount > 0;
+          let composedRange = null;
           // In Chromium, a selection or caret inside an open ShadowRoot is retargeted to its host and
           // reported as collapsed on the light-DOM Selection; recover the real composed endpoints.
           const shadowRoots = [];
@@ -2570,6 +2658,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (shadowRoots.length && typeof selected.getComposedRanges === 'function') {
             const composed = selected.getComposedRanges({ shadowRoots })[0];
             if (composed && (!hasRange || collapsed || anchorNode !== composed.startContainer && anchorNode !== composed.endContainer || focusNode !== composed.startContainer && focusNode !== composed.endContainer)) {
+              composedRange = composed;
               hasRange = true;
               collapsed = composed.collapsed;
               const backward = selected.direction === 'backward';
@@ -2582,6 +2671,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (!hasRange || collapsed && !anchorNode?.parentElement?.isContentEditable) continue;
           const anchor = mirrored(anchorNode), focus = mirrored(focusNode);
           if (anchor && focus && kindOf.get(anchor) === 'text' && kindOf.get(focus) === 'text') { selection = { anchor_id: anchor, anchor_offset: anchorOffset, focus_id: focus, focus_offset: focusOffset }; break; }
+          if (!collapsed) {
+            const range = composedRange ?? (selected.rangeCount > 0 ? selected.getRangeAt(0) : null);
+            const snapped = snapElementSelection(doc, range, selected.direction === 'backward');
+            if (snapped) { selection = snapped; break; }
+          }
         }
         lastSelection = selection;
       }
