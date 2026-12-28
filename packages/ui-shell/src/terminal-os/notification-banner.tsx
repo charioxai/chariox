@@ -19,7 +19,7 @@ import { notificationBannerStyles } from "./notification-banner-styles.js"
 
 warmHeadStyle("notification-banner", notificationBannerStyles)
 import type { RoomLaunch } from "./prepared-rooms.js"
-import { CARD_OPENING_WAIT_MS, cardOnScreen, isInCard, opensOwnCard } from "./passkey-card-on-screen.js"
+import { CARD_OPENING_WAIT_MS, cardOnScreen, isInCard, isOpenQuestionCard, openQuestionCards, opensOwnCard } from "./passkey-card-on-screen.js"
 import { usePasskeyHub } from "./passkey-context.js"
 import { reportUiError } from "./ui-error.js"
 import type { InboxSnapshot } from "./use-notification-banners.js"
@@ -251,6 +251,7 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   // newest comes when the card closes. All stay in the Inbox.
   const hasPasskeyHub = usePasskeyHub() !== null
   const card = useStore(cardOnScreen), [late, setLate] = useState<string | null>(null)
+  const openQuestions = useStore(openQuestionCards)
   const [timedOutCards, setTimedOutCards] = useState<ReadonlySet<string>>(() => new Set())
   const pendingDeadlines = useRef<Map<string, number>>(new Map())
   const cardActive = !hidden && card !== null && (card.open || late !== card.key)
@@ -261,7 +262,8 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     `${item.key}\u0000${item.card.kind === "needs_you" ? item.card.interaction.requestedAtMs : item.card.notice.createdAtMs}`
   const awaitingCard = (item: InboxEntry): boolean =>
     !hidden && hasPasskeyHub && opensOwnCard(item) && !timedOutCards.has(cardArrivalKey(item)) && (card === null || !isInCard(card, item))
-  const cardHeld = queued.filter(item => (activeCard !== null && isInCard(activeCard, item)) || awaitingCard(item))
+  const inlineOpen = (item: InboxEntry): boolean => !hidden && isOpenQuestionCard(openQuestions, item)
+  const cardHeld = queued.filter(item => (activeCard !== null && isInCard(activeCard, item)) || inlineOpen(item) || awaitingCard(item))
   const phoneHeld = holding ? queued.filter(item => !isUrgentBanner(item) && !cardHeld.includes(item)) : []
   const held = [...cardHeld, ...phoneHeld]
   const entry = queued.find(item => !held.includes(item))

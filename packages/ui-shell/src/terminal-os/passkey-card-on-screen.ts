@@ -30,12 +30,43 @@ export function useCardOnScreen(shown: PasskeyPopupEntry | undefined, waiting: r
   }, [shown?.key, waiting.map(entry => entry.key).join("\n"), open])
 }
 
-/** Whether this Inbox entry is a request that card shows or leads to. */
-export const isInCard = (card: CardOnScreen, entry: InboxEntry): boolean => {
+export interface OpenQuestionRef {
+  readonly origin?: string
+  readonly sessionId: string
+  readonly interactionId: string
+}
+
+export const openQuestionCards = createStore<readonly OpenQuestionRef[]>([])
+
+/** Registers inline question cards currently visible on screen (e.g. inside an active Room pane) so duplicate top banners dismiss (Row 2917). */
+export function useOpenQuestionCards(origin: string, sessionId: string, interactionIds: readonly string[], visible: boolean): void {
+  const sig = visible ? interactionIds.join("\n") : ""
+  useLayoutEffect(() => {
+    if (!sig) return
+    const mine: readonly OpenQuestionRef[] = sig.split("\n").map(interactionId => ({ origin, sessionId, interactionId }))
+    openQuestionCards.update(current => [...current, ...mine])
+    return () => openQuestionCards.update(current => current.filter(item => !mine.includes(item)))
+  }, [origin, sessionId, sig])
+}
+
+const sameCardSession = (a: string, b: string): boolean =>
+  a === b || ((a === "" || a === "kernel-access") && (b === "" || b === "kernel-access"))
+
+const matchesQuestionRef = (request: OpenQuestionRef, entry: InboxEntry): boolean => {
   if (entry.card.kind !== "needs_you") return false
   const { interaction, roomId } = entry.card
-  return card.requests.some(request => request.interactionId === interaction.id && request.sessionId === roomId && (request.origin === undefined || request.origin === entry.kernel.id))
+  return request.interactionId === interaction.id
+    && sameCardSession(request.sessionId, roomId)
+    && (request.origin === undefined || request.origin === entry.kernel.id)
 }
+
+/** Whether this Inbox entry is a request that card shows or leads to. */
+export const isInCard = (card: CardOnScreen, entry: InboxEntry): boolean =>
+  card.requests.some(request => matchesQuestionRef(request, entry))
+
+/** Whether this Inbox entry's question card is already open inline on screen. */
+export const isOpenQuestionCard = (open: readonly OpenQuestionRef[], entry: InboxEntry): boolean =>
+  open.some(request => matchesQuestionRef(request, entry))
 
 /**
  * Whether this Inbox entry opens its own approval card automatically in `PasskeyPopup`

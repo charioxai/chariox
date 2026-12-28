@@ -14,7 +14,7 @@ import { hiddenAnimationStyles } from "./hidden-animation-styles.js"
 import { NotificationBanners, type BannerTargets } from "./notification-banner.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
 import { outOfReach } from "./out-of-reach.js"
-import { CARD_OPENING_WAIT_MS, opensOwnCard, useCardOnScreen } from "./passkey-card-on-screen.js"
+import { CARD_OPENING_WAIT_MS, isInCard, opensOwnCard, useCardOnScreen, useOpenQuestionCards } from "./passkey-card-on-screen.js"
 import { PasskeyContext } from "./passkey-context.js"
 import type { PasskeyHub } from "./passkey-hub.js"
 import { ChunkedPasskeyPopup } from "./passkey-popup-chunk.js"
@@ -150,7 +150,7 @@ const request = (id: string, origin = "k1") => ({
 }) as unknown as PasskeyPopupEntry
 
 /** The approval card and the banner as the shell draws them, side by side; `seen` holds every banner that ever stood, `sounds` counts the chimes. */
-async function cardAndBanners(t: { after(run: () => unknown): void }, compact = true, withPasskeyHub = true) {
+async function cardAndBanners(t: { after(run: () => unknown): void }, compact = true, withPasskeyHub = true, bannerTargets: BannerTargets = targets) {
   const page = document.createElement("div"), root = createRoot(page), seen: string[] = [], globals = globalThis as { AudioContext?: unknown }, real = globals.AudioContext
   const fakeHub = {} as PasskeyHub
   let sounds = 0
@@ -164,7 +164,7 @@ async function cardAndBanners(t: { after(run: () => unknown): void }, compact = 
   t.after(async () => { watch.disconnect(); await act(async () => root.unmount()); page.remove(); globals.AudioContext = real })
   const draw = (card: React.ReactNode, entries: readonly InboxEntry[]) => act(async () => root.render(
     <PasskeyContext.Provider value={withPasskeyHub ? fakeHub : null}>
-      <div className="shell"><div className="shell-overlay" />{card}<NotificationBanners waiting={waiting} entries={entries} loadedKernels={loadedKernels} doNotDisturb={false} quietKernels={quietKernels} hidden={false} compact={compact} targets={targets} /></div>
+      <div className="shell"><div className="shell-overlay" />{card}<NotificationBanners waiting={waiting} entries={entries} loadedKernels={loadedKernels} doNotDisturb={false} quietKernels={quietKernels} hidden={false} compact={compact} targets={bannerTargets} /></div>
     </PasskeyContext.Provider>,
   ))
   return {
@@ -498,6 +498,54 @@ test("row 2891: non-answerable install cards and views without PasskeyHub show t
   const withoutHub = await cardAndBanners(t, false, false)
   await withoutHub.show([], [installInboxEntry("inst-no-hub")])
   assert.deepEqual(withoutHub.titles(), ["Install Sheets?"], "view without PasskeyHub does not delay banner")
+})
+
+test("row 2917: an already-open inline question card hides its top notice without marking it read or answered, and brings it back if the Room closes unanswered", async t => {
+  for (const compact of [false, true]) {
+    let markedRead = 0, dismissedCard = 0
+    const spyTargets = { ...targets, onMarkRead: () => { markedRead += 1 }, onDismiss: () => { dismissedCard += 1 } } as BannerTargets
+    const page = await cardAndBanners(t, compact, true, spyTargets)
+    const OpenRoomQuestion = ({ ids, visible }: { readonly ids: readonly string[]; readonly visible: boolean }) => {
+      useOpenQuestionCards("k1", "kernel-access", ids, visible)
+      return null
+    }
+
+    // 1) Question card already open in the active Room when the inbox item arrives -> no top notice, unrelated notice still shows.
+    await page.draw(<OpenRoomQuestion ids={["q-open"]} visible={true} />, [entry("q-open"), notice("mail", 10)])
+    assert.deepEqual(page.titles(), ["Notice mail"], `${compact ? "phone" : "desktop"}: open inline question card hides its own top notice while unrelated notices still show`)
+    assert.equal(page.seen.includes("Question q-open"), false, "no top notice flashed for the already-open question card")
+    await page.close()
+    assert.deepEqual(page.titles(), [])
+    // Closing the Room while q-open is still unanswered brings its top notice back without marking it read/answered.
+    await page.draw(<OpenRoomQuestion ids={[]} visible={true} />, [entry("q-open")])
+    assert.deepEqual(page.titles(), ["Question q-open"], "closing the Room without answering brings the top notice back")
+    await page.close()
+    assert.deepEqual(page.titles(), [])
+
+    // 2) Top notice already standing when the user opens the Room containing that question card -> top notice hides while open, and comes back if the Room closes unanswered.
+    await page.draw(<OpenRoomQuestion ids={[]} visible={true} />, [entry("q-later")])
+    assert.deepEqual(page.titles(), ["Question q-later"], "top notice shows while its Room is not open")
+    const soundsBeforeOpen = page.sounds()
+    await page.draw(<OpenRoomQuestion ids={["q-later"]} visible={true} />, [entry("q-later")])
+    assert.deepEqual(page.titles(), [], "top notice hides immediately once the same question card opens")
+    await page.draw(<OpenRoomQuestion ids={[]} visible={true} />, [entry("q-later")])
+    assert.deepEqual(page.titles(), ["Question q-later"], "top notice comes back when the Room closes without answering")
+    assert.equal(page.sounds(), soundsBeforeOpen, "returning top notice does not chime a second time")
+    assert.deepEqual([markedRead, dismissedCard], [0, 0], "hiding the top notice for an open question card never marks the question read or dismissed")
+
+    // 3) Backgrounded/hidden Room (visible=false) must NOT suppress the top notice.
+    await page.draw(<OpenRoomQuestion ids={["q-hidden"]} visible={false} />, [entry("q-hidden")])
+    assert.deepEqual(page.titles(), ["Question q-hidden"], "hidden Room still raises top notice")
+  }
+})
+
+test("row 2917: PasskeyPopup card matches kernel-scoped inbox roomId across empty string and kernel-access", () => {
+  const popupEmptySession = { key: "k1:ka-1", open: true, requests: [{ origin: "k1", sessionId: "", interactionId: "ka-1" }] }
+  const popupKernelAccessSession = { key: "k1:ka-2", open: true, requests: [{ origin: "k1", sessionId: "kernel-access", interactionId: "ka-2" }] }
+  assert.equal(isInCard(popupEmptySession, entry("ka-1")), true, "empty sessionId in PasskeyPopup matches kernel-access roomId in PersonInbox")
+  assert.equal(isInCard(popupKernelAccessSession, installInboxEntry("ka-2")), true, "kernel-access sessionId in PasskeyPopup matches empty roomId in PersonInbox")
+  const otherRoomEntry = { ...entry("ka-1"), card: { ...entry("ka-1").card, roomId: "room-other" } } as unknown as InboxEntry
+  assert.equal(isInCard(popupEmptySession, otherRoomEntry), false, "different real Room IDs must never match")
 })
 
 test("row 2891: an App install card arriving in person_inbox ahead of PasskeyHub never flashes a banner before the install card opens, on desktop or phone", async t => {

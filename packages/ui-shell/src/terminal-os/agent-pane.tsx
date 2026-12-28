@@ -37,6 +37,7 @@ import { useRoomState, type RoomState } from "./use-room-state.js"
 import { useFilteredStore } from "./use-store.js"
 import { createStore } from "@chariox/terminal-domain"
 import { usePasskeyHub } from "./passkey-context.js"
+import { useOpenQuestionCards } from "./passkey-card-on-screen.js"
 import { useCancelCreatingMachine } from "./creating-machine-context.js"
 import { MachineContributionsContext } from "./machine-contributions.js"
 import type { InteractionActions } from "./interaction-stripes.js"
@@ -233,6 +234,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   const askedBy = (interaction: RoomInteraction) => interaction.agentId !== agent.id ? interaction.askerName : null
   // The kernel's own decisions for this agent (a blocked task, a login) ask like any other question, in the same stripes.
   const requests = useMemo(() => [...mine, ...decisions.map(decision => decisionAsRequest(decision, agent.id))], [mine, decisions, agent.id])
+  useOpenQuestionCards(kernelId, roomId, requests.map(item => item.id), deskActive)
   const sudo = useMemo(() => room.sudoWindows.filter(window => window.agentId === agent.id), [room.sudoWindows, agent.id])
   // A sub-agent's usage limit shows as an interactive stripe in its parent's pane and as a read-only card (no buttons) in its own pane;
   // a Room agent's own stop lives solely on its conversation card.
