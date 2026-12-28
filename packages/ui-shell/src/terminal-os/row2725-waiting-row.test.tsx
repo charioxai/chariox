@@ -213,6 +213,8 @@ test("row 2725 (Wanted 6): Waiting row uses running tool-call classes, moving sh
   assert.doesNotMatch(paneStyles, /\.ap-wait-pinned\s*\{[^}]*background:\s*var\(--ap-surface\)/, "pinned Waiting row must not double-blend var(--ap-surface) over Opal glass")
   assert.match(paneStyles, /\.ap-wait-pinned\s*\{[^}]*background:\s*transparent/, "pinned Waiting row must use transparent background like a running tool call")
   assert.doesNotMatch(paneStyles, /\.ap-wait-pinned\s*\{[^}]*border-top:\s*var\(--rule\)/, "pinned Waiting row must not draw a stripe border-top line")
+  assert.match(paneStyles, /\.ap-wait-pinned\s*\{[^}]*position:\s*sticky/, "pinned Waiting row must stay sticky at bottom when scrolling history")
+  assert.match(paneStyles, /\.ap-wait-pinned\s*\{[^}]*bottom:\s*0/, "pinned Waiting row must anchor to bottom: 0")
   assert.match(paneStyles, /\.ap-wait-pinned\s*\{[^}]*margin:\s*0 auto;/, "pinned Waiting row must stack with zero extra top margin below a running tool line")
   assert.match(paneStyles, /\.ap-step\.live\s*>\s*\.ap-step-row\s+\.ap-what\.ap-wait-summary,\s*\.ap-wait-summary\s*\{\s*display:\s*inline-flex;/, "live Waiting summary must keep inline-flex so 'and N more' never clips on narrow phone panes")
   assert.match(paneStyles, /@container\s*\(max-width:\s*440px\)/, "narrow-pane wait container query must use a valid CSS length (no var() inside @container)")
