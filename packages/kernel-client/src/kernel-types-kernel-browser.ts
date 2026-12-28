@@ -116,7 +116,7 @@ export type KernelBrowserFrame = {
 export type KernelLeasedComputerResult = { agent_id: string; leased_computer: boolean }
 export type KernelBrowserTabActor = { actor_id: string; kind: "agent" | "human"; display_label: string }
 export type KernelBrowserAgentActivity = { sequence: number; tab_id: string; actor: KernelBrowserTabActor }
-export type KernelBrowserTab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string; tab_id: string; document_id: string; url: string; title: string; muted?: boolean; opened_by?: KernelBrowserTabActor | null; owner_room_id?: string | null; opener_tab_id?: string; taken_over?: boolean }
+export type KernelBrowserTab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string; tab_id: string; document_id: string; url: string; title: string; muted?: boolean; loading?: boolean; opened_by?: KernelBrowserTabActor | null; owner_room_id?: string | null; opener_tab_id?: string; taken_over?: boolean }
 export type KernelBrowserDialog = {
   dialog_id: string; tab_id: string; generation: number; document_id: string;
   kind: "alert" | "confirm" | "prompt" | "beforeunload" | "permission" | "save_password"; message: string; origin: string; default_prompt?: string

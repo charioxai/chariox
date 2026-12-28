@@ -17,7 +17,7 @@ import { keepWarm, warmBudget } from "./warm-tabs.js"
 import { browserActionFailure, browserExitPhrase, browserCannotStart } from "./failure-wording.js"
 
 type BrowserActor = { actor_id: string; kind: "agent" | "human"; display_label: string }
-export type Tab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string | null; muted?: boolean; audible?: boolean; tab_id: string; document_id?: string; url: string; title: string; opened_by?: BrowserActor | null; owner_room_id?: string | null; opener_tab_id?: string; taken_over?: boolean }
+export type Tab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string | null; muted?: boolean; audible?: boolean; loading?: boolean; tab_id: string; document_id?: string; url: string; title: string; opened_by?: BrowserActor | null; owner_room_id?: string | null; opener_tab_id?: string; taken_over?: boolean }
 type AgentActivity = KernelBrowserAgentActivity
 /** (BROWSER-UX-14): the kernel Chrome window's band epoch and the Tab its own strip shows. */
 /** Protocol 530: a popup of the kernel Chrome window (menu, omnibox dropdown, extension popup),
@@ -31,10 +31,11 @@ export type BrowserView = { tab: Tab; generation: number; client: UserAppKernelC
 
 /** Validate new metadata once; legacy kernels never select a Tab by an unknown field. */
 function headerTabs(tabs: Tab[], protocol: number | undefined, icons: Map<string, string>): Tab[] {
-  return tabs.map(({ can_go_back, can_go_forward, back_url, forward_url, favicon_hash, favicon_png_base64, muted, audible, ...tab }) => {
+  return tabs.map(({ can_go_back, can_go_forward, back_url, forward_url, favicon_hash, favicon_png_base64, muted, audible, loading, ...tab }) => {
     // The kernel names an icon by its hash and sends the PNG only when this view lacks it.
     const icon = favicon_png_base64 ?? (typeof favicon_hash === "string" ? icons.get(favicon_hash) : undefined)
     return { ...tab,
+      ...(loading === true ? { loading: true } : {}),
       ...(supportsBrowserMute(protocol) && typeof muted === "boolean" ? { muted } : {}),
       ...(supportsBrowserMute(protocol) && typeof audible === "boolean" ? { audible } : {}),
       ...((protocol ?? 0) >= browserHeaderMinimumProtocol ? {

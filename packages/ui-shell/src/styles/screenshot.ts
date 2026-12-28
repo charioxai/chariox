@@ -97,6 +97,7 @@ export const browserStyles = `
 .kernel-browser-tab-loading { position: absolute; inset: 0; z-index: calc(var(--z-raised) + 2); pointer-events: none; }
 .kernel-browser-tab-loading-bar { position: absolute; left: 0; top: 0; height: var(--density-pad-block); width: 40%; background: var(--accent); animation: kernel-browser-tab-loading-bar calc(var(--ms) * 1100) ease-in-out infinite; }
 .kernel-browser-tab-loading-spinner { position: absolute; left: 50%; top: 40%; width: calc(var(--ui-text-small) * 2); height: calc(var(--ui-text-small) * 2); margin: calc(var(--ui-text-small) * -1) 0 0 calc(var(--ui-text-small) * -1); border-radius: 50%; border: calc(var(--px) * 2) solid color-mix(in srgb, var(--text) 12%, transparent); border-top-color: var(--accent); animation: kernel-browser-tab-loading-spin calc(var(--ms) * 800) linear infinite; }
+.kernel-browser-tab-icon.kernel-browser-tab-loading-spinner { position: static; width: calc(var(--px) * 16); height: calc(var(--px) * 16); margin: 0; box-sizing: border-box; }
 @keyframes kernel-browser-tab-loading-bar { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 @keyframes kernel-browser-tab-loading-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .kernel-browser-tab-loading-bar, .kernel-browser-tab-loading-spinner { animation-duration: var(--ap-shimmer-duration); } }
