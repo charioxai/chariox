@@ -390,43 +390,38 @@ async fn execute_profile_removal(
                 false,
             )?;
         }
-        let current = registry.prepare_local_removal(
-            &config,
-            &owner_user_id,
-            &profile.provider,
-            &profile.profile_id,
-        )?;
-        if current != expected {
-            return Err(DaemonError::ProviderAccountInUse {
-                message: "This account changed. Check Accounts and try again.".into(),
-            });
-        }
-        // The last step before the removal: a refused removal leaves every agent as it was.
-        let agents =
-            agents_of_removed_profile(&runtime_for_checks, &registry, &owner_user_id, &profile)?;
-        runtime_for_checks.fallback_broken_provider_account_agents(
-            &agents,
-            &profile.provider,
-            &profile.label,
-            |account_profile| {
-                account_profile_reference_matches(
-                    &registry,
-                    &owner_user_id,
-                    &profile.provider,
-                    account_profile,
-                    &profile.profile_id,
-                )
-            },
-        )?;
-        ensure_profile_idle(
-            &runtime_for_checks,
-            &registry,
-            &owner_user_id,
-            &profile.provider,
-            target_profile,
-        )?;
-        invalidate_profile_endpoint(&owner_user_id, &profile.provider, &profile.profile_id);
-        let removed = registry.remove_local_account(&config, &expected)?;
+        let removed = registry.remove_local_account(&config, &expected, || {
+            // The last step before the removal: a refused removal leaves every agent as it was.
+            let agents = agents_of_removed_profile(
+                &runtime_for_checks,
+                &registry,
+                &owner_user_id,
+                &profile,
+            )?;
+            runtime_for_checks.fallback_broken_provider_account_agents(
+                &agents,
+                &profile.provider,
+                &profile.label,
+                |account_profile| {
+                    account_profile_reference_matches(
+                        &registry,
+                        &owner_user_id,
+                        &profile.provider,
+                        account_profile,
+                        &profile.profile_id,
+                    )
+                },
+            )?;
+            ensure_profile_idle(
+                &runtime_for_checks,
+                &registry,
+                &owner_user_id,
+                &profile.provider,
+                target_profile,
+            )?;
+            invalidate_profile_endpoint(&owner_user_id, &profile.provider, &profile.profile_id);
+            Ok(())
+        })?;
         let _ = runtime_for_checks
             .durable_state_store()
             .clear_usage_alert_rule(

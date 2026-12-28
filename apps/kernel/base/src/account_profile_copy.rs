@@ -758,6 +758,7 @@ impl ProviderAccountProfileRegistry {
         .cloned()
         .ok_or_else(|| failure("provider_account_copy_profile"))?;
         let id = binding.target_profile_id();
+        document.check_removal(owner, &binding.provider, &id)?;
         let existing = document.profiles.iter().position(|stored| {
             stored.public.owner_user_id == owner
                 && stored.public.provider == binding.provider

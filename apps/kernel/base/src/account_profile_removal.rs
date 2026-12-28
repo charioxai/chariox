@@ -229,7 +229,22 @@ impl ProviderAccountProfileRegistry {
         &self,
         config: &DaemonConfig,
         expected: &LocalAccountRemoval,
+        before_remove: impl FnOnce() -> Result<(), DaemonError>,
     ) -> Result<ProviderAccountProfile, DaemonError> {
+        let _slot =
+            self.reserve_login(&expected.owner, &expected.provider, &expected.profile_id)?;
+        let current = self.prepare_local_removal(
+            config,
+            &expected.owner,
+            &expected.provider,
+            &expected.profile_id,
+        )?;
+        if current != *expected {
+            return Err(changed());
+        }
+        // Checking live uses can itself read profiles. Keep the per-login reservation,
+        // but do not take the registry write lock until that check is over.
+        before_remove()?;
         let mut document = self.write_document()?;
         let index = resolved_profile_index(
             &document,

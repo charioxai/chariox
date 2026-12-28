@@ -185,14 +185,18 @@ pub async fn execute_set_provider_account_credential_request(
         )
         .await?;
     let config = config_projection.snapshot();
-    let stored = crate::provider::store_provider_account_credential(
-        &config,
-        &owner_user_id,
-        &provider,
-        &profile.profile_id,
-        &token,
-        request.overwrite,
-    )?;
+    let stored = runtime_state
+        .provider_account_profile_registry()
+        .with_registered_login(&owner_user_id, &provider, &profile.profile_id, || {
+            crate::provider::store_provider_account_credential(
+                &config,
+                &owner_user_id,
+                &provider,
+                &profile.profile_id,
+                &token,
+                request.overwrite,
+            )
+        })?;
     runtime_state
         .invalidate_claude_token_check(&owner_user_id, &profile.profile_id)
         .await;
