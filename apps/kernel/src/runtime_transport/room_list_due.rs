@@ -22,34 +22,35 @@ impl RoomListSequences {
 }
 
 pub(crate) struct RoomListDue {
-    dirty: bool,
+    /// What the last list sent was built after. A list is owed while this is not what the loop reads.
+    sent: Option<RoomListSequences>,
 }
 
 impl RoomListDue {
     /// A new subscription: its first list is still to be sent.
     pub(crate) fn fresh() -> Self {
-        Self { dirty: true }
+        Self { sent: None }
     }
 
-    /// A resumed subscription sends no list of its own: the next change after `_now` brings one.
-    pub(crate) fn resumed(_now: RoomListSequences) -> Self {
-        Self { dirty: false }
+    /// A resumed subscription sends no list of its own: the next change after `now` brings one.
+    pub(crate) fn resumed(now: RoomListSequences) -> Self {
+        Self { sent: Some(now) }
     }
 
-    /// Whether a list is owed to a loop that has just read `_now`.
-    pub(crate) fn read_due(&self, _now: RoomListSequences) -> bool {
-        self.dirty
+    /// Whether a list is owed to a loop that has just read `now`. It does not matter what ended
+    /// the last wait: a change stays owed until a list built after it was sent.
+    pub(crate) fn read_due(&self, now: RoomListSequences) -> bool {
+        self.sent != Some(now)
     }
 
-    /// A list built after `_at` was sent.
-    pub(crate) fn sent(&mut self, _at: RoomListSequences) {
-        self.dirty = false;
+    /// A list built after `at` was sent.
+    pub(crate) fn sent(&mut self, at: RoomListSequences) {
+        self.sent = Some(at);
     }
 
     /// The wait ended. Returns whether to gather further changes before the next list.
-    pub(crate) fn wait_ended(&mut self, list_change_won: bool, _now: RoomListSequences) -> bool {
-        self.dirty |= list_change_won;
-        list_change_won
+    pub(crate) fn wait_ended(&mut self, list_change_won: bool, now: RoomListSequences) -> bool {
+        list_change_won || self.read_due(now)
     }
 }
 
