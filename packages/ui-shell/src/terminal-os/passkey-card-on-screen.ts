@@ -44,12 +44,12 @@ export const isInCard = (card: CardOnScreen, entry: InboxEntry): boolean => {
  * its banner waits up to `CARD_OPENING_WAIT_MS` for the card instead of flashing before it (Row 2891).
  */
 export const opensOwnCard = (entry: InboxEntry): boolean => {
-  if (entry.card.kind !== "needs_you") return false
+  if (!entry.answerable || entry.card.kind !== "needs_you") return false
   const { interaction } = entry.card
   return Boolean(
     interaction.appInstall
     || interaction.cardType === "app_install"
-    || interaction.choices.some(choice => choice.requiresPasskey)
-    || interaction.customChoice?.secret,
+    || interaction.cardType === "vault_secret_request"
+    || interaction.choices.some(choice => choice.requiresPasskey),
   )
 }

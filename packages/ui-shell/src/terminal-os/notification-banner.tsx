@@ -20,6 +20,7 @@ import { notificationBannerStyles } from "./notification-banner-styles.js"
 warmHeadStyle("notification-banner", notificationBannerStyles)
 import type { RoomLaunch } from "./prepared-rooms.js"
 import { CARD_OPENING_WAIT_MS, cardOnScreen, isInCard, opensOwnCard } from "./passkey-card-on-screen.js"
+import { usePasskeyHub } from "./passkey-context.js"
 import { reportUiError } from "./ui-error.js"
 import type { InboxSnapshot } from "./use-notification-banners.js"
 import { isAppOwnRequest } from "./app-requests.js"
@@ -248,6 +249,7 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   // person_inbox ahead of PasskeyHub, wait up to CARD_OPENING_WAIT_MS instead of flashing a duplicate banner.
   // On the phone the card fills the screen, so unrelated non-urgent banners also wait (Row 1912) and only the
   // newest comes when the card closes. All stay in the Inbox.
+  const hasPasskeyHub = usePasskeyHub() !== null
   const card = useStore(cardOnScreen), [late, setLate] = useState<string | null>(null)
   const [timedOutCards, setTimedOutCards] = useState<ReadonlySet<string>>(() => new Set())
   const pendingDeadlines = useRef<Map<string, number>>(new Map())
@@ -258,7 +260,7 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   const cardArrivalKey = (item: InboxEntry): string =>
     `${item.key}\u0000${item.card.kind === "needs_you" ? item.card.interaction.requestedAtMs : item.card.notice.createdAtMs}`
   const awaitingCard = (item: InboxEntry): boolean =>
-    !hidden && opensOwnCard(item) && !timedOutCards.has(cardArrivalKey(item)) && (card === null || !isInCard(card, item))
+    !hidden && hasPasskeyHub && opensOwnCard(item) && !timedOutCards.has(cardArrivalKey(item)) && (card === null || !isInCard(card, item))
   const cardHeld = queued.filter(item => (activeCard !== null && isInCard(activeCard, item)) || awaitingCard(item))
   const phoneHeld = holding ? queued.filter(item => !isUrgentBanner(item) && !cardHeld.includes(item)) : []
   const held = [...cardHeld, ...phoneHeld]
@@ -291,33 +293,33 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   const overCard = holding && entry ? entry.key : null
   useEffect(() => { if (overCard !== null) setQueue(previous => bannerToFront(previous, overCard)) }, [overCard])
   const opening = card && !card.open ? card.key : null
+  const pendingCardEntries = queued.filter(awaitingCard)
+  const openingCardEntries = card && !card.open ? queued.filter(item => isInCard(card, item)) : []
+  const pendingCardSig = pendingCardEntries.map(cardArrivalKey).join("\n")
+  const openingCardSig = openingCardEntries.map(cardArrivalKey).join("\n")
+  const trackedCardSig = [...pendingCardEntries, ...openingCardEntries].map(cardArrivalKey).join("\n")
   useEffect(() => {
-    if (opening === null) return
-    const timer = window.setTimeout(() => setLate(opening), CARD_OPENING_WAIT_MS)
-    return () => window.clearTimeout(timer)
-  }, [opening])
-  const pendingCardSig = queued.filter(awaitingCard).map(cardArrivalKey).join("\n")
-  useEffect(() => {
-    const active = new Set(pendingCardSig ? pendingCardSig.split("\n") : [])
+    const tracked = new Set(trackedCardSig ? trackedCardSig.split("\n") : [])
     for (const key of pendingDeadlines.current.keys()) {
-      if (!active.has(key)) pendingDeadlines.current.delete(key)
+      if (!tracked.has(key)) pendingDeadlines.current.delete(key)
     }
-    if (active.size === 0) return
     const now = Date.now()
+    for (const key of tracked) {
+      if (!pendingDeadlines.current.has(key)) pendingDeadlines.current.set(key, now + CARD_OPENING_WAIT_MS)
+    }
+    const pending = pendingCardSig ? pendingCardSig.split("\n") : []
+    if (pending.length === 0) return
     let earliest = Infinity
-    for (const key of active) {
-      let deadline = pendingDeadlines.current.get(key)
-      if (deadline === undefined) {
-        deadline = now + CARD_OPENING_WAIT_MS
-        pendingDeadlines.current.set(key, deadline)
-      }
+    for (const key of pending) {
+      const deadline = pendingDeadlines.current.get(key) ?? now + CARD_OPENING_WAIT_MS
       if (deadline < earliest) earliest = deadline
     }
     const timer = window.setTimeout(() => {
       const cutoff = Math.max(Date.now(), earliest)
       const expired: string[] = []
-      for (const [key, deadline] of pendingDeadlines.current) {
-        if (deadline <= cutoff) expired.push(key)
+      for (const key of pending) {
+        const deadline = pendingDeadlines.current.get(key)
+        if (deadline !== undefined && deadline <= cutoff) expired.push(key)
       }
       if (expired.length === 0) return
       for (const key of expired) pendingDeadlines.current.delete(key)
@@ -328,7 +330,28 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
       })
     }, Math.max(0, earliest - now))
     return () => window.clearTimeout(timer)
-  }, [pendingCardSig])
+  }, [trackedCardSig, pendingCardSig])
+  useEffect(() => {
+    if (opening === null) return
+    const now = Date.now()
+    const keys = openingCardSig ? openingCardSig.split("\n") : []
+    let earliest = now + CARD_OPENING_WAIT_MS
+    for (const key of keys) {
+      const deadline = pendingDeadlines.current.get(key)
+      if (deadline !== undefined && deadline < earliest) earliest = deadline
+    }
+    const timer = window.setTimeout(() => {
+      setLate(opening)
+      if (keys.length === 0) return
+      for (const key of keys) pendingDeadlines.current.delete(key)
+      setTimedOutCards(previous => {
+        const next = new Set(previous)
+        for (const key of keys) next.add(key)
+        return next
+      })
+    }, Math.max(0, earliest - now))
+    return () => window.clearTimeout(timer)
+  }, [opening, openingCardSig])
   const standing = useRef<HTMLElement | null>(null), place = useRef<Element | null>(null), leaving = useRef(new Set<() => void>())
   const shown = hidden || !entry || quiet ? null : entry.key
   useLayoutEffect(() => {
