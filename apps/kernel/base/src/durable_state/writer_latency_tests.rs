@@ -669,3 +669,47 @@ fn row2841_an_unanswered_commit_stops_admission_without_claiming_success() {
         assert_eq!(count, 0, "the stopped writer processed a queued request");
     }
 }
+
+#[test]
+fn row2841_a_busy_writer_keeps_the_write_waiting_behind_it() {
+    #[derive(Debug)]
+    struct LongWrite(mpsc::Sender<()>);
+    impl DurableWriterCustomOp for LongWrite {
+        fn execute(self: Box<Self>, db: &mut Connection, _: &DurableWriterHealth) -> bool {
+            self.0.send(()).unwrap();
+            // The same request stays at the head. Only SQLite's own progress
+            // callback can distinguish this work from a wedged write.
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(1200) {
+                db.execute_batch(
+                    "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<500)
+                    SELECT sum(i) FROM n;",
+                )
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+    }
+    let root = scratch("busy-writer");
+    let store = DurableKernelStateStore::open(root.0.join("kernel.db")).unwrap();
+    // The rewrite uses SQLite's only progress callback to give way to a
+    // pending request. It must leave progress observation in place afterwards.
+    assert!(store.rewrite_state_file(false).unwrap());
+    store
+        .writer
+        .health
+        .test_reply_limit
+        .set(Duration::from_millis(400))
+        .unwrap();
+    let (started, ready) = mpsc::channel();
+    store
+        .enqueue_custom_write(Box::new(LongWrite(started)))
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    store
+        .append_event("behind-a-long-write", None, serde_json::json!({}))
+        .unwrap();
+    store.require_writer_healthy().unwrap();
+    assert_eq!(store.take_writer_condition_change(), None);
+}
