@@ -11213,6 +11213,98 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn managed_claude_removal_retries_only_the_scoped_keychain_item() {
+        crate::test_support::isolated_env_test!();
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::test_support::TestWorktree::new("remove-scoped-login");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let stand_in = home.join("fake-security");
+        fs::write(
+            &stand_in,
+            r#"#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = delete-generic-password ] && [ "$2" = -s ] || exit 2
+echo "$3" >> "$HOME/calls"
+[ ! -f "$HOME/locked" ] || exit 1
+[ -f "$HOME/$3" ] || exit 44
+/bin/rm "$HOME/$3"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("CHARIOX_TEST_KEYCHAIN_REMOVER", &stand_in);
+        let config = crate::config::DaemonConfig::for_tests();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let linked = home.join("linked");
+        crate::private_directory::create(&linked).unwrap();
+        let external = registry
+            .link_existing("local", "claude", "Linked", &linked)
+            .unwrap();
+        let external_service = &claude_keychain_service_names(&linked, false)[0];
+        let ambient = home.join("Claude Code-credentials");
+        fs::write(&ambient, b"fixture").unwrap();
+        fs::write(home.join(external_service), b"fixture").unwrap();
+        let removal = registry
+            .prepare_local_removal(&config, "local", "claude", &external.profile_id)
+            .unwrap();
+        registry
+            .remove_local_account(&config, &removal, || Ok(()))
+            .unwrap();
+        assert!(!home.join("calls").exists());
+
+        let native = registry
+            .create_managed("local", "claude", "Native")
+            .unwrap();
+        let id = &native.profile_id;
+        let folder = registry.managed_profile_root("local", "claude", id);
+        let scope = &claude_keychain_service_names(&folder.join("claude"), false)[0];
+        assert!(
+            !crate::provider::provider_account_credential_registered("local", "claude", id)
+                .unwrap()
+        );
+        fs::write(home.join(scope), b"fixture").unwrap();
+        fs::write(home.join("locked"), b"").unwrap();
+        let removal = registry
+            .prepare_local_removal(&config, "local", "claude", id)
+            .unwrap();
+        assert!(registry
+            .remove_local_account(&config, &removal, || Ok(()))
+            .is_err());
+        assert!(home.join(scope).exists() && folder.exists());
+        assert!(registry
+            .read_document()
+            .unwrap()
+            .removing("local", "claude", id));
+        drop(registry);
+
+        fs::remove_file(home.join("locked")).unwrap();
+        let reopened = ProviderAccountProfileRegistry::open(&path).unwrap();
+        reopened.finish_pending_account_removals(&config).unwrap();
+        assert!(!home.join(scope).exists() && !folder.exists());
+        assert!(!reopened
+            .read_document()
+            .unwrap()
+            .removing("local", "claude", id));
+        assert_eq!(
+            fs::read_to_string(home.join("calls")).unwrap(),
+            format!("{scope}\n{scope}\n")
+        );
+        // An already absent item is a completed deletion, including on replay.
+        let empty = reopened.create_managed("local", "claude", "Empty").unwrap();
+        let removal = reopened
+            .prepare_local_removal(&config, "local", "claude", &empty.profile_id)
+            .unwrap();
+        reopened
+            .remove_local_account(&config, &removal, || Ok(()))
+            .unwrap();
+        assert!(linked.exists() && home.join(external_service).exists() && ambient.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn interrupted_account_removal_finishes_only_the_original_login_after_unlock() {
         crate::test_support::isolated_env_test!();
         let root = crate::test_support::TestWorktree::new("interrupted-local-account");
