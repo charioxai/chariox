@@ -483,7 +483,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
     {drag.hint && root.current ? <FilesDragHint host={root.current} {...drag.hint} /> : null}
     {menu && !menuExpired && root.current ? <FilesContextMenu host={root.current} at={menu} label={menu.entry?.name ?? "Files"} items={menuItems(menu.entry, menu.text)} close={() => setMenu(null)} /> : null}
     {actions.asking && pasteButton ? <FilesConflictPopup key={actions.asking.index} anchor={pasteButton} name={actions.asking.names[actions.asking.index]!.name} several={actions.asking.names.length > 1} choose={actions.answer} close={actions.cancelAsking} /> : null}
-    {syncAnchor && showSyncControl ? <FilesPanel anchor={syncAnchor} sheet="content" revision={`${folder ?? ""}:${folderSyncs.length}:${currentSync?.state ?? ""}:${currentSync?.conflicts.length ?? 0}`} close={() => setSyncAnchor(null)} data-files-sync-popover="">
+    {syncAnchor && showSyncControl ? <FilesPanel anchor={syncAnchor} sheet="content" revision={`${folder ?? ""}:${folderSyncs.length}:${currentSync?.state ?? ""}:${currentSync?.conflicts.length ?? 0}:${currentSync?.peers.map(p => `${p.state}:${p.error ?? ""}`).join("|") ?? ""}`} close={() => setSyncAnchor(null)} data-files-sync-popover="">
       <FilesSyncPanel
         folder={folder}
         activeSync={currentSync}

@@ -270,7 +270,136 @@ impl FolderSyncService {
         Ok(summary)
     }
 
+    /// Resumes a paused synced folder. Any peer that stopped syncing on its own side (marked
+    /// `Paused` with an error) is re-enrolled via `JoinFolderSyncPeer` with a fresh baseline
+    /// before syncing resumes.
+    pub async fn resume_sync(
+        &self,
+        sync_id: &str,
+        local_kernel_id: &str,
+    ) -> Result<FolderSyncSummary, String> {
+        let bridge = self.require_bridge()?;
+        let slot = self.get_slot(sync_id)?;
+        let (name, local_path, ignore_patterns, stopped_peers) = {
+            let rec = slot.record.lock().expect("sync record");
+            let stopped: Vec<(String, String, String)> = rec
+                .peers
+                .iter()
+                .filter(|peer| peer.state == FolderSyncState::Paused && peer.error.is_some())
+                .map(|peer| {
+                    (
+                        peer.kernel_id.clone(),
+                        peer.machine.clone(),
+                        peer.remote_path.clone(),
+                    )
+                })
+                .collect();
+            (
+                rec.name.clone(),
+                rec.local_path.clone(),
+                rec.ignore_patterns.clone(),
+                stopped,
+            )
+        };
+
+        let local_machine = bridge.local_machine_name();
+        let mut reenrolled: Vec<(String, String, String)> = Vec::with_capacity(stopped_peers.len());
+        let mut join_error: Option<String> = None;
+        for (peer_kernel_id, peer_machine, remote_path) in stopped_peers {
+            let reply = bridge
+                .send_peer_request(
+                    &peer_kernel_id,
+                    &peer_machine,
+                    RelayPeerRequest::JoinFolderSyncPeer {
+                        sync_id: sync_id.to_owned(),
+                        name: name.clone(),
+                        local_path: remote_path,
+                        peer_kernel_id: local_kernel_id.to_owned(),
+                        peer_machine: local_machine.clone(),
+                        peer_path: local_path.clone(),
+                        ignore_patterns: ignore_patterns.clone(),
+                    },
+                )
+                .await;
+            match reply {
+                Ok(RelayPeerResponse::FolderSyncPeerJoined {
+                    machine_name,
+                    local_path: joined_path,
+                    ..
+                }) => {
+                    reenrolled.push((peer_kernel_id, machine_name, joined_path));
+                }
+                Ok(RelayPeerResponse::FileRefused { reason }) => {
+                    join_error = Some(format!("`{peer_machine}` refused folder sync: {reason}"));
+                    break;
+                }
+                Ok(_) => {
+                    join_error = Some(format!(
+                        "`{peer_machine}` answered with an unexpected folder sync response"
+                    ));
+                    break;
+                }
+                Err(err) => {
+                    join_error = Some(format!("could not reach `{peer_machine}`: {err}"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = join_error {
+            if !reenrolled.is_empty() {
+                let mut rec = slot.record.lock().expect("sync record");
+                for (peer_kernel_id, machine_name, joined_path) in reenrolled {
+                    if let Some(peer) = rec
+                        .peers
+                        .iter_mut()
+                        .find(|peer| peer.kernel_id == peer_kernel_id)
+                    {
+                        peer.machine = machine_name;
+                        peer.remote_path = joined_path;
+                        peer.state = FolderSyncState::Syncing;
+                        peer.error = None;
+                        peer.baseline.clear();
+                    }
+                }
+                let _ = self.persist(&rec);
+                slot.notify.notify_one();
+            }
+            return Err(err);
+        }
+
+        let summary = {
+            let mut rec = slot.record.lock().expect("sync record");
+            for (peer_kernel_id, machine_name, joined_path) in reenrolled {
+                if let Some(peer) = rec
+                    .peers
+                    .iter_mut()
+                    .find(|peer| peer.kernel_id == peer_kernel_id)
+                {
+                    peer.machine = machine_name;
+                    peer.remote_path = joined_path;
+                    peer.state = FolderSyncState::Syncing;
+                    peer.error = None;
+                    peer.baseline.clear();
+                }
+            }
+            rec.paused = false;
+            for peer in &mut rec.peers {
+                if peer.state == FolderSyncState::Paused {
+                    peer.state = FolderSyncState::Syncing;
+                    peer.error = None;
+                }
+            }
+            self.persist(&rec)?;
+            rec.summary()
+        };
+        slot.notify.notify_one();
+        Ok(summary)
+    }
+
     /// Removes sync metadata and stops the watcher without ever deleting files in the folder.
+    /// Wakes each peer best-effort so other machines notice within seconds instead of staying
+    /// green `Synced` until their next local file edit.
     pub fn remove_sync(&self, sync_id: &str) -> Result<(), String> {
         let slot = self
             .slots
@@ -278,6 +407,13 @@ impl FolderSyncService {
             .expect("sync slots")
             .remove(sync_id)
             .ok_or_else(|| format!("no synced folder `{sync_id}` on this machine"))?;
+        let peers: Vec<(String, String)> = {
+            let rec = slot.record.lock().expect("sync record");
+            rec.peers
+                .iter()
+                .map(|peer| (peer.kernel_id.clone(), peer.machine.clone()))
+                .collect()
+        };
         let _ = slot.stop.send(true);
         if let Some(handle) = slot.task.lock().expect("sync task").take() {
             handle.abort();
@@ -287,6 +423,24 @@ impl FolderSyncService {
         }
         if let Some(bridge) = self.current_bridge() {
             bridge.notify_change();
+            if !peers.is_empty() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let sid = sync_id.to_owned();
+                    for (peer_kernel_id, peer_machine) in peers {
+                        let bridge = Arc::clone(&bridge);
+                        let sid = sid.clone();
+                        handle.spawn(async move {
+                            let _ = bridge
+                                .send_peer_request(
+                                    &peer_kernel_id,
+                                    &peer_machine,
+                                    RelayPeerRequest::FolderSyncNotify { sync_id: sid },
+                                )
+                                .await;
+                        });
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -316,7 +470,7 @@ impl FolderSyncService {
             if !rec.paused
                 && appeared.is_none_or(|ids| {
                     rec.peers.iter().any(|peer| {
-                        peer.state == FolderSyncState::Offline && ids.contains(&peer.kernel_id)
+                        peer.state != FolderSyncState::Paused && ids.contains(&peer.kernel_id)
                     })
                 })
             {
@@ -899,8 +1053,14 @@ impl FolderSyncService {
             .iter_mut()
             .find(|peer| peer.kernel_id == peer_kernel_id)
         {
+            let label = peer.machine.trim();
+            let message = if label.is_empty() {
+                "The other machine stopped syncing this folder.".to_owned()
+            } else {
+                format!("{label} stopped syncing this folder.")
+            };
             peer.state = FolderSyncState::Paused;
-            peer.error = Some("This machine no longer syncs this folder.".into());
+            peer.error = Some(message);
         }
         if rec
             .peers

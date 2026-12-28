@@ -5,7 +5,7 @@
 import { MenuChoice } from "../../../design-system/MenuChoice.js"
 import { ActionButton } from "../../../design-system/ActionButton.js"
 import { memo, useState, type FormEvent } from "react"
-import { plainKernelFailure, type CreateFolderSyncInput, type FolderSync, type FolderSyncState } from "@chariox/terminal-domain"
+import { plainKernelFailure, type CreateFolderSyncInput, type FolderSync, type FolderSyncPeer, type FolderSyncState } from "@chariox/terminal-domain"
 
 import { nameOf } from "./files-paths.js"
 
@@ -35,10 +35,23 @@ export function activeFolderSync(syncs: readonly FolderSync[], folder: string | 
   return best
 }
 
+export function peerStoppedSync(peer: FolderSyncPeer): boolean {
+  return peer.state === "paused" && Boolean(peer.error?.trim())
+}
+
+export function stoppedSyncPeers(sync: FolderSync): readonly FolderSyncPeer[] {
+  return sync.peers.filter(peerStoppedSync)
+}
+
 export function syncToneClass(state: FolderSyncState): string {
   if (state === "synced") return "files-sync-tone-ok"
   if (state === "conflict" || state === "offline") return "files-sync-tone-warn"
   return "files-sync-tone-muted"
+}
+
+export function syncPillToneClass(sync: FolderSync): string {
+  if (stoppedSyncPeers(sync).length > 0) return "files-sync-tone-warn"
+  return syncToneClass(sync.state)
 }
 
 /** Compact label shown on the toolbar pill when viewing a synced folder. */
@@ -50,9 +63,20 @@ export function syncPillLabel(sync: FolderSync): string {
   if (sync.state === "syncing") {
     return sync.pendingFiles > 0 ? `Syncing · ${sync.pendingFiles}` : "Syncing"
   }
+  const stopped = stoppedSyncPeers(sync)
+  if (stopped.length > 0) {
+    return stopped.length === 1 ? `${stopped[0]!.machine} stopped` : "Sync stopped"
+  }
   if (sync.state === "offline") return "Offline"
   if (sync.state === "paused") return "Paused"
   return `Synced · ${sync.machineCount} machines`
+}
+
+export function syncPillTooltip(sync: FolderSync): string {
+  const stopped = stoppedSyncPeers(sync)
+  if (stopped.length === 1 && stopped[0]!.error) return stopped[0]!.error
+  if (stopped.length > 1) return `${stopped.map(peer => peer.machine).join(", ")} stopped syncing this folder.`
+  return syncPillLabel(sync)
 }
 
 function joinSyncConflictPath(root: string, rel: string): string {
@@ -114,6 +138,8 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
   const selectedMachine = peerMachines.includes(machine) ? machine : defaultMachine
   const otherSyncs = syncs.filter(sync => sync.syncId !== activeSync?.syncId)
   const confirmingStop = activeSync !== null && confirmStopId === activeSync.syncId
+  const stoppedPeers = activeSync ? stoppedSyncPeers(activeSync) : []
+  const allPeersStopped = activeSync !== null && activeSync.peers.length > 0 && stoppedPeers.length === activeSync.peers.length
 
   const run = async (task: () => Promise<void>) => {
     setBusy(true)
@@ -134,12 +160,15 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
   return <div className="files-sync-panel" data-files-sync-panel>
     {activeSync ? <div className="files-sync-section" data-files-sync-active={activeSync.syncId} data-files-sync-state={activeSync.state}>
       <div className="files-sync-peers">
-        {activeSync.peers.map(peer => <div key={`${peer.machine}:${peer.path}`} className="files-sync-peer" data-files-sync-peer={peer.machine}>
-          <span className="files-name" title={`${peer.machine} — ${peer.path}`}>{peer.machine}</span>
-          <span className="files-sync-peer-path" title={peer.path}>{peer.path}</span>
-          <span className={`files-sync-peer-state ${syncToneClass(peer.state)}`}>{stateLabels[peer.state]}</span>
-          {peer.state === "paused" && peer.error ? <span className="files-sync-peer-reason">{peer.error}</span> : null}
-        </div>)}
+        {activeSync.peers.map(peer => {
+          const stopped = peerStoppedSync(peer)
+          return <div key={`${peer.machine}:${peer.path}`} className="files-sync-peer" data-files-sync-peer={peer.machine}>
+            <span className="files-name" title={`${peer.machine} — ${peer.path}`}>{peer.machine}</span>
+            <span className="files-sync-peer-path" title={peer.path}>{peer.path}</span>
+            <span className={`files-sync-peer-state ${stopped ? "files-sync-tone-warn" : syncToneClass(peer.state)}`}>{stopped ? "Stopped" : stateLabels[peer.state]}</span>
+            {peer.state === "paused" && peer.error ? <span className="files-sync-peer-reason">{peer.error}</span> : null}
+          </div>
+        })}
       </div>
       {activeSync.conflicts.length > 0 ? <div className="files-sync-conflicts" data-files-sync-conflicts>
         {activeSync.conflicts.map(rel => {
@@ -157,7 +186,17 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
           </div>
         })}
       </div> : null}
-      {confirmingStop ? <div className="files-sync-confirm" data-files-sync-stop-confirm>
+      {allPeersStopped ? <>
+        <p className="files-sync-peer-reason">Files stay on disk. Sync again to reconnect, or end sync here.</p>
+        <div className="files-sync-actions">
+          <ActionButton kind="inverted" compact data-files-sync-pause disabled={busy} onClick={() => void run(() => setPaused(activeSync.syncId, false))}>
+            Sync again
+          </ActionButton>
+          <ActionButton kind="secondary" compact data-files-sync-remove disabled={busy} onClick={() => void run(() => removeSync(activeSync.syncId))}>
+            End sync
+          </ActionButton>
+        </div>
+      </> : confirmingStop ? <div className="files-sync-confirm" data-files-sync-stop-confirm>
         <span className="files-sync-note">Stop syncing? Files stay on disk.</span>
         <div className="files-sync-actions">
           <ActionButton kind="secondary" compact data-files-sync-remove-confirm disabled={busy} onClick={() => void run(async () => { await removeSync(activeSync.syncId); setConfirmStopId(null) })}>
@@ -168,6 +207,9 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
           </ActionButton>
         </div>
       </div> : <div className="files-sync-actions">
+        {stoppedPeers.length > 0 && !activeSync.paused ? <ActionButton kind="inverted" compact data-files-sync-reenroll disabled={busy} onClick={() => void run(() => setPaused(activeSync.syncId, false))}>
+          Sync again
+        </ActionButton> : null}
         <ActionButton kind="secondary" compact data-files-sync-pause disabled={busy} onClick={() => void run(() => setPaused(activeSync.syncId, !activeSync.paused))}>
           {activeSync.paused ? "Resume" : "Pause"}
         </ActionButton>
@@ -203,7 +245,7 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
       <span className="files-sync-note">Synced folders</span>
       {otherSyncs.map(sync => <MenuChoice key={sync.syncId} className="files-sync-list-item" data-files-sync-item={sync.syncId} onClick={() => openFolder(sync.path)}>
         <span className="files-name" title={sync.path}>{sync.name}</span>
-        <span className={`files-sync-badge ${syncToneClass(sync.state)}`}>
+        <span className={`files-sync-badge ${syncPillToneClass(sync)}`}>
           <span className="files-sync-dot" aria-hidden="true" />
           <span>{syncPillLabel(sync)}</span>
         </span>

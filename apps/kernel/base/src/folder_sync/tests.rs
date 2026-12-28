@@ -43,6 +43,7 @@ impl FolderSyncPeerBridge for InMemoryPeerBridge {
         let online = Arc::clone(&self.online);
         let peer_service = Arc::clone(&self.peer_service);
         let peer_machine = self.peer_machine.clone();
+        let self_machine_name = self.machine_name.clone();
         Box::pin(async move {
             if !online.load(Ordering::SeqCst) {
                 return Err("peer disconnected".to_owned());
@@ -64,6 +65,49 @@ impl FolderSyncPeerBridge for InMemoryPeerBridge {
                 RelayPeerRequest::FolderSyncNotify { sync_id } => {
                     peer_service.notify_from_peer(&sync_id)?;
                     Ok(RelayPeerResponse::FolderSyncNotified)
+                }
+                RelayPeerRequest::JoinFolderSyncPeer {
+                    sync_id,
+                    name,
+                    local_path,
+                    peer_kernel_id,
+                    peer_machine,
+                    peer_path,
+                    ignore_patterns,
+                } => {
+                    let record = FolderSyncRecord {
+                        sync_id: sync_id.clone(),
+                        name,
+                        local_path,
+                        paused: false,
+                        ignore_patterns,
+                        peers: vec![FolderSyncPeerRecord {
+                            kernel_id: peer_kernel_id,
+                            machine: peer_machine,
+                            remote_path: peer_path,
+                            state: FolderSyncState::Syncing,
+                            last_synced_ms: None,
+                            error: None,
+                            baseline: BTreeMap::new(),
+                        }],
+                        entries: BTreeMap::new(),
+                        next_clock: 0,
+                        pending_files: 0,
+                        last_synced_ms: None,
+                    };
+                    let joined_name = if self_machine_name == "laptop" {
+                        "workstation".to_owned()
+                    } else {
+                        "laptop".to_owned()
+                    };
+                    match peer_service.register_joined_sync(record) {
+                        Ok(summary) => Ok(RelayPeerResponse::FolderSyncPeerJoined {
+                            sync_id,
+                            machine_name: joined_name,
+                            local_path: summary.path,
+                        }),
+                        Err(reason) => Ok(RelayPeerResponse::FileRefused { reason }),
+                    }
                 }
                 other => Ok(serve(&peer_machine, other)),
             }
@@ -653,7 +697,7 @@ async fn row2599_removed_peer_stops_sync_without_removing_local_files() {
     assert_eq!(stopped.peers[0].state, FolderSyncState::Paused);
     assert_eq!(
         stopped.peers[0].error.as_deref(),
-        Some("This machine no longer syncs this folder.")
+        Some("workstation stopped syncing this folder.")
     );
     // A watcher wake or a later outage must not start another request.
     online.store(false, Ordering::SeqCst);
@@ -761,4 +805,59 @@ async fn row2599_absent_creator_does_not_strand_a_joining_worker() {
         b.get_sync_status(&id).unwrap().state,
         FolderSyncState::Synced
     );
+}
+
+#[tokio::test]
+async fn row2965_peer_stop_notifies_other_machine_quickly_and_resume_reenrolls() {
+    let (_tmp, a, b, _online, dir_a, dir_b, id) = setup_pair();
+    a.reconcile_once_for_test(&id).await.unwrap();
+    assert_eq!(
+        a.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Synced
+    );
+
+    // Stopping on machine B notifies machine A without waiting for a local file edit.
+    b.remove_sync(&id).unwrap();
+
+    let mut stopped = a.get_sync_status(&id).unwrap();
+    for _ in 0..40 {
+        if stopped.state == FolderSyncState::Paused
+            && stopped.peers[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("stopped syncing"))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        stopped = a.get_sync_status(&id).unwrap();
+    }
+    assert_eq!(stopped.state, FolderSyncState::Paused);
+    assert_eq!(stopped.peers[0].state, FolderSyncState::Paused);
+    assert_eq!(
+        stopped.peers[0].error.as_deref(),
+        Some("workstation stopped syncing this folder.")
+    );
+
+    // Syncing again re-enrolls machine B and copies new files.
+    fs::write(dir_a.join("after-resume.txt"), b"synced again").unwrap();
+    a.resume_sync(&id, "kernel-a").await.unwrap();
+    a.reconcile_once_for_test(&id).await.unwrap();
+    b.reconcile_once_for_test(&id).await.unwrap();
+
+    assert_eq!(
+        fs::read_to_string(dir_b.join("after-resume.txt")).unwrap(),
+        "synced again"
+    );
+    assert_eq!(
+        a.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Synced
+    );
+    assert_eq!(
+        b.get_sync_status(&id).unwrap().state,
+        FolderSyncState::Synced
+    );
+
+    a.shutdown();
+    b.shutdown();
 }
