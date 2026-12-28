@@ -14,7 +14,6 @@
 // - A row's chevron sits at its far end, pointing right; opened, it points down.
 // - A failed call says so in the colour of its words; a row has no mark.
 // - A step that is running now: a soft light sweeps over its words. Only the background moves, so nothing shifts.
-// - A wait is a plain line, not a call: its words do not shimmer, and its x sits at the right, where a call has its chevron.
 // - The same pane has a variable number of footer rows when carried; flex resolves their height budgets against the pane.
 // - Keep scrollable controls inside the frame's 8px resize hit areas.
 // - Keep each region usable; panes too short to show them together scroll their content.
@@ -141,29 +140,36 @@ button.ap-step-row[aria-expanded="true"] > .icon-chevron { transform: rotate(90d
 .ap-step.failed > .ap-step-row .ap-what { color: var(--danger); }
 .ap-step.live .ap-what { color: var(--ink); }
 .ap-step.live > .ap-step-row .ap-what { display: inline-block; animation: ap-shimmer var(--ap-shimmer-duration) ease-in-out infinite; will-change: opacity; }
-.ap-step.ap-wait.live > .ap-step-row .ap-what { animation: none; will-change: auto; color: var(--muted); }
 .ap-step-row > .ap-wait-stop { flex: 0 0 auto; margin-left: auto; }
 button.ap-wait-what { min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: var(--cursor-pointer); }
 button.ap-wait-what:hover { color: var(--ink); }
-.ap-wait-pinned { position: sticky; bottom: 0; z-index: var(--z-raised); width: 100%; max-width: calc(var(--px) * 760); box-sizing: border-box; margin: var(--density-gap) auto 0; padding: var(--ap-gap-small) 0 calc(var(--ap-gap-small) / 2); background: var(--panel); border-top: var(--rule); }
+.ap-wait-pinned { display: flex; flex-direction: column; width: 100%; max-width: calc(var(--px) * 760); max-height: var(--ap-wait-max-height, calc(100% / 3)); box-sizing: border-box; margin: 0 auto; padding: 0; background: transparent; }
 .ap-wait-pinned.ap-wait-stalled .ap-step-row { color: color-mix(in srgb, var(--status-waiting) 48%, var(--ink)); }
-.ap-wait-pinned-bar { display: flex; align-items: center; gap: var(--ap-gap-small); width: 100%; min-width: 0; }
-.ap-wait-pinned-bar > .ap-step-row { flex: 1 1 0; min-width: 0; width: 0; }
-.ap-wait-summary { display: flex; align-items: baseline; flex: 1 1 0; min-width: 0; overflow: hidden; }
+.ap-wait-pinned > .ap-step-row { flex: 0 0 auto; width: 100%; max-width: 100%; box-sizing: border-box; overflow: hidden; }
+.ap-wait-toggle { display: flex; flex: 1 1 0; min-width: 0; align-items: center; gap: var(--size-5); padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: var(--cursor-pointer); }
+.ap-wait-toggle:hover .ap-what, .ap-wait-toggle[aria-expanded="true"] .ap-what { color: var(--ink); }
+.ap-wait-toggle > .icon-chevron { flex: 0 0 auto; width: var(--ap-icon); height: var(--ap-icon); margin-left: auto; }
+.ap-wait-toggle[aria-expanded="true"] > .icon-chevron { transform: rotate(90deg); }
+.ap-step.live > .ap-step-row .ap-what.ap-wait-summary, .ap-wait-summary { display: inline-flex; align-items: baseline; flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden; }
 .ap-wait-primary { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ap-wait-due, .ap-wait-more { flex: 0 0 auto; white-space: pre; }
-.ap-wait-pinned-bar > .ap-wait-stop, .ap-wait-pinned .ap-wait-events .ap-wait-stop { flex: 0 0 auto; margin-left: 0; }
+.ap-wait-pinned > .ap-step-row > .ap-wait-summary { flex: 1 1 0; }
+.ap-wait-pinned > .ap-step-row > .ap-wait-stop { flex: 0 0 auto; margin: calc(var(--size-2) * -1) 0 calc(var(--size-2) * -1) auto; }
+.ap-wait-pinned .ap-wait-events .ap-wait-stop { flex: 0 0 auto; margin-left: 0; }
 .ap-wait-stop-spacer { flex: 0 0 auto; width: calc(var(--density-row-compact) - var(--density-pad-block)); height: calc(var(--density-row-compact) - var(--density-pad-block)); }
-.ap-wait-pinned > .ap-steps { margin: var(--ap-gap-small) 0 calc(var(--ap-gap-small) / 2); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); overflow: hidden; }
+.ap-wait-pinned > .ap-steps { flex: 0 1 auto; min-height: 0; margin: var(--ap-gap-small) 0 calc(var(--ap-gap-small) / 2); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; }
 .ap-wait-pinned > .ap-steps > .ap-wait-item { display: flex; align-items: center; gap: var(--density-gap); min-width: 0; width: 100%; box-sizing: border-box; padding: var(--density-pad-block) var(--density-pad-inline); font-size: var(--ap-small); color: var(--ink); }
 .ap-wait-pinned > .ap-steps > .ap-wait-item + .ap-wait-item { border-top: var(--rule); border-top-color: color-mix(in srgb, var(--line) 65%, transparent); }
 .ap-wait-item-main { display: flex; flex: 1 1 0; min-width: 0; align-items: baseline; justify-content: space-between; gap: var(--density-gap); }
 .ap-wait-item-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
 .ap-wait-item-time { flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-@container (max-width: calc(var(--px) * 440)) {
+@container (max-width: 440px) {
 .ap-wait-due-optional { display: none; }
 .ap-wait-item-main { flex-direction: column; align-items: flex-start; gap: calc(var(--ap-gap-small) / 2); }
 .ap-wait-item-label { white-space: normal; overflow-wrap: anywhere; }
+}
+@media (max-width: 700px), (hover: none) {
+.ap-wait-pinned .ap-wait-events .ap-wait-stop { min-width: var(--touch-target); min-height: var(--touch-target); }
 }
 .terminal-os .carry-panel { display: flex; flex-direction: column; }
 .terminal-os .carry-panel-content { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; margin: var(--size-8); overflow: hidden; }

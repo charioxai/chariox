@@ -6,7 +6,7 @@ import { PaneButton } from "../design-system/PaneButton.js"
 import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
-import { clockTime, dayAndClockTime, type ProviderCatalog, type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, turnRows, type LongMessage, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
+import { clockTime, dayAndClockTime, isSubAgentWait, type ProviderCatalog, type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, turnRows, type LongMessage, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
 import { mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString } from "@chariox/terminal-domain/dist/transcript/tool-call-records.js"
 import { parseToolDisplay } from "@chariox/terminal-domain/dist/transcript/tool-display.js"
 import { agentMessageDisplay, renderFreeformTranscriptEntry, steeredTag } from "../terminal/freeform-transcript-renderer.js"
@@ -412,17 +412,23 @@ type Call = { readonly item: FlowItem; readonly at: number; readonly source: Act
 
 /** Consecutive tool calls: one call is its own title row; several are one row that says what they did and opens to their titles. */
 const ToolRun = memo(function ToolRun({ id, calls, working, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly calls: readonly Call[]; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {
-  const members = calls.map(({ source }) => source.member)
-  const running = [...calls].reverse().find(({ source }) => source.member.status === "running")
+  // Row 2725: exclude suppressed running chariox.wait calls before grouping or deriving running status,
+  // so a suppressed wait never leaves a phantom shimmering "Waiting" CallRun group in the transcript.
+  const visibleCalls = suppressLiveWait
+    ? calls.filter(({ source }, index) => !(source.background?.wait && callStatus(source, working && index === calls.length - 1) === "running"))
+    : calls
+  if (visibleCalls.length === 0) return null
+  const members = visibleCalls.map(({ source }) => source.member)
+  const running = [...visibleCalls].reverse().find(({ source }) => source.member.status === "running")
   const status = running || working ? "running" : members.some(member => member.status === "failed") ? "failed" : "done"
   // Every call's run time is noted here, where the run is drawn whether or not it is open.
-  const times = calls.map(({ at, source }) => observeRunTime(session, `${id}:${at}`, source.member.status === "running", source.timing))
+  const times = visibleCalls.map(({ at, source }) => observeRunTime(session, `${id}:${at}`, source.member.status === "running", source.timing))
   // The active line still names the last step between calls, but only a running step has a live clock.
-  const now = running ?? (working ? calls.at(-1) : undefined)
-  const since = running && times[calls.indexOf(running)]?.since
-  const grouped = calls.length > 1 || calls.some(({ source }) => source.housekeeping === true)
-  return <CallRun id={`${id}:run`} label={grouped ? runLine(calls, now) : null} status={status} since={since} calls={calls.map(({ at }) => `${id}:${at}`)}>
-    {calls.map(({ item, at, source }, index) => <ToolCall key={at} id={`${id}:${at}`} item={item} source={source} time={times[index]!} working={working && index === calls.length - 1} agentId={agentId} session={session} transcript={transcript} suppressLiveWait={suppressLiveWait} />)}
+  const now = running ?? (working ? visibleCalls.at(-1) : undefined)
+  const since = running && times[visibleCalls.indexOf(running)]?.since
+  const grouped = visibleCalls.length > 1 || visibleCalls.some(({ source }) => source.housekeeping === true)
+  return <CallRun id={`${id}:run`} label={grouped ? runLine(visibleCalls, now) : null} status={status} since={since} calls={visibleCalls.map(({ at }) => `${id}:${at}`)}>
+    {visibleCalls.map(({ item, at, source }, index) => <ToolCall key={at} id={`${id}:${at}`} item={item} source={source} time={times[index]!} working={working && index === visibleCalls.length - 1} agentId={agentId} session={session} transcript={transcript} suppressLiveWait={suppressLiveWait} />)}
   </CallRun>
 })
 
@@ -442,7 +448,8 @@ const StoppableWait = memo(function StoppableWait({ title, hint, status, backgro
   const { waitEvents = [], goalTaskIds } = useContext(PaneWaitContext)
   const wait = background.wait
   const waitKey = background.taskId !== undefined && background.startedAt !== undefined ? `${background.taskId}@${background.startedAt}` : null
-  const taskEvents = wait ? waitEvents.filter(event => event.taskId === background.taskId) : []
+  const allForTask = wait ? waitEvents.filter(event => event.taskId === background.taskId) : []
+  const taskEvents = allForTask.filter(event => !isSubAgentWait(event))
   const stopsSig = useSyncExternalStore(session.stops.subscribe, () => {
     if (!wait) return ""
     const stops = session.stops.get()
@@ -456,10 +463,25 @@ const StoppableWait = memo(function StoppableWait({ title, hint, status, backgro
     return sig ? `K:${sig}` : ""
   })
   if (!wait || stopsSig === "W") return <ActivityRow title={title} hint={hint} status={status} />
+  if (status === "running" && allForTask.length > 0 && taskEvents.length === 0) return null
   const goalOwned = background.taskId !== undefined && goalTaskIds?.includes(background.taskId) === true
-  const stop = background.taskId !== undefined && background.startedAt !== undefined ? () => { void session.cancelWait(background.taskId!, background.startedAt!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) } : undefined
   const stoppedWakes = stopsSig.startsWith("K:") ? new Set(stopsSig.slice(2).split("\0")) : null
-  return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={stoppedWakes ? taskEvents.filter(event => !(event.cancelWakeId !== undefined && stoppedWakes.has(event.cancelWakeId))) : taskEvents} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
+  const visibleTaskEvents = stoppedWakes ? taskEvents.filter(event => !(event.cancelWakeId !== undefined && stoppedWakes.has(event.cancelWakeId))) : taskEvents
+  // Row 2725: when a wait shares its taskId with a sub_agent wait, Remove All cancels only the task wake IDs and NEVER calls cancelWait.
+  const hasSharedSubAgent = allForTask.some(isSubAgentWait)
+  const stoppableWakeIds = [...new Set(visibleTaskEvents.map(event => event.cancelWakeId).filter((id): id is string => Boolean(id)))]
+  const stop = hasSharedSubAgent
+    ? (stoppableWakeIds.length > 0
+      ? () => {
+          void Promise.all(stoppableWakeIds.map(wakeId => session.cancelWake(wakeId))).then(results => {
+            for (const result of results) if (!result.done) reportUiError("wait-row", new Error(result.reason))
+          })
+        }
+      : undefined)
+    : (background.taskId !== undefined && background.startedAt !== undefined
+      ? () => { void session.cancelWait(background.taskId!, background.startedAt!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }
+      : undefined)
+  return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={visibleTaskEvents} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
 })
 
 const ToolCall = memo(function ToolCall({ id, item, source, time, working, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {

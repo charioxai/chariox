@@ -60,7 +60,7 @@ export type AgentStopTarget = {
   label: string
 }
 
-export type AgentWaitKind = "provider" | "background_command" | "timer" | "declared" | "source" | "command_paused" | "command_held" | "card" | "tool"
+export type AgentWaitKind = "provider" | "background_command" | "timer" | "declared" | "source" | "sub_agent" | "command_paused" | "command_held" | "card" | "tool"
 
 export type AgentWaitingOn = {
   kind: AgentWaitKind

@@ -26,7 +26,7 @@ const minutesAgo = (minutes: number) => Date.now() - minutes * 60_000
 
 test("row 1282: the waiting row says a background command runs in the background", async t => {
   const row = await waitingRow(t, { stalled: false, events: [{ kind: "background_command", label: "command cargo test -p chariox-kernel", sinceMs: minutesAgo(12) }] })
-  assert.equal(row, "Waiting on cargo test -p chariox-kernel, in background (waiting 12 min)")
+  assert.equal(row, "Waiting for cargo test -p chariox-kernel, in background (12 min)")
 })
 
 test("row 1283: the waiting row names a tool call that has been silent for long, and only then", async t => {

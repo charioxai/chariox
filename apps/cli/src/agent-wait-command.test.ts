@@ -130,3 +130,53 @@ test("row 2391: agent wait list uses CHARIOX_DAEMON_SOCKET when CHARIOX_KERNEL_U
     await kernel.close()
   }
 })
+
+test("row 2725: agent wait list omits sub_agent waits and cancel-all never cancels sub-agent waits", async () => {
+  const calls: Record<string, unknown>[] = []
+  const send = async (body: Record<string, unknown>) => {
+    calls.push(body)
+    if ("ListSessions" in body) return { SessionsListed: { sessions: [{ id: "room-1" }] } }
+    if ("ListAgents" in body) return { AgentsListed: { agents: [{ id: "agent-1", agent_ref: "agent-1", alias: "orch" }] } }
+    if ("ListDescendants" in body) return { AgentTree: { tree: { nodes: [] } } }
+    if ("GetSessionState" in body) {
+      return {
+        SessionState: {
+          agent_activity: {
+            "agent-1": {
+              liveness: {
+                waiting_events: [
+                  { id: "sub-only", kind: "sub_agent", label: "sub-agent a1", work_id: "w-sub", wait_started_at_ms: 1000 },
+                  { id: "sub-shared", kind: "sub_agent", label: "sub-agent a2", work_id: "w-mix", wait_started_at_ms: 2000 },
+                  { id: "wake-mix", kind: "timer", label: "timer check", work_id: "w-mix", wait_started_at_ms: 2000, cancel_wake_id: "wake-mix" },
+                  { id: "source-unstoppable", kind: "source", label: "workflow deploy", work_id: "w-mix", wait_started_at_ms: 2000 },
+                  { id: "wake-task", kind: "timer", label: "timer build", work_id: "w-task", wait_started_at_ms: 3000, cancel_wake_id: "wake-task" },
+                ],
+              },
+            },
+          },
+        },
+      }
+    }
+    if ("CancelAgentWake" in body || "CancelAgentWait" in body) return { AgentWaitCancelled: { cancelled: true } }
+    throw new Error(`unexpected request: ${JSON.stringify(body)}`)
+  }
+
+  const listed = await runAgentWaitList("orch", "room-1", send) as { events: Array<{ id: string; kind?: string }> }
+  assert.deepEqual(listed.events.map(e => e.id), ["wake-mix", "source-unstoppable", "wake-task"], "agent wait list must exclude sub_agent waits")
+
+  const result = await runAgentWaitCancelAll("orch", "room-1", send) as {
+    cancelled: unknown[]
+    skipped?: Array<{ id: string; work_id: string; reason: string }>
+  }
+  const waitCancels = calls.filter(c => "CancelAgentWait" in c)
+  const wakeCancels = calls.filter(c => "CancelAgentWake" in c)
+  assert.deepEqual(waitCancels, [
+    { CancelAgentWait: { session_id: "room-1", attachment_id: "", work_id: "w-task", started_at_ms: 3000 } },
+  ], "cancel-all must not call CancelAgentWait on sub-agent-only or shared work_id")
+  assert.deepEqual(wakeCancels, [
+    { CancelAgentWake: { session_id: "room-1", attachment_id: "", wake_id: "wake-mix" } },
+  ], "cancel-all must cancel only the task wake on a shared work_id")
+  assert.deepEqual(result.skipped, [
+    { id: "source-unstoppable", label: "workflow deploy", work_id: "w-mix", reason: "shared_with_sub_agent_no_wake_id" },
+  ], "cancel-all must explicitly report uncancellable non-sub-agent waits on a shared work_id")
+})

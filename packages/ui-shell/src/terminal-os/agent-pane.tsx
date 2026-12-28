@@ -17,7 +17,7 @@ import type { AgentPathStep } from "./sub-agent-path.js"
 import { SettingRefusal, type ReportedSettings } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { useCarryAgent } from "./carry-state.js"
-import { fullReplyPending, launchOf, livenessWithoutShownCards, longMessages, savingStopped, savingStoppedAdvice, savingStoppedForGuest, stopTurnOf, turnOutcomeFailed, waitReasonText, withRunningTurn } from "@chariox/terminal-domain"
+import { fullReplyPending, launchOf, livenessWithoutShownCards, livenessWithoutSubAgents, longMessages, savingStopped, savingStoppedAdvice, savingStoppedForGuest, stopTurnOf, turnOutcomeFailed, waitReasonText, withRunningTurn } from "@chariox/terminal-domain"
 import { RoomTranscript } from "./room-transcript.js"
 import { PaneFind, PromptFailures, RoomWork } from "./lazy-surfaces.js"
 import { useAgentNotices } from "./data/person-notices.js"
@@ -379,14 +379,17 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // Omit cards already rendered in this pane's InteractionCards from WaitReasonLine so one pending card never repeats as stacked "Waiting …" rows.
   const shownCardIds = useMemo(() => new Set(requests.map(interaction => interaction.id)), [requests])
   const paneLiveness = useMemo(() => livenessWithoutShownCards(liveness, shownCardIds), [liveness, shownCardIds])
-  const paneWait = useMemo(() => (subAgent ? { waitEvents: agent.waitEvents, goalTaskIds: agent.goalTaskIds, liveness: paneLiveness } : { ...agent, liveness: paneLiveness }), [subAgent, agent, paneLiveness])
+  // Row 2725: sub-agent waits belong in the Agents stripe only, never in the Waiting row, WaitLine, or TurnClock.
+  // Keep raw waitEvents in PaneWaitContext so StoppableWait can detect sub_agent-only waits and avoid cancelWait on shared work_ids.
+  const tasksOnlyLiveness = useMemo(() => livenessWithoutSubAgents(paneLiveness), [paneLiveness])
+  const paneWait = useMemo(() => (subAgent ? { waitEvents: agent.waitEvents, goalTaskIds: agent.goalTaskIds, liveness: tasksOnlyLiveness } : { ...agent, liveness: tasksOnlyLiveness }), [subAgent, agent, tasksOnlyLiveness])
   // Running tool activity belongs inside the open turn's transcript (with elapsed time), never duplicated below the goal stripe.
   const footerLiveness = useMemo(() => {
-    if (latestTurn?.lifecycle === "open" && paneLiveness && !paneLiveness.stalled && paneLiveness.events.length === 0 && paneLiveness.waitingOn?.kind === "tool") {
+    if (latestTurn?.lifecycle === "open" && tasksOnlyLiveness && !tasksOnlyLiveness.stalled && tasksOnlyLiveness.events.length === 0 && tasksOnlyLiveness.waitingOn?.kind === "tool") {
       return undefined
     }
-    return paneLiveness
-  }, [latestTurn?.lifecycle, paneLiveness])
+    return tasksOnlyLiveness
+  }, [latestTurn?.lifecycle, tasksOnlyLiveness])
   // Whether the wait line shows (a running tool's footer appears once it passes the silence/long-run threshold).
   const waitNow = usePaneNow(footerLiveness?.waitingOn?.kind === "tool")
   const waitShown = waitReasonText(footerLiveness, waitNow) !== undefined
@@ -462,7 +465,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
         {creation?.machine ? machines?.renderProgress(creation.machine,
           cancelCreatingMachine ? () => { void cancelCreatingMachine(creation.id) } : undefined) : null}
         {creation?.progress ? <p className="pane-transcript-progress" role="status">{creation.progress}</p> : null}
-        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={liveness} hideClock={agent.status === "unreachable" || (!stopping && inlineConfirmOnly)} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} catalog={catalog} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
+        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={tasksOnlyLiveness} hideClock={agent.status === "unreachable" || (!stopping && inlineConfirmOnly)} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} catalog={catalog} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
           : openFailure ? <p className="pane-transcript-progress" role="alert" data-room-open-error>{openFailure}</p>
           : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {subAgent?.reason && !(shownTranscript?.turns.at(-1)?.outcome && turnOutcomeFailed(shownTranscript.turns.at(-1)!.outcome!)) ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{subAgent.reason}</p></div> : null}
@@ -472,7 +475,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
         <SettingRefusal navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} />
         <div className="ap-reserve" aria-hidden="true" />
         <div ref={tail} className="terminal-os-output-tail" aria-hidden="true" />
-        <PinnedWaitRow navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} events={agent.waitEvents ?? []} liveness={footerLiveness} goalTaskIds={agent.goalTaskIds} session={session} readOnly={subAgent !== undefined} />
+        <PinnedWaitRow navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} events={agent.waitEvents ?? []} liveness={footerLiveness} goalTaskIds={agent.goalTaskIds} session={session} readOnly={subAgent !== undefined} active={active} deskActive={deskActive} ready={ready && !room.connectionLost} />
         {follow.away ? <ActionControl action="agent.scroll"><button type="button" className={`ap-jump shown${follow.unread ? " fresh" : ""}`} aria-label="Jump to latest" data-tooltip="Jump to latest · End" onClick={follow.latest}><Icon name="down" /></button></ActionControl> : null}
         {follow.awayStart ? <ActionControl action="agent.scroll"><button type="button" className="ap-jump ap-jump-up shown" aria-label="Previous prompt" data-tooltip="Previous prompt · ⌥↑" onClick={follow.previousPrompt}><Icon name="down" /></button></ActionControl> : null}
       </div>

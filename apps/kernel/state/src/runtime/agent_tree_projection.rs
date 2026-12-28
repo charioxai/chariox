@@ -754,7 +754,7 @@ mod tests {
         let mut liveness = activity["root"].liveness.clone();
         assert_eq!(
             liveness.waiting_on.as_ref().unwrap().kind,
-            AgentWaitKind::Source
+            AgentWaitKind::SubAgent
         );
 
         liveness.hide_children(|child| child.room_id != "private");

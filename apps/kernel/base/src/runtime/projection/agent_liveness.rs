@@ -94,7 +94,7 @@ impl AgentLiveness {
         self.waiting_events
             .retain(|event| !hidden.iter().any(|wait| wait.event_ids.contains(&event.id)));
         let named_by_hidden = self.waiting_on.as_ref().is_some_and(|on| {
-            on.kind == AgentWaitKind::Source
+            matches!(on.kind, AgentWaitKind::Source | AgentWaitKind::SubAgent)
                 && hidden.iter().any(|wait| {
                     wait.child.is_named(&on.detail) || wait.sources.contains(&on.detail)
                 })
@@ -246,14 +246,21 @@ pub struct AgentWaitEvent {
 
 /// How a source the agent waits on is named in the pane: the agents and workflow runs of its Room.
 #[derive(Debug, Clone, Default)]
-pub struct SourceLabels(BTreeMap<String, String>);
+pub struct SourceLabels {
+    labels: BTreeMap<String, String>,
+    agent_parents: BTreeMap<String, String>,
+}
 
 impl SourceLabels {
     /// A child agent reads "sub-agent <name>", any other agent "agent <name>", a run "workflow <name>".
     pub fn of_session(session: &crate::session::RuntimeSession) -> Self {
         let mut labels = BTreeMap::new();
+        let mut agent_parents = BTreeMap::new();
         for agent in session.agents() {
             labels.insert(agent.id().to_owned(), agent_label(agent));
+            if let Some(parent_id) = agent.parent_agent_id() {
+                agent_parents.insert(agent.id().to_owned(), parent_id.to_owned());
+            }
         }
         for run in session.workflow_runs() {
             let name = session
@@ -264,21 +271,57 @@ impl SourceLabels {
                 .unwrap_or_else(|| run.workflow_id());
             labels.insert(run.id().to_owned(), format!("workflow {name}"));
         }
-        Self(labels)
+        Self {
+            labels,
+            agent_parents,
+        }
     }
 
     #[cfg(test)]
     fn from_pairs<const N: usize>(pairs: [(&str, &str); N]) -> Self {
-        Self(
-            pairs
+        Self {
+            labels: pairs
                 .into_iter()
                 .map(|(id, label)| (id.to_owned(), label.to_owned()))
                 .collect(),
-        )
+            agent_parents: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_pairs_with_parents<const N: usize, const M: usize>(
+        pairs: [(&str, &str); N],
+        parents: [(&str, &str); M],
+    ) -> Self {
+        Self {
+            labels: pairs
+                .into_iter()
+                .map(|(id, label)| (id.to_owned(), label.to_owned()))
+                .collect(),
+            agent_parents: parents
+                .into_iter()
+                .map(|(child, parent)| (child.to_owned(), parent.to_owned()))
+                .collect(),
+        }
+    }
+
+    /// Whether `source_id` is a sub-agent descendant of `ancestor_id` (not another agent's sub-agent).
+    fn is_descendant_of(&self, source_id: &str, ancestor_id: &str) -> bool {
+        let mut current = source_id;
+        for _ in 0..64 {
+            let Some(parent) = self.agent_parents.get(current) else {
+                return false;
+            };
+            if parent == ancestor_id {
+                return true;
+            }
+            current = parent;
+        }
+        false
     }
 
     fn of(&self, source_id: &str) -> String {
-        self.0
+        self.labels
             .get(source_id)
             .cloned()
             .unwrap_or_else(|| format!("task {source_id}"))
@@ -307,6 +350,8 @@ pub enum AgentWaitKind {
     Declared,
     /// Another source the agent yielded on.
     Source,
+    /// A sub-agent or worker the agent waits on (shown in the Agents stripe, never the Waiting row).
+    SubAgent,
     /// Its command was stopped while growing into a full pool or disk.
     CommandPaused,
     /// Its command waits for room before it starts.
@@ -453,7 +498,7 @@ pub fn annotate_waits(
             .collect::<Vec<_>>();
         let children = listed.iter().map(|(child, _)| *child).collect::<Vec<_>>();
         let waiting = command_wait(agent_id, processes)
-            .or_else(|| yielded_wait(agent_id, yielded))
+            .or_else(|| yielded_wait(agent_id, yielded, labels))
             .or_else(|| detached_wait(agent_id, yielded))
             .or_else(|| children_wait(&children));
         if let Some(waiting) = waiting {
@@ -677,7 +722,7 @@ pub fn annotate_worker_waits(
         let label = format!("sub-agent {}", wait.name);
         activity.liveness.waiting_events.push(AgentWaitEvent {
             id: wait.worker.clone(),
-            kind: AgentWaitKind::Source,
+            kind: AgentWaitKind::SubAgent,
             label: label.clone(),
             since_ms: wait.since_ms,
             due_at_ms: None,
@@ -702,7 +747,7 @@ pub fn annotate_worker_waits(
             })
         {
             activity.liveness.waiting_on = Some(AgentWaitingOn {
-                kind: AgentWaitKind::Source,
+                kind: AgentWaitKind::SubAgent,
                 detail: label,
                 resource: None,
                 since_ms: wait.since_ms,
@@ -967,12 +1012,34 @@ fn names_child(task: &AgentTaskExecution, source: &str, child: &ChildAgent) -> b
         })
 }
 
+/// Whether a yielded source registration waits on a sub-agent (delegation obligation, session sub-agent, or live child agent).
+fn registration_is_sub_agent(
+    task: &AgentTaskExecution,
+    registration: &Registration,
+    children: &[ChildAgent],
+    labels: &SourceLabels,
+    parent_id: &str,
+) -> bool {
+    registration.obligation_id.as_deref().is_some_and(|oid| {
+        task.obligations
+            .iter()
+            .any(|o| o.id == oid && o.kind == "delegate")
+    }) || task.obligations.iter().any(|o| {
+        o.kind == "delegate"
+            && (o.completion_task_id.as_deref() == Some(registration.source_id.as_str())
+                || o.resource_id.as_deref() == Some(registration.source_id.as_str()))
+    }) || labels.is_descendant_of(&registration.source_id, parent_id)
+        || children.iter().any(|child| {
+            child.parent_id == parent_id && names_child(task, &registration.source_id, child)
+        })
+}
+
 fn children_wait(children: &[&ChildAgent]) -> Option<AgentWaitingOn> {
     children
         .iter()
         .min_by_key(|child| child.since_ms)
         .map(|child| AgentWaitingOn {
-            kind: AgentWaitKind::Source,
+            kind: AgentWaitKind::SubAgent,
             detail: child.label.clone(),
             resource: None,
             since_ms: child.since_ms,
@@ -984,7 +1051,7 @@ fn children_wait(children: &[&ChildAgent]) -> Option<AgentWaitingOn> {
 fn child_event(child: &ChildAgent, task_id: &str) -> AgentWaitEvent {
     AgentWaitEvent {
         id: task_id.to_owned(),
-        kind: AgentWaitKind::Source,
+        kind: AgentWaitKind::SubAgent,
         label: child.label.clone(),
         since_ms: child.since_ms,
         due_at_ms: None,
@@ -1020,11 +1087,16 @@ fn waiting_on(kind: AgentWaitKind, waiting: &Waiting) -> AgentWaitingOn {
 /// The oldest thing a waiting task of the agent yielded on: a live wake
 /// (background command or timer) or another source, such as a delegate, a
 /// task or a workflow, that has not reported yet.
-fn yielded_wait(agent_id: &str, yielded: &YieldedSources) -> Option<AgentWaitingOn> {
+fn yielded_wait(
+    agent_id: &str,
+    yielded: &YieldedSources,
+    labels: &SourceLabels,
+) -> Option<AgentWaitingOn> {
     let YieldedSources {
         tasks,
         wakes,
         registrations,
+        children,
         ..
     } = yielded;
     let waiting_tasks = tasks
@@ -1056,7 +1128,11 @@ fn yielded_wait(agent_id: &str, yielded: &YieldedSources) -> Option<AgentWaiting
                         .any(|wake| wake.registration_id == registration.id)
             })
             .map(move |registration| AgentWaitingOn {
-                kind: AgentWaitKind::Source,
+                kind: if registration_is_sub_agent(task, registration, children, labels, agent_id) {
+                    AgentWaitKind::SubAgent
+                } else {
+                    AgentWaitKind::Source
+                },
                 detail: registration.source_id.clone(),
                 resource: None,
                 since_ms: wait.map_or(task.last_progress_at_ms, |wait| wait.started_at_ms),
@@ -1079,6 +1155,7 @@ fn yielded_events(
         tasks,
         wakes,
         registrations,
+        children,
         ..
     } = yielded;
     let mut events = Vec::new();
@@ -1116,7 +1193,11 @@ fn yielded_events(
         }) {
             events.push(AgentWaitEvent {
                 id: registration.id.clone(),
-                kind: AgentWaitKind::Source,
+                kind: if registration_is_sub_agent(task, registration, children, labels, agent_id) {
+                    AgentWaitKind::SubAgent
+                } else {
+                    AgentWaitKind::Source
+                },
                 // A delegation binds its completion source to the child's task: its obligation names the child agent.
                 label: labels.of(task
                     .obligations
@@ -2035,8 +2116,121 @@ mod tests {
             .iter()
             .map(|event| event.label.as_str())
             .collect::<Vec<_>>();
+        let kinds = activity["parent"]
+            .liveness
+            .waiting_events
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>();
+        let waiting_on_kind = activity["parent"]
+            .liveness
+            .waiting_on
+            .as_ref()
+            .map(|wait| wait.kind);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(labels, vec!["sub-agent builder"]);
+        assert_eq!(kinds, vec![AgentWaitKind::SubAgent]);
+        assert_eq!(waiting_on_kind, Some(AgentWaitKind::SubAgent));
+    }
+
+    #[test]
+    fn row_2725_sub_agent_waits_use_sub_agent_kind_while_tasks_keep_task_kinds() {
+        let mut activity = BTreeMap::from([("orch".to_string(), idle_activity())]);
+        let sources = YieldedSources {
+            children: vec![ChildAgent {
+                parent_id: "orch".into(),
+                agent_id: "child-1".into(),
+                task_id: Some("child-task-1".into()),
+                room_id: "room".into(),
+                owner_user_id: "owner".into(),
+                label: "sub-agent worker-1".into(),
+                since_ms: 1_000,
+            }],
+            wakes: vec![wake("orch", "t-orch", "timer", "scheduled", 2_000)],
+            ..YieldedSources::default()
+        };
+        annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
+        annotate_worker_waits(
+            &mut activity,
+            &[AwaitedWorker {
+                caller: "orch".into(),
+                worker: "worker-2".into(),
+                name: "worker-2".into(),
+                since_ms: 1_500,
+            }],
+        );
+        let events = &activity["orch"].liveness.waiting_events;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].kind, AgentWaitKind::SubAgent);
+        assert_eq!(events[1].kind, AgentWaitKind::SubAgent);
+        assert_eq!(events[2].kind, AgentWaitKind::Timer);
+        assert_eq!(
+            serde_json::to_value(AgentWaitKind::SubAgent).unwrap(),
+            serde_json::json!("sub_agent")
+        );
+    }
+
+    #[test]
+    fn row_2725_archived_and_followed_sub_agents_stay_sub_agent_kind() {
+        let mut activity = BTreeMap::from([("orch".to_string(), idle_activity())]);
+        let mut task = waiting_task(
+            "orch",
+            "t-orch",
+            &["reg-archived", "reg-own-sub", "reg-other-sub"],
+            5_000,
+        );
+        task.obligations
+            .push(crate::durable_state::agent_lifecycle::AgentObligation {
+                id: "ob-archived".into(),
+                kind: "delegate".into(),
+                resource_id: Some("archived-child".into()),
+                completion_task_id: Some("archived-child-task".into()),
+                status: "open".into(),
+                dispatch_state: "accepted".into(),
+            });
+        let reg_archived = registration("t-orch", "reg-archived", "archived-child", true);
+        let mut reg_own_sub = registration("t-orch", "reg-own-sub", "own-sub-agent", true);
+        reg_own_sub.peer = true;
+        let mut reg_other_sub = registration("t-orch", "reg-other-sub", "other-parents-sub", true);
+        reg_other_sub.peer = true;
+        let sources = YieldedSources {
+            tasks: vec![task],
+            registrations: vec![reg_archived, reg_own_sub, reg_other_sub],
+            ..YieldedSources::default()
+        };
+        let labels = SourceLabels::from_pairs_with_parents(
+            [
+                ("archived-child", "sub-agent gone-worker"),
+                ("own-sub-agent", "sub-agent own-helper"),
+                ("other-parents-sub", "sub-agent other-helper"),
+            ],
+            [("own-sub-agent", "orch"), ("other-parents-sub", "agent-b")],
+        );
+        annotate_waits(&mut activity, &[], &sources, &labels);
+        let events = &activity["orch"].liveness.waiting_events;
+        assert_eq!(events.len(), 3);
+        let kind_of = |id: &str| {
+            events
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.kind)
+                .expect("event present")
+        };
+        assert_eq!(
+            kind_of("reg-archived"),
+            AgentWaitKind::SubAgent,
+            "archived delegated child of orch must classify as SubAgent"
+        );
+        assert_eq!(
+            kind_of("reg-own-sub"),
+            AgentWaitKind::SubAgent,
+            "own descendant sub-agent of orch must classify as SubAgent"
+        );
+        assert_eq!(
+            kind_of("reg-other-sub"),
+            AgentWaitKind::Source,
+            "peer follow of another agent's sub-agent must stay Source (not in orch's Agents stripe)"
+        );
     }
 
     /// The owner removes one event alone wherever the kernel can end it: a wake of any kind and the

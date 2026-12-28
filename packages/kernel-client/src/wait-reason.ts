@@ -91,6 +91,7 @@ function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
       return since === null ? `${wait.text} (${age})` : `${wait.text} since ${since} (${age})`
     }
     case "source": return wait.text.startsWith("agent ") ? `reply from ${wait.text.slice("agent ".length)} (${age})` : `${wait.text} (${age})`
+    case "sub_agent": return `${wait.text} (${age})`
     case "provider": return age
   }
 }
