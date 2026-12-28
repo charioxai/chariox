@@ -132,8 +132,19 @@ impl SessionStateProjectionStore {
             .is_some()
     }
 
-    pub fn update(&self, mut session: RuntimeSession) -> bool {
+    pub fn update(&self, session: RuntimeSession) -> bool {
+        self.update_then(session, |_| {})
+    }
+
+    /// Publishes a copy and hands `agreed` what stands published for it, before another publisher
+    /// can change that: a second projection written there agrees with this one.
+    pub(crate) fn update_then(
+        &self,
+        mut session: RuntimeSession,
+        agreed: impl FnOnce(&RuntimeSession),
+    ) -> bool {
         if session.status() == SessionStatus::Ended {
+            agreed(&session);
             return self.remove(session.id());
         }
         let session_id = session.id().to_string();
@@ -146,6 +157,7 @@ impl SessionStateProjectionStore {
                 session.preserve_newer_attachment_membership(current);
                 session.keep_newer_state_of(current);
             }
+            agreed(&session);
             let session = Arc::new(session);
             let external_activity_changed =
                 prune_external_observed_activity(&mut state, session.as_ref());
@@ -172,6 +184,19 @@ impl SessionStateProjectionStore {
         self.changes.record_change();
         self.session_change_signal(&session_id).record_change();
         true
+    }
+
+    /// Hands `read` the published copy while no publisher can change it. False: there is none.
+    pub fn with_published(&self, session_id: &str, read: impl FnOnce(&RuntimeSession)) -> bool {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let published = state.session_states.get(session_id);
+        if let Some(session) = published {
+            read(session);
+        }
+        published.is_some()
     }
 
     /// Patch metadata without re-entering prompt or managed-activity ownership.

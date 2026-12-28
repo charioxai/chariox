@@ -813,8 +813,9 @@ impl DaemonApp {
         );
         session.set_room_setup(self.room_setup.state(session.id()));
         self.prompt_state_owner.project_into_session(&mut session);
-        self.agent_runtime_projection.update_session(&session);
-        self.session_projection.update(session);
+        self.session_projection.update_then(session, |agreed| {
+            self.agent_runtime_projection.update_session(agreed)
+        });
     }
 
     pub fn provider_process_tracking_store(&self) -> ProviderProcessTrackingStore {
