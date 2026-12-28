@@ -311,6 +311,74 @@ impl ManagedContextOutboundOperationStore {
         Ok(store)
     }
 
+    /// Startup variant: keep unresolved artifacts and old entries intact on disk and defer
+    /// optional cleanup rather than stopping the kernel from opening.
+    pub fn open_for_startup(artifact_parent: PathBuf) -> Self {
+        if let Err(error) = create_private_directory(&artifact_parent) {
+            let kept_beside = keep_damaged_outbound_entry_beside(&artifact_parent);
+            let retry_error = kept_beside
+                .as_ref()
+                .and_then(|_| create_private_directory(&artifact_parent).err());
+            crate::logging::warn_with_fields(
+                "daemon.managed_context_outbound",
+                "Could not open the outgoing transfers folder at startup; kept the old entry beside it and continued starting.",
+                serde_json::json!({
+                    "path": artifact_parent.display().to_string(),
+                    "kept_beside": kept_beside.as_ref().map(|p| p.display().to_string()),
+                    "error": error.to_string(),
+                    "retry_error": retry_error.as_ref().map(ToString::to_string),
+                }),
+            );
+            return Self {
+                artifact_parent: Some(Arc::new(artifact_parent)),
+                ..Self::default()
+            };
+        }
+        let store = Self {
+            artifact_parent: Some(Arc::new(artifact_parent)),
+            ..Self::default()
+        };
+        let guard = store
+            .artifact_lock
+            .lock()
+            .expect("managed-context outbound artifact lock");
+        if let Err(error) = reconcile_outbound_artifacts(
+            store
+                .artifact_parent
+                .as_deref()
+                .expect("configured artifact parent"),
+            &BTreeSet::new(),
+            crate::session::unix_epoch_ms(),
+        ) {
+            crate::logging::warn_with_fields(
+                "daemon.managed_context_outbound",
+                "Could not finish cleaning up old outgoing transfer files at startup; kept the existing files in place and deferred cleanup.",
+                serde_json::json!({
+                    "path": store
+                        .artifact_parent
+                        .as_deref()
+                        .map(|p| p.display().to_string()),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        drop(guard);
+        if let Err(error) = store.reclaim_operation_metadata_at_startup() {
+            crate::logging::warn_with_fields(
+                "daemon.managed_context_outbound",
+                "Could not finish retiring old outgoing transfer records at startup; kept the existing files in place and deferred retirement.",
+                serde_json::json!({
+                    "path": store
+                        .artifact_parent
+                        .as_deref()
+                        .map(|p| p.display().to_string()),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        store
+    }
+
     /// `restart_failed`: a person asked for this copy again, so a failed copy runs again whether or not it said it could.
     /// `slots`: how many transfer slots the copy holds while it runs (`transfer_slots_for`).
     pub fn start(
@@ -1412,6 +1480,29 @@ fn retire_oldest_retained_artifacts(
         }
     }
     Ok(())
+}
+
+fn keep_damaged_outbound_entry_beside(path: &Path) -> Option<PathBuf> {
+    if fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    let file_name = path.file_name()?.to_string_lossy();
+    let stamp = crate::session::unix_epoch_ms();
+    for attempt in 0..1000_u32 {
+        let candidate_name = if attempt == 0 {
+            format!("{file_name}.damaged-{stamp}")
+        } else {
+            format!("{file_name}.damaged-{stamp}-{attempt}")
+        };
+        let candidate = path.with_file_name(candidate_name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            if fs::rename(path, &candidate).is_ok() {
+                return Some(candidate);
+            }
+            return None;
+        }
+    }
+    None
 }
 
 fn reconcile_outbound_artifacts(
