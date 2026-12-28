@@ -528,12 +528,12 @@ fn a_room_read_before_a_turn_began_and_published_after_it_does_not_hide_the_turn
     assert_eq!(f.row(&f.first), WORKING);
     assert!(f.projected_turn(&f.first));
     f.publish_late(&before);
-    assert!(f.projected_turn(&f.first), "the older copy had no turn");
     assert_eq!(
         f.row(&f.first),
         WORKING,
         "the older copy said it was waiting"
     );
+    assert!(f.projected_turn(&f.first), "the older copy had no turn");
 }
 
 #[test]
@@ -549,8 +549,8 @@ fn a_room_read_before_a_turn_ended_and_published_after_it_does_not_bring_the_tur
     assert!(!f.row(&f.other).0);
     assert!(!f.projected_turn(&f.other));
     f.publish_late(&before);
-    assert!(!f.projected_turn(&f.other), "the older copy had the turn");
     assert!(!f.row(&f.other).0, "the older copy said it was working");
+    assert!(!f.projected_turn(&f.other), "the older copy had the turn");
 }
 
 #[test]
@@ -560,13 +560,18 @@ fn a_room_read_before_a_wait_ended_and_published_after_it_does_not_bring_the_wai
     f.runtime.owned.session_snapshot(&f.room).unwrap();
     let before = f.built();
     assert!(!before.agent_wakes().is_empty());
-    f.runtime
-        .owned
-        .durable_state_store
-        .agent_lifecycle(Operation::CancelOwnerWake {
-            id: "wake-published".into(),
+    let store = &f.runtime.owned.durable_state_store;
+    let task = store
+        .agent_turn_task(&f.room, f.first.id(), "waiting-turn")
+        .unwrap()
+        .expect("the turn's task is recorded");
+    // Ending only the timer would leave the task waiting for the cancellation to reach it.
+    store
+        .agent_lifecycle(Operation::CancelOwnerWait {
+            task: task.task_id,
             room: f.room.clone(),
             owner: f.owner.clone(),
+            started_at_ms: task.wait.expect("the task waits").started_at_ms,
         })
         .unwrap();
     f.runtime.owned.session_snapshot(&f.room).unwrap();
