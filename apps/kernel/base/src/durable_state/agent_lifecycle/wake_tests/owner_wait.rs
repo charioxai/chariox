@@ -300,3 +300,93 @@ fn row_2274_sweep_closes_wait_when_watch_disappeared_and_recheck_settled() {
     assert!(!task.reason.is_empty());
     assert!(changed.iter().any(|t| t.task_id == "p"));
 }
+
+#[test]
+fn row_2725_cancel_owner_wait_stops_detached_wakes_on_working_and_blocked_tasks() {
+    let f = Fixture::new();
+    assert_eq!(f.task().state, ExecutionState::Working);
+    let t1 = f.create("t1", "timer", Some(5_000_000), None);
+    let t2 = f.create("t2", "timer", Some(6_000_000), None);
+    assert_eq!(t2.created_at_ms, t1.created_at_ms);
+    f.apply(Operation::RegisterObligation {
+        owner: "owner".into(),
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: "p".into(),
+        run: Some("run".into()),
+        id: "live-delegate".into(),
+        kind: "delegate".into(),
+        resource: Some("child-agent".into()),
+        now: 15,
+    });
+
+    let Outcome::OwnerCancelled { wakes, notice } = f
+        .store
+        .agent_lifecycle(Operation::CancelOwnerWait {
+            task: "p".into(),
+            room: "room".into(),
+            owner: "owner".into(),
+            started_at_ms: t1.created_at_ms,
+        })
+        .expect("CancelOwnerWait must cancel detached timers on a Working task")
+    else {
+        panic!("expected OwnerCancelled");
+    };
+    assert!(notice);
+    let cancelled_ids: Vec<&str> = wakes.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(cancelled_ids, vec!["t1", "t2"]);
+    assert_eq!(f.wake("t1").state, "cancelled");
+    assert_eq!(f.wake("t2").state, "cancelled");
+    let task = f.task();
+    assert_eq!(task.state, ExecutionState::Working);
+    assert!(
+        task.obligations
+            .iter()
+            .any(|o| o.id == "live-delegate" && o.requires_resolution()),
+        "live delegate obligation must stay untouched"
+    );
+    assert!(
+        f.store.agent_armed_timers().unwrap().is_empty(),
+        "cancelled detached timers must not stay armed"
+    );
+
+    // Also verify a Blocked (failed/interrupted) task's detached timer cancels cleanly.
+    let t3 = f.create("t3", "timer", Some(7_000_000), None);
+    f.apply(Operation::Block {
+        task: "p".into(),
+        prompt: "p".into(),
+        reason: "turn failed".into(),
+    });
+    assert_eq!(f.task().state, ExecutionState::Blocked);
+    let Outcome::OwnerCancelled { wakes, notice } = f
+        .store
+        .agent_lifecycle(Operation::CancelOwnerWait {
+            task: "p".into(),
+            room: "room".into(),
+            owner: "owner".into(),
+            started_at_ms: t3.created_at_ms,
+        })
+        .expect("CancelOwnerWait must cancel detached timer on a Blocked task")
+    else {
+        panic!("expected OwnerCancelled");
+    };
+    assert!(notice);
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].id, "t3");
+    assert_eq!(f.wake("t3").state, "cancelled");
+    assert_eq!(f.task().state, ExecutionState::Blocked);
+    assert!(
+        f.store.agent_armed_timers().unwrap().is_empty(),
+        "cancelled detached timer on Blocked task must not stay armed"
+    );
+    let again = f.store.agent_lifecycle(Operation::CancelOwnerWait {
+        task: "p".into(),
+        room: "room".into(),
+        owner: "owner".into(),
+        started_at_ms: t3.created_at_ms,
+    });
+    assert!(
+        again.is_err(),
+        "repeating CancelOwnerWait once detached timers are cancelled must report stale wait"
+    );
+}
