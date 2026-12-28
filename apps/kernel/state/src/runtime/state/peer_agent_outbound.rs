@@ -196,6 +196,16 @@ pub struct RoomPeerSpawned {
     pub follow_registration_id: Option<String>,
 }
 
+/// What a look for another kernel may do when Cloud's kept list does not have it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerLook {
+    Once,
+    /// Before it refuses, it may wait for Cloud's next kernel list.
+    AwaitNextList,
+    /// A person or an agent orders a start there.
+    ForOrderedStart,
+}
+
 /// Another kernel of the owner that a reference named.
 pub enum PeerKernel {
     /// A kernel the relay lists live, with the local protocol it registered there with.
@@ -238,14 +248,14 @@ impl KernelRuntimeState {
     /// The other kernel `kernel_ref` names, as [`Self::resolve_peer_kernel`] finds it, with the
     /// presence it was found by.
     pub async fn resolve_peer(&self, kernel_ref: &str) -> Result<Option<PeerKernel>, DaemonError> {
-        self.look_for_peer(kernel_ref, true).await
+        self.look_for_peer(kernel_ref, PeerLook::AwaitNextList)
+            .await
     }
 
-    /// `wait`: before it refuses, it may wait for Cloud's next kernel list.
     pub(super) async fn look_for_peer(
         &self,
         kernel_ref: &str,
-        wait: bool,
+        look: PeerLook,
     ) -> Result<Option<PeerKernel>, DaemonError> {
         let kernel_ref = kernel_ref.trim();
         let config = self.owned.config_projection.snapshot();
@@ -271,8 +281,13 @@ impl KernelRuntimeState {
             _ => return Err(ambiguous_machine(kernel_ref)),
         }
         use crate::transport::relay_discovery;
-        let kernels = match relay_discovery::find_kernel_or_machine(&config, kernel_ref, wait).await
-        {
+        let found = if look == PeerLook::ForOrderedStart {
+            relay_discovery::find_kernel_or_machine_for_start(&config, kernel_ref).await
+        } else {
+            let wait = look == PeerLook::AwaitNextList;
+            relay_discovery::find_kernel_or_machine(&config, kernel_ref, wait).await
+        };
+        let kernels = match found {
             Ok(relay_discovery::NamedPeer::Kernel(presence)) => {
                 return Ok(Some(PeerKernel::live(*presence)))
             }
@@ -300,8 +315,13 @@ impl KernelRuntimeState {
         let Some(name) = kernel_ref.as_deref() else {
             return Ok(None);
         };
+        // Cloud never lists the worker of a slice, so a newer list cannot help.
+        let look = match self.owned.slice_store.resolve_by_worker_kernel_ref(name) {
+            Some(_) => PeerLook::Once,
+            None => PeerLook::ForOrderedStart,
+        };
         // Placement searches for a kernel that is not found here, and this holds up the Room.
-        match self.look_for_peer(name, false).await {
+        match self.look_for_peer(name, look).await {
             Ok(None) => Ok(None),
             Err(error @ DaemonError::CloudDiscoveryLimited { .. }) => Err(error),
             Err(error) if error.to_string().contains(AMBIGUOUS_MACHINE) => Err(error),

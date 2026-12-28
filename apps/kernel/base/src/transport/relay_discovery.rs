@@ -387,12 +387,13 @@ pub async fn find_kernel_or_machine(
     }
 }
 
-/// `find_kernel_or_machine` for the look that settles which kernel an ordered start names, before
-/// its place is searched. The Room waits for this look.
+/// Resolve an ordered start before placement. Refresh a stale directory before the relay
+/// retries a lookup that cannot see the returning kernel.
 pub async fn find_kernel_or_machine_for_start(
     config: &DaemonConfig,
     named: &str,
 ) -> Result<NamedPeer, DaemonError> {
+    authorization::ask_before_a_start_is_settled(config, named).await?;
     find_kernel_or_machine(config, named, false).await
 }
 

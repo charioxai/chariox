@@ -1410,10 +1410,15 @@ async fn ordered_starts_have_a_fixed_number_of_questions_a_minute() {
     let (config, account) = cloud_and_relay(&linked).await;
     let profile = config.cloud_relay.as_ref().unwrap();
     authorization::routing_directory(profile).await.unwrap();
+    let config = &config;
     let starts = names.iter().enumerate().map(|(agent, name)| async move {
         let begun = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(170 * agent as u64)).await;
         while begun.elapsed() < Duration::from_secs(59) {
+            // The Room's look, then the search for the place.
+            authorization::ask_before_a_start_is_settled(config, name)
+                .await
+                .unwrap();
             let since = tokio::time::Instant::now();
             let found = authorization::lists_online_for_start(profile, name, since);
             assert!(!found.await.unwrap());
@@ -1434,6 +1439,9 @@ async fn an_ordered_start_asks_nothing_during_clouds_429_wait() {
     metadata_discovery_config(&config).await.unwrap_err();
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let since = tokio::time::Instant::now();
+    authorization::ask_before_a_start_is_settled(&config, "two")
+        .await
+        .unwrap();
     let found = authorization::lists_online_for_start(profile, "two", since).await;
     assert!(!found.unwrap(), "the last list serves");
     assert_eq!(reads.load(Ordering::SeqCst), 1);
