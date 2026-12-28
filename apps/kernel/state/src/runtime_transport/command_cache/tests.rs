@@ -1638,3 +1638,150 @@ fn a_waiting_code_and_the_signed_in_devices_are_never_persisted() {
         assert!(!should_persist_completed_result(&fingerprint));
     }
 }
+
+fn damaged_siblings(dir: &std::path::Path, file_name: &str) -> Vec<PathBuf> {
+    let prefix = format!("{file_name}.damaged-");
+    fs::read_dir(dir)
+        .expect("read cache dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn row2912_damaged_command_cache_starts_keeps_old_file_and_salvages_valid_entries() {
+    let dir = crate::test_support::TestTempDir::new("row2912-salvage");
+    let path = dir.path().join("command-results.jsonl");
+    let now = crate::session::unix_epoch_ms();
+    let fp_before = CommandResultCache::fingerprint_from_bytes_for_test(b"before");
+    let fp_after = CommandResultCache::fingerprint_from_bytes_for_test(b"after");
+    let entry_before = persistent_result_for_test(
+        "local:cmd-good-before",
+        fp_before.clone(),
+        now,
+        Some(serde_json::json!({"ok": "before"})),
+    );
+    let entry_after = persistent_result_for_test(
+        "local:cmd-good-after",
+        fp_after.clone(),
+        now,
+        Some(serde_json::json!({"ok": "after"})),
+    );
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(serde_json::to_string(&entry_before).unwrap().as_bytes());
+    raw.push(b'\n');
+    raw.extend_from_slice(b"{\"command_id\":\"local:cmd-utf8\",\"completed_at_ms\":1,\"result\":");
+    raw.extend_from_slice(&[0xff, 0xfe]);
+    raw.extend_from_slice(b"}\n");
+    raw.extend_from_slice(serde_json::to_string(&entry_after).unwrap().as_bytes());
+    raw.push(b'\n');
+    fs::write(&path, &raw).expect("seed damaged command cache");
+
+    let cache = CommandResultCache::new_with_persistent_path(&path)
+        .expect("damaged ordinary command cache must not block kernel startup");
+
+    let backups = damaged_siblings(dir.path(), "command-results.jsonl");
+    assert_eq!(
+        backups.len(),
+        1,
+        "original damaged file must be kept beside"
+    );
+    assert_eq!(
+        fs::read(&backups[0]).expect("read preserved damaged cache"),
+        raw
+    );
+
+    let CommandReservation::Wait(rx_before) =
+        cache.reserve("local:cmd-good-before", &fp_before).await
+    else {
+        panic!("salvaged valid entry before damage must replay, not dispatch again");
+    };
+    assert_eq!(
+        *rx_before.await.unwrap().response_value(),
+        Some(serde_json::json!({"ok": "before"}))
+    );
+
+    let CommandReservation::Wait(rx_after) = cache.reserve("local:cmd-good-after", &fp_after).await
+    else {
+        panic!("salvaged valid entry after damage must replay, not dispatch again");
+    };
+    assert_eq!(
+        *rx_after.await.unwrap().response_value(),
+        Some(serde_json::json!({"ok": "after"}))
+    );
+}
+
+#[tokio::test]
+async fn row2912_earlier_command_with_lost_result_never_runs_twice_across_restarts() {
+    let dir = crate::test_support::TestTempDir::new("row2912-no-rerun");
+    let path = dir.path().join("command-results.jsonl");
+    let mut raw = Vec::new();
+    raw.extend_from_slice(
+        b"{\"command_id\":\"local:cmd-lost-json\",\"completed_at_ms\":1,\"result\":{\"incomplete\n",
+    );
+    raw.extend_from_slice(
+        b"{\"command_id\":\"local:cmd-lost-utf8\",\"completed_at_ms\":1,\"result\":",
+    );
+    raw.extend_from_slice(&[0xff, 0xfe]);
+    raw.extend_from_slice(b"}\n");
+    fs::write(&path, &raw).expect("seed damaged command cache");
+
+    let fp = CommandResultCache::fingerprint_from_bytes_for_test(b"replay");
+    for round in 0..2 {
+        let cache = CommandResultCache::new_with_persistent_path(&path)
+            .expect("damaged cache must open cleanly");
+        for lost_id in ["local:cmd-lost-json", "local:cmd-lost-utf8"] {
+            let CommandReservation::Wait(rx) = cache.reserve(lost_id, &fp).await else {
+                panic!("round {round}: lost command {lost_id} must never dispatch a second time");
+            };
+            let cached = rx.await.expect("lost result error frame");
+            assert_eq!(*cached.response_value(), None);
+            let error = cached
+                .error
+                .expect("lost command must answer with an error");
+            assert_eq!(error.code, "command_result_lost");
+            assert!(!error.retryable);
+        }
+        if round == 0 {
+            let fresh_fp = CommandResultCache::fingerprint_from_bytes_for_test(b"fresh");
+            assert!(matches!(
+                cache.reserve("local:cmd-fresh", &fresh_fp).await,
+                CommandReservation::Dispatch
+            ));
+        }
+    }
+
+    let backups = damaged_siblings(dir.path(), "command-results.jsonl");
+    assert_eq!(backups.len(), 1, "original damaged file must stay beside");
+    assert_eq!(fs::read(&backups[0]).expect("read preserved backup"), raw);
+}
+
+#[tokio::test]
+async fn row2912_unreadable_cache_path_is_kept_beside_while_at_most_once_stays_fail_closed() {
+    let dir = crate::test_support::TestTempDir::new("row2912-unreadable");
+    let path = dir.path().join("command-results.jsonl");
+    fs::create_dir(&path).expect("seed directory in place of cache file");
+    fs::write(path.join("sentinel.txt"), b"keep-me").expect("seed marker inside dir");
+
+    let _cache = CommandResultCache::new_with_persistent_path(&path)
+        .expect("unreadable ordinary command cache path must not block startup");
+    let backups = damaged_siblings(dir.path(), "command-results.jsonl");
+    assert_eq!(backups.len(), 1, "old unreadable entry must be kept beside");
+    assert_eq!(
+        fs::read(backups[0].join("sentinel.txt")).expect("preserved marker"),
+        b"keep-me"
+    );
+
+    let amo_path = dir.path().join("at-most-once.jsonl");
+    fs::write(&amo_path, b"not-json\n").expect("seed corrupt at-most-once file");
+    assert!(
+        CommandResultCache::new_at_most_once(&amo_path).is_err(),
+        "separate at-most-once receipt fences must stay fail-closed"
+    );
+}
