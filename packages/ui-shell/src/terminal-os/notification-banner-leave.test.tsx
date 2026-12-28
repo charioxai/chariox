@@ -14,7 +14,7 @@ import { hiddenAnimationStyles } from "./hidden-animation-styles.js"
 import { NotificationBanners, type BannerTargets } from "./notification-banner.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
 import { outOfReach } from "./out-of-reach.js"
-import { CARD_OPENING_WAIT_MS, useCardOnScreen } from "./passkey-card-on-screen.js"
+import { CARD_OPENING_WAIT_MS, opensOwnCard, useCardOnScreen } from "./passkey-card-on-screen.js"
 import { ChunkedPasskeyPopup } from "./passkey-popup-chunk.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
 import PhoneSheetControls from "./phone-sheet-controls.js"
@@ -351,4 +351,125 @@ test("row 1912: a card whose code takes long does not leave the person without a
   assert.deepEqual([page.titles(), page.sounds()], [[], 1], "it waits for its card, its sound does not")
   await act(async () => { await new Promise(done => setTimeout(done, CARD_OPENING_WAIT_MS + 100)) })
   assert.deepEqual([page.titles(), page.sounds()], [["Question one"], 1])
+})
+
+const installInboxEntry = (id: string, atMs = 0) => ({
+  key: `k1:${id}`,
+  kernel: { id: "k1", name: "studio" },
+  answerable: true,
+  card: {
+    kind: "needs_you",
+    id,
+    cardId: id,
+    snoozedUntilMs: null,
+    roomId: "",
+    origin: { kind: "app", label: "Sheets", appId: "com.chariox.sheets", appName: "Sheets", agentId: null, agentName: null, roomTitle: null, itemTarget: null },
+    interaction: {
+      id,
+      kind: "choice",
+      cardType: "app_install",
+      title: "Install App",
+      message: "Install this App with the declared capabilities?",
+      askerName: "",
+      requestedAtMs: 1_700_000_000_000 + atMs,
+      choices: [],
+      appInstall: {
+        requestId: `req-${id}`,
+        operation: "install",
+        review: { appId: "com.chariox.sheets", displayName: "Sheets", publisherId: "com.chariox", publisherName: "Chariox", version: "1.0.1", capabilities: {} },
+      },
+    },
+  },
+}) as unknown as InboxEntry
+
+const installPopupRequest = (id: string, origin = "k1") => ({
+  key: `${origin}:${id}`,
+  origin,
+  remainingMs: 60_000,
+  confirmed: true,
+  answer: async () => {},
+  prompt: {
+    interactionId: id,
+    kind: "app_install",
+    sessionId: "",
+    title: "Install Sheets?",
+    message: "Install this App with the declared capabilities?",
+    approveChoiceId: "approve",
+    refuseChoiceId: "decline",
+    requestedAtMs: 1_700_000_000_000,
+    expiresAtMs: Number.MAX_SAFE_INTEGER,
+    appInstall: {
+      requestId: `req-${id}`,
+      operation: "install",
+      review: { appId: "com.chariox.sheets", displayName: "Sheets", publisherId: "com.chariox", publisherName: "Chariox", version: "1.0.1", capabilities: {} },
+    },
+  },
+}) as unknown as PasskeyPopupEntry
+
+test("row 2891: opensOwnCard matches app_install and sibling PasskeyPopup requests, not ordinary questions", () => {
+  assert.equal(opensOwnCard(installInboxEntry("inst-check")), true)
+  assert.equal(opensOwnCard(entry("ordinary")), false)
+  assert.equal(opensOwnCard(notice("n1", 0)), false)
+  const passkeyEntry = {
+    ...entry("pk-1"),
+    card: {
+      ...entry("pk-1").card,
+      interaction: {
+        ...(entry("pk-1").card as { interaction: Record<string, unknown> }).interaction,
+        choices: [{ id: "approve", label: "Approve", style: "primary", requiresPasskey: true, unlock: null }],
+      },
+    },
+  } as unknown as InboxEntry
+  const secretEntry = {
+    ...entry("sec-1"),
+    card: {
+      ...entry("sec-1").card,
+      interaction: {
+        ...(entry("sec-1").card as { interaction: Record<string, unknown> }).interaction,
+        customChoice: { id: "secret", label: "Secret", placeholder: "", minLength: 1, maxLength: null, secret: true },
+      },
+    },
+  } as unknown as InboxEntry
+  assert.equal(opensOwnCard(passkeyEntry), true)
+  assert.equal(opensOwnCard(secretEntry), true)
+})
+
+test("row 2891: an App install card arriving in person_inbox ahead of PasskeyHub never flashes a banner before the install card opens, on desktop or phone", async t => {
+  for (const compact of [false, true]) {
+    const page = await cardAndBanners(t, compact)
+    const item = installInboxEntry(`inst-${compact ? "phone" : "desk"}`)
+    // Inbox arrives first (cardOnScreen is still null for ~0.4 s while PasskeyHub catches up).
+    await page.show([], [item])
+    assert.deepEqual([page.titles(), page.seen], [[], []], `${compact ? "phone" : "desktop"}: no banner flash while install card is on its way`)
+
+    // Unrelated notice still renders on desktop while the install card is arriving.
+    if (!compact) {
+      await page.show([], [item, notice("mail", 10)])
+      assert.deepEqual(page.titles(), ["Notice mail"])
+      await page.close()
+      assert.deepEqual(page.titles(), [])
+    }
+
+    // Install card arrives ~400 ms later before CARD_OPENING_WAIT_MS expires.
+    await act(async () => { await new Promise(done => setTimeout(done, 400)) })
+    assert.deepEqual(page.titles(), [], "still no flash at 400 ms")
+    await page.show([installPopupRequest(item.card.cardId)], [item])
+    assert.ok(page.card(), "install card stands")
+    assert.deepEqual(page.titles(), [], "no duplicate banner once install card opens")
+    assert.equal(page.seen.some(title => title.includes("Sheets")), false, "install banner never flashed into the DOM")
+
+    // Once the card closes, the dismissed banner never resurrects.
+    await page.show([], [item])
+    assert.equal(page.card(), null)
+    assert.deepEqual(page.titles(), [])
+  }
+})
+
+test("row 2891: if an App install card never opens within the grace window, its fallback banner still appears", async t => {
+  const page = await cardAndBanners(t, false)
+  const item = installInboxEntry("inst-fallback")
+  await page.show([], [item])
+  assert.deepEqual([page.titles(), page.seen], [[], []], "waits for install card")
+  await act(async () => { await new Promise(done => setTimeout(done, CARD_OPENING_WAIT_MS + 100)) })
+  assert.deepEqual(page.titles(), ["Install Sheets?"], "fallback banner appears when install card never arrives")
 })

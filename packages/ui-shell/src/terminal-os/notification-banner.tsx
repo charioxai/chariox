@@ -19,7 +19,7 @@ import { notificationBannerStyles } from "./notification-banner-styles.js"
 
 warmHeadStyle("notification-banner", notificationBannerStyles)
 import type { RoomLaunch } from "./prepared-rooms.js"
-import { CARD_OPENING_WAIT_MS, cardOnScreen, isInCard } from "./passkey-card-on-screen.js"
+import { CARD_OPENING_WAIT_MS, cardOnScreen, isInCard, opensOwnCard } from "./passkey-card-on-screen.js"
 import { reportUiError } from "./ui-error.js"
 import type { InboxSnapshot } from "./use-notification-banners.js"
 import { isAppOwnRequest } from "./app-requests.js"
@@ -243,16 +243,25 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences }))
   }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences])
   const dismiss = useCallback((key: string) => { setQueue(previous => dismissBannerKey(previous, key)) }, [])
-  // One question, one place (Row 2602): while an approval card stands on screen (or its chunk is still loading),
-  // never raise a duplicate banner for the same request on phone or desktop. On the phone the card fills the screen,
-  // so unrelated non-urgent banners also wait (Row 1912) and only the newest comes when the card closes. All stay in the Inbox.
+  // One question, one place (Row 2602 / Row 2891): while an approval card stands on screen, its chunk is loading,
+  // or a PasskeyPopup request (App install, passkey approval, sudo, access grant, Vault secret) just arrived in
+  // person_inbox ahead of PasskeyHub, wait up to CARD_OPENING_WAIT_MS instead of flashing a duplicate banner.
+  // On the phone the card fills the screen, so unrelated non-urgent banners also wait (Row 1912) and only the
+  // newest comes when the card closes. All stay in the Inbox.
   const card = useStore(cardOnScreen), [late, setLate] = useState<string | null>(null)
+  const [timedOutCards, setTimedOutCards] = useState<ReadonlySet<string>>(() => new Set())
+  const pendingDeadlines = useRef<Map<string, number>>(new Map())
   const cardActive = !hidden && card !== null && (card.open || late !== card.key)
+  const activeCard = cardActive ? card : null
   const holding = compact && cardActive
   const queued = queue.queue.flatMap(key => entries.find(item => item.key === key) ?? [])
-  const held = cardActive
-    ? queued.filter(item => holding ? !isUrgentBanner(item) : isInCard(card, item))
-    : []
+  const cardArrivalKey = (item: InboxEntry): string =>
+    `${item.key}\u0000${item.card.kind === "needs_you" ? item.card.interaction.requestedAtMs : item.card.notice.createdAtMs}`
+  const awaitingCard = (item: InboxEntry): boolean =>
+    !hidden && opensOwnCard(item) && !timedOutCards.has(cardArrivalKey(item)) && (card === null || !isInCard(card, item))
+  const cardHeld = queued.filter(item => (activeCard !== null && isInCard(activeCard, item)) || awaitingCard(item))
+  const phoneHeld = holding ? queued.filter(item => !isUrgentBanner(item) && !cardHeld.includes(item)) : []
+  const held = [...cardHeld, ...phoneHeld]
   const entry = queued.find(item => !held.includes(item))
   const subscribeTalkAudio = useCallback((listener: () => void) => subscribeActiveTalkAudio(listener, storage), [storage])
   const readTalkSilent = useCallback(() => isActiveTalkAudio(storage), [storage])
@@ -272,8 +281,12 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     if (sounds) playNotificationChime()
   }, [hidden, cardActive, holding, queue, entries, entry, doNotDisturb, quietKernels, preferences, talkSilent])
   // After the sound above. A request leaves the queue only when its card stands: one whose card does not load still gets its banner.
-  const waits = held.filter(item => !card || !isInCard(card, item)), newest = newestBanner(waits)
-  const done = held.filter(item => waits.includes(item) ? item !== newest : card?.open)
+  const newest = newestBanner(phoneHeld)
+  const openCard = card?.open ? card : null
+  const done = [
+    ...phoneHeld.filter(item => item !== newest),
+    ...(openCard !== null ? cardHeld.filter(item => isInCard(openCard, item)) : []),
+  ]
   useEffect(() => { for (const item of done) dismiss(item.key) }, [done.map(item => item.key).join("\n"), dismiss])
   const overCard = holding && entry ? entry.key : null
   useEffect(() => { if (overCard !== null) setQueue(previous => bannerToFront(previous, overCard)) }, [overCard])
@@ -283,6 +296,39 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     const timer = window.setTimeout(() => setLate(opening), CARD_OPENING_WAIT_MS)
     return () => window.clearTimeout(timer)
   }, [opening])
+  const pendingCardSig = queued.filter(awaitingCard).map(cardArrivalKey).join("\n")
+  useEffect(() => {
+    const active = new Set(pendingCardSig ? pendingCardSig.split("\n") : [])
+    for (const key of pendingDeadlines.current.keys()) {
+      if (!active.has(key)) pendingDeadlines.current.delete(key)
+    }
+    if (active.size === 0) return
+    const now = Date.now()
+    let earliest = Infinity
+    for (const key of active) {
+      let deadline = pendingDeadlines.current.get(key)
+      if (deadline === undefined) {
+        deadline = now + CARD_OPENING_WAIT_MS
+        pendingDeadlines.current.set(key, deadline)
+      }
+      if (deadline < earliest) earliest = deadline
+    }
+    const timer = window.setTimeout(() => {
+      const cutoff = Math.max(Date.now(), earliest)
+      const expired: string[] = []
+      for (const [key, deadline] of pendingDeadlines.current) {
+        if (deadline <= cutoff) expired.push(key)
+      }
+      if (expired.length === 0) return
+      for (const key of expired) pendingDeadlines.current.delete(key)
+      setTimedOutCards(previous => {
+        const next = new Set(previous)
+        for (const key of expired) next.add(key)
+        return next
+      })
+    }, Math.max(0, earliest - now))
+    return () => window.clearTimeout(timer)
+  }, [pendingCardSig])
   const standing = useRef<HTMLElement | null>(null), place = useRef<Element | null>(null), leaving = useRef(new Set<() => void>())
   const shown = hidden || !entry || quiet ? null : entry.key
   useLayoutEffect(() => {

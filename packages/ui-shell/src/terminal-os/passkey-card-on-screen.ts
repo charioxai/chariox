@@ -36,3 +36,20 @@ export const isInCard = (card: CardOnScreen, entry: InboxEntry): boolean => {
   const { interaction, roomId } = entry.card
   return card.requests.some(request => request.interactionId === interaction.id && request.sessionId === roomId && (request.origin === undefined || request.origin === entry.kernel.id))
 }
+
+/**
+ * Whether this Inbox entry opens its own approval card automatically in `PasskeyPopup`
+ * (App installs, passkey approvals, sudo, access grants, and Vault secret requests).
+ * Because `person_inbox` and `passkey_prompts_changed` arrive over separate kernel feeds,
+ * its banner waits up to `CARD_OPENING_WAIT_MS` for the card instead of flashing before it (Row 2891).
+ */
+export const opensOwnCard = (entry: InboxEntry): boolean => {
+  if (entry.card.kind !== "needs_you") return false
+  const { interaction } = entry.card
+  return Boolean(
+    interaction.appInstall
+    || interaction.cardType === "app_install"
+    || interaction.choices.some(choice => choice.requiresPasskey)
+    || interaction.customChoice?.secret,
+  )
+}
