@@ -1686,4 +1686,201 @@ mod tests {
             "expected managed-context transfer error, got {error:?}"
         );
     }
+
+    #[test]
+    fn row2908_single_damaged_file_keeps_healthy_sibling_in_place() {
+        let find_backup = |root: &std::path::Path, prefix: &str| {
+            std::fs::read_dir(root)
+                .expect("read transfers dir")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(prefix))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Case 1: state.json is corrupt while owner-transfers.json is healthy.
+        let state_dir_a = TestTempDir::new("row2908-sibling-owner-ok");
+        let mut config_a = DaemonConfig::for_tests();
+        config_a.user_config.state.path = Some(state_dir_a.join("state.db").display().to_string());
+        let root_a = config_a
+            .private_runtime_state_root()
+            .join("managed-context-transfers");
+        crate::managed_context::transfer::storage::ensure_private_directory(&root_a)
+            .expect("create private transfers dir");
+        let healthy_owner = br#"{"schema_version":1,"entries":{}}"#;
+        crate::managed_context::transfer::storage::write_private_state_file(
+            &root_a.join("owner-transfers.json"),
+            healthy_owner,
+        )
+        .expect("seed healthy owner-transfers.json");
+        crate::managed_context::transfer::storage::write_private_state_file(
+            &root_a.join("state.json"),
+            b"{corrupt-state",
+        )
+        .expect("seed corrupt state.json");
+
+        let _app_a = DaemonApp::bootstrap(config_a)
+            .expect("ordinary kernel starts when only state.json is corrupt");
+        assert_eq!(
+            find_backup(&root_a, "state.json.damaged-").len(),
+            1,
+            "corrupt state.json must be kept beside"
+        );
+        assert!(
+            find_backup(&root_a, "owner-transfers.json.damaged-").is_empty(),
+            "healthy owner-transfers.json must not be moved aside"
+        );
+        assert_eq!(
+            std::fs::read(root_a.join("owner-transfers.json")).expect("healthy owner file stays"),
+            healthy_owner
+        );
+
+        // Case 2: owner-transfers.json is corrupt while state.json is healthy.
+        let state_dir_b = TestTempDir::new("row2908-sibling-state-ok");
+        let mut config_b = DaemonConfig::for_tests();
+        config_b.user_config.state.path = Some(state_dir_b.join("state.db").display().to_string());
+        let root_b = config_b
+            .private_runtime_state_root()
+            .join("managed-context-transfers");
+        crate::managed_context::transfer::storage::ensure_private_directory(&root_b)
+            .expect("create private transfers dir");
+        let healthy_state = serde_json::to_vec(
+            &crate::managed_context::transfer::PersistedTransferState::default(),
+        )
+        .expect("serialize healthy state.json");
+        crate::managed_context::transfer::storage::write_private_state_file(
+            &root_b.join("state.json"),
+            &healthy_state,
+        )
+        .expect("seed healthy state.json");
+        crate::managed_context::transfer::storage::write_private_state_file(
+            &root_b.join("owner-transfers.json"),
+            b"{corrupt-owner",
+        )
+        .expect("seed corrupt owner-transfers.json");
+
+        let _app_b = DaemonApp::bootstrap(config_b)
+            .expect("ordinary kernel starts when only owner-transfers.json is corrupt");
+        assert_eq!(
+            find_backup(&root_b, "owner-transfers.json.damaged-").len(),
+            1,
+            "corrupt owner-transfers.json must be kept beside"
+        );
+        assert!(
+            find_backup(&root_b, "state.json.damaged-").is_empty(),
+            "healthy state.json must not be moved aside"
+        );
+        assert_eq!(
+            std::fs::read(root_b.join("state.json")).expect("healthy state.json stays"),
+            healthy_state
+        );
+    }
+
+    #[test]
+    fn row2908_damaged_transfer_store_disables_incoming_transfer_operations_until_repaired() {
+        let state_dir = TestTempDir::new("row2908-disabled-ops");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        let root = config
+            .private_runtime_state_root()
+            .join("managed-context-transfers");
+        crate::managed_context::transfer::storage::ensure_private_directory(&root)
+            .expect("create private transfers dir");
+        crate::managed_context::transfer::storage::write_private_state_file(
+            &root.join("state.json"),
+            b"{corrupt-state",
+        )
+        .expect("seed corrupt state.json");
+
+        let app = DaemonApp::bootstrap(config)
+            .expect("ordinary kernel starts with damaged transfer store isolated");
+        let store = app.managed_context_transfer_store();
+
+        let archive = b"dummy-archive";
+        let now_ms = crate::managed_context::transfer::policy::current_time_ms();
+        let request = crate::managed_context::transfer::ArmManagedContextTransfer {
+            plan: crate::managed_context::package::ManagedContextPlanBinding {
+                destination: None,
+                context_id: "context-row2908".to_string(),
+                plan_digest: format!("sha256:{}", "1".repeat(64)),
+                kernel_context:
+                    crate::managed_context::package::ManagedContextKernelSelection::Empty,
+                development:
+                    crate::managed_context::package::ManagedContextDevelopmentSelection::SourceProjects {
+                        projects: vec![
+                            crate::managed_context::package::ManagedContextSourceProject {
+                                project_id: "project-1".to_string(),
+                                repositories: vec![
+                                    crate::managed_context::development::DevelopmentSourceRepositoryBinding {
+                                        role: crate::managed_context::development::DevelopmentRepositoryRole::Primary,
+                                        workspace_id: "workspace-1".to_string(),
+                                        worktree_id: None,
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                provider_accounts:
+                    crate::managed_context::package::ManagedContextProviderAccountSelection::None,
+                git_credentials:
+                    crate::managed_context::package::ManagedContextGitCredentialSelection::None,
+                event_connections: Default::default(),
+            },
+            target_environment_id: "env-1".to_string(),
+            target_kernel_id: "kernel-target".to_string(),
+            target_key_thumbprint: crate::managed_context::transfer::policy::sha256_bytes(
+                b"target-key",
+            ),
+            source_kernel_id: "kernel-source".to_string(),
+            source_key_thumbprint: crate::managed_context::transfer::policy::sha256_bytes(
+                b"source-key",
+            ),
+            owner_user_id: "user-1".to_string(),
+            realm_id: "realm-1".to_string(),
+            capability: "c".repeat(43),
+            archive_sha256: crate::managed_context::transfer::policy::sha256_bytes(archive),
+            archive_size_bytes: archive.len() as u64,
+            destination_parent: state_dir.join("managed-projects"),
+            expires_at_ms: now_ms + 60_000,
+        };
+        let arm_err = store
+            .arm(request, now_ms)
+            .expect_err("damaged transfer store must refuse arm() until repaired");
+        assert!(
+            arm_err.to_string().contains("disabled"),
+            "expected disabled error from arm(), got {arm_err}"
+        );
+        assert!(
+            !root.join("state.json").exists(),
+            "disabled store must not write a replacement empty state.json"
+        );
+
+        let persist_err = store
+            .persist_locked(&crate::managed_context::transfer::PersistedTransferState::default())
+            .expect_err("damaged transfer store must refuse persist_locked()");
+        assert!(
+            persist_err.to_string().contains("disabled"),
+            "expected disabled error from persist_locked(), got {persist_err}"
+        );
+
+        let launch_err = store
+            .launch_target("context-row2908", &format!("sha256:{}", "1".repeat(64)))
+            .expect_err("damaged transfer store must refuse launch_target()");
+        assert!(
+            launch_err.to_string().contains("disabled"),
+            "expected disabled error from launch_target(), got {launch_err}"
+        );
+
+        let auth_err = store
+            .authorize_owner_launch_target("context-row2908", "user-1", "realm-1", "key")
+            .expect_err("damaged transfer store must refuse authorize_owner_launch_target()");
+        assert!(
+            auth_err.to_string().contains("disabled"),
+            "expected disabled error from authorize_owner_launch_target(), got {auth_err}"
+        );
+    }
 }
