@@ -445,6 +445,9 @@ impl DaemonApp {
                     );
                 }
             });
+        if let Err(error) = provider_account_profiles.finish_pending_account_removals(&config) {
+            tracing::warn!(%error, "A removed account still needs local cleanup");
+        }
         crate::publication_provider_accounts::materialize_publication_provider_accounts(
             &provider_account_profiles,
             crate::session::DEFAULT_LOCAL_USER_ID,

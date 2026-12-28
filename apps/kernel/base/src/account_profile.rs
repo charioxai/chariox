@@ -5,6 +5,9 @@
 
 #[cfg(target_os = "macos")]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
+#[path = "account_profile_removal.rs"]
+mod removal;
+pub use removal::LocalAccountRemoval;
 #[path = "account_profile_copy.rs"]
 pub mod account_copy;
 #[path = "account_profile_copy_serial.rs"]
@@ -1404,6 +1407,8 @@ pub struct RegistryDocument {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_replica_cleanup: Vec<PendingReplicaCleanup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_account_removals: Vec<LocalAccountRemoval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     seen_machine_locations: Vec<discovery::SeenMachineLocation>,
 }
 
@@ -1425,6 +1430,7 @@ impl Default for RegistryDocument {
             credential_copies_issued: Vec::new(),
             profiles: Vec::new(),
             pending_replica_cleanup: Vec::new(),
+            pending_account_removals: Vec::new(),
             seen_machine_locations: Vec::new(),
         }
     }
@@ -4167,6 +4173,10 @@ impl ProviderAccountProfileRegistry {
                 return Err(error);
             }
         };
+        if let Err(error) = document.check_removal(owner_user_id, provider, profile_id) {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err(error);
+        }
         let original_document = document.clone();
         let existing_profile = document.profiles.iter().find(|stored| {
             stored.public.owner_user_id == owner_user_id
@@ -5275,7 +5285,8 @@ fn unique_profile_id(
             profile.public.owner_user_id == owner_user_id
                 && profile.public.provider == provider
                 && profile.public.profile_id == candidate
-        }) {
+        }) && !document.removing(owner_user_id, provider, &candidate)
+        {
             return candidate;
         }
     }
@@ -11249,9 +11260,12 @@ mod tests {
             .unwrap());
         // Crash after the durable decision, before any of the three resources is deleted.
         {
+            let expected = registry
+                .prepare_local_removal(&config, "local", "claude", &original.profile_id)
+                .unwrap();
             let mut document = registry.write_document().unwrap();
             registry
-                .stage_local_removal(&config, &mut document, 0)
+                .stage_local_removal(&config, &mut document, 0, &expected)
                 .unwrap();
         }
         drop(registry);
@@ -11301,9 +11315,12 @@ mod tests {
             .join("provider-accounts/local/codex")
             .join(&original.profile_id);
         {
+            let expected = registry
+                .prepare_local_removal(&config, "local", "codex", &original.profile_id)
+                .unwrap();
             let mut document = registry.write_document().unwrap();
             registry
-                .stage_local_removal(&config, &mut document, 0)
+                .stage_local_removal(&config, &mut document, 0, &expected)
                 .unwrap();
         }
         drop(registry);

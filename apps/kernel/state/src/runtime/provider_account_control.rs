@@ -311,7 +311,9 @@ async fn execute_profile_removal(
         .provider_login_process_store()
         .serialize_start()
         .await;
-    let profile = {
+    let config = runtime_state.config_snapshot().await;
+    let (profile, expected) = {
+        let config = config.clone();
         let runtime_for_checks = runtime_state.clone();
         let registry = registry.clone();
         let owner_user_id = owner_user_id.to_string();
@@ -336,7 +338,13 @@ async fn execute_profile_removal(
                 )?;
             }
             agents_of_removed_profile(&runtime_for_checks, &registry, &owner_user_id, &profile)?;
-            Ok::<_, DaemonError>(profile)
+            let expected = registry.prepare_local_removal(
+                &config,
+                &owner_user_id,
+                &profile.provider,
+                &profile.profile_id,
+            )?;
+            Ok::<_, DaemonError>((profile, expected))
         })
         .await
         .map_err(|error| DaemonError::LocalTransport {
@@ -355,6 +363,13 @@ async fn execute_profile_removal(
     let registry = registry.clone();
     let owner_user_id = owner_user_id.to_string();
     tokio::task::spawn_blocking(move || {
+        let gate = registry.copy_logout_gate(
+            &owner_user_id,
+            &profile.provider,
+            &profile.profile_id,
+            crate::account_profile::CopyLogoutRole::Logout,
+        )?;
+        let _copy_guard = gate.as_ref().map(|gate| gate.lock(&registry)).transpose()?;
         let target_profile = if confirmation_profile_id.is_some() {
             account_profile.as_str()
         } else {
@@ -374,6 +389,17 @@ async fn execute_profile_removal(
                 target_profile,
                 false,
             )?;
+        }
+        let current = registry.prepare_local_removal(
+            &config,
+            &owner_user_id,
+            &profile.provider,
+            &profile.profile_id,
+        )?;
+        if current != expected {
+            return Err(DaemonError::ProviderAccountInUse {
+                message: "This account changed. Check Accounts and try again.".into(),
+            });
         }
         // The last step before the removal: a refused removal leaves every agent as it was.
         let agents =
@@ -400,16 +426,7 @@ async fn execute_profile_removal(
             target_profile,
         )?;
         invalidate_profile_endpoint(&owner_user_id, &profile.provider, &profile.profile_id);
-        let removed = if let Some(confirmation_profile_id) = confirmation_profile_id.as_deref() {
-            registry.delete_managed_profile_data(
-                &owner_user_id,
-                &profile.provider,
-                target_profile,
-                confirmation_profile_id,
-            )?
-        } else {
-            registry.remove_registration(&owner_user_id, &profile.provider, target_profile)?
-        };
+        let removed = registry.remove_local_account(&config, &expected)?;
         let _ = runtime_for_checks
             .durable_state_store()
             .clear_usage_alert_rule(

@@ -90,7 +90,7 @@ fn remove_managed_profile_roots(locator: &ProviderAccountLocator, managed_root: 
 }
 
 impl ProviderAccountProfileRegistry {
-    fn managed_profile_root(
+    pub(super) fn managed_profile_root(
         &self,
         owner_user_id: &str,
         provider: &str,
@@ -238,13 +238,17 @@ impl ProviderAccountProfileRegistry {
             })
         };
         // `Some(receipt)` when this same import already installed the login.
-        let check_slot_free = || match existing(&*self.read_document()?) {
-            Some(true) => Ok(Some(receipt.clone())),
-            Some(false) => Err(registry_error(
-                operation,
-                "refusing to replace an existing provider account profile",
-            )),
-            None => Ok(None),
+        let check_slot_free = || {
+            let document = self.read_document()?;
+            document.check_removal(owner_user_id, provider, profile_id)?;
+            match existing(&document) {
+                Some(true) => Ok(Some(receipt.clone())),
+                Some(false) => Err(registry_error(
+                    operation,
+                    "refusing to replace an existing provider account profile",
+                )),
+                None => Ok(None),
+            }
         };
         if let Some(receipt) = check_slot_free()? {
             return Ok(receipt);

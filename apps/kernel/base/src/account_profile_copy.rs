@@ -393,6 +393,7 @@ impl ProviderAccountProfileRegistry {
         let mut guard = self.write_document().map_err(map_storage)?;
         let digest = format!("{:x}", Sha256::digest(credential.value().as_bytes()));
         let profile_id = binding.target_profile_id();
+        guard.check_removal(owner, &binding.provider, &profile_id)?;
         let existing = guard.profiles.iter().position(|stored| {
             stored.public.owner_user_id == owner
                 && stored.public.provider == binding.provider
@@ -491,6 +492,7 @@ impl ProviderAccountProfileRegistry {
             }
         };
         let mut guard = self.write_document().map_err(map_storage)?;
+        guard.check_removal(owner, &binding.provider, &profile_id)?;
         let operation = guard
             .account_copies
             .iter()
