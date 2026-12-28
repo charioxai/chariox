@@ -433,7 +433,8 @@ const roomAgent = { session_id: "room-1", agent_id: "agent-1" }
 
 for (const compact of [true, false]) {
   for (const subject of ["Room", "Work"] as const) {
-    for (const scenario of ["Browser", "App", "minimize", "close", "Home", "lock", "reload", "restart kernel", "delete", "restart Home", "first prompt"] as const) {
+    for (const scenario of ["Browser", "App", "minimize", "close", "close over Room", "Home", "lock", "reload", "restart kernel", "delete", "restart Home", "first prompt"] as const) {
+      if (subject === "Room" && scenario === "close over Room") continue
       if (subject === "Work" && (scenario === "restart Home" || scenario === "first prompt")) continue
       test(`row 2942: ${compact ? "phone" : "desktop"} ${subject} ${scenario} uses the same recipient for the bar, Power and Send`, async t => {
         const { first, second, url } = phoneAssistants()
@@ -481,6 +482,11 @@ for (const compact of [true, false]) {
         await connect()
         let expected: typeof roomAgent | undefined
         if (subject === "Work") {
+          if (scenario === "close over Room") {
+            await shell.openRoom()
+            await refresh()
+            assert.deepEqual(focus, roomAgent)
+          }
           await click("[data-dock-start]")
           await refresh()
           const work = [...doc.querySelectorAll("button")].find(button => button.textContent?.includes("Work"))
@@ -494,7 +500,7 @@ for (const compact of [true, false]) {
         if (expected) {
           await refresh()
           assert.deepEqual(focus, expected)
-          if (scenario === "close") {
+          if (scenario.startsWith("close")) {
             if (compact && subject === "Room") await click(".phone-more-trigger")
             await click(!compact ? "[data-focused='true'] [data-action='close-window']"
               : subject === "Room" ? "[data-action='phone-close-window']" : "[aria-label='Close assistant']")
@@ -547,7 +553,7 @@ for (const compact of [true, false]) {
         if (!empty) assert.deepEqual(assistants[0]!.thread, first.thread)
         const sends = kernel.requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string }] : [])
         assert.deepEqual(sends.map(req => ({ session_id: req.session_id, agent_id: req.target_agent_id })), [forPower ?? assistants[0]!.thread])
-        if (scenario === "close") {
+        if (scenario.startsWith("close")) {
           assert.ok(doc.querySelector(subject === "Room" ? "[data-room-view]" : compact ? "[aria-label='Close assistant']" : "[data-window-feature='assistants']"), "Send reopens the conversation")
         }
       })
