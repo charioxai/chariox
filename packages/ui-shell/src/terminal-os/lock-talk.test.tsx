@@ -433,8 +433,9 @@ const roomAgent = { session_id: "room-1", agent_id: "agent-1" }
 
 for (const compact of [true, false]) {
   for (const subject of ["Room", "Work"] as const) {
-    for (const scenario of ["Browser", "App", "minimize", "close", "close over Room", "close and reload", "delete default of three", "archive Room", "Home", "lock", "reload", "restart kernel", "delete", "restart Home", "first prompt"] as const) {
+    for (const scenario of ["Browser", "App", "empty Room", "undo last delete", "minimize", "close", "close over Room", "close and reload", "delete default of three", "archive Room", "Home", "lock", "reload", "restart kernel", "delete", "restart Home", "first prompt"] as const) {
       if (subject === "Room" && scenario === "close over Room") continue
+      if (subject === "Work" && scenario === "undo last delete") continue
       if (subject === "Work" && (scenario === "delete default of three" || scenario === "archive Room" || scenario === "restart Home" || scenario === "first prompt")) continue
       test(`row 2942: ${compact ? "phone" : "desktop"} ${subject} ${scenario} uses the same recipient for the bar, Power and Send`, async t => {
         const { first, second, url } = phoneAssistants()
@@ -447,6 +448,7 @@ for (const compact of [true, false]) {
           beforeStart: parts => {
             codexConfigured(parts)
             parts.kernel.assistants = empty ? [] : retireDefault ? [first, second, third] : [first, second]
+            if (scenario === "empty Room") parts.kernel.emptyRoom = { id: "room-empty", alias: "Empty", pinned: true }
           },
         })
         let shell = await start()
@@ -507,7 +509,15 @@ for (const compact of [true, false]) {
         if (expected && scenario !== "restart Home") {
           await refresh()
           assert.deepEqual(focus, expected)
-          if (scenario.startsWith("close")) {
+          if (scenario === "empty Room") {
+            await shell.openRoom("room-empty")
+          } else if (scenario === "undo last delete") {
+            await act(async () => { shell.navigator.prompts.deleteAgentWithUndo({ kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }) })
+            await refresh()
+            assert.equal(input().placeholder, "Ask Assistant…")
+            assert.equal(focus, undefined)
+            await click("[data-action='undo-delete']")
+          } else if (scenario.startsWith("close")) {
             if (compact && subject === "Room") await click(".phone-more-trigger")
             await click(!compact ? "[data-focused='true'] [data-action='close-window']"
               : subject === "Room" ? "[data-action='phone-close-window']" : "[aria-label='Close assistant']")

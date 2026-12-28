@@ -258,3 +258,12 @@ test("with no focused agent, an empty Room offers the first assistant and a hidd
   assert.equal(input(shell).readOnly, false)
   assert.equal(await front("window-1"), hidden)
 })
+
+test("an empty Room explains how to add an agent when the machine cannot create an assistant", async t => {
+  const kernel = new FakeKernel(id("k1"))
+  kernel.emptyRoom = { id: "room-empty", alias: "Empty", pinned: true }
+  const shell = await mount(t, { kernels: [kernel] })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1040 }))
+  await shell.openRoom("room-empty")
+  assert.equal(input(shell).placeholder, "This Room has no agent yet. Add one to start.")
+})

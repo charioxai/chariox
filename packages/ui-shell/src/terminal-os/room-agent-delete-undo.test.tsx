@@ -83,6 +83,7 @@ test("Row 1671: deleting a focused agent renders one shell Undo toast, leaves .r
   assert.equal(shell.doc.querySelectorAll("[data-undo-delete]").length, 0, "Undo dismisses the toast")
   assert.equal(shellRoot().dataset.hasToast, undefined, "clearing the Undo toast leaves data-has-toast unset")
   assert.ok(shell.doc.querySelector("[data-room-agent='agent-2']"), "Undo restores agent-2 in the Room panel")
+  assert.equal(promptInput().placeholder, "Message agent-2…", "Undo restores the deleted agent's focus")
 })
 
 test("Row 1671: deleting the last two agents keeps one Undo toast and sends the next prompt to the first assistant", async t => {
