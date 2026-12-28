@@ -3,6 +3,7 @@
 
 use super::authorization::{self, GrantedKernels};
 use super::authorization_tests::hosted_config;
+use super::get_live_kernel;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::runtime::cloud_api_client::{
@@ -473,4 +474,18 @@ async fn a_grant_asker_that_gives_up_leaves_no_failure_and_nobody_hanging() {
     );
     assert!(gave_up.is_err(), "the first asker gave up");
     assert_eq!(waited.unwrap(), "one", "the second one asked Cloud itself");
+}
+
+// Every attempt of a look for a kernel makes its own grant. If Cloud does not answer the first
+// one, two more would hold the caller up for another 24 s.
+#[tokio::test]
+async fn a_look_for_a_kernel_waits_for_one_silent_grant_question() {
+    let (config, asked) = cloud(too_slow_for_a_grant).await;
+    let from = Instant::now();
+    let looked = timeout(Duration::from_secs(600), get_live_kernel(&config, "one"))
+        .await
+        .expect("the caller hangs");
+    assert!(looked.is_err());
+    assert!(from.elapsed() <= Duration::from_secs(21));
+    assert_eq!((lists(&asked), grants(&asked)), (1, TRIES));
 }
