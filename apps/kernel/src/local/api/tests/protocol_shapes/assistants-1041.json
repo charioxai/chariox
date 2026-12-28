@@ -1,5 +1,5 @@
 {
-  "local": 1117,
+  "local": 1127,
   "requests": [
     {
       "Assistants": {
@@ -34,6 +34,12 @@
     {
       "Assistants": {
         "action": "set_default",
+        "assistant_id": "assistant-fedcba9876543210fedcba9876543210"
+      }
+    },
+    {
+      "Assistants": {
+        "action": "clear_default",
         "assistant_id": "assistant-fedcba9876543210fedcba9876543210"
       }
     },
