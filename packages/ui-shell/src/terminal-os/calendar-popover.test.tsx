@@ -214,3 +214,24 @@ test("row 1447: Omarchy-inspired top-bar calendar shows ISO week numbers and cli
   fireEvent.click(eventButton)
   assert.deepEqual(actions, ["dismiss", "open"], "clicking an agenda event dismisses the popover and opens Calendar")
 })
+
+test("row 1447: clicking an event in the popover agenda opens Calendar on that chosen day", async () => {
+  const actions: string[] = []
+  const opened: Date[] = []
+  render(<div className="terminal-os"><div className="shell">
+    <button>Clock</button>
+    <CalendarPopover now={now} loadEvents={async () => [entry("Dentist", 28, 10), entry("Leap sync", 29, 14)]} onDismiss={() => actions.push("dismiss")} openCalendar={picked => { actions.push("open"); opened.push(picked) }} />
+  </div></div>)
+  await screen.findByRole("button", { name: /Leap sync/ })
+  const panel = screen.getByRole("dialog")
+
+  fireEvent.click(within(panel).getByText("28"))
+  const eventButton = await screen.findByRole("button", { name: /Dentist/ })
+  fireEvent.click(eventButton)
+  assert.deepEqual(actions, ["dismiss", "open"])
+  assert.equal(opened.length, 1)
+  assert.ok(opened[0] instanceof Date)
+  assert.equal(opened[0].getFullYear(), 2028)
+  assert.equal(opened[0].getMonth(), 1)
+  assert.equal(opened[0].getDate(), 28)
+})
