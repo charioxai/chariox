@@ -321,6 +321,9 @@ impl KernelRuntimeState {
     /// A restart ends every wait for a turn, and a Move without a journalled operation cannot continue.
     pub async fn clear_stale_agent_move_statuses(&self) {
         for agent in self.owned.agent_store.list_agents() {
+            if self.owned.agent_moves.agent_paused(agent.id()) {
+                continue;
+            }
             let stale = match agent.agent_move().map(|status| &status.stage) {
                 Some(AgentMoveStage::WaitingForTurn) => true,
                 Some(AgentMoveStage::Moving) => self

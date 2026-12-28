@@ -45,6 +45,11 @@ impl AgentService {
         self
     }
 
+    pub(crate) fn with_move_recovery(mut self, moves: &crate::agent_move::AgentMoveStore) -> Self {
+        self.store.fresh_agent_ids = moves.fresh_agent_ids();
+        self
+    }
+
     /// Create a new agent in a session
     pub fn create_agent(
         &mut self,

@@ -474,7 +474,9 @@ impl DaemonApp {
             upper_bundle.restore_workflow_publication_tunnels;
         let mut app = Self {
             agents: AgentServiceStore::new(
-                AgentService::new().with_durable_state(durable_state.clone()),
+                AgentService::new()
+                    .with_move_recovery(&agent_moves)
+                    .with_durable_state(durable_state.clone()),
             ),
             attachments: AttachmentServiceStore::new(AttachmentService::new()),
             pty: PtyManager::new(),
