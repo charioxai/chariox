@@ -45,9 +45,11 @@ pub(crate) mod unix_access;
 pub(crate) use chariox_kernel_state::runtime_transport::command_cache;
 mod outbound;
 mod outgoing;
+mod room_list_due;
 mod socket_options;
 mod subscription_projection;
 mod subscriptions;
+pub(crate) use room_list_due::{RoomListDue, RoomListSequences};
 pub(crate) use subscriptions::await_subscription_work_with_heartbeats;
 
 pub(crate) use subscription_projection::{
