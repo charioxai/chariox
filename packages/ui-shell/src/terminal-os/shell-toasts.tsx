@@ -46,11 +46,11 @@ export function ReloadNotice({ kernelId, name, count, older, canUpdateInSoftware
       }
     } else if (compact) {
       if (count > 1) {
-        messageText = `${count} machines — update on each`
+        messageText = `${count} machines need an update`
       } else {
-        messageText = `${name} — update on that machine`
+        messageText = `${name} needs an update`
         splitName = name
-        splitTail = " — update on that machine"
+        splitTail = " needs an update"
       }
     } else if (count > 1) {
       messageText = `${count} machines need an update, and can't be updated from here.`

@@ -561,6 +561,27 @@ test("Row 2572 point 1: phone 390px uses compact one-row wording, Update button,
   assert.ok(multi, "phone notice stays visible for three older machines")
   assert.equal(multi.querySelector(".reload-notice-message")?.textContent, "3 machines need an update")
   assert.equal(multi.querySelector("[data-action='settings.open']")?.textContent, "Update")
+
+  // Phone without a Software Update button keeps only "X needs an update" / "3 machines need an update" (no dash or trailing note).
+  const noChariox = makeFakeComponentUpdates({
+    lines: [makeUpdateLine(m1.id, "claude", "available")],
+    reportedMachines: new Set([`machine-${m1.id}`, `machine-${m2.id}`, `machine-${m3.id}`]),
+  })
+  await renderSurface(root, host, navigator, [makeOutlineKernel(m1.id, m1.name, "connected", oldProtocol)], { componentUpdates: noChariox })
+  const phoneSingleNoBtn = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(phoneSingleNoBtn)
+  assert.equal(phoneSingleNoBtn.querySelector(".reload-notice-message")?.textContent, "ns3042610 needs an update")
+  assert.equal(phoneSingleNoBtn.querySelectorAll("[data-action='settings.open']").length, 0)
+
+  await renderSurface(root, host, navigator, [
+    makeOutlineKernel(m1.id, m1.name, "connected", oldProtocol),
+    makeOutlineKernel(m2.id, m2.name, "connected", oldProtocol),
+    makeOutlineKernel(m3.id, m3.name, "connected", oldProtocol),
+  ], { componentUpdates: noChariox })
+  const phoneMultiNoBtn = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(phoneMultiNoBtn)
+  assert.equal(phoneMultiNoBtn.querySelector(".reload-notice-message")?.textContent, "3 machines need an update")
+  assert.equal(phoneMultiNoBtn.querySelectorAll("[data-action='settings.open']").length, 0)
 })
 
 test("Row 2572 point 2: Software Update button is only shown when Chariox can be updated there, never a dead end, and never a typed command", async t => {
