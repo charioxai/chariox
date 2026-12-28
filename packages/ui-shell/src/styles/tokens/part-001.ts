@@ -158,7 +158,7 @@ input[type="checkbox"] {
   border-color: color-mix(in srgb, var(--line) 82%, transparent);
   border-radius: var(--tooltip-radius);
   background: transparent;
-  cursor: pointer;
+  cursor: var(--cursor-pointer);
   transition: background var(--desk-slide-duration), border-color var(--desk-slide-duration);
 }
 
@@ -316,7 +316,7 @@ body[data-shell="terminal"] {
   padding: 0 var(--ap-gap);
   color: var(--text);
   background: color-mix(in srgb, var(--panel) 62%, transparent);
-  cursor: pointer;
+  cursor: var(--cursor-pointer);
 }
 
 .main-panel {
@@ -351,7 +351,7 @@ html[data-route-shell="terminal"] .terminal-document-loading {
 
 /* A cold load that finishes quickly shows nothing; the status appears only once the wait is long enough to notice. */
 html[data-route-shell="terminal"] .terminal-document-loading[role="status"] {
-  animation: terminal-loading-appear 0s linear 700ms both;
+  animation: terminal-loading-appear calc(var(--ms) * 0) linear calc(var(--ms) * 700) both;
 }
 
 @keyframes terminal-loading-appear {

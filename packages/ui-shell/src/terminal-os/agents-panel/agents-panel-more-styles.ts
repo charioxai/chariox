@@ -28,7 +28,7 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-panel[data-width="expanded"] .agents-cell-where { opacity: 1; transition-delay: var(--motion-140); margin-left: var(--panel-column-gap); }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row .room-agent-route { opacity: 0; height: 0; overflow: hidden; contain: inline-size; }
 .terminal-os .agents-row .room-agent-route { transition: opacity var(--motion-160); }
-.terminal-os .agents-filter-menu { position: fixed; z-index: 400; width: calc(var(--px) * 200); }
+.terminal-os .agents-filter-menu { position: fixed; z-index: calc(var(--z-toast) * 4); width: calc(var(--px) * 200); }
 .terminal-os .agents-filter-menu .agent-option-choice { justify-content: space-between; }
 .terminal-os .agents-filter-popover { width: calc(var(--px) * 236); }
 .terminal-os .agents-filter-popover .agent-option-row { grid-template-columns: auto minmax(0, 1fr) auto; }
