@@ -44,6 +44,7 @@ impl KernelRuntimeOwnedState {
     ) -> Result<(), DaemonError> {
         let history = match settlement.kind {
             _ if !write_history => Ok(()),
+            RemotePromptEndingKind::ProjectedRetry => Ok(()),
             RemotePromptEndingKind::TurnEnded => {
                 self.record_remote_prompt_ending_history(settlement)
             }
@@ -603,7 +604,9 @@ fn remote_dispatch_rejection_failure(
     settlement.failure.clone().unwrap_or_else(|| {
         let reason = match &settlement.kind {
             RemotePromptEndingKind::DispatchRejected { error } => error.as_str(),
-            RemotePromptEndingKind::TurnEnded => "The worker kernel could not start this turn.",
+            RemotePromptEndingKind::TurnEnded | RemotePromptEndingKind::ProjectedRetry => {
+                "The worker kernel could not start this turn."
+            }
         };
         crate::provider::TurnOutcome::new(crate::provider::TurnOutcomeKind::Other, false, reason)
     })

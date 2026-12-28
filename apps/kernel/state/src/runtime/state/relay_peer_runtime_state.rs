@@ -1846,6 +1846,14 @@ impl KernelRuntimeState {
             .and_then(|agent| agent.remote_execution().map(|r| r.leased_agent_id.clone()));
         for completion in outcome.completions {
             self.inject_metaagent_turn_completion_event(&session_id, &agent_id, &completion)?;
+            if outcome.retry_ending.as_deref() == Some(completion.completed.id()) {
+                let id = completion.completed.id();
+                if let Err(error) = self.resume_remote_prompt_settlement(&session_id, id).await {
+                    self.retry_remote_prompt_settlement(&session_id, id);
+                    tracing::warn!(%error, prompt_id=id, "retained the unanswered leased turn for retry");
+                }
+                continue;
+            }
             if let Some(leased_agent_id) = leased_agent_id.as_deref() {
                 if let Err(error) = self
                     .settle_leased_agent_task(

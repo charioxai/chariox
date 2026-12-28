@@ -43,6 +43,9 @@ pub enum RemotePromptEndingKind {
     /// The worker's receipt ended the turn: its task and workflow node end with the outcome.
     #[default]
     TurnEnded,
+    /// Projection already recorded the ending under the projected run ID. The
+    /// home still owes the retry decision and task settlement for the worker run.
+    ProjectedRetry,
     /// The worker refused to start the turn (`failure` says why to the person): an error row,
     /// the person's task blocked, and its workflow node failed with `error`.
     DispatchRejected { error: String },
