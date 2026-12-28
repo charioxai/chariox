@@ -163,9 +163,11 @@ impl KernelRuntimeState {
     }
 
     /// This machine's assistants as `person` sees them. Each person has a default of their own, so
-    /// another person's default is listed without the mark. When none is visible, the caller's
-    /// first visible assistant fills in immediately. A hidden default keeps its stored mark and
-    /// an explicit default on another machine still outranks the provisional timestamp.
+    /// another person's default is listed without the mark. When `person` has a stored default
+    /// here that is currently hidden, their first visible assistant stands in as default
+    /// (`default_since_ms: Some(0)` so an explicit default on another machine still wins) without
+    /// clobbering the hidden default's stored flag. If `person` has never set a default on this
+    /// machine, none is marked default until they set one or prompt via `ensure_default`.
     pub fn list_assistants(&self, person: &str) -> Vec<AssistantView> {
         let mut views = Vec::new();
         let mut first_own = None;
@@ -192,7 +194,7 @@ impl KernelRuntimeState {
             }
             views.push(view);
         }
-        if !has_visible_default {
+        if !has_visible_default && self.default_assistant(person).is_some() {
             if let Some(index) = first_own {
                 views[index].is_default = true;
                 views[index].default_since_ms = Some(0);
@@ -265,6 +267,22 @@ impl KernelRuntimeState {
             return Ok(Some(first));
         }
         Ok(self.default_assistant(person))
+    }
+
+    /// Only deleting the marked assistant needs a replacement. Zero leaves every
+    /// explicit choice on another machine ahead of this provisional mark.
+    pub(crate) async fn mark_replacement_default(&self, person: &str) -> Result<(), DaemonError> {
+        if let Some(first) = self.default_or_first_assistant_readonly(person) {
+            if !first.is_default {
+                self.update_assistant(
+                    &first.thread.session_id,
+                    |assistant| assistant.default_since_ms = Some(0),
+                    "assistant_default_changed",
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Makes `assistant_id` the default of `person` and clears their others here. It has to be one

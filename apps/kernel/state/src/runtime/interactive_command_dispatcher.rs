@@ -311,8 +311,6 @@ pub(crate) async fn assistants(
                 runtime_state
                     .set_default_assistant(&owner, &assistant)
                     .await?;
-            } else {
-                let _ = runtime_state.default_or_first_assistant(&owner).await?;
             }
             let assistant = assistant_by_id(&runtime_state, &owner, &assistant)?;
             runtime_state.spawn_assistant_provider_prewarm(
@@ -374,6 +372,9 @@ pub(crate) async fn assistants(
         }
         Request::Delete { assistant_id } => {
             let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
+            let deleting_default = runtime_state
+                .default_assistant(&owner)
+                .is_some_and(|row| row.assistant_id == assistant_id);
             let session_id = match runtime_state.assistant_room(&assistant_id) {
                 Ok(room) => room.id().to_owned(),
                 Err(error) => runtime_state
@@ -391,7 +392,9 @@ pub(crate) async fn assistants(
                     }),
                 )
                 .await?;
-            let _ = runtime_state.default_or_first_assistant(&owner).await?;
+            if deleting_default {
+                runtime_state.mark_replacement_default(&owner).await?;
+            }
             runtime_state.remove_assistant_folder(&assistant_id)?;
             Result_::Deleted { assistant_id }
         }

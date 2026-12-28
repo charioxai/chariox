@@ -482,7 +482,7 @@ for (const compact of [true, false]) {
         const input = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
         assert.equal(writes.length, 0)
         await connect()
-        let expected: typeof roomAgent | undefined
+        let expected: typeof roomAgent | undefined = scenario === "restart Home" ? second.thread : undefined
         if (subject === "Work") {
           if (scenario === "close over Room") {
             await shell.openRoom()
@@ -504,7 +504,7 @@ for (const compact of [true, false]) {
           await shell.openRoom()
           expected = roomAgent
         }
-        if (expected) {
+        if (expected && scenario !== "restart Home") {
           await refresh()
           assert.deepEqual(focus, expected)
           if (scenario.startsWith("close")) {
@@ -540,7 +540,8 @@ for (const compact of [true, false]) {
             await connect()
           }
         }
-        if (scenario.startsWith("restart kernel")) {
+        if (scenario.startsWith("restart")) {
+          if (scenario === "restart Home") await refresh()
           focus = undefined
           await lockSnapshot(false)
         }

@@ -16,12 +16,16 @@ export const talkWhileLockedReadyUse = "Press the power button twice and speak. 
 /** How "Hey phone" works in Settings. */
 export const heyPhoneWhileLockedUse = "Say \"Hey phone\", then what you want. It listens only on this phone and answers only your voice. Pauses during calls."
 
-/** Only the local, unlocked screen owns focus. No focus lets the kernel use its default. */
-export function useTalkWhileLocked(navigator: Navigator, kernel: OutlineKernel | undefined, agent: AgentRef | null | undefined) {
+export function usePhoneFocus(kernel: OutlineKernel | undefined) {
   const phone = kernel && kernelTalksWhileLocked(kernel) ? kernel.id : null
   const lock = useOptionalResource(deviceLockResource, phone, undefined)
   const unlocked = lock?.state === "data" && !lock.data.locked && lock.data.enforced_for_client
   const reported = lock?.state === "data" ? lock.data.talk_to : undefined
+  return { phone, unlocked, reported }
+}
+
+/** Only the local, unlocked screen owns focus. No focus lets the kernel use its default. */
+export function useTalkWhileLocked(navigator: Navigator, { phone, unlocked, reported }: ReturnType<typeof usePhoneFocus>, agent: AgentRef | null | undefined) {
   const pending = useRef(Promise.resolve())
   useEffect(() => {
     if (!phone || !unlocked || agent === undefined) return

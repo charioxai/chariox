@@ -24,7 +24,8 @@ The person's default assistant is the one with the newest `default_since_ms` amo
 assistant the default stamps it on its own machine and clears the flag of the person's other assistants there; nothing is
 written to other machines, so no machine depends on another (AGENTS.md rule 8). When a machine's account changes, each
 person keeps a default of their own: one whose thread they can prompt. The list names every assistant of the machine and
-marks only the caller's default. If no default is visible, the caller's first visible assistant fills in immediately.
+marks only the caller's default. Creating an assistant alone never moves that mark. When the marked assistant is deleted,
+the first remaining visible assistant fills in with time zero so an explicit choice on another machine wins.
 Hiding the default preserves its mark so that showing it again restores that choice.
 
 ## Hosting: one machine, one hidden thread
