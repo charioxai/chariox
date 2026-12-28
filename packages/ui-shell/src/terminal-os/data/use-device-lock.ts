@@ -12,6 +12,7 @@ import {
   startKernelDeviceLock,
   type CallSnapshot,
   type ClientStorage,
+  type DataStore,
   type DeviceLockRefusal,
   type DeviceLockState,
   type KernelId,
@@ -21,7 +22,7 @@ import {
 import { createKernelPhoneClient } from "@chariox/terminal-domain/phone"
 import { loadDeviceLockKernel, saveDeviceLockKernel } from "@chariox/terminal-os-model"
 import { reportUiError } from "../ui-error.js"
-import { useDataStore } from "./data-context.js"
+import { useDataStore, useOptionalDataStore } from "./data-context.js"
 import { useAction, useKeyedAction, useOptimisticMultiResourceAction } from "./use-action.js"
 import { useHolders, useOptionalResource, useResource } from "./use-resource.js"
 import { lockFeedParams } from "./use-lock-enforcement.js"
@@ -463,59 +464,124 @@ export function useLockEmergencyCall(
   }
 }
 
-// Strictly in-memory per navigator session (GC'd with navigator, never persisted or shared across sessions).
-const ownerVoiceRecordedCache = new WeakMap<object, Map<KernelId, boolean>>()
-
-function readCachedOwnerVoice(navigator: object, kernelId: KernelId | null): boolean {
-  if (!kernelId) return false
-  return ownerVoiceRecordedCache.get(navigator)?.get(kernelId) ?? false
+interface OwnerVoiceStoreBucket {
+  epoch: number
+  byNav: WeakMap<object, Map<KernelId, boolean>>
+  readonly listeners: Set<() => void>
 }
 
-function writeCachedOwnerVoice(navigator: object, kernelId: KernelId, recorded: boolean): void {
-  let byKernel = ownerVoiceRecordedCache.get(navigator)
+// Strictly in-memory and scoped to the active DataStore principal/retirement epoch
+// (GC'd with store/navigator, cleared on sign-out or principal switch, never persisted).
+const ownerVoiceStoreBuckets = new WeakMap<DataStore, OwnerVoiceStoreBucket>()
+const standaloneOwnerVoiceCache = new WeakMap<object, Map<KernelId, boolean>>()
+
+function ownerVoiceBucketFor(store: DataStore): OwnerVoiceStoreBucket {
+  let bucket = ownerVoiceStoreBuckets.get(store)
+  if (!bucket) {
+    const next: OwnerVoiceStoreBucket = { epoch: 0, byNav: new WeakMap(), listeners: new Set() }
+    store.onRetired(() => {
+      next.epoch += 1
+      next.byNav = new WeakMap()
+      for (const listener of next.listeners) listener()
+    })
+    ownerVoiceStoreBuckets.set(store, next)
+    bucket = next
+  }
+  return bucket
+}
+
+function mapForOwnerVoice(bucket: OwnerVoiceStoreBucket | null, navigator: object): Map<KernelId, boolean> | undefined {
+  return (bucket ? bucket.byNav : standaloneOwnerVoiceCache).get(navigator)
+}
+
+function readCachedOwnerVoice(bucket: OwnerVoiceStoreBucket | null, navigator: object, kernelId: KernelId | null): boolean {
+  if (!kernelId) return false
+  return mapForOwnerVoice(bucket, navigator)?.get(kernelId) ?? false
+}
+
+function writeCachedOwnerVoice(bucket: OwnerVoiceStoreBucket | null, navigator: object, kernelId: KernelId, recorded: boolean): void {
+  const host = bucket ? bucket.byNav : standaloneOwnerVoiceCache
+  let byKernel = host.get(navigator)
   if (!byKernel) {
     byKernel = new Map()
-    ownerVoiceRecordedCache.set(navigator, byKernel)
+    host.set(navigator, byKernel)
   }
   byKernel.set(kernelId, recorded)
 }
 
 /** Reads whether the kernel has a recorded owner voice print for "Hey phone" while locked. */
 export function useOwnerVoiceRecorded(navigator: Navigator, kernelId: KernelId | null): boolean {
-  const [entry, setEntry] = useState<{ readonly navigator: object; readonly kernelId: KernelId | null; readonly recorded: boolean }>(() => ({
+  const contextStore = useOptionalDataStore()
+  const store = contextStore ?? ((navigator as { readonly data?: DataStore }).data ?? null)
+  const bucket = store ? ownerVoiceBucketFor(store) : null
+  const currentEpoch = bucket?.epoch ?? 0
+  const [, setRevision] = useState(0)
+
+  useEffect(() => {
+    if (!bucket) return
+    const onRetired = () => setRevision(r => r + 1)
+    bucket.listeners.add(onRetired)
+    return () => { bucket.listeners.delete(onRetired) }
+  }, [bucket])
+
+  const [entry, setEntry] = useState<{
+    readonly store: DataStore | null
+    readonly epoch: number
+    readonly navigator: object
+    readonly kernelId: KernelId | null
+    readonly recorded: boolean
+  }>(() => ({
+    store,
+    epoch: currentEpoch,
     navigator,
     kernelId,
-    recorded: readCachedOwnerVoice(navigator, kernelId),
+    recorded: readCachedOwnerVoice(bucket, navigator, kernelId),
   }))
+
   useEffect(() => {
     if (!kernelId) return
+    const startEpoch = bucket?.epoch ?? 0
     let cancelled = false
     void navigator.requestKernel(kernelId, { Voice: { command: { op: "status" } } })
       .then(reply => {
+        if (bucket && bucket.epoch !== startEpoch) return
         const voice = (reply as { Voice?: { result?: { status?: { owner_voice?: { recorded_at_ms?: number | null } } } } })
           ?.Voice?.result?.status?.owner_voice
         const recorded = typeof voice?.recorded_at_ms === "number"
-        writeCachedOwnerVoice(navigator, kernelId, recorded)
+        writeCachedOwnerVoice(bucket, navigator, kernelId, recorded)
         if (!cancelled) {
           setEntry(previous => (
-            previous.navigator === navigator && previous.kernelId === kernelId && previous.recorded === recorded
+            previous.store === store
+            && previous.epoch === startEpoch
+            && previous.navigator === navigator
+            && previous.kernelId === kernelId
+            && previous.recorded === recorded
               ? previous
-              : { navigator, kernelId, recorded }
+              : { store, epoch: startEpoch, navigator, kernelId, recorded }
           ))
         }
       })
       .catch(() => {
-        if (!cancelled && !ownerVoiceRecordedCache.get(navigator)?.has(kernelId)) {
+        if (bucket && bucket.epoch !== startEpoch) return
+        if (!cancelled && !mapForOwnerVoice(bucket, navigator)?.has(kernelId)) {
           setEntry(previous => (
-            previous.navigator === navigator && previous.kernelId === kernelId && !previous.recorded
+            previous.store === store
+            && previous.epoch === startEpoch
+            && previous.navigator === navigator
+            && previous.kernelId === kernelId
+            && !previous.recorded
               ? previous
-              : { navigator, kernelId, recorded: false }
+              : { store, epoch: startEpoch, navigator, kernelId, recorded: false }
           ))
         }
       })
     return () => { cancelled = true }
-  }, [navigator, kernelId])
-  return entry.navigator === navigator && entry.kernelId === kernelId
+  }, [store, bucket, currentEpoch, navigator, kernelId])
+
+  return entry.store === store
+    && entry.epoch === currentEpoch
+    && entry.navigator === navigator
+    && entry.kernelId === kernelId
     ? entry.recorded
-    : readCachedOwnerVoice(navigator, kernelId)
+    : readCachedOwnerVoice(bucket, navigator, kernelId)
 }

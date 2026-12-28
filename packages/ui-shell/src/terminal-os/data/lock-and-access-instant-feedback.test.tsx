@@ -160,6 +160,62 @@ test("row 1600: useOwnerVoiceRecorded renders cached voice-print state on Frame 
   assert.equal(recorded, false, "separate navigator must not inherit cached owner voice print")
 })
 
+test("row 1600: useOwnerVoiceRecorded clears cache on DataStore.purge / settlePrincipal and drops late Account A replies on same navigator", async t => {
+  const store = createDataStore({ principal: "user-a", persistence: null })
+  let resolveLateAccountA!: (reply: unknown) => void
+  let callIndex = 0
+  const sharedNavigator = {
+    data: store,
+    requestKernel() {
+      callIndex += 1
+      if (callIndex === 1) {
+        return Promise.resolve({
+          Voice: { result: { status: { owner_voice: { recorded_at_ms: 1700000000000 } } } },
+        })
+      }
+      if (callIndex === 2) {
+        return new Promise(resolve => { resolveLateAccountA = resolve })
+      }
+      return new Promise(() => {})
+    },
+  } as unknown as Navigator
+
+  let recorded = false
+  function Probe() {
+    recorded = useOwnerVoiceRecorded(sharedNavigator, k1)
+    return <div data-recorded={String(recorded)} />
+  }
+
+  const el = document.createElement("div")
+  document.body.append(el)
+  const root = createRoot(el)
+  t.after(async () => { await act(async () => root.unmount()); el.remove() })
+
+  // 1. Account A warms the cache and starts a second in-flight Voice.status request.
+  await act(async () => root.render(<DataProvider store={store}><Probe /></DataProvider>))
+  await flush()
+  assert.equal(recorded, true)
+
+  await act(async () => root.render(<div />))
+  await act(async () => root.render(<DataProvider store={store}><Probe /></DataProvider>))
+  assert.equal(recorded, true, "same account reopen sees warm voice-print cache")
+
+  // 2. Sign out / switch to Account B on the SAME navigator & DataStore while Account A's 2nd reply is in flight.
+  await act(async () => root.render(<div />))
+  store.purge()
+  store.settlePrincipal("user-b")
+
+  // 3. Late Account A reply arrives after retirement: must NOT poison Account B's cache.
+  resolveLateAccountA({
+    Voice: { result: { status: { owner_voice: { recorded_at_ms: 1700000000000 } } } },
+  })
+  await flush()
+
+  // 4. Account B opens Lock screen while stalled: must start false (never Account A's voice-print state).
+  await act(async () => root.render(<DataProvider store={store}><Probe /></DataProvider>))
+  assert.equal(recorded, false, "Account B must not inherit Account A's cached or late owner voice print")
+})
+
 test("row 1600: useAgentAccess revokes grants optimistically on Frame 1, fences stale polls, and rolls back on refusal", async t => {
   const store = createDataStore({ principal: "user-1", persistence: null })
   const grant1: ExternalAgentAccessGrantRecord = {
