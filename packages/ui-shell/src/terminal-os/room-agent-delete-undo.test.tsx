@@ -10,7 +10,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { prototypeStyles } from "./prototype-styles.js"
 import { ShellToasts } from "./shell-toasts.js"
-import { id, memoryStorage, mount } from "./shell-test-support.js"
+import { codexConfigured, id, memoryStorage, mount } from "./shell-test-support.js"
 
 const connected = { state: "ready", protocol: 1041 } as const
 
@@ -85,10 +85,13 @@ test("Row 1671: deleting a focused agent renders one shell Undo toast, leaves .r
   assert.ok(shell.doc.querySelector("[data-room-agent='agent-2']"), "Undo restores agent-2 in the Room panel")
 })
 
-test("Row 1671: deleting a second agent keeps one Undo toast and clearing the last agent updates the Prompt bar", async t => {
+test("Row 1671: deleting the last two agents keeps one Undo toast and sends the next prompt to the first assistant", async t => {
   const shell = await mount(t, {
     storage: memoryStorage({ freshPanel: true }),
-    beforeStart: ({ kernel }) => { kernel.moreAgents = ["agent-2"] },
+    beforeStart: parts => {
+      codexConfigured(parts)
+      parts.kernel.moreAgents = ["agent-2"]
+    },
   })
   await act(async () => { shell.kernel.setStatus(connected) })
   await shell.openRoom()
@@ -103,7 +106,18 @@ test("Row 1671: deleting a second agent keeps one Undo toast and clearing the la
   const allUndoToasts = shell.doc.querySelectorAll("[data-undo-delete]")
   assert.equal(allUndoToasts.length, 1, "only one agent-delete Undo toast is shown even after back-to-back deletes")
   assert.equal(allUndoToasts[0]!.getAttribute("data-undo-delete"), "agent-1", "the newest pending delete owns the Undo slot")
-  assert.equal(promptInput().placeholder, "This Room has no agent yet. Add one to start.", "deleting the last agent clears the agent placeholder immediately")
+  assert.equal(promptInput().placeholder, "Ask an assistant…")
+  assert.equal(shell.kernel.assistants.length, 0)
+  shell.kernel.startedPromptId = "after-delete"
+  await act(async () => {
+    promptInput().value = "Hello"
+    promptInput().dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await shell.click("[data-action=send-prompt]")
+  const defaults = shell.kernel.assistants.filter(row => row.is_default)
+  assert.equal(defaults.length, 1)
+  const sends = shell.kernel.requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string }] : [])
+  assert.deepEqual(sends.map(req => ({ session_id: req.session_id, agent_id: req.target_agent_id })), [defaults[0]!.thread])
 })
 
 test("Row 1671: floating agent Undo ds-toast coexists with a download notice without overlapping grid-area: notice", async t => {
