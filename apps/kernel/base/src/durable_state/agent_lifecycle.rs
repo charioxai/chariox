@@ -268,6 +268,7 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     backfill_inbox_indexes(db)?;
     leased_processes::initialize(db)?;
     worker_stops::initialize(db)?;
+    settled_waits::repair_quarantined_expired_waits(db)?;
     workflow_tasks::initialize(db)
 }
 
