@@ -229,18 +229,21 @@ pub async fn config_with_kept_grant(config: &DaemonConfig) -> Result<DaemonConfi
         return Ok(config.clone());
     };
     let targets = visible_targets(profile).await?;
-    // The query asks for the grants of so many kernels itself, in parts.
+    let missing_grant = || DaemonError::LocalTransport {
+        operation: "cloud relay request",
+        message: "Cloud does not answer now".into(),
+    };
+    // Above the 64-target grant bound, returning the Cloud-enabled config would fall through to
+    // inventory_batches::query and ask silent Cloud for new per-batch grants that cannot name an
+    // offline target. Refuse with the same missing-grant error instead.
     if targets.as_ref().is_some_and(|targets| targets.len() > 64) {
-        return Ok(config.clone());
+        return Err(missing_grant());
     }
     let mut grants = shared.grants.lock().await;
     grants
         .kept(&config.daemon_id, targets, &shared.common)
         .map(|token| super::with_metadata_token(config, token))
-        .map_err(|_| DaemonError::LocalTransport {
-            operation: "cloud relay request",
-            message: "Cloud does not answer now".into(),
-        })
+        .map_err(|_| missing_grant())
 }
 
 /// For a look for a kernel that began at `since` and has one attempt left: how long until that
