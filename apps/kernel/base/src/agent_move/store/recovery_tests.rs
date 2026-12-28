@@ -165,3 +165,80 @@ fn row2907_cleanup_does_not_follow_a_link_in_place_of_the_artifact_directory() {
     assert!(reopened.source("done").unwrap().released);
     assert_eq!(fs::read(file).unwrap(), b"unrelated");
 }
+
+fn room(app: &mut DaemonApp, workspace: &str) -> crate::agent::AgentInstance {
+    crate::app::KernelSessionService::new(app)
+        .create_session(crate::session::CreateSessionRequest::new(
+            workspace, workspace,
+        ))
+        .unwrap()
+        .1
+}
+
+#[test]
+fn row2907_a_matching_local_source_identifies_a_torn_home_without_stopping_another_room() {
+    let config = DaemonConfig::for_tests();
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let moving = room(&mut app, "moving");
+    let other = room(&mut app, "other");
+    let store = &app.agent_moves;
+    let mut local = source("move", false);
+    local.identity.home_kernel_id = local.identity.source_kernel_id.clone();
+    local.identity.home_session_id = moving.session_id().into();
+    local.identity.home_agent_id = moving.id().into();
+    local.session_id = moving.session_id().into();
+    local.agent_id = moving.id().into();
+    store.save_source(local.clone()).unwrap();
+    let damaged = store.record_path("move", "home");
+    fs::write(&damaged, b"{").unwrap();
+    let reopened = AgentMoveStore::open(store.root.clone());
+    assert!(reopened.dispatch_fenced(moving.session_id(), moving.id()));
+    assert!(reopened
+        .with_admission(moving.session_id(), Some(moving.id()), Some("move"), || Ok(
+            ()
+        ))
+        .is_err());
+    assert!(reopened.save_source(local).is_err());
+    assert!(!reopened.dispatch_fenced(other.session_id(), other.id()));
+    reopened
+        .with_admission(other.session_id(), Some(other.id()), None, || Ok(()))
+        .unwrap();
+    reopened.save_source(source("elsewhere", false)).unwrap();
+    assert!(reopened.dispatch_fenced("room", "agent"));
+    assert_eq!(fs::read(damaged).unwrap(), b"{");
+}
+
+#[test]
+fn row2907_an_unidentified_record_cannot_stop_a_new_room_or_clear_an_existing_agent() {
+    let config = DaemonConfig::for_tests();
+    let root = config.private_runtime_state_root().join("agent-moves");
+    let store = AgentMoveStore::open(root);
+    let path = store.record_path("unknown", "home");
+    fs::write(&path, b"{").unwrap();
+    let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+    let agent = room(&mut app, "unrelated");
+    assert!(!app
+        .agent_moves
+        .dispatch_fenced(agent.session_id(), agent.id()));
+    app.agent_moves
+        .with_admission(agent.session_id(), Some(agent.id()), None, || Ok(()))
+        .unwrap();
+    assert!(app.agent_moves.dispatch_fenced("before", "unknown"));
+    assert!(app
+        .agent_moves
+        .save_source(source("unknown", false))
+        .is_err());
+    assert_eq!(fs::read(path).unwrap(), b"{");
+}
+
+#[test]
+fn row2907_an_unrelated_source_cannot_identify_a_different_damaged_move() {
+    let config = DaemonConfig::for_tests();
+    let root = config.private_runtime_state_root().join("agent-moves");
+    let store = AgentMoveStore::open(root.clone());
+    store.save_source(source("a", false)).unwrap();
+    fs::write(store.record_path("b", "home"), b"{").unwrap();
+    let reopened = AgentMoveStore::open(root);
+    assert!(reopened.dispatch_fenced("other", "other"));
+    assert!(reopened.save_source(source("c", false)).is_err());
+}
