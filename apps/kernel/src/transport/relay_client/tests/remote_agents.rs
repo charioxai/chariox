@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 #![allow(unused_imports)]
 use super::support::*;
 #[allow(unused_imports)]
@@ -97,6 +99,59 @@ async fn public_remote_completion_preserves_worker_termination_async(already_set
         .expect("worker registration should send");
     wait_for_daemon_registration(registry, &worker_config.daemon_id).await;
 
+    let mut home_config = DaemonConfig::for_tests();
+    home_config.daemon_id = "termination-home".to_string();
+    home_config.host_machine_id = "termination-home-machine".to_string();
+    home_config.relay_url = Some(relay_url);
+    home_config.relay_token = Some("termination-test-token".to_string());
+    home_config.relay_request_timeout_ms = 2_000;
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(home_config).expect("home daemon should bootstrap"),
+    ));
+    let (session_id, agent_id, attachment_id) = {
+        let mut app = app.lock().await;
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                "workspace-remote-termination",
+                "worktree-remote-termination",
+            ))
+            .expect("home session should be created");
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "remote-termination-client",
+                ClientCapabilityLevel::InteractiveStructured,
+            ))
+            .expect("home attachment should be created");
+        app.agents()
+            .bind_remote_execution(
+                agent.id(),
+                crate::agent::RemoteAgentBinding {
+                    worker_kernel_id: worker_config.daemon_id.clone(),
+                    worker_machine_id: worker_config.host_machine_id.clone(),
+                    execution_lease_id: "termination-lease".to_string(),
+                    leased_agent_id: "termination-leased-agent".to_string(),
+                    active_worker_provider_run_id: Some("worker-provider-run".to_string()),
+                    relay_url: None,
+                    relay_token: None,
+                    relay_peer_protocol_version: Some(
+                        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                    ),
+                    worker_worktree_id: None,
+                },
+            )
+            .expect("home agent should bind to worker");
+        (
+            session.id().to_string(),
+            agent.id().to_string(),
+            attachment.id().to_string(),
+        )
+    };
+
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
+
+    // Row 2180: start the worker's 2-second wait only after the home kernel and router are up.
     let (active_prompt_tx, active_prompt_rx) =
         oneshot::channel::<crate::session::PromptQueueItem>();
     let worker_response = tokio::spawn(async move {
@@ -319,58 +374,6 @@ async fn public_remote_completion_preserves_worker_termination_async(already_set
         let _ = worker_socket.close(None).await;
     });
     tokio::task::yield_now().await;
-
-    let mut home_config = DaemonConfig::for_tests();
-    home_config.daemon_id = "termination-home".to_string();
-    home_config.host_machine_id = "termination-home-machine".to_string();
-    home_config.relay_url = Some(relay_url);
-    home_config.relay_token = Some("termination-test-token".to_string());
-    home_config.relay_request_timeout_ms = 2_000;
-    let app = Arc::new(Mutex::new(
-        DaemonApp::bootstrap(home_config).expect("home daemon should bootstrap"),
-    ));
-    let (session_id, agent_id, attachment_id) = {
-        let mut app = app.lock().await;
-        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-            .create_session(CreateSessionRequest::new(
-                "workspace-remote-termination",
-                "worktree-remote-termination",
-            ))
-            .expect("home session should be created");
-        let attachment = crate::app::KernelSessionService::new(&mut app)
-            .attach(AttachRequest::new(
-                session.id(),
-                "remote-termination-client",
-                ClientCapabilityLevel::InteractiveStructured,
-            ))
-            .expect("home attachment should be created");
-        app.agents()
-            .bind_remote_execution(
-                agent.id(),
-                crate::agent::RemoteAgentBinding {
-                    worker_kernel_id: worker_config.daemon_id.clone(),
-                    worker_machine_id: worker_config.host_machine_id.clone(),
-                    execution_lease_id: "termination-lease".to_string(),
-                    leased_agent_id: "termination-leased-agent".to_string(),
-                    active_worker_provider_run_id: Some("worker-provider-run".to_string()),
-                    relay_url: None,
-                    relay_token: None,
-                    relay_peer_protocol_version: Some(
-                        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
-                    ),
-                    worker_worktree_id: None,
-                },
-            )
-            .expect("home agent should bind to worker");
-        (
-            session.id().to_string(),
-            agent.id().to_string(),
-            attachment.id().to_string(),
-        )
-    };
-
-    let router =
-        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
     let prompt_request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
         session_id: session_id.clone(),
         attachment_id: attachment_id.clone(),
@@ -3299,6 +3302,9 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
     let promoted = completion
         .started_next
         .expect("queued prompt must be promoted");
+    // Completion promotes the prompt before its background dispatch has a worker receipt.
+    wait_for_home_remote_prompt_receipt(&app_home, &session_id, &remote_agent_id, promoted.id())
+        .await;
     let state = router
         .runtime_state()
         .session_snapshot(&session_id)

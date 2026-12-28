@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{message_lock, person_inbox, DurableKernelStateStore, DurableWriteOperation};
 use crate::error::DaemonError;
-use crate::local::{CallHandler, CallSnapshot, CallTextLock, CallTranscriptLine};
+use crate::local::{CallEndCause, CallHandler, CallSnapshot, CallTextLock, CallTranscriptLine};
 use crate::secret::private_text::{SealedText, TextKey};
 
 /// Asks the Vault for the closed half with this name.
@@ -347,13 +347,16 @@ pub fn lock_stored(tx: &Transaction<'_>, public_key: &str) -> rusqlite::Result<u
             person_inbox::adopt_old_summary(tx, &call_id, ended_at_ms, summary.trim())?;
         }
         let sealed = seal_call(public_key, &mut call, &mut lines).map_err(failed)?;
+        let end_cause = call.end_cause.take().map(CallEndCause::code);
         tx.execute(
-            "UPDATE durable_calls SET snapshot_json = ?2, transcript_json = '[]', sealed_json = ?3
+            "UPDATE durable_calls SET snapshot_json = ?2, transcript_json = '[]', sealed_json = ?3,
+                 end_cause = COALESCE(end_cause, ?4)
              WHERE call_id = ?1",
             params![
                 call_id,
                 encode(&call).map_err(failed)?,
-                encode(&sealed).map_err(failed)?
+                encode(&sealed).map_err(failed)?,
+                end_cause
             ],
         )?;
         locked += 1;
@@ -459,6 +462,7 @@ mod tests {
             .unwrap(),
             agent_unavailable: None,
             text_locked: None,
+            end_cause: None,
         }
     }
 

@@ -88,24 +88,7 @@ jobs:
         run: pnpm build
 
       - name: Test
-        run: |
-          rc=0
-          failed=""
-          run_group() {
-            name="$1"; shift
-            if ! "$@"; then
-              rc=1
-              failed="${failed}${failed:+, }${name}"
-            fi
-          }
-          run_group "root-scripts" node --test scripts/*.test.mjs scripts/checks/*.test.mjs scripts/drills/live-drill-record.test.mjs
-          run_group "review-regressions" pnpm run test:review-regressions
-          run_group "slice-provisioner" pnpm run test:slice-provisioner
-          run_group "workspace-packages" pnpm -r --no-bail --workspace-concurrency=1 run test
-          if [ "$rc" -ne 0 ]; then
-            echo "Node test failures: $failed" >&2
-          fi
-          exit "$rc"
+        run: node scripts/run-node-tests.mjs --no-bail
 
       - name: Test the boot release packager and installer as root
         # The installer accepts only root-owned files, so these tests are skipped for another user.
@@ -348,10 +331,44 @@ jobs:
           test "$(opencode --version)" = "opencode v2.6.7"
 
       - name: Download kernel library test binaries
+        # Row 2551: actions/download-artifact@v4 can stop halfway and still exit 0;
+        # GitHub artifact storage throttling to self-hosted runners runs ~0.74 MiB/s (~19m for 847 MB),
+        # so cap each attempt at 30 min, verify manifest.json and every binary it names,
+        # clear and retry once, then fail closed in the verify step before tests run.
         uses: actions/download-artifact@v4
+        timeout-minutes: 30
+        continue-on-error: true
         with:
           name: kernel-lib-bins
           path: ${{ runner.temp }}/kernel-lib-bins
+
+      - name: Verify kernel library test binaries (attempt 1)
+        id: verify-kernel-lib-bins-1
+        run: |
+          if python3 scripts/ci/run-rust-tests.py verify-prebuilt-bins \
+            --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins" \
+            --expected-commit "$GITHUB_SHA"; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::kernel-lib-bins download attempt 1 failed or was incomplete; clearing $RUNNER_TEMP/kernel-lib-bins and retrying." >&2
+            rm -rf "$RUNNER_TEMP/kernel-lib-bins"
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Retry download of kernel library test binaries
+        if: steps.verify-kernel-lib-bins-1.outputs.complete != 'true'
+        uses: actions/download-artifact@v4
+        timeout-minutes: 30
+        continue-on-error: true
+        with:
+          name: kernel-lib-bins
+          path: ${{ runner.temp }}/kernel-lib-bins
+
+      - name: Verify kernel library test binaries
+        run: >-
+          python3 scripts/ci/run-rust-tests.py verify-prebuilt-bins
+          --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
+          --expected-commit "$GITHUB_SHA"
 
       - name: Test kernel library target
         # The kernel contains provider processes in a cgroup of its own.
@@ -594,6 +611,22 @@ jobs:
           --workspace-command cargo test --workspace --exclude chariox-kernel --exclude chariox-kernel-state --locked --no-fail-fast
         env:
           RUST_MIN_STACK: 16777216
+
+      - name: Set up pnpm for Setup enrollment drill
+        if: matrix.suite == 'workspace' && matrix.part == 'tests'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - name: Setup enrollment drill
+        if: matrix.suite == 'workspace' && matrix.part == 'tests'
+        # Row 2200: exercise real Setup device/ticket enrollment and relay registration
+        # against the chariox-kernel binary built by the kernel integration tests above.
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts --filter @chariox/kernel-client
+          kernel_bin="$(realpath -e "${CARGO_TARGET_DIR:-target}/debug/chariox-kernel")"
+          test -x "$kernel_bin"
+          CHARIOX_BYOM_DRILL_KERNEL="$kernel_bin" scripts/ci/delegated.sh node --test apps/setup/enrollment-drill.test.mjs
 
       - name: Native display worker
         if: ${{ !cancelled() && matrix.suite == 'display' }}

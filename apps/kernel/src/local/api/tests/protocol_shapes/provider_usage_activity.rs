@@ -837,6 +837,7 @@ fn local_daemon_protocol_provider_run_usage_shape_is_versioned() {
             custom_reply: Some("Blue".to_string()),
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         },
     ))
     .expect("custom interaction response should serialize");

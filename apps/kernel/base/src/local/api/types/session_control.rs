@@ -179,6 +179,7 @@ pub struct SessionInviteRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GetSessionStateRequest {
     pub session_id: String,
 }
@@ -337,6 +338,7 @@ pub struct EndSessionRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteSessionRequest {
     pub session_ref: String,
     pub workspace_id: Option<String>,

@@ -162,6 +162,27 @@ const ownerViewIndicator = openedSurface("owner-view-indicator.load", () => impo
 type IncomingCallSurfaceProps = ComponentProps<typeof import("./programs/phone/incoming-call-surface.js")["IncomingCallSurface"]>
 const incomingCallSurface = openedSurface("incoming-call-surface.load", () => import("./programs/phone/incoming-call-surface.js"), (module, props: IncomingCallSurfaceProps) => <module.IncomingCallSurface {...props} />, () => <ChunkLoadFailed message="The call screen did not load." />, undefined, withWindowDecoders)
 export const IncomingCallSurface = incomingCallSurface.Surface
+export const loadIncomingCallSurface = incomingCallSurface.load
+
+type DeviceLockScreenProps = ComponentProps<typeof import("./lock-screen.js")["default"]>
+const deviceLockScreen = openedSurface("lock-screen.load", () => import("./lock-screen.js"), (module, props: DeviceLockScreenProps) => <module.default {...props} />, () => <div className="device-lock-wait"><ChunkLoadFailed message="The lock screen did not load." /></div>, () => <div className="device-lock-wait" aria-hidden="true" />)
+export const DeviceLockScreen = deviceLockScreen.Surface
+export const loadDeviceLockScreen = deviceLockScreen.load
+
+type DeviceTalkNoticeProps = ComponentProps<typeof import("./device-talk-notice.js")["DeviceTalkNotice"]>
+const deviceTalkNotice = openedSurface("device-talk-notice.load", () => import("./device-talk-notice.js"), (module, props: DeviceTalkNoticeProps) => <module.DeviceTalkNotice {...props} />, () => null)
+export const DeviceTalkNotice = deviceTalkNotice.Surface
+export const loadDeviceTalkNotice = deviceTalkNotice.load
+
+type PromptSoundProps = ComponentProps<typeof import("./prompt-sound.js")["default"]>
+const promptSound = openedSurface("prompt-sound.load", () => import("./prompt-sound.js"), (module, props: PromptSoundProps) => <module.default {...props} />, () => null)
+export const PromptSound = promptSound.Surface
+export const loadPromptSound = promptSound.load
+
+type PromptVoiceConversationProps = ComponentProps<typeof import("./prompt-voice-conversation.js")["default"]>
+const promptVoiceConversation = openedSurface("prompt-voice-conversation.load", () => import("./prompt-voice-conversation.js"), (module, props: PromptVoiceConversationProps) => <module.default {...props} />, () => null)
+export const PromptVoiceConversation = promptVoiceConversation.Surface
+export const loadPromptVoiceConversation = promptVoiceConversation.load
 
 type PhoneSimUnlockPromptProps = ComponentProps<typeof import("./sim-unlock-sheet.js")["default"]>
 export const PhoneSimUnlockPrompt = openedSurface("sim-unlock-sheet.load", () => import("./sim-unlock-sheet.js"), (module, props: PhoneSimUnlockPromptProps) => <module.default {...props} />, props => failedOverlay("SIM unlock", props.onClose)).Surface
@@ -182,7 +203,9 @@ export const LazyOwnerViewIndicator = ownerViewIndicator.Surface
 export const loadOwnerViewIndicator = ownerViewIndicator.load
 
 const roomSurfaceLoaders: readonly (() => Promise<unknown>)[] = [roomWindow.load, roomWork.load, interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadMarkdownLibrary]
-const prefetchLoaders: readonly (() => Promise<unknown>)[] = [interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadNotificationCenter, loadNotificationBanners, agentTriggerMenu.load, roomContentsFlyout.load, modelChooser.load, variantChooser.load, kernelChooser.load, optionChooser.load, ownerViewIndicator.load, deskOverview.load, paneFind.load, dictationMenu.load, tabArrangement.load, roomWindows.load, roomWindow.load, workflowWindows.load, shortcutHelp.load, loadCarriedPane, appsLauncher.load, roomWork.load, roomExtensions.load, filesRoomView.load, loadFilesBrowser, loadNewRoomDialog, roomAgentMenu.load, promptNotificationSourceMenu.load, loadPhoneModelSheet, skillPickerMenu.load, settingRefusalNotice.load, promptOptionsMenu.load, incomingCallSurface.load, loadMarkdownLibrary]
+// Loaded in the very first background wave after first paint so call screen + hang-up, lock screen, Talk, and press-to-talk notices are ready before they are needed.
+const priorityPrefetchLoaders: readonly (() => Promise<unknown>)[] = [incomingCallSurface.load, deviceLockScreen.load, promptVoiceConversation.load, promptSound.load, deviceTalkNotice.load]
+const prefetchLoaders: readonly (() => Promise<unknown>)[] = [interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadNotificationCenter, loadNotificationBanners, agentTriggerMenu.load, roomContentsFlyout.load, modelChooser.load, variantChooser.load, kernelChooser.load, optionChooser.load, ownerViewIndicator.load, deskOverview.load, paneFind.load, dictationMenu.load, tabArrangement.load, roomWindows.load, roomWindow.load, workflowWindows.load, shortcutHelp.load, loadCarriedPane, appsLauncher.load, roomWork.load, roomExtensions.load, filesRoomView.load, loadFilesBrowser, loadNewRoomDialog, roomAgentMenu.load, promptNotificationSourceMenu.load, loadPhoneModelSheet, skillPickerMenu.load, settingRefusalNotice.load, promptOptionsMenu.load, loadMarkdownLibrary]
 let roomSurfacesPrefetched = false
 
 /** Starts the Room stripe and markdown chunks immediately when a Room opens or warms, so stripes never pop in behind history waiting for browser idle. */
@@ -192,14 +215,14 @@ export function prefetchRoomSurfaces(): void {
   for (const load of roomSurfaceLoaders) void load().catch(() => null)
 }
 
-/** Starts every lazy chunk's import once the first paint is done, in small waves so mobile ARM64 does not contend with hot first-tap surfaces (a failed prefetch is retried by the surface's own import). */
+/** Starts priority voice/call/lock chunks first, then every remaining lazy chunk once the first paint is done, in small waves so mobile ARM64 does not contend with hot first-tap surfaces (a failed prefetch is retried by the surface's own import). */
 export function prefetchLazySurfaces(schedule: (run: () => Promise<unknown>) => void = run => {
-  const idle = (globalThis as { requestIdleCallback?: (callback: () => unknown) => unknown }).requestIdleCallback
-  if (idle) idle.call(globalThis, () => void run())
+  const idle = (globalThis as { requestIdleCallback?: (callback: () => unknown, options?: { readonly timeout?: number }) => unknown }).requestIdleCallback
+  if (idle) idle.call(globalThis, () => void run(), { timeout: 250 })
   else setTimeout(() => void run(), 0)
 }): void {
   schedule(async () => {
-    const out: unknown[] = []
+    const out: unknown[] = [...await Promise.all(priorityPrefetchLoaders.map(f => f().catch(() => null)))]
     for (let i = 0; i < prefetchLoaders.length; i += 8) out.push(...await Promise.all(prefetchLoaders.slice(i, i + 8).map(f => f().catch(() => null))))
     return out
   })

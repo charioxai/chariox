@@ -19,10 +19,10 @@ use super::duplex::{
     duplex_error, format_supervisor_guidance, map_connect_error, run_writer_loop,
     validate_realtime_url, BoxFuture, DuplexEvent, DuplexFrontTransport, DuplexFrontUplink,
     DuplexGuidance, DuplexToolCall, DuplexUplink, ReplyUsage, WriterCommand,
-    DUPLEX_AGENT_TOOL_NAME,
+    DUPLEX_AGENT_TOOL_NAME, DUPLEX_TCP_USER_TIMEOUT,
 };
 use crate::error::DaemonError;
-use crate::outbound_dial::{connect_websocket, WebSocket};
+use crate::outbound_dial::{connect_duplex_websocket, WebSocket};
 
 pub const GEMINI_LIVE_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const GEMINI_LIVE_DEFAULT_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
@@ -42,9 +42,43 @@ const WRITER_CHANNEL_CAPACITY: usize = 256;
 pub struct GeminiLiveCodec;
 
 impl GeminiLiveCodec {
+    /// Default Calls tool description for Gemini Live; Talk overrides this via `tool_description`.
+    pub const DEFAULT_GEMINI_AGENT_TOOL_DESCRIPTION: &str =
+        "Ask the supervising Chariox agent to inspect files, run commands, check context, or make a decision.";
+
     /// Builds the initial `setup` frame configuring audio output, voice,
     /// system instructions, transcriptions, and the `ask_chariox_agent` tool.
     pub fn setup_frame(model: &str, voice: &str, instructions: &str) -> String {
+        Self::setup_frame_with_options(model, voice, instructions, true, None)
+    }
+
+    pub fn setup_frame_with_options(
+        model: &str,
+        voice: &str,
+        instructions: &str,
+        interrupt_response: bool,
+        tool_description: Option<&str>,
+    ) -> String {
+        let description = tool_description
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(Self::DEFAULT_GEMINI_AGENT_TOOL_DESCRIPTION);
+        let realtime_input_config = if interrupt_response {
+            json!({
+                "automaticActivityDetection": {
+                    "endOfSpeechSensitivity": GEMINI_LIVE_VAD_END_SENSITIVITY,
+                    "silenceDurationMs": GEMINI_LIVE_VAD_SILENCE_MS,
+                }
+            })
+        } else {
+            json!({
+                "activityHandling": "NO_INTERRUPTION",
+                "automaticActivityDetection": {
+                    "endOfSpeechSensitivity": GEMINI_LIVE_VAD_END_SENSITIVITY,
+                    "silenceDurationMs": GEMINI_LIVE_VAD_SILENCE_MS,
+                }
+            })
+        };
         json!({
             "setup": {
                 "model": model,
@@ -61,12 +95,7 @@ impl GeminiLiveCodec {
                         }
                     }
                 },
-                "realtimeInputConfig": {
-                    "automaticActivityDetection": {
-                        "endOfSpeechSensitivity": GEMINI_LIVE_VAD_END_SENSITIVITY,
-                        "silenceDurationMs": GEMINI_LIVE_VAD_SILENCE_MS,
-                    }
-                },
+                "realtimeInputConfig": realtime_input_config,
                 "systemInstruction": {
                     "parts": [{ "text": instructions }]
                 },
@@ -75,7 +104,7 @@ impl GeminiLiveCodec {
                 "tools": [{
                     "functionDeclarations": [{
                         "name": DUPLEX_AGENT_TOOL_NAME,
-                        "description": "Ask the supervising Chariox agent to inspect files, run commands, check context, or make a decision.",
+                        "description": description,
                         "parameters": {
                             "type": "OBJECT",
                             "properties": {
@@ -446,6 +475,8 @@ impl GeminiLiveTransport {
             api_key,
             voice,
             instructions,
+            true,
+            None,
         )
         .await
     }
@@ -456,6 +487,8 @@ impl GeminiLiveTransport {
         api_key: &str,
         voice: &str,
         instructions: &str,
+        interrupt_response: bool,
+        tool_description: Option<&str>,
     ) -> Result<Self, DaemonError> {
         validate_realtime_url(url)?;
         let key = api_key.trim();
@@ -482,7 +515,7 @@ impl GeminiLiveTransport {
         })?;
         request.headers_mut().insert("x-goog-api-key", auth);
 
-        let (mut ws, _) = connect_websocket(request)
+        let (mut ws, _) = connect_duplex_websocket(request, DUPLEX_TCP_USER_TIMEOUT)
             .await
             .map_err(|error| map_connect_error(&error))?;
         let voice = if voice.trim().is_empty() {
@@ -491,7 +524,14 @@ impl GeminiLiveTransport {
             voice.trim()
         };
         ws.send(Message::Text(
-            GeminiLiveCodec::setup_frame(model, voice, instructions).into(),
+            GeminiLiveCodec::setup_frame_with_options(
+                model,
+                voice,
+                instructions,
+                interrupt_response,
+                tool_description,
+            )
+            .into(),
         ))
         .await
         .map_err(|_| {
@@ -526,7 +566,18 @@ impl DuplexFrontTransport for GeminiLiveTransport {
                     return Ok(Some(event));
                 }
                 match self.read.next().await {
-                    None => return Ok(None),
+                    None => {
+                        crate::logging::warn_with_fields(
+                            "voice.duplex",
+                            "live voice connection closed by peer",
+                            serde_json::json!({
+                                "provider": "gemini",
+                                "close_code": null,
+                                "close_reason": "stream_eof",
+                            }),
+                        );
+                        return Ok(None);
+                    }
                     Some(Ok(Message::Text(text))) => {
                         let parsed = GeminiLiveCodec::parse_server_frame(text.as_str());
                         self.pending_events.extend(self.turn.track(parsed));
@@ -542,12 +593,23 @@ impl DuplexFrontTransport for GeminiLiveTransport {
                     }
                     Some(Ok(Message::Pong(_) | Message::Frame(_))) => continue,
                     Some(Ok(Message::Close(frame))) => {
+                        super::duplex::log_peer_close("gemini", frame.as_ref());
                         let reason = frame
-                            .map(|close| close.reason.trim().to_owned())
+                            .map(|close| {
+                                super::duplex::sanitize_close_reason(close.reason.as_ref())
+                            })
                             .filter(|reason| !reason.is_empty());
                         return Ok(Some(DuplexEvent::SessionClosed { reason }));
                     }
-                    Some(Err(_)) => {
+                    Some(Err(error)) => {
+                        crate::logging::warn_with_fields(
+                            "voice.duplex",
+                            "live voice connection read failed",
+                            serde_json::json!({
+                                "provider": "gemini",
+                                "error_kind": super::duplex::ws_error_class(&error),
+                            }),
+                        );
                         return Err(duplex_error(
                             "voice_network",
                             "The Gemini Live speech connection was interrupted.",

@@ -38,7 +38,7 @@ thread_local! {
 pub fn client_message(volume: Option<&str>) -> String {
     let target = volume.unwrap_or("the machine's storage volume");
     format!(
-        "Kernel storage is full: free space on {target} (the machine's disk is full), then try again. The kernel resumes saving changes automatically once space is available."
+        "Kernel storage is full: free space on {target} (the machine's disk is full), then try again. New messages are not saved until you free space. The kernel resumes saving changes automatically once space is available."
     )
 }
 
@@ -171,9 +171,8 @@ impl DurableWriterCondition {
         match self {
             Self::Writable => "Kernel storage has space again. The kernel is saving changes again.",
             Self::StorageFull => {
-                "Kernel storage is full. The kernel cannot save changes (App state, App installs \
-                 and updates, logs) until disk space is freed on its volume; it then resumes on \
-                 its own."
+                "Kernel storage is full. New messages are not saved until you free space. \
+                 App changes, updates and logs also need space. Saving resumes automatically."
             }
             Self::Stopped => {
                 "This machine can no longer save. Its notice in the Notification center says what \

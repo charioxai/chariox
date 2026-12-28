@@ -15,6 +15,8 @@ pub struct DaemonConfigProjectionStore {
     observers: Arc<StdMutex<Vec<ConfigObserver>>>,
     change_sequence: Arc<AtomicU64>,
     notify: Arc<Notify>,
+    cloud_machine_notices_generation: Arc<AtomicU64>,
+    cloud_machine_notices_wake: Arc<Notify>,
 }
 
 struct PendingRenewal {
@@ -64,6 +66,34 @@ impl DaemonConfigProjectionStore {
             observers: Arc::new(StdMutex::new(Vec::new())),
             change_sequence: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(Notify::new()),
+            cloud_machine_notices_generation: Arc::new(AtomicU64::new(0)),
+            cloud_machine_notices_wake: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn cloud_machine_notices_generation(&self) -> u64 {
+        self.cloud_machine_notices_generation
+            .load(Ordering::Acquire)
+    }
+
+    /// The kernel's Cloud enrollment or machine state changed: wake this kernel's machine-notice
+    /// watcher without disturbing any other kernel instance in the same process.
+    pub fn wake_cloud_machine_notices(&self) {
+        self.cloud_machine_notices_generation
+            .fetch_add(1, Ordering::AcqRel);
+        self.cloud_machine_notices_wake.notify_waiters();
+    }
+
+    pub async fn wait_for_cloud_machine_notices_wake(&self, seen_generation: u64) {
+        loop {
+            let mut notified = std::pin::pin!(self.cloud_machine_notices_wake.notified());
+            // Register before re-checking the counter so a wake between the check and await
+            // cannot be missed.
+            notified.as_mut().enable();
+            if self.cloud_machine_notices_generation() != seen_generation {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -298,7 +328,7 @@ impl DaemonConfigProjectionStore {
             changed
         };
         if enrollment_changed {
-            crate::boundary_helpers::enrollment_changed();
+            self.wake_cloud_machine_notices();
         }
         self.notify_observers(&config);
     }

@@ -678,9 +678,52 @@ impl RuntimeSession {
         snapshot
     }
 
+    /// Minimal structural tombstone for a `session.deleted` record: keeps only the
+    /// identity fields replay and retired-session cleanup read, with every prompt,
+    /// alias, assistant name, interaction, agent list, and workflow payload removed.
+    pub fn durable_deletion_tombstone(&self) -> Self {
+        let mut tombstone = self.durable_runtime_snapshot();
+        tombstone.alias = None;
+        tombstone.assistant = None;
+        tombstone.agents = Arc::default();
+        tombstone.focused_agent_id = None;
+        tombstone.active_provider_run_id = None;
+        tombstone.prompt_runtime = PromptRuntimeState::default();
+        tombstone.active_interactions.clear();
+        tombstone.notification_errors.clear();
+        tombstone.machine_approval_receipts.clear();
+        tombstone.metaagent_tasks.clear();
+        tombstone.agent_work = Arc::default();
+        tombstone.sudo_windows.clear();
+        tombstone.agent_wakes = Arc::default();
+        tombstone.queued_agent_messages = Arc::default();
+        tombstone.queued_metaagent_tasks.clear();
+        tombstone.agent_triggers = AgentTriggers::default();
+        tombstone.trigger_deliveries.clear();
+        tombstone.agent_output_read_state = Arc::default();
+        tombstone.workflows.clear();
+        tombstone.workflow_runs.clear();
+        tombstone.workflow_runtime_instances.clear();
+        tombstone.workflow_prompt_queues.clear();
+        tombstone.workflow_queued_prompts.clear();
+        tombstone.workflow_schedules.clear();
+        tombstone.workflow_consoles.clear();
+        tombstone.workflow_publication_state = Box::default();
+        tombstone.external_provider_imports.clear();
+        tombstone.room_setup = None;
+        tombstone
+    }
+
     /// A terminal run leaves the hot snapshot once settled, except one that still needs
     /// someone: it stays until the person opens it or a newer run of its workflow starts.
     pub fn archive_terminal_workflow_runs(&mut self) -> Vec<WorkflowRun> {
+        self.archive_terminal_workflow_runs_if(|_| true)
+    }
+
+    pub fn archive_terminal_workflow_runs_if(
+        &mut self,
+        mut allow: impl FnMut(&WorkflowRun) -> bool,
+    ) -> Vec<WorkflowRun> {
         let pending_settlement = self.workflow_run_ids_pending_prompt_settlement();
         let mut active = Vec::with_capacity(self.workflow_runs.len());
         let mut archived = Vec::new();
@@ -688,6 +731,7 @@ impl RuntimeSession {
             if workflow_run.status().is_terminal()
                 && !pending_settlement.contains(workflow_run.id())
                 && !workflow_run.attention()
+                && allow(&workflow_run)
             {
                 archived.push(workflow_run);
             } else {

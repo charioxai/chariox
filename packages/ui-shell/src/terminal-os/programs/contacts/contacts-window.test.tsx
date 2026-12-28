@@ -194,6 +194,54 @@ test("the window says how it stands with the phone's address book, and offers th
   assert.doesNotMatch(host.textContent!, /kernel/i)
 })
 
+test("reopening Contacts draws the remembered address-book notice on the first frame without waiting for the view link", async t => {
+  const store = createDataStore({ principal: "person", persistence: null })
+  const kernels = [machine(1052)]
+  const client = new FakeContacts([])
+  const watchedKernels: string[] = []
+  let tell: (feed: { readonly sequence: number; readonly photos: number; readonly book: ContactBookState }) => void = () => {}
+  const navigator = {
+    openViewLink: () => ({ send: () => new Promise(() => {}), close: async () => {} }),
+    watchKernelResource: (kernelId: string, _resource: unknown, _params: unknown, _feed: unknown, show: typeof tell) => {
+      watchedKernels.push(kernelId)
+      tell = show
+      return () => { tell = () => {} }
+    },
+  } as unknown as Pick<Navigator, "openViewLink" | "watchKernelResource">
+
+  // First open: populate the shared store via the feed, then unmount (close window).
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => { act(() => root.unmount()); host.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <ContactsWindow navigator={navigator} client={client} initial={kernels[0]!.id} kernels={kernels} />
+      </DataProvider>,
+    )
+  })
+  await act(async () => tell({ sequence: 1, photos: 0, book: { state: "not_taken_over" } }))
+  await settle()
+  assert.ok(host.querySelector("[data-contacts-book='not_taken_over']"), "first open displays notice")
+  await act(async () => root.render(null))
+
+  // Second open with a pending view link (no injected client yet): the remembered notice and empty list must render on frame 1
+  // without flashing "Connect a machine" or "Loading contacts…", and the feed watch must start immediately on kernelId.
+  watchedKernels.length = 0
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <ContactsWindow navigator={navigator} initial={kernels[0]!.id} kernels={kernels} />
+      </DataProvider>,
+    )
+  })
+  assert.ok(host.querySelector("[data-contacts-book='not_taken_over']"), "reopened Contacts must keep remembered book notice on frame 1")
+  assert.equal(host.querySelector("[data-contacts-disconnected]"), null, "reopened Contacts must not flash disconnected placeholder")
+  assert.ok(host.querySelector("[data-phone-contacts-empty]"), "reopened Contacts must keep remembered empty state instead of flashing Loading contacts")
+  assert.deepEqual(watchedKernels, [kernels[0]!.id], "feed watch must start immediately on kernelId before openViewLink resolves")
+})
+
 test("a photo is read once however often it is shown, and the initials are there until it is", async t => {
   const create = URL.createObjectURL, revoke = URL.revokeObjectURL
   let made = 0
@@ -357,4 +405,26 @@ test("Row 2250: the whole menu of Contacts stays inside the window, whichever si
     }
   }
   assert.deepEqual(outside, [])
+})
+
+test("Row 2463: Contacts search asks the kernel matcher and shows misheard and accent-stripped matches", async t => {
+  const joaquin = madeUpContact("c-1", "Joaquín Morales", { phones: [{ number: "+34600000104" }] })
+  const tuukka = madeUpContact("c-2", "Tuukka Korhonen", { phones: [{ number: "+35840000105" }] })
+  const client = new FakeContacts([joaquin, tuukka])
+  client.searchHandler = query => {
+    if (query === "Hoakin" || query === "Joaquin") return [joaquin]
+    if (query === "Tuka") return [tuukka]
+    return []
+  }
+  const { host, click, type } = await mountContacts(t, client)
+  await click("[data-action='contacts-open-search']")
+  await type(".contacts-search-input", "Hoakin")
+  await settle()
+  assert.deepEqual(names(host), ["Joaquín Morales"])
+  assert.ok(client.log.includes("search:Hoakin"))
+
+  await type(".contacts-search-input", "Tuka")
+  await settle()
+  assert.deepEqual(names(host), ["Tuukka Korhonen"])
+  assert.ok(client.log.includes("search:Tuka"))
 })

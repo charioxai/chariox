@@ -418,7 +418,8 @@ impl KernelRuntimeState {
         }
     }
 
-    /// The owner's hidden copy sessions of a deployment, except `keep`.
+    /// The owner's hidden copy sessions of a deployment, except `keep`. No person deletes them, so what
+    /// was written in them stays in the history.
     async fn remove_deployment_copy_sessions(
         &self,
         owner: &str,
@@ -447,7 +448,7 @@ impl KernelRuntimeState {
             .map(|session| session.id().to_owned())
             .collect::<Vec<_>>();
         for session_id in sessions {
-            self.delete_session_id(&session_id).await?;
+            self.retire_session_keeping_words(&session_id).await?;
         }
         Ok(())
     }

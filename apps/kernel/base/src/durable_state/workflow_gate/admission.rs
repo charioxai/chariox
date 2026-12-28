@@ -65,11 +65,11 @@ pub fn accept_in(tx: &Transaction<'_>, a: Admission) -> Result<Entry> {
     if !current(tx, &a)? {
         return Err(error("gate workflow revision/owner changed"));
     }
-    let module: bool = tx
+    let module = gate::when::is_module(&a.definition.module_sha256) || tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_gate_modules WHERE owner_id=?1 AND digest=?2)",
             params![a.owner, a.definition.module_sha256],
-            |r| r.get(0),
+            |r| r.get::<_, bool>(0),
         )
         .map_err(sql)?;
     if !module {

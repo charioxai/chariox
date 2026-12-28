@@ -154,6 +154,8 @@ const VERBATIM_FSF_LICENCE_SHA256 = new Map([
   ['LICENSE', 'd8a6cc31abc16b6748c7a21f21611f5a1ec33f67d22ca23d7da1c19b95496bee'],
   ['LICENSES/AGPL-3.0-only.txt', 'd8a6cc31abc16b6748c7a21f21611f5a1ec33f67d22ca23d7da1c19b95496bee'],
   ['LICENSES/GPL-3.0-or-later.txt', '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'],
+  ['LICENSES/LGPL-2.1-or-later.txt', '5749785c8bdefafcb5d798270ed0a967036fe2ca63dcedade1627565dfef81d2'],
+  ['scripts/licensing/native/python-xlib.txt', '7e09159ad70d0b9967ac31b8c2ab6484569c9fc1179275cad7f0a098cc1cc78f'],
 ])
 export function vocabularyFindings(path, text) {
   // Unmodified FSF licence texts discuss charging a price; scan even these paths if altered.

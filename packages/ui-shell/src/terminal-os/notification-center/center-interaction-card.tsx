@@ -11,6 +11,8 @@ import { cardText, ChooseFilesButton, InlineReply, replyWord, type InteractionCa
 import { formatLocaleDateTime } from "../locale-format.js"
 import { formatRecentTimestamp } from "../recent-timestamp.js"
 import { compactCardActionLabel, splitCardActions, type CardActionItem } from "./card-actions.js"
+import { asksForCommand, parseCommandApproval } from "./command-approval.js"
+import { PaneCode } from "../pane-content.js"
 import { ScrollableMessage } from "./scrollable-message.js"
 
 interface CenterCardButton extends CardActionItem {
@@ -35,6 +37,8 @@ export interface CenterInteractionCardProps {
   readonly useSuccessButton?: boolean
   /** Optional footer slot rendered below the action row (e.g. call banner guidance prompt line). */
   readonly footer?: ReactNode
+  /** Store catalog title for an App install card so card and notification match one name. */
+  readonly appDisplayName?: string | null
 }
 
 const kindHeading = (interaction: RoomInteraction) =>
@@ -45,7 +49,7 @@ const kindHeading = (interaction: RoomInteraction) =>
           : "Question"
 
 const joined = (title: string, message: string) => `${title}${/[?.!]$/.test(title) ? " " : ": "}${message}`
-const requestedCommand = (message: string) => /(?:^|\n)Command:\s*\n+([^\n]+)/.exec(message)?.[1]?.trim()
+
 const leadingChoice = (interaction: RoomInteraction) =>
   (interaction.choices.find(choice => choice.style === "primary")
     ?? (interaction.kind === "permission" || interaction.payment ? interaction.choices.find(choice => choice.style !== "danger") : undefined))?.id
@@ -53,11 +57,11 @@ const leadingChoice = (interaction: RoomInteraction) =>
 /** Tiled card presentation used in the Notification center (one-row buttons, zero red, lazy-loaded). */
 export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, props: CenterInteractionCardProps): ReactNode {
   const { interaction, failed, now, pending } = ctx
-  const { origin, roomName, machineName, held, actions, menu, summary, unavailableChoices, useDangerButton = false, useSuccessButton = false, footer } = props
+  const { origin, roomName, machineName, held, actions, menu, summary, unavailableChoices, useDangerButton = false, useSuccessButton = false, footer, appDisplayName } = props
   const unlock = Boolean(interaction.customChoice?.secret && interaction.choices.some(choice => choice.unlock !== null))
   const tabId = interaction.browserTabId ?? interaction.browserRegion?.tab_id
   const confirming = interaction.appConfirmation
-  const appInstallNotice = interaction.appInstall ? appInstallNoticeSummary(interaction.appInstall) : null
+  const appInstallNotice = interaction.appInstall ? appInstallNoticeSummary(interaction.appInstall, appDisplayName) : null
   const sudo = (interaction.cardType === "sudo_task_approval" || interaction.sudoRequest)
     ? sudoCardContent({ title: interaction.title, message: interaction.message, sudoRequest: interaction.sudoRequest, sessionAlias: roomName })
     : null
@@ -66,7 +70,8 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   const trimmedTitle = (interaction.title ?? "").trim()
   const trimmedMessage = (interaction.message ?? "").trim()
   const label = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.heading : interaction.payment ? `${asker} wants to pay` : sudo ? sudo.title : (trimmedTitle || kindHeading(interaction))
-  const command = !confirming && !appInstallNotice && !interaction.payment && trimmedTitle ? requestedCommand(trimmedMessage) : undefined
+  const forCommand = interaction.kind === "permission" && !confirming && !appInstallNotice && !interaction.payment && !sudo && asksForCommand(trimmedMessage)
+  const commandApproval = forCommand ? parseCommandApproval(trimmedMessage) : null
   const cardHeading = confirming
     ? confirmTitle
     : appInstallNotice
@@ -80,14 +85,14 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       ? (appInstallNotice.summary && appInstallNotice.summary !== appInstallNotice.heading ? appInstallNotice.summary : null)
       : interaction.payment
         ? `At ${interaction.payment.origin.replace(/^https:\/\//, "")}`
-        : command
+        : commandApproval
           ? null
           : trimmedTitle
             ? (trimmedMessage && trimmedMessage !== trimmedTitle ? trimmedMessage : null)
             : (cardText(interaction).trim() || null)
   const sudoLabels = sudo && !origin ? [roomName ?? (machineName !== undefined ? sudo.room : null), machineName].filter((value): value is string => Boolean(value)) : []
   const time = formatRecentTimestamp(interaction.requestedAtMs, now)
-  const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles))
+  const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles) && !(choice.id === "files" && interaction.fileRequest))
   const leading = leadingChoice(interaction)
 
   const buttons: CenterCardButton[] = []
@@ -159,10 +164,10 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   // A card with its own summary draws no menu: every button stays in the row.
   const { row, overflow } = summary ? { row: [...split.row, ...split.overflow], overflow: [] } : split
   const hasInlineReply = Boolean(interaction.customChoice && !unlock && !interaction.customChoice.secret)
-  const hasChooseFiles = Boolean(interaction.filePick && actions.grantFiles)
+  const hasChooseFiles = Boolean((interaction.filePick && actions.grantFiles) || interaction.fileRequest)
   const hasFooter = hasInlineReply || hasChooseFiles || row.length > 0 || Boolean(footer)
   return (
-    <article key={interaction.id} className="center-card" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending}>
+    <article key={interaction.id} className="center-card" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} data-command-approval-card={forCommand ? true : undefined} data-has-inline-reply={hasInlineReply ? true : undefined} aria-label={label} aria-busy={pending}>
       {summary ?? <>
         <div className="center-card-head">
           <div className="center-card-top" data-has-origin-badge={origin ? "true" : undefined}>
@@ -192,13 +197,22 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
             ) : null}
           </ScrollableMessage>
         </> : <>
-          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${cardMessage ? joined(cardHeading, cardMessage) : command ? joined(cardHeading, command) : cardHeading}. Read it`} onClick={ctx.onRead}>
+          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${cardMessage ? joined(cardHeading, cardMessage) : commandApproval ? joined(cardHeading, commandApproval.command) : cardHeading}. Read it`} onClick={ctx.onRead}>
             <span>{cardHeading}</span>
           </button></ActionControl>
-          <ScrollableMessage contentKey={failed ?? (confirming ? interaction.id : (command ?? cardMessage))}>
+          <ScrollableMessage contentKey={failed ?? (confirming ? interaction.id : commandApproval ? `${commandApproval.command}|${commandApproval.folder ?? ""}|${commandApproval.reason ?? ""}|${commandApproval.extra ?? ""}` : cardMessage)}>
             {failed ? <span role="alert" className="center-card-note">{failed}</span>
               : confirming ? <AppConfirmationSummary confirmation={confirming} className="center-card-preview" />
-                : command ? <span className="center-card-note has-inline-code"><code className="inline">{command}</code></span>
+                : commandApproval ? (
+                  <div className="center-card-command-approval" data-command-approval="true">
+                    <div className="center-card-command" data-approval-command>
+                      <PaneCode text={commandApproval.command} language="sh" limit={Number.POSITIVE_INFINITY} bare />
+                    </div>
+                    {commandApproval.folder ? <div className="center-card-approval-meta" data-approval-folder><span className="center-card-approval-label">Folder</span><span className="center-card-approval-value">{commandApproval.folder}</span></div> : null}
+                    {commandApproval.reason ? <div className="center-card-approval-meta" data-approval-reason><span className="center-card-approval-label">Reason</span><span className="center-card-approval-value">{commandApproval.reason}</span></div> : null}
+                    {commandApproval.extra ? <span className="center-card-note">{commandApproval.extra}</span> : null}
+                  </div>
+                )
                   : cardMessage ? <span className="center-card-note">{cardMessage}</span>
                     : null}
           </ScrollableMessage>
@@ -207,14 +221,14 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       {summary ? (hasFooter ? <div className="center-card-foot">
         {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} word={replyWord(interaction)} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
         {hasChooseFiles || row.length > 0 ? <div className="center-card-actions">
-          {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} onChosen={ctx.onChooseFiles} /> : null}
+          {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} multiple={interaction.fileRequest ? interaction.fileRequest.multiple : true} accept={interaction.fileRequest?.accept} onChosen={ctx.onChooseFiles} /> : null}
           {row.map(item => item.renderRow())}
         </div> : null}
         {footer}
       </div> : null) : <div className={`center-card-foot${hasFooter ? "" : " is-empty"}`}>
         {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} word={replyWord(interaction)} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
         {hasChooseFiles || row.length > 0 ? <div className="center-card-actions">
-          {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} onChosen={ctx.onChooseFiles} /> : null}
+          {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} multiple={interaction.fileRequest ? interaction.fileRequest.multiple : true} accept={interaction.fileRequest?.accept} onChosen={ctx.onChooseFiles} /> : null}
           {row.map(item => item.renderRow())}
         </div> : null}
         {footer}
@@ -228,6 +242,7 @@ export interface CenterCallBannerAction {
   readonly label: string
   readonly tone: "primary" | "secondary" | "danger"
   readonly disabled?: boolean
+  readonly busy?: boolean
   readonly onClick: () => void
 }
 
@@ -283,6 +298,7 @@ export const CenterCallBanner = memo(function CenterCallBanner({
                 className={isDanger ? "button-danger" : `work-icon-action work-choice${isPrimary ? " primary" : ""}`}
                 data-solid={isDanger ? "true" : undefined}
                 data-choice-id={action.id}
+                aria-busy={action.busy || undefined}
                 disabled={pending || action.disabled}
                 onClick={action.onClick}
               >

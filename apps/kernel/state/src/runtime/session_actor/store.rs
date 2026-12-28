@@ -90,8 +90,11 @@ impl SessionRuntimeStore {
     pub fn with_interaction_answerer(
         &self,
         caller: &crate::runtime::command::KernelCaller,
+        forwarded_assistant_origin: Option<String>,
     ) -> Self {
-        Self::new(self.state.with_interaction_answerer(caller))
+        let mut state = self.state.with_interaction_answerer(caller);
+        state.forwarded_answering_assistant = forwarded_assistant_origin;
+        Self::new(state)
     }
 
     pub fn with_room_request_origin(
@@ -1114,15 +1117,17 @@ impl SessionRuntimeStore {
             custom_reply,
             passkey,
             passkey_remember_minutes,
+            files,
         } = request;
         let custom_reply = custom_reply.map(zeroize::Zeroizing::new);
         let outcome = match self
             .state
-            .answer_terminal_runtime_interaction(
+            .answer_terminal_runtime_interaction_with_files(
                 &session_id,
                 &interaction_id,
                 &choice_id,
                 custom_reply.as_deref().map(String::as_str),
+                files.as_deref(),
                 owner_user_id.as_deref(),
                 passkey.as_ref(),
                 passkey_remember_minutes,
@@ -1244,9 +1249,35 @@ impl SessionRuntimeStore {
                 request.workspace_id.as_deref(),
             )
             .await?;
-        self.state
-            .ensure_room_control(&session_id, caller_user_id)?;
-        self.state.delete_session_id(&session_id).await
+        if self
+            .state
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .is_ok()
+        {
+            self.state
+                .ensure_room_control(&session_id, caller_user_id)?;
+            self.state.delete_session_id(&session_id).await
+        } else {
+            let Some((tombstone, agent_ids)) = self
+                .state
+                .owned
+                .durable_state_store
+                .deleted_session_tombstone(&session_id)?
+            else {
+                return Err(DaemonError::SessionNotFound { session_id });
+            };
+            if !self.state.acts_for_room_owner(&tombstone, caller_user_id) {
+                return Err(DaemonError::SessionAccessDenied {
+                    session_id,
+                    user_id: caller_user_id.to_string(),
+                });
+            }
+            self.state
+                .purge_previously_deleted_session(&session_id, tombstone, &agent_ids)
+                .await
+        }
     }
 
     pub async fn delete_session(

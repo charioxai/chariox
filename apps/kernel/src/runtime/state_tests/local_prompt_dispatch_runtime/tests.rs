@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 mod brief_dispatch_review;
 #[cfg(unix)]
 mod ended_turn_steer;
@@ -664,7 +666,7 @@ async fn first_prompt_after_restart_asks_for_the_vault_unlock_and_starts() {
     let agent = KernelSessionService::new(&mut app)
         .spawn_agent(
             CreateAgentRequest::new(session.id(), "claude")
-                .with_model("claude-sonnet")
+                .with_model("claude-sonnet-4-6")
                 .with_account_profile(profile.profile_id.clone()),
         )
         .expect("Claude agent should create");
@@ -2473,6 +2475,394 @@ async fn the_process_sweep_ends_a_run_whose_claude_process_exited_while_idle() {
         None,
         "the next run must not resume a session the CLI could not open"
     );
+}
+
+/// A `Parked` run (for example parked when another agent took focus in a multi-agent Room) whose
+/// idle provider process exits must still be ended cleanly by prompt submission instead of leaving
+/// the parked run attached and wedging prompt dispatch in a retry loop.
+#[tokio::test]
+async fn parked_run_whose_idle_process_exited_ends_cleanly_on_prompt_submission() {
+    let root = crate::test_support::TestTempDir::new("parked-idle-exit-prompt");
+    let config = DaemonConfig::for_tests();
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let (session_id, agent_id, attachment_id) = {
+        let mut app = app.lock().await;
+        let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                root.path().display().to_string(),
+                root.path().display().to_string(),
+            ))
+            .unwrap();
+        let agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_account_profile("acct-a")
+                    .with_model("model-a"),
+            )
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "parked-idle-exit-client",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        (
+            session.id().to_string(),
+            agent.id().to_string(),
+            attachment.id().to_string(),
+        )
+    };
+    let runtime = owned_runtime_state(&app).await;
+    let pid_file = root.path().join("parked-idle-exit.pid");
+    let exit_flag = root.path().join("allow-exit");
+    let run = start_fixture_claude_run(
+        &runtime,
+        root.path(),
+        &session_id,
+        &agent_id,
+        "parked-idle-exit-run",
+        &format!(
+            "echo $$ > '{}'; while [ ! -f '{}' ]; do sleep 0.05; done; exit 1",
+            pid_file.display(),
+            exit_flag.display()
+        ),
+        None,
+    );
+    let pid = wait_for_pid(&pid_file);
+
+    let parked = runtime
+        .owned
+        .provider_store
+        .park_run_provider_only(&session_id, run.id())
+        .expect("run should park");
+    runtime
+        .owned
+        .provider_run_projection
+        .update(parked.into_run());
+    assert_eq!(
+        runtime
+            .owned
+            .provider_store
+            .get_run(run.id())
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Parked
+    );
+
+    std::fs::write(&exit_flag, "exit\n").unwrap();
+    let mut exited_seen = false;
+    for _ in 0..100 {
+        if runtime
+            .owned
+            .provider_store
+            .provider_child_exited_while_idle(run.id())
+        {
+            exited_seen = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        exited_seen,
+        "provider_child_exited_while_idle must detect the exited parked child"
+    );
+
+    let prompt = crate::session::PromptQueueItem::new(
+        "prompt-after-parked-idle-exit",
+        &attachment_id,
+        &agent_id,
+        "hello after parked child exited",
+        crate::session::PromptStatus::Queued,
+    );
+    let submission = runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt,
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("prompt submission must end the dead Parked run and launch a fresh run");
+    let dispatch = submission
+        .dispatch
+        .expect("prompt must dispatch locally on a fresh run");
+    assert_ne!(
+        dispatch.provider_run_id,
+        run.id(),
+        "prompt must launch a new run rather than reusing the dead Parked run"
+    );
+    assert_eq!(
+        runtime
+            .owned
+            .provider_store
+            .get_run(run.id())
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Ended,
+        "dead Parked run must transition to Ended"
+    );
+    assert!(
+        !is_zombie_or_running(pid),
+        "the exited parked process must be reaped"
+    );
+    let runs: Vec<String> = runtime
+        .owned
+        .provider_store
+        .list_runs()
+        .into_iter()
+        .map(|r| r.id().to_string())
+        .collect();
+    runtime.remove_terminated_provider_processes(runs).await;
+}
+
+/// How a prompt reaches an agent: each entry takes the same admission.
+#[derive(Debug, Clone, Copy)]
+enum PromptEntry {
+    Person,
+    AnotherAgent,
+    Sudo,
+}
+
+/// The agent's turn ends and its Claude process is gone just after a submission saw the turn
+/// running. The prompt is taken once, moves to one fresh run, and its turn ends like any other.
+#[tokio::test]
+async fn a_prompt_sent_as_the_turn_and_its_process_end_starts_once_on_a_fresh_run() {
+    for entry in [
+        PromptEntry::Person,
+        PromptEntry::AnotherAgent,
+        PromptEntry::Sudo,
+    ] {
+        prompt_sent_as_the_turn_and_its_process_end(entry).await;
+    }
+}
+
+async fn prompt_sent_as_the_turn_and_its_process_end(entry: PromptEntry) {
+    let root = crate::test_support::TestTempDir::new("turn-and-process-end");
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap(),
+    ));
+    let (session_id, agent_id, attachment_id) = {
+        let mut app = app.lock().await;
+        let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                root.path().display().to_string(),
+                root.path().display().to_string(),
+            ))
+            .unwrap();
+        let agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_model("model-a"))
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "turn-and-process-end-client",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        (
+            session.id().to_string(),
+            agent.id().to_string(),
+            attachment.id().to_string(),
+        )
+    };
+    let runtime = owned_runtime_state(&app).await;
+    let pid_file = root.path().join("turn-and-process-end.pid");
+    let run = start_fixture_claude_run(
+        &runtime,
+        root.path(),
+        &session_id,
+        &agent_id,
+        "ended-turn-run",
+        &format!("echo $$ > '{}'; exit 0", pid_file.display()),
+        None,
+    );
+    let active_prompt = || {
+        runtime.owned.prompt_state_owner.active_prompt_for_agent(
+            &runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap(),
+            &agent_id,
+        )
+    };
+    let PromptSubmissionOutcome::Started { prompt: first } = runtime
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt_with_queue_policy(
+            &runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap(),
+            PromptQueueItem::new(
+                "first-prompt",
+                &attachment_id,
+                &agent_id,
+                "first",
+                PromptStatus::Queued,
+            ),
+            false,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("the first prompt starts");
+    };
+    wait_for_pid(&pid_file);
+    for _ in 0..100 {
+        if runtime
+            .owned
+            .provider_store
+            .provider_child_exited_while_idle(run.id())
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(runtime
+        .owned
+        .provider_store
+        .provider_child_exited_while_idle(run.id()));
+    assert_eq!(
+        active_prompt().map(|prompt| prompt.id().to_string()),
+        Some(first.id().to_string()),
+        "the first turn is still noted as running"
+    );
+
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (owned, session_id, agent_id, run_id, ended) = (
+            runtime.owned.clone(),
+            session_id.clone(),
+            agent_id.clone(),
+            run.id().to_string(),
+            ended.clone(),
+        );
+        super::super::local_prompt_submission_owned_state::AFTER_ACTIVE_TURN_READ.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                owned
+                    .complete_local_prompt_without_advance(&session_id, &agent_id, Some(&run_id))
+                    .unwrap()
+                    .expect("the first turn ends here");
+                ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+        });
+    }
+    let text = "SECOND_PROMPT_TEXT";
+    let mut prompt = PromptQueueItem::new(
+        "second-prompt",
+        &attachment_id,
+        &agent_id,
+        text,
+        PromptStatus::Queued,
+    );
+    if matches!(entry, PromptEntry::AnotherAgent) {
+        prompt = prompt.with_prompt_author("helper");
+    }
+    let prepared = crate::app::KernelPreparedPromptSubmission {
+        session_id: session_id.clone(),
+        prompt,
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let submitted = match entry {
+        PromptEntry::Person => runtime.submit_prepared_prompt(prepared).await,
+        PromptEntry::AnotherAgent => {
+            runtime
+                .submit_prepared_prompt_with_queue_policy(prepared, false)
+                .await
+        }
+        // `/sudo` hands its authorized prompt to the owner itself.
+        PromptEntry::Sudo => runtime
+            .owned
+            .submit_local_prepared_prompt_with_queue_policy(&prepared, false)
+            .map(|submission| submission.expect("a sudo prompt is admitted")),
+    };
+    assert!(
+        ended.load(std::sync::atomic::Ordering::SeqCst),
+        "{entry:?}: the first turn ended inside the submission"
+    );
+    let submission = submitted.unwrap_or_else(|error| {
+        panic!(
+            "{entry:?}: the prompt was refused ({error}) and left as the agent's turn: {:?}",
+            active_prompt().map(|prompt| (prompt.prompt().to_string(), prompt.status()))
+        )
+    });
+    let PromptSubmissionOutcome::Started { prompt: second } = &submission.outcome else {
+        panic!("{entry:?}: the prompt starts: {:?}", submission.outcome);
+    };
+    let dispatch = submission.dispatch.expect("the prompt is dispatched");
+    assert_eq!(dispatch.prompt_id, second.id());
+    runtime.enqueue_prompt_dispatch(&dispatch).await.unwrap();
+
+    let fresh = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&session_id, &agent_id)
+        .expect("the agent has a run again");
+    assert_ne!(
+        fresh.id(),
+        run.id(),
+        "{entry:?}: the prompt moved to a fresh run"
+    );
+    assert_eq!(
+        runtime
+            .owned
+            .provider_store
+            .get_run(run.id())
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Ended
+    );
+    let delivered = runtime
+        .owned
+        .terminal_stream
+        .input_records()
+        .into_iter()
+        .filter(|record| String::from_utf8_lossy(&record.bytes).contains(text))
+        .map(|record| record.provider_run_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        delivered,
+        [fresh.id().to_string()],
+        "{entry:?}: delivered once"
+    );
+    assert_eq!(
+        active_prompt().map(|prompt| prompt.id().to_string()),
+        Some(second.id().to_string())
+    );
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(&session_id, &agent_id, Some(fresh.id()))
+        .unwrap()
+        .expect("the second turn ends");
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(
+        active_prompt().is_none(),
+        "{entry:?}: the agent is not left busy"
+    );
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .peek_next_queued_prompt(&session, &agent_id)
+            .is_none(),
+        "{entry:?}: no second copy waits"
+    );
+    let runs = runtime
+        .owned
+        .provider_store
+        .list_runs()
+        .into_iter()
+        .map(|run| run.id().to_string())
+        .collect();
+    runtime.remove_terminated_provider_processes(runs).await;
 }
 
 /// An idle Claude CLI process that exceeds `provider_process_idle_ttl_ms`

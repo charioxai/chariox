@@ -3,7 +3,7 @@
 import { allowedOriginsOf, base64, verifiedSourcePayload } from './bundle.mjs';
 import { bootstrap, assemble } from './bootstrap.mjs';
 import { LINK_REPORTER_HASH } from './link-reporter.mjs';
-import { readThemePayload, themeStylesheetHref } from './call-bridge.mjs';
+import { fontStylesheetHref, readThemePayload, themeStylesheetHref } from './call-bridge.mjs';
 
 export const SANDBOX = 'allow-scripts';
 export const PERMISSIONS = "camera 'none'; microphone 'none'; geolocation 'none'; display-capture 'none'; payment 'none'; usb 'none'; serial 'none'; bluetooth 'none'; hid 'none'; fullscreen 'none'";
@@ -49,19 +49,21 @@ export async function renderAppDocument(source, allowedOrigins = [], theme = nul
     ? ' data-chariox-theme="' + cleanTheme.base + '"' + (cleanTheme.look ? ' data-chariox-look="' + cleanTheme.look + '"' : '')
     : '';
   const themeLink = cleanTheme ? '<link id="chariox-theme-sheet" rel="stylesheet" href="' + themeStylesheetHref(cleanTheme) + '">' : '';
+  const fontHref = cleanTheme ? fontStylesheetHref(cleanTheme) : null;
+  const fontLink = fontHref ? '<link id="chariox-font-sheet" rel="stylesheet" href="' + fontHref + '">' : '';
   if (deliverScriptViaPort) {
     if (!/^[a-z][a-z0-9_-]{0,63}$/.test(source.rootId)) throw new Error('Invalid self-contained App view source');
     const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + appHash + reporter + " 'wasm-unsafe-eval'";
     const css = 'html,body{margin:0;width:100%;height:100%;overflow:hidden}#' + source.rootId + '{width:100%;height:100%}' + source.style;
     const styleLink = '<link rel="stylesheet" href="data:text/css;base64,' + base64(encoder.encode(css)) + '">';
     return '<!doctype html><html' + htmlAttr + '><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp
-      + '"><meta name="referrer" content="no-referrer"><meta name="x-dns-prefetch-control" content="off">' + themeLink + styleLink + '<script>' + bootstrapScript
+      + '"><meta name="referrer" content="no-referrer"><meta name="x-dns-prefetch-control" content="off">' + fontLink + themeLink + styleLink + '<script>' + bootstrapScript
       + '</script></head><body><div id="' + source.rootId + '"></div></body></html>';
   }
   const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + assemblyHash + ' ' + appHash + reporter + " 'wasm-unsafe-eval'";
   const payload = verifiedSourcePayload(source) ?? base64(encoder.encode(JSON.stringify(source)));
   return '<!doctype html><html' + htmlAttr + '><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp
-    + '"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off">' + themeLink + '<script>' + bootstrapScript
+    + '"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off">' + fontLink + themeLink + '<script>' + bootstrapScript
     + '</script></head><body><script type="application/octet-stream" id="app-source">' + payload + '</script><script>' + assemblyScript + '</script></body></html>';
 }
 

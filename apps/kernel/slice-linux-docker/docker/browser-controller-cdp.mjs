@@ -45,6 +45,7 @@ import {
 } from "./browser-controller-events.mjs";
 import {
   BrowserCompatibilityError,
+  arrivingLoaderId,
   classifyNavigationLoadError,
   navigateBrowser,
   navigationStillLoading,
@@ -210,6 +211,7 @@ export class BrowserCdpClient {
     // F5: faces a page makes by script reach the mirror as @font-face rules (browser-page-fonts.mjs).
     this.pageFonts = new BrowserPageFonts(this);
     this.networkRequestsBySession = new Map();
+    this.uploadRequestsBySession = new Map();
     this.responseBodies = new BrowserResponseBodies();
     this.cookieWriterFence = null;
     this.cookieWriterFenceInUse = false;
@@ -243,7 +245,7 @@ export class BrowserCdpClient {
     } catch { return false; }
   }
 
-  async reconcile(rawViewport, { browserBarVisible, visibleTargetId } = {}) {
+  async reconcile(rawViewport, { browserBarVisible, visibleTargetId, deferredTargetIds, frozenTargetIds } = {}) {
     const viewport = canonicalViewport(rawViewport);
     this.canonical = viewport;
     // A changed or failed viewport is never an observational preflight.
@@ -299,12 +301,12 @@ export class BrowserCdpClient {
       }
       const inspected = (await Promise.all(pages.map(async (target) => {
         try {
-          const page = await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
+          const page = await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds, frozenTargetIds});
           this.wedgedTargets.delete(target.targetId);
           return page;
         } catch (error) {
           if (this.rendererRecovery.crashed.has(target.targetId)) {
-            return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
+            return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds, frozenTargetIds});
           }
           // Row 548: one Tab whose page answers a CDP command with an error (a popup mid-redirect, a page Chrome gave up on)
           // costs that Tab its fresh metadata, never the state of every other Tab: 376 reads in a row failed on one popup.
@@ -319,10 +321,10 @@ export class BrowserCdpClient {
             return null;
           }
           try {
-            return await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
+            return await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds, frozenTargetIds});
           } catch (again) {
             if (this.rendererRecovery.crashed.has(target.targetId)) {
-              return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
+              return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds, frozenTargetIds});
             }
             // Gone twice: it is closing. The next reconcile sees it if not.
             if (!targetGone(again)) throw again;
@@ -409,6 +411,16 @@ export class BrowserCdpClient {
     }
   }
 
+  hasActiveUpload(targetId) {
+    if (typeof targetId !== "string" || !targetId) return false;
+    const rootSession = this.sessionsByTarget.get(targetId);
+    if (rootSession && (this.uploadRequestsBySession.get(rootSession)?.size ?? 0) > 0) return true;
+    for (const childSession of this.frameSessions?.sessionsForTarget?.(targetId, this.connection) ?? []) {
+      if ((this.uploadRequestsBySession.get(childSession)?.size ?? 0) > 0) return true;
+    }
+    return false;
+  }
+
   async waitForNetworkIdle(sessionIds) {
     const deadline = Date.now() + this.requestTimeoutMs;
     while (sessionIds.some((sessionId) => (this.networkRequestsBySession.get(sessionId)?.size ?? 0) > 0)) {
@@ -487,6 +499,7 @@ export class BrowserCdpClient {
     this.pageFonts.clear();
     this.dialogDefaults.clear();
     this.networkRequestsBySession.clear();
+    this.uploadRequestsBySession.clear();
     this.responseBodies.clear();
     this.cookieWriterFence = null;
     this.cookieWriterFenceInUse = false;
@@ -607,7 +620,15 @@ export class BrowserCdpClient {
         }, () => {});
       }
     }
+    let scrollbarsCall = null;
     const setupCalls = [
+      // A page takes no room for scrollbars, in headless and headed Chrome and whatever scrollbar style it asks for: the
+      // viewer's mirror lays the page out without a gutter (browser-mirror2-scrollbar.ts in the web app), and a page sized
+      // to 100vw fits the window instead of scrolling sideways, as in the Chrome of a person on a Mac. The OverlayScrollbar
+      // launch feature does nothing in headless Chrome and leaves a page's own scrollbar skin its room. A slice's canonical
+      // display shows the Chrome window itself, so its pages keep the scrollbars a person there scrolls with; hidden
+      // scrollbars also keep a later session's native content measurement at the emulated size.
+      ...(this.applyCanonicalDisplay ? [] : [(scrollbarsCall = connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId))]),
       ...(this.focusWorldSource ? [connection.send("Page.addScriptToEvaluateOnNewDocument", {
         source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: runObserverImmediately,
       }, sessionId)] : []),
@@ -620,18 +641,15 @@ export class BrowserCdpClient {
       ...(seedFrame && targetId && !this.currentPageFrame?.(targetId) && this.seedPageFrame
         ? [connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) this.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame, tree.frameTree); }, () => {})]
         : []),
-      // A page takes no room for scrollbars, in headless and headed Chrome and whatever scrollbar style it asks for: the
-      // viewer's mirror lays the page out without a gutter (browser-mirror2-scrollbar.ts in the web app), and a page sized
-      // to 100vw fits the window instead of scrolling sideways, as in the Chrome of a person on a Mac. The OverlayScrollbar
-      // launch feature does nothing in headless Chrome and leaves a page's own scrollbar skin its room. A slice's canonical
-      // display shows the Chrome window itself, so its pages keep the scrollbars a person there scrolls with; hidden
-      // scrollbars also keep a later session's native content measurement at the emulated size.
-      ...(this.applyCanonicalDisplay ? [] : [connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId)]),
       this.frameSessions.start(connection, sessionId),
       ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
       ...(this.passwordCapture ? [this.passwordCapture.install(connection, sessionId)] : []),
-      this.pageFonts.install(connection, sessionId),
     ];
+    const pageFontsInstall = this.pageFonts.install(connection, sessionId);
+    setupCalls.push(pageFontsInstall);
+    // Attach settlement handlers immediately so an earlier setup command rejecting while
+    // renderer setup is still pending never becomes an unhandled rejection.
+    const setupResults = Promise.allSettled(setupCalls);
     // Queue focus-emulation hold synchronously before Page.navigate without awaiting it in setupCalls,
     // so a busy renderer never stalls createTab while normal opens acquire the lease before navigation swaps.
     if (preholdFocus && this.inputCapture) {
@@ -639,18 +657,21 @@ export class BrowserCdpClient {
       held.catch(() => {});
       preholdFocus.promise = held;
     }
-    // CDP commands on a single session execute in FIFO order: pipelining Page.navigate right after
-    // viewport, scrollbar, observer, and focus-emulation setup starts the network fetch without waiting an extra RTT.
+    // Navigation can swap renderers before the scrollbar setting and font binding take effect.
+    // Wait for both, then recheck the session before sending Page.navigate.
     let navigatePromise = null;
     if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
-      this.deferredOpenOptionsByTarget.delete(targetId);
-      if (awaitNavigation) {
-        navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
-      } else {
-        connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+      const renderer = await Promise.allSettled([scrollbarsCall, pageFontsInstall]);
+      if (renderer.every(result => result.status === "fulfilled") && this.connection === connection && this.sessionsByTarget.get(targetId) === sessionId) {
+        this.deferredOpenOptionsByTarget.delete(targetId);
+        if (awaitNavigation) {
+          navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
+        } else {
+          connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+        }
       }
     }
-    const results = await Promise.allSettled(setupCalls);
+    const results = await setupResults;
     const failed = results.find((result) => result.status === "rejected");
     if (failed) {
       if (navigatePromise) navigatePromise.catch(() => {});
@@ -664,7 +685,7 @@ export class BrowserCdpClient {
           ? null
           : this.inspectNavigationLoadError(targetId, navigateUrl, navResult);
         this.openNavigationOutcomesByTarget.set(targetId, {
-          loader_id: typeof navResult?.loaderId === "string" && navResult.loaderId ? navResult.loaderId : null,
+          loader_id: arrivingLoaderId(navResult),
           load_error: loadError,
         });
       } catch (error) {
@@ -820,6 +841,7 @@ export class BrowserCdpClient {
     this.invalidateTargetSession(targetId);
     this.targetsBySession.delete(sessionId);
     this.networkRequestsBySession.delete(sessionId);
+    this.uploadRequestsBySession.delete(sessionId);
     this.responseBodies.drop(sessionId);
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
@@ -998,7 +1020,7 @@ export class BrowserCdpClient {
       title: typeof target.title === "string" ? target.title : "", focused: false };
   }
 
-  async inspectPage(connection, target, metrics, {visibleTargetId} = {}) {
+  async inspectPage(connection, target, metrics, {visibleTargetId, deferredTargetIds, frozenTargetIds} = {}) {
     if (this.rendererRecovery.crashed.has(target.targetId)) {
       // Browser-owned target metadata survives renderer death. Keep its last
       // document binding so inventory and close never wait on the dead page.
@@ -1006,6 +1028,29 @@ export class BrowserCdpClient {
         ...(typeof target.openerId === "string" ? { opener_target_id: target.openerId } : {}),
         document_id: this.documentIdsByTarget.get(target.targetId),
         url: typeof target.url === "string" ? target.url : "",
+        title: typeof target.title === "string" ? target.title : "", focused: false };
+    }
+    if (frozenTargetIds?.has(target.targetId) && this.documentIdsByTarget.has(target.targetId)) {
+      // Keep frozen renderers asleep during passive read-only state refreshes: never evaluate or reapply metrics in them.
+      return { target_id: target.targetId,
+        ...(typeof target.openerId === "string" ? { opener_target_id: target.openerId } : {}),
+        document_id: this.documentIdsByTarget.get(target.targetId),
+        url: typeof target.url === "string" ? target.url : "",
+        title: typeof target.title === "string" ? target.title : "",
+        focused: target.targetId === visibleTargetId };
+    }
+    if (deferredTargetIds?.has(target.targetId)
+      && target.targetId !== visibleTargetId
+      && (!target.url || target.url === "about:blank")
+      && !this.sessionsByTarget.has(target.targetId)) {
+      // Row 2372: keep unloaded deferred restore targets unattached so cold start and state polls
+      // never initialize V8/Blink/metrics on background tabs that have not been opened yet.
+      const documentId = this.documentIdsByTarget.get(target.targetId) || `deferred:${target.targetId}`;
+      this.documentIdsByTarget.set(target.targetId, documentId);
+      return { target_id: target.targetId,
+        ...(typeof target.openerId === "string" ? { opener_target_id: target.openerId } : {}),
+        document_id: documentId,
+        url: typeof target.url === "string" && target.url ? target.url : "about:blank",
         title: typeof target.title === "string" ? target.title : "", focused: false };
     }
     const sessionId = await this.ensureTargetSession(connection, target.targetId);
@@ -1783,6 +1828,8 @@ export class BrowserCdpClient {
     const liveDoc = this.documentIdsByTarget.get(targetId);
     if (liveDoc && liveDoc !== frame.loaderId) return;
     if (!this.pageFramesByTarget.has(targetId)) {
+      // An attachment can replace the first navigation before Page.frameNavigated identifies its tab.
+      this.targetsByFrame.add(targetId, frame.id, frame.parentId);
       this.documentIdsByTarget.set(targetId, frame.loaderId);
       this.pageFramesByTarget.set(targetId, { connection, sessionId, frame });
     }
@@ -1883,6 +1930,14 @@ export class BrowserCdpClient {
       const requests = this.networkRequestsBySession.get(message.sessionId) ?? new Set();
       requests.add(message.params.requestId);
       this.networkRequestsBySession.set(message.sessionId, requests);
+      const req = message.params.request;
+      const method = typeof req?.method === "string" ? req.method.toUpperCase() : "";
+      const hasBody = req?.hasPostData === true || (typeof req?.postData === "string" && req.postData.length > 0);
+      if ((method === "POST" || method === "PUT" || method === "PATCH") && hasBody && message.params?.type !== "Ping") {
+        const uploads = this.uploadRequestsBySession.get(message.sessionId) ?? new Set();
+        uploads.add(message.params.requestId);
+        this.uploadRequestsBySession.set(message.sessionId, uploads);
+      }
     }
     if (message?.method === "Network.responseReceived" && typeof message.sessionId === "string"
         && message.params?.type === "Document"
@@ -1903,11 +1958,18 @@ export class BrowserCdpClient {
       const requests = this.networkRequestsBySession.get(message.sessionId);
       requests?.delete(message.params.requestId);
       if (requests?.size === 0) this.networkRequestsBySession.delete(message.sessionId);
+      const uploads = this.uploadRequestsBySession.get(message.sessionId);
+      uploads?.delete(message.params.requestId);
+      if (uploads?.size === 0) this.uploadRequestsBySession.delete(message.sessionId);
     }
     const observedTarget = this.targetsBySession.get(message?.sessionId);
     this.passiveCapture.record(redactObservation(message, this.protectedValues), {
       targetId: observedTarget, documentId: this.documentIdsByTarget.get(observedTarget),
     });
+    if (message?.method === "Target.detachedFromTarget") {
+      const detachedSession = message.params?.sessionId ?? message.sessionId;
+      if (typeof detachedSession === "string") this.uploadRequestsBySession.delete(detachedSession);
+    }
     if (this.frameSessions.observe(message, this.connection)) return;
     const dialogTargetId = this.targetsBySession.get(message?.sessionId) ?? message?.params?.targetId;
     this.dialogDefaults.observe(redactObservation(message, this.protectedValues), dialogTargetId, this.documentIdsByTarget.get(dialogTargetId));
@@ -1918,6 +1980,7 @@ export class BrowserCdpClient {
       if (typeof sessionId === "string") {
         this.targetsBySession.delete(sessionId);
         this.networkRequestsBySession.delete(sessionId);
+        this.uploadRequestsBySession.delete(sessionId);
         this.responseBodies.drop(sessionId);
       }
       if (typeof targetId === "string") this.invalidateTargetSession(targetId, sessionId);
@@ -2004,11 +2067,14 @@ export class BrowserCdpClient {
         if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
         this.pageTiming?.("page_commit", navigatedAt, navigatedAt);
         for(const [key,target] of this.fillTargets)if(target.target_id===targetId&&target.document_id!==documentId)this.fillTargets.delete(key);
+        this.onDocumentCommitted?.(targetId, documentId, message.sessionId, message.params?.frame?.url ?? "");
       }
     }
     if (message?.method === "Page.loadEventFired") {
-      const committed = this.pageFramesByTarget.get(this.targetsBySession.get(message.sessionId))?.navigatedAt;
+      const loadTargetId = this.targetsBySession.get(message.sessionId);
+      const committed = this.pageFramesByTarget.get(loadTargetId)?.navigatedAt;
       if (committed) this.pageTiming?.("page_load", committed, performance.timeOrigin + performance.now());
+      if (loadTargetId) this.onDocumentLoaded?.(loadTargetId, this.documentIdsByTarget.get(loadTargetId) ?? null, message.sessionId);
     }
     recordFocusWorld(this,message);
     if (message?.method === "Browser.downloadWillBegin") {

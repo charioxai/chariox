@@ -241,7 +241,7 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 workflow_node_run_id,
                 Some((&run).into()),
             )?;
-            self.app.record_notice(
+            self.app.record_error_notice(
                 session_id,
                 Some(provider_run_id),
                 self.app.attachments.list_session_attachment_ids(session_id),
@@ -311,7 +311,7 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 workflow_run_id,
                 workflow_node_run_id,
             );
-            self.app.record_notice(
+            self.app.record_error_notice(
                 session_id,
                 Some(provider_run_id),
                 self.app.attachments.list_session_attachment_ids(session_id),
@@ -380,6 +380,7 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 settlement_requested: true,
                 active_tools: Default::default(),
                 active_tool_started_at_ms: Default::default(),
+                active_tool_output: Default::default(),
                 active_background_tools: Default::default(),
             });
     }

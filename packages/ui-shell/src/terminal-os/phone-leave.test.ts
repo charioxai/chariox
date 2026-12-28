@@ -215,3 +215,17 @@ test("row 1394: the Start panel, the model sheet and the screenshot editor's dia
     assert.match(phoneWorkSheetStyles, /dialog\.ds-modal\[data-leaving\]::backdrop \{ animation: phone-dialog-shade-leaves/)
   } finally { page.remove() }
 })
+
+test("row 2590: phone window switcher preview preserves normal start alignment instead of inheriting center alignment", () => {
+  const page = document.createElement("div"); page.className = "terminal-os"
+  page.innerHTML = '<div class="phone-switcher"><div class="phone-switcher-surface"><div class="phone-cards"><article class="phone-card"><div class="phone-card-screen"><div class="phone-card-preview"><div data-preview-window="w1"><p>About</p></div></div></div></article></div><p class="phone-switcher-empty">No open windows</p></div></div>'
+  document.body.append(page)
+  try {
+    const switcher = page.querySelector(".phone-switcher")!
+    const preview = page.querySelector(".phone-card-preview")!
+    const empty = page.querySelector(".phone-switcher-empty")!
+    assert.deepEqual(declared(phoneShellStyles, switcher, "text-align"), [], ".phone-switcher must not impose text-align: center on previewed windows")
+    assert.equal(declared(phoneShellStyles, preview, "text-align").at(-1), "start", ".phone-card-preview must establish normal start text alignment")
+    assert.equal(declared(phoneShellStyles, empty, "text-align").at(-1), "center", ".phone-switcher-empty keeps centered empty-state text")
+  } finally { page.remove() }
+})

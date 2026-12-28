@@ -1485,9 +1485,10 @@ impl KernelRuntimeState {
         // spent (or the refusal is final), not at the first refused start.
         let mut start_will_be_retried = false;
         // Refusals that waiting cannot change are final at once: a deadline that has
-        // ended, a declined Vault unlock, and a provider account that is not signed
-        // in. A usage limit is not final: it resets.
+        // ended, a declined Vault unlock, a provider account that is not signed in, and
+        // a model the account's list does not offer. A usage limit is not final: it resets.
         if crate::error::is_agent_deadline_refusal(e)
+            || super::agent_model_resolution::is_model_refusal(e)
             || matches!(
                 e,
                 DaemonError::VaultUnlock {
@@ -1651,18 +1652,27 @@ impl KernelRuntimeState {
             }
             return Ok(());
         }
-        self.owned.record_notice_for_agent(
+        let (notice_kind, notice_text) = if state == "failed" {
+            (
+                crate::history::RuntimeNoticeKind::Error,
+                ledger::opencode_steer_conflict_notice(event.sequence),
+            )
+        } else {
+            let kind = match event.state.as_str() {
+                "accepted" | "pending" => crate::history::RuntimeNoticeKind::Internal,
+                _ => crate::history::RuntimeNoticeKind::Status,
+            };
+            (kind, ledger::receipt_notice(&event))
+        };
+        self.owned.record_notice_for_agent_with_kind(
             room,
             None,
             Some(agent),
             self.owned
                 .attachment_store
                 .list_session_attachment_ids(room),
-            if state == "failed" {
-                ledger::opencode_steer_conflict_notice(event.sequence)
-            } else {
-                ledger::receipt_notice(&event)
-            },
+            notice_kind,
+            notice_text,
         );
         Ok(())
     }

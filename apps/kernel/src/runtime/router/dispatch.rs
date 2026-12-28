@@ -227,21 +227,19 @@ impl CommandRouter {
                     number,
                     handler: crate::local::CallHandlerChoice::Person,
                 } => crate::calls::emergency::normalize_dial_number(number)
-                    .is_ok_and(|dial| crate::calls::emergency::is_emergency_number(&dial, &[])),
+                    .is_ok_and(|dial| self.runtime_state.is_emergency_call_number(&dial)),
                 _ => false,
             },
             LocalDaemonRequest::RespondToInteraction(respond) => {
-                respond.interaction_id.starts_with("call-ring-")
-                    && matches!(
-                        respond.choice_id.as_str(),
-                        "answer" | "decline" | "agent_answers"
-                    )
-                    && respond
-                        .custom_reply
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty()
+                crate::runtime::state::calls_runtime::answerable_while_locked(
+                    &respond.interaction_id,
+                    &respond.choice_id,
+                ) && respond
+                    .custom_reply
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
             }
             _ => false,
         };
@@ -372,8 +370,22 @@ impl CommandRouter {
         self.audit_access_terminal_attempt(&command, &request)?;
         if let LocalDaemonRequest::RespondToInteraction(answer) = &request {
             if answer.session_id == crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE {
+                // Row 2248: the owner's own agent may answer a Bluetooth device's own PIN or
+                // passkey confirmation card, while access/passkey/Vault/payment cards and
+                // outside-agent or guest callers stay terminal-only.
+                let owners_agent_bluetooth_pair = answer
+                    .interaction_id
+                    .starts_with(crate::runtime::state::device_runtime::BLUETOOTH_PAIR_CARD_PREFIX)
+                    && (command.reach_caller_id().is_some()
+                        || matches!(
+                            command.forwarded_for_agent,
+                            Some(crate::runtime::command::ForwardedAgent::InChariox { .. })
+                        ))
+                    && self.runtime_state.carries_owners_consent(&command)
+                    && !self.runtime_state.reach_answer_person_only(answer);
                 if command.caller.connection_class
                     != Some(crate::local::KernelConnectionClass::Terminal)
+                    && !owners_agent_bluetooth_pair
                 {
                     return Err(crate::runtime::kernel_access::error(
                         "only a terminal can answer access decisions",
@@ -432,6 +444,11 @@ impl CommandRouter {
                 return result;
             }
         };
+        if let Err(error) = self.authorize_slice_request(&command, &request) {
+            let result = Err(error);
+            log_command_completed(&command_trace, &result);
+            return result;
+        }
         let view_user_id =
             request_room_member_user_id(&self.runtime_state, &command, &request, &caller_user_id);
         if !notify_resource_changes
@@ -467,7 +484,7 @@ impl CommandRouter {
         if command.caller.connection_class == Some(crate::local::KernelConnectionClass::KernelAgent)
             && matches!(&request, LocalDaemonRequest::RespondToInteraction(answer)
                 if command.reach_caller_id().is_none()
-                    || self.runtime_state.reach_answer_person_only(answer))
+                    || self.runtime_state.reach_answer_person_only_for(answer, command.reach_caller_id().as_deref()))
         {
             return Err(crate::runtime::kernel_access::error(
                 "agents cannot answer approvals; the user answers in a Chariox terminal",

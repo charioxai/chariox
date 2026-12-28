@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1086 (P1): the kernel's relay connection follows the machine's active network. Driven
 //! through the connector's real entry points with a network path the test feeds.
 use super::super::{
@@ -804,4 +806,138 @@ async fn row_2074_a_resting_connector_stops_at_once() {
     sleep(Duration::from_millis(1500)).await;
     stop_tx.send(true).unwrap();
     assert!(timeout(Duration::from_secs(1), connector).await.is_ok());
+}
+
+/// Row 2138: changing relay settings while paused in drop backoff ends the wait at once and
+/// resets the backoff, while unrelated daemon config updates leave the backoff intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn row_2138_relay_settings_change_ends_drop_backoff_at_once() {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _home = RelayTestHome::new();
+    let (_path_tx, path_rx) = watch::channel(on("127.0.0.1"));
+
+    // Relay 1 acknowledges registration and immediately closes, driving DropBackoff past 8 s
+    // after four short links (~1 s + 2 s + 4 s -> >= 8 s pause).
+    let flaky_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flaky_url = format!("ws://{}", flaky_listener.local_addr().unwrap());
+    let (flaky_tx, mut flaky_rx) = tokio::sync::mpsc::unbounded_channel();
+    let flaky_relay = tokio::spawn(async move {
+        let mut peers = tokio::task::JoinSet::new();
+        loop {
+            let Ok((stream, _)) = flaky_listener.accept().await else {
+                break;
+            };
+            let dropped = flaky_tx.clone();
+            peers.spawn(async move {
+                let Ok(mut socket) =
+                    crate::transport::relay_socket_connect::accept_as_relay(stream).await
+                else {
+                    return;
+                };
+                crate::transport::relay_socket_connect::acknowledge_test_registration(&mut socket)
+                    .await;
+                let _ = socket.close(None).await;
+                let _ = dropped.send(());
+            });
+        }
+    });
+
+    let mut initial = DaemonConfig::for_tests();
+    initial.relay_url = Some(flaky_url);
+    initial.relay_token = Some("flaky-token".into());
+    let app = DaemonApp::bootstrap(initial).unwrap();
+    let settings = app.config_projection_store();
+    let state = Arc::new(RwLock::new(RelayClientState::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let connector = tokio::spawn(run_daemon_relay_connector_with_network(
+        Arc::new(Mutex::new(app)),
+        Arc::clone(&state),
+        stop_rx,
+        path_rx,
+    ));
+
+    // Wait for four short links so DropBackoff is at >= 8 s.
+    for attempt in 1..=4 {
+        timeout(Duration::from_secs(12), flaky_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("flaky drop #{attempt} did not arrive"))
+            .expect("flaky relay channel stayed open");
+    }
+    sleep(Duration::from_millis(250)).await;
+
+    // An unrelated daemon config update must NOT cut drop backoff short.
+    let mut unrelated = settings.snapshot();
+    unrelated.cloud_store_url = Some("https://unrelated.example.test".into());
+    settings.update(unrelated);
+    assert!(
+        timeout(Duration::from_millis(500), flaky_rx.recv())
+            .await
+            .is_err(),
+        "unrelated config update must not end drop backoff"
+    );
+
+    // Changing relay settings during the >= 8 s pause must connect to Relay 2 at once.
+    // Relay 2 closes its first link to prove DropBackoff was reset (Drop 1 ~1 s, not Drop 5 >= 16 s)
+    // and holds the second link open.
+    let healthy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy_url = format!("ws://{}", healthy_listener.local_addr().unwrap());
+    let (healthy_tx, mut healthy_rx) = tokio::sync::mpsc::unbounded_channel();
+    let healthy_relay = tokio::spawn(async move {
+        let mut peers = tokio::task::JoinSet::new();
+        let mut count = 0usize;
+        loop {
+            let Ok((stream, _)) = healthy_listener.accept().await else {
+                break;
+            };
+            count += 1;
+            let registered = healthy_tx.clone();
+            let close_immediately = count == 1;
+            peers.spawn(async move {
+                let Ok(mut socket) =
+                    crate::transport::relay_socket_connect::accept_as_relay(stream).await
+                else {
+                    return;
+                };
+                crate::transport::relay_socket_connect::acknowledge_test_registration(&mut socket)
+                    .await;
+                let _ = registered.send(count);
+                if close_immediately {
+                    let _ = socket.close(None).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+                drop(socket);
+            });
+        }
+    });
+
+    let mut updated = settings.snapshot();
+    updated.relay_url = Some(healthy_url.clone());
+    updated.relay_token = Some("healthy-token".into());
+    settings.update(updated);
+
+    let first_connect = timeout(Duration::from_secs(3), healthy_rx.recv()).await;
+    let second_connect = if matches!(first_connect, Ok(Some(1))) {
+        timeout(Duration::from_secs(4), healthy_rx.recv())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let _ = stop_tx.send(true);
+    let stopped = timeout(Duration::from_secs(5), connector).await;
+    flaky_relay.abort();
+    healthy_relay.abort();
+
+    assert!(
+        matches!(first_connect, Ok(Some(1))),
+        "Row 2138: relay settings change during >= 8 s drop backoff must connect within 3 s"
+    );
+    assert_eq!(
+        second_connect,
+        Some(2),
+        "Row 2138: drop backoff must reset on relay settings change (Drop 1 ~1 s, not Drop 5 >= 16 s)"
+    );
+    assert!(stopped.is_ok(), "the connector stops cleanly");
 }

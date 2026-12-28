@@ -312,11 +312,18 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     let cleanup_resource =
         cleanup_request_resource(&request).map(|(code, id)| (code, id.to_string()));
     let expected_public_key = target_public_key.to_string();
-    let is_peer_direct_signaling = matches!(
+    // Relay-bound control messages must traverse the relay socket (never peer_direct)
+    // so the relay attaches fresh key-bound caller_identity and cold-start install does
+    // not dial a premature K2K link on the worker's unbound bootstrap token.
+    let relay_only = matches!(
         request,
-        RelayPeerRequest::PeerDirectConnect { .. } | RelayPeerRequest::PeerDirectRenew { .. }
+        RelayPeerRequest::PeerDirectConnect { .. }
+            | RelayPeerRequest::PeerDirectRenew { .. }
+            | RelayPeerRequest::InstallManagedSliceRelayToken { .. }
+            | RelayPeerRequest::ConfirmManagedSliceRelayToken { .. }
+            | RelayPeerRequest::RefreshManagedSliceRelayToken { .. }
     );
-    if !is_peer_direct_signaling {
+    if !relay_only {
         let direct = Arc::clone(&state.read().await.peer_direct);
         direct
             .start_paired_link(config, state, &expected_kernel_id, target_public_key)
@@ -350,7 +357,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         )?;
         guard.next_peer_request_id += 1;
         let request_id = format!("daemon-peer-{}", guard.next_peer_request_id);
-        let sent_direct = !is_peer_direct_signaling
+        let sent_direct = !relay_only
             && guard.peer_direct.try_send_peer_request(
                 &expected_kernel_id,
                 &expected_public_key,
@@ -408,7 +415,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     let may_run_again = super::peer_replay::may_run_again(&request);
     if !sent_direct {
         let outgoing_tx = outgoing_tx.expect("relay sender checked at enqueue");
-        if !is_peer_direct_signaling && router_opt.is_some() {
+        if !relay_only && router_opt.is_some() {
             peer_direct.ensure_direct_channel_background(
                 router_opt,
                 config.clone(),
@@ -762,6 +769,38 @@ pub(crate) fn managed_slice_home_public_key(
         .then(|| owner.clone())
 }
 
+/// Whether a failed peer response should evict an unpinned cached key for `target_ref`.
+///
+/// A non-retryable refusal from the peer itself after decryption (such as `no_active_prompt`
+/// or a missing lease/agent) means the worker read the encrypted request, so keeping the
+/// cached key avoids an unnecessary metadata lookup or retry backoff on an immediate follow-up.
+/// Any transport, crypto, timeout, retryable, relay, auth, or `invalid_request` error (which a
+/// peer returns when it cannot decrypt with a stale key) still forgets the unpinned key.
+fn should_forget_peer_public_key_on_error(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::RelayPeerCleanupAbsent { .. } => false,
+        DaemonError::RelayTransport {
+            operation: "read relay peer response",
+            code,
+            retryable: false,
+            ..
+        } => {
+            error.is_peer_answer_lost()
+                || chariox_relay::protocol::REFUSALS_IN_THE_TARGETS_NAME.contains(&code.as_str())
+                || matches!(
+                    code.as_str(),
+                    "invalid_request"
+                        | "invalid_runtime_identifier"
+                        | "unauthorized"
+                        | "authorization_denied"
+                        | "action_not_allowed"
+                        | "target_not_allowed"
+                )
+        }
+        _ => true,
+    }
+}
+
 pub(crate) async fn enqueue_peer_request_via_connected_relay_authorized(
     config: &crate::config::DaemonConfig,
     state: &Arc<RwLock<RelayClientState>>,
@@ -835,8 +874,10 @@ pub(crate) async fn enqueue_peer_request_via_connected_relay_authorized(
     let state = Arc::clone(state);
     Ok(RelayPeerResponseWaiter::new(async move {
         let result = waiter.await_response().await;
-        if result.is_err() {
-            state.write().await.forget_peer_public_key(&target_ref);
+        if let Err(ref error) = result {
+            if should_forget_peer_public_key_on_error(error) {
+                state.write().await.forget_peer_public_key(&target_ref);
+            }
         }
         result
     })
@@ -1777,6 +1818,184 @@ mod relay_rtt_tests {
                 relay_peer_protocol_version: None,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn connected_peer_request_keeps_cached_key_on_peer_refusal_and_forgets_on_stale_key_or_transport_error(
+    ) {
+        let mut sender_config = crate::config::DaemonConfig::for_tests();
+        sender_config.relay_url = Some("ws://127.0.0.1:1".to_string());
+        sender_config.relay_request_timeout_ms = 500;
+        let target_config = crate::config::DaemonConfig::for_tests();
+        let state = Arc::new(RwLock::new(RelayClientState::default()));
+        let (outgoing_tx, mut priority_rx, _event_rx) = RelayOutgoingSender::channel(8);
+        {
+            let mut guard = state.write().await;
+            guard.test_set_connected_sender(outgoing_tx, "ws://127.0.0.1:1");
+            guard.remember_peer_public_key("worker-1", target_config.relay_public_key.clone());
+        }
+
+        let target = || ClientTarget {
+            daemon_id: Some("worker-1".to_string()),
+            daemon_alias: None,
+        };
+
+        // 1. Non-retryable peer refusals after decryption keep the unpinned cached key (without
+        //    pinning it), so an immediate follow-up succeeds without touching discovery.
+        for (code, message) in [
+            (
+                "no_active_prompt",
+                "session `worker-session` has no active prompt",
+            ),
+            (
+                "relay_request_failed",
+                "session `worker-session` has no active prompt",
+            ),
+        ] {
+            let waiter = enqueue_peer_request_via_connected_relay_with_timeout(
+                &sender_config,
+                &state,
+                target(),
+                RelayPeerRequest::CancelLeasedPrompt {
+                    leased_agent_id: "leased-1".to_string(),
+                    home_prompt_id: "prompt-1".to_string(),
+                    worker_provider_run_id: "run-1".to_string(),
+                },
+                Duration::from_millis(500),
+            )
+            .await
+            .expect("cached key should enqueue without metadata lookup");
+            let RelayEnvelope::DaemonPeerRequest { request_id, .. } = priority_rx
+                .recv()
+                .await
+                .expect("request should reach relay queue")
+            else {
+                panic!("expected daemon peer request");
+            };
+            resolve_pending_peer_response(
+                &state,
+                request_id,
+                RelayPeerResponseEnvelope {
+                    from_daemon_id: "worker-1".to_string(),
+                    encrypted_response: None,
+                    error: Some(chariox_relay::protocol::RelayError {
+                        code: code.to_string(),
+                        message: message.to_string(),
+                        retryable: false,
+                    }),
+                },
+            )
+            .await;
+            assert!(waiter.wait().await.is_err());
+            assert_eq!(
+                state.read().await.peer_public_key("worker-1").as_deref(),
+                Some(target_config.relay_public_key.as_str()),
+                "peer refusal `{code}` must keep the unpinned cached key"
+            );
+            assert!(
+                state
+                    .read()
+                    .await
+                    .pinned_peer_public_key("worker-1")
+                    .is_none(),
+                "an unencrypted peer refusal must never pin an unpinned key"
+            );
+        }
+
+        // 2. Cleanup absence (RelayPeerCleanupAbsent) also keeps the unpinned cached key.
+        let waiter = enqueue_peer_request_via_connected_relay_with_timeout(
+            &sender_config,
+            &state,
+            target(),
+            RelayPeerRequest::DestroyLeasedAgent {
+                leased_agent_id: "leased-gone".to_string(),
+            },
+            Duration::from_millis(500),
+        )
+        .await
+        .expect("cached key should enqueue destroy request");
+        let RelayEnvelope::DaemonPeerRequest { request_id, .. } = priority_rx
+            .recv()
+            .await
+            .expect("destroy request should reach relay queue")
+        else {
+            panic!("expected daemon peer request");
+        };
+        resolve_pending_peer_response(
+            &state,
+            request_id,
+            RelayPeerResponseEnvelope {
+                from_daemon_id: "worker-1".to_string(),
+                encrypted_response: None,
+                error: Some(chariox_relay::protocol::RelayError {
+                    code: "leased_agent_not_found".to_string(),
+                    message: "leased agent `leased-gone` was not found".to_string(),
+                    retryable: false,
+                }),
+            },
+        )
+        .await;
+        assert!(matches!(
+            waiter.wait().await,
+            Err(DaemonError::RelayPeerCleanupAbsent { .. })
+        ));
+        assert_eq!(
+            state.read().await.peer_public_key("worker-1").as_deref(),
+            Some(target_config.relay_public_key.as_str()),
+            "cleanup absence must keep the unpinned cached key"
+        );
+
+        // 3. Stale-key decrypt failure (`invalid_request`), auth/relay refusals, and retryable
+        //    transport errors must still forget the unpinned cached key.
+        for (code, retryable) in [
+            ("invalid_request", false),
+            ("unauthorized", false),
+            ("target_not_allowed", false),
+            ("peer_unavailable", true),
+            ("target_not_connected", true),
+        ] {
+            state
+                .write()
+                .await
+                .remember_peer_public_key("worker-1", target_config.relay_public_key.clone());
+            let waiter = enqueue_peer_request_via_connected_relay_with_timeout(
+                &sender_config,
+                &state,
+                target(),
+                RelayPeerRequest::Ping {
+                    value: code.to_string(),
+                },
+                Duration::from_millis(500),
+            )
+            .await
+            .expect("cached key should enqueue request");
+            let RelayEnvelope::DaemonPeerRequest { request_id, .. } = priority_rx
+                .recv()
+                .await
+                .expect("request should reach relay queue")
+            else {
+                panic!("expected daemon peer request");
+            };
+            resolve_pending_peer_response(
+                &state,
+                request_id,
+                RelayPeerResponseEnvelope {
+                    from_daemon_id: "worker-1".to_string(),
+                    encrypted_response: None,
+                    error: Some(chariox_relay::protocol::RelayError {
+                        code: code.to_string(),
+                        message: format!("simulated {code}"),
+                        retryable,
+                    }),
+                },
+            )
+            .await;
+            assert!(waiter.wait().await.is_err());
+            assert!(
+                state.read().await.peer_public_key("worker-1").is_none(),
+                "error `{code}` (retryable={retryable}) must evict the unpinned cached key"
+            );
+        }
     }
 
     #[test]

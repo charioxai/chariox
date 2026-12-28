@@ -131,7 +131,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
     entries: [
       ...(answer ? [{ entry_index: 2, entry: { kind: "provider_output", text: "The answer", merge_key: "answer" } }] : []),
       { entry_index: 3, entry: { kind: "user_prompt", text: promptText, merge_key: "steering-prompt:steer-1" } },
-      { entry_index: 4, entry: { kind: "notice", text: note } },
+      { entry_index: 4, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: note } },
     ],
   }) as unknown as SessionHistoryOutlineTurn
   for (const [answer, promptText] of [[true, "Also the second file"], [false, "Also check `foo.ts`"]] as const) {
@@ -161,7 +161,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
       { entry_index: 2, entry: { kind: "user_prompt", text: "Confirmed steer", merge_key: "steering-prompt:ok" } },
       { entry_index: 3, entry: { kind: "provider_output", text: "Done.", merge_key: "answer" } },
       { entry_index: 4, entry: { kind: "user_prompt", text: "Unconfirmed steer", merge_key: "steering-prompt:lost" } },
-      { entry_index: 5, entry: { kind: "notice", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+      { entry_index: 5, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
     ],
   } as unknown as SessionHistoryOutlineTurn
   const mixedHtml = renderToStaticMarkup(
@@ -184,7 +184,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
     user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Initial task" } },
     blobs: [{ blob_id: "b-steer", kind: "user_prompt", sequence_start: 2, sequence_end: 2, entry_count: 1 }],
     entries: [
-      { entry_index: 3, entry: { kind: "notice", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+      { entry_index: 3, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
     ],
   } as unknown as SessionHistoryOutlineTurn
   const blobbedHtml = renderToStaticMarkup(
@@ -220,7 +220,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
     completed_at_ms: 1000,
     user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Recovered unconfirmed steer", merge_key: "steering-prompt:root-lost" } },
     entries: [
-      { entry_index: 2, entry: { kind: "notice", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+      { entry_index: 2, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
     ],
   } as unknown as SessionHistoryOutlineTurn
   const rootUnconfirmedHtml = renderToStaticMarkup(
@@ -332,8 +332,8 @@ test("an open turn says under the prompt that another machine has not confirmed 
         lifecycle,
         user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Check the build" } },
         entries: [
-          { entry_index: 2, entry: { kind: "notice", text: "Helper: Worker connection uncertain. The kernel is checking for reconnection." } },
-          { entry_index: 3, entry: { kind: "notice", text: note } },
+          { entry_index: 2, entry: { kind: "notice", notice_kind: "status", text: "Helper: Worker connection uncertain. The kernel is checking for reconnection." } },
+          { entry_index: 3, entry: { kind: "notice", notice_kind: "status", notice_reason: "prompt_unconfirmed", text: note } },
           ...(answer ? [{ entry_index: 6, entry: { kind: "provider_output", text: "The answer", merge_key: "answer" } }] : []),
         ],
         // The kernel reports the same sentence as an error each time it asks again; the page folds those away.
@@ -365,10 +365,44 @@ test("Row 1643: the conversation says a permission change in the words of the me
       session={{ kernelId: "k1" as never, roomId: "r1" } as never}
     />,
   )
-  assert.match(html, /data-room-notices[^]*Permission changed to Full access by you\./, "older history, above the turns")
-  assert.match(html, /Permission changed to Ask first by you\./, "inside a turn")
+  assert.match(html, /data-room-notices[^]*Permission changed to Full access\./, "older history, above the turns")
+  assert.match(html, /Permission changed to Ask first\./, "inside a turn")
   assert.doesNotMatch(html, /changed to (yolo|required)/)
   assert.match(html, /Leave my word yolo alone/, "what a person wrote stays as written")
+})
+
+test("Row 2175: kernel notices about cost, time limits, sudo, sign-in and lost context render in the conversation while internal plumbing stays hidden", () => {
+  const notice = (entry_index: number, text: string, notice_kind: "status" | "internal" = "status") => ({ entry_index, entry: { kind: "notice", text, notice_kind } })
+  const turn = {
+    turn_id: "turn-2175", started_at_ms: Date.now() - 60_000, lifecycle: "completed",
+    user_prompt: { entry_index: 3, entry: { kind: "user_prompt", text: "Continue the work" } },
+    entries: [
+      notice(4, "Agent worker's time limit ends in about 5 minutes."),
+      notice(5, "Claude compaction failed. The next turn will start a new native session with the protected conversation handoff."),
+      notice(6, "Attachment `att-1` queued prompt `p1` for agent `a1`.", "internal"),
+      notice(7, "Agent inbox: event 9 from parent (message)", "internal"),
+    ],
+  } as unknown as SessionHistoryOutlineTurn
+  const html = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{
+        turns: [turn],
+        notices: [
+          notice(1, "Instructions changed by you."),
+          notice(2, "Kernel restart ended a sudo window (fail closed); it may already have ended before restart. Any open work continues as a regular agent. Enter /sudo again with a fresh passkey to re-elevate."),
+        ],
+        blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null,
+      } as never}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(html, /data-room-notices[^]*Instructions changed by you\./)
+  assert.match(html, /Kernel restart ended a sudo window/)
+  assert.match(html, /time limit ends in about 5 minutes\./)
+  assert.match(html, /Claude compaction failed\./)
+  assert.doesNotMatch(html, /Attachment `att-1` queued prompt/)
+  assert.doesNotMatch(html, /Agent inbox: event 9/)
 })
 
 test("row 1509: failed unresponsive turn explains why in plain words and clears running tool indicators at once", () => {
@@ -508,4 +542,113 @@ test("row 1967: the Room's line about a phone call opens exactly that call, next
   assert.deepEqual(opened, [["k1", "recents", "call-7"]])
   await act(async () => { there.click() })
   assert.deepEqual(opened[1], ["phone-2", "recents", "call-8"], "a call of another machine's phone opens there")
+})
+
+test("row 2468: agent pane keeps a live working clock in the transcript while continuing across a tool reload between turns", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  const since = Date.now() - 4_000
+  const shell = await mount(t, {
+    beforeStart: ({ kernel }) => {
+      kernel.working = true
+      kernel.openTurn = null
+      kernel.agentLiveness = {
+        last_activity_at_ms: since,
+        waiting_on: { kind: "provider", detail: "Continuing", since_ms: since },
+      }
+    },
+  })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+
+  const pane = shell.doc.querySelector("[data-room-pane='agent-1']")!
+  assert.ok(pane, "agent pane is mounted")
+  const continuing = pane.querySelector("[data-continuing-indicator]")
+  assert.ok(continuing, "working agent between settled turns must show continuing indicator in transcript")
+  assert.match(continuing.textContent ?? "", /Working/, "continuing indicator shows Working")
+  assert.match(continuing.textContent ?? "", /4s/, "continuing indicator shows elapsed reload time")
+})
+
+test("v0.1.3 failed turn: error stands once in the red box without a duplicate status stopped row", () => {
+  const renderFailed = (outcome: Record<string, unknown>, notices: readonly string[]) => {
+    const turn = {
+      turn_id: "turn-failed-1",
+      started_at_ms: 1_000,
+      completed_at_ms: 2_000,
+      lifecycle: "failed",
+      outcome,
+      user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Inspect the layout." } },
+      entries: notices.map((text, index) => ({
+        entry_index: index + 2,
+        entry: { kind: "notice", agent_id: "a1", text },
+      })),
+    } as unknown as SessionHistoryOutlineTurn
+    return renderToStaticMarkup(
+      <RoomTranscript
+        agentId="a1"
+        transcript={{ turns: [turn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+        session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+      />,
+    )
+  }
+
+  const streamEndedHtml = renderFailed(
+    { kind: "stream_ended", reason: "The provider stopped responding, so Chariox stopped this reply.", retryable: true },
+    [
+      "tour-agent stopped: The provider stopped responding, so Chariox stopped this reply. Send the request again.",
+      "Permission changed to Full access.",
+      "Live voice stopped: The phone's voice took over.",
+    ],
+  )
+  assert.equal((streamEndedHtml.match(/class="ap-error-final"/g) ?? []).length, 1, "red error box renders once")
+  assert.equal(
+    (streamEndedHtml.match(/The provider stopped responding, so Chariox stopped this reply\./g) ?? []).length,
+    1,
+    "error reason appears once (in the red box only), not repeated in a status row above it",
+  )
+  assert.doesNotMatch(streamEndedHtml, /tour-agent stopped:/, "duplicate stopped status row is suppressed")
+  assert.match(streamEndedHtml, /Permission changed to Full access\./, "unrelated status notices stay visible")
+  assert.match(streamEndedHtml, /Live voice stopped: The phone&#39;s voice took over\.|Live voice stopped: The phone's voice took over\./, "unrelated stopped notices stay visible")
+
+  const usageLimitHtml = renderFailed(
+    { kind: "usage_limit", reason: "Claude reached its usage limit. Try again after 12:00.", retryable: false },
+    ["tour-agent stopped: Claude reached its usage limit."],
+  )
+  assert.equal((usageLimitHtml.match(/class="ap-error-final"/g) ?? []).length, 1, "usage-limit red box renders once")
+  assert.doesNotMatch(usageLimitHtml, /tour-agent stopped:/, "duplicate usage-limit stopped status row is suppressed")
+})
+
+test("Row 2589: mid-turn model switch status shows display name without raw slug or 'by you'", () => {
+  const notice = { entry_index: 3, entry: { kind: "notice", text: "Model changes to opencode/mimo-v2.6-flash-free by you when this turn ends." } }
+  const turn = {
+    turn_id: "turn-1", started_at_ms: Date.now() - 60_000, lifecycle: "open",
+    user_prompt: { entry_index: 2, entry: { kind: "user_prompt", text: "OPEN_TODO: Open an app for me." } },
+    entries: [notice],
+  } as unknown as SessionHistoryOutlineTurn
+  const html = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{ turns: [turn], notices: [], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null } as never}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(html, /Model changes to MiMo V2\.6 Flash Free when this turn ends\./)
+  assert.doesNotMatch(html, /opencode\/mimo-v2\.6-flash-free/)
+  assert.doesNotMatch(html, /by you/)
+
+  const catalogHtml = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      catalog={{ connected: ["opencode"], default: {}, all: [{ id: "opencode", name: "OpenCode Zen", models: { "customx-v1": { id: "customx-v1", name: "CustomX V1", status: "active", variants: {} } } }] }}
+      transcript={{
+        turns: [{
+          ...turn,
+          entries: [{ entry_index: 3, entry: { kind: "notice", text: "Model changes to opencode/customx-v1 by you when this turn ends." } }],
+        }],
+        notices: [], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null,
+      } as never}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(catalogHtml, /Model changes to CustomX V1 when this turn ends\./)
+  assert.doesNotMatch(catalogHtml, /opencode\/customx-v1/)
 })

@@ -3,7 +3,7 @@
 import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { ActionButton } from "../../../design-system/ActionButton.js"
 import { memo, useState } from "react"
-import { type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
+import { describeCallEndCause, type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
 import { formatCallDuration, formatDialNumber, matchContactForNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
 import { formatRecentTimestamp } from "../../recent-timestamp.js"
@@ -22,6 +22,10 @@ function callLabel(call: CallSnapshot): string {
   const dir = call.direction === "inbound" ? "Incoming" : "Outgoing"
   if (call.answered_at_ms !== undefined && call.ended_at_ms !== undefined) {
     return `${dir} · ${formatCallDuration(call.answered_at_ms, call.ended_at_ms)}`
+  }
+  const described = describeCallEndCause(call)
+  if (described && call.end_cause !== "no_answer") {
+    return `Outgoing · ${described.listLabel}`
   }
   return dir
 }
@@ -227,6 +231,14 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
         <small className="phone-row-meta">{callLabel(entry)} · {formatRecentCallTimestamp(entry.started_at_ms, nowMs ?? Date.now())}</small>
         {handlerText ? <small className="phone-row-meta" data-call-detail-handler>{handlerText}</small> : null}
       </div>
+      {(() => {
+        const described = describeCallEndCause(entry)
+        return described && entry.end_cause !== "no_answer" ? (
+          <div className="phone-detail-card" data-call-detail-end-reason>
+            <p className="phone-detail-text">{described.detail}</p>
+          </div>
+        ) : null
+      })()}
       <CallVoiceFallbackBanner voiceFallback={voiceFallback} onOpenVoiceSettings={onOpenVoiceSettings} />
       {summary || instruction ? (
         <div className="phone-detail-card">

@@ -144,3 +144,79 @@ test('MP-08/MP-10/MP-11: viewer reserves decoded intrinsic image geometry across
   assert.equal(result.replacedInflight.pending.h, 300, 'replaced image uses new intrinsic size while new bytes are in transit')
   assert.equal(result.replacedBroken.pending.h, 0, 'clearing intrinsic size on broken/pending replacement resets placeholder to 0x0')
 })
+
+test('Row 2546: ratio-only chariox-intrinsic ("W:H") keeps viewBox-only SVGs at container size with zero layout shift when bytes arrive', async t => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM_EXECUTABLE,
+    headless: true,
+    args: ['--disable-dev-shm-usage'],
+  })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 768, height: 842 }, deviceScaleFactor: 1 })
+  await page.route('**/*', route => route.request().url() === 'https://viewer.invalid/'
+    ? route.fulfill({ contentType: 'text/html', body: '<!doctype html><style>*{margin:0}#pane{--mirror-frame-width:768px;--mirror-frame-height:842px;width:768px;height:842px}</style><div id="pane"></div>' })
+    : route.abort())
+  await page.goto('https://viewer.invalid/')
+  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+
+  const viewBoxSvg = (key, vw, vh, fill) => {
+    const bytes = Buffer.from(`<svg viewBox="0 0 ${vw} ${vh}" xmlns="http://www.w3.org/2000/svg"><rect width="${vw}" height="${vh}" fill="${fill}"/></svg>`)
+    return { key, resource_id: createHash('sha256').update(bytes).digest('hex'), mime_type: 'image/svg+xml', data_base64: bytes.toString('base64') }
+  }
+  const r5 = viewBoxSvg('r5', 300, 300, '#224488')
+  const r6 = viewBoxSvg('r6', 600, 300, '#884422')
+
+  const result = await page.evaluate(async ({ r5, r6 }) => {
+    const r = new Mirror.BrowserMirror2Renderer(document.querySelector('#pane'), async () => ({ accepted: true }))
+    await r.ready()
+    const base = {
+      wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd1',
+      css_width: 768, css_height: 842, device_scale_factor: 1,
+      scroll: [0, 0], focused: null, selection: null, resources: [], tiles: [],
+    }
+    const raf = win => new Promise(resolve => win.requestAnimationFrame(() => win.requestAnimationFrame(resolve)))
+    const boxOf = id => {
+      const b = r.frame.contentDocument.getElementById(id).getBoundingClientRect()
+      return [Number(b.width.toFixed(2)), Number(b.height.toFixed(2))]
+    }
+
+    await r.apply({
+      ...base, base_sequence: null, sequence: 1, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false,
+      nodes: [
+        { id: 'n1', kind: 'document', parent: null },
+        { id: 'n2', kind: 'element', tag: 'html', parent: 'n1' },
+        { id: 'n3', kind: 'element', tag: 'head', parent: 'n2' },
+        { id: 'n4', kind: 'element', tag: 'style', parent: 'n3', css: '*{margin:0;border:0}img{display:block}.icon{width:41px}#below{width:651px;height:80px}' },
+        { id: 'n5', kind: 'element', tag: 'body', parent: 'n2' },
+        { id: 'n6', kind: 'element', tag: 'div', parent: 'n5', attrs: { class: 'icon' } },
+        { id: 'n7', kind: 'element', tag: 'img', parent: 'n6', res: 'r5', attrs: { id: 'sq', 'chariox-intrinsic': '150:150' } },
+        { id: 'n8', kind: 'element', tag: 'div', parent: 'n5', attrs: { class: 'icon' } },
+        { id: 'n9', kind: 'element', tag: 'img', parent: 'n8', res: 'r6', attrs: { id: 'wide', 'chariox-intrinsic': '300:150' } },
+        { id: 'n10', kind: 'element', tag: 'img', parent: 'n5', res: 'r5', attrs: { id: 'bad_zero', 'chariox-intrinsic': '0:150' } },
+        { id: 'n11', kind: 'element', tag: 'img', parent: 'n5', res: 'r5', attrs: { id: 'bad_inject', 'chariox-intrinsic': '150:150" onload="x' } },
+        { id: 'n12', kind: 'element', tag: 'div', parent: 'n5', attrs: { id: 'below' } },
+      ],
+    })
+    const win = r.frame.contentWindow
+    let cls = 0
+    const po = new win.PerformanceObserver(list => { for (const e of list.getEntries()) if (!e.hadRecentInput) cls += e.value })
+    po.observe({ type: 'layout-shift', buffered: true })
+    await raf(win)
+    const inflight = { sq: boxOf('sq'), wide: boxOf('wide'), bad_zero: boxOf('bad_zero'), bad_inject: boxOf('bad_inject') }
+
+    await r.apply({ ...base, base_sequence: 1, sequence: 2, reset: false, resources: [r5, r6], ops: [] })
+    await raf(win)
+    po.disconnect()
+    const settled = { sq: boxOf('sq'), wide: boxOf('wide') }
+    r.close()
+    return { inflight, settled, cls }
+  }, { r5, r6 })
+
+  assert.deepEqual(result.inflight.sq, [41, 41], '1:1 ratio-only placeholder fills 41px container instead of inflating to 150x150')
+  assert.deepEqual(result.settled.sq, [41, 41])
+  assert.deepEqual(result.inflight.wide, [41, 20.5], '2:1 ratio-only placeholder preserves 2:1 ratio inside 41px container')
+  assert.deepEqual(result.settled.wide, [41, 20.5])
+  assert.equal(result.inflight.bad_zero[1], 0, 'zero ratio-only intrinsic falls back to 0x0')
+  assert.equal(result.inflight.bad_inject[1], 0, 'malformed ratio-only intrinsic falls back to 0x0')
+  assert.equal(result.cls, 0, `arriving viewBox-only SVGs must produce zero layout shift (got cls=${result.cls})`)
+})

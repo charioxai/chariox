@@ -271,9 +271,6 @@ pub mod visible_region_capture;
 pub mod web_bot_auth_runtime;
 pub use runtime_tool_call_activity::RuntimeToolCallActivity;
 
-/// When Cloud's kernel directory was read, and the kernels it listed as unlinked.
-pub type UnlinkedKernels = (u64, BTreeSet<String>);
-
 #[cfg(any(test, feature = "test-support"))]
 pub struct InboxDeliveryTracker {
     pub in_flight: std::sync::atomic::AtomicUsize,
@@ -347,6 +344,7 @@ pub struct KernelRuntimeState {
     /// (local token or relay client), not from a granted or launched agent.
     pub terminal_caller: bool,
     pub interaction_answerer: Option<crate::runtime::command::KernelCaller>,
+    pub forwarded_answering_assistant: Option<String>,
     pub relay_peer_authority: Option<crate::runtime::relay_peer_authority::RelayPeerAuthority>,
     pub forwarded_peer_binding: Option<forwarded_peer_authority::ForwardedPeerBinding>,
     pub gateway_requester: Option<gateway_requester::GatewayRequester>,
@@ -388,6 +386,9 @@ pub struct KernelRuntimeState {
     pub kernel_resource_changes: crate::boundary_stores::KernelResourceChanges,
     /// Protocol 1025: the person's open UI surfaces and the agent calls on them.
     pub ui_surfaces: crate::runtime::ui_surface::UiSurfaces,
+    /// Row 2493: latest one-shot deferred page reveal on unlock per owner (generation + abort handle).
+    pub pending_person_pages:
+        Arc<std::sync::Mutex<BTreeMap<String, (u64, tokio::task::AbortHandle)>>>,
     /// Row 1473: App prompts to an agent waiting on the person's first-use card.
     pub app_agent_prompts: app_agent_prompt_card::HeldAppPrompts,
     pub peer_file_watches: Arc<file_watch_runtime::PeerFileWatches>,
@@ -395,8 +396,7 @@ pub struct KernelRuntimeState {
     pub created_peer_release: Arc<tokio::sync::Mutex<()>>,
     /// The mark of the phone sign-in notices this machine read last.
     pub phone_sign_in_notices_read: crate::runtime::person_inbox::phone_sign_in::NoticesRead,
-    /// When Cloud's kernel directory was last read, and the kernels it listed as unlinked.
-    pub unlinked_kernels: Arc<std::sync::Mutex<Option<UnlinkedKernels>>>,
+    pub peer_directory: Arc<std::sync::Mutex<peer_agent_follow::PeerDirectory>>,
     pub lifecycle_sweeps: lifecycle_sweep_flight::SweepFlight,
     pub slice_auth_inspections: slice_auth_inspection::SliceAuthInspections,
     /// Parents holding a finished child's wake for the siblings still working.
@@ -412,6 +412,7 @@ pub struct KernelRuntimeState {
     pub unpaired_peer_follow_settlements: lifecycle_sweep_flight::SweepFlight,
     /// The work the lifecycle sweep started for a task and does not wait for, once per task and kind.
     pub task_work: task_work_flight::TaskWorkFlight,
+    pub prompt_abort_cleanup_notices: prompt_abort_settlement_runtime::PromptAbortCleanupNotices,
     pub trigger_firings: agent_trigger_firings::TriggerFirings,
     /// What the person granted with "Allow for this session" on Claude permission prompts, per
     /// agent, so a restarted Claude process starts with it again.
@@ -420,6 +421,10 @@ pub struct KernelRuntimeState {
     pub terminal_input_grants: agent_grants::AgentGrants,
     /// The agents whose watched commands and jobs a person allowed outside the provider sandbox.
     pub watched_process_grants: agent_grants::AgentGrants,
+    /// The startup task holds only a weak reference until it is polled. Dropping
+    /// the kernel before then must release the durable store's ownership lease.
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    pending_app_startup: Option<Arc<std::sync::Mutex<Option<KernelRuntimeState>>>>,
     /// The only strong handle on the terminal wake driver. The driver holds a runtime copy made
     /// before this field was set, and the Room terminal service and wake registry hold it weakly,
     /// so dropping the runtime frees the kernel instead of leaving a cycle.
@@ -565,6 +570,7 @@ pub struct KernelRuntimeOwnedState {
     pub room_execs: crate::room_exec::RoomExecService,
     pub disk_usage: crate::runtime::disk_usage::DiskUsageStore,
     pub active_file_operations: Arc<std::sync::atomic::AtomicUsize>,
+    pub pending_uploads: Arc<std::sync::Mutex<BTreeMap<uuid::Uuid, tokio::time::Instant>>>,
     pub managed_context_transfers: crate::managed_context::transfer::ManagedContextTransferStore,
     pub environment_execution_gates: environment_execution_gate::EnvironmentExecutionGates,
     pub computer_input_executions:
@@ -642,6 +648,7 @@ pub struct KernelRuntimeOwnedState {
     pub address_book: Arc<address_book::AddressBookLive>,
     pub contact_sync: Arc<contact_sync::ContactSyncLive>,
     pub person_contacts: Arc<person_contacts::PersonContactsLive>,
+    pub low_space_card: Arc<crate::runtime::person_inbox::low_space::LowSpaceCard>,
     pub saving_stopped_card: Arc<crate::runtime::person_inbox::saving_stopped::SavingStoppedCard>,
     pub person_doc: Arc<person_doc::PersonDocLive>,
     pub workflow_design_events: WorkflowDesignEventStore,
@@ -680,6 +687,7 @@ pub struct KernelRuntimeOwnedState {
     /// Set when the kernel starts to stop (a restart or a hot reload): a card that ends from then on
     /// ended because of the stop, not because the owner or the clock decided.
     pub kernel_stopping: Arc<std::sync::atomic::AtomicBool>,
+    pub cloud_account_sign_in: Arc<cloud_account_sign_in::CloudAccountSignInState>,
     pub browser_region_cards: Arc<std::sync::Mutex<BTreeSet<String>>>,
     pub handoff_claims: Arc<std::sync::Mutex<BTreeSet<String>>>,
     pub git_turn_snapshots: crate::git_observer::GitTurnSnapshotStore,
@@ -695,6 +703,7 @@ pub struct KernelRuntimeOwnedState {
     pub agent_message_idempotency: Arc<Mutex<AgentMessageIdempotencyStore>>,
     pub agent_run_waiters: agent_run_waiters::AgentRunWaiters,
     pub runtime_tool_call_activity: RuntimeToolCallActivity,
+    pub idle_compaction_attempts: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     pub next_provider_process_gc_at_ms: Arc<AtomicU64>,
     pub next_agent_lifecycle_sweep_ms: Arc<AtomicU64>,
     pub task_settlement_revisions: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
@@ -975,6 +984,7 @@ pub use runtime_interaction_owned_state::{
 pub mod account_join_state;
 pub mod browser_input_log;
 pub mod browser_region_card;
+pub mod cloud_account_sign_in;
 pub mod disk_pressure;
 pub mod disk_usage;
 pub mod in_flight_reads;
@@ -1521,6 +1531,7 @@ impl KernelRuntimeState {
             room_request_origin: None,
             terminal_caller: false,
             interaction_answerer: None,
+            forwarded_answering_assistant: None,
             relay_peer_authority: None,
             forwarded_peer_binding: None,
             gateway_requester: None,
@@ -1552,11 +1563,12 @@ impl KernelRuntimeState {
             account_copy_waits: Default::default(),
             kernel_resource_changes,
             ui_surfaces,
+            pending_person_pages: Default::default(),
             app_agent_prompts: Default::default(),
             peer_file_watches: Default::default(),
             created_peer_release: Default::default(),
             phone_sign_in_notices_read: Default::default(),
-            unlinked_kernels: Default::default(),
+            peer_directory: Default::default(),
             lifecycle_sweeps: Default::default(),
             slice_auth_inspections: Default::default(),
             sibling_windows: Default::default(),
@@ -1565,10 +1577,13 @@ impl KernelRuntimeState {
             peer_outcomes_owed_now: Default::default(),
             unpaired_peer_follow_settlements: Default::default(),
             task_work: Default::default(),
+            prompt_abort_cleanup_notices: Default::default(),
             trigger_firings: Default::default(),
             claude_session_grants: claude_permission_rules::StandingGrants::default(),
             terminal_input_grants: agent_grants::AgentGrants::default(),
             watched_process_grants: agent_grants::AgentGrants::default(),
+            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+            pending_app_startup: None,
             terminal_wake_driver: None,
             adopted_process_wake_driver: None,
             interaction_wake_driver: None,
@@ -1700,6 +1715,7 @@ impl KernelRuntimeState {
                 room_execs: Default::default(),
                 disk_usage: Default::default(),
                 active_file_operations: Default::default(),
+                pending_uploads: Default::default(),
                 managed_context_transfers,
                 computer_input_executions:
                     crate::runtime::computer_input_execution::ComputerInputExecutionStore::default(),
@@ -1772,6 +1788,7 @@ impl KernelRuntimeState {
                 address_book: Arc::default(),
                 contact_sync: Arc::default(),
                 person_contacts: Arc::default(),
+                low_space_card: Arc::default(),
                 saving_stopped_card: Arc::default(),
                 person_doc: Arc::new(person_doc::PersonDocLive::new(
                     crate::person_assets::PersonAssetStore::new(config.person_asset_root()),
@@ -1806,6 +1823,7 @@ impl KernelRuntimeState {
                 pending_interactions: PendingInteractionStore::shared(),
                 provider_decisions_closed: tokio::sync::watch::channel(false).0,
                 kernel_stopping: Arc::default(),
+                cloud_account_sign_in: Arc::default(),
                 browser_region_cards: Arc::default(),
                 handoff_claims: Arc::default(),
                 git_turn_snapshots: crate::git_observer::GitTurnSnapshotStore::default(),
@@ -1823,6 +1841,7 @@ impl KernelRuntimeState {
                 )),
                 agent_run_waiters: Default::default(),
                 runtime_tool_call_activity,
+                idle_compaction_attempts: Default::default(),
                 next_provider_process_gc_at_ms: Arc::new(AtomicU64::new(0)),
                 next_agent_lifecycle_sweep_ms: Arc::new(AtomicU64::new(0)),
                 task_settlement_revisions: Arc::default(),
@@ -1869,22 +1888,41 @@ impl KernelRuntimeState {
         runtime.owned.record_managed_activity_transition();
         runtime.recover_sudo_notices();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        if crate::runtime::builtin_apps::builtin_apps_dir().is_some() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let builtin_store = runtime.owned.durable_state_store.clone();
-                let builtin_control = runtime.app_control().clone();
-                let builtin_owner = runtime.owned.config_projection.local_owner_user_id();
-                let builtin_rt = handle.clone();
-                handle.spawn(async move {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // Clone before setting pending_app_startup so the pending state cannot own itself.
+            let pending = Arc::new(std::sync::Mutex::new(Some(runtime.clone())));
+            let startup = Arc::downgrade(&pending);
+            runtime.pending_app_startup = Some(pending);
+            handle.spawn(async move {
+                let Some(pending) = startup.upgrade() else {
+                    return;
+                };
+                let startup_runtime = pending
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take()
+                    .expect("one App startup task per kernel");
+                let startup_config = startup_runtime.owned.config_projection.snapshot();
+                let startup_owner = startup_runtime
+                    .owned
+                    .config_projection
+                    .local_owner_user_id();
+                if crate::runtime::builtin_apps::builtin_apps_dir().is_some() {
                     crate::runtime::builtin_apps::ensure_builtin_apps_installed(
-                        builtin_store,
-                        builtin_control,
-                        builtin_owner,
-                        builtin_rt,
+                        startup_runtime.owned.durable_state_store.clone(),
+                        startup_runtime.app_control().clone(),
+                        startup_owner.clone(),
+                        tokio::runtime::Handle::current(),
                     )
                     .await;
-                });
-            }
+                }
+                crate::runtime::store::auto_update_incompatible_apps(
+                    &startup_config,
+                    &startup_runtime,
+                    &startup_owner,
+                )
+                .await;
+            });
         }
         // Access grants are process-bound and never survive a kernel restart.
         runtime.retire_notification_grants_at_start();

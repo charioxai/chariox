@@ -180,3 +180,22 @@ test('renderAppDocument deliverScriptViaPort keeps exact CSP script hash while o
   assert.equal(portHashes[0], selfHashes[0], 'bootstrap hash matches');
   assert.equal(portHashes[1], selfHashes[2], 'verified App script hash matches');
 });
+
+test('row 2254: verifyViewBytes verifies raw entry bytes directly and rejects tampering or wrong entry path', async () => {
+  const { verifyViewBytes } = await import('../bundle.mjs');
+  assert.equal(typeof verifyViewBytes, 'function');
+  const key = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const manifest = { schema: 'chariox.app.v2', appContractVersion: 3, publisher: { id: 'com.example', keyId: 'dev' }, ui: { entry: 'ui/index.html' } };
+  const source = { schema: 'chariox.app-view-source.v1', rootId: 'app', script: 'console.log(1)', style: '' };
+  const packed = await packView(manifest, source, key);
+  const raw = unbase64(packed.bundle.files[0].body_base64);
+  const controls = { manifest: packed.bundle.manifest, inventory: packed.bundle.inventory, signature: packed.bundle.signature };
+
+  const verified = await verifyViewBytes(controls, 'ui/index.html', raw, packed.trust);
+  assert.deepEqual(verified, source);
+
+  const tampered = raw.slice();
+  tampered[0] ^= 0xff;
+  await assert.rejects(() => verifyViewBytes(controls, 'ui/index.html', tampered, packed.trust), /hash or size mismatch/);
+  await assert.rejects(() => verifyViewBytes(controls, 'ui/other.html', raw, packed.trust), /signed self-contained App entry/);
+});

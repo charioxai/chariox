@@ -296,11 +296,10 @@ pub fn antigravity_provider_env_remove(request: Option<&LaunchProviderRequest>) 
 }
 
 fn resolve_default_install_binary() -> Option<PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from)?;
-    let candidates = [
-        home.join(".local/bin/agy"),
-        home.join(".antigravity/bin/agy"),
-    ];
+    let mut candidates = super::executable_resolution::standard_install_candidates("agy");
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join(".antigravity/bin/agy"));
+    }
     candidates
         .into_iter()
         .find(|candidate| is_executable_file(candidate))
@@ -635,5 +634,24 @@ mod tests {
             Some(val) => std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", val),
             None => std::env::remove_var("CHARIOX_ANTIGRAVITY_BIN"),
         }
+    }
+
+    #[test]
+    fn row_2418_default_install_binary_checks_standard_user_install_dirs() {
+        let _guard = crate::env_lock::lock();
+        let previous_home = std::env::var_os("HOME");
+        let root = crate::test_support::TestTempDir::new("agy-default-dirs");
+        let npm_bin = root.path().join(".npm-global/bin");
+        fs::create_dir_all(&npm_bin).unwrap();
+        let agy_bin = npm_bin.join(format!("agy{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&agy_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        std::env::set_var("HOME", root.path());
+        let resolved = super::resolve_default_install_binary();
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        assert_eq!(resolved.as_deref(), Some(agy_bin.as_path()));
     }
 }

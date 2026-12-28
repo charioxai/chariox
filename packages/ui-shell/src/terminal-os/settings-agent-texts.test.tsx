@@ -12,14 +12,26 @@ import { personOnlyControlNames, shellUiDeclarations } from "./ui-actions/shell-
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
 type Switch = "allow" | "ask" | "off"
 
-/** A machine that sends texts (or not), and answers for its switch as it does for an App's. */
+/** A machine that sends texts (or not), and publishes its switch on the live agent_texts feed. */
 function scriptKernel(kernel: FakeKernel, state: { value: Switch; sendsTexts?: boolean; refuse?: boolean; unknown?: boolean }) {
+  const rulesOf = (value: Switch) => ({
+    installation_id: "chariox:texts",
+    groups: [{ id: "send", name: "Send texts", does: "change", labels: ["reaches_people"], start: "allow", value }],
+    exceptions: [],
+  })
+  const emitAgentTexts = () => {
+    if (state.unknown) return
+    const data = rulesOf(state.value)
+    kernel.emit({ event: "kernel_resource_changed", resource: "agent_texts", params: {}, revision: JSON.stringify(data), body: { snapshot: { data } } } as unknown as KernelEventRecord)
+  }
   const push = kernel.pushResources.bind(kernel)
   kernel.pushResources = async (watches = kernel.resourceWatches) => {
     await push(watches)
-    if (!watches.some(watch => watch.resource === "messages")) return
-    const data = { result: { status: { sms_capable: state.sendsTexts ?? true, modem_name: null, unread_count: 0, threads_revision: 1, rules: { default_rule: { mode: "off", instruction: "" }, contact_rules: [] } } } }
-    kernel.emit({ event: "kernel_resource_changed", resource: "messages", params: {}, revision: JSON.stringify(data), body: { snapshot: { data } } } as unknown as KernelEventRecord)
+    if (watches.some(watch => watch.resource === "messages")) {
+      const data = { result: { status: { sms_capable: state.sendsTexts ?? true, modem_name: null, unread_count: 0, threads_revision: 1, rules: { default_rule: { mode: "off", instruction: "" }, contact_rules: [] } } } }
+      kernel.emit({ event: "kernel_resource_changed", resource: "messages", params: {}, revision: JSON.stringify(data), body: { snapshot: { data } } } as unknown as KernelEventRecord)
+    }
+    if (watches.some(watch => watch.resource === "agent_texts")) emitAgentTexts()
   }
   const original = kernel.send.bind(kernel)
   kernel.send = async <T,>(request: Parameters<typeof original>[0]): Promise<T> => {
@@ -29,15 +41,26 @@ function scriptKernel(kernel: FakeKernel, state: { value: Switch; sendsTexts?: b
       if (state.unknown) return { AppRequestFailed: { code: "not_found" } } as T
       if (asked.change && state.refuse) throw new Error("The machine is busy.")
       state.value = asked.change?.switch?.value ?? state.value
-      return { AppAgentRules: { installation_id: "chariox:texts", groups: [{ id: "send", name: "Send texts", does: "change", labels: ["reaches_people"], start: "allow", value: state.value }], exceptions: [] } } as T
+      const rules = rulesOf(state.value)
+      if (asked.change && kernel.resourceWatches.some(watch => watch.resource === "agent_texts")) emitAgentTexts()
+      return { AppAgentRules: rules } as T
     }
     return original<T>(request)
+  }
+  return {
+    changeElsewhere: async (next: Switch) => {
+      state.value = next
+      await act(async () => {
+        if (kernel.resourceWatches.some(watch => watch.resource === "agent_texts")) emitAgentTexts()
+      })
+      await settle()
+    },
   }
 }
 
 async function openApps(t: Parameters<typeof mount>[0], state: Parameters<typeof scriptKernel>[1], compact = false) {
   const shell = await mount(t, compact ? { compact: true } : {})
-  scriptKernel(shell.kernel, state)
+  const ctl = scriptKernel(shell.kernel, state)
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1063 }) })
   await settle()
   await shell.click("[data-dock-item='settings']")
@@ -51,7 +74,7 @@ async function openApps(t: Parameters<typeof mount>[0], state: Parameters<typeof
     await shell.click(`[role='menuitemradio'][data-choice='${next}']`)
     await settle()
   }
-  return { shell, row, value, choose }
+  return { shell, row, value, choose, changeElsewhere: ctl.changeElsewhere }
 }
 
 for (const compact of [false, true]) test(`row 1628: Settings > Apps lets the person allow, ask or turn off agents' texts${compact ? " on a phone" : ""}`, async t => {
@@ -79,9 +102,21 @@ test("row 1628: a refused change goes back and says so", async t => {
 test("row 1628: a machine that sends no texts, or does not know the switch yet, shows none", async t => {
   const without = await openApps(t, { value: "ask", sendsTexts: false })
   assert.equal(without.row(), null)
-  assert.ok(!without.shell.kernel.requests.some(request => "ListAppAgentRules" in request))
+  assert.ok(!without.shell.kernel.resourceWatches.some(watch => watch.resource === "agent_texts"))
   const older = await openApps(t, { value: "ask", unknown: true })
   assert.equal(older.row(), null)
+})
+
+for (const compact of [false, true]) test(`row 2068: Send texts updates live while Settings > Apps stays open when changed elsewhere${compact ? " on a phone" : ""}`, async t => {
+  const { row, value, changeElsewhere } = await openApps(t, { value: "ask" }, compact)
+  assert.equal(value(), "ask")
+  assert.match(row()?.textContent ?? "", /You see each text and tap Send before it goes out/)
+  await changeElsewhere("allow")
+  assert.equal(value(), "allow")
+  assert.match(row()?.textContent ?? "", /Agents send texts without asking/)
+  await changeElsewhere("off")
+  assert.equal(value(), "off")
+  assert.match(row()?.textContent ?? "", /Agents cannot send texts/)
 })
 
 test("row 1628: no action an agent can run on the person's screen changes what agents may do", async t => {

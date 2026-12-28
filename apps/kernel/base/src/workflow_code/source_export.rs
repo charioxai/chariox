@@ -554,7 +554,21 @@ impl WorkflowCodeJavascriptWriter {
             &workflow.flush_agent_context_before_run,
         )?;
         push_json_field(&mut fields, "maxConcurrent", &workflow.max_concurrent)?;
-        push_json_field(&mut fields, "gate", &workflow.gate)?;
+        match &workflow.gate {
+            Some(gate)
+                if chariox_app_runtime::workflow_gate::when::is_module(&gate.module_sha256) =>
+            {
+                // In an object literal "__proto__" sets the prototype instead of a field.
+                // Keep it as data so reimport cannot silently weaken a condition.
+                let config = js_json(&gate.config)?;
+                if config.contains(r#""__proto__":"#) {
+                    fields.push(format!("gate: JSON.parse({})", js_json(&config)?));
+                } else {
+                    fields.push(format!("gate: {config}"));
+                }
+            }
+            gate => push_json_field(&mut fields, "gate", gate)?,
+        }
         push_ref_field(
             &mut fields,
             "runOutputSchema",

@@ -253,6 +253,105 @@ pub fn stat(
     Ok(LocalDaemonResponse::KernelFileStat { stat })
 }
 
+fn effective_kind(entry: &KernelDirectoryEntry) -> KernelFileKind {
+    match (entry.kind, entry.target_kind) {
+        (KernelFileKind::Symlink, Some(target)) => target,
+        (kind, _) => kind,
+    }
+}
+
+fn kind_rank(entry: &KernelDirectoryEntry) -> u8 {
+    match effective_kind(entry) {
+        KernelFileKind::Directory => 0,
+        KernelFileKind::File => 1,
+        KernelFileKind::Symlink | KernelFileKind::Other => 2,
+    }
+}
+
+enum NameUnit<'a> {
+    Char(char),
+    Number(&'a str),
+}
+
+struct NameUnits<'a> {
+    rest: &'a str,
+    lower: Option<std::char::ToLowercase>,
+}
+
+impl<'a> NameUnits<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            rest: input,
+            lower: None,
+        }
+    }
+}
+
+impl<'a> Iterator for NameUnits<'a> {
+    type Item = NameUnit<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(lower) = self.lower.as_mut() {
+            if let Some(ch) = lower.next() {
+                return Some(NameUnit::Char(ch));
+            }
+            self.lower = None;
+        }
+        let first = self.rest.chars().next()?;
+        if first.is_ascii_digit() {
+            let end = self
+                .rest
+                .bytes()
+                .position(|byte| !byte.is_ascii_digit())
+                .unwrap_or(self.rest.len());
+            let digits = &self.rest[..end];
+            self.rest = &self.rest[end..];
+            return Some(NameUnit::Number(digits.trim_start_matches('0')));
+        }
+        self.rest = &self.rest[first.len_utf8()..];
+        let mut lower = first.to_lowercase();
+        let ch = lower.next()?;
+        self.lower = Some(lower);
+        Some(NameUnit::Char(ch))
+    }
+}
+
+fn compare_names_natural(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut left = NameUnits::new(a);
+    let mut right = NameUnits::new(b);
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(l), Some(r)) => {
+                let ord = match (l, r) {
+                    (NameUnit::Number(x), NameUnit::Number(y)) => {
+                        x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+                    }
+                    (NameUnit::Char(x), NameUnit::Char(y)) => x.cmp(&y),
+                    // Digits are always parsed as NameUnit::Number, never NameUnit::Char.
+                    (NameUnit::Number(_), NameUnit::Char(y)) => '0'.cmp(&y),
+                    (NameUnit::Char(x), NameUnit::Number(_)) => x.cmp(&'0'),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn compare_directory_entries(
+    left: &KernelDirectoryEntry,
+    right: &KernelDirectoryEntry,
+) -> std::cmp::Ordering {
+    kind_rank(left)
+        .cmp(&kind_rank(right))
+        .then_with(|| compare_names_natural(&left.name, &right.name))
+}
+
 pub fn list(
     request: &ListKernelDirectoryRequest,
     guard: &StateGuard,
@@ -285,7 +384,7 @@ pub fn list(
             mode: followed.mode() & 0o7777,
         });
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.sort_by(compare_directory_entries);
     let first = usize::try_from(request.offset).unwrap_or(usize::MAX);
     let page: Vec<_> = entries
         .iter()
@@ -1678,10 +1777,10 @@ mod tests {
         assert_eq!(
             shown,
             vec![
-                row("file.txt", "file", None),
                 row("folder", "directory", None),
-                row("to-file", "symlink", Some("file")),
                 row("to-folder", "symlink", Some("directory")),
+                row("file.txt", "file", None),
+                row("to-file", "symlink", Some("file")),
                 row("to-nothing", "symlink", None),
             ]
         );
@@ -1918,5 +2017,188 @@ mod tests {
             (payload.len() as u64, true, Some(expected.clone()))
         );
         assert_eq!(std::fs::read(&existing).unwrap(), payload);
+    }
+
+    #[test]
+    fn row2120_listing_orders_folders_first_and_numbered_names_naturally() {
+        let dir = scratch();
+        for name in ["dir-10", "dir-2", "dir-1", "Alpha", "zeta"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        for name in [
+            "file-1",
+            "file-2",
+            "file-10",
+            "file-100",
+            "file-1000",
+            "file-1001",
+            "file-01",
+            "file-1-a",
+            "file-01-b",
+            "A.txt",
+            "a.txt",
+            ".hidden",
+            "IMG_9.JPG",
+            "img_10.jpg",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("dir-1"), dir.join("to-folder")).unwrap();
+        std::os::unix::fs::symlink(dir.join("file-1"), dir.join("to-file")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("to-nothing")).unwrap();
+
+        let LocalDaemonResponse::KernelDirectoryListed {
+            entries, truncated, ..
+        } = list(&ListKernelDirectoryRequest {
+            path: dir.display().to_string(),
+            offset: 0,
+        })
+        .unwrap()
+        else {
+            panic!("expected KernelDirectoryListed");
+        };
+        assert!(!truncated);
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Alpha",
+                "dir-1",
+                "dir-2",
+                "dir-10",
+                "to-folder",
+                "zeta",
+                ".hidden",
+                "A.txt",
+                "a.txt",
+                "file-01",
+                "file-1",
+                "file-1-a",
+                "file-01-b",
+                "file-2",
+                "file-10",
+                "file-100",
+                "file-1000",
+                "file-1001",
+                "IMG_9.JPG",
+                "img_10.jpg",
+                "to-file",
+                "to-nothing",
+            ]
+        );
+    }
+
+    #[test]
+    fn row2120_paginated_listing_joins_parts_in_natural_order() {
+        let dir = scratch();
+        std::fs::create_dir(dir.join("zzz-folder")).unwrap();
+        for n in 1..=2005 {
+            std::fs::write(dir.join(format!("file-{n}")), b"").unwrap();
+        }
+
+        let LocalDaemonResponse::KernelDirectoryListed {
+            entries: first_page,
+            truncated: first_truncated,
+            ..
+        } = list(&ListKernelDirectoryRequest {
+            path: dir.display().to_string(),
+            offset: 0,
+        })
+        .unwrap()
+        else {
+            panic!("expected first KernelDirectoryListed page");
+        };
+        assert!(first_truncated);
+        assert_eq!(first_page.len(), MAX_DIRECTORY_ENTRIES);
+
+        let LocalDaemonResponse::KernelDirectoryListed {
+            entries: second_page,
+            truncated: second_truncated,
+            ..
+        } = list(&ListKernelDirectoryRequest {
+            path: dir.display().to_string(),
+            offset: first_page.len() as u64,
+        })
+        .unwrap()
+        else {
+            panic!("expected second KernelDirectoryListed page");
+        };
+        assert!(!second_truncated);
+        assert_eq!(second_page.len(), 6);
+
+        let mut combined: Vec<String> = first_page
+            .into_iter()
+            .chain(second_page)
+            .map(|entry| entry.name)
+            .collect();
+        let mut expected = Vec::with_capacity(2006);
+        expected.push("zzz-folder".to_string());
+        for n in 1..=2005 {
+            expected.push(format!("file-{n}"));
+        }
+        assert_eq!(combined, expected);
+        // Verify second page carries the tail entries in natural order, not lexicographic leftovers.
+        assert_eq!(
+            combined.split_off(MAX_DIRECTORY_ENTRIES),
+            vec![
+                "file-2000",
+                "file-2001",
+                "file-2002",
+                "file-2003",
+                "file-2004",
+                "file-2005",
+            ]
+        );
+    }
+
+    #[test]
+    fn row2120_natural_name_order_is_total_and_handles_huge_numbers_and_unicode() {
+        let mut names = vec![
+            "file-100000000000000000000000000000000000000010",
+            "file-100000000000000000000000000000000000000002",
+            "file-00",
+            "file-0",
+            "file-01",
+            "file-1",
+            "file-2",
+            "file-10",
+            "Ä-2",
+            "ä-10",
+            "a-1",
+            "A-1",
+            ".dot",
+            "0-zero",
+        ];
+        names.sort_by(|a, b| compare_names_natural(a, b));
+        assert_eq!(
+            names,
+            vec![
+                ".dot",
+                "0-zero",
+                "A-1",
+                "a-1",
+                "file-0",
+                "file-00",
+                "file-01",
+                "file-1",
+                "file-2",
+                "file-10",
+                "file-100000000000000000000000000000000000000002",
+                "file-100000000000000000000000000000000000000010",
+                "Ä-2",
+                "ä-10",
+            ]
+        );
+        // Verify strict total order axioms (reflexive, antisymmetric, transitive) across all triples.
+        for (i, a) in names.iter().enumerate() {
+            assert_eq!(compare_names_natural(a, a), std::cmp::Ordering::Equal);
+            for (j, b) in names.iter().enumerate() {
+                assert_eq!(
+                    compare_names_natural(a, b),
+                    i.cmp(&j),
+                    "expected {a:?} vs {b:?} to match sorted indices ({i}, {j})"
+                );
+            }
+        }
     }
 }

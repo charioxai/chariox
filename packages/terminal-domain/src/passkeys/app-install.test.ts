@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { appInstallAccounts, appInstallDisplayName, appInstallFromWire, appInstallNoticeSummary, appInstallSummary } from "./app-install.js"
-import { appAccountGranted, appInstallFailureReason, grantAppAccountRequest, readAppInstallOperation, readRaisedAccountBindings } from "./app-install-follow.js"
+import { appAccountGranted, appInstallFailureReason, grantAppAccountRequest, readAppInstallOperation, readRaisedAccountBindings, runAppInstallFollow } from "./app-install-follow.js"
 import { appInstallVoiceAccess, appInstallVoiceCapabilities, appVoiceProviderBound, appVoiceProviderFailureReason, bindAppVoiceProviderRequest, filterVoiceProvidersForApp, parseVoiceCapabilitiesFromWire } from "./app-install-voice.js"
 import { passkeyPromptsFromEvent } from "./passkey-prompts.js"
 
@@ -24,6 +24,17 @@ test("the summary names the App, its version and publisher, and what it can reac
     "Reads and changes data on api.acme.example", "Write to your clipboard", "Open files you choose", "Read, Turn on workflows", "Use dev.chariox.slack: post",
   ])
   assert.doesNotMatch([summary.heading, summary.detail, ...summary.access].join(" "), /sha256|keyFingerprint|authoritySet|[{}]/)
+})
+
+test("row 2571: signed displayName in review renders Sheets instead of Univer even when Store catalog is absent", () => {
+  const sheetsWire = appInstallFromWire({
+    request_id: "install-sheets",
+    operation: "install",
+    review: { ...review, appId: "com.chariox.univer", displayName: "Sheets", version: "1.0.1", publisherName: "Chariox" },
+  })!
+  assert.equal(appInstallDisplayName(sheetsWire.review), "Sheets")
+  assert.equal(appInstallSummary(sheetsWire).heading, "Install Sheets")
+  assert.equal(appInstallNoticeSummary(sheetsWire).heading, "Install Sheets?")
 })
 
 test("row 1390: network permissions use plain words without raw HTTP verbs for known services, unknown hosts, and multi-endpoint Apps", () => {
@@ -335,4 +346,68 @@ test("an App that acts by itself or as its owner never reads as having no access
   assert.deepEqual(lines({ workspace: { credential: "github" } }), ["Commits and pushes code with your GitHub account"])
   assert.deepEqual(lines({ harnesses: { scope: "app_data", providers: ["claude", "codex"] } }), ["Runs its own agents (claude, codex)"])
   assert.deepEqual(lines({ schedules: null, eventRouting: null }), ["No access beyond its own data"])
+})
+
+test("row 2584: runAppInstallFollow formats failure heading with the App's human name, never its raw package id", async () => {
+  const todoInstall = appInstallFromWire({
+    request_id: "req-todo-fail",
+    operation: "install",
+    review: { appId: "com.chariox.todo", version: "2.3.2", publisherName: "Chariox" },
+  })!
+  const failures: Array<{ readonly requestId: string; readonly heading: string; readonly reason: string }> = []
+  let finished = false
+  runAppInstallFollow({
+    link: {
+      send: async () => ({
+        AppInstallOperationStatus: {
+          operation: { request_id: "req-todo-fail", phase: "failed", failure: "app_lifecycle_registration" },
+        },
+      }),
+    } as never,
+    key: "k1:req-todo-fail",
+    install: todoInstall,
+    answeredHere: true,
+    schedule: () => () => {},
+    isEnded: () => false,
+    setCancelNext: () => {},
+    onFinish: () => { finished = true },
+    onFailure: failure => { failures.push(failure) },
+    onFailedCode: () => {},
+    toldFailures: new Set(),
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(finished, true)
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0]!.heading, "Install Todo")
+  assert.ok(!failures[0]!.heading.includes("com.chariox.todo"), `raw package id leaked: ${failures[0]!.heading}`)
+  assert.equal(failures[0]!.reason, "The App couldn't start reliably. Check for an updated version or contact the publisher.")
+
+  // Explicit preferred display name is also honored for updates.
+  const updateFailures: Array<{ readonly requestId: string; readonly heading: string; readonly reason: string }> = []
+  runAppInstallFollow({
+    link: {
+      send: async () => ({
+        AppInstallOperationStatus: {
+          operation: { request_id: "req-mail-fail", phase: "failed", failure: "app_lifecycle_registration" },
+        },
+      }),
+    } as never,
+    key: "k1:req-mail-fail",
+    install: appInstallFromWire({
+      request_id: "req-mail-fail",
+      operation: "update",
+      review: { appId: "com.chariox.mail", version: "1.0.0" },
+    })!,
+    displayName: "Chariox Mail",
+    answeredHere: true,
+    schedule: () => () => {},
+    isEnded: () => false,
+    setCancelNext: () => {},
+    onFinish: () => {},
+    onFailure: failure => { updateFailures.push(failure) },
+    onFailedCode: () => {},
+    toldFailures: new Set(),
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(updateFailures[0]?.heading, "Update Chariox Mail")
 })

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::future::Future;
 use std::pin::Pin;
 
@@ -226,7 +228,8 @@ async fn create_session(
         && inner.slice_ref.is_none()
     {
         let (resolved, pending) = runtime_state
-            .prepare_new_session_defaults(&inner.owner_user_id, inner.agent_defaults)?;
+            .prepare_new_session_defaults(&inner.owner_user_id, inner.agent_defaults)
+            .await?;
         inner.agent_defaults = resolved;
         pending
     } else {
@@ -304,7 +307,7 @@ async fn assistants(
                 choices,
             )
             .await?;
-            if make_default || runtime_state.default_assistant(&owner).is_none() {
+            if make_default {
                 runtime_state
                     .set_default_assistant(&owner, &assistant)
                     .await?;
@@ -368,17 +371,24 @@ async fn assistants(
             result
         }
         Request::Delete { assistant_id } => {
-            let room = runtime_state.assistant_room(&assistant_id)?;
+            let session_id = match runtime_state.assistant_room(&assistant_id) {
+                Ok(room) => room.id().to_owned(),
+                Err(error) => runtime_state
+                    .owned
+                    .durable_state_store
+                    .deleted_assistant_session_id(&assistant_id)?
+                    .ok_or(error)?,
+            };
             session_runtime
                 .dispatch_session_command(
                     command,
                     LocalDaemonRequest::DeleteSession(crate::local::DeleteSessionRequest {
-                        session_ref: room.id().to_owned(),
+                        session_ref: session_id,
                         workspace_id: None,
                     }),
                 )
                 .await?;
-            runtime_state.remove_assistant_folder(&assistant_id);
+            runtime_state.remove_assistant_folder(&assistant_id)?;
             Result_::Deleted { assistant_id }
         }
     };

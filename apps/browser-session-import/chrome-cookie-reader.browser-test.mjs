@@ -22,8 +22,9 @@ test('real MV3 cookies cross an encrypted relay envelope and authenticate an iso
     }
     for (const file of ['kernel-source-reader.mjs','relay-request-metadata.mjs','chrome-import-consent-flow.mjs']) {
       const source = await readFile(new URL(file,import.meta.url),'utf8');
-      await writeFile(path.join(extension,file),source.replace(
-        '../../packages/kernel-client/src/browser-import-requests.ts','./browser-import-requests.mjs'));
+      await writeFile(path.join(extension,file),source
+        .replaceAll('../../packages/kernel-client/src/browser-import-requests.ts','./browser-import-requests.mjs')
+        .replaceAll('../../packages/kernel-client/dist/browser-import-requests.js','./browser-import-requests.mjs'));
     }
     const requestSource = await readFile(new URL('../../packages/kernel-client/src/browser-import-requests.ts',import.meta.url),'utf8');
     await writeFile(path.join(extension,'browser-import-requests.mjs'),ts.transpileModule(requestSource,{

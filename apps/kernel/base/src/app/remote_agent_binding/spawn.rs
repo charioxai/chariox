@@ -49,14 +49,9 @@ impl RemoteAgentSpawnPlan {
         let relay_config = relay_override
             .clone()
             .unwrap_or_else(|| self.route.config.clone());
-        let discovery = self
-            .route
-            .remote_worker_discovery_config(kernel_ref, relay_config)
-            .await
-            .map_err(unplaced)?;
         let worker = self
             .route
-            .select_remote_kernel_by_ref_with_config(kernel_ref, provider, &discovery)
+            .worker_for_ordered_start(kernel_ref, provider, relay_config)
             .await
             .map_err(unplaced)?;
         let worktree_id = self

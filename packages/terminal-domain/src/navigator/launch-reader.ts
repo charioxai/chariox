@@ -6,7 +6,7 @@
 // fails is read again by the reader itself on a growing pause, for as long as the link is up, until the kernel answers.
 import { providerAccountFamily } from "../launch/account-options.js"
 import { catalogRequest, readCatalogReply, readWorktreesReply, worktreesRequest, launchCatalogScopeKey, type CatalogRevisions, type LaunchCatalogScope, type LaunchCatalog } from "../launch/launch-data.js"
-import { announcesMissedEvents, announcesUnlock, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
+import { announcesMissedEvents, announcesUnlock, withheldByDeviceLock, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
 import { boundedSend } from "./bounded-send.js"
 import { readBackoff } from "./read-backoff.js"
 import { getUserConfigRequest, readLaunchDefaults, type KernelLaunch } from "./launch-store.js"
@@ -144,6 +144,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       if (isLaunchWorkspace) confirmed.set("worktrees", deps.now())
       forgive(`workspace:${workspaceId}`)
     }).catch(error => {
+      if (withheldByDeviceLock(error)) return
       failedRead(`workspace:${workspaceId}`)
       if (deps.live()) deps.update({ workspaceWorktreeProblems: { ...deps.current().workspaceWorktreeProblems, [workspaceId]: error instanceof Error ? error.message : String(error) } })
     }).finally(() => {
@@ -216,6 +217,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       scopeConfirmed.add(key)
       forgive(`scope:${key}`)
     }).catch(error => {
+      if (withheldByDeviceLock(error)) return
       if (isProfileUnavailableError(error)) {
         unavailableScopes.set(key, scope)
         scopes.delete(key)
@@ -268,7 +270,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
         })
         workspaceConfirmed.set(workspaceId, deps.now())
       } catch (error) {
-        if (deps.live()) deps.update({ workspaceWorktreeProblems: { ...deps.current().workspaceWorktreeProblems, [workspaceId]: error instanceof Error ? error.message : String(error) } })
+        if (!withheldByDeviceLock(error) && deps.live()) deps.update({ workspaceWorktreeProblems: { ...deps.current().workspaceWorktreeProblems, [workspaceId]: error instanceof Error ? error.message : String(error) } })
         throw error
       }
     },
@@ -283,7 +285,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     if (flights.has(part) || held(part)) return
     flights.add(part)
     syncRefreshing()
-    void readers[part]().then(() => { confirmed.set(part, deps.now()); forgive(part) }, () => failedRead(part)).finally(() => {
+    void readers[part]().then(() => { confirmed.set(part, deps.now()); forgive(part) }, error => { if (!withheldByDeviceLock(error)) failedRead(part) }).finally(() => {
       flights.delete(part)
       if (again.delete(part) && deps.live() && ready()) { forgive(part); start(part) }
       else syncRefreshing()
@@ -333,8 +335,15 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     warm,
     linkReturned() { lastCatalogRevision = null; forgive(); warm() },
     hear(event) {
-      // Unlocking the device screen only retries reads that failed or were withheld while locked; already-confirmed catalog and defaults stay quiet.
-      if (announcesUnlock(event)) { forgive(); warm(); return }
+      // Unlocking the device screen only retries reads that failed, were withheld, or are still in flight (about to fail with device_locked); already-confirmed catalog and defaults stay quiet.
+      if (announcesUnlock(event)) {
+        forgive()
+        for (const part of flights) again.add(part)
+        for (const key of scopeFlights) scopeAgain.add(key)
+        for (const workspace of workspaceFlights) workspaceAgain.add(workspace)
+        warm()
+        return
+      }
       if (event.event === "client_catalog_changed") {
         const rawRevision = (event as { readonly revision?: unknown }).revision
         const revision = typeof rawRevision === "number" ? rawRevision : null
@@ -353,7 +362,10 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
         scopeConfirmed.clear()
         for (const [key, scope] of scopes) { if (scopeFlights.has(key)) scopeAgain.add(key); else readScope(scope, key) }
         if (event.event === "client_catalog_changed") { invalidate("defaults"); invalidate("catalog") }
-        else confirmed.clear()
+        else {
+          confirmed.clear()
+          for (const part of flights) again.add(part)
+        }
       }
     },
     worktreesChanged: () => { invalidate("worktrees"); forgive(); invalidateWorkspaces() },

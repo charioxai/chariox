@@ -162,6 +162,13 @@ impl ManagedKernelActivityReporter {
                                 "working_agent_count": accepted.working_agent_count,
                             }),
                         );
+                        // A newer Cloud cursor has its own confirmation backoff. After
+                        // an accepted report, sample once at the end of the minimum gap.
+                        if !cursor.requires_confirmation
+                            && !wait_to_report(&mut shutdown, MIN_RETRY_DELAY).await
+                        {
+                            return Ok(());
+                        }
                         let Some(snapshot) = self
                             .retry_activity_snapshot(
                                 &runtime,
@@ -233,6 +240,24 @@ impl ManagedKernelActivityReporter {
                         continue;
                     }
                     Err(error) => {
+                        let mut wait = jittered(retry_delay);
+                        if let DaemonError::LocalTransport {
+                            operation: "cloud relay request",
+                            message,
+                        } = &error
+                        {
+                            if message.starts_with("cloud relay request failed with 429") {
+                                // A refusal is definitive. Reuse its sequence for the newest
+                                // observation. A lost acknowledgement must replay unchanged.
+                                cursor.pending = None;
+                                cursor.pending_local_transition_sequence = None;
+                                if let Some(after) =
+                                    crate::boundary_helpers::cloud_retry_hint(message)
+                                {
+                                    wait = after.max(MIN_RETRY_DELAY);
+                                }
+                            }
+                        }
                         crate::logging::warn_with_fields(
                             "managed_kernel.activity",
                             "managed kernel activity report failed; reporter will retry",
@@ -242,41 +267,26 @@ impl ManagedKernelActivityReporter {
                                 "kernel_id": self.binding.kernel_id,
                                 "sequence": report.sequence,
                                 "working_agent_count": report.working_agent_count,
-                                "retry_delay_ms": retry_delay.as_millis(),
+                                "retry_delay_ms": wait.as_millis(),
                                 "error": error.to_string(),
                             }),
                         );
-                        let sleep = tokio::time::sleep(jittered(retry_delay));
-                        tokio::pin!(sleep);
-                        tokio::select! {
-                            changed = shutdown.changed() => {
-                                if changed.is_err() || *shutdown.borrow() {
-                                    return Ok(());
-                                }
-                            }
-                            transition = runtime.wait_for_managed_activity_transition_after(
-                                change_sequence,
-                                observation,
-                            ) => {
-                                let Some(snapshot) = self
-                                    .retry_activity_snapshot(
-                                        &runtime,
-                                        &mut shutdown,
-                                        &mut persistence_retry_delay,
-                                        transition.err(),
-                                    )
-                                    .await
-                                else {
-                                    return Ok(());
-                                };
-                                (change_sequence, observation, local_transition_sequence) = snapshot;
-                                retry_delay = MIN_RETRY_DELAY;
-                                confirmation_delay = MIN_RETRY_DELAY;
-                            }
-                            _ = &mut sleep => {
-                                retry_delay = retry_delay.saturating_mul(2).min(MAX_RETRY_DELAY);
-                            }
+                        if !wait_to_report(&mut shutdown, wait).await {
+                            return Ok(());
                         }
+                        retry_delay = retry_delay.saturating_mul(2).min(MAX_RETRY_DELAY);
+                        let Some(snapshot) = self
+                            .retry_activity_snapshot(
+                                &runtime,
+                                &mut shutdown,
+                                &mut persistence_retry_delay,
+                                None,
+                            )
+                            .await
+                        else {
+                            return Ok(());
+                        };
+                        (change_sequence, observation, local_transition_sequence) = snapshot;
                         continue;
                     }
                 }
@@ -579,6 +589,17 @@ pub fn canonical_activity_timestamp(timestamp_ms: u64) -> Result<String, DaemonE
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(timestamp_ms)
         .ok_or_else(|| activity_error("managed activity timestamp is invalid"))
         .map(|timestamp| timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+/// Changes accrue in the activity journal. Only shutdown can interrupt this wait.
+async fn wait_to_report(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    delay: Duration,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => true,
+        _ = shutdown.wait_for(|stop| *stop) => false,
+    }
 }
 
 pub fn jittered(delay: Duration) -> Duration {

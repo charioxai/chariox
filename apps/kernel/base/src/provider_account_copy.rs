@@ -307,6 +307,8 @@ pub fn failure_message(code: &str) -> &'static str {
         "provider_account_copy_credential_unreadable" => "The account's stored login could not be read from the Vault; sign in to the account again, then retry.",
         "provider_account_copy_target_credential_unreadable" => "The receiving kernel could not read the copied login back from its Vault; retry the same account copy.",
         "provider_account_copy_cli_missing" => "The provider's command-line tool is not installed on the receiving kernel; install it there, then retry the same account copy. Nothing was copied.",
+        "provider_account_copy_nested_confinement" => "The receiving kernel is already inside Bubblewrap (nested confinement) and cannot run the provider check. Start the receiving kernel outside Bubblewrap (for example as a host service or on a separate machine), then retry the account copy. Nothing was copied.",
+        "provider_account_copy_confinement_unavailable" => "Provider confinement could not start on the receiving kernel, so the copied account could not be checked. Check Bubblewrap and user-namespace permissions on the receiving machine, then retry the account copy. Nothing was copied.",
         "provider_account_copy_replace_differs" => "This operation was already used with a different replace setting; start a new operation to copy with that setting.",
         "provider_account_copy_credential_too_large" => "The account's login is larger than an account copy carries (16 KiB). Nothing was copied.",
 
@@ -352,6 +354,8 @@ pub fn is_public_code(code: &str) -> bool {
             | "provider_account_copy_credential_unreadable"
             | "provider_account_copy_target_credential_unreadable"
             | "provider_account_copy_cli_missing"
+            | "provider_account_copy_nested_confinement"
+            | "provider_account_copy_confinement_unavailable"
             | "provider_account_copy_replace_differs"
             | "provider_account_copy_credential_too_large"
             | "provider_account_copy_conflict"
@@ -439,6 +443,8 @@ mod tests {
             "provider_account_copy_credential_unreadable",
             "provider_account_copy_target_credential_unreadable",
             "provider_account_copy_cli_missing",
+            "provider_account_copy_nested_confinement",
+            "provider_account_copy_confinement_unavailable",
             "provider_account_copy_replace_differs",
             "provider_account_copy_credential_too_large",
         ] {

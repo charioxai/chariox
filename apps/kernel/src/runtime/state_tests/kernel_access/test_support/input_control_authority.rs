@@ -6,6 +6,7 @@ use crate::provider::{
     AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
 };
 use crate::runtime::router::CommandRouter;
+use crate::transport::relay_peer::RelayPeerRequest;
 use std::sync::{atomic::Ordering, Arc};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -153,6 +154,7 @@ async fn revoked_meta_control(abort: bool, discovery: bool) {
     } else {
         Some(app.lock().await)
     };
+    let deadline;
     let result = if discovery {
         let pending = tokio::spawn({
             let router = router.clone();
@@ -167,7 +169,8 @@ async fn revoked_meta_control(abort: bool, discovery: bool) {
             .revoke_kernel_access(None, Some(&grant), "explicit_revoke")
             .unwrap();
         worker.release_discovery.notify_one();
-        timeout(Duration::from_secs(3), pending)
+        deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        tokio::time::timeout_at(deadline, pending)
             .await
             .unwrap()
             .unwrap()
@@ -180,23 +183,96 @@ async fn revoked_meta_control(abort: bool, discovery: bool) {
             .revoke_kernel_access(None, Some(&grant), "explicit_revoke")
             .unwrap();
         drop(guard);
-        timeout(Duration::from_secs(3), pending).await.unwrap()
+        deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        tokio::time::timeout_at(deadline, pending).await.unwrap()
     };
-    let requests = worker.requests.load(Ordering::SeqCst);
+    // Home retries a stop until the worker ends the turn. The first stop
+    // can also arrive after the control returns. Drains are not controls.
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            let mut cancelled = false;
+            let mut updates = 0;
+            for control in worker.controls.lock().unwrap().iter() {
+                match control {
+                    RelayPeerRequest::CancelLeasedPrompt {
+                        leased_agent_id,
+                        home_prompt_id,
+                        worker_provider_run_id,
+                    } => {
+                        assert_eq!(leased_agent_id, "leased-agent");
+                        assert_eq!(home_prompt_id, active.id());
+                        assert_eq!(worker_provider_run_id, "worker-run");
+                        cancelled = true;
+                    }
+                    RelayPeerRequest::UpdateLeasedAgentMetaMode {
+                        leased_agent_id,
+                        active,
+                    } => {
+                        assert_eq!(leased_agent_id, "leased-agent");
+                        assert!(!active);
+                        updates += 1;
+                    }
+                    _ => panic!("unexpected worker control during Meta cancellation"),
+                }
+            }
+            if cancelled {
+                assert_eq!(updates, usize::from(abort));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("committed Meta cancellation must reach the worker");
     let after = state.owned.session_store.get_session(session.id()).unwrap();
     let remaining = state
         .owned
         .prompt_state_owner
-        .active_prompt_for_agent(&after, meta.id())
-        .unwrap();
-    // Revocation cannot abandon cancellation of the committed task transition.
-    assert_eq!(
-        requests,
-        if abort { 2 } else { 1 },
-        "committed Meta control and abort mode cleanup must reach worker"
-    );
-    assert_eq!(remaining.id(), active.id());
-    assert_eq!(remaining.status(), crate::session::PromptStatus::Cancelling);
+        .active_prompt_for_agent(&after, meta.id());
+    if let Some(remaining) = remaining {
+        assert_eq!(remaining.id(), active.id());
+        assert_eq!(remaining.status(), crate::session::PromptStatus::Cancelling);
+    } else {
+        // Home can end the turn while the worker is still replying. Its removal
+        // precedes publication of the settlement. Keep the control's deadline.
+        let settlement = tokio::time::timeout_at(deadline, async {
+            loop {
+                if let Some(event) = state
+                    .owned
+                    .operational_history_store
+                    .load_prompt_settlement_event(session.id(), meta.id(), active.id())
+                    .unwrap()
+                {
+                    break event;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a removed Meta turn must have a stored cancellation");
+        assert_eq!(
+            settlement
+                .metadata
+                .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+                .and_then(serde_json::Value::as_str),
+            Some("cancelled")
+        );
+        let owed = state
+            .owned
+            .durable_state_store
+            .unstopped_worker_runs()
+            .unwrap();
+        assert!(
+            owed.iter().any(|stop| {
+                stop.room_id == session.id()
+                    && stop.agent_id == meta.id()
+                    && stop.home_prompt_id == active.id()
+                    && stop.binding.execution_lease_id == "lease"
+                    && stop.worker_provider_run_id == "worker-run"
+            }),
+            "home must still owe the worker a stop for this turn"
+        );
+    }
     result.unwrap();
 }
 

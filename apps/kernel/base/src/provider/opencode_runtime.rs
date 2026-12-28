@@ -9,6 +9,7 @@ mod free_limit_tests;
 mod handover;
 mod parts;
 mod permission;
+mod question;
 #[cfg(test)]
 mod retry_status_tests;
 mod snapshot;
@@ -25,6 +26,8 @@ pub use drain::OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE;
 pub use handover::adopt_opencode_state;
 #[cfg(unix)]
 pub use handover::{hand_over_opencode_turn, OpenCodeHandover};
+#[cfg(any(test, feature = "test-support"))]
+pub use question::build_question_interaction;
 pub use state::OpenCodeRuntimeState;
 pub use state::{OpenCodeAssistantCompletion, OpenCodeOutputChunk};
 

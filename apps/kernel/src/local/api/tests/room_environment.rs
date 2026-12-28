@@ -1,6 +1,26 @@
 use super::*;
 use crate::session::CanonicalViewport;
 
+fn seed_ready_room_environment(
+    harness: &LocalRouterTestHarness,
+    session_id: &str,
+    user_id: &str,
+) -> crate::session::RoomEnvironmentSnapshot {
+    let viewport = CanonicalViewport::new(1280, 800, 1, 1280, 800).expect("valid viewport");
+    harness.with_app_mut(|app| {
+        app.session_state_store()
+            .start_room_environment(session_id, viewport)
+            .expect("Room Environment should start");
+        app.session_state_store()
+            .transition_room_environment(session_id, crate::session::EnvironmentLifecycle::Ready)
+            .expect("Room Environment should become ready");
+    });
+    harness
+        .runtime_state()
+        .reconcile_room_environment_actors(session_id, Some(user_id))
+        .expect("Room actors should reconcile")
+}
+
 #[test]
 fn room_environment_takeover_and_release_use_authenticated_actor_and_room_lane() {
     let harness = LocalRouterTestHarness::new();
@@ -13,25 +33,11 @@ fn room_environment_takeover_and_release_use_authenticated_actor_and_room_lane()
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch(LocalDaemonRequest::StartRoomEnvironment(
-            StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            },
-        ))
-        .expect("Room Environment should start");
-    harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("managed runtime should become ready");
-    });
+    seed_ready_room_environment(
+        &harness,
+        session.id(),
+        crate::session::DEFAULT_LOCAL_USER_ID,
+    );
 
     let response = harness
         .dispatch(LocalDaemonRequest::RequestRoomEnvironmentInputTakeover(
@@ -88,26 +94,7 @@ fn room_environment_action_cancel_uses_authenticated_actor_and_stable_errors() {
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch_as_user(
-            "owner-1",
-            LocalDaemonRequest::StartRoomEnvironment(StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            }),
-        )
-        .expect("Room Environment should start");
-    harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("Room Environment should become ready");
-    });
+    seed_ready_room_environment(&harness, session.id(), "owner-1");
 
     let error = harness
         .dispatch_as_user(
@@ -142,31 +129,7 @@ fn room_environment_human_input_requires_takeover_and_rejects_invalid_arguments(
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch_as_user(
-            "owner-1",
-            LocalDaemonRequest::StartRoomEnvironment(StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            }),
-        )
-        .expect("Room Environment should start");
-    harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("Room Environment should become ready");
-    });
-    let environment = harness.with_app(|app| {
-        app.session_state_store()
-            .room_environment_snapshot(session.id())
-            .expect("Room Environment should exist")
-    });
+    let environment = seed_ready_room_environment(&harness, session.id(), "owner-1");
     let request = |runtime_generation: u64,
                    viewport_revision: u64,
                    idempotency_key: String,
@@ -458,26 +421,7 @@ fn room_environment_pointer_click_executes_once_and_returns_terminal_state() {
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch_as_user(
-            "owner-1",
-            LocalDaemonRequest::StartRoomEnvironment(StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            }),
-        )
-        .expect("Room Environment should start");
-    harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("Room Environment should become ready");
-    });
+    seed_ready_room_environment(&harness, session.id(), "owner-1");
     harness
         .dispatch_as_user(
             "owner-1",
@@ -665,26 +609,7 @@ fn room_environment_pointer_motion_executes_and_records_coordinates() {
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch_as_user(
-            "owner-1",
-            LocalDaemonRequest::StartRoomEnvironment(StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            }),
-        )
-        .expect("Room Environment should start");
-    harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("Room Environment should become ready");
-    });
+    seed_ready_room_environment(&harness, session.id(), "owner-1");
     harness
         .dispatch_as_user(
             "owner-1",
@@ -891,26 +816,7 @@ fn room_environment_keyboard_input_executes_without_persisting_input() {
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch_as_user(
-            "owner-1",
-            LocalDaemonRequest::StartRoomEnvironment(StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            }),
-        )
-        .expect("Room Environment should start");
-    harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("Room Environment should become ready");
-    });
+    seed_ready_room_environment(&harness, session.id(), "owner-1");
     harness
         .dispatch_as_user(
             "owner-1",
@@ -1093,26 +999,7 @@ fn room_environment_clipboard_write_and_read_use_kernel_authority_without_persis
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch_as_user(
-            "owner-1",
-            LocalDaemonRequest::StartRoomEnvironment(StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            }),
-        )
-        .expect("Room Environment should start");
-    harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("Room Environment should become ready");
-    });
+    seed_ready_room_environment(&harness, session.id(), "owner-1");
     let environment = harness.with_app(|app| {
         app.session_state_store()
             .room_environment_snapshot(session.id())
@@ -1248,26 +1135,7 @@ fn running_computer_input_cancels_the_physical_helper_and_resets_before_takeover
         } => (session, agent),
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch_as_user(
-            "owner-1",
-            LocalDaemonRequest::StartRoomEnvironment(StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            }),
-        )
-        .expect("Room Environment should start");
-    harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("Room Environment should become ready");
-    });
+    seed_ready_room_environment(&harness, session.id(), "owner-1");
     harness
         .dispatch_as_user(
             "owner-1",
@@ -1563,25 +1431,8 @@ fn queued_human_pointer_click_promotes_after_agent_action_finishes_outside_room_
         } => (session, agent),
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch_as_user(
-            "owner-1",
-            LocalDaemonRequest::StartRoomEnvironment(StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            }),
-        )
-        .expect("Room Environment should start");
+    seed_ready_room_environment(&harness, session.id(), "owner-1");
     harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("Room Environment should become ready");
         app.session_state_store()
             .reconcile_room_environment_controller_tabs(
                 session.id(),
@@ -1749,23 +1600,11 @@ fn room_environment_reconciles_human_and_agent_presence() {
         } => (session, agent),
         other => panic!("unexpected local response: {other:?}"),
     };
-    let started = harness
-        .dispatch(LocalDaemonRequest::StartRoomEnvironment(
-            StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            },
-        ))
-        .expect("Room Environment should start");
-    let LocalDaemonResponse::RoomEnvironmentUpdated { environment } = started else {
-        panic!("unexpected local response: {started:?}");
-    };
+    let environment = seed_ready_room_environment(
+        &harness,
+        session.id(),
+        crate::session::DEFAULT_LOCAL_USER_ID,
+    );
     let human_actor_id =
         crate::session::human_environment_actor_id(crate::session::DEFAULT_LOCAL_USER_ID);
     let default_agent_actor_id = crate::session::agent_environment_actor_id(default_agent.id());
@@ -1926,25 +1765,11 @@ fn room_environment_viewport_update_uses_authenticated_actor_and_revision() {
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch(LocalDaemonRequest::StartRoomEnvironment(
-            StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            },
-        ))
-        .expect("Room Environment should start");
-    harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("managed runtime should become ready");
-    });
+    seed_ready_room_environment(
+        &harness,
+        session.id(),
+        crate::session::DEFAULT_LOCAL_USER_ID,
+    );
 
     let response = harness
         .dispatch(LocalDaemonRequest::UpdateRoomEnvironmentViewport(
@@ -2017,25 +1842,11 @@ fn room_environment_pointer_update_uses_authenticated_actor_and_clears_presence(
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    harness
-        .dispatch(LocalDaemonRequest::StartRoomEnvironment(
-            StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            },
-        ))
-        .expect("Room Environment should start");
-    harness.with_app_mut(|app| {
-        app.session_state_store()
-            .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Ready)
-            .expect("managed runtime should become ready");
-    });
+    seed_ready_room_environment(
+        &harness,
+        session.id(),
+        crate::session::DEFAULT_LOCAL_USER_ID,
+    );
 
     let response = harness
         .dispatch(LocalDaemonRequest::UpdateRoomEnvironmentPointer(
@@ -2132,7 +1943,7 @@ fn room_environment_start_rejects_invalid_initial_viewport_with_stable_code() {
 }
 
 #[test]
-fn room_environment_start_crosses_the_router_boundary_without_duplication() {
+fn room_environment_start_fails_immediately_when_no_controller_is_configured() {
     let harness = LocalRouterTestHarness::new();
     let session = match harness
         .dispatch(LocalDaemonRequest::CreateSession(
@@ -2154,34 +1965,47 @@ fn room_environment_start_crosses_the_router_boundary_without_duplication() {
         },
     };
 
-    let first = harness
+    let error = harness
         .dispatch(LocalDaemonRequest::StartRoomEnvironment(request.clone()))
-        .expect("Room Environment should start through the router");
-    let LocalDaemonResponse::RoomEnvironmentUpdated { environment } = first else {
-        panic!("unexpected local response: {first:?}");
-    };
+        .expect_err(
+            "Room Environment without controller/slice must fail instead of staying Starting",
+        );
+    assert!(
+        error
+            .to_string()
+            .contains("environment_controller_not_configured"),
+        "expected unconfigured controller error, got: {error}"
+    );
+    let environment = room_environment_state(&harness, session.id());
     assert_eq!(environment.session_id, session.id());
     assert_eq!(
         environment.lifecycle,
-        crate::session::EnvironmentLifecycle::Starting
+        crate::session::EnvironmentLifecycle::Failed
     );
     assert_eq!(environment.runtime_generation, 1);
     assert_eq!(environment.viewport.css_width, 1280);
+    for component in [
+        crate::session::EnvironmentComponent::BrowserController,
+        crate::session::EnvironmentComponent::Browser,
+    ] {
+        let health = environment
+            .health
+            .iter()
+            .find(|h| h.component == component)
+            .expect("component health");
+        assert_eq!(
+            health.state,
+            crate::session::EnvironmentComponentHealthState::Unavailable
+        );
+        assert_eq!(
+            health.diagnostic_code.as_deref(),
+            Some("controller_not_configured")
+        );
+    }
 
-    let second = harness
-        .dispatch(LocalDaemonRequest::StartRoomEnvironment(request))
-        .expect("repeating start should be idempotent");
-    let LocalDaemonResponse::RoomEnvironmentUpdated {
-        environment: repeated,
-    } = second
-    else {
-        panic!("unexpected local response: {second:?}");
-    };
-    assert_eq!(repeated.environment_id, environment.environment_id);
-    assert_eq!(repeated.runtime_generation, environment.runtime_generation);
-    assert_eq!(repeated.event_cursor, environment.event_cursor);
-
-    let repeated_without_viewport = harness
+    // Repeating start without a controller preserves the canonical viewport and
+    // fails cleanly again instead of wedging in Starting.
+    let second_error = harness
         .dispatch(LocalDaemonRequest::StartRoomEnvironment(
             StartRoomEnvironmentRequest {
                 session_id: session.id().to_string(),
@@ -2194,14 +2018,17 @@ fn room_environment_start_crosses_the_router_boundary_without_duplication() {
                 },
             },
         ))
-        .expect("an existing Environment should keep its canonical viewport");
-    let LocalDaemonResponse::RoomEnvironmentUpdated {
-        environment: repeated_without_viewport,
-    } = repeated_without_viewport
-    else {
-        panic!("unexpected local response: {repeated_without_viewport:?}");
-    };
-    assert_eq!(repeated_without_viewport, repeated);
+        .expect_err("repeated start without controller must still fail cleanly");
+    assert!(second_error
+        .to_string()
+        .contains("environment_controller_not_configured"));
+    let repeated = room_environment_state(&harness, session.id());
+    assert_eq!(repeated.environment_id, environment.environment_id);
+    assert_eq!(repeated.viewport, environment.viewport);
+    assert_eq!(
+        repeated.lifecycle,
+        crate::session::EnvironmentLifecycle::Failed
+    );
 }
 
 #[test]
@@ -2216,26 +2043,11 @@ fn room_environment_stop_preserves_identity_and_is_idempotent() {
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    let started = harness
-        .dispatch(LocalDaemonRequest::StartRoomEnvironment(
-            StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            },
-        ))
-        .expect("Room Environment should start");
-    let LocalDaemonResponse::RoomEnvironmentUpdated {
-        environment: started,
-    } = started
-    else {
-        panic!("unexpected local response: {started:?}");
-    };
+    let started = seed_ready_room_environment(
+        &harness,
+        session.id(),
+        crate::session::DEFAULT_LOCAL_USER_ID,
+    );
 
     let first = harness
         .dispatch(LocalDaemonRequest::StopRoomEnvironment(
@@ -2269,7 +2081,7 @@ fn room_environment_stop_preserves_identity_and_is_idempotent() {
     };
     assert_eq!(repeated, environment);
 
-    let restarted = harness
+    let restart_err = harness
         .dispatch(LocalDaemonRequest::StartRoomEnvironment(
             StartRoomEnvironmentRequest {
                 session_id: session.id().to_string(),
@@ -2282,13 +2094,13 @@ fn room_environment_stop_preserves_identity_and_is_idempotent() {
                 },
             },
         ))
-        .expect("a stopped Room Environment should restart");
-    let LocalDaemonResponse::RoomEnvironmentUpdated {
-        environment: restarted,
-    } = restarted
-    else {
-        panic!("unexpected local response: {restarted:?}");
-    };
+        .expect_err(
+            "restarting without a controller must fail cleanly instead of staying Starting",
+        );
+    assert!(restart_err
+        .to_string()
+        .contains("environment_controller_not_configured"));
+    let restarted = room_environment_state(&harness, session.id());
     assert_eq!(restarted.environment_id, environment.environment_id);
     assert_eq!(
         restarted.runtime_generation,
@@ -2296,7 +2108,7 @@ fn room_environment_stop_preserves_identity_and_is_idempotent() {
     );
     assert_eq!(
         restarted.lifecycle,
-        crate::session::EnvironmentLifecycle::Starting
+        crate::session::EnvironmentLifecycle::Failed
     );
 }
 
@@ -2312,42 +2124,28 @@ fn room_environment_retry_invalidates_failed_runtime_without_replacing_environme
         LocalDaemonResponse::SessionCreated { session, .. } => session,
         other => panic!("unexpected local response: {other:?}"),
     };
-    let started = harness
-        .dispatch(LocalDaemonRequest::StartRoomEnvironment(
-            StartRoomEnvironmentRequest {
-                session_id: session.id().to_string(),
-                viewport: RoomEnvironmentViewportRequest {
-                    css_width: 1280,
-                    css_height: 800,
-                    device_scale_factor: 1,
-                    desktop_pixel_width: 1280,
-                    desktop_pixel_height: 800,
-                },
-            },
-        ))
-        .expect("Room Environment should start");
-    let LocalDaemonResponse::RoomEnvironmentUpdated {
-        environment: started,
-    } = started
-    else {
-        panic!("unexpected local response: {started:?}");
-    };
+    let started = seed_ready_room_environment(
+        &harness,
+        session.id(),
+        crate::session::DEFAULT_LOCAL_USER_ID,
+    );
     harness.with_app_mut(|app| {
         app.session_state_store()
             .transition_room_environment(session.id(), crate::session::EnvironmentLifecycle::Failed)
             .expect("managed runtime failure should be recorded");
     });
 
-    let response = harness
+    let err = harness
         .dispatch(LocalDaemonRequest::RetryRoomEnvironment(
             RetryRoomEnvironmentRequest {
                 session_id: session.id().to_string(),
             },
         ))
-        .expect("failed Room Environment should retry");
-    let LocalDaemonResponse::RoomEnvironmentUpdated { environment } = response else {
-        panic!("unexpected local response: {response:?}");
-    };
+        .expect_err("retrying without a controller must fail cleanly instead of staying Starting");
+    assert!(err
+        .to_string()
+        .contains("environment_controller_not_configured"));
+    let environment = room_environment_state(&harness, session.id());
     assert_eq!(environment.environment_id, started.environment_id);
     assert_eq!(
         environment.runtime_generation,
@@ -2355,7 +2153,7 @@ fn room_environment_retry_invalidates_failed_runtime_without_replacing_environme
     );
     assert_eq!(
         environment.lifecycle,
-        crate::session::EnvironmentLifecycle::Starting
+        crate::session::EnvironmentLifecycle::Failed
     );
 }
 

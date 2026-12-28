@@ -12,7 +12,8 @@ use crate::transport::relay_peer::RelayPeerEvent;
 
 use super::RemoteLeaseRuntime;
 
-// A hot reload hands it over with its leased agent, so the home's retry finds it there too.
+// A hot reload hands it over with its leased agent, and durable operational history keeps it
+// across ordinary worker restarts so an unacknowledged projection is never lost on the wire.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LeasedProjectionDelivery {
     last_sequence: u64,
@@ -21,11 +22,40 @@ pub struct LeasedProjectionDelivery {
     /// A row is stored first and goes out live after that, so a drain can fall between the two.
     #[serde(default)]
     rows_sent_from_history: BTreeSet<u64>,
+    /// Completion keys already emitted for this leased agent, persisted across ordinary restarts.
+    #[serde(default)]
+    projected_completion_keys: BTreeSet<String>,
 }
 
 impl LeasedProjectionDelivery {
     pub fn row_sent_from_history(&mut self, sequence: u64) {
         self.rows_sent_from_history.insert(sequence);
+    }
+
+    pub fn note_projected_completion(&mut self, completion_key: &str) {
+        self.projected_completion_keys
+            .insert(completion_key.to_string());
+    }
+
+    pub fn is_completion_projected(&self, completion_key: &str) -> bool {
+        self.projected_completion_keys.contains(completion_key)
+    }
+
+    pub fn has_unacknowledged_for_run(&self, provider_run_id: &str) -> bool {
+        self.unacknowledged
+            .as_ref()
+            .is_some_and(|retained| retained.provider_run_id == provider_run_id)
+    }
+
+    fn sanitized_for_durable_storage(&self) -> Self {
+        let mut copy = self.clone();
+        if let Some(retained) = copy.unacknowledged.as_mut() {
+            let RelayPeerEvent::LeasedRuntimeProjection { provider_run, .. } = &mut retained.event;
+            if let Some(run) = provider_run.as_mut() {
+                *run = run.sanitize_for_durable_projection();
+            }
+        }
+        copy
     }
 
     /// Takes the rows already sent from history out of a live record. False when nothing is left.
@@ -66,10 +96,50 @@ pub struct DrainedLeasedProjection {
 
 impl RemoteLeaseRuntime<'_> {
     pub fn projection_delivery(&mut self, leased_agent_id: &str) -> &mut LeasedProjectionDelivery {
+        if !self
+            .app
+            .leased_projection_deliveries
+            .contains_key(leased_agent_id)
+        {
+            let loaded = self
+                .app
+                .operational_history_store()
+                .load_leased_projection_delivery(leased_agent_id)
+                .ok()
+                .flatten()
+                .and_then(|json| serde_json::from_str::<LeasedProjectionDelivery>(&json).ok())
+                .unwrap_or_default();
+            self.app
+                .leased_projection_deliveries
+                .insert(leased_agent_id.to_string(), loaded);
+        }
         self.app
             .leased_projection_deliveries
             .entry(leased_agent_id.to_string())
             .or_default()
+    }
+
+    fn persist_projection_delivery(&self, leased_agent_id: &str) {
+        let Some(delivery) = self.app.leased_projection_deliveries.get(leased_agent_id) else {
+            return;
+        };
+        let sanitized = delivery.sanitized_for_durable_storage();
+        if let Ok(json) = serde_json::to_string(&sanitized) {
+            if let Err(error) = self
+                .app
+                .operational_history_store()
+                .save_leased_projection_delivery(leased_agent_id, &json)
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.remote_lease",
+                    "could not persist leased projection delivery state",
+                    serde_json::json!({
+                        "leased_agent_id": leased_agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
     }
 
     /// Reuse the ordinary delivery acknowledgement without consuming another batch.
@@ -79,13 +149,17 @@ impl RemoteLeaseRuntime<'_> {
         acknowledged: u64,
     ) {
         let delivery = self.projection_delivery(leased_agent_id);
-        delivery.last_sequence = delivery.last_sequence.max(acknowledged);
-        if delivery
+        let prev_seq = delivery.last_sequence;
+        let cleared = delivery
             .unacknowledged
             .as_ref()
-            .is_some_and(|retained| retained.sequence <= acknowledged)
-        {
+            .is_some_and(|retained| retained.sequence <= acknowledged);
+        delivery.last_sequence = delivery.last_sequence.max(acknowledged);
+        if cleared {
             delivery.unacknowledged = None;
+        }
+        if cleared || (delivery.last_sequence != prev_seq && delivery.unacknowledged.is_some()) {
+            self.persist_projection_delivery(leased_agent_id);
         }
     }
 
@@ -99,22 +173,37 @@ impl RemoteLeaseRuntime<'_> {
         acknowledged: u64,
     ) -> Result<Option<DrainedLeasedProjection>, DaemonError> {
         self.acknowledge_leased_runtime_projection(leased_agent_id, acknowledged);
-        let delivery = self
+        let retained = self
             .app
             .leased_projection_deliveries
             .get(leased_agent_id)
-            .expect("acknowledgement retains delivery state");
+            .and_then(|delivery| delivery.unacknowledged.clone());
         // A projection of another run is from a turn the home has already settled
-        // without it; the home only applies projections for the run it asks about.
-        if let Some(retained) = delivery
-            .unacknowledged
-            .as_ref()
-            .filter(|retained| retained.provider_run_id == provider_run_id)
-        {
-            return Ok(Some(DrainedLeasedProjection {
-                event: retained.event.clone(),
-                sequence: retained.sequence,
-            }));
+        // without it; the home only applies projections for the run it asks about
+        // (or a verified successor run of a finished turn after worker restart).
+        if let Some(retained) = retained {
+            let matches_run = retained.provider_run_id == provider_run_id
+                || (!self.app.leased_agents.contains_key(leased_agent_id)
+                    && self
+                        .retained_unacknowledged_matches_finished_run(
+                            leased_agent_id,
+                            provider_run_id,
+                            &retained.provider_run_id,
+                        )
+                        .unwrap_or(false));
+            if matches_run {
+                return Ok(Some(DrainedLeasedProjection {
+                    event: retained.event,
+                    sequence: retained.sequence,
+                }));
+            }
+        }
+        if !self.app.leased_agents.contains_key(leased_agent_id) {
+            return self.drain_acknowledged_finished_leased_turn_after_restart(
+                leased_agent_id,
+                provider_run_id,
+                replay_settled_completion,
+            );
         }
         let Some((_target_daemon_id, event)) = self.drain_leased_runtime_projection_with_recovery(
             leased_agent_id,
@@ -133,7 +222,45 @@ impl RemoteLeaseRuntime<'_> {
             provider_run_id: provider_run_id.to_string(),
             event: event.clone(),
         });
+        self.persist_projection_delivery(leased_agent_id);
         Ok(Some(DrainedLeasedProjection { event, sequence }))
+    }
+
+    /// Commits a recovered post-restart delivery payload and all its history cursor/key updates
+    /// in a single SQLite transaction so a crash or power cut can never advance cursors without
+    /// durably retaining the answer payload for replay.
+    pub(super) fn commit_recovered_projection_delivery(
+        &mut self,
+        leased_agent_id: &str,
+        requested_provider_run_id: &str,
+        event: RelayPeerEvent,
+        completion_key: Option<String>,
+        cursor_batches: &[crate::history::leased_projection::LeasedProjectionCursorBatch],
+    ) -> Result<DrainedLeasedProjection, DaemonError> {
+        let mut next_delivery = self.projection_delivery(leased_agent_id).clone();
+        if let Some(key) = completion_key {
+            next_delivery.note_projected_completion(&key);
+        }
+        next_delivery.last_sequence += 1;
+        let sequence = next_delivery.last_sequence;
+        next_delivery.unacknowledged = Some(RetainedProjection {
+            sequence,
+            provider_run_id: requested_provider_run_id.to_string(),
+            event: event.clone(),
+        });
+        let sanitized = next_delivery.sanitized_for_durable_storage();
+        let delivery_json =
+            serde_json::to_string(&sanitized).map_err(|error| DaemonError::LocalTransport {
+                operation: "encode recovered leased projection delivery",
+                message: error.to_string(),
+            })?;
+        self.app
+            .operational_history_store()
+            .commit_leased_projection_recovery(leased_agent_id, &delivery_json, cursor_batches)?;
+        self.app
+            .leased_projection_deliveries
+            .insert(leased_agent_id.to_string(), next_delivery);
+        Ok(DrainedLeasedProjection { event, sequence })
     }
 }
 
@@ -218,6 +345,62 @@ mod tests {
                     .collect();
                 (texts, drained.sequence)
             })
+    }
+
+    #[test]
+    fn lease_handover_keeps_the_unacknowledged_answer_and_notices_across_an_upgrade() {
+        let (mut app, leased, run) = leased_app_with_output(b"ANSWER");
+        assert_eq!(
+            drain(&mut app, &leased, &run, 0),
+            Some((vec!["ANSWER".to_string()], 1))
+        );
+        let mut part = serde_json::to_value(app.lease_handovers().remove(0)).unwrap();
+        let delivery = &mut part["projection_delivery"];
+        // The previous release handed over plain notices without a completion index.
+        delivery
+            .as_object_mut()
+            .unwrap()
+            .remove("projected_completion_keys");
+        let event = &mut delivery["unacknowledged"]["event"];
+        event["completions"] = serde_json::json!([{"message_id":"done","completed_at_ms":42}]);
+        let mut malformed = part.clone();
+        malformed["projection_delivery"]["unacknowledged"]["event"]["notices"] =
+            serde_json::json!(["Working", 7]);
+        assert!(serde_json::from_value::<crate::app::LeaseHandover>(malformed).is_err());
+        for (notice, kinds, kind) in [
+            (serde_json::json!("Working"), None, "status"),
+            (serde_json::json!("Working"), Some("error"), "error"),
+            (
+                serde_json::json!({"message":"Working", "notice_kind":"error"}),
+                None,
+                "error",
+            ),
+        ] {
+            let mut input = part.clone();
+            let event = &mut input["projection_delivery"]["unacknowledged"]["event"];
+            event["notices"] = serde_json::json!([notice]);
+            if let Some(kind) = kinds {
+                event["notice_kinds"] = serde_json::json!([kind]);
+            }
+            let lease: crate::app::LeaseHandover = serde_json::from_value(input).unwrap();
+            assert_eq!(
+                lease.backing_agent(),
+                (
+                    leased.backing_session_id.as_str(),
+                    leased.backing_agent_id.as_str()
+                )
+            );
+            let saved = serde_json::to_value(lease).unwrap();
+            assert_eq!(saved["projection_delivery"]["last_sequence"], 1);
+            let pending = &saved["projection_delivery"]["unacknowledged"];
+            assert_eq!(pending["provider_run_id"], run);
+            assert_eq!(pending["sequence"], 1);
+            let mut expected = part["projection_delivery"]["unacknowledged"]["event"].clone();
+            // The texts stay as v0.1.2 reads them, so it can also take this copy over again.
+            expected["notices"] = serde_json::json!(["Working"]);
+            expected["notice_kinds"] = serde_json::json!([kind]);
+            assert_eq!(pending["event"], expected);
+        }
     }
 
     // MP-08 / MP-10 A10-S02: a 170 s relay partition lost the final PART_DONE text

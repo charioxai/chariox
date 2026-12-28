@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { triggerRequest } from "@chariox/kernel-client/trigger-request"
 import { promptTextWithoutAttachmentReferences } from "./prompt-attachment-display-text.js"
-import { formatSentAt, formatTurnDuration, parseContextCompaction, parseToolDisplay } from "@chariox/terminal-domain"
+import { parseContextCompaction } from "@chariox/terminal-domain"
+import { parseToolDisplay } from "@chariox/terminal-domain/dist/transcript/tool-display.js"
+import { formatSentAt, formatTurnDuration } from "@chariox/terminal-domain/dist/transcript/turn-line.js"
 export { parseToolDisplay }
 import { renderPatchFilesDiffHtml } from "../markdown/diff-render.js"
 import { isToolDisplayIcon, renderToolIcon } from "./tool-icons.js"

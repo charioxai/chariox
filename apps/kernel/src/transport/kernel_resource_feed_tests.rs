@@ -3077,6 +3077,204 @@ mod device {
         drop(remote_inbox);
     }
 
+    #[tokio::test]
+    async fn row_2272_remote_browser_audio_silences_host_speaker_unless_local_viewer_watches() {
+        use base64::Engine as _;
+
+        let kernel = Kernel::new();
+        let runtime = kernel.router.runtime_state();
+        let fixture_dir = crate::test_support::TestTempDir::new("browser-audio-r2272");
+        runtime.install_kernel_browser_fixture(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            fixture_dir.path(),
+        );
+
+        let audio_watch = KernelResourceWatch {
+            resource: "browser_audio".to_string(),
+            params: json!({ "tab_id": "host-tab-fixture", "generation": 1 }),
+            known_revision: None,
+        };
+
+        let phone_thumbprint = "phone-screen-r2272-thumbprint";
+        runtime
+            .device_services()
+            .record_device_screen_thumbprint(phone_thumbprint);
+        let device_screen =
+            KernelCaller::for_relay_request(Some(chariox_relay::protocol::RelayCallerIdentity {
+                realm_id: "test".into(),
+                subject: "client-phone-kiosk".into(),
+                subject_kind: chariox_relay::auth::RelaySubjectKind::Client,
+                expires_at_ms: u64::MAX,
+                token_id: None,
+                user_id: Some(crate::session::DEFAULT_LOCAL_USER_ID.into()),
+                public_key_thumbprint: Some(phone_thumbprint.into()),
+            }));
+
+        // 0. Local-only (device screen watching its own page): returns local_audio, ZERO host RPCs.
+        let (own_inbox, mut own_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &own_inbox,
+            vec![audio_watch.clone()],
+            device_screen.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, own_body) = next_change(&mut own_events).await;
+        assert_eq!(own_body["snapshot"]["data"]["kind"], "local_audio");
+        assert!(!fixture_dir.path().join("audio-subscribes").exists());
+        assert!(!fixture_dir.path().join("audio-speakers").exists());
+        drop(own_inbox);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!fixture_dir.path().join("audio-speakers").exists());
+
+        // 1. Remote-only viewer: subscribes with speaker=false so host speakers stay silent.
+        let (remote_inbox, mut remote_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &remote_inbox,
+            vec![audio_watch.clone()],
+            owner(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, ready_body) = next_change(&mut remote_events).await;
+        assert_eq!(ready_body["snapshot"]["data"]["kind"], "ready");
+        let subscribes =
+            std::fs::read_to_string(fixture_dir.path().join("audio-subscribes")).unwrap();
+        assert_eq!(
+            subscribes.trim(),
+            "subscribe speaker=false",
+            "remote-only viewer must silence host speaker"
+        );
+        assert!(
+            !fixture_dir.path().join("audio-speakers").exists(),
+            "no audio_set_speaker needed before local viewer joins"
+        );
+
+        // 2. Local viewer joins while remote watches: turns host speaker ON without re-subscribing.
+        let (local1_inbox, mut local1_events) = kernel.feed();
+        let refused =
+            submit_watch_set_with_locality(&local1_inbox, vec![audio_watch.clone()], owner(), true)
+                .await
+                .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let (_, local1_body) = next_change(&mut local1_events).await;
+        assert_eq!(local1_body["snapshot"]["data"]["kind"], "local_audio");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let log = std::fs::read_to_string(fixture_dir.path().join("audio-speakers"))
+                .unwrap_or_default();
+            if log.lines().collect::<Vec<_>>() == ["speaker=true"] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "local viewer join must send speaker=true; got {log:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 3. Second local viewer (device screen) joins, then first local viewer leaves: speaker stays ON.
+        let (local2_inbox, mut local2_events) = kernel.feed();
+        let refused = submit_watch_set_with_locality(
+            &local2_inbox,
+            vec![audio_watch.clone()],
+            device_screen.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(
+            next_change(&mut local2_events).await.1["snapshot"]["data"]["kind"],
+            "local_audio"
+        );
+        let refused = submit_watch_set_with_locality(&local1_inbox, vec![], owner(), true)
+            .await
+            .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            std::fs::read_to_string(fixture_dir.path().join("audio-speakers"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["speaker=true"],
+            "host speaker must stay on while another local viewer remains"
+        );
+
+        // 4. Last local viewer leaves while remote watches: turns host speaker OFF; Opus still streams.
+        let refused =
+            submit_watch_set_with_locality(&local2_inbox, vec![], device_screen.clone(), false)
+                .await
+                .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let log = std::fs::read_to_string(fixture_dir.path().join("audio-speakers"))
+                .unwrap_or_default();
+            if log.lines().collect::<Vec<_>>() == ["speaker=true", "speaker=false"] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "last local viewer leave must send speaker=false; got {log:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let opus_b64 = base64::engine::general_purpose::STANDARD.encode(b"OpusStillFlows2272");
+        std::fs::write(fixture_dir.path().join("audio-frame.b64"), &opus_b64).unwrap();
+        let (_, frame_body) = next_change(&mut remote_events).await;
+        assert_eq!(frame_body["snapshot"]["data"]["kind"], "frame");
+        assert_eq!(frame_body["snapshot"]["data"]["data_base64"], opus_b64);
+
+        // 5. Remote leaves, then a local viewer opens BEFORE a new remote viewer joins:
+        //    the new remote subscribe starts directly with speaker=true.
+        let refused = submit_watch_set_with_locality(&remote_inbox, vec![], owner(), false)
+            .await
+            .unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !fixture_dir.path().join("audio-unsubscribes").exists() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (local3_inbox, mut local3_events) = kernel.feed();
+        submit_watch_set_with_locality(&local3_inbox, vec![audio_watch.clone()], owner(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            next_change(&mut local3_events).await.1["snapshot"]["data"]["kind"],
+            "local_audio"
+        );
+        let (remote2_inbox, mut remote2_events) = kernel.feed();
+        submit_watch_set_with_locality(&remote2_inbox, vec![audio_watch], owner(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            next_change(&mut remote2_events).await.1["snapshot"]["data"]["kind"],
+            "ready"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture_dir.path().join("audio-subscribes"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["subscribe speaker=false", "subscribe speaker=true"],
+            "remote subscribe while a local viewer is open must pass speaker=true"
+        );
+
+        drop(remote2_inbox);
+        drop(local3_inbox);
+        drop(local2_inbox);
+        drop(local1_inbox);
+        drop(remote_inbox);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn locked_screen_evicts_active_voice_conversation_watch_and_refuses_resubscribe() {
         use futures_util::{SinkExt, StreamExt};
@@ -3126,11 +3324,11 @@ mod device {
                     crate::secret::VaultUnlockLease::KernelShutdown,
                 )
                 .unwrap();
-                std::env::set_var(
-                    "CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI",
+                let mut config = crate::DaemonConfig::for_tests();
+                config.duplex_voice_endpoint_overrides_for_tests.insert(
+                    crate::voice_capabilities::DuplexFront::OpenAiRealtime,
                     format!("ws://{stand_in_addr}/v1/realtime"),
                 );
-                let mut config = crate::DaemonConfig::for_tests();
                 config.user_config.credential_vault = crate::config::UserCredentialVaultConfig {
                     backend: crate::config::CredentialVaultBackend::CharioxEncrypted,
                     service: "feed-lock-voice".into(),
@@ -3140,7 +3338,6 @@ mod device {
                 config
             },
             |app, _| {
-                std::env::remove_var("CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI");
                 let (session, agent) = crate::app::KernelSessionService::new(app)
                     .create_session(workspace.session_request())
                     .unwrap();
@@ -3555,6 +3752,11 @@ fn feed_resource_read_request(resource: &FeedResource) -> Option<LocalDaemonRequ
         FeedResource::Messages => Some(LocalDaemonRequest::Messages(MessagesRequest {
             command: MessagesCommand::Status,
         })),
+        FeedResource::AgentTexts => Some(LocalDaemonRequest::ListAppAgentRules(
+            crate::local::AppWorkerRequest {
+                installation_id: crate::runtime::state::agent_texts::AGENT_TEXTS_ID.into(),
+            },
+        )),
         FeedResource::FolderSyncs => Some(LocalDaemonRequest::ListFolderSyncs(
             ListFolderSyncsRequest {},
         )),
@@ -3628,6 +3830,7 @@ fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
         },
         FeedResource::DeviceAreas,
         FeedResource::Messages,
+        FeedResource::AgentTexts,
         FeedResource::FolderSyncs,
     ];
     for area in DeviceArea::ALL {
@@ -4005,4 +4208,228 @@ async fn row_1764_the_locked_screen_of_this_device_shows_and_pauses_what_plays_h
     let unlocked = ask(LockCommand::Status, phone).await.unwrap();
     assert_eq!(unlocked["locked"], false);
     assert!(unlocked.get("sound").is_none(), "{unlocked}");
+}
+
+#[tokio::test]
+async fn row_2121_a_cloud_page_that_reloads_with_a_new_key_keeps_its_music_and_another_tab_does_not(
+) {
+    let (kernel, _files, play) = kernel_with_a_song();
+    let runtime = kernel.router.runtime_state();
+    let me = crate::session::DEFAULT_LOCAL_USER_ID;
+
+    let app_sound_tab = |tab: &str| KernelResourceWatch {
+        params: json!({ "tab": tab }),
+        ..watch("app_sound", None)
+    };
+    async fn next_sound_event(events: &mut mpsc::UnboundedReceiver<KernelEvent>) -> (Value, Value) {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .expect("a kernel_resource_changed event in time")
+                .expect("the feed is running");
+            if let KernelEvent::KernelResourceChanged {
+                resource,
+                params,
+                body,
+                ..
+            } = event
+            {
+                assert_eq!(resource, "app_sound");
+                return (params, serde_json::to_value(body).unwrap());
+            }
+        }
+    }
+
+    // Invalid params are refused cleanly.
+    let (bad_feed, _bad_events) = kernel.feed();
+    for bad in [
+        json!({ "extra": true }),
+        json!({ "tab": "" }),
+        json!({ "tab": "bad tab!" }),
+        json!({ "tab": 42 }),
+        json!({ "tab": "a".repeat(129) }),
+    ] {
+        let refused = submit_watch_set(
+            &bad_feed,
+            vec![KernelResourceWatch {
+                params: bad.clone(),
+                ..watch("app_sound", None)
+            }],
+            owner(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused.len(), 1, "expected refusal for {bad}");
+        assert_eq!(refused[0].code, "app_sound_watch_refused");
+    }
+
+    let mut tab1_before = owner();
+    tab1_before.client_id = Some("cloud-page-1".into());
+    let mut tab2 = owner();
+    tab2.client_id = Some("cloud-page-other".into());
+
+    let (tab2_feed, mut tab2_events) = kernel.feed();
+    let refused = submit_watch_set(&tab2_feed, vec![app_sound_tab("tab-beta")], tab2)
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (params, body) = next_sound_event(&mut tab2_events).await;
+    assert_eq!(params, json!({ "tab": "tab-beta" }));
+    assert_eq!(body["snapshot"]["data"]["kind"], "idle");
+
+    let (tab1_old_feed, mut tab1_old_events) = kernel.feed();
+    let refused = submit_watch_set(
+        &tab1_old_feed,
+        vec![app_sound_tab("tab-alpha")],
+        tab1_before.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (params, body) = next_sound_event(&mut tab1_old_events).await;
+    assert_eq!(params, json!({ "tab": "tab-alpha" }));
+    assert_eq!(body["snapshot"]["data"]["kind"], "idle");
+
+    let request = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+    runtime.note_sound_place(&KernelCommand::from_local_request_with_caller(
+        "cloud-page-1-used",
+        KernelCommandSource::RelayClient,
+        tab1_before,
+        None,
+        None,
+        &request,
+    ));
+    let play = serde_json::from_value(play).unwrap();
+    let status = runtime.app_sound(me, "music", play).await.unwrap();
+    assert_eq!(status["state"], "playing", "{status}");
+
+    let (params, frame) = next_sound_event(&mut tab1_old_events).await;
+    assert_eq!(params, json!({ "tab": "tab-alpha" }));
+    assert_eq!(frame["snapshot"]["data"]["kind"], "frame");
+    assert_eq!(frame["snapshot"]["data"]["data_base64"], "T3B1cw==");
+
+    // Cloud page reloads: old feed drops and a new keypair connects with the same tab id.
+    drop(tab1_old_feed);
+    drop(tab1_old_events);
+
+    let mut tab1_after = owner();
+    tab1_after.client_id = Some("cloud-page-2".into());
+    let (tab1_new_feed, mut tab1_new_events) = kernel.feed();
+    let refused = submit_watch_set(&tab1_new_feed, vec![app_sound_tab("tab-alpha")], tab1_after)
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (params, initial) = next_sound_event(&mut tab1_new_events).await;
+    assert_eq!(params, json!({ "tab": "tab-alpha" }));
+    assert_eq!(initial["snapshot"]["data"]["kind"], "idle");
+    let (params, frame) = next_sound_event(&mut tab1_new_events).await;
+    assert_eq!(params, json!({ "tab": "tab-alpha" }));
+    assert_eq!(frame["snapshot"]["data"]["kind"], "frame");
+    assert_eq!(frame["snapshot"]["data"]["data_base64"], "T3B1cw==");
+
+    // Another tab never gets the frames.
+    while let Ok(event) = tab2_events.try_recv() {
+        assert!(
+            !matches!(event, KernelEvent::KernelResourceChanged { .. }),
+            "another tab stays silent: {event:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn row2068_agent_texts_feed_pushes_on_change_from_other_client_or_agent() {
+    let kernel = Kernel::new();
+    let mut changes = kernel.router.kernel_resource_changes().subscribe();
+    changes.borrow_and_update();
+
+    let (inbox, mut events) = kernel.feed();
+    let refused_init = submit_watch_set(&inbox, vec![watch("agent_texts", None)], owner())
+        .await
+        .unwrap();
+    assert_eq!(refused_init, Vec::new());
+    let switch_in = |body: Value| {
+        body["snapshot"]["data"]["groups"][0]["value"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let (rev1, body1) = next_change(&mut events).await;
+    assert_eq!(switch_in(body1).as_deref(), Some("allow"));
+    assert!(
+        !changes.has_changed().unwrap(),
+        "watching agent_texts must never self-notify kernel_resource_changes"
+    );
+
+    // Re-watching with the known revision answers unchanged.
+    let (inbox2, mut events2) = kernel.feed();
+    let refused = submit_watch_set(&inbox2, vec![watch("agent_texts", Some(&rev1))], owner())
+        .await
+        .unwrap();
+    assert_eq!(refused, Vec::new());
+    let (rev2, body2) = next_change(&mut events2).await;
+    assert_eq!(rev2, rev1);
+    assert!(
+        body2.get("unchanged").is_some(),
+        "expected unchanged: {body2}"
+    );
+
+    // Changing Send texts from another device pushes immediately to open watchers.
+    let set_switch = |value: crate::durable_state::app_agent_rules::AgentSwitch,
+                      caller: KernelCaller,
+                      id: &'static str| {
+        let router = Arc::clone(&kernel.router);
+        async move {
+            let request =
+                LocalDaemonRequest::SetAppAgentRule(crate::local::SetAppAgentRuleRequest {
+                    installation_id: crate::runtime::state::agent_texts::AGENT_TEXTS_ID.into(),
+                    change: crate::local::AppAgentRuleChange::Switch {
+                        group: "send".into(),
+                        value,
+                    },
+                });
+            let command = KernelCommand::from_local_request_with_caller(
+                id.to_owned(),
+                KernelCommandSource::RelayClient,
+                caller,
+                None,
+                None,
+                &request,
+            );
+            router.dispatch(command, request).await
+        }
+    };
+    set_switch(
+        crate::durable_state::app_agent_rules::AgentSwitch::Ask,
+        owner(),
+        "row2068-other-device",
+    )
+    .await
+    .unwrap();
+    let (_, body_ask) = next_change(&mut events).await;
+    assert_eq!(switch_in(body_ask).as_deref(), Some("ask"));
+
+    // An agent tightening Send texts to Off also pushes immediately without polling.
+    let mut agent_caller = owner();
+    agent_caller.caller_kind = crate::runtime::command::KernelCallerKind::Metaagent;
+    set_switch(
+        crate::durable_state::app_agent_rules::AgentSwitch::Off,
+        agent_caller,
+        "row2068-agent-tighten",
+    )
+    .await
+    .unwrap();
+    let (_, body_off) = next_change(&mut events).await;
+    assert_eq!(switch_in(body_off).as_deref(), Some("off"));
+
+    // A non-owner collaborator cannot watch agent_texts.
+    let (other_inbox, _) = kernel.feed();
+    let refused_other = submit_watch_set(
+        &other_inbox,
+        vec![watch("agent_texts", None)],
+        collaborator(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused_other.len(), 1);
+    drop(inbox);
+    drop(inbox2);
 }

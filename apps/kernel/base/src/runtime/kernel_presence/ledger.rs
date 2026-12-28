@@ -65,6 +65,13 @@ impl KernelPresenceLedger {
         serde_json::to_string(self).expect("a kernel presence ledger serializes")
     }
 
+    /// The owner recorded in a stored ledger JSON string, or `None` if it cannot be parsed.
+    pub fn stored_owner(stored: &str) -> Option<String> {
+        serde_json::from_str::<Self>(stored)
+            .ok()
+            .map(|ledger| ledger.owner)
+    }
+
     /// What `seen` changes against what was told last; the ledger then holds what is told now.
     /// `kernel_id` is this kernel.
     pub fn apply(

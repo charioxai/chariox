@@ -393,6 +393,18 @@ pub fn abort_claude_turn(
     restart_claude_runtime(run, state, "claude_restart_after_abort")
 }
 
+/// No user turn is waiting for the result of a background command. Keep
+/// its cancellation out of the next prompt's output and settlement.
+pub(super) fn abort_idle_claude_command(
+    run: &RuntimeProviderRun,
+    state: &mut ClaudeRuntimeState,
+) -> Result<(), DaemonError> {
+    let result = abort_claude_turn(run, state);
+    state.pending_cancelled_output.clear();
+    state.cancelled_turn_pending_settlement = false;
+    result
+}
+
 /// A run that ends stops its turn and process as an abort does, without starting the next process.
 pub fn end_claude_runtime(
     run: &RuntimeProviderRun,
@@ -410,22 +422,24 @@ pub fn end_claude_runtime(
 /// watcher thread while preserving conversation state for seamless `--resume`
 /// on the next turn. Returns `true` only when a live idle process was parked.
 pub fn park_idle_claude_process(run: &RuntimeProviderRun, state: &mut ClaudeRuntimeState) -> bool {
-    if state.process_parked
-        || state.active_turn_id.is_some()
-        || state.adopted_turn.is_some()
-        || state.compaction_started_at_ms.is_some()
-        || state.own_turn
-        || state.background_notification_pending
-        || state.tool_transcript.has_pending_tools()
-        || state.tool_transcript.has_background_calls()
-        || !state.pending_cancelled_output.is_empty()
-        || !state.unsent_chunks.is_empty()
-    {
+    if state.process_parked || !claude_session_idle(state) {
         return false;
     }
     stop_claude_process(run, state);
     state.process_parked = true;
     true
+}
+
+pub(super) fn claude_session_idle(state: &ClaudeRuntimeState) -> bool {
+    state.active_turn_id.is_none()
+        && state.adopted_turn.is_none()
+        && state.compaction_started_at_ms.is_none()
+        && !state.own_turn
+        && !state.background_notification_pending
+        && !state.tool_transcript.has_pending_tools()
+        && !state.tool_transcript.has_background_calls()
+        && state.pending_cancelled_output.is_empty()
+        && state.unsent_chunks.is_empty()
 }
 
 pub fn drain_claude_events(
@@ -463,7 +477,7 @@ pub fn drain_claude_events(
             Ok(ClaudeRuntimeMessage::StdoutParseError(error)) => {
                 state.turn_watchdog.record_runtime_message(Instant::now());
                 batch
-                    .notices
+                    .internal_notices
                     .push(format!("Claude stdout parse warning: {error}"));
             }
             Ok(ClaudeRuntimeMessage::Stderr(line)) => {
@@ -656,7 +670,9 @@ fn apply_claude_stderr(
             return;
         }
     }
-    batch.notices.push(format!("Claude stderr: {line}"));
+    batch
+        .internal_notices
+        .push(format!("Claude stderr: {line}"));
 }
 
 fn apply_claude_turn_stall_policy(
@@ -1778,6 +1794,9 @@ cat >/dev/null
     // start phase: no early restart and no fresh start budget.
     #[test]
     fn a_hot_reload_keeps_a_starting_turn_s_start_deadline() {
+        // Handover keeps the old process monitor alive until exec. This test
+        // adopts in place, so exiting the test process must release it.
+        crate::test_support::isolated_env_test!();
         let worktree = crate::test_support::TestWorktree::new("claude-reload-start");
         let run = RuntimeProviderRun::new(
             "provider-run-reload-start",
@@ -1849,6 +1868,9 @@ cat >/dev/null
     #[cfg(unix)]
     #[test]
     fn a_predecessor_handover_without_own_turn_state_is_adopted() {
+        // Handover keeps the old process monitor alive until exec. This test
+        // adopts in place, so exiting the test process must release it.
+        crate::test_support::isolated_env_test!();
         let worktree = crate::test_support::TestWorktree::new("claude-reload-predecessor");
         let run = RuntimeProviderRun::new(
             "provider-run-reload-predecessor",
@@ -3578,11 +3600,13 @@ pub fn drain_stopped_claude_events(
             }
             ClaudeRuntimeMessage::StdoutParseError(error) => {
                 batch
-                    .notices
+                    .internal_notices
                     .push(format!("Claude stdout parse warning: {error}"));
             }
             ClaudeRuntimeMessage::Stderr(line) => {
-                batch.notices.push(format!("Claude stderr: {line}"));
+                batch
+                    .internal_notices
+                    .push(format!("Claude stderr: {line}"));
             }
         }
     }

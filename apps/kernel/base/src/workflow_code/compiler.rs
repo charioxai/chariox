@@ -36,6 +36,23 @@ pub fn cpu_limit_seconds(limits: &WorkflowCodeLimitsConfig) -> u64 {
     limits.script_timeout_ms.div_ceil(1000).max(1)
 }
 
+// The shorthand belongs to workflow source only. Stored workflows and clients still see
+// the same revisioned module/config pair as any other entry gate.
+fn parse_compiler_output(text: &str) -> serde_json::Result<WorkflowCodeCompilerOutput> {
+    use serde::de::Error;
+    let mut output: serde_json::Value = serde_json::from_str(text)?;
+    if let Some(gate) = output.pointer_mut("/definition/workflow/gate") {
+        if let Some(config) = gate.as_object_mut().filter(|g| g.contains_key("when")) {
+            let definition = chariox_app_runtime::workflow_gate::when::definition(std::mem::take(config))
+                .map_err(|e| serde_json::Error::custom(format!(
+                    "invalid workflow gate ({e}): use when with a trigger kind or nonempty data fields"
+                )))?;
+            *gate = serde_json::to_value(definition)?;
+        }
+    }
+    serde_json::from_value(output)
+}
+
 fn exited_due_to_cpu_cap(
     status: std::process::ExitStatus,
     cpu_time: Option<Duration>,
@@ -204,22 +221,21 @@ pub fn compile_workflow_code_source_with_parameters_and_schema_import_root(
             return Err(compiler_exit_error(output.status, &stderr, &stdout, limits));
         }
 
-        let compiler_output = serde_json::from_str::<WorkflowCodeCompilerOutput>(stdout.trim())
-            .map_err(|error| {
-                let error = error.to_string();
-                // Skills v2 removed the skill grant; a script written before that still names one.
-                let next_step = if error.contains("unknown variant `skill`") {
-                    ": delete the old entry and republish the script without the skill"
-                } else {
-                    ""
-                };
-                crate::DaemonError::LocalTransport {
-                    operation: "workflow_code.compile",
-                    message: format!(
-                        "failed to parse Node workflow-code compiler output: {error}{next_step}"
-                    ),
-                }
-            })?;
+        let compiler_output = parse_compiler_output(stdout.trim()).map_err(|error| {
+            let error = error.to_string();
+            // Skills v2 removed the skill grant; a script written before that still names one.
+            let next_step = if error.contains("unknown variant `skill`") {
+                ": delete the old entry and republish the script without the skill"
+            } else {
+                ""
+            };
+            crate::DaemonError::LocalTransport {
+                operation: "workflow_code.compile",
+                message: format!(
+                    "failed to parse Node workflow-code compiler output: {error}{next_step}"
+                ),
+            }
+        })?;
         if !compiler_output.schema_requests.is_empty() {
             if round == MAX_SCHEMA_RESOLUTION_ROUNDS {
                 break;
@@ -401,6 +417,72 @@ pub fn discover_workflow_code_node_path() -> Result<PathBuf, crate::DaemonError>
     )
 }
 
+fn is_native_compiler_binary(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let mut header = [0u8; 6];
+        if file.read_exact(&mut header).is_err() {
+            return false;
+        }
+        // Match compiler_linux.rs: isolated compilation runs /usr/bin/ldd and inspects
+        // ELF segments, so #! wrapper scripts cannot run inside the bwrap sandbox.
+        &header[..4] == b"\x7fELF" && [1, 2].contains(&header[4]) && [1, 2].contains(&header[5])
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut header = [0u8; 4];
+        if file.read_exact(&mut header).is_err() {
+            return false;
+        }
+        // Match compiler_macho.rs: isolated compilation parses 64-bit thin or
+        // universal Mach-O binaries, so #! wrapper scripts cannot run in Seatbelt.
+        let le = u32::from_le_bytes(header);
+        let be = u32::from_be_bytes(header);
+        le == 0xfeed_facf || matches!(be, 0xcafe_babe | 0xcafe_babf)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let mut header = [0u8; 2];
+        if file.read_exact(&mut header).is_err() {
+            return false;
+        }
+        &header != b"#!"
+    }
+}
+
+fn probe_responsive_node(candidate: &Path, timeout: Duration) -> bool {
+    let Ok(mut child) = crate::process_spawn::command(candidate)
+        .env_clear()
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if child
+        .wait_timeout(timeout)
+        .is_ok_and(|status| status.is_some_and(|status| status.success()))
+    {
+        return true;
+    }
+    if child.id() > 1 {
+        let _ = child.kill();
+        let _ = child.bounded_wait();
+    }
+    false
+}
+
 fn discover_node_path(
     configured: Option<std::ffi::OsString>,
     probe_timeout: Duration,
@@ -420,6 +502,14 @@ fn discover_node_path(
             candidates.push(dir.join("node"));
         }
     }
+    discover_node_from_candidates(candidates, probe_timeout, discovery_deadline)
+}
+
+fn discover_node_from_candidates(
+    mut candidates: Vec<PathBuf>,
+    probe_timeout: Duration,
+    discovery_deadline: Duration,
+) -> Result<PathBuf, crate::DaemonError> {
     let mut seen = std::collections::HashSet::new();
     candidates.retain(|candidate| seen.insert(candidate.clone()));
     let deadline = std::time::Instant::now() + discovery_deadline;
@@ -428,41 +518,28 @@ fn discover_node_path(
         if remaining.is_zero() {
             break;
         }
-        let Ok(mut child) = crate::process_spawn::command(&candidate)
-            .env_clear()
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+        if !is_native_compiler_binary(&candidate) {
             continue;
-        };
-        if child
-            .wait_timeout(remaining.min(probe_timeout))
-            .is_ok_and(|status| status.is_some_and(|status| status.success()))
-        {
-            return Ok(candidate);
         }
-        if child.id() > 1 {
-            let _ = child.kill();
-            let _ = child.bounded_wait();
+        if probe_responsive_node(&candidate, remaining.min(probe_timeout)) {
+            return Ok(candidate);
         }
     }
     Err(crate::DaemonError::LocalTransport {
         operation: "workflow_code.compile",
-        message: "could not find responsive Node.js for workflow-code compilation; set the kernel NODE environment variable".into(),
+        message: "could not find responsive Node.js for workflow-code compilation; set the kernel NODE environment variable to a native Node binary".into(),
     })
 }
 
 #[cfg(unix)]
 #[test]
 fn node_discovery_preserves_the_explicit_runtime_override() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
     // Never set the process-wide NODE: parallel compiler tests discover Node too.
+    let real_node = discover_workflow_code_node_path().expect("real Node required");
     let worktree = crate::test_support::TestWorktree::new("node-discovery-override");
     let node = worktree.path().join("configured-node");
-    std::fs::write(&node, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&real_node, &node).unwrap();
     assert_eq!(
         discover_node_path(
             Some(node.clone().into()),
@@ -488,29 +565,62 @@ fn node_discovery_waits_for_a_slow_node_but_still_skips_a_hung_one() {
         path
     };
     let slow = script("slow-node", "exec sleep 0.8");
-    assert_eq!(
-        discover_node_path(
-            Some(slow.clone().into()),
-            NODE_PROBE_TIMEOUT,
-            NODE_DISCOVERY_DEADLINE
-        )
-        .unwrap(),
-        slow,
+    assert!(
+        probe_responsive_node(&slow, NODE_PROBE_TIMEOUT),
         "a Node that needs 800 ms under load is responsive"
     );
     let hung = script("hung-node", "exec sleep 30");
     let started = std::time::Instant::now();
-    let found = discover_node_path(
-        Some(hung.clone().into()),
-        Duration::from_millis(200),
-        Duration::from_secs(2),
-    );
-    assert_ne!(
-        found.ok(),
-        Some(hung),
+    assert!(
+        !probe_responsive_node(&hung, Duration::from_millis(200)),
         "a Node that never answers is not responsive"
     );
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[cfg(unix)]
+#[test]
+fn row2515_node_discovery_skips_shell_wrapper_scripts_and_selects_native_binary() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let real_node = discover_workflow_code_node_path().expect("real Node required");
+    let worktree = crate::test_support::TestWorktree::new("node-discovery-wrapper");
+    let wrapper = worktree.path().join("node-wrapper");
+    std::fs::write(&wrapper, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let wrapper_link = worktree.path().join("node-wrapper-link");
+    symlink(&wrapper, &wrapper_link).unwrap();
+    let native_link = worktree.path().join("node-native-link");
+    symlink(&real_node, &native_link).unwrap();
+
+    assert!(!is_native_compiler_binary(worktree.path()));
+    assert!(!is_native_compiler_binary(&worktree.path().join("missing")));
+    assert!(!is_native_compiler_binary(&wrapper));
+    assert!(!is_native_compiler_binary(&wrapper_link));
+    assert!(is_native_compiler_binary(&native_link));
+
+    let found = discover_node_from_candidates(
+        vec![wrapper.clone(), wrapper_link.clone(), native_link.clone()],
+        NODE_PROBE_TIMEOUT,
+        NODE_DISCOVERY_DEADLINE,
+    )
+    .unwrap();
+    assert_eq!(found, native_link);
+
+    assert!(discover_node_from_candidates(
+        vec![wrapper.clone(), wrapper_link],
+        NODE_PROBE_TIMEOUT,
+        NODE_DISCOVERY_DEADLINE,
+    )
+    .is_err());
+
+    let fallback = discover_node_path(
+        Some(wrapper.clone().into()),
+        NODE_PROBE_TIMEOUT,
+        NODE_DISCOVERY_DEADLINE,
+    )
+    .unwrap();
+    assert_ne!(fallback, wrapper);
+    assert!(is_native_compiler_binary(&fallback));
 }
 
 #[cfg(unix)]

@@ -8,6 +8,7 @@ import {
   type Navigator,
   type OutlineKernel,
   type OutlineRoom,
+  type PendingKernelRemoval,
 } from "@chariox/terminal-domain"
 import { UiActionFailure } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
 import {
@@ -24,7 +25,7 @@ import type { ShellUiContext } from "./shell-ui-actions.js"
 
 export type MachinesUiContext = ShellUiContext & {
   readonly machineCommand?: (command: MachineCommand) => Promise<MachineCommandResult>
-  readonly navigator: ShellUiContext["navigator"] & Partial<Pick<Navigator, "forgetKernel" | "forgetMachine" | "undoKernelRemoval">>
+  readonly navigator: ShellUiContext["navigator"] & Partial<Pick<Navigator, "forgetKernel" | "forgetMachine" | "listPendingKernelRemovals" | "undoKernelRemoval">>
 }
 
 type Input = Readonly<Record<string, unknown>>
@@ -104,12 +105,37 @@ export async function runMachinesUiAction(context: MachinesUiContext, action: st
       return { removed: kernel.name, machine: kernel.id, undo: true }
     }
     case "kernel.undo_remove": {
-      const machine = text(input, "machine")
-      return runCommand(
-        context,
-        { kind: "undoKernelRemoval", ...(machine ? { machine } : {}) },
-        "No removed-kernels list is visible; open the Machines window first with app.open {\"app\":\"machines\"}.",
-      )
+      const undo = context.navigator.undoKernelRemoval
+      if (!undo) fail("no_removed_kernel", "No recently removed kernels are waiting for Undo.")
+      let list: readonly PendingKernelRemoval[]
+      try {
+        list = context.navigator.listPendingKernelRemovals
+          ? await context.navigator.listPendingKernelRemovals.call(context.navigator)
+          : (context.readPendingKernelRemovals?.() ?? [])
+      } catch (error) {
+        if (error instanceof UiActionFailure) throw error
+        fail("kernel_undo_failed", "Could not read recently removed kernels. Try again.")
+      }
+      if (list.length === 0) fail("no_removed_kernel", "No recently removed kernels are waiting for Undo.")
+      const wanted = text(input, "machine")
+      const matches = wanted === undefined
+        ? list
+        : (() => {
+            const byId = list.filter(entry => entry.targetId === wanted)
+            return byId.length > 0 ? byId : list.filter(entry => same(entry.kernelName, wanted))
+          })()
+      if (matches.length === 0) fail("kernel_not_found", `No removed kernel "${wanted}".`)
+      if (matches.length > 1) {
+        fail("ambiguous_kernel", `Several removed kernels can be restored: ${matches.map(entry => `"${entry.kernelName}"`).join(", ")}. Name one.`)
+      }
+      const target = matches[0]!
+      try {
+        await undo.call(context.navigator, target)
+      } catch (error) {
+        if (error instanceof UiActionFailure) throw error
+        fail("kernel_undo_failed", `Could not undo removal of ${target.kernelName}. Try again.`)
+      }
+      return { undone: target.kernelName, target_id: target.targetId }
     }
     case "kernel.select": {
       const kernel = kernelNamed(context, required(input, "machine"))

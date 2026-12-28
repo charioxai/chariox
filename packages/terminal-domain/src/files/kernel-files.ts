@@ -63,13 +63,6 @@ function consumeChanges(read: () => Promise<void>, what: string): { readonly run
 
 /** The kernel reads `~` as the home folder only with a slash. */
 const onKernel = (path: string): string => path === "~" ? "~/" : path
-const rank = (entry: FileEntry): number => entry.kind === "directory" ? 0 : entry.kind === "file" ? 1 : 2
-const byName = (a: FileEntry, b: FileEntry): number => rank(a) - rank(b) || compareNames(a.name, b.name)
-function compareNames(a: string, b: string): number {
-  const x = a.toLowerCase()
-  const y = b.toLowerCase()
-  return x < y ? -1 : x > y ? 1 : a < b ? -1 : a > b ? 1 : 0
-}
 const sameEntries = (a: readonly FileEntry[], b: readonly FileEntry[]): boolean =>
   a.length === b.length && a.every((entry, index) => { const other = b[index]!; return entry.name === other.name && entry.size === other.size && entry.revision === other.revision && entry.kind === other.kind })
 const newestFirst = (a: FileTransfer, b: FileTransfer): number => b.startedMs - a.startedMs
@@ -163,7 +156,7 @@ export class KernelFilesModel implements KernelFiles {
       if (!page.truncated) break
       if (page.entries.length === 0) throw Error(`The machine stopped listing ${key} before its end. Try again.`)
     }
-    const listing: FolderListing = { path: folder, entries: entries.sort(byName) }
+    const listing: FolderListing = { path: folder, entries }
     this.keep(key, listing)
     return this.cached(key) ?? listing
   }

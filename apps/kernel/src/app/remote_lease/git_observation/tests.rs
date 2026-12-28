@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use crate::app::remote_lease::RemoteLeaseRuntime;
 use crate::execution_lease::LeasedAgent;
 use crate::transport::relay_peer::RemoteGitTurnContext;
@@ -452,4 +455,71 @@ fn a_late_list_has_the_files_as_the_ended_turn_left_them() {
     assert_eq!(change.changed_paths, ["answer.txt", "committed.txt"]);
     assert_eq!(after_text(&change, "answer.txt"), "first turn\n");
     assert_eq!(after_text(&change, "committed.txt"), "first turn\n");
+}
+
+// Row 2150: a tracked turn on another machine finishes with no file changes, then the next turn
+// changes files. The first turn's retained picture must not steal the second turn's changed files.
+#[test]
+fn a_turn_that_changed_nothing_before_the_next_turn_does_not_claim_the_next_turns_files() {
+    let folder = crate::test_support::TestWorktree::new("leased-git-r2150-seq");
+    let root = folder.path().join("repo");
+    let (mut app, agent, run) = worker_with_a_tracked_turn(&root);
+    let mut runtime = RemoteLeaseRuntime::new(&mut app);
+
+    // Turn 1 finishes without changing any file; its observation completes before Turn 2 starts.
+    let (first_obs, first_change) = runtime.observe_leased_git_after(&agent.id, &run).unwrap();
+    assert!(first_obs.is_empty(), "{first_obs:?}");
+    assert!(
+        first_change.is_none(),
+        "first turn made no changes: {first_change:?}"
+    );
+
+    // Turn 2 starts on the same provider run, edits a file, and finishes.
+    runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-2"));
+    std::fs::write(root.join("answer.txt"), "before\nsecond turn\n").unwrap();
+    let (second_obs, second_change) = runtime.observe_leased_git_after(&agent.id, &run).unwrap();
+    let second_change = second_change.expect("second turn changed answer.txt");
+    assert_eq!(
+        second_change.prompt_id, "prompt-2",
+        "second turn's file change must not be listed under prompt-1"
+    );
+    assert_eq!(second_change.changed_paths, ["answer.txt"]);
+    assert_eq!(
+        after_text(&second_change, "answer.txt"),
+        "before\nsecond turn\n"
+    );
+    assert!(
+        second_obs.iter().all(|obs| {
+            obs.context.prompt_id.as_deref() == Some("prompt-2")
+                && obs.context.turn_id.as_deref() == Some("prompt-2")
+        }),
+        "observations must belong to prompt-2: {second_obs:?}"
+    );
+
+    // Turn 3 starts on the same provider run and must not inherit a stale prompt-2 snapshot.
+    runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-3"));
+    std::fs::write(root.join("third.txt"), "third turn\n").unwrap();
+    let (_, third_change) = runtime.observe_leased_git_after(&agent.id, &run).unwrap();
+    let third_change = third_change.expect("third turn added third.txt");
+    assert_eq!(third_change.prompt_id, "prompt-3");
+    assert_eq!(third_change.changed_paths, ["third.txt"]);
+}
+
+// Row 2150: if an earlier leased turn ends without its post-turn observation running, starting the
+// next turn on the same provider run replaces that stale picture instead of leaving it to be
+// popped first at the end of the next turn.
+#[test]
+fn a_second_leased_turn_replaces_an_unobserved_earlier_turn_snapshot() {
+    let folder = crate::test_support::TestWorktree::new("leased-git-r2150-unobserved");
+    let root = folder.path().join("repo");
+    let (mut app, agent, run) = worker_with_a_tracked_turn(&root);
+    let mut runtime = RemoteLeaseRuntime::new(&mut app);
+
+    // Turn 1 ends without observe_leased_git_after; Turn 2 starts and edits a file.
+    runtime.observe_leased_git_before(&agent, &run, turn_context("prompt-2"));
+    std::fs::write(root.join("second.txt"), "from turn 2\n").unwrap();
+    let (_, change) = runtime.observe_leased_git_after(&agent.id, &run).unwrap();
+    let change = change.expect("second turn added second.txt");
+    assert_eq!(change.prompt_id, "prompt-2");
+    assert_eq!(change.changed_paths, ["second.txt"]);
 }

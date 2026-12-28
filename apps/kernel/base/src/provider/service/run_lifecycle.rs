@@ -349,8 +349,12 @@ impl ProviderProcessService {
             })
     }
 
+    pub fn iter_runs(&self) -> impl Iterator<Item = &RuntimeProviderRun> {
+        self.runs.values()
+    }
+
     pub fn list_runs(&self) -> Vec<RuntimeProviderRun> {
-        self.runs.values().cloned().collect()
+        self.iter_runs().cloned().collect()
     }
 
     pub fn record_run_activity(&mut self, run_id: &str) -> Result<(), DaemonError> {

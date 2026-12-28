@@ -3,24 +3,25 @@
 import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { kernelManagementGroups, kernelManagementStatus, kernelRemovalActivity, needsUpdate, pendingKernelRemovalsResource, updateThenRestartHint, type KernelId, type OutlineKernel, type PendingKernelRemoval } from "@chariox/terminal-domain"
-import { kernelLastSeenText, kernelRemovalIdentityText, kernelRemovalWarning, kernelUndoUntilText } from "../ui/kernel-removal-copy.js"
+import { kernelLastSeenText, kernelRemovalIdentityText, kernelRemovalWarning, kernelUndoUntilText, siblingKernelTag } from "../ui/kernel-removal-copy.js"
 import { ActionControl } from "./action-control.js"
 import { useKeyedAction } from "./data/use-action.js"
 import { useResource } from "./data/use-resource.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import { KernelStatus } from "./kernel-status.js"
+import { MachineName } from "./machine-name.js"
 import { formatLocaleDateTime } from "./locale-format.js"
 import { useMinuteNow } from "./minute-tick.js"
 import { Overlay } from "./overlay.js"
 import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
 import { useCompact } from "./use-compact.js"
 
-export const SettingsKernelLastSeen = memo(function SettingsKernelLastSeen({ kernel, now }: { readonly kernel: OutlineKernel; readonly now: number }) {
+export const SettingsKernelLastSeen = memo(function SettingsKernelLastSeen({ kernel, now, tag }: { readonly kernel: OutlineKernel; readonly now: number; readonly tag?: string | null }) {
   const { label, connected } = kernelManagementStatus(kernel)
   const heartbeat = kernel.heartbeatAt ?? null
-  if (heartbeat === null && connected) return <small>{label}</small>
+  if (heartbeat === null && connected) return <small>{[tag, label].filter(Boolean).join(" · ")}</small>
   const moment = heartbeat === null ? undefined : formatLocaleDateTime(heartbeat)
-  return <small title={moment}>{label} · {kernelLastSeenText(heartbeat, now)}</small>
+  return <small title={moment}>{[tag, label, kernelLastSeenText(heartbeat, now)].filter(Boolean).join(" · ")}</small>
 })
 
 export const SettingsKernelInventory = memo(function SettingsKernelInventory({ kernels, localKernelId, remove, watchRemovals, undo, restart }: {
@@ -120,11 +121,12 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
   })
   const row = (kernel: OutlineKernel) => {
     const status = kernelManagementStatus(kernel)
+    const tag = siblingKernelTag(kernel, kernels)
     return <div key={kernel.id} className="settings-kernel settings-kernel-management-row" data-settings-kernel={kernel.id}>
       <KernelStatus name={kernel.name} connectivity={status.indicator} kernelId={kernel.id} />
       <span className="kernel-choice-name">
-        <span>{kernel.name}</span>
-        <SettingsKernelLastSeen kernel={kernel} now={now} />
+        <MachineName name={kernel.name} />
+        <SettingsKernelLastSeen kernel={kernel} now={now} tag={tag} />
         {/* A kernel older than this page cannot take the request: say what to do, in the relay's own words. */}
         {needsUpdate(kernel) ? <small data-update-hint>{updateThenRestartHint}</small> : null}
       </span>
@@ -141,7 +143,7 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
     {undo && removed.state === "data" && removed.data.length ? <>
       <div className="settings-window-section">Removed machines</div>
       {removed.data.map(entry => <div key={entry.targetId} className="settings-kernel settings-kernel-management-row">
-        <span className="kernel-choice-name"><span>{entry.kernelName}</span><small>{kernelUndoUntilText(entry.undoUntil)}</small></span>
+        <span className="kernel-choice-name"><MachineName name={entry.kernelName} /><small>{kernelUndoUntilText(entry.undoUntil)}</small></span>
         <ActionControl action="settings.kernel"><ActionButton kind="secondary" aria-label={`Undo Remove ${entry.kernelName}`}
           onClick={() => { void undoRemoval.run(entry) }}>Undo Remove</ActionButton></ActionControl>
       </div>)}

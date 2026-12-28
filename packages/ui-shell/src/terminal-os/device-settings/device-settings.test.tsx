@@ -35,6 +35,7 @@ import { ActionNoticeProvider, DataProvider } from "../data/data-context.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { SelectedMachineContext, type SelectedMachine } from "../selected-machine.js"
 import { customizeChunk, SettingsWindow, type SettingsServices } from "../settings-window.js"
+import { terminalOsStyles } from "../styles.js"
 import { captureUiErrors } from "../test-ui-errors.js"
 
 // Settings draws here without its chunk, which loads the window resources' decoders before the window's first read.
@@ -1025,6 +1026,41 @@ test("Mobile explains an unavailable first read and recovers on retry without wa
   assert.ok(!panel.querySelector("[data-action='mobile-refresh']"))
 })
 
+test("row 2582: Mobile with code=mobile_absent shows absent-modem state without Try again and logs no console error", async t => {
+  const logged: unknown[][] = []
+  const origError = console.error
+  console.error = (...args: unknown[]) => { logged.push(args) }
+  t.after(() => { console.error = origError })
+
+  const desktop = makeKernel("k-desktop", "Linux desktop", 1040)
+  const harness = makeHarness(t, {
+    kernels: [desktop], areasByKernel: { "k-desktop": fullAreas }, compact: false, noInitialModemData: true,
+    onDeviceCommand: async (_, command) => {
+      if (command.op !== "mobile" || command.action !== "status") return {}
+      const err = Object.assign(new Error("This machine has no mobile modem."), { code: "mobile_absent", retryable: false })
+      throw err
+    },
+  })
+  await harness.render()
+  await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-settings-section='mobile']")!.click())
+  await flush()
+
+  const panel = harness.shell.querySelector("[data-device-panel='mobile']")!
+  assert.ok(panel, "Mobile panel is rendered")
+  assert.match(panel.textContent ?? "", /This machine has no mobile modem\./)
+  assert.equal(panel.querySelector("[data-action='mobile-refresh']"), null, "non-retryable mobile_absent must not offer a dead Try again button")
+  assert.ok(panel.querySelector("[data-mobile-absent='true']"), "absent-modem state is marked explicitly")
+  assert.deepEqual(logged, [], "non-retryable mobile_absent must not log a console error")
+
+  // If a cellular modem is attached later, a live feed update replaces the absent notice.
+  await act(async () => {
+    harness.pushSnapshot(desktop.id, "device_area", "modem", { result: { op: "mobile", mobile: sampleMobileLocked } })
+  })
+  await flush()
+  assert.ok(panel.querySelector("[data-sim-status='pin_required']"))
+  assert.equal(panel.querySelector("[data-mobile-absent='true']"), null)
+})
+
 test("Mobile keeps a newer modem feed value when the initial read completes late", async t => {
   const phone = makeKernel("k-phone", "OnePlus 6", 1040)
   let resolve!: (value: Record<string, unknown>) => void
@@ -1202,5 +1238,42 @@ test("row 1399: Power panel explains why a plugged-in device is not charging for
 
   await pushPower({ battery_percent: 86, state: "discharging", on_external_power: false, warning: "none" })
   assert.ok(!reasonRow(), "no not-charging reason while unplugged on battery")
+  assert.deepEqual(errors.scopes(), [])
+})
+
+test("row 2583: Settings > Location wraps toggle descriptions instead of truncating them with ellipsis", async t => {
+  const errors = captureUiErrors(t)
+  const desktop = makeKernel("k-desktop", "ns3042610", 1103)
+  const harness = makeHarness(t, { kernels: [desktop], areasByKernel: { "k-desktop": fullAreas } })
+  const style = document.createElement("style")
+  style.textContent = terminalOsStyles
+  document.head.append(style)
+  t.after(() => style.remove())
+
+  await harness.render(desktop.id)
+  await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-settings-section='location']")!.click())
+  await flush()
+  await act(async () => {
+    harness.pushSnapshot(desktop.id, "device_area", "location", {
+      result: { op: "location", location: { enabled: false, allow_agents: false, in_use: false, tracking: false, actor: null, interval_s: null, issue: null } },
+    })
+  })
+  await flush()
+
+  const panel = harness.shell.querySelector<HTMLElement>("[data-device-panel='location']")
+  assert.ok(panel, "Location panel rendered")
+  const rows = [...panel.querySelectorAll<HTMLLabelElement>("label.status-row.settings-kernel")]
+  assert.equal(rows.length, 2, "Location panel renders both toggle rows")
+  const descriptions = rows.map(row => row.querySelector<HTMLElement>(".kernel-choice-name > small"))
+  assert.match(descriptions[0]?.textContent ?? "", /Turning this off stops tracking and clears the last run\./)
+  assert.match(descriptions[1]?.textContent ?? "", /When Location is on, all agents and Assistants can get a fix, start or stop tracking and read the last run\. They may share results with their providers\./)
+
+  for (const [index, row] of rows.entries()) {
+    assert.equal(row.classList.contains("settings-row-wraps"), true, `Location toggle row ${index} must opt into settings-row-wraps`)
+    const small = descriptions[index]!
+    const computed = window.getComputedStyle(small)
+    assert.equal(computed.whiteSpace, "normal", `Location description ${index} must wrap (white-space: normal)`)
+    assert.equal(computed.overflow, "visible", `Location description ${index} must not clip (overflow: visible)`)
+  }
   assert.deepEqual(errors.scopes(), [])
 })

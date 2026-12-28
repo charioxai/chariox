@@ -21,12 +21,25 @@ const nobody: ReadonlySet<string> = new Set()
  * The Room can list a new agent before the machine answers who was made. Until the answer that agent waits behind the stand-in: drawn beside it, it
  * would push the other panes aside and then slide into the place it already had.
  */
-export function useStandIns(spawns: readonly Spawn[], listed: readonly string[], ready: boolean): StandIns {
+export function useStandIns(
+  spawns: readonly Spawn[],
+  listed: readonly string[],
+  ready: boolean,
+  observed?: ReadonlyMap<string, string>,
+): StandIns {
   const seen = useRef<ReadonlyMap<string, string>>(new Map())
   const became = useMemo(() => {
-    const fresh = spawns.filter(row => row.agentId && seen.current.get(standInId(row.seq)) !== row.agentId)
-    return fresh.length === 0 ? seen.current : new Map([...seen.current, ...fresh.map(row => [standInId(row.seq), row.agentId!] as const)])
-  }, [spawns])
+    const fresh: [string, string][] = []
+    for (const row of spawns) {
+      if (row.agentId && seen.current.get(standInId(row.seq)) !== row.agentId) fresh.push([standInId(row.seq), row.agentId])
+    }
+    if (observed) {
+      for (const [key, agentId] of observed) {
+        if (seen.current.get(key) !== agentId) fresh.push([key, agentId])
+      }
+    }
+    return fresh.length === 0 ? seen.current : new Map([...seen.current, ...fresh])
+  }, [spawns, observed, observed?.size])
   seen.current = became
   const unanswered = spawns.some(row => !row.failed && !row.agentId)
   const before = useRef<ReadonlySet<string> | null>(null)

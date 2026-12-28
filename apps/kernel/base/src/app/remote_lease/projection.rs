@@ -54,15 +54,18 @@ pub struct RemoteCompletionHarvest {
 impl<'a> RemoteLeaseRuntime<'a> {
     // MP-08 / MP-10 / MP-11: native hook rows need the runtime-owned policy.
     pub fn leased_native_output_pump_target(
-        &self,
+        &mut self,
         leased_agent_id: &str,
         provider_run_id: &str,
     ) -> Result<Option<(String, Vec<String>)>, DaemonError> {
-        let leased = self.app.leased_agents.get(leased_agent_id).ok_or_else(|| {
-            DaemonError::LeasedAgentNotFound {
-                leased_agent_id: leased_agent_id.into(),
+        let Some(leased) = self.app.leased_agents.get(leased_agent_id).cloned() else {
+            if self.has_retained_finished_turn_or_delivery(leased_agent_id, provider_run_id)? {
+                return Ok(None);
             }
-        })?;
+            return Err(DaemonError::LeasedAgentNotFound {
+                leased_agent_id: leased_agent_id.into(),
+            });
+        };
         if !self.app.execution_leases.contains_key(&leased.lease_id) {
             return Err(DaemonError::ExecutionLeaseNotFound {
                 lease_id: leased.lease_id.clone(),
@@ -117,14 +120,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
         // Home drains poll every active remote turn, including held ones, so
         // this is where a freed capacity slot is noticed.
         self.admit_leased_turns_waiting_for_capacity();
-        let leased_agent = self
-            .app
-            .leased_agents
-            .get(leased_agent_id)
-            .cloned()
-            .ok_or_else(|| DaemonError::LeasedAgentNotFound {
-                leased_agent_id: leased_agent_id.to_string(),
-            })?;
+        let Some(leased_agent) = self.app.leased_agents.get(leased_agent_id).cloned() else {
+            return self.drain_finished_leased_turn_after_restart(
+                leased_agent_id,
+                provider_run_id,
+                replay_settled_completion,
+            );
+        };
         let lease = self
             .app
             .execution_leases
@@ -493,6 +495,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .into_iter()
             // The leased agents of one Room share a backing session, so each one's attachment
             // gets the notices of all of them.
+            .filter(|record| record.notice_kind != crate::history::RuntimeNoticeKind::Internal)
             .filter(|record| {
                 record
                     .agent_id
@@ -505,7 +508,12 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     .as_deref()
                     .is_none_or(|record_provider_run_id| record_provider_run_id == provider_run_id)
             })
-            .map(|record| record.message)
+            .map(|record| {
+                crate::transport::relay_peer::RelayProjectedNotice::new(
+                    record.message,
+                    record.notice_kind,
+                )
+            })
             .collect::<Vec<_>>();
         let mut prompts = Vec::new();
         let mut latest_home_origin_prompt_key = history_cursor.latest_home_prompt_key.clone();
@@ -888,13 +896,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 })
                 .collect::<Vec<_>>();
             if let Some(agent) = self.app.leased_agents.get_mut(leased_agent_id) {
-                for completion_key in completion_keys {
+                for completion_key in &completion_keys {
                     if !agent
                         .projected_completion_keys
                         .iter()
-                        .any(|key| key == &completion_key)
+                        .any(|key| key == completion_key)
                     {
-                        agent.projected_completion_keys.push(completion_key);
+                        agent.projected_completion_keys.push(completion_key.clone());
                     }
                 }
                 if let Some(completion) = completions.last() {
@@ -921,6 +929,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     agent.active_home_prompt_promoted_at_ms = None;
                     agent.applied_home_steer_ids.clear();
                 }
+            }
+            for completion_key in &completion_keys {
+                self.projection_delivery(leased_agent_id)
+                    .note_projected_completion(completion_key);
             }
             // A single provider run can own an active home turn and queued
             // leased turns. Only the binding whose home prompt completed is
@@ -1105,7 +1117,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 usage.accounting = None;
                 run.set_usage(usage);
                 tracing::warn!(%error, provider_run_id, "could not read leased turn accounting");
-                notices.push(format!("Leased turn accounting is unavailable: {error}"));
+                notices.push(crate::transport::relay_peer::RelayProjectedNotice::status(
+                    format!("Leased turn accounting is unavailable: {error}"),
+                ));
             }
         }
         Ok(Some((
@@ -1180,19 +1194,40 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 let Some(home_prompt_id) = replay.home_prompt_id.as_deref() else {
                     return false;
                 };
-                let admitted = self.app.worker_prompt_receipts.get(&leased_agent.id, home_prompt_id)
-                    .is_some_and(|record| {
+                let Some(admitted_run_id) = self
+                    .app
+                    .worker_prompt_receipts
+                    .get(&leased_agent.id, home_prompt_id)
+                    .filter(|record| {
                         record.receipt.execution_lease_id == leased_agent.lease_id
-                            && record.receipt.phase == crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted
-                            && record.receipt.worker_provider_run_id.as_deref() == Some(requested)
-                    });
-                let owns_run = |run_id: &str| self.app.providers.get_run(run_id).ok().filter(|run| {
-                    run.session_id() == leased_agent.backing_session_id
-                        && run.agent_instance_id() == Some(leased_agent.backing_agent_id.as_str())
-                });
-                admitted
-                    && owns_run(requested).is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
-                    && owns_run(&replay.provider_run_id).is_some()
+                            && record.receipt.phase
+                                == crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted
+                    })
+                    .and_then(|record| record.receipt.worker_provider_run_id.as_deref())
+                else {
+                    return false;
+                };
+                let owns_run = |run_id: &str| {
+                    self.app.providers.get_run(run_id).ok().filter(|run| {
+                        run.session_id() == leased_agent.backing_session_id
+                            && run.agent_instance_id()
+                                == Some(leased_agent.backing_agent_id.as_str())
+                    })
+                };
+                let Some(admitted_run) = owns_run(admitted_run_id) else {
+                    return false;
+                };
+                let Some(requested_run) = owns_run(requested) else {
+                    return false;
+                };
+                let Some(replay_run) = owns_run(&replay.provider_run_id) else {
+                    return false;
+                };
+                admitted_run.state() == crate::provider::ProviderRunState::Ended
+                    && requested_run.state() == crate::provider::ProviderRunState::Ended
+                    && (requested == admitted_run_id
+                        || (requested_run.started_at_ms() >= admitted_run.started_at_ms()
+                            && replay_run.started_at_ms() >= requested_run.started_at_ms()))
             });
             return settled_successor.map_or_else(
                 || requested.to_string(),
@@ -1506,18 +1541,25 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .prompt_owner_active_prompt_for_agent(session_id, agent_id)?
             .is_some();
         for chunk in output_chunks {
-            if home_turn_open
-                && matches!(
-                    chunk.kind,
-                    crate::terminal::TerminalOutputKind::ProviderTool
-                )
-            {
-                crate::transport::flow_control::note_projected_prompt_tool_output(
-                    self.app,
-                    &projected_provider_run_id,
-                    chunk.merge_key.as_deref(),
-                    &chunk.bytes,
-                );
+            if home_turn_open {
+                match chunk.kind {
+                    crate::terminal::TerminalOutputKind::ProviderTool => {
+                        crate::transport::flow_control::note_projected_prompt_tool_output(
+                            self.app,
+                            &projected_provider_run_id,
+                            chunk.merge_key.as_deref(),
+                            &chunk.bytes,
+                        );
+                    }
+                    crate::terminal::TerminalOutputKind::ProviderOutput
+                    | crate::terminal::TerminalOutputKind::ProviderReasoning => {
+                        crate::transport::flow_control::note_prompt_turn_progress(
+                            self.app,
+                            &projected_provider_run_id,
+                        );
+                    }
+                    _ => {}
+                }
             }
             self.app.fan_out_output_for_agent(
                 session_id,
@@ -1530,12 +1572,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
             );
         }
         for notice in notices {
-            self.app.record_notice_for_agent(
+            self.app.record_notice_for_agent_with_kind(
                 session_id,
                 Some(projected_provider_run_id.as_str()),
                 Some(agent_id),
                 recipient_attachment_ids.clone(),
-                notice.clone(),
+                notice.notice_kind,
+                notice.message.clone(),
             );
         }
         outcome.notification_failed = completions
@@ -2216,10 +2259,19 @@ pub fn leased_provider_run_completion_key(
     provider_run_id: &str,
     message_id: &str,
 ) -> String {
-    format!(
-        "{}:{provider_run_id}:{message_id}",
-        leased_agent.backing_session_id
+    leased_provider_run_completion_key_for(
+        &leased_agent.backing_session_id,
+        provider_run_id,
+        message_id,
     )
+}
+
+pub(super) fn leased_provider_run_completion_key_for(
+    backing_session_id: &str,
+    provider_run_id: &str,
+    message_id: &str,
+) -> String {
+    format!("{backing_session_id}:{provider_run_id}:{message_id}")
 }
 
 fn leased_synthetic_completion_message_id(
@@ -2257,9 +2309,20 @@ fn leased_provider_run_history_chunk_key(
     provider_run_id: &str,
     chunk: &RelayProjectedOutputChunk,
 ) -> String {
+    leased_provider_run_history_chunk_key_for(
+        &leased_agent.backing_session_id,
+        provider_run_id,
+        chunk,
+    )
+}
+
+pub(super) fn leased_provider_run_history_chunk_key_for(
+    backing_session_id: &str,
+    provider_run_id: &str,
+    chunk: &RelayProjectedOutputChunk,
+) -> String {
     format!(
-        "{}:{provider_run_id}:{:?}:{}:{}",
-        leased_agent.backing_session_id,
+        "{backing_session_id}:{provider_run_id}:{:?}:{}:{}",
         chunk.kind,
         chunk.merge_key.as_deref().unwrap_or(""),
         stable_bytes_hash(&chunk.bytes)
@@ -2271,10 +2334,24 @@ fn leased_provider_run_stream_key(
     provider_run_id: &str,
     chunk: &RelayProjectedOutputChunk,
 ) -> String {
+    let prompt_key = leased_home_prompt_projection_key(leased_agent);
+    leased_provider_run_stream_key_for(
+        &leased_agent.backing_session_id,
+        Some(prompt_key.as_str()),
+        provider_run_id,
+        chunk,
+    )
+}
+
+pub(super) fn leased_provider_run_stream_key_for(
+    backing_session_id: &str,
+    home_prompt_key: Option<&str>,
+    provider_run_id: &str,
+    chunk: &RelayProjectedOutputChunk,
+) -> String {
     format!(
-        "{}:{provider_run_id}:{}:{:?}:{}",
-        leased_agent.backing_session_id,
-        leased_home_prompt_projection_key(leased_agent),
+        "{backing_session_id}:{provider_run_id}:{}:{:?}:{}",
+        home_prompt_key.unwrap_or("no-prompt"),
         chunk.kind,
         chunk.merge_key.as_deref().unwrap_or("")
     )
@@ -2579,7 +2656,9 @@ mod explicit_completion_tests {
         assert_eq!(
             notices
                 .iter()
-                .filter(|notice| notice.starts_with("Leased turn accounting is unavailable:"))
+                .filter(|notice| notice
+                    .message
+                    .starts_with("Leased turn accounting is unavailable:"))
                 .count(),
             1
         );
@@ -2622,9 +2701,9 @@ mod explicit_completion_tests {
             "already delivered output is not duplicated"
         );
         assert_eq!(recovered_completions, completions);
-        assert!(!recovered_notices
-            .iter()
-            .any(|notice| notice.starts_with("Leased turn accounting is unavailable:")));
+        assert!(!recovered_notices.iter().any(|notice| notice
+            .message
+            .starts_with("Leased turn accounting is unavailable:")));
         let recovered = provider_run.unwrap();
         assert_eq!(
             recovered.turn_accounting_model(),
@@ -3126,6 +3205,161 @@ mod explicit_completion_tests {
         );
     }
 
+    #[test]
+    fn row2076_settled_successor_follows_intermediate_relaunched_run_after_second_relaunch() {
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "home-kernel",
+                "session-1",
+                "agent-home-1",
+                false,
+                "user-home",
+            )
+            .unwrap();
+        let leased = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        // An earlier ended run from before this turn must never be followed to this turn's replay.
+        let mut earlier = provider_run(
+            "earlier-turn-run",
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            "managed-dev-stub",
+            "managed-dev-stub",
+            ProviderClientInterface::Chariox,
+        )
+        .with_started_at_ms_for_test(1);
+        earlier.mark_ended();
+        app.providers_mut().insert_run_for_test(earlier);
+
+        let (admitted, outcome) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt(&leased.id, "relaunch twice and replay", Vec::new())
+            .unwrap();
+        assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
+        correlate_home_prompt(&mut app, &leased, &admitted, "home-prompt-2076");
+
+        let start_again =
+            |app: &mut crate::app::DaemonApp, from: &str, to: &str, started_at: u64| {
+                let mut ended = app.providers.get_run(from).unwrap();
+                ended.mark_ended();
+                app.providers_mut().insert_run_for_test(ended);
+                let mut run = provider_run(
+                    to,
+                    &leased.backing_session_id,
+                    &leased.backing_agent_id,
+                    "managed-dev-stub",
+                    "managed-dev-stub",
+                    ProviderClientInterface::Chariox,
+                )
+                .with_started_at_ms_for_test(started_at);
+                run.mark_running();
+                app.providers_mut().insert_run_for_test(run);
+            };
+        let admitted_started = app.providers.get_run(&admitted).unwrap().started_at_ms();
+        start_again(
+            &mut app,
+            &admitted,
+            "intermediate-run",
+            admitted_started.saturating_add(1),
+        );
+        // Home follows to the intermediate run while the turn is still running.
+        let (_, first_event) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection(&leased.id, &admitted, false)
+            .unwrap()
+            .expect("first drain should introduce intermediate run");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id: first_run,
+            ..
+        } = first_event;
+        assert_eq!(first_run, "intermediate-run");
+
+        // Worker relaunches a second time and completes on the third run.
+        start_again(
+            &mut app,
+            "intermediate-run",
+            "third-run",
+            admitted_started.saturating_add(2),
+        );
+        let settled = app
+            .complete_active_prompt(
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                Some("third-run"),
+            )
+            .unwrap();
+        // First completion drain clears active_home_prompt_id and caches replayable_completion
+        // (simulating a reply lost on the wire before the home received it).
+        let (_, drained) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection_with_recovery(
+                &leased.id,
+                "intermediate-run",
+                false,
+                true,
+            )
+            .unwrap()
+            .expect("initial completion drain should answer for third-run");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id: drained_run,
+            completions: initial_completions,
+            ..
+        } = drained;
+        assert_eq!(drained_run, "third-run");
+        assert_eq!(initial_completions.len(), 1);
+        assert!(app
+            .leased_agents
+            .get(&leased.id)
+            .unwrap()
+            .active_home_prompt_id
+            .is_none());
+
+        // Home retries naming the intermediate run it already followed to.
+        let (_, replayed) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection_with_recovery(
+                &leased.id,
+                "intermediate-run",
+                false,
+                true,
+            )
+            .unwrap()
+            .expect("retry naming the intermediate run must still replay third-run");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id: replayed_run,
+            completions: replayed_completions,
+            ..
+        } = replayed;
+        assert_eq!(replayed_run, "third-run");
+        assert_eq!(replayed_completions.len(), 1);
+        assert_eq!(
+            replayed_completions[0].message_id,
+            format!("prompt-complete:{}", settled.completed.id())
+        );
+        assert_eq!(
+            replayed_completions[0].home_prompt_id.as_deref(),
+            Some("home-prompt-2076")
+        );
+        // Earlier-turn ended run must still not hijack this turn's replay.
+        let settled_lease = app.leased_agents.get(&leased.id).unwrap().clone();
+        assert_eq!(
+            RemoteLeaseRuntime::new(&mut app)
+                .successor_provider_run_id(&settled_lease, "earlier-turn-run"),
+            "earlier-turn-run"
+        );
+    }
+
     /// After a provider sign-in the worker relaunches the provider and keeps the home turn on a
     /// successor run; a drain that still names the ended run answers for the successor.
     #[test]
@@ -3254,12 +3488,44 @@ mod explicit_completion_tests {
                 .expect("the notices should be projected");
             let RelayPeerEvent::LeasedRuntimeProjection { notices, .. } = event;
             notices
+                .into_iter()
+                .map(|notice| notice.message)
+                .collect::<Vec<_>>()
         };
         assert_eq!(
             notices(&mut app, &changed),
             ["Model changed.", "For the whole Room."]
         );
         assert_eq!(notices(&mut app, &other), ["For the whole Room."]);
+
+        app.record_internal_notice_for_agent(
+            &session,
+            None,
+            Some(changed.backing_agent_id.as_str()),
+            everyone.clone(),
+            "Internal worker bookkeeping.",
+        );
+        app.record_error_notice_for_agent(
+            &session,
+            None,
+            Some(changed.backing_agent_id.as_str()),
+            everyone,
+            "Provider launch failed on worker.",
+        );
+        let (_, event) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection(&changed.id, "no-run", false)
+            .unwrap()
+            .expect("non-internal worker notices should project");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            notices: drained, ..
+        } = event;
+        assert_eq!(
+            drained,
+            vec![crate::transport::relay_peer::RelayProjectedNotice::new(
+                "Provider launch failed on worker.",
+                crate::history::RuntimeNoticeKind::Error,
+            )]
+        );
     }
 
     #[test]
@@ -5276,6 +5542,121 @@ mod mp11_projection_admission_tests {
     }
 
     #[test]
+    fn row2252_leased_ephemeral_background_tool_stays_active_until_provider_progress() {
+        let mut app =
+            crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::session::CreateSessionRequest::new("home", "home"))
+            .unwrap();
+        app.agents
+            .bind_remote_execution(
+                agent.id(),
+                crate::agent::RemoteAgentBinding {
+                    worker_kernel_id: "worker-kernel-1".into(),
+                    worker_machine_id: "worker-machine".into(),
+                    execution_lease_id: "lease".into(),
+                    leased_agent_id: "leased".into(),
+                    active_worker_provider_run_id: Some("run".into()),
+                    relay_url: None,
+                    relay_token: None,
+                    relay_peer_protocol_version: Some(
+                        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                    ),
+                    worker_worktree_id: None,
+                },
+            )
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "leased-bg-test",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        let prompt = PromptQueueItem::new(
+            "leased-home-turn-2252",
+            attachment.id(),
+            agent.id(),
+            "run long build",
+            PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { .. } = app
+            .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+            .unwrap()
+        else {
+            panic!("the prompt must start");
+        };
+        let run = crate::provider::projected_leased_provider_run_id("leased", "run");
+        let started_at_ms = 1_798_280_000_000_u64;
+        let project_chunks =
+            |app: &mut crate::app::DaemonApp,
+             chunks: Vec<crate::transport::relay_peer::RelayProjectedOutputChunk>| {
+                RemoteLeaseRuntime::new(app)
+                    .project_remote_runtime_projection(
+                        crate::runtime::relay_peer_authority::test_projection_authority(
+                            "worker-kernel-1",
+                        ),
+                        crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                            home_session_id: session.id().into(),
+                            home_agent_id: agent.id().into(),
+                            provider_run_id: "run".into(),
+                            provider_run: None,
+                            prompts: vec![],
+                            output_chunks: chunks,
+                            notices: vec![],
+                            completions: vec![],
+                        },
+                    )
+                    .unwrap();
+            };
+
+        // Worker projects an Antigravity continuation-paused background run_command.
+        project_chunks(
+            &mut app,
+            vec![crate::transport::relay_peer::RelayProjectedOutputChunk {
+                kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                merge_key: Some("antigravity-tool:call_build_2252".into()),
+                bytes: serde_json::to_vec(&serde_json::json!({
+                    "id": "call_build_2252",
+                    "tool": "run_command",
+                    "status": "completed",
+                    "background": true,
+                    "ephemeral_background": true,
+                    "started_at_ms": started_at_ms,
+                    "finished_at_ms": null,
+                }))
+                .unwrap(),
+            }],
+        );
+        assert_eq!(
+            app.prompt_activity
+                .read()
+                .get(&run)
+                .and_then(crate::app::ActivePromptState::running_tool),
+            Some(("run_command".to_owned(), started_at_ms)),
+            "home kernel must treat projected Antigravity background command as running_tool"
+        );
+
+        // Once the worker streams new assistant text, home clears ephemeral background tools.
+        project_chunks(
+            &mut app,
+            vec![crate::transport::relay_peer::RelayProjectedOutputChunk {
+                kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                merge_key: None,
+                bytes: b"Build finished, continuing.".to_vec(),
+            }],
+        );
+        assert_eq!(
+            app.prompt_activity
+                .read()
+                .get(&run)
+                .and_then(crate::app::ActivePromptState::running_tool),
+            None,
+            "home kernel must clear ephemeral background tools when leased assistant output resumes"
+        );
+    }
+
+    #[test]
     fn mp11_projection_requires_exact_source_session_and_retained_lease() {
         let mut app =
             crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
@@ -5365,7 +5746,9 @@ mod mp11_projection_admission_tests {
                     provider_run: None,
                     prompts: Vec::new(),
                     output_chunks: Vec::new(),
-                    notices: vec!["foreign-notice".into()],
+                    notices: vec![crate::transport::relay_peer::RelayProjectedNotice::status(
+                        "foreign-notice",
+                    )],
                     completions: Vec::new(),
                 },
             )

@@ -422,6 +422,7 @@ impl Rig {
             custom_reply: reply.map(str::to_string),
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
         if elsewhere {
             self.harness.dispatch_from_another_machine(request)
@@ -1451,6 +1452,87 @@ fn call_agent_out_of_usage_mid_call_says_goodbye_when_nobody_takes_it() {
                 .is_some_and(|body| body.contains("nobody took the call"))
         })
     });
+}
+
+#[test]
+fn row_2265_failed_call_agent_retries_hang_up_when_call_was_busy() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-2265-busy-hangup");
+    let state = rig.harness.runtime_state();
+    let call_id = call_agent_stops_on_a_usage_limit(&rig);
+    let conversation = state.calls().conversation(&call_id).expect("conversation");
+
+    // Hold the call busy as when the person presses Mute or Speaker in the same second.
+    state
+        .calls()
+        .begin_action(&call_id, |_| Ok(()))
+        .expect("hold busy action");
+
+    rig.answer_card("call_hand_over", "decline");
+    rig.until("the caller hears goodbye", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("nobody can take your call right now"))
+            && !conversation.is_agent_speaking()
+    });
+    // Ensure the first hang-up attempt hits call_busy before the person's action finishes.
+    std::thread::sleep(Duration::from_millis(120));
+    state.calls().finish_action(&call_id, None);
+
+    rig.until("the call ended after busy retry", || {
+        !rig.open_calls().iter().any(|call| call.call_id == call_id)
+    });
+    assert_eq!(
+        rig.spoken()
+            .iter()
+            .filter(|said| said.contains("nobody can take your call right now"))
+            .count(),
+        1,
+        "goodbye must be spoken once across busy retries"
+    );
+    rig.until("the person reads why", || {
+        rig.notices().iter().any(|(_, body)| {
+            body.as_deref()
+                .is_some_and(|body| body.contains("nobody took the call"))
+        })
+    });
+}
+
+#[test]
+fn row_2265_failed_call_agent_busy_retry_stops_if_person_takes_over() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-2265-busy-takeover");
+    let state = rig.harness.runtime_state();
+    let call_id = call_agent_stops_on_a_usage_limit(&rig);
+    let conversation = state.calls().conversation(&call_id).expect("conversation");
+
+    let tracked = state
+        .calls()
+        .begin_action(&call_id, |_| Ok(()))
+        .expect("hold busy action");
+
+    rig.answer_card("call_hand_over", "decline");
+    rig.until("the caller hears goodbye", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("nobody can take your call right now"))
+            && !conversation.is_agent_speaking()
+    });
+    std::thread::sleep(Duration::from_millis(120));
+
+    // The in-flight action was the person taking over the call.
+    conversation.end(crate::calls::agent_call::ConversationEnd::PersonTookOver);
+    let mut snapshot = tracked.snapshot;
+    snapshot.handler = CallHandler::Person;
+    state.calls().finish_action(&call_id, Some(snapshot));
+
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_id && call.handler == CallHandler::Person),
+        "busy hang-up retry must stop when the person took over the call"
+    );
 }
 
 /// Row 1273: Ready means a model that can answer. When the call agent's account is at its usage limit, Voice says
@@ -2696,6 +2778,89 @@ fn callback_details_reach_the_assigned_agent_before_any_acknowledgement() {
     };
     for text in messages {
         assert_eq!(lines.iter().filter(|line| line.text == text).count(), 1);
+    }
+}
+
+/// Row 2269 through the agent's own tool: the caller starts while the goodbye waits, so the call goes on; the next
+/// `hang_up` ends it within seconds although they never stop.
+#[test]
+fn row_2269_the_hang_up_tool_goes_back_to_the_caller_once_and_then_ends_the_call() {
+    crate::test_support::isolated_env_test!();
+    let log = crate::logging::capture::start();
+    let rig = Rig::new("call-agent-goodbye");
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("the end of the disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    let voice = state.calls().test_voice();
+    let speak = |text: &str, wait: bool| {
+        let arguments = serde_json::json!({"text": text, "wait": wait});
+        rig.finish(rig.tool("chariox.call.speak", arguments))
+            .unwrap()
+    };
+    voice.caller_says("Hello.");
+    assert_eq!(speak("", true)["heard"], "Hello.");
+    speak("They are back tomorrow. Please call again then.", false);
+    let hang_up = |farewell: &str| {
+        let arguments = serde_json::json!({"farewell": farewell, "summary": "They call again."});
+        rig.tool("chariox.call.hang_up", arguments)
+    };
+    let first = hang_up("Thank you, goodbye.");
+    rig.until("the answer", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("back tomorrow"))
+    });
+    voice.caller_interrupts("Wait, at what time?", 20);
+    let back = rig.finish(first).unwrap();
+    assert_eq!(back["event"], "caller_still_talking", "{back}");
+    assert_eq!(back["heard"], "Wait, at what time?");
+    assert_eq!(rig.open_calls().len(), 1);
+    assert!(!rig.spoken().iter().any(|said| said.contains("goodbye")));
+
+    let talking = voice.caller_talks("On and on.", Duration::from_secs(15));
+    std::thread::sleep(Duration::from_millis(300));
+    let pressed = Instant::now();
+    let ended = rig.finish(hang_up(&"Goodbye now. ".repeat(20))).unwrap();
+    let took = pressed.elapsed();
+    assert_eq!(ended["event"], "ended");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert!(rig.open_calls().is_empty());
+    drop(voice);
+    talking.join().unwrap();
+
+    // The log alone tells an agent that never asked from one whose `hang_up` came back, without a word of the call.
+    let records = log.records();
+    let asked: Vec<&String> = records
+        .iter()
+        .filter(|line| line.starts_with("calls.agent.tool ") && line.contains("hang_up"))
+        .collect();
+    let expected = [
+        ("the agent asks", "null"),
+        ("the agent has its answer", "\"caller_still_talking\""),
+        ("the agent asks", "null"),
+        ("the agent has its answer", "\"ended\""),
+    ];
+    assert_eq!(asked.len(), expected.len(), "{asked:?}");
+    for (line, (message, event)) in asked.iter().zip(expected) {
+        assert!(line.contains(message), "{line}");
+        assert!(line.contains(&format!("\"event\":{event}")), "{line}");
+    }
+    for line in records
+        .iter()
+        .filter(|line| line.starts_with("calls.agent.tool "))
+    {
+        for words in ["what time", "oodbye", "call again", "back tomorrow"] {
+            assert!(!line.contains(words), "{line}");
+        }
     }
 }
 
@@ -4571,9 +4736,11 @@ fn row_1967_the_word_of_another_kernels_phone_that_a_call_ended_lets_the_asking_
     });
     let answered = "Your call request call-1 to +49301234567 ended: completed. What was said is kept on the phone only. Read it with the command calls read call-1 '{\"kernel\":\"kernel-phone\"}'. You need not ask the person first. If the phone is locked or its Vault is closed, tell the person: they have to unlock it.";
     let unanswered = "Your call request call-1 to the number ended: no_answer. Nobody answered.";
+    let operator_ended = "Your call request call-1 to +358401234567 ended: dropped. The call did not go through. The operator ended it. Check the SIM's credit or try again.";
     for (number, (message, reads)) in [
         (answered.to_string(), true),
         (unanswered.to_string(), true),
+        (operator_ended.to_string(), true),
         (format!("{answered} Tell me what they said."), false),
         (answered.replace("kernel-phone", "kernel-c"), false),
         (
@@ -5132,6 +5299,7 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             },
         ))
         .unwrap();
@@ -5547,6 +5715,245 @@ fn a_contact_saved_changed_and_deleted_in_contacts_counts_at_the_moment_of_the_c
         assert!(gone.contains("Nothing was dialled"), "{said}: {gone}");
         assert!(rig.open_calls().is_empty());
     }
+}
+
+/// Row 2463 (plus absorbed Row 2483 & Row 2484): when one contact and one number fit, call.place
+/// dials at once with no confirmation card; it asks only when two or more fit or nobody does.
+/// Unsaved initials, unfinished spellings, and "Ann" -> "Hannah" never auto-dial.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn row_2463_call_place_returns_near_names_without_auto_dialling_and_blocks_ann_to_hannah() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-by-near-name");
+    let create = |contact: crate::local::ContactDetails| {
+        rig.harness
+            .dispatch(LocalDaemonRequest::PersonContacts(
+                crate::local::PersonContactsRequest {
+                    command: crate::local::PersonContactsCommand::Create { contact },
+                },
+            ))
+            .expect("create contact");
+    };
+    let place = |name: &str| {
+        rig.finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": name, "goal": "Confirm six o'clock."}),
+        ))
+    };
+    let end = || {
+        let call = rig.open_calls().remove(0);
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id,
+        });
+        rig.until("the call is over", || rig.open_calls().is_empty());
+    };
+
+    create(crate::local::ContactDetails {
+        name: "Tuukka Korhonen".into(),
+        phones: vec![
+            crate::local::ContactPhone {
+                number: "+358401000001".into(),
+                label: Some(crate::local::ContactPhoneLabel::Mobile),
+            },
+            crate::local::ContactPhone {
+                number: "+358401000002".into(),
+                label: Some(crate::local::ContactPhoneLabel::Work),
+            },
+        ],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Stefan Weber".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+491701000015".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Stephan Weber".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+491701000016".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Hannah Berg".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+491701000021".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Joaquín Morales".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "0600100009".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Veikko Halonen".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+358401000031".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Veikko Korhonen".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+358401000032".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Clara Lind".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+46701000041".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Klara Lindholm".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+46701000042".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Anna Casa".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+34600100051".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Anna Garcia".into(),
+        phones: vec![
+            crate::local::ContactPhone {
+                number: "+34600100052".into(),
+                label: Some(crate::local::ContactPhoneLabel::Home),
+            },
+            crate::local::ContactPhone {
+                number: "+34600100054".into(),
+                label: Some(crate::local::ContactPhoneLabel::Mobile),
+            },
+        ],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "J. R. R. Tolkien".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+44100000053".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+
+    // When 1 contact has 2 numbers, "Tuka" asks which number (never guesses).
+    let err = place("Tuka").unwrap_err();
+    assert!(
+        err.contains("Tuukka Korhonen (mobile, ending 0001)"),
+        "{err}"
+    );
+    assert!(err.contains("Tuukka Korhonen (work, ending 0002)"), "{err}");
+    assert!(err.contains("Nothing was dialled"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    // When label narrows to 1 number, "Tuka work" dials at once with no confirmation card.
+    let dialled = place("Tuka work").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+358401000002");
+    end();
+
+    // Accent-stripped "Joaquin" and misheard "Hoakin" each fit 1 contact -> dial at once.
+    let dialled = place("Joaquin").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "0600100009");
+    end();
+
+    let dialled = place("Hoakin").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "0600100009");
+    end();
+
+    // Row 2483: spelled first + last name together uniquely dials Veikko Halonen at once.
+    let dialled = place("V-E-I-K-K-O H-A-L-O-N-E-N").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+358401000031");
+    end();
+
+    // Row 2484: partial spoken "Klara" asks because of same-sound sibling Clara Lind;
+    // full name "Klara Lindholm" and spelled "K-L-A-R-A" dial Klara Lindholm at once.
+    let err = place("Klara").unwrap_err();
+    assert!(
+        err.contains("Clara Lind") && err.contains("Klara Lindholm"),
+        "{err}"
+    );
+    assert!(rig.open_calls().is_empty());
+
+    let dialled = place("Klara Lindholm").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+46701000042");
+    end();
+
+    let dialled = place("K-L-A-R-A").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+46701000042");
+    end();
+
+    // Two phonetic matches ask which one.
+    let err = place("Steffan").unwrap_err();
+    assert!(err.contains("Stefan Weber"), "{err}");
+    assert!(err.contains("Stephan Weber"), "{err}");
+    assert!(err.contains("Ask the person"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    // Unfinished cut-off spelling (including dangling multiplier before non-letter word) never auto-dials.
+    let err = place("V double E double").unwrap_err();
+    assert!(err.contains("Nothing was dialled"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    let err = place("V double E double work").unwrap_err();
+    assert!(err.contains("Nothing was dialled"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    // Unsaved initialled name does not match a different person via initial glue, while saved one dials.
+    let err = place("J. R. R. Martin").unwrap_err();
+    assert!(!err.contains("Tolkien"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    let dialled = place("J. R. R. Tolkien").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+44100000053");
+    end();
+
+    // Surname matching a phone label ("Casa") resolves to Anna Casa, never hijacked by Anna Garcia.
+    let dialled = place("Ana Casa").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+34600100051");
+    end();
+
+    let dialled = place("Ana Casa mobile").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+34600100051");
+    end();
+
+    let err = place("Ana Casa home").unwrap_err();
+    assert!(!err.contains("Anna Garcia"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    // Unknown short name never reaches Hannah.
+    let err = place("Ann").unwrap_err();
+    assert!(!err.contains("Hannah"), "{err}");
+    assert!(rig.open_calls().is_empty());
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -6705,4 +7112,742 @@ fn row_2214_incoming_call_from_blocked_number_is_still_declined() {
     );
     assert!(rig.open_calls().is_empty());
     assert!(rig.card("incoming_call").is_none());
+}
+
+#[test]
+fn row_2279_locked_phone_receives_and_answers_agent_hand_over_without_reason_or_standing_notice() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2279-locked-hand-over");
+    let phone_thumbprint = "phone-locked-hand-over-2279";
+    rig.harness
+        .runtime_state()
+        .device_services()
+        .record_device_screen_thumbprint(phone_thumbprint);
+    let mut phone_screen = crate::runtime::command::KernelCaller::default()
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    phone_screen.public_key_thumbprint = Some(phone_thumbprint.into());
+
+    let ringing = rig.ring("+15550100101");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: String::new(),
+        },
+    });
+
+    for cmd in [
+        crate::local::LockCommand::SetPin {
+            current_pin: None,
+            new_pin: crate::local::DevicePin::new("271828"),
+        },
+        crate::local::LockCommand::Lock,
+    ] {
+        rig.harness
+            .dispatch_with_caller(
+                LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(cmd),
+                }),
+                phone_screen.clone(),
+            )
+            .expect("lock device");
+    }
+
+    let secret_reason = "The caller asks for the door code PRIVATE-2279.";
+    let declined = rig.tool(
+        "chariox.call.hand_over",
+        serde_json::json!({"reason": secret_reason}),
+    );
+    rig.until("call_hand_over", || rig.card("call_hand_over").is_some());
+
+    // The locked phone receives the call_hand_over card with its reason stripped and only
+    // locked-answerable choices.
+    let LocalDaemonResponse::PersonInbox { cards, .. } =
+        crate::runtime::person_inbox::locked_call_inbox_response(
+            &rig.harness.runtime_state(),
+            &phone_screen,
+        )
+        .expect("locked call inbox")
+    else {
+        panic!("expected PersonInbox");
+    };
+    assert_eq!(
+        cards.len(),
+        1,
+        "expected only the hand-over card: {cards:?}"
+    );
+    let raw_card = serde_json::to_string(&cards[0]).unwrap();
+    assert!(
+        !raw_card.contains("PRIVATE-2279") && !raw_card.contains("door code"),
+        "locked hand-over card must not expose the agent's reason: {raw_card}"
+    );
+    let PersonInboxCardBody::NeedsYou { interaction } = &cards[0].body else {
+        panic!("expected NeedsYou");
+    };
+    assert_eq!(interaction.card_type(), "call_hand_over");
+    assert_eq!(interaction.message(), "Take over the call?");
+    let choices: Vec<&str> = interaction
+        .choices()
+        .iter()
+        .map(|choice| choice.id())
+        .collect();
+    assert_eq!(choices, vec!["take_over", "decline"]);
+    let card_scope = cards[0].session_id.clone();
+    let card_id = interaction.id().to_owned();
+
+    // No standing notice or lock-screen card is added for the live call hand-over request.
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock },
+    } = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Status),
+            }),
+            phone_screen.clone(),
+        )
+        .expect("lock status")
+    else {
+        panic!("expected Lock status");
+    };
+    assert!(lock.locked && lock.enforced_for_client);
+    assert!(
+        lock.notifications.is_empty(),
+        "hand-over card must not leave a standing lock-screen notification summary: {:?}",
+        lock.notifications
+    );
+    assert!(
+        lock.cards.is_empty(),
+        "hand-over card must not add a standing lock-screen card: {:?}",
+        lock.cards
+    );
+
+    // Full GetPersonInbox stays refused while locked.
+    let inbox_err = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            phone_screen.clone(),
+        )
+        .expect_err("full inbox stays refused while locked");
+    assert!(
+        inbox_err.to_string().contains("locked"),
+        "unexpected error: {inbox_err}"
+    );
+
+    // Declining from the locked screen tells the agent and keeps the agent on the call.
+    rig.harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: card_scope.clone(),
+                interaction_id: card_id.clone(),
+                choice_id: "decline".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+                files: None,
+            }),
+            phone_screen.clone(),
+        )
+        .expect("locked phone can decline hand-over");
+    assert_eq!(rig.finish(declined).unwrap()["outcome"], "declined");
+    assert!(
+        matches!(rig.open_calls()[0].handler, CallHandler::Agent { .. }),
+        "agent keeps the call after decline"
+    );
+
+    // A second request with a custom_reply stays refused while locked; a plain Take over transfers
+    // the call directly to the person in one request without unlocking.
+    let accepted = rig.tool(
+        "chariox.call.hand_over",
+        serde_json::json!({"reason": secret_reason}),
+    );
+    rig.until("second call_hand_over", || {
+        rig.card("call_hand_over").is_some()
+    });
+    let custom_err = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: card_scope.clone(),
+                interaction_id: card_id.clone(),
+                choice_id: "take_over".into(),
+                custom_reply: Some("extra".into()),
+                passkey: None,
+                passkey_remember_minutes: None,
+                files: None,
+            }),
+            phone_screen.clone(),
+        )
+        .expect_err("custom_reply must stay refused while locked");
+    assert!(
+        custom_err.to_string().contains("locked"),
+        "unexpected error: {custom_err}"
+    );
+    rig.harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: card_scope,
+                interaction_id: card_id,
+                choice_id: "take_over".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+                files: None,
+            }),
+            phone_screen,
+        )
+        .expect("locked phone can take over in one press");
+    assert_eq!(rig.finish(accepted).unwrap()["outcome"], "accepted");
+    let call = rig.open_calls().remove(0);
+    assert_eq!(call.handler, CallHandler::Person);
+    assert_eq!(call.audio_owner, Some(crate::local::CallAudioOwner::Phone));
+    assert_eq!(call.state, CallState::Active);
+}
+
+#[test]
+fn row_2541_call_request_and_place_dial_without_goal_and_distinguish_calling_from_opening_phone_app(
+) {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2541-call-without-goal");
+    let (_, helper_token) = rig.second_agent("helper");
+
+    let helper_specs = {
+        let state = rig.harness.runtime_state();
+        let token = helper_token.clone();
+        rig.harness
+            .block_on_test_task(async move { state.runtime_tool_specs_for_auth_token(&token) })
+    };
+    let request_spec = helper_specs
+        .iter()
+        .find(|spec| spec.name == "chariox.call.request")
+        .expect("helper must see chariox.call.request");
+    assert!(
+        request_spec.description.contains("regular phone call")
+            && request_spec
+                .description
+                .contains("no confirmation question")
+            && request_spec.description.contains("chariox.ui_invoke"),
+        "chariox.call.request description must direct phone calls away from ui_invoke: {}",
+        request_spec.description
+    );
+    let required = request_spec.input_schema["required"]
+        .as_array()
+        .expect("required fields");
+    assert_eq!(required, &[serde_json::json!("number")]);
+
+    let ui_invoke_spec = helper_specs
+        .iter()
+        .find(|spec| spec.name == "chariox.ui_invoke")
+        .expect("helper must see chariox.ui_invoke");
+    assert!(
+        ui_invoke_spec.description.contains("chariox.call.request")
+            && ui_invoke_spec.description.contains("never dials"),
+        "chariox.ui_invoke description must state app.open phone never dials: {}",
+        ui_invoke_spec.description
+    );
+
+    // 1. Omitted goal on chariox.call.request dials immediately with a default instruction.
+    let requested = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+49 30 1234567"}),
+        )
+        .expect("chariox.call.request without goal should dial immediately");
+    assert_eq!(requested["event"], "call_requested", "{requested}");
+    let call_id = requested["request_id"].as_str().unwrap().to_string();
+    let call = rig
+        .open_calls()
+        .into_iter()
+        .find(|call| call.call_id == call_id)
+        .expect("dialed call must be open");
+    assert_eq!(call.state, CallState::Dialing);
+    assert!(
+        !call
+            .audit
+            .instruction
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+        "default call instruction must be non-empty: {:?}",
+        call.audit
+    );
+    rig.call(CallCommand::Hangup { call_id });
+}
+
+#[test]
+fn row_2541_call_request_with_blank_goal_dials_immediately() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2541-call-blank-goal");
+    let (_, helper_token) = rig.second_agent("helper");
+    let requested = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+49 30 1234568", "goal": "   "}),
+        )
+        .expect("chariox.call.request with blank goal should dial immediately");
+    assert_eq!(requested["event"], "call_requested", "{requested}");
+    let call_id = requested["request_id"].as_str().unwrap().to_string();
+    let call = rig
+        .open_calls()
+        .into_iter()
+        .find(|call| call.call_id == call_id)
+        .expect("dialed call must be open");
+    assert_eq!(call.state, CallState::Dialing);
+    assert!(
+        !call
+            .audit
+            .instruction
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+        "default call instruction must be non-empty: {:?}",
+        call.audit
+    );
+    rig.call(CallCommand::Hangup { call_id });
+}
+
+#[test]
+fn row_2541_call_place_without_goal_dials_immediately() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2541-place-without-goal");
+    let place = rig.tool(
+        "chariox.call.place",
+        serde_json::json!({"number": "+49 30 1234569"}),
+    );
+    let placed = rig
+        .finish(place)
+        .expect("chariox.call.place without goal should dial immediately");
+    assert_eq!(placed["event"], "dialing", "{placed}");
+    let call_id = placed["call"]["call_id"].as_str().unwrap().to_string();
+    rig.call(CallCommand::Hangup { call_id });
+}
+
+#[test]
+fn row_2269_provider_failure_during_hang_up_refuses_and_keeps_call_active() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-2269-failed-hangup");
+    let ringing = rig.ring("+491701234568");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("the end of the disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+
+    // The audio loop writes the speaking bit on every event. Hold an open caller
+    // turn so that silence from the fixture cannot start the farewell.
+    conversation.hold_caller_turn_for_test();
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"farewell": "Thanks, goodbye.", "summary": "Done."}),
+    );
+    rig.until("hang_up waiting for the caller", || {
+        conversation.waiting_for_caller_at_hangup()
+    });
+    assert!(conversation.agent_failed("The call agent stopped responding."));
+
+    let error = rig
+        .finish(hang_up)
+        .expect_err("hang_up must refuse once provider failure hands the call over");
+    assert!(
+        error.to_string().contains("already being handed over"),
+        "{error}"
+    );
+    assert!(
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == ringing.call_id && call.state == CallState::Active),
+        "call must stay active for handover after provider failure during hang_up"
+    );
+    rig.until("caller hears handover line", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "One moment, please.")
+    });
+    assert!(
+        !rig.spoken()
+            .iter()
+            .any(|said| said.contains("Thanks, goodbye")),
+        "farewell must not be queued behind handover: {:?}",
+        rig.spoken()
+    );
+    rig.call(CallCommand::Hangup {
+        call_id: ringing.call_id,
+    });
+}
+
+#[test]
+fn row_1273_usage_limit_without_named_end_and_no_meter_allows_next_call_to_try() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-unnamed-limit-same-life");
+    let state = rig.harness.runtime_state();
+
+    // Call #1 hits a usage-limit error with no named reset time on an account without a usage meter.
+    let call_1 = rig.ring("+12025550173");
+    rig.call(CallCommand::Answer {
+        call_id: call_1.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&call_1.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    state.calls().test_voice().caller_says("Hello there.");
+    let run_id = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string()
+    });
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_id,
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                "claude",
+                "You've hit your usage limit",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("failed turn settles");
+    rig.until("call_hand_over", || rig.card("call_hand_over").is_some());
+    rig.answer_card("call_hand_over", "decline");
+    rig.until("call 1 ended", || {
+        !rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_1.call_id)
+    });
+
+    let recorded = state
+        .calls()
+        .call_agent_usage_limit()
+        .expect("usage limit recorded in memory");
+    assert_eq!(recorded.reset_at_ms, None);
+
+    // Without a named end and without an account meter, the same kernel life does not stay
+    // permanently refused: once warmed again, the call agent is ready and the next call tries it.
+    rig.harness
+        .block_on_test_task(state.warm_call_agent(None))
+        .unwrap();
+    let token = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_string()
+    });
+    rig.harness.list_mcp_tools(&token);
+
+    let status = rig.status().call_agent.expect("call agent status");
+    assert!(
+        matches!(status.state, crate::local::CallAgentState::Ready),
+        "unnamed-end limit without a meter must not leave call agent refused: {:?}",
+        status.state
+    );
+
+    let call_2 = rig.ring("+12025550174");
+    rig.call(CallCommand::Answer {
+        call_id: call_2.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    assert!(
+        rig.open_calls().iter().any(|call| {
+            call.call_id == call_2.call_id && matches!(call.handler, CallHandler::Agent { .. })
+        }),
+        "next call must be allowed to try the call agent"
+    );
+    rig.call(CallCommand::Hangup {
+        call_id: call_2.call_id,
+    });
+}
+
+#[test]
+fn row_1273_real_provider_refusal_mark_without_meter_does_not_trap_call_agent() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-real-provider-refusal-mark");
+    let state = rig.harness.runtime_state();
+    let call_1 = rig.ring("+12025550175");
+    rig.call(CallCommand::Answer {
+        call_id: call_1.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&call_1.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    state.calls().test_voice().caller_says("Hello there.");
+    let (account_owner, run_id) = rig.harness.with_app(|app| {
+        let owner = app
+            .agents()
+            .get_agent(&rig.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        let account_owner =
+            crate::account_profile::provider_account_authority_owner_user_id(app.config(), &owner);
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string();
+        (account_owner, run_id)
+    });
+    let registry = state.provider_account_profile_registry();
+    let account = registry
+        .create_managed(&account_owner, "claude", "Meterless Claude")
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        &account_owner,
+        "claude",
+        &account.profile_id,
+    )
+    .unwrap();
+    let make_claude_run = |id: &str| {
+        let request = crate::provider::LaunchProviderRequest::new(
+            &rig.session_id,
+            "claude",
+            "claude",
+            &account.profile_id,
+            "claude-sonnet-5-5",
+        )
+        .with_agent_id(&rig.agent_id);
+        let mut run = crate::provider::RuntimeProviderRun::new(
+            id.to_string(),
+            &request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: "test-claude-call".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: Some("test-claude-call-runtime".into()),
+            },
+        );
+        run.mark_running();
+        run
+    };
+    rig.harness.with_app_mut(|app| {
+        app.agents()
+            .set_agent_runtime_profile_with_account_profile(
+                &rig.agent_id,
+                "claude",
+                Some("claude-sonnet-5-5".into()),
+                None,
+                Some(account.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        app.providers_mut()
+            .insert_run_for_test(make_claude_run(&run_id));
+    });
+
+    // Fail on a real provider (`claude`) with NO named reset time and NO real usage meter.
+    // This triggers `mark_usage_refused` (writing a synthetic `provider.refusal` meter).
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_id,
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                "claude",
+                "You've hit your usage limit",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("failed turn settles");
+    rig.until("call_hand_over", || rig.card("call_hand_over").is_some());
+    rig.answer_card("call_hand_over", "decline");
+    rig.until("call 1 ended", || {
+        !rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_1.call_id)
+    });
+
+    // Confirm the real refusal path wrote a synthetic provider.refusal meter.
+    let profile_after = registry
+        .get(&account_owner, "claude", &account.profile_id)
+        .unwrap();
+    assert!(
+        profile_after
+            .usage
+            .meters
+            .iter()
+            .any(|m| m.source == crate::account_profile::PROVIDER_REFUSAL_SOURCE),
+        "expected synthetic provider.refusal meter after real provider refusal"
+    );
+
+    // Re-register a warm running Claude run and mark call tools discovered: the synthetic refusal
+    // meter must NOT trap the meterless account in Unavailable.
+    let next_run_id = "claude-run-after-refusal-mark";
+    rig.harness.with_app_mut(|app| {
+        app.providers_mut()
+            .insert_run_for_test(make_claude_run(next_run_id));
+    });
+    state.calls().record_call_tools(next_run_id);
+
+    let status = rig.status().call_agent.expect("call agent status");
+    assert!(
+        matches!(status.state, crate::local::CallAgentState::Ready),
+        "synthetic provider.refusal meter on a meterless real account must not keep call agent refused: {:?}",
+        status.state
+    );
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn row_2464_agent_call_place_qualifies_local_contact_number_abroad_without_confirmation_card() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2464-roaming-country");
+    let create = |name: &str, number: &str| {
+        rig.harness
+            .dispatch(LocalDaemonRequest::PersonContacts(
+                crate::local::PersonContactsRequest {
+                    command: crate::local::PersonContactsCommand::Create {
+                        contact: crate::local::ContactDetails {
+                            name: name.into(),
+                            phones: vec![crate::local::ContactPhone {
+                                number: number.into(),
+                                label: Some(crate::local::ContactPhoneLabel::Mobile),
+                            }],
+                            ..Default::default()
+                        },
+                    },
+                },
+            ))
+            .expect("create contact");
+    };
+    let place = |who: &str| {
+        rig.finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": who, "goal": "Confirm dinner."}),
+        ))
+    };
+    let end = || {
+        let call = rig.open_calls().remove(0);
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id,
+        });
+        rig.until("the call is over", || rig.open_calls().is_empty());
+    };
+
+    create("Aino Niemi", "040 555 0101");
+    create("Mateo Ruiz", "600 555 019");
+    create("Stefan Weber", "0170 5550102");
+    create("Berlin Friend", "+49 30 5550188");
+
+    let place_person = |number: &str| {
+        let CallResult::Call { call, .. } = rig.call(CallCommand::Place {
+            number: number.into(),
+            handler: CallHandlerChoice::Person,
+        }) else {
+            panic!("expected CallResult::Call");
+        };
+        call
+    };
+
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+
+    // Finnish SIM roaming in Berlin (26201):
+    // 1. Saved Finnish contact without country code -> dials +358405550101 (agent & person) with no card.
+    modem.simulate_network_context(vec![], Some("24405"), Some("26201"), Some("roaming"));
+    let dialled = place("Aino Niemi").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+358405550101");
+    let LocalDaemonResponse::PersonInbox { cards, .. } = rig
+        .harness
+        .dispatch(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .unwrap()
+    else {
+        panic!("inbox");
+    };
+    assert!(
+        !cards
+            .iter()
+            .any(|card| matches!(card.body, PersonInboxCardBody::NeedsYou { .. })),
+        "roaming qualification must not raise a confirmation card: {cards:?}"
+    );
+    end();
+
+    // 2. Local Berlin restaurant 030 5550123 (NOT in any contact) -> dialled verbatim by both person & agent.
+    let typed = place_person("030 5550123");
+    assert_eq!(typed.number.as_deref(), Some("0305550123"));
+    end();
+
+    let agent_direct = place("030 5550123").unwrap();
+    assert_eq!(agent_direct["event"], "dialing");
+    assert_eq!(agent_direct["call"]["number"], "0305550123");
+    end();
+
+    // 3. Typing local 030 5550188 when a contact is saved WITH +49 30 5550188 -> NOT rewritten to +358.
+    let typed_plus_contact = place_person("030 5550188");
+    assert_eq!(typed_plus_contact.number.as_deref(), Some("0305550188"));
+    end();
+
+    let agent_plus_contact = place("030 5550188").unwrap();
+    assert_eq!(agent_plus_contact["event"], "dialing");
+    assert_eq!(agent_plus_contact["call"]["number"], "0305550188");
+    end();
+
+    // German SIM roaming in Helsinki (24405):
+    // 1. Saved German contact without country code -> dials +491705550102.
+    modem.simulate_network_context(
+        vec!["+491705550100".into()],
+        Some("26201"),
+        Some("24405"),
+        Some("roaming"),
+    );
+    let de_contact = place("Stefan Weber").unwrap();
+    assert_eq!(de_contact["event"], "dialing");
+    assert_eq!(de_contact["call"]["number"], "+491705550102");
+    end();
+
+    // 2. Local Helsinki number 040 5550199 (NOT in any contact) -> dialled verbatim by both person & agent.
+    let de_typed = place_person("040 5550199");
+    assert_eq!(de_typed.number.as_deref(), Some("0405550199"));
+    end();
+
+    let de_agent_direct = place("040 5550199").unwrap();
+    assert_eq!(de_agent_direct["event"], "dialing");
+    assert_eq!(de_agent_direct["call"]["number"], "0405550199");
+    end();
+
+    // Spanish own-number roaming in UK without SIM MCC: dials +34600555019, never +44.
+    modem.simulate_network_context(
+        vec!["+34600555010".into()],
+        None,
+        Some("23410"),
+        Some("roaming"),
+    );
+    let dialled = place("Mateo Ruiz").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+34600555019");
+    end();
+
+    // Unknown home country while roaming in Germany: dials as saved (600555019), never +49.
+    modem.simulate_network_context(vec![], None, Some("26201"), Some("roaming"));
+    let dialled = place("Mateo Ruiz").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "600555019");
+    end();
 }

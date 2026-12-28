@@ -109,10 +109,8 @@ test("phone prompt typing and keyboard open scope attributes to direct elements 
       return { saved: true }
     },
   }
-  let setPromptFocused: ((value: boolean) => void) | null = null
   function Harness() {
     const phone = usePhonePrompt(storage, "test-principal")
-    setPromptFocused = phone.setFocused
     return (
       <div className="terminal-os">
         <div className="phone-home-edge" />
@@ -137,7 +135,6 @@ test("phone prompt typing and keyboard open scope attributes to direct elements 
   const input = host.querySelector<HTMLTextAreaElement>("textarea")!
 
   await act(async () => {
-    setPromptFocused?.(true)
     input.focus()
   })
 
@@ -149,7 +146,6 @@ test("phone prompt typing and keyboard open scope attributes to direct elements 
   assert.equal(bar.dataset.inappKeyboard, "true")
 
   await act(async () => {
-    setPromptFocused?.(false)
     input.blur()
   })
   assert.equal(dock.dataset.phoneTyping, undefined)
@@ -710,7 +706,7 @@ test("1365 Wave 12: minimized phone windows preserve layout via content-visibili
 test("1365 Wave 13: usePhoneNavigation preserves windowActions identity across unchanged refreshes and phone cards use content-visibility:auto", async () => {
   assert.match(notificationCenterStyles, /@media \(max-width: 700px\)[\s\S]*\.center-card-grid\s*\{[^}]*display\s*:\s*flex/)
   assert.match(notificationCenterStyles, /\.center-card-grid\s*>\s*\.center-card\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
-  assert.match(storeStyles, /\.store-window\[data-compact="true"\]\s*\.store-card\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
+  assert.match(storeStyles, /\.store-window\[data-compact="true"\]\s*\.store-card:nth-child\(n\s*\+\s*9\)\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
 
   const host = document.createElement("div")
   host.innerHTML = `<div class="desktop"><section data-window-id="w-nav"><button type="button" data-phone-section="inbox" aria-current="true">Inbox</button></section></div><div id="mount"></div>`
@@ -7879,10 +7875,14 @@ test("1394 Wave 82: PromptFailures, SettingRefusal, ProjectWindow, ResponsibleSe
   assert.equal((responsibleMod.ResponsibleSection as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ResponsibleSection must be memoized")
   assert.equal((nodeSettingsMod.NodeSettings as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "NodeSettings must be memoized")
 
-  // Verify useAgentSettings subscribes selectively to configurationChanges rather than via useStore.
+  // Verify useAgentSettings delegates configuration polling to useAgentConfiguration,
+  // which subscribes selectively to configurationChanges rather than via useStore.
   const agentSettingsSrc = readFileSync(new URL("../../src/terminal-os/agent-settings.tsx", import.meta.url), "utf8")
+  const agentConfigSrc = readFileSync(new URL("../../src/terminal-os/data/use-agent-configuration.ts", import.meta.url), "utf8")
   assert.doesNotMatch(agentSettingsSrc, /useStore\(navigator\.prompts\.configurationChanges\)/)
-  assert.match(agentSettingsSrc, /navigator\.prompts\.configurationChanges\.subscribe/)
+  assert.match(agentSettingsSrc, /useAgentConfiguration\(navigator, agent, enabled, given\)/)
+  assert.doesNotMatch(agentConfigSrc, /useStore\(navigator\.prompts\.configurationChanges\)/)
+  assert.match(agentConfigSrc, /navigator\.prompts\.configurationChanges\.subscribe/)
 
   const kernelListeners = new Set<() => void>()
   const roomListeners = new Set<() => void>()
@@ -11098,9 +11098,11 @@ test("1394 Wave 109: sameOutlineKernelChoices tracks roomList.state and root sel
   )
 
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  const kernelOutlineSource = readFileSync(new URL("../../src/terminal-os/data/kernel-outline.ts", import.meta.url), "utf8")
   assert.match(indexSource, /useSelectedMachineState\(storage, shellPrincipal, kernelChoicesOutline, localKernelId, !!handset\)/)
   assert.match(indexSource, /kernelChoicesOutline\.map\(kernel => \(\{ id: kernel\.id, name: kernel\.name \}\)\)/)
-  assert.match(indexSource, /kernelChoicesOutline\.filter\(kernel => kernel\.roomList\.state === "loading"/)
+  assert.match(indexSource, /loadingRoomListKernels\(kernelChoicesOutline\)/)
+  assert.match(kernelOutlineSource, /kernel\.roomList\.state === "loading"/)
   assert.match(indexSource, /kernelIds=\{kernelChoicesOutline\.filter\(kernel => kernel\.availability\.listed\)/)
 })
 
@@ -11255,11 +11257,13 @@ test("1394 Wave 112: useMachineApps memoizes output and deduplicates root watche
   const { readFileSync } = await import("node:fs")
 
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
+  const kernelOutlineSource = readFileSync(new URL("../../src/terminal-os/data/kernel-outline.ts", import.meta.url), "utf8")
   assert.match(indexSource, /const directoryState = useSyncExternalStore\(navigator\.directoryPhase\.subscribe, \(\) => navigator\.directoryPhase\.get\(\)\.state\)/)
   assert.match(indexSource, /const machineApps = useMachineApps\(navigator, kernelChoicesOutline\)/)
   assert.doesNotMatch(indexSource, /machineAppsForAgents/)
   assert.match(indexSource, /cloudSignedOut\(kernelChoicesOutline\)/)
-  assert.match(indexSource, /const answering = kernelChoicesOutline\.filter\(/)
+  assert.match(indexSource, /const answering = answeringKernelIds\(kernelChoicesOutline\)/)
+  assert.match(kernelOutlineSource, /kernels\.filter\(kernel => kernel\.connectivity\.state === "connected"\)/)
 
   const k1 = "k1" as Parameters<typeof useMachineApps>[1][number]["id"]
   const kernels = [{ id: k1, name: "Phone" }] as unknown as Parameters<typeof useMachineApps>[1]
@@ -14903,12 +14907,17 @@ test("1394 Wave 163: Dock tiles/badges, AgentDot, PaneTurnInfo/TurnClock, PaneAc
 })
 
 test("1394 Wave 164: DictationWaveform animates GPU scaleY instead of layout height, and PinKeypad/AppConfirmation/Environment parts memoize", async () => {
+  const { readFileSync } = await import("node:fs")
   const { DictationWaveform, DictationInlineControls, dictationWaveformStyles } = await import("./dictation-waveform.js")
   const { PinKeypad } = await import("./pin-keypad.js")
   const { AppConfirmationSummary, AppConfirmationDetail } = await import("./app-confirmation-card.js")
   const env = await import("./environment-parts.js")
+  const waveformSource = readFileSync(new URL("./dictation-waveform.js", import.meta.url), "utf8")
 
-  assert.match(dictationWaveformStyles, /transition:\s*transform/, "Dictation waveform bars must transition transform on compositor")
+  assert.match(waveformSource, /scaleY\(/, "Dictation waveform bars must move by GPU transform: scaleY")
+  assert.match(dictationWaveformStyles, /\.dictation-waveform\s*\{[^}]*contain:\s*layout style paint/, "Dictation waveform container must isolate paint and layout into one layer")
+  assert.match(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*transform-origin:\s*center/, "Dictation waveform bars must scale via GPU transform rather than layout height")
+  assert.doesNotMatch(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*transition:/, "Dictation waveform bars must not run continuous CSS transitions (row 2440)")
   assert.doesNotMatch(dictationWaveformStyles, /transition:\s*height/, "Dictation waveform bars must not animate layout height")
 
   for (const [name, comp] of [

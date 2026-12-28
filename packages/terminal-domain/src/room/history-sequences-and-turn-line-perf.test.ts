@@ -3,7 +3,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { expandHistoryPageSequences } from "./history-page-sequences.js"
-import { formatSentAt, turnActivitySummary } from "../transcript/turn-line.js"
+import { formatSentAt } from "../transcript/turn-line.js"
+import { turnActivitySummary } from "../transcript/turn-activity-summary.js"
 
 test("expandHistoryPageSequences reuses TextEncoder/TextDecoder across rows and validates boundaries and Unicode scalar counts", () => {
   const RealEncoder = globalThis.TextEncoder

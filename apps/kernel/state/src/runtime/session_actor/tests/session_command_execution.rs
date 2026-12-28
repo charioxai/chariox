@@ -165,7 +165,7 @@ async fn room_environment_lifecycle_drives_the_managed_browser_controller() {
     };
     assert_eq!(
         environment.lifecycle,
-        crate::session::EnvironmentLifecycle::Starting
+        crate::session::EnvironmentLifecycle::Ready
     );
     assert!(environment.health.iter().any(|health| {
         health.component == crate::session::EnvironmentComponent::BrowserController

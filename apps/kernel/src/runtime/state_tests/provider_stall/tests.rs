@@ -437,6 +437,223 @@ async fn row1964_a_command_that_stands_still_is_told_and_only_it_is_ended() {
     let _ = provider.wait();
 }
 
+/// Row 2548: a hung command that still wakes periodically and uses a little processor time
+/// without output raises "Command stands still" with its name, age, and last output line,
+/// keeps the card stable across sweeps, and lets the parent end only that command.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn row2548_low_cpu_hung_command_reports_name_age_and_last_output_and_ends_only_it() {
+    use crate::runtime::process_resources::QUIET_AFTER_MS;
+    use std::process::Stdio;
+    let step = running_step("row2548-low-cpu-still-command").await;
+    let owned = &step.runtime.owned;
+    let run = owned
+        .provider_store
+        .get_run_for_agent(&step.room, &step.agent)
+        .expect("agent has a provider run")
+        .id()
+        .to_owned();
+    let folder = tempfile::tempdir().unwrap();
+    let went_on = folder.path().join("went-on");
+    let mut provider = crate::process_spawn::command("sh")
+        .args([
+            "-c",
+            "sh -c 'while :; do sleep 0.05; done; true'; echo yes > \"$0\"; exec tail -f /dev/null",
+            went_on.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let domain = crate::runtime::process_resources::PreparedDomain::for_tests()
+        .start(provider.id())
+        .unwrap();
+    domain.bind_key(&run);
+    owned.note_prompt_started(&run);
+    owned.note_prompt_tool_output(
+        &run,
+        Some("toolu-trial"),
+        br#"{"id":"toolu-trial","tool":"Bash","status":"running","input":{"command":"trial_script.sh"},"output":"booting...\nVERDICT: PASS (trial-2548)\n"}"#,
+    );
+    let cards = || {
+        owned
+            .session_store
+            .get_session(&step.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .filter(|card| is_provider_stall_decision(card))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // At 11 min (past STALLED_AFTER_MS but before QUIET_AFTER_MS), a ticking low-CPU command
+    // does not fire yet (protecting 12-minute silent remote builds, row 2252).
+    let at_eleven = crate::session::unix_epoch_ms() + STALLED_AFTER_MS + 60_000;
+    // Advancing just the sweep would make even a fresh sample look eleven minutes dead.
+    let mut sampling = None;
+    for _ in 0..10 {
+        sampling =
+            crate::runtime::process_resources::hold_ticking_command_at_for_test(&run, at_eleven);
+        if sampling.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    let sampling = sampling.expect("the command must wake without doing sustained work");
+    for _ in 0..10 {
+        step.runtime
+            .reconcile_provider_stalls(at_eleven)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    assert!(
+        cards().is_empty(),
+        "ticking low-CPU command must not fire before QUIET_AFTER_MS"
+    );
+
+    // Past QUIET_AFTER_MS without new output, "Command stands still" fires with name, age, and last output line.
+    let later = crate::session::unix_epoch_ms() + QUIET_AFTER_MS + 60_000;
+    for _ in 0..100 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        if !cards().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let raised = cards();
+    assert_eq!(raised.len(), 1, "one decision: {raised:?}");
+    assert_eq!(raised[0].title(), Some("Command stands still"));
+    let message = raised[0].message();
+    assert!(
+        message.contains("running for 16 minutes") || message.contains("running for 15 minutes"),
+        "card must include command age: {message}"
+    );
+    assert!(
+        message.contains("has produced no output for"),
+        "card must explain quiet without output: {message}"
+    );
+    assert!(
+        message.contains("Last output: VERDICT: PASS (trial-2548)."),
+        "card must include last output line: {message}"
+    );
+    let first_card_id = raised[0].id().to_owned();
+
+    // Sweeping again later must keep the exact same decision without flickering or re-asking.
+    step.runtime
+        .reconcile_provider_stalls(later + 30_000)
+        .await
+        .unwrap();
+    let still_raised = cards();
+    assert_eq!(still_raised.len(), 1);
+    assert_eq!(still_raised[0].id(), first_card_id);
+
+    drop(sampling);
+    // Ending the command terminates only the hung command while the provider and turn continue.
+    let notice = owned.provider_stalls.lock().unwrap()[&step.agent]
+        .notice
+        .clone();
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::EndCommand, later)
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if went_on.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        went_on.exists(),
+        "provider continues after hung command ends"
+    );
+    assert!(provider.try_wait().unwrap().is_none());
+    assert_eq!(step.prompts().len(), 1, "turn stays intact");
+
+    domain.unbind_key(&run);
+    drop(domain);
+    let _ = provider.kill();
+    let _ = provider.wait();
+}
+
+/// Row 2548: when a running command produces fresh tool output, any "Command stands still" card
+/// clears automatically instead of lingering over active work.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn row2548_fresh_tool_output_clears_quiet_command_card() {
+    use crate::runtime::process_resources::QUIET_AFTER_MS;
+    use std::process::Stdio;
+    let step = running_step("row2548-output-clears").await;
+    let owned = &step.runtime.owned;
+    let run = owned
+        .provider_store
+        .get_run_for_agent(&step.room, &step.agent)
+        .expect("agent has a provider run")
+        .id()
+        .to_owned();
+    let mut provider = crate::process_spawn::command("sh")
+        .args(["-c", "sh -c 'while :; do sleep 0.05; done'"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let domain = crate::runtime::process_resources::PreparedDomain::for_tests()
+        .start(provider.id())
+        .unwrap();
+    domain.bind_key(&run);
+    owned.note_prompt_started(&run);
+    owned.note_prompt_tool_output(
+        &run,
+        Some("toolu-stream"),
+        br#"{"id":"toolu-stream","tool":"Bash","status":"running","output":"line 1"}"#,
+    );
+    let cards = || {
+        owned
+            .session_store
+            .get_session(&step.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .filter(|card| is_provider_stall_decision(card))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let later = crate::session::unix_epoch_ms() + QUIET_AFTER_MS + 60_000;
+    for _ in 0..100 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        if !cards().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(cards().len(), 1);
+
+    // Fresh output arrives at real wall-clock now; sweeping at real now + 60s sees recent output
+    // and clears the card.
+    owned.note_prompt_tool_output(
+        &run,
+        Some("toolu-stream"),
+        br#"{"id":"toolu-stream","tool":"Bash","status":"running","output":"line 1\nline 2"}"#,
+    );
+    let after_output = crate::session::unix_epoch_ms() + 60_000;
+    step.runtime
+        .reconcile_provider_stalls(after_output)
+        .await
+        .unwrap();
+    assert!(
+        cards().is_empty(),
+        "fresh tool output must clear the quiet-command decision"
+    );
+
+    domain.unbind_key(&run);
+    drop(domain);
+    let _ = provider.kill();
+    let _ = provider.wait();
+}
+
 #[tokio::test]
 async fn a_visitors_stalled_agent_is_not_replaced_by_one_without_its_walls() {
     use crate::runtime::state::agent_trigger_visitors::tests::Desk;

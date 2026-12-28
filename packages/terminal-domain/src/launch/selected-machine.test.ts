@@ -5,14 +5,14 @@ import test from "node:test"
 
 import type { ClientStorage } from "../platform/client-storage.js"
 import type { KernelId } from "../platform/kernel-link.js"
-import { pickDefaultStoreKernel, readSelectedMachine, resolveSelectedMachine, saveSelectedMachine, selectedMachineStoragePrefix } from "./selected-machine.js"
+import { pickDefaultStoreKernel, readSelectedMachine, resolveSelectedMachine, retainSelectedMachineDefault, saveSelectedMachine, selectedMachineStoragePrefix } from "./selected-machine.js"
 
 const id = (name: string) => name as KernelId
 function memoryStorage(): ClientStorage {
   const values = new Map<string, string>()
   return { read: key => { const raw = values.get(key.name); return raw === undefined ? undefined : key.parse(raw) }, write: (key, value) => { values.set(key.name, key.serialize(value)); return { saved: true } } }
 }
-const kernel = (name: string, state: "connected" | "unreachable" = "connected") => ({ id: id(name), name, connectivity: { state } as never, availability: { shown: true, listed: true } as never })
+const kernel = (name: string, state: "connected" | "reconnecting" | "connecting" | "unreachable" = "connected") => ({ id: id(name), name, connectivity: { state } as never, availability: { shown: true, listed: true } as never })
 
 test("the pick is kept per person and a stored blank means no pick", () => {
   const storage = memoryStorage()
@@ -57,4 +57,17 @@ test("row 1469: pickDefaultStoreKernel skips unreachable and unusable own machin
   assert.equal(pickDefaultStoreKernel([lima, k9afb, studio], store, null, lima.id, new Set()), k9afb.id)
   assert.equal(pickDefaultStoreKernel([lima, k9afb, studio], store, k9afb.id, lima.id, new Set([k9afb.id])), studio.id)
   assert.equal(pickDefaultStoreKernel([lima, k9afb, studio], store, studio.id, lima.id, new Set([k9afb.id])), studio.id)
+})
+
+test("a previously active default machine stays selected while reconnecting and yields once unreachable or replaced by own/pick", () => {
+  const reconnectingPhone = [kernel("phone", "reconnecting"), kernel("studio", "connected")]
+  assert.equal(resolveSelectedMachine(null, reconnectingPhone, null, null, id("phone"))?.id, "phone")
+  assert.equal(resolveSelectedMachine(null, reconnectingPhone, id("studio"), null, id("phone"))?.id, "studio", "own machine still wins over a session default")
+  assert.equal(resolveSelectedMachine(id("studio"), reconnectingPhone, null, null, id("phone"))?.id, "studio", "an explicit pick still wins over a session default")
+  assert.equal(resolveSelectedMachine(null, [kernel("phone", "unreachable"), kernel("studio", "connected")], null, null, id("phone"))?.id, "studio", "unreachable unpicked default yields to a connected machine")
+
+  assert.equal(retainSelectedMachineDefault(null, kernel("phone", "connecting")), null, "initial connecting machine is not latched before it connects")
+  assert.equal(retainSelectedMachineDefault(null, kernel("phone", "connected")), id("phone"))
+  assert.equal(retainSelectedMachineDefault(id("phone"), kernel("phone", "reconnecting")), id("phone"))
+  assert.equal(retainSelectedMachineDefault(id("phone"), kernel("phone", "unreachable")), null)
 })

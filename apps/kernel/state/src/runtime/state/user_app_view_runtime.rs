@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Owner-scoped native user-domain App views over shared request transport.
 use super::{
     app_view_runtime::{origin_label, view_assets},
@@ -44,8 +46,9 @@ impl KernelRuntimeState {
         // This is a human frontend channel, never an agent/host escalation; an external agent
         // only answers the person's cards outside any Room, under its grant's checks.
         let for_person = matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
-            && command.caller.connection_class
-                == Some(crate::local::KernelConnectionClass::ExternalAgent);
+            && (command.caller.connection_class
+                == Some(crate::local::KernelConnectionClass::ExternalAgent)
+                || self.is_owner_assistant(command));
         if !command.is_terminal_caller()
             && !for_person
             && !(assistant_app_view_request(request) && self.assistant_caller(command).is_some())
@@ -111,8 +114,18 @@ impl KernelRuntimeState {
                 );
             }
             LocalDaemonRequest::OpenUserAppView(request) => {
+                let lease = if self.assistant_caller(command).is_some() {
+                    crate::runtime::user_app_views::ASSISTANT_LEASE
+                } else {
+                    crate::runtime::user_app_views::CLIENT_LEASE
+                };
                 match self
-                    .open_user_app_view(owner, &request.installation_id, request.host)
+                    .open_user_app_view_with_lease(
+                        owner,
+                        &request.installation_id,
+                        request.host,
+                        lease,
+                    )
                     .await?
                 {
                     Ok((view, frontend)) => {
@@ -140,7 +153,7 @@ impl KernelRuntimeState {
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 };
                 let (current, frontend) =
-                    match self.user_app_frontend(owner, &binding.installation).await {
+                    match self.user_app_frontend(owner, &binding.installation).await? {
                         Ok(view) => view,
                         Err(code) => return Ok(failed(code)),
                     };
@@ -184,8 +197,9 @@ impl KernelRuntimeState {
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 };
                 instances.renew(owner, &request.view_id, Instant::now());
-                let is_meta_method =
-                    request.method == "chariox.lease" || request.method == "chariox.panel";
+                let is_meta_method = request.method == "chariox.lease"
+                    || request.method == "chariox.panel"
+                    || request.method == "chariox.methods";
                 let mut pending_guard: Option<PendingOperationGuard> = None;
                 let mut _unkeyed_guard: Option<
                     crate::runtime::client_app_view_handoff::UnkeyedCallGuard,
@@ -359,9 +373,12 @@ impl KernelRuntimeState {
                     self.app_control().views().keep_pumping(&request.view_id);
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 }
+                // An open page asks for news all the time, on every screen: only the rest is a press.
+                let is_background_poll =
+                    super::app_view_runtime::is_background_poll_view_method(&request.method);
                 // Track active foreground use so memory-pressure eviction always
-                // knows which visible App is currently in front (never lease renewals).
-                if !is_meta_method {
+                // knows which visible App is currently in front (never lease renewals or polls).
+                if !is_meta_method && !is_background_poll {
                     if let Some(lease) = self
                         .app_control()
                         .active_app_lease(owner, &binding.installation)
@@ -369,8 +386,7 @@ impl KernelRuntimeState {
                         lease.touch();
                     }
                 }
-                // An open page asks for news all the time, on every screen: only the rest is a press.
-                if !matches!(request.method.as_str(), "view_state" | "view_changes") {
+                if !is_background_poll {
                     tracked.pressed_on(self.sound_place(&command.caller, command.same_computer));
                 }
                 let origin_client = crate::runtime::ui_surface::person_client(&command.caller);
@@ -570,11 +586,29 @@ impl KernelRuntimeState {
         &self,
         owner: &str,
         installation: &str,
+        host: Option<UserAppViewHost>,
+    ) -> Result<Result<(UserAppView, AppFrontendBundle), AppRequestErrorCode>, DaemonError> {
+        self.open_user_app_view_with_lease(
+            owner,
+            installation,
+            host,
+            crate::runtime::user_app_views::CLIENT_LEASE,
+        )
+        .await
+    }
+
+    /// Open a native user-domain App view with an explicit idle lease duration
+    /// (`CLIENT_LEASE` for client-rendered tabs, `ASSISTANT_LEASE` for assistants).
+    pub async fn open_user_app_view_with_lease(
+        &self,
+        owner: &str,
+        installation: &str,
         _host: Option<UserAppViewHost>,
+        lease: std::time::Duration,
     ) -> Result<Result<(UserAppView, AppFrontendBundle), AppRequestErrorCode>, DaemonError> {
         let instances = self.app_control().user_views();
         let (binding, frontend, view) = loop {
-            let (binding, frontend) = match self.user_app_frontend(owner, installation).await {
+            let (binding, frontend) = match self.user_app_frontend(owner, installation).await? {
                 Ok(view) => view,
                 Err(code) => return Ok(Err(code)),
             };
@@ -619,7 +653,7 @@ impl KernelRuntimeState {
         self.app_control()
             .views()
             .register(&view.view_id, &view.view_id, binding.clone());
-        instances.lease(owner, &view.view_id, Instant::now());
+        instances.lease_for(owner, &view.view_id, Instant::now(), lease);
         let state = self.clone();
         let (lease_owner, id) = (owner.to_owned(), view.view_id.clone());
         tokio::spawn(async move { state.close_user_app_view_at_lapse(&lease_owner, &id).await });
@@ -634,6 +668,16 @@ impl KernelRuntimeState {
         }
         if let Some(lease) = self.app_control().active_app_lease(owner, installation) {
             lease.touch();
+        } else {
+            // Opening an App window starts its worker immediately (including after a prior
+            // crash or dormancy pause) so the first call attaches to the live start.
+            let state = self.clone();
+            let (warm_owner, warm_installation) = (owner.to_owned(), installation.to_owned());
+            tokio::spawn(async move {
+                let _ = state
+                    .app_lease_on_demand_for_person(&warm_owner, &warm_installation)
+                    .await;
+            });
         }
         Ok(Ok((view, without_files(frontend))))
     }
@@ -713,12 +757,29 @@ impl KernelRuntimeState {
             tracked.retain_run_fence(fence);
         }
         if method == "chariox.lease" {
-            return Ok(
-                serde_json::json!({"lease_ms": crate::runtime::user_app_views::CLIENT_LEASE.as_millis()}),
-            );
+            let lease_ms = self
+                .app_control()
+                .user_views()
+                .lease_duration(view_id)
+                .unwrap_or(crate::runtime::user_app_views::CLIENT_LEASE)
+                .as_millis();
+            return Ok(serde_json::json!({ "lease_ms": lease_ms }));
         }
         if method == "chariox.panel" {
             return Ok(serde_json::json!({"placement": "none", "minimized": false}));
+        }
+        if method == "chariox.methods" {
+            let (_, facts) = self
+                .check_inspected_release(None, binding)
+                .await
+                .map_err(|_| ClassifiedViewCallError {
+                    error: super::app_view_runtime::view_error(
+                        "APP_VIEW_STALE",
+                        "The App release changed; reopen its view",
+                    ),
+                    disposition: ViewCallErrorDisposition::DomainRefusal,
+                })?;
+            return Ok(declared_methods_payload(binding, &facts.declared, None));
         }
         if method == "chariox.images.load" {
             // An agent reads the view as it is; only the person's view of a trusted App loads images.
@@ -980,29 +1041,45 @@ impl KernelRuntimeState {
         &self,
         owner: &str,
         installation: &str,
-    ) -> Result<(AppViewBinding, AppFrontendBundle), AppRequestErrorCode> {
+    ) -> Result<Result<(AppViewBinding, AppFrontendBundle), AppRequestErrorCode>, DaemonError> {
         if installation.is_empty() || installation.len() > 128 {
-            return Err(AppRequestErrorCode::InvalidRequest);
+            return Ok(Err(AppRequestErrorCode::InvalidRequest));
         }
-        let _permit = self.app_control().try_admit()?;
+        let _permit = match self.app_control().try_admit() {
+            Ok(permit) => permit,
+            Err(code) => return Ok(Err(code)),
+        };
         let store = self.owned.durable_state_store.clone();
         let (view_owner, view_installation) = (owner.to_owned(), installation.to_owned());
-        let assets = tokio::task::spawn_blocking(move || {
+        let assets = match tokio::task::spawn_blocking(move || {
             store.app_view_release_without_files(&view_owner, &view_installation)
         })
         .await
-        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
-        .map_err(|error| {
-            use crate::durable_state::app_view_assets::AppViewAssetsError;
-            match error {
-                AppViewAssetsError::NotFound | AppViewAssetsError::Inactive { .. } => {
-                    AppRequestErrorCode::NotFound
-                }
-                AppViewAssetsError::NoView => AppRequestErrorCode::InvalidRequest,
-                AppViewAssetsError::TooLarge => AppRequestErrorCode::LimitExceeded,
-                _ => AppRequestErrorCode::StorageUnavailable,
+        {
+            Ok(Ok(assets)) => assets,
+            Ok(Err(crate::durable_state::app_view_assets::AppViewAssetsError::Release(
+                crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract,
+            ))) => {
+                return Err(DaemonError::RelayTransport {
+                    operation: "user_app_view.open",
+                    code: "app_update_required".into(),
+                    message: "This App needs an update to open on this version of Chariox. Update it from the Store.".into(),
+                    retryable: false,
+                });
             }
-        })?;
+            Ok(Err(error)) => {
+                use crate::durable_state::app_view_assets::AppViewAssetsError;
+                return Ok(Err(match error {
+                    AppViewAssetsError::NotFound | AppViewAssetsError::Inactive { .. } => {
+                        AppRequestErrorCode::NotFound
+                    }
+                    AppViewAssetsError::NoView => AppRequestErrorCode::InvalidRequest,
+                    AppViewAssetsError::TooLarge => AppRequestErrorCode::LimitExceeded,
+                    _ => AppRequestErrorCode::StorageUnavailable,
+                }));
+            }
+            Err(_) => return Ok(Err(AppRequestErrorCode::StorageUnavailable)),
+        };
         let binding = AppViewBinding {
             owner: owner.into(),
             installation: installation.into(),
@@ -1024,10 +1101,10 @@ impl KernelRuntimeState {
                 read_only,
             );
         let (entry, assets) = view_assets(assets);
-        Ok((binding, AppFrontendBundle { entry, assets,
+        Ok(Ok((binding, AppFrontendBundle { entry, assets,
             content_security_policy: "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; sandbox allow-scripts allow-same-origin allow-forms".into(),
             iframe_sandbox: "allow-scripts allow-same-origin allow-forms".into(),
-        }))
+        })))
     }
 }
 
@@ -1241,8 +1318,26 @@ pub fn classify_view_call_error(
     }
 }
 
-/// Row 1176: what an assistant does with the person's App views: open, list, close and call them.
-/// The rest of the person's frontend (their client's App delivery and Vault fills) stays theirs.
+/// Signed method schema discovery response for `CallUserAppView` (`chariox.methods`).
+pub(crate) fn declared_methods_payload(
+    binding: &AppViewBinding,
+    methods: &[chariox_app_package::v2::UiActionDeclaration],
+    groups: Option<Vec<serde_json::Value>>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "installation_id": binding.installation,
+        "generation": binding.generation.to_string(),
+        "methods": methods,
+    });
+    if let Some(groups) = groups {
+        payload["groups"] = serde_json::Value::Array(groups);
+    }
+    payload
+}
+
+/// Row 1176: what an assistant does with the person's App views: open, list, inspect, close and
+/// call them. The rest of the person's frontend (their client's App delivery and Vault fills)
+/// stays theirs.
 pub fn assistant_app_view_request(request: &LocalDaemonRequest) -> bool {
     matches!(
         request,
@@ -1250,13 +1345,16 @@ pub fn assistant_app_view_request(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::ListUserAppViews(_)
             | LocalDaemonRequest::CloseUserAppView(_)
             | LocalDaemonRequest::CallUserAppView(_)
+    ) || matches!(
+        request,
+        LocalDaemonRequest::InspectAppView(inspect) if inspect.session_id.is_empty()
     )
 }
 
 impl KernelRuntimeState {
     /// Row 1176: the person's App views for an assistant of the owner on another machine, which
-    /// its kernel vouched for (`OnBehalfOf.assistant`): open, list and close as the person's view;
-    /// a call through `invoke_person_view_for_remote_assistant`.
+    /// its kernel vouched for (`OnBehalfOf.assistant`): open, list, inspect and close as the
+    /// person's view; a call through `invoke_person_view_for_remote_assistant`.
     pub async fn remote_assistant_app_view_request(
         &self,
         command: &KernelCommand,
@@ -1268,8 +1366,33 @@ impl KernelRuntimeState {
                 reason: crate::error::UserDomainRefusalReason::NotGranted,
             }
         })?;
+        match request {
+            LocalDaemonRequest::OpenUserAppView(open) => {
+                return Ok(
+                    match self
+                        .open_user_app_view_with_lease(
+                            &owner,
+                            &open.installation_id,
+                            open.host,
+                            crate::runtime::user_app_views::ASSISTANT_LEASE,
+                        )
+                        .await?
+                    {
+                        Ok((view, frontend)) => {
+                            LocalDaemonResponse::UserAppViewOpened { view, frontend }
+                        }
+                        Err(code) => crate::runtime::app_control::failed(code),
+                    },
+                );
+            }
+            LocalDaemonRequest::InspectAppView(inspect) if inspect.session_id.is_empty() => {
+                return self.inspect_app_view(owner, inspect).await;
+            }
+            LocalDaemonRequest::CallUserAppView(_) => {}
+            _ => return self.user_app_view_request(&owner, command, request).await,
+        }
         let LocalDaemonRequest::CallUserAppView(call) = request else {
-            return self.user_app_view_request(&owner, command, request).await;
+            unreachable!();
         };
         let actor = format!("assistant@{}", origin.origin_kernel);
         // How the origin names itself, only shown on the person's card.
@@ -1305,6 +1428,25 @@ impl KernelRuntimeState {
         )
     }
 
+    /// The assistant behind `caller`, when an assistant sent a request through its run's reach.
+    pub fn assistant_caller_for(
+        &self,
+        caller: &crate::runtime::command::KernelCaller,
+    ) -> Option<(
+        crate::runtime::state::reach::ReachCaller,
+        crate::agent::AgentInstance,
+    )> {
+        if caller.metaagent_id.is_some()
+            || caller.connection_class != Some(crate::local::KernelConnectionClass::KernelAgent)
+            || !caller
+                .caller_id
+                .starts_with(crate::runtime::state::reach::REACH_PREFIX)
+        {
+            return None;
+        }
+        self.owner_assistant(&caller.caller_id)
+    }
+
     /// The assistant behind `command`, when an assistant sent it through its run's reach.
     pub fn assistant_caller(
         &self,
@@ -1313,11 +1455,7 @@ impl KernelRuntimeState {
         crate::runtime::state::reach::ReachCaller,
         crate::agent::AgentInstance,
     )> {
-        let reach = self.reach_for_id(&command.reach_caller_id()?)?;
-        let agent = self.owned.agent_store.get_agent(&reach.agent_id).ok()?;
-        self.owned
-            .is_assistant_agent(&agent)
-            .then_some((reach, agent))
+        self.assistant_caller_for(&command.caller)
     }
 
     /// Names the Assistant that originated `command`, or `None` when the person acted directly.

@@ -90,6 +90,57 @@ pub fn action_error(error: declared_actions::ViewActionError) -> ViewError {
     failure(error.code, error.message)
 }
 
+pub(super) fn with_methods_discovery_hint(error: ViewError) -> ViewError {
+    if error.code == "unknown_action" {
+        failure(
+            "unknown_action",
+            format!(
+                "{}. Call method \"chariox.methods\" with {{}} to inspect each method's description, effect, and inputSchema.",
+                error.message
+            ),
+        )
+    } else {
+        error
+    }
+}
+
+pub(super) fn assistant_methods_payload(
+    binding: &AppViewBinding,
+    facts: &AppFacts,
+    rules: &crate::durable_state::app_agent_rules::AgentRules,
+) -> Value {
+    let off = |name: &str| {
+        group_of(&facts.groups, name).is_some_and(|group| rules.switch(group) == AgentSwitch::Off)
+    };
+    let groups: Vec<Value> = facts
+        .groups
+        .iter()
+        .map(|group| {
+            let mut said = json!({
+                "name": group.name,
+                "does": group.does,
+                "labels": group.labels,
+                "switch": rules.switch(group),
+            });
+            if rules.switch(group) != AgentSwitch::Off {
+                said["actions"] = json!(group.actions);
+            }
+            said
+        })
+        .collect();
+    let methods: Vec<chariox_app_package::v2::UiActionDeclaration> = facts
+        .declared
+        .iter()
+        .filter(|action| !off(&action.name))
+        .cloned()
+        .collect();
+    crate::runtime::state::user_app_view_runtime::declared_methods_payload(
+        binding,
+        &methods,
+        Some(groups),
+    )
+}
+
 /// Live tabless Desktop `UserAppView` bound to a view-agent call so closing it cancels the call.
 #[derive(Clone)]
 pub struct BoundUserView {
@@ -388,8 +439,33 @@ impl KernelRuntimeState {
                     "no open App view of the person has that id; open it with OpenUserAppView",
                 )
             })?;
+        if let Some(uv) = &context.user_view {
+            self.app_control().user_views().renew(
+                &uv.owner,
+                &uv.view_id,
+                tokio::time::Instant::now(),
+            );
+        }
+        if name == "chariox.lease" {
+            let lease_ms = context
+                .user_view
+                .as_ref()
+                .and_then(|uv| self.app_control().user_views().lease_duration(&uv.view_id))
+                .unwrap_or(crate::runtime::user_app_views::ASSISTANT_LEASE)
+                .as_millis();
+            return Ok(json!({ "lease_ms": lease_ms }));
+        }
+        if name == "chariox.methods" {
+            let rules = self.agent_rules(&context).await?;
+            return Ok(assistant_methods_payload(
+                &context.binding,
+                &context.facts,
+                &rules,
+            ));
+        }
         self.invoke_declared(run_id, assistant, &context, name, input)
             .await
+            .map_err(with_methods_discovery_hint)
     }
 
     pub async fn view_invoke(
@@ -601,7 +677,13 @@ impl KernelRuntimeState {
                 })
                 .await
                 .map_err(|_| failure("APP_UNAVAILABLE", "The App catalog is unavailable"))?
-                .map_err(|_| failure("APP_UNAVAILABLE", "The App is not installed"))?;
+                .map_err(|error| match error {
+                    crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract => {
+                        let (code, message) = crate::runtime::app_call_errors::needs_update();
+                        failure(&code, message)
+                    }
+                    _ => failure("APP_UNAVAILABLE", "The App is not installed"),
+                })?;
                 if !matches_view && !backend::serves_view(catalog.app_catalog()) {
                     continue;
                 }

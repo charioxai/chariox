@@ -6,9 +6,9 @@ import { OpenArea } from "../../design-system/OpenArea.js"
 import { SettingButton } from "../../design-system/SettingButton.js"
 import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { ActionButton } from "../../design-system/ActionButton.js"
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react"
 import {
-  assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed,
+  assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed, kernelIsListed, roomsOf,
   type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type RoomSession,
 } from "@chariox/terminal-domain"
 import { filterAssistants, offeredAssistantMachines } from "@chariox/terminal-domain/assistants/assistant-filters"
@@ -21,10 +21,12 @@ import { OptionChooser } from "../option-chooser.js"
 import { ProviderIcon } from "../provider-icon.js"
 import { panelResizeKey, usePanelResize } from "../use-panel-resize.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+import { assistantKeyKernelId, pendingAssistantStateFromParts } from "../composer-recipient.js"
 import { AssistantThread } from "./assistant-thread.js"
 import { ensureAssistantsStyles } from "./assistants-styles.js"
 
 ensureAssistantsStyles()
+const noopSubscribe = () => () => {}
 
 export interface AssistantsWindowProps {
   readonly tab: WindowTab
@@ -90,16 +92,42 @@ export const AssistantsWindow = memo(function AssistantsWindow({
   )
   const minuteNow = useMinuteNow(panelVisible && visibleAssistants.length > 0)
 
+  const defaultAssistant = useMemo(() => defaultAssistantOf(assistants), [assistants])
+  const defaultKey = defaultAssistant ? assistantKey(defaultAssistant) : null
+
   // Row 1135: the window shows the assistant the person chose. A chosen one that its machine no longer lists is removed (the
   // Prompt bar says so too); nothing takes its place. Opened without a choice, it shows the default and records that choice.
   const selectedAssistant = useMemo(() => {
     if (selectedKey) return assistants.find(row => assistantKey(row) === selectedKey) ?? null
-    return defaultAssistantOf(visibleAssistants) ?? defaultAssistantOf(assistants) ?? null
-  }, [assistants, visibleAssistants, selectedKey])
-  // Removed: listed here before and gone now. A new assistant not listed yet, or a key from before a reload, is not.
+    return defaultAssistantOf(visibleAssistants) ?? defaultAssistant ?? null
+  }, [assistants, visibleAssistants, selectedKey, defaultAssistant])
+  // Removed: listed here before and gone now, or a restored key whose machine settled without it.
+  // A new assistant not listed yet, or a key whose machine is still loading or offline, is not.
   const listedKeys = useRef(new Set<string>())
   for (const row of assistants) listedKeys.current.add(assistantKey(row))
-  const selectedRemoved = selectedKey !== null && selectedAssistant === null && listedKeys.current.has(selectedKey)
+  const unresolvedKey = selectedKey !== null && selectedAssistant === null && !listedKeys.current.has(selectedKey) ? selectedKey : null
+  const unresolvedKernelId = unresolvedKey ? assistantKeyKernelId(unresolvedKey) : null
+  const unresolvedDirectoryState = useSyncExternalStore(
+    unresolvedKey ? (navigator.directoryPhase?.subscribe ?? noopSubscribe) : noopSubscribe,
+    () => unresolvedKey ? (navigator.directoryPhase?.get().state ?? "ready") : "",
+  )
+  const unresolvedKernelState = useSyncExternalStore<"listed" | "unlisted" | "missing" | "">(
+    unresolvedKernelId ? (navigator.kernels?.subscribe ?? noopSubscribe) : noopSubscribe,
+    () => {
+      if (!unresolvedKernelId || !navigator.kernels) return ""
+      const entry = navigator.kernels.get().byId[unresolvedKernelId]
+      return !entry ? "missing" : kernelIsListed(entry) ? "listed" : "unlisted"
+    },
+  )
+  const unresolvedRoomsPhase = useSyncExternalStore(
+    unresolvedKernelId ? (navigator.rooms?.subscribe ?? noopSubscribe) : noopSubscribe,
+    () => unresolvedKernelId && navigator.rooms ? roomsOf(navigator.rooms.get(), unresolvedKernelId).phase.state : "",
+  )
+  const unresolvedGone = unresolvedKey !== null && (
+    !unresolvedKernelId
+    || (unresolvedKernelState !== "" && pendingAssistantStateFromParts(unresolvedDirectoryState, unresolvedKernelState, unresolvedRoomsPhase) === "gone")
+  )
+  const selectedRemoved = selectedKey !== null && selectedAssistant === null && (listedKeys.current.has(selectedKey) || unresolvedGone)
   const shownKey = selectedAssistant ? assistantKey(selectedAssistant) : null
   useEffect(() => { if (selectedKey === null && shownKey !== null) onSelect(shownKey) }, [selectedKey, shownKey])
 
@@ -200,6 +228,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                 visibleAssistants.map(row => {
                   const key = assistantKey(row)
                   const active = selectedAssistant !== null && assistantKey(selectedAssistant) === key
+                  const isDefault = defaultKey !== null && key === defaultKey
                   const dot = assistantStatusDot(row)
                   const settled = row.last_active_ms
                   return (
@@ -208,13 +237,13 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                       className={`assistant-window-row${active ? " selected" : ""}`}
                       data-assistant-item={key}
                       aria-current={active ? "true" : undefined}
-                      aria-label={`${row.name}, ${row.machine}${row.is_default ? ", default" : ""}`}
+                      aria-label={`${row.name}, ${row.machine}${isDefault ? ", default" : ""}`}
                       onClick={() => onSelect(key)}
                     >
                       <span className="assistant-window-row-body">
                         <span className="assistant-window-row-top">
                           <span className="assistant-window-row-name">{row.name}</span>
-                          {row.is_default ? <small className="assistant-window-row-default">Default</small> : null}
+                          {isDefault ? <small className="assistant-window-row-default">Default</small> : null}
                           <span className="assistant-window-row-state">
                             {dot !== "idle" || settled === null || minuteNow - settled < 60_000
                               ? null
@@ -256,15 +285,14 @@ export const AssistantsWindow = memo(function AssistantsWindow({
           <div className="assistants-empty-canvas" data-assistants-empty data-assistant-removed={selectedRemoved || undefined}>
             <h2>{selectedRemoved ? "This assistant was removed" : "No assistant selected"}</h2>
             <p>{selectedRemoved ? "Choose another assistant in the list, or create one." : "Create an assistant to orchestrate Rooms, machines, and agents from one conversation."}</p>
-            <button
-              type="button"
-              className="button-primary"
+            <ActionButton
+              kind="inverted"
               data-action="create-first-assistant"
               onClick={() => onCreate((activeMachineFilter as KernelId | null) ?? kernels[0]?.id ?? null)}
             >
               <Icon name="plus" />
               <span>New assistant</span>
-            </button>
+            </ActionButton>
           </div>
         )}
       </div>
@@ -324,7 +352,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
               </span>
             </div>
             <div className="assistants-footer-meta">
-              {selectedAssistant.is_default ? (
+              {defaultKey !== null && assistantKey(selectedAssistant) === defaultKey ? (
                 <small className="assistants-footer-default-badge" data-assistant-default-badge>Default assistant</small>
               ) : (
                 <ActionButton

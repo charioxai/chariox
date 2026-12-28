@@ -1596,6 +1596,116 @@ fn a02_every_delivery_receipt_has_client_visible_text() {
 }
 
 #[test]
+fn row2174_finish_provider_event_submit_classifies_receipt_notice_kind() {
+    let f = Fixture::new();
+    let Outcome::Event(ev_ok) = f.apply(Operation::Occur(occurrence(
+        "room",
+        "parent",
+        "sender",
+        "ok-turn",
+        "message",
+        serde_json::json!({}),
+    ))) else {
+        panic!()
+    };
+    f.apply(Operation::Attempt {
+        room: "room".into(),
+        agent: "parent".into(),
+        sequence: ev_ok.sequence,
+        prompt: "p-ok".into(),
+        target: None,
+        run: Some("run-1".into()),
+        now: 1,
+        work: None,
+        through: 0,
+    });
+    f.apply(Operation::BindSubmission {
+        room: "room".into(),
+        agent: "parent".into(),
+        sequence: ev_ok.sequence,
+        prompt: "p-ok".into(),
+        target: None,
+        run: "run-1".into(),
+        submit_epoch: 1,
+        before_send: true,
+        now: 2,
+    });
+    let accepted = finish_provider_event_submit(
+        &f.store,
+        1,
+        &crate::provider::FinishedProviderPromptSubmitJob {
+            session_id: "room".into(),
+            agent_id: "parent".into(),
+            provider_run_id: "run-1".into(),
+            prompt_id: "p-ok".into(),
+            result: Ok(crate::provider::ProviderPromptSubmitAcknowledgement {
+                resume_state: crate::provider::ProviderResumeState::default(),
+            }),
+            settlement_retry_attempt: 0,
+            failure: crate::provider::DeliveryFailureReport::Unreported,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        accepted.notice_kind,
+        Some(crate::history::RuntimeNoticeKind::Internal)
+    );
+
+    let Outcome::Event(ev_conflict) = f.apply(Operation::Occur(occurrence(
+        "room",
+        "parent",
+        "sender",
+        "conflict",
+        "message",
+        serde_json::json!({}),
+    ))) else {
+        panic!()
+    };
+    f.apply(Operation::Attempt {
+        room: "room".into(),
+        agent: "parent".into(),
+        sequence: ev_conflict.sequence,
+        prompt: "p-conflict".into(),
+        target: Some("running".into()),
+        run: Some("run-1".into()),
+        now: 2,
+        work: None,
+        through: 0,
+    });
+    f.apply(Operation::BindSubmission {
+        room: "room".into(),
+        agent: "parent".into(),
+        sequence: ev_conflict.sequence,
+        prompt: "p-conflict".into(),
+        target: Some("running".into()),
+        run: "run-1".into(),
+        submit_epoch: 1,
+        before_send: true,
+        now: 3,
+    });
+    let conflict = finish_provider_event_submit(
+        &f.store,
+        1,
+        &crate::provider::FinishedProviderPromptSubmitJob {
+            session_id: "room".into(),
+            agent_id: "parent".into(),
+            provider_run_id: "run-1".into(),
+            prompt_id: "p-conflict".into(),
+            result: Err(DaemonError::OpenCodeSteerConflict),
+            settlement_retry_attempt: 0,
+            failure: crate::provider::DeliveryFailureReport::Unreported,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        conflict.notice_kind,
+        Some(crate::history::RuntimeNoticeKind::Error)
+    );
+}
+
+#[test]
 fn a02_rejected_submission_withdraws_only_untouched_admission() {
     let f = Fixture::new();
     f.begin("p");

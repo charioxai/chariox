@@ -174,6 +174,7 @@ impl KernelRuntimeOwnedState {
                 choice_id: Some(choice_id),
                 reply: Some(reply),
                 withdrawn: false,
+                files: Vec::new(),
             },
         );
         Ok(())

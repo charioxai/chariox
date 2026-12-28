@@ -1,44 +1,20 @@
 # User-domain App text views
 
-The TUI opens an installed App's view with `/app view open INSTALLATION`; the
-command is in the `/app` help and needs no setting.
-Use a protocol-418 kernel from the multidomain integration branch. Known older
-kernels get the shared minimum-version diagnostic before these requests.
-Protocol remains 418/70; this client uses the existing 417/418 wire shapes.
-
 ## Opening and reading
 
-From the Room list, `/app open INSTALLATION` opens a **user-domain** view.
-`/app view open INSTALLATION` does so explicitly from either the Room list
-or an attached session. Attached `/app open INSTALLATION` and explicit
-`--session` commands keep the existing Room behavior. `/app views` lists the
-owner's instances; `/app view show VIEW` selects an existing text-capable view;
-`/app view close [VIEW]` explicitly closes the selected or named instance.
+Run `chariox app open INSTALLATION` to open a user-domain view and print
+its view ID. In the TUI, `/app open INSTALLATION` and
+`/app view open INSTALLATION` open the same kind of view from the Room list
+or an attached session. Neither command takes a session ID.
 
-The TUI cannot run an App's frontend JavaScript natively. It requests the shared
-kernel Chromium fallback (`host: kernel_browser`), which loads the verified
-bundle and supplies the same App channel as native hosting. No Room, slice or
-Session is created. Kernel and App sandbox/permissions/Vault authority remain
-unchanged. A native-hosted view appears in the list but cannot be projected;
-open a separate TUI instance rather than silently migrating another client.
-
-The panel reads Chromium's accessibility snapshot, including role, name,
-value, description, states and focus. It shares the existing `/room read`
-formatter. App-provided terminal controls are escaped; output is capped at
-500 nodes, 16 indentation levels and bounded field lengths. DOM/HTML/scripts
-are never rendered or executed in the terminal. The kernel redacts protected
-field values; its existing secret-input checks still apply.
+Use `/app views` to list the owner's instances, `/app view show VIEW` to see
+a summary and `/app view close [VIEW]` to close the selected or named instance.
+The TUI presents a text summary. Graphical clients render the signed frontend.
 
 ## Keyboard and approvals
 
-While the panel is open, Tab, ordinary typing, Enter, Backspace/Delete,
-arrows and Home/End act on the App frontend through KernelBrowser input.
-The frontend calls `window.chariox.call` through the existing kernel App channel.
-Modifier navigation combinations are deferred. PgUp/PgDn
-scroll the outline; Escape returns to the prompt **without closing** the App;
-Ctrl+W closes it. Each input validates the selected owner-visible view and its
-tab/generation before sending. The queue is bounded and stale queued input is
-discarded. A read-only refresh updates the visible outline every 750 ms.
+PgUp and PgDn scroll the summary. Escape returns to the prompt and keeps
+the view open. Ctrl+W closes it.
 
 From the prompt, `/app view call METHOD 'JSON'` invokes the selected instance's
 App channel directly. It supplies neither an actor nor session: the kernel
@@ -69,7 +45,7 @@ The kernel's explicit-close ephemeral policy has no reconnect grace or restart
 restoration: restart ends instances and callers must open again. No agent,
 workspace or session ownership is inferred from TUI focus.
 
-## Validation and removal
+## Historical validation of the retired browser projection
 
 Focused Node tests exercise command routing, bound input, owner approval choices,
 terminal escapes, kernel switching and native-host refusal. OpenTUI tests cover

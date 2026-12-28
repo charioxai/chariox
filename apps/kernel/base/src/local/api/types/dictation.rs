@@ -42,6 +42,8 @@ pub enum DictationCommand {
         offset: u64,
         pcm_base64: String,
     },
+    /// Discards an abandoned or cancelled upload immediately so its slot is freed at once.
+    DiscardAudio { upload_id: String },
     /// Transcribes a bounded partial window without consuming the upload.
     TranscribePartial {
         upload_id: String,
@@ -168,6 +170,9 @@ pub enum DictationResult {
     AudioAccepted {
         upload_id: String,
         received_bytes: u64,
+    },
+    AudioDiscarded {
+        upload_id: String,
     },
     PartialTranscript {
         text: String,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use crate::error::DaemonError;
 use std::collections::BTreeMap;
 use std::env;
@@ -61,6 +64,7 @@ impl DaemonConfig {
             .filter(|value| !value.is_empty());
         let env_relay_configured = env_relay_url.is_some() || env_relay_token.is_some();
         let daemon_id = daemon_id_override().unwrap_or_else(|| runtime_identity.daemon_id.clone());
+        let chosen_machine_name = super::machine_name::load(&daemon_id);
         let event_delivery_environment_id = env::var("CHARIOX_EVENT_ENVIRONMENT_ID")
             .ok()
             .map(|value| value.trim().to_string())
@@ -159,8 +163,11 @@ impl DaemonConfig {
                 .unwrap_or(0),
             daemon_id,
             host_machine_id: runtime_identity.machine_id.clone(),
+            chosen_machine_name,
             #[cfg(any(test, feature = "test-support"))]
             machine_name_for_tests: None,
+            #[cfg(any(test, feature = "test-support"))]
+            duplex_voice_endpoint_overrides_for_tests: std::collections::HashMap::new(),
             test_state_root: None,
             os_name: env::var("CHARIOX_OS_NAME")
                 .ok()

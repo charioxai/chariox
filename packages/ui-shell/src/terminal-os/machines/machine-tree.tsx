@@ -23,6 +23,7 @@ import { MachineRenameRow } from "../machine-rename-row.js"
 import { useAction } from "../data/use-action.js"
 import { renameMachineThrough } from "../data/rename-machine-through.js"
 import { findProcessPath, jobDestinations, queuedLaunches, type MachineNode } from "./process-tree.js"
+import { kernelIsConnected, kernelStatusSource, nodeNeedsUpdate } from "../data/machine-tree-connectivity.js"
 import { ActionControl } from "../action-control.js"
 import { failMachineEnvelope, mergeMachineDetail, useMachineCommands } from "./machine-commands.js"
 
@@ -198,8 +199,9 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
     }
   })
   const actions = (node: MachineNode) => {
-    const enabled = node.target && kernels.byId[node.target.kernel]?.connectivity.state === "connected"
-    if (!node.process && !node.launch && !node.removable && !(node.kind === "kernel" && node.kernelId && kernels.byId[node.kernelId]?.connectivity.state === "connected") && !(node.kind === "owner" && node.target?.owner.kind === "agent" && (node.rows?.length ?? 0) > 0)) return null
+    const enabled = Boolean(node.target && kernelIsConnected(kernels, node.target.kernel))
+    const kernelConnected = node.kind === "kernel" && kernelIsConnected(kernels, node.kernelId)
+    if (!node.process && !node.launch && !node.removable && !kernelConnected && !(node.kind === "owner" && node.target?.owner.kind === "agent" && (node.rows?.length ?? 0) > 0)) return null
     return <MachineRowMenu label={`Actions for ${node.label}`}>{close => <>
       {node.launch && <>
         <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-exec-action="start-now" disabled={!enabled || busy.has(node.id)} onClick={() => { close(); void processes.startQueued(node) }}>Start now</button></ActionControl>
@@ -209,17 +211,17 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
         {node.process.state.kind !== "running" && <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-process-action="run-anyway" disabled={!enabled || busy.has(node.id)} aria-label={`Run ${node.process.pid === 0 ? "queued command" : `process ${node.process.pid}`} anyway, ignoring the ${node.process.state.reason} limit`} onClick={() => { close(); void processes.start(node) }}>Run anyway<small>Ignore the {node.process.state.reason} limit</small></button></ActionControl>}
         <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" disabled={!enabled || busy.has(node.id)} aria-label={node.process.pid === 0 ? "Stop queued command" : `Kill process ${node.process.pid}`} onClick={() => { close(); void processes.stop(node) }}>{node.process.pid === 0 ? "Stop command" : "Kill process"}</button></ActionControl>
       </>}
-      {node.kind === "kernel" && node.kernelId && kernels.byId[node.kernelId]?.connectivity.state === "connected" && <MachineRenameRow name={node.label} label="Edit name" rowClass="agent-option-choice" save={name => renameMachine.run(node.kernelId!, name)} />}
+      {kernelConnected && node.kernelId && <MachineRenameRow name={node.label} label="Edit name" rowClass="agent-option-choice" save={name => renameMachine.run(node.kernelId!, name)} />}
       {node.kind === "kernel" && node.removable && <ActionControl action="kernel.remove"><button type="button" role="menuitem" className="agent-option-choice" data-kernel-action="remove" disabled={machineBusy.has(node.id)} aria-label={`Remove ${node.label}`} onClick={() => { close(); onRemoveKernel(node) }}>Remove</button></ActionControl>}
       {node.kind === "owner" && node.target?.owner.kind === "agent" && (node.rows?.length ?? 0) > 0 && <ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" disabled={!enabled || busy.has(node.id)} aria-label={`Kill all processes of ${node.label}`} onClick={() => { close(); setKillAll(node) }}>Kill all</button></ActionControl>}
     </>}</MachineRowMenu>
   }
   // A kernel that needs an update says how to update it on its own row: its machine may read Connected through another kernel.
   const stateCell = (node: MachineNode, count: number, row: Row) => {
-    if (count === 0 && node.kind === "kernel" && node.connectivity?.state === "needs-update") return <KernelStatusLine source={node} kernelId={node.kernelId} updateAdvice={updateAdvice?.(row)}/>
+    if (count === 0 && node.kind === "kernel" && nodeNeedsUpdate(node)) return <KernelStatusLine source={kernelStatusSource(node)} kernelId={node.kernelId} updateAdvice={updateAdvice?.(row)}/>
     const destinations = jobDestinations(node, jobTargets, kernels)
-    return <span className="machines-state">{count > 0 ? <span className="kernel-status-dot waiting" role="img" aria-label="Waiting"/> : node.connectivity ? <KernelStatus connectivity={node.connectivity} kernelId={node.kernelId}/> : null}<span>{node.state}</span>{node.process?.state.kind === "held" && (destinations.length > 0 ? <RunOnJobMenu destinations={destinations} busy={moveJob.busy} run={kernel => runOn(node, kernel)}/> : <RunOnMenu node={node} machines={machines} available={placement.available}/>)}
-    {node.launch && (!placement.available || !!node.launch.placeable_on?.length) && <RunOnMenu node={node} machines={machines} available={placement.available} disabled={!(node.target && kernels.byId[node.target.kernel]?.connectivity.state === "connected") || busy.has(node.id)} onPlace={kernel => void place(node, kernel)}/>}</span>
+    return <span className="machines-state">{count > 0 ? <span className="kernel-status-dot waiting" role="img" aria-label="Waiting"/> : node.status ? <KernelStatus connectivity={node.status} kernelId={node.kernelId}/> : null}<span>{node.state}</span>{node.process?.state.kind === "held" && (destinations.length > 0 ? <RunOnJobMenu destinations={destinations} busy={moveJob.busy} run={kernel => runOn(node, kernel)}/> : <RunOnMenu node={node} machines={machines} available={placement.available}/>)}
+    {node.launch && (!placement.available || !!node.launch.placeable_on?.length) && <RunOnMenu node={node} machines={machines} available={placement.available} disabled={!(node.target && kernelIsConnected(kernels, node.target.kernel)) || busy.has(node.id)} onPlace={kernel => void place(node, kernel)}/>}</span>
   }
   // Such a machine reads Connected and works; only its agents find no screen, and they cannot say why. The note stands with the name:
   // a narrow window hides the state column.

@@ -27,6 +27,37 @@ impl KernelRuntimeState {
     }
 }
 
+impl ManagedFileOperation {
+    /// Record the result before the disk guard drops, so there is no idle gap
+    /// between chunks. An interrupted upload can be resumed, but must not keep
+    /// a managed machine awake indefinitely if its sender disappears.
+    pub fn record_upload(&self, id: uuid::Uuid, complete: bool) {
+        let state = &self.runtime.owned;
+        if !state.managed_activity_transitions.is_enabled() {
+            return;
+        }
+        let mut uploads = state.pending_uploads.lock().expect("pending uploads");
+        if complete {
+            uploads.remove(&id);
+        } else {
+            let timeout = state.config_projection.snapshot().relay_request_timeout_ms;
+            uploads.insert(
+                id,
+                tokio::time::Instant::now() + std::time::Duration::from_millis(timeout),
+            );
+        }
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    pub fn has_pending_upload(&self) -> bool {
+        let mut uploads = self.pending_uploads.lock().expect("pending uploads");
+        let now = tokio::time::Instant::now();
+        uploads.retain(|_, deadline| *deadline > now);
+        !uploads.is_empty()
+    }
+}
+
 impl Drop for ManagedFileOperation {
     fn drop(&mut self) {
         let mutation = self.runtime.owned.begin_managed_activity_mutation();

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! An idle agent whose start failed gets its next wake or message once the cause is gone.
 use super::agent_reply_tests::Fixture;
 use crate::durable_state::agent_lifecycle::{
@@ -386,6 +388,105 @@ async fn an_interrupted_delivery_its_turn_took_is_delivered_without_a_card() {
         f.blocked_delivery_tasks(),
         0,
         "no card asks the owner about the delivery"
+    );
+}
+
+impl Fixture {
+    /// Hands `prompt` to the idle child the way its start does before the account check: the task
+    /// has the prompt, no provider run exists. That was longer ago than the delivery window,
+    /// because the sweep judges tasks by the real clock.
+    fn admit_child_prompt(&self, prompt: &str) {
+        let store = &self.runtime.owned.durable_state_store;
+        let owner = self
+            .runtime
+            .owned
+            .session_store
+            .get_session(&self.room)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner,
+                room: self.room.clone(),
+                agent: self.child.clone(),
+                prompt: prompt.into(),
+                run: None,
+                now: crate::session::unix_epoch_ms() - DELIVERY_TIMEOUT_MS - 1_000,
+            })
+            .unwrap();
+    }
+
+    fn child_task_state(
+        &self,
+        prompt: &str,
+    ) -> crate::durable_state::agent_lifecycle::ExecutionState {
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_task(prompt)
+            .unwrap()
+            .expect("the turn has a task")
+            .state
+    }
+
+    async fn whole_sweep_after_delivery_window(&self) {
+        let now = crate::session::unix_epoch_ms() + DELIVERY_TIMEOUT_MS + 1_000;
+        self.runtime
+            .sweep_agent_lifecycle_at_for_test(now)
+            .await
+            .unwrap();
+    }
+}
+
+/// Row 2058 gives the turn its task before the account check. A check that outlasts the delivery
+/// window, also because the machine slept meanwhile, is work in progress: the event is not called
+/// delivered and the turn is not ended as interrupted.
+#[tokio::test]
+async fn a_start_still_being_prepared_after_the_delivery_window_keeps_its_event_and_its_turn() {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+    let f = Fixture::with_child_provider("dev-stub");
+    let waiting = f.lost_receipt("start-is-prepared", "slow-prompt");
+    let preparing = f
+        .runtime
+        .owned
+        .provider_store
+        .begin_preparing_prompt_start(&f.room, &f.child);
+    f.admit_child_prompt("slow-prompt");
+
+    f.whole_sweep_after_delivery_window().await;
+
+    assert_eq!(
+        (
+            f.state_of(waiting.sequence).as_str(),
+            f.child_task_state("slow-prompt")
+        ),
+        ("uncertain", ExecutionState::Working)
+    );
+    drop(preparing);
+}
+
+/// The same for a prompt no inbox event carries, such as the person's first message to an agent.
+/// Without a preparation the turn has no executor and is still ended.
+#[tokio::test]
+async fn a_prompt_still_being_prepared_after_the_delivery_window_is_not_interrupted() {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+    let f = Fixture::with_child_provider("dev-stub");
+    let preparing = f
+        .runtime
+        .owned
+        .provider_store
+        .begin_preparing_prompt_start(&f.room, &f.child);
+    f.admit_child_prompt("first-message");
+
+    f.whole_sweep_after_delivery_window().await;
+    assert_eq!(f.child_task_state("first-message"), ExecutionState::Working);
+
+    drop(preparing);
+    f.whole_sweep_after_delivery_window().await;
+    assert_eq!(
+        f.child_task_state("first-message"),
+        ExecutionState::Cancelled
     );
 }
 
@@ -960,10 +1061,6 @@ async fn a_message_retired_by_the_deadline_sweep_raises_no_person_card() {
     assert!(f.owner_cards().is_empty());
     f.runtime.tick_agent_deadlines(now).await.unwrap();
     assert_eq!(f.state_of(message.sequence), "failed");
-    assert!(
-        f.owner_cards().is_empty(),
-        "a time limit is not the person's card"
-    );
     let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
     assert_eq!(
         session.active_interactions().len(),
@@ -976,6 +1073,12 @@ async fn a_message_retired_by_the_deadline_sweep_raises_no_person_card() {
             .iter()
             .all(|item| item.is_pane_status()),
         "the recovery is only pane status"
+    );
+    let status_id = session.active_interactions()[0].id().to_owned();
+    assert_eq!(
+        f.owner_cards(),
+        vec![status_id],
+        "Row 2410: ListOwnerInteractions surfaces the open expired deadline pane status shown in GetSessionState"
     );
     f.runtime.tick_agent_deadlines(now + 1).await.unwrap();
     assert_eq!(
@@ -1013,10 +1116,6 @@ async fn a_delivery_attempt_refused_by_the_ended_limit_raises_no_person_card() {
         .await
         .unwrap_err();
     assert!(crate::error::is_agent_deadline_refusal(&error), "{error}");
-    assert!(
-        f.owner_cards().is_empty(),
-        "a time limit is not the person's card"
-    );
     let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
     assert_eq!(
         session.active_interactions().len(),
@@ -1029,6 +1128,12 @@ async fn a_delivery_attempt_refused_by_the_ended_limit_raises_no_person_card() {
             .iter()
             .all(|item| item.is_pane_status()),
         "the recovery is only pane status"
+    );
+    let status_id = session.active_interactions()[0].id().to_owned();
+    assert_eq!(
+        f.owner_cards(),
+        vec![status_id],
+        "Row 2410: ListOwnerInteractions surfaces the open expired deadline pane status shown in GetSessionState"
     );
 }
 

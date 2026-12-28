@@ -251,6 +251,101 @@ fn outside_restart_ends_home_only_and_session_end_removes_only_its_targets() {
 }
 
 #[test]
+fn outside_retention_keeps_unread_questions_through_overflow() {
+    let f = Fixture::new();
+    subscribe(&f, "grant", true, vec![target("x", None)]);
+    let mut first = event("x", "x1");
+    first.refs.interaction_id = Some("decision".into());
+    first.value = OutsideEventValue::Interaction {
+        state: EventInteractionState::Pending,
+        pointer: None,
+        question: Some(Box::new(EventQuestion {
+            title: None,
+            message: "Which folder should I use?".into(),
+            choices: vec![],
+            text_reply: None,
+            expires_at_ms: None,
+            default_on_timeout: None,
+        })),
+        resolution: None,
+        shown_in: None,
+    };
+    publish(&f, "question", first);
+    for n in 0..8 {
+        publish(&f, &n.to_string(), event("x", "x1"));
+    }
+    f.store
+        .outside_mutate(Mutation::Bound {
+            id: "grant".into(),
+            limit: 4,
+        })
+        .unwrap();
+    let batch = list(&f, "grant");
+    assert!(matches!(
+        &batch.events[0].value,
+        OutsideEventValue::Interaction { question: Some(q), .. }
+            if q.message == "Which folder should I use?"
+    ));
+    assert!(matches!(
+        batch.events[1].value,
+        OutsideEventValue::Gap {
+            dropped: 5,
+            from: 2,
+            to: 6,
+            ..
+        }
+    ));
+    assert_eq!(batch.events.len(), 5);
+    assert!(batch.events.windows(2).all(|p| p[0].cursor < p[1].cursor));
+    let mut resolved = event("x", "x1");
+    resolved.refs.interaction_id = Some("decision".into());
+    resolved.value = OutsideEventValue::Interaction {
+        state: EventInteractionState::Resolved,
+        pointer: None,
+        question: None,
+        resolution: Some(EventResolution {
+            via: EventResolutionVia::Terminal,
+            choice_id: Some("selected".into()),
+        }),
+        shown_in: None,
+    };
+    publish(&f, "answer", resolved);
+    for n in 8..16 {
+        publish(&f, &n.to_string(), event("x", "x1"));
+    }
+    f.store
+        .outside_mutate(Mutation::Bound {
+            id: "grant".into(),
+            limit: 4,
+        })
+        .unwrap();
+    let after = list(&f, "grant");
+    assert_eq!(after.events[0], batch.events[0]);
+    assert!(matches!(&after.events[1].value,
+        OutsideEventValue::Interaction { resolution: Some(r), .. }
+            if r.choice_id.as_deref() == Some("selected")));
+    f.store
+        .outside_mutate(Mutation::Ack {
+            id: "grant".into(),
+            cursor: after.next_cursor,
+        })
+        .unwrap();
+    assert!(list(&f, "grant").events.is_empty());
+    let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+    let mut statement = db.prepare(
+        "SELECT payload FROM agent_outside_interaction_history WHERE subscription_id='grant' ORDER BY sequence"
+    ).unwrap();
+    let history = statement
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[0].contains("Which folder should I use?"));
+    assert!(history[1].contains("selected"));
+}
+
+#[test]
 fn outside_retention_returns_an_expired_cursor_and_an_ordered_gap() {
     let f = Fixture::new();
     subscribe(&f, "grant", true, vec![target("x", None)]);
@@ -1138,7 +1233,7 @@ fn inbox_rows(f: &Fixture, id: &str) -> i64 {
 }
 
 #[test]
-fn ended_parts_are_pruned_after_a_day_and_live_or_cleaning_parts_stay() {
+fn ended_parts_keep_unread_inbox_words_after_a_day() {
     let f = Fixture::new();
     f.store
         .outside_mutate(Mutation::Identity {
@@ -1156,7 +1251,9 @@ fn ended_parts_are_pruned_after_a_day_and_live_or_cleaning_parts_stay() {
             vec![target("x", None), remote.clone()],
         );
     }
-    publish(&f, "one", event("x", "agent-1"));
+    let mut original = event("x", "agent-1");
+    original.summary = "Keep the first question".into();
+    publish(&f, "one", original);
     for id in ["unacked", "acked", "recent", "cleaning"] {
         end_part(&f, id);
     }
@@ -1182,13 +1279,12 @@ fn ended_parts_are_pruned_after_a_day_and_live_or_cleaning_parts_stay() {
     // Ending another part is the moment a bound is enforced.
     subscribe(&f, "last", false, vec![target("x", None)]);
     end_part(&f, "last");
-    for id in ["unacked", "acked"] {
-        assert!(
-            f.store.outside_part(id).unwrap().is_none(),
-            "{id} part was not pruned"
-        );
-        assert_eq!(inbox_rows(&f, id), 0, "{id} rows were not pruned");
-    }
+    assert_eq!(
+        list(&f, "unacked").events[0].summary,
+        "Keep the first question"
+    );
+    assert!(f.store.outside_part("acked").unwrap().is_none());
+    assert_eq!(inbox_rows(&f, "acked"), 0);
     for id in ["recent", "live", "cleaning", "last"] {
         assert!(
             f.store.outside_part(id).unwrap().is_some(),
@@ -1248,4 +1344,232 @@ fn gone_kernel_retires_only_its_targets_and_cleanup_once_across_restart() {
     assert_eq!(ended.ended.as_deref(), Some("grant_ended"));
     assert_eq!(ended.cleanup_targets, vec![other]);
     assert_eq!(list(&f, "ended").events.len(), 1);
+}
+
+fn room_questions() -> Fixture {
+    let f = Fixture::new();
+    f.store
+        .outside_mutate(Mutation::Identity {
+            kernel: "kernel-a".into(),
+            machine: "machine-a".into(),
+        })
+        .unwrap();
+    let mut remote = target("x", None);
+    remote.kernel = "kernel-b".into();
+    subscribe(
+        &f,
+        "grant",
+        true,
+        vec![target("x", None), target("y", None), remote],
+    );
+    subscribe(&f, "other", true, vec![target("y", None)]);
+    for (kernel, room, message) in [
+        ("kernel-a", "x", "remove me"),
+        ("kernel-a", "y", "keep local"),
+        ("kernel-b", "x", "keep remote"),
+    ] {
+        let mut question = event(room, "agent");
+        question.kernel = kernel.into();
+        question.refs.interaction_id = Some(message.into());
+        question.value = OutsideEventValue::Interaction {
+            state: EventInteractionState::Pending,
+            pointer: None,
+            question: Some(Box::new(EventQuestion {
+                title: None,
+                message: message.into(),
+                choices: vec![],
+                text_reply: None,
+                expires_at_ms: None,
+                default_on_timeout: None,
+            })),
+            resolution: None,
+            shown_in: None,
+        };
+        publish(&f, message, question);
+    }
+    assert_eq!(list(&f, "grant").events.len(), 3);
+    f
+}
+
+// The previous release reads only agent_inbox. Its decoder and wire limit are unchanged.
+fn v012_inbox(db: &Connection) -> Vec<OutsideEvent> {
+    let mut query = db.prepare("SELECT sequence,payload FROM agent_inbox WHERE room_id='' AND agent_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3").unwrap();
+    let rows = query
+        .query_map(params!["grant", 0, 1000], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap();
+    rows.map(|row| {
+        let (cursor, payload) = row.unwrap();
+        let mut event = outside::read_event(&payload).unwrap();
+        event.cursor = cursor.try_into().unwrap();
+        assert!(serde_json::to_vec(&event).unwrap().len() < 2 * 1024 * 1024);
+        event
+    })
+    .collect()
+}
+
+#[test]
+fn v012_inbox_reads_an_unacknowledged_question_and_the_following_event() {
+    let f = room_questions();
+    publish(&f, "next", event("x", "agent"));
+    let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+    let current = list(&f, "grant").events;
+    assert_eq!(current.len(), 4);
+    assert_eq!(v012_inbox(&db), current);
+    // Mix a short reference from a trial kernel with new inline rows.
+    assert_eq!(
+        db.execute(
+            "UPDATE agent_inbox SET payload=?1 WHERE sequence=?2",
+            params![r#"{"type":"interaction"}"#, current[0].cursor as i64]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(list(&f, "grant").events, current);
+}
+
+#[test]
+fn v012_inbox_can_advance_past_an_oversized_resolution() {
+    let f = Fixture::new();
+    subscribe(&f, "grant", true, vec![target("x", None)]);
+    let mut answer = event("x", "agent");
+    answer.refs.interaction_id = Some("decision".into());
+    let large = "é".repeat(1024 * 1024);
+    answer.value = OutsideEventValue::Interaction {
+        state: EventInteractionState::Resolved,
+        pointer: None,
+        question: None,
+        resolution: Some(EventResolution {
+            via: EventResolutionVia::Terminal,
+            choice_id: Some(large.clone()),
+        }),
+        shown_in: None,
+    };
+    publish(&f, "answer", answer);
+    publish(&f, "next", event("x", "agent"));
+    let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+    let old = v012_inbox(&db);
+    assert_eq!(old.len(), 2);
+    assert_eq!(old[0].refs.interaction_id.as_deref(), Some("decision"));
+    assert!(old[0].summary.contains("too large"));
+    assert_eq!(old[1].summary, "idle");
+    assert_eq!(list(&f, "grant").events, old);
+    let archived: String = db
+        .query_row(
+            "SELECT payload FROM agent_outside_interaction_history WHERE subscription_id='grant'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(archived.contains(&large));
+    db.execute(
+        "UPDATE agent_inbox SET payload=?1 WHERE sequence=?2",
+        params![r#"{"type":"interaction"}"#, old[0].cursor as i64],
+    )
+    .unwrap();
+    assert_eq!(list(&f, "grant").events, old);
+}
+
+fn delete_room_x(f: &Fixture) {
+    f.store
+        .append_event(
+            "session.deleted",
+            Some("x".into()),
+            serde_json::json!({"session":{"id":"x","host_daemon_id":"kernel-a"}}),
+        )
+        .unwrap();
+}
+
+#[test]
+fn row2615_room_deletion_forgets_only_its_own_outside_questions() {
+    let f = room_questions();
+    let before = list(&f, "grant");
+    let other = list(&f, "other");
+    delete_room_x(&f);
+    assert_eq!(list(&f, "grant").events, before.events[1..]);
+    assert_eq!(list(&f, "other").events, other.events);
+}
+
+#[test]
+fn row2615_room_deletion_purges_questions_before_and_after_ack() {
+    for ack in [false, true] {
+        let f = room_questions();
+        let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+        let counts = || {
+            db.query_row(
+                "SELECT (SELECT count(*) FROM agent_inbox WHERE room_id='' AND agent_id='grant'),
+                    count(*), count(*) FILTER(WHERE payload LIKE '%remove me%'),
+                    count(*) FILTER(WHERE payload LIKE '%keep remote%'),
+                    count(*) FILTER(WHERE payload LIKE '%keep local%')
+             FROM agent_outside_interaction_history",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        if ack {
+            f.store
+                .outside_mutate(Mutation::Ack {
+                    id: "grant".into(),
+                    cursor: list(&f, "grant").next_cursor,
+                })
+                .unwrap();
+        }
+        assert_eq!(counts(), (if ack { 0 } else { 3 }, 4, 1, 1, 2));
+        delete_room_x(&f);
+        assert_eq!(counts(), (if ack { 0 } else { 2 }, 3, 0, 1, 2));
+    }
+}
+
+// No person deleted a Room that the kernel retired, so what was told of it outside stays. A database that has
+// the earlier triggers, which did not ask, learns it when it is opened.
+#[test]
+fn a_retired_room_keeps_its_outside_words_also_in_a_database_with_the_earlier_triggers() {
+    for earlier_triggers in [false, true] {
+        let f = room_questions();
+        if earlier_triggers {
+            let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+            db.execute_batch(
+                "DROP TRIGGER IF EXISTS outside_inbox_session_deleted;
+                 CREATE TRIGGER outside_inbox_session_deleted
+                 AFTER INSERT ON durable_state_events WHEN NEW.kind = 'session.deleted'
+                 BEGIN
+                    DELETE FROM agent_inbox
+                    WHERE room_id = ''
+                      AND source_id = (SELECT kernel FROM agent_outside_identity WHERE singleton = 1)
+                      AND json_extract(payload, '$.session_id') = NEW.subject_id;
+                 END;
+                 DROP TRIGGER IF EXISTS outside_interactions_session_deleted;
+                 CREATE TRIGGER outside_interactions_session_deleted
+                 AFTER INSERT ON durable_state_events WHEN NEW.kind = 'session.deleted'
+                 BEGIN
+                    DELETE FROM agent_outside_interaction_history
+                    WHERE json_extract(payload, '$.kernel') = (SELECT kernel FROM agent_outside_identity WHERE singleton = 1)
+                      AND json_extract(payload, '$.session_id') = NEW.subject_id;
+                 END;",
+            )
+            .unwrap();
+            outside::initialize(&db).unwrap();
+        }
+        let before = list(&f, "grant");
+        f.store
+            .append_event(
+                "session.deleted",
+                Some("x".into()),
+                serde_json::json!({"session":{"id":"x","host_daemon_id":"kernel-a"},"words_kept":true}),
+            )
+            .unwrap();
+        assert_eq!(list(&f, "grant").events, before.events);
+        delete_room_x(&f);
+        assert_eq!(list(&f, "grant").events, before.events[1..]);
+    }
 }

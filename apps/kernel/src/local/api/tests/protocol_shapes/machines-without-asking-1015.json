@@ -1,0 +1,25 @@
+{
+  "local": 1117,
+  "requests": [
+    {
+      "SetUserConfigValue": {
+        "path": "agents.offload_daily_cap_micros",
+        "value": "5000000"
+      }
+    },
+    {
+      "UnsetUserConfigValue": {
+        "path": "agents.offload_daily_cap_micros"
+      }
+    }
+  ],
+  "agents_configs": [
+    {
+      "offload_without_asking": true,
+      "offload_daily_cap_micros": 5000000
+    },
+    {
+      "offload_without_asking": true
+    }
+  ]
+}

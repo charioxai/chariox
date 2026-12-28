@@ -4,7 +4,8 @@ import "./test-dom.js"
 import { captureUiErrors } from "./test-ui-errors.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { act } from "react"
+import { act, createElement, useState } from "react"
+import { createRoot } from "react-dom/client"
 import { DictationRecorderError, type DictationRecorder, type KernelId } from "@chariox/terminal-domain"
 import { mount } from "./shell-test-support.js"
 
@@ -18,8 +19,8 @@ const pressed = (shell: Shell) => shell.doc.querySelector(mic)?.getAttribute("ar
 test("row 1430: phone dictation surfaces a clear notice when stopped while status is still pending or transport fails", async t => {
   const logged = captureUiErrors(t)
   const recorder: DictationRecorder = {
-    async begin() { return { stop: async () => speech, abort() {} } },
-    async beginLive() { return { stop: async () => {}, abort() {} } },
+    async begin(_onPcm, _onLevel, events) { events?.onAudioPiece?.(); return { stop: async () => speech, abort() {} } },
+    async beginLive(_onPcm, _onLevel, events) { events?.onAudioPiece?.(); return { stop: async () => {}, abort() {} } },
   }
   const shell = await mount(t, { compact: true, dictation: recorder })
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
@@ -72,12 +73,14 @@ for (const compact of [false, true]) {
     let onPcm: ((pcm: Uint8Array) => void) | null = null
     const recorder: DictationRecorder = {
       // A phone records in one piece, a desktop streams; both hear the sound through this callback.
-      async begin(cb) {
+      async begin(cb, _onLevel, events) {
         onPcm = cb ?? null
+        events?.onAudioPiece?.()
         return { stop: async () => speech, abort() {} }
       },
-      async beginLive(cb) {
+      async beginLive(cb, _onLevel, events) {
         onPcm = cb
+        events?.onAudioPiece?.()
         return { stop: async () => {}, abort() {} }
       },
     }
@@ -131,14 +134,17 @@ for (const compact of [false, true]) {
 test("row 2449: slow microphone hides listening until capture is keeping sound and aborts cleanly if cancelled during start", async t => {
   let beginCalls = 0
   let resolveMic!: (rec: { stop: () => Promise<Uint8Array>; abort: () => void }) => void
+  let emitPiece: (() => void) | null = null
   let aborted = 0
   const recorder: DictationRecorder = {
-    begin() {
+    begin(_onPcm, _onLevel, events) {
       beginCalls += 1
+      emitPiece = () => events?.onAudioPiece?.()
       return new Promise(resolve => { resolveMic = resolve })
     },
-    beginLive() {
+    beginLive(_onPcm, _onLevel, events) {
       beginCalls += 1
+      emitPiece = () => events?.onAudioPiece?.()
       return new Promise(resolve => {
         resolveMic = rec => resolve({ stop: async () => { await rec.stop() }, abort: rec.abort })
       })
@@ -161,9 +167,10 @@ test("row 2449: slow microphone hides listening until capture is keeping sound a
     "listening waveform must not appear before microphone capture is ready",
   )
 
-  // Once the slow microphone opens and starts keeping sound, listening appears.
+  // Once the slow microphone opens and starts delivering audio pieces, listening appears.
   await act(async () => {
     resolveMic({ stop: async () => speech, abort() { aborted += 1 } })
+    emitPiece?.()
     await new Promise(resolve => setTimeout(resolve, 30))
   })
   assert.equal(pressed(shell), "true", "listening appears as soon as sound is really being kept")
@@ -195,17 +202,19 @@ test("row 2449: slow kernel status and mute check keep early sound from the tap 
   let beginCalls = 0
   let onPcmCb: ((pcm: Uint8Array) => void) | null = null
   const recorder: DictationRecorder = {
-    async begin(onPcm) {
+    async begin(onPcm, _onLevel, events) {
       beginCalls += 1
       onPcmCb = onPcm ?? null
+      events?.onAudioPiece?.()
       return {
         stop: async () => tailChunk,
         abort() { onPcmCb = null },
       }
     },
-    async beginLive(onPcm) {
+    async beginLive(onPcm, _onLevel, events) {
       beginCalls += 1
       onPcmCb = onPcm
+      events?.onAudioPiece?.()
       return {
         stop: async () => {},
         abort() { onPcmCb = null },
@@ -276,12 +285,14 @@ for (const compact of [true, false]) {
     const chunk3 = new Uint8Array(16_000).fill(5)
     let onPcmCb: ((pcm: Uint8Array) => void) | null = null
     const recorder: DictationRecorder = {
-      async begin(onPcm) {
+      async begin(onPcm, _onLevel, events) {
         onPcmCb = onPcm ?? null
+        events?.onAudioPiece?.()
         return { stop: async () => chunk3, abort() { onPcmCb = null } }
       },
-      async beginLive(onPcm) {
+      async beginLive(onPcm, _onLevel, events) {
         onPcmCb = onPcm
+        events?.onAudioPiece?.()
         return { stop: async () => {}, abort() { onPcmCb = null } }
       },
     }
@@ -332,12 +343,14 @@ test("row 2449: missing service, status error, or muted input during start abort
   let aborted = 0
   let onPcmCb: ((pcm: Uint8Array) => void) | null = null
   const recorder: DictationRecorder = {
-    async begin(onPcm) {
+    async begin(onPcm, _onLevel, events) {
       onPcmCb = onPcm ?? null
+      events?.onAudioPiece?.()
       return { stop: async () => early, abort() { aborted += 1; onPcmCb = null } }
     },
-    async beginLive(onPcm) {
+    async beginLive(onPcm, _onLevel, events) {
       onPcmCb = onPcm
+      events?.onAudioPiece?.()
       return { stop: async () => {}, abort() { aborted += 1; onPcmCb = null } }
     },
   }
@@ -407,8 +420,9 @@ for (const compact of [true, false]) {
     let failStop = false
     let onPcmCb: ((pcm: Uint8Array) => void) | null = null
     const recorder: DictationRecorder = {
-      async begin(onPcm) {
+      async begin(onPcm, _onLevel, events) {
         onPcmCb = onPcm ?? null
+        events?.onAudioPiece?.()
         return {
           stop() {
             stopCalls += 1
@@ -419,8 +433,9 @@ for (const compact of [true, false]) {
           abort() { abortCalls += 1; onPcmCb = null },
         }
       },
-      async beginLive(onPcm) {
+      async beginLive(onPcm, _onLevel, events) {
         onPcmCb = onPcm
+        events?.onAudioPiece?.()
         return {
           stop() {
             stopCalls += 1
@@ -505,10 +520,12 @@ for (const compact of [true, false]) {
 
 test("row 2437: dictating into the closed phone prompt bar keeps it expanded to show the whole sentence and collapses after Send", async t => {
   const recorder: DictationRecorder = {
-    async begin() {
+    async begin(_onPcm, _onLevel, events) {
+      events?.onAudioPiece?.()
       return { stop: async () => speech, abort() {} }
     },
-    async beginLive() {
+    async beginLive(_onPcm, _onLevel, events) {
+      events?.onAudioPiece?.()
       return { stop: async () => {}, abort() {} }
     },
   }
@@ -556,16 +573,18 @@ test("dictation follows the service status() really returns on the first tap aft
   let batchBegins = 0
   let liveOnPcm: ((pcm: Uint8Array) => void) | null = null
   const recorder: DictationRecorder = {
-    async begin(onPcm) {
+    async begin(onPcm, _onLevel, events) {
       batchBegins += 1
+      events?.onAudioPiece?.()
       return {
         stop: async () => batchTail,
         abort() { if (onPcm) undefined },
       }
     },
-    async beginLive(onPcm) {
+    async beginLive(onPcm, _onLevel, events) {
       liveBegins += 1
       liveOnPcm = onPcm
+      events?.onAudioPiece?.()
       return {
         stop: async () => {
           liveStops += 1
@@ -689,13 +708,15 @@ test("Stop while dictation.status() is in flight turns mic off immediately; ends
   let batchBegins = 0
   let liveOnPcm: ((pcm: Uint8Array) => void) | null = null
   const recorder: DictationRecorder = {
-    async begin() {
+    async begin(_onPcm, _onLevel, events) {
       batchBegins += 1
+      events?.onAudioPiece?.()
       return { stop: async () => new Uint8Array(0), abort() {} }
     },
-    async beginLive(onPcm) {
+    async beginLive(onPcm, _onLevel, events) {
       liveBegins += 1
       liveOnPcm = onPcm
+      events?.onAudioPiece?.()
       return {
         stop: async () => {
           liveStops += 1
@@ -775,9 +796,10 @@ test("phone batch quick Stop during or after status() handles undecodable short-
   let batchBegins = 0
   let liveBegins = 0
   const recorder: DictationRecorder = {
-    async begin(onPcm) {
+    async begin(onPcm, _onLevel, events) {
       batchBegins += 1
       batchOnPcm = onPcm ?? null
+      events?.onAudioPiece?.()
       return {
         stop: async () => {
           batchOnPcm = null
@@ -786,8 +808,9 @@ test("phone batch quick Stop during or after status() handles undecodable short-
         abort() { batchOnPcm = null },
       }
     },
-    async beginLive() {
+    async beginLive(_onPcm, _onLevel, events) {
       liveBegins += 1
+      events?.onAudioPiece?.()
       return { stop: async () => {}, abort() {} }
     },
   }
@@ -854,4 +877,507 @@ test("phone batch quick Stop during or after status() handles undecodable short-
   })
   assert.match(toast(shell), /microphone/i, "genuine DictationRecorderError from batch stop must not be swallowed")
   assert.ok(logged.text().length >= 0)
+})
+
+test("tracker #1465: prompt dictation writes text into the field and never turns an OFF speaker button on", async t => {
+  const recorder: DictationRecorder = {
+    async begin(_onPcm, _onLevel, events) { events?.onAudioPiece?.(); return { stop: async () => speech, abort() {} } },
+    async beginLive(_onPcm, _onLevel, events) { events?.onAudioPiece?.(); return { stop: async () => {}, abort() {} } },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  shell.kernel.voice.configured = true
+  shell.kernel.dictation.text = "Check the schedule"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+  const muteBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")!
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "speaker starts OFF")
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+
+  const input = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.ok(input.value.trim().length > 0, "dictated words landed in the prompt field")
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "dictating into the prompt field keeps speaker OFF")
+
+  await shell.click(".send-button")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "sending a dictated prompt keeps speaker OFF")
+  assert.equal(
+    shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length,
+    0,
+    "sending a dictated prompt while speaker is OFF starts no read-aloud stream",
+  )
+})
+
+test("row 2440: dictation waveform isolates its own layer without per-bar transitions and updates DOM without re-rendering PromptBar", async t => {
+  const { dictationWaveformStyles } = await import("./dictation-waveform.js")
+  assert.match(dictationWaveformStyles, /\.dictation-waveform\s*\{[^}]*contain:\s*layout style paint/, "waveform container isolates layout/style/paint")
+  assert.doesNotMatch(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*will-change:\s*transform/, "individual waveform bars must not create 36 separate GPU layers")
+  assert.doesNotMatch(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*transition:/, "waveform bars must not run continuous CSS transform/background transitions")
+
+  let emitLevel: ((level: number) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin(_onPcm, onLevel, events) {
+      events?.onAudioPiece?.()
+      emitLevel = onLevel ?? null
+      return { stop: async () => speech, abort() {} }
+    },
+    async beginLive(_onPcm, onLevel, events) {
+      events?.onAudioPiece?.()
+      emitLevel = onLevel ?? null
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.ok(emitLevel, "dictation started with live level callback")
+
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const waveform = shell.doc.querySelector<HTMLElement>("[data-dictation-waveform='listening']")!
+  let nonWaveformMutations = 0
+  const MutationObserverCtor = shell.doc.defaultView!.MutationObserver
+  const observer = new MutationObserverCtor((records: MutationRecord[]) => {
+    for (const record of records) {
+      const target = record.target as HTMLElement
+      if (!target.closest?.(".dictation-waveform")) nonWaveformMutations += 1
+    }
+  })
+  observer.observe(bar, { subtree: true, attributes: true, childList: true })
+  t.after(() => observer.disconnect())
+
+  const sendLevel = emitLevel as unknown as (level: number) => void
+  // Silent ticks must leave the flat waveform untouched.
+  for (let i = 0; i < 5; i += 1) sendLevel(0)
+  assert.equal(waveform.dataset.dictationSilent, "true")
+
+  // First audible tick updates immediately; rapid burst within the 100 ms frame window coalesces.
+  sendLevel(0.75)
+  assert.equal(waveform.dataset.dictationSilent, "false")
+  const bars = waveform.querySelectorAll<HTMLElement>(".dictation-waveform-bar")
+  assert.equal(bars[bars.length - 1]!.dataset.active, "true")
+  const firstTransform = bars[bars.length - 1]!.style.transform
+  sendLevel(0.25)
+  assert.equal(bars[bars.length - 1]!.style.transform, firstTransform, "burst inside frame interval is coalesced")
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.notEqual(bars[bars.length - 1]!.style.transform, firstTransform, "coalesced level paints once frame interval elapses")
+  assert.equal(nonWaveformMutations, 0, "live level ticks must not mutate PromptBar DOM outside .dictation-waveform")
+})
+
+test("row 2440: waveform bars flatten immediately on transcribing and after parent re-renders while a silent tick is throttled", async t => {
+  let emitLevel: ((level: number) => void) | null = null
+  let releaseStop: (() => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin(_onPcm, onLevel, events) {
+      events?.onAudioPiece?.()
+      emitLevel = onLevel ?? null
+      return {
+        stop: () => new Promise<Uint8Array>(resolve => { releaseStop = () => resolve(speech) }),
+        abort() {},
+      }
+    },
+    async beginLive(_onPcm, onLevel, events) {
+      events?.onAudioPiece?.()
+      emitLevel = onLevel ?? null
+      return {
+        stop: () => new Promise<void>(resolve => { releaseStop = () => resolve() }),
+        abort() {},
+      }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.ok(emitLevel, "dictation started with live level callback")
+  const sendLevel = emitLevel as unknown as (level: number) => void
+
+  const waveform = shell.doc.querySelector<HTMLElement>("[data-dictation-waveform='listening']")!
+  const bars = () => Array.from(waveform.querySelectorAll<HTMLElement>(".dictation-waveform-bar"))
+
+  // Case 1: direct parent re-render (e.g. partialText update) during "listening" while a silent
+  // tick is queued in the 100 ms throttle window must not freeze active bars or drop the pending paint.
+  const { DictationWaveform } = await import("./dictation-waveform.js")
+  const listeners = new Set<(next: readonly number[]) => void>()
+  let snapshot: readonly number[] = Array.from({ length: 8 }, () => 0)
+  const feed = {
+    snapshot: () => snapshot,
+    subscribe: (listener: (next: readonly number[]) => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+  const publish = (next: readonly number[]) => {
+    snapshot = next
+    for (const listener of listeners) listener(next)
+  }
+  let triggerParentRender!: (label: string) => void
+  const Host = () => {
+    const [partial, setPartial] = useState("")
+    triggerParentRender = setPartial
+    return createElement(
+      "div",
+      { "data-partial": partial },
+      createElement(DictationWaveform, { phase: "listening", levels: snapshot, levelFeed: feed }),
+    )
+  }
+  const hostEl = shell.doc.createElement("div")
+  shell.doc.body.appendChild(hostEl)
+  const root = createRoot(hostEl)
+  t.after(async () => { await act(async () => { root.unmount() }); hostEl.remove() })
+  await act(async () => { root.render(createElement(Host)) })
+  const directWaveform = hostEl.querySelector<HTMLElement>("[data-dictation-waveform='listening']")!
+  const directBars = () => Array.from(directWaveform.querySelectorAll<HTMLElement>(".dictation-waveform-bar"))
+  publish([0, 0, 0, 0, 0, 0, 0, 0.85])
+  assert.equal(directBars()[7]!.dataset.active, "true")
+  publish([0, 0, 0, 0, 0, 0, 0, 0])
+  await act(async () => { triggerParentRender("hello") })
+  await new Promise(resolve => setTimeout(resolve, 130))
+  assert.equal(directWaveform.dataset.dictationSilent, "true", "throttled silent update must paint after parent re-render")
+  for (const bar of directBars()) {
+    assert.equal(bar.dataset.active, "false", "no bar may stay frozen active after parent re-render + throttled silence")
+    assert.equal(bar.style.transform, "scaleY(0.1)", "every bar must flatten to scaleY(0.1) after throttled silence")
+  }
+
+  // Case 2: real PromptBar loud level followed immediately (< 100 ms) by Stop -> "transcribing" must flatten every bar at once.
+  sendLevel(0.85)
+  assert.equal(bars()[bars().length - 1]!.dataset.active, "true")
+  await shell.click(mic)
+  const transcribingWaveform = shell.doc.querySelector<HTMLElement>("[data-dictation-waveform='transcribing']")
+  assert.ok(transcribingWaveform, "stopping dictation enters transcribing phase")
+  assert.equal(transcribingWaveform.dataset.dictationSilent, "true", "transcribing waveform is silent")
+  for (const bar of Array.from(transcribingWaveform.querySelectorAll<HTMLElement>(".dictation-waveform-bar"))) {
+    assert.equal(bar.dataset.active, "false", "transcribing bar must not stay frozen data-active='true'")
+    assert.equal(bar.style.transform, "scaleY(0.1)", "transcribing bar must flatten to scaleY(0.1)")
+  }
+
+  if (releaseStop) {
+    await act(async () => {
+      releaseStop!()
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+  }
+})
+
+test("row 2441: listening waits for real audio pieces, retries once, recovers mid-sentence loss, and handles two presses in a row", async t => {
+  const logged = captureUiErrors(t)
+  let mode: "noPiece" | "endedAtOnce" | "stopsAfterAudio" | "comesBackOnSecond" | "good" = "noPiece"
+  let attempts = 0
+  let aborts = 0
+  let activeEvents: { onAudioPiece?: () => void; onStreamEnded?: () => void } | undefined
+  let activePcm: ((pcm: Uint8Array) => void) | undefined
+  const recorder: DictationRecorder = {
+    async begin(onPcm, _onLevel, events) {
+      attempts += 1
+      activeEvents = events
+      activePcm = onPcm
+      if (mode === "endedAtOnce") {
+        queueMicrotask(() => events?.onStreamEnded?.())
+      } else if (mode === "comesBackOnSecond" && attempts === 2) {
+        queueMicrotask(() => {
+          events?.onAudioPiece?.()
+          onPcm?.(new Uint8Array(16_000).fill(3))
+        })
+      } else if (mode === "stopsAfterAudio" || mode === "good") {
+        queueMicrotask(() => {
+          events?.onAudioPiece?.()
+          onPcm?.(new Uint8Array(16_000).fill(4))
+        })
+      }
+      return {
+        stop: async () => new Uint8Array(16_000).fill(5),
+        abort() { aborts += 1 },
+      }
+    },
+    async beginLive(onPcm, _onLevel, events) {
+      attempts += 1
+      activeEvents = events
+      activePcm = onPcm
+      return { stop: async () => {}, abort() { aborts += 1 } }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  shell.kernel.dictation.text = "Recovered sentence"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  // Case 1: No piece at all -> never shows listening, retries once, reports plain-English no-audio message.
+  mode = "noPiece"; attempts = 0; aborts = 0
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
+  assert.equal(pressed(shell), "false", "Case 1: must NOT show listening before any audio piece arrives")
+  assert.equal(shell.doc.querySelector("[data-dictation-waveform='listening']"), null)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 3150)) })
+  assert.equal(attempts, 2, "Case 1: must retry automatically once before giving up")
+  assert.equal(pressed(shell), "false")
+  assert.match(toast(shell), /no audio reached the microphone/i, "Case 1: plain-English notice in bar")
+
+  // Case 2: Stream ended at once -> retries once, never shows listening, reports plain-English notice.
+  mode = "endedAtOnce"; attempts = 0
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)) })
+  assert.equal(attempts, 2, "Case 2: immediate stream end triggers one retry")
+  assert.equal(pressed(shell), "false")
+  assert.match(toast(shell), /no audio reached the microphone/i)
+
+  // Case 5 (paired right after failure): second press right after failure clears notice and works!
+  mode = "good"; attempts = 0
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(toast(shell), "", "Case 5: new press clears previous error notice")
+  assert.equal(pressed(shell), "true", "Case 5: second press shows listening once audio piece arrives")
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.match(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value, /Recovered sentence/)
+
+  // Case 4: Comes back on the second attempt (first attempt delivers nothing for 1 s, second succeeds).
+  mode = "comesBackOnSecond"; attempts = 0
+  shell.kernel.dictation.text = "Came back on try two"
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
+  assert.equal(pressed(shell), "false", "Case 4: not listening during silent first attempt")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1600)) })
+  assert.equal(attempts, 2, "Case 4: retried automatically")
+  assert.equal(pressed(shell), "true", "Case 4: shows listening once attempt 2 delivers audio")
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.match(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value, /Came back on try two/)
+
+  // Case 3: Stops mid-sentence (stream ends after audio already arrived) -> transcribes everything heard!
+  mode = "stopsAfterAudio"; attempts = 0
+  shell.kernel.dictation.text = "Kept before stream drop"
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(pressed(shell), "true")
+  await act(async () => {
+    activePcm?.(new Uint8Array(16_000).fill(6))
+    activeEvents?.onStreamEnded?.()
+    await new Promise(resolve => setTimeout(resolve, 80))
+  })
+  assert.equal(pressed(shell), "false")
+  assert.match(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value, /Kept before stream drop/)
+  assert.ok(logged.text().length >= 0)
+})
+
+test("row 2441: permission prompt pauses 1 s timeout, room silence stays listening, and ten X-cancels in a row then a good press succeed", async t => {
+  const logged = captureUiErrors(t)
+  let resolvePermission!: () => void
+  let holdPermission = true
+  let silenceTimer: ReturnType<typeof setInterval> | null = null
+  const recorder: DictationRecorder = {
+    async begin(onPcm, _onLevel, events) {
+      if (holdPermission) {
+        holdPermission = false
+        events?.onPermissionPrompt?.(true)
+        await new Promise<void>(resolve => { resolvePermission = resolve })
+        events?.onPermissionPrompt?.(false)
+      }
+      events?.onAudioPiece?.()
+      onPcm?.(new Uint8Array(16_000).fill(0))
+      silenceTimer = setInterval(() => { events?.onAudioPiece?.() }, 100)
+      return {
+        stop: async () => { if (silenceTimer) { clearInterval(silenceTimer); silenceTimer = null } return speech },
+        abort() { if (silenceTimer) { clearInterval(silenceTimer); silenceTimer = null } },
+      }
+    },
+    async beginLive(_onPcm, _onLevel, events) {
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  shell.kernel.dictation.text = "After ten cancels"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  const heldUploads = new Set<string>()
+  const origSend = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+    const cmd = ("Dictation" in request ? (request.Dictation as { command?: { op?: string; upload_id?: string } }).command : undefined)
+    if (cmd?.op === "append_audio" && cmd.upload_id) {
+      if (!heldUploads.has(cmd.upload_id) && heldUploads.size >= 4) {
+        throw Object.assign(new Error("Too many recordings are in progress. Try again in a moment. (code=dictation_busy)"), { code: "dictation_busy" })
+      }
+      heldUploads.add(cmd.upload_id)
+    } else if (cmd?.op === "discard_audio" && cmd.upload_id) {
+      heldUploads.delete(cmd.upload_id)
+    } else if (cmd?.op === "transcribe" && cmd.upload_id) {
+      heldUploads.delete(cmd.upload_id)
+    }
+    return origSend(request as never) as Promise<T>
+  }) as typeof shell.kernel.send
+
+  // Permission prompt open for 1.75 s (> 1.5 s first-piece timeout) must NOT time out!
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1750)) })
+  assert.equal(toast(shell), "", "no timeout while browser permission prompt is open")
+  assert.equal(pressed(shell), "false", "not listening before permission granted and audio arrives")
+
+  await act(async () => {
+    resolvePermission()
+    await new Promise(resolve => setTimeout(resolve, 40))
+  })
+  assert.equal(pressed(shell), "true", "listening starts once permission is granted and piece arrives")
+
+  // Room silence for 1.2 s stays listening cleanly.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
+  assert.equal(pressed(shell), "true", "room silence must stay listening")
+  await shell.click("[data-action='cancel-dictation']")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+
+  // Ten X-cancels in a row (each having uploaded audio), followed by a good recording.
+  for (let i = 0; i < 10; i += 1) {
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    assert.equal(pressed(shell), "true", `cancel cycle ${i + 1} entered listening`)
+    await shell.click("[data-action='cancel-dictation']")
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  }
+  assert.equal(heldUploads.size, 0, "all ten cancelled uploads must be discarded immediately")
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(pressed(shell), "true")
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.match(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value, /After ten cancels/)
+  assert.equal(heldUploads.size, 0)
+
+  // pagehide while listening discards the upload and resets phase to idle (no stuck listening after bfcache restore).
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 35)) })
+  assert.equal(pressed(shell), "true", "listening before pagehide")
+  await act(async () => {
+    shell.doc.defaultView?.dispatchEvent(new shell.doc.defaultView.Event("pagehide"))
+    await new Promise(resolve => setTimeout(resolve, 35))
+  })
+  assert.equal(pressed(shell), "false", "pagehide resets dictation phase to idle")
+  assert.equal(heldUploads.size, 0, "pagehide discards the in-flight upload")
+  assert.ok(logged.text().length >= 0)
+})
+
+test("row 1397: dictation inserts at the Mic click even if the cursor moves before the first audio", async t => {
+  let push!: (pcm: Uint8Array) => void
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm) {
+      push = onPcm
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  shell.kernel.dictation.partialTexts = ["urgent"]
+  shell.kernel.dictation.text = "urgent"
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = "Check status"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    field.setSelectionRange(5, 5)
+  })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(pressed(shell), "false")
+  field.setSelectionRange(field.value.length, field.value.length)
+  await act(async () => { push(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Check urgent status")
+  assert.equal(field.getAttribute("data-dictation-partial"), "true")
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(field.value, "Check urgent status")
+})
+
+test("waiting microphone in prompt bar cancels on Send and ignores late audio while sending existing text as it stands", async t => {
+  let push: ((pcm: Uint8Array) => void) | null = null
+  let aborted = 0
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm) {
+      push = onPcm
+      return { stop: async () => {}, abort() { aborted += 1 } }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  shell.kernel.startedPromptId = "prompt-wait-send"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  shell.kernel.dictation.partialTexts = ["urgent"]
+  shell.kernel.dictation.text = "urgent"
+
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = "Check status"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    field.setSelectionRange(5, 5)
+  })
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 35)) })
+  assert.ok(push, "recorder started and is waiting for first audio piece")
+  assert.equal(pressed(shell), "false", "not listening before first sound")
+
+  // Send sends the text as it stands and cancels the waiting microphone.
+  await shell.click("[data-action='send-prompt']")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(field.value, "", "draft cleared on send")
+  assert.equal(aborted, 1, "waiting microphone was aborted on Send")
+
+  // Late sound must not enter listening or write into the cleared prompt.
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  assert.equal(pressed(shell), "false", "late audio after Send must not start listening")
+  assert.equal(field.value, "", "late audio after Send must not write into the prompt")
+})
+
+test("prompt history during microphone startup keeps recording and appends speech to the recalled text", async t => {
+  let push!: (pcm: Uint8Array) => void
+  let aborted = false
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm) {
+      push = onPcm
+      return { stop: async () => {}, abort() { aborted = true } }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  shell.kernel.startedPromptId = "prompt-history"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  const selector = "[data-prompt-input]"
+  const field = shell.doc.querySelector<HTMLTextAreaElement>(selector)!
+  await act(async () => {
+    field.value = "previous prompt"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  await shell.click("[data-action='send-prompt']")
+  assert.equal(field.value, "")
+
+  shell.kernel.dictation.text = "keep this recording"
+  shell.kernel.dictation.partialTexts = []
+  await shell.click(mic)
+  assert.ok(push)
+  assert.equal(pressed(shell), "false")
+  await shell.press({ key: "ArrowUp" }, selector)
+  assert.equal(field.value, "previous prompt")
+  assert.equal(aborted, false, "recalling history must keep the waiting microphone")
+  await shell.press({ key: "ArrowDown" }, selector)
+  assert.equal(field.value, "")
+  await shell.press({ key: "ArrowUp" }, selector)
+  await act(async () => { push(speech) })
+  assert.equal(pressed(shell), "true")
+  await shell.click(mic)
+  assert.equal(field.value, "previous prompt keep this recording")
 })

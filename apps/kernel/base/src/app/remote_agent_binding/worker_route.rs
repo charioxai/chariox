@@ -65,11 +65,39 @@ impl RemoteWorkerRoute {
         })
     }
 
+    /// The worker for an agent that a person or an agent orders to start now. Other agents that
+    /// keep trying to reach the machine do not make it wait: it may ask for Cloud's list from the
+    /// starts' own share.
+    pub async fn worker_for_ordered_start(
+        &self,
+        kernel_ref: &str,
+        provider: &str,
+        relay_config: DaemonConfig,
+    ) -> Result<RelayKernelPresence, DaemonError> {
+        let ordered = tokio::time::Instant::now();
+        let discovery = self
+            .remote_worker_discovery_config(kernel_ref, relay_config)
+            .await?;
+        self.search_kernel_by_ref(kernel_ref, provider, &discovery, Some(ordered))
+            .await
+    }
+
     pub async fn select_remote_kernel_by_ref_with_config(
         &self,
         kernel_ref: &str,
         provider: &str,
         relay_config: &DaemonConfig,
+    ) -> Result<RelayKernelPresence, DaemonError> {
+        self.search_kernel_by_ref(kernel_ref, provider, relay_config, None)
+            .await
+    }
+
+    async fn search_kernel_by_ref(
+        &self,
+        kernel_ref: &str,
+        provider: &str,
+        relay_config: &DaemonConfig,
+        ordered: Option<tokio::time::Instant>,
     ) -> Result<RelayKernelPresence, DaemonError> {
         let kernel_ref = kernel_ref.trim();
         let expected_slice_worker =
@@ -106,16 +134,12 @@ impl RemoteWorkerRoute {
         // The relay resolves a machine name too, also before this kernel's own
         // inventory has synced; a refusal is final and needs no waiting.
         if expected_slice_worker.is_none() {
-            match relay_discovery::list_live_kernels_for_machine(relay_config, kernel_ref).await {
-                Ok(kernels) => {
-                    if let Some(kernel) = select_remote_kernel(
-                        slice_recovery::ordinary_machine_workers(&self.slices, kernels),
-                        kernel_ref,
-                        provider,
-                    ) {
-                        return Ok(kernel);
-                    }
-                }
+            match self
+                .live_machine_worker(kernel_ref, provider, relay_config)
+                .await
+            {
+                Ok(Some(kernel)) => return Ok(kernel),
+                Ok(None) => {}
                 Err(error) if relay_discovery::is_admission_refusal(&error) => {
                     return Err(self.kernel_ref_not_available(
                         kernel_ref,
@@ -127,10 +151,40 @@ impl RemoteWorkerRoute {
                 Err(_) => {}
             }
         }
+        let mut grants = crate::runtime::cloud_api_client::SearchGrants::default();
+        let mut renewed = None;
         let mut last_error = None;
         for attempt in 0..REMOTE_KERNEL_REF_DISCOVERY_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(
+                    REMOTE_KERNEL_REF_DISCOVERY_RETRY_DELAY_MS,
+                ))
+                .await;
+            }
+            // An ordered start asks its own question before the first look, and only that one.
+            let ordered = ordered.filter(|_| attempt == 0);
+            let newer = if expected_slice_worker.is_none() && (attempt > 0 || ordered.is_some()) {
+                self.renewed_discovery(&mut grants, kernel_ref, relay_config, ordered)
+                    .await
+            } else {
+                None
+            };
+            if let Some(newer) = newer {
+                let last = renewed.as_ref().unwrap_or(relay_config);
+                let other_kernels = newer.relay_token != last.relay_token;
+                // The look for a kernel below does not know machine names. A machine that
+                // connected during the search is only found by its name here.
+                if other_kernels {
+                    if let Ok(Some(kernel)) =
+                        self.live_machine_worker(kernel_ref, provider, &newer).await
+                    {
+                        return Ok(kernel);
+                    }
+                }
+                renewed = Some(newer);
+            }
             match relay_discovery::get_live_kernel(
-                relay_config,
+                renewed.as_ref().unwrap_or(relay_config),
                 expected_slice_worker.as_deref().unwrap_or(kernel_ref),
             )
             .await
@@ -148,12 +202,6 @@ impl RemoteWorkerRoute {
                     if refused {
                         break;
                     }
-                    if attempt + 1 < REMOTE_KERNEL_REF_DISCOVERY_ATTEMPTS {
-                        tokio::time::sleep(Duration::from_millis(
-                            REMOTE_KERNEL_REF_DISCOVERY_RETRY_DELAY_MS,
-                        ))
-                        .await;
-                    }
                 }
             }
         }
@@ -169,6 +217,49 @@ impl RemoteWorkerRoute {
                 .unwrap_or_default()
         };
         Err(self.kernel_ref_not_available(kernel_ref, provider, &error, machines))
+    }
+
+    /// The live kernel of the machine `machine_ref` names that can run `provider` for others.
+    async fn live_machine_worker(
+        &self,
+        machine_ref: &str,
+        provider: &str,
+        relay_config: &DaemonConfig,
+    ) -> Result<Option<RelayKernelPresence>, DaemonError> {
+        let kernels =
+            relay_discovery::list_live_kernels_for_machine(relay_config, machine_ref).await?;
+        Ok(select_remote_kernel(
+            slice_recovery::ordinary_machine_workers(&self.slices, kernels),
+            machine_ref,
+            provider,
+        ))
+    }
+
+    /// A Cloud grant names the kernels online when it was made. A kernel that connects during
+    /// the search is only found with a newer grant. `ordered` is when the start was ordered, for
+    /// the question it has of its own.
+    async fn renewed_discovery(
+        &self,
+        grants: &mut crate::runtime::cloud_api_client::SearchGrants,
+        kernel_ref: &str,
+        relay_config: &DaemonConfig,
+        ordered: Option<tokio::time::Instant>,
+    ) -> Option<DaemonConfig> {
+        if relay_config.cloud_relay.is_some()
+            || self.config.cloud_relay.is_none()
+            || relay_config.relay_url != self.config.relay_url
+            || self.hosted_shared_slice_uses_connected_relay(kernel_ref)
+        {
+            return None;
+        }
+        match ordered {
+            Some(since) => {
+                grants
+                    .renew_for_start(&self.config, kernel_ref, since)
+                    .await
+            }
+            None => grants.renew(&self.config, kernel_ref).await,
+        }
     }
 
     pub fn kernel_ref_not_available(
@@ -268,8 +359,12 @@ impl RemoteWorkerRoute {
             {
                 return Ok(config);
             }
-            return crate::runtime::cloud_api_client::relay_metadata_discovery_config(&config)
-                .await;
+            return crate::runtime::cloud_api_client::relay_metadata_discovery_config_to_find(
+                &config,
+                kernel_ref,
+                Duration::ZERO,
+            )
+            .await;
         }
         let profile = config
             .cloud_relay

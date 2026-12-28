@@ -28,6 +28,27 @@ type BrowserKernelTransportLog = (
 
 type RelayEventFailureStage = "decrypt" | "json" | "delivery"
 
+type BufferedResourceEvent = {
+  readonly key: string
+  readonly event: KernelEvent
+  readonly frame: RelayEventFrame
+  readonly lane: Extract<KernelSocketLane, "event" | "inventory_event">
+  readonly subscription: KernelSubscriptionState
+  readonly relayKeypair: RelayKeypair
+  readonly relayDaemonPublicKey: string
+}
+
+function resourceSnapshotCoalesceKey(event: KernelEvent): string | null {
+  if (event.event !== "kernel_resource_changed") return null
+  const record = event as { readonly resource?: unknown; readonly params?: unknown; readonly body?: { readonly snapshot?: unknown } }
+  if (typeof record.resource !== "string" || !record.body || !record.body.snapshot) return null
+  const params = record.params && typeof record.params === "object" && !Array.isArray(record.params)
+    ? record.params as Record<string, unknown>
+    : {}
+  const keys = Object.keys(params).sort()
+  return JSON.stringify([record.resource, keys.map((name) => [name, params[name]])])
+}
+
 const relayEventFailureMessages: Record<RelayEventFailureStage, string> = {
   decrypt: "kernel event decrypt failed",
   json: "kernel event JSON decode failed",
@@ -37,6 +58,8 @@ const relayEventFailureMessages: Record<RelayEventFailureStage, string> = {
 export class BrowserKernelRelayEventHandler {
   private readonly decryptPayload: RelayEventDecryptor
   private readonly subscriptionTails = new Map<string, Promise<void>>()
+  private readonly pendingFrameCounts = new Map<string, number>()
+  private readonly pendingResourceBatches = new Map<string, BufferedResourceEvent[]>()
 
   constructor(private readonly dependencies: {
     readonly subscriptionDirectory: BrowserKernelSubscriptionDirectory
@@ -76,6 +99,7 @@ export class BrowserKernelRelayEventHandler {
     const initialKeypair = initialSubscription?.relayKeypair
     const initialDaemonPublicKey = initialSubscription?.relayDaemonPublicKey
     const previous = this.subscriptionTails.get(frame.subscription_id)
+    this.pendingFrameCounts.set(frame.subscription_id, (this.pendingFrameCounts.get(frame.subscription_id) ?? 0) + 1)
     let pending: Promise<void>
     if (!previous && initialSubscription && initialKeypair) {
       pending = this.handleOrdered(frame, lane, initialSubscription, initialKeypair, initialDaemonPublicKey)
@@ -86,6 +110,7 @@ export class BrowserKernelRelayEventHandler {
         const relayKeypair = initialKeypair ?? subscription?.relayKeypair
         const relayDaemonPublicKey = initialKeypair ? initialDaemonPublicKey : subscription?.relayDaemonPublicKey
         if (!subscription || !relayKeypair) {
+          this.flushPendingResourceBatch(frame.subscription_id)
           this.dependencies.logTransport("debug", "relay_event_unbound_ignored", {
             lane,
             subscriptionId: frame.subscription_id,
@@ -101,6 +126,13 @@ export class BrowserKernelRelayEventHandler {
     try {
       await pending
     } finally {
+      const remaining = (this.pendingFrameCounts.get(frame.subscription_id) ?? 1) - 1
+      if (remaining <= 0) {
+        this.pendingFrameCounts.delete(frame.subscription_id)
+        this.flushPendingResourceBatch(frame.subscription_id)
+      } else {
+        this.pendingFrameCounts.set(frame.subscription_id, remaining)
+      }
       if (this.subscriptionTails.get(frame.subscription_id) === pending) {
         this.subscriptionTails.delete(frame.subscription_id)
       }
@@ -116,21 +148,27 @@ export class BrowserKernelRelayEventHandler {
   ): Promise<void> {
     if (!relayDaemonPublicKey || frame.encrypted_event.sender_public_key !== relayDaemonPublicKey
       || subscription.relayDaemonPublicKey !== relayDaemonPublicKey) {
+      this.flushPendingResourceBatch(frame.subscription_id)
       this.dependencies.logTransport("warn", "relay_event_peer_mismatch", {subscriptionId: frame.subscription_id, eventId: frame.event_id})
       return
     }
     if (!this.isCurrentBinding(frame, subscription, relayKeypair) || subscription.relayDaemonPublicKey !== relayDaemonPublicKey) {
+      this.flushPendingResourceBatch(frame.subscription_id)
       this.logStaleBinding(frame, lane, subscription, "before_decrypt")
       return
     }
-    if (subscription.lastReceivedEventId !== null && frame.event_id <= subscription.lastReceivedEventId) {
+    const bufferedLast = this.pendingResourceBatches.get(frame.subscription_id)?.at(-1)?.frame.event_id ?? null
+    const effectiveLastReceivedEventId = bufferedLast !== null && (subscription.lastReceivedEventId === null || bufferedLast > subscription.lastReceivedEventId)
+      ? bufferedLast
+      : subscription.lastReceivedEventId
+    if (effectiveLastReceivedEventId !== null && frame.event_id <= effectiveLastReceivedEventId) {
       this.dependencies.logTransport("debug", "relay_event_replay_ignored", {
         lane,
         subscriptionId: frame.subscription_id,
         sessionId: subscription.sessionId,
         attachmentId: subscription.attachmentId,
         eventId: frame.event_id,
-        lastReceivedEventId: subscription.lastReceivedEventId,
+        lastReceivedEventId: effectiveLastReceivedEventId,
       })
       return
     }
@@ -138,6 +176,7 @@ export class BrowserKernelRelayEventHandler {
     try {
       decrypted = await this.decryptPayload(relayKeypair.privateKey, frame.encrypted_event)
     } catch {
+      this.flushPendingResourceBatch(frame.subscription_id)
       if (!this.isCurrentBinding(frame, subscription, relayKeypair) || subscription.relayDaemonPublicKey !== relayDaemonPublicKey) {
         this.logStaleBinding(frame, lane, subscription, "decrypt_failed_after_rebind")
         return
@@ -149,6 +188,7 @@ export class BrowserKernelRelayEventHandler {
     // even if recovery rotates our keypair during the async decrypt. The
     // subscription and the selected daemon identity must still match.
     if (!this.isCurrentSubscription(frame, subscription) || subscription.relayDaemonPublicKey !== relayDaemonPublicKey) {
+      this.flushPendingResourceBatch(frame.subscription_id)
       this.logStaleBinding(frame, lane, subscription, "after_decrypt")
       return
     }
@@ -158,6 +198,7 @@ export class BrowserKernelRelayEventHandler {
       event = JSON.parse(decrypted) as KernelEvent
       const eventSessionId = kernelEventSessionId(event)
       if (subscription.scope === "session" && eventSessionId && eventSessionId !== subscription.sessionId) {
+        this.flushPendingResourceBatch(frame.subscription_id)
         this.dependencies.logTransport("warn", "relay_event_session_mismatch", {
           lane,
           subscriptionId: frame.subscription_id,
@@ -169,10 +210,58 @@ export class BrowserKernelRelayEventHandler {
         return
       }
     } catch {
+      this.flushPendingResourceBatch(frame.subscription_id)
       this.reportFailure(frame, lane, subscription, "json")
       return
     }
 
+    // When a hung page drains queued resource snapshots on the same subscription, replace superseded
+    // snapshots of the same (resource, params) before emitting so transient states (like an already-ended
+    // answered call) never render for a frame (row 2394).
+    const coalesceKey = subscription.scope === "kernel_resources" ? resourceSnapshotCoalesceKey(event) : null
+    const hasQueuedPeer = (this.pendingFrameCounts.get(frame.subscription_id) ?? 1) > 1
+    if (coalesceKey !== null && hasQueuedPeer) {
+      let batch = this.pendingResourceBatches.get(frame.subscription_id)
+      if (!batch) {
+        batch = []
+        this.pendingResourceBatches.set(frame.subscription_id, batch)
+      }
+      const superseded = batch.findIndex((item) => item.key === coalesceKey)
+      if (superseded >= 0) batch.splice(superseded, 1)
+      batch.push({ key: coalesceKey, event, frame, lane, subscription, relayKeypair, relayDaemonPublicKey })
+      return
+    }
+    if (coalesceKey !== null) {
+      const batch = this.pendingResourceBatches.get(frame.subscription_id)
+      if (batch) {
+        const superseded = batch.findIndex((item) => item.key === coalesceKey)
+        if (superseded >= 0) batch.splice(superseded, 1)
+      }
+    }
+    if (!this.flushPendingResourceBatch(frame.subscription_id)) return
+    this.deliverEvent(event, frame, lane, subscription, relayKeypair, relayDaemonPublicKey)
+  }
+
+  private flushPendingResourceBatch(subscriptionId: string): boolean {
+    const batch = this.pendingResourceBatches.get(subscriptionId)
+    if (!batch || batch.length === 0) return true
+    this.pendingResourceBatches.delete(subscriptionId)
+    for (const item of batch) {
+      if (!this.deliverEvent(item.event, item.frame, item.lane, item.subscription, item.relayKeypair, item.relayDaemonPublicKey)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  private deliverEvent(
+    event: KernelEvent,
+    frame: RelayEventFrame,
+    lane: Extract<KernelSocketLane, "event" | "inventory_event">,
+    subscription: KernelSubscriptionState,
+    relayKeypair: RelayKeypair,
+    relayDaemonPublicKey: string,
+  ): boolean {
     const subscriptionEnded = event.event === "subscription_ended"
     const duplicateKernelResume = event.event === "transport_resumed"
       && subscription.scope === "session"
@@ -192,15 +281,15 @@ export class BrowserKernelRelayEventHandler {
     } catch {
       if (!this.isCurrentBinding(frame, subscription, relayKeypair) || subscription.relayDaemonPublicKey !== relayDaemonPublicKey) {
         this.logStaleBinding(frame, lane, subscription, "delivery_failed_after_rebind")
-        return
+        return false
       }
       this.reportFailure(frame, lane, subscription, "delivery")
-      return
+      return false
     }
 
     if (!this.isCurrentSubscription(frame, subscription) || subscription.relayDaemonPublicKey !== relayDaemonPublicKey) {
       this.logStaleBinding(frame, lane, subscription, "after_delivery")
-      return
+      return false
     }
     subscription.lastReceivedEventId = frame.event_id
     this.dependencies.subscriptionDirectory.persist(subscription)
@@ -213,6 +302,7 @@ export class BrowserKernelRelayEventHandler {
       event: event.event,
     })
     if (subscriptionEnded) this.dependencies.subscriptionEnded(lane, subscription)
+    return true
   }
 
   private reportFailure(

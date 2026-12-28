@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net"
 import test from "node:test"
 import { WebSocketServer } from "ws"
 import { runAgentSettingsCommand } from "./agent-settings-command.js"
+import { replyWith, startFakeKernel } from "./fake-unix-kernel.test-support.js"
 
 test("owner CLI reads a hidden agent and requests a turn-end update on the ordinary endpoint", async () => {
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 })
@@ -91,5 +92,45 @@ test("the instructions of an agent are set alone and shown with who changed them
     if (previous.url === undefined) delete process.env.CHARIOX_KERNEL_URL
     else process.env.CHARIOX_KERNEL_URL = previous.url
     await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test("row 2391: agent settings uses CHARIOX_DAEMON_SOCKET when CHARIOX_KERNEL_URL is unset", async t => {
+  const agent = {
+    id: "agent-sock", session_id: "room", alias: "worker", agent_ref: "A2",
+    provider: "codex", model: "current", effort: null, account_profile: "work",
+  }
+  const kernel = await startFakeKernel((socket, frame) => {
+    replyWith(socket, frame, { response: { AgentSettings: { agent } } })
+  })
+  const output: unknown[] = []
+  const stderr: string[] = []
+  const saved = {
+    url: process.env.CHARIOX_KERNEL_URL,
+    token: process.env.CHARIOX_AGENT_CLI_TOKEN,
+    port: process.env.CHARIOX_KERNEL_PORT,
+    socket: process.env.CHARIOX_DAEMON_SOCKET,
+    exit: process.exitCode,
+  }
+  t.mock.method(console, "log", (value: unknown) => { output.push(JSON.parse(String(value))) })
+  t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { stderr.push(String(chunk)); return true })
+  try {
+    delete process.env.CHARIOX_KERNEL_URL
+    delete process.env.CHARIOX_AGENT_CLI_TOKEN
+    process.env.CHARIOX_KERNEL_PORT = "1"
+    process.env.CHARIOX_DAEMON_SOCKET = kernel.path
+    process.exitCode = undefined
+    assert.equal(await runAgentSettingsCommand(["agent", "settings", "worker", "--session", "room"]), true)
+    assert.deepEqual(stderr, [])
+    assert.equal(process.exitCode, undefined)
+    assert.deepEqual(kernel.frames.map(frame => frame.request), [{ GetAgentSettings: { session_id: "room", agent: "worker" } }])
+    assert.equal((output[0] as { agent: { id: string } }).agent.id, "agent-sock")
+  } finally {
+    if (saved.url === undefined) delete process.env.CHARIOX_KERNEL_URL; else process.env.CHARIOX_KERNEL_URL = saved.url
+    if (saved.token === undefined) delete process.env.CHARIOX_AGENT_CLI_TOKEN; else process.env.CHARIOX_AGENT_CLI_TOKEN = saved.token
+    if (saved.port === undefined) delete process.env.CHARIOX_KERNEL_PORT; else process.env.CHARIOX_KERNEL_PORT = saved.port
+    if (saved.socket === undefined) delete process.env.CHARIOX_DAEMON_SOCKET; else process.env.CHARIOX_DAEMON_SOCKET = saved.socket
+    process.exitCode = saved.exit
+    await kernel.close()
   }
 })

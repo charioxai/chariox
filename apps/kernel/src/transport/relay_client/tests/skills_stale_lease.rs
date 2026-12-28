@@ -496,3 +496,141 @@ fn an_agent_with_a_lost_turn_can_be_removed_without_stop() {
         assert!(removed.is_ok(), "{removed:?}");
     });
 }
+
+async fn settle_lost_turn_and_read_reason(fixture: &StaleLeaseFixture) -> String {
+    fixture
+        .router
+        .runtime_state()
+        .drain_remote_prompt_projection_once(&fixture.session_id, &fixture.agent_id)
+        .await
+        .unwrap();
+    for _ in 0..400 {
+        let home = fixture.home.lock().await;
+        let settlement = home
+            .operational_history_store()
+            .load_prompt_settlement_event(&fixture.session_id, &fixture.agent_id, "lost-turn")
+            .unwrap();
+        if let Some(event) = settlement {
+            assert_eq!(
+                event.metadata["turn_outcome"]["kind"], "provider_crashed",
+                "{:?}",
+                event.metadata
+            );
+            return event.metadata["turn_outcome"]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+        }
+        drop(home);
+        sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the lost turn must write its settlement outcome after stale projection");
+}
+
+/// Row 2156: when the worker restarts during a turn, the conversation notice names
+/// that machine by the name the person knows it by, not by its kernel ID or inner
+/// "worker kernel" / "lease" words.
+#[test]
+fn a_lost_turn_notice_names_the_restarted_machine_instead_of_its_kernel_id() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stale-lease-lost-turn-machine-name", || async {
+        let fixture = StaleLeaseFixture::new().await;
+        fixture.bind_lost_turn().await;
+        {
+            let home = fixture.home.lock().await;
+            home.remote_relay_inventory_projection_store().update(
+                crate::local::RemoteMachineInventory {
+                    directory: None,
+                    machines: vec![crate::local::RemoteMachineRecord {
+                        directory: None,
+                        machine_id: "skills-stale-machine".into(),
+                        machine_alias: Some("Studio Mac".into()),
+                        os_machine_name: Some("studio-mac.local".into()),
+                        machine_name_chosen: true,
+                        display_name: "Studio Mac".into(),
+                        trust_status: crate::local::RemoteMachineTrustStatus::Approved,
+                        presence: crate::local::RemoteMachinePresence::Online,
+                        pending: false,
+                        kernel_count: 1,
+                        available_providers: vec!["managed-dev-stub".into()],
+                        provider_accounts: Vec::new(),
+                        kernels: Vec::new(),
+                    }],
+                    offline_machines: Vec::new(),
+                },
+                Vec::new(),
+            );
+        }
+        let joined = settle_lost_turn_and_read_reason(&fixture).await;
+        fixture.finish().await;
+        assert!(
+            joined.contains(
+                "Studio Mac lost this turn. The turn may have partly run; Chariox did not run it again"
+            ),
+            "lost turn notice must name the other machine cleanly: {joined:?}"
+        );
+        assert!(
+            !joined.contains("skills-stale-worker") && !joined.contains("skills-stale-machine"),
+            "lost turn notice must not expose raw kernel or machine IDs: {joined:?}"
+        );
+        assert!(
+            !joined.to_ascii_lowercase().contains("worker kernel")
+                && !joined.to_ascii_lowercase().contains("lease"),
+            "lost turn notice must not expose inner jargon: {joined:?}"
+        );
+    });
+}
+
+/// Row 2156: when the home kernel only has raw IDs cached, it refreshes from the
+/// relay so the lost-turn notice still uses the plain machine name the relay shows
+/// (never the raw kernel ID, "worker kernel", or "lease").
+#[test]
+fn a_lost_turn_notice_refreshes_the_machine_name_from_the_relay_when_not_cached() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stale-lease-lost-turn-cold-refresh", || async {
+        let fixture = StaleLeaseFixture::new().await;
+        fixture.bind_lost_turn().await;
+        {
+            let home = fixture.home.lock().await;
+            home.remote_relay_inventory_projection_store().update(
+                crate::local::RemoteMachineInventory {
+                    directory: None,
+                    machines: vec![crate::local::RemoteMachineRecord {
+                        directory: None,
+                        machine_id: "skills-stale-machine".into(),
+                        machine_alias: None,
+                        os_machine_name: None,
+                        machine_name_chosen: false,
+                        display_name: "skills-stale-machine".into(),
+                        trust_status: crate::local::RemoteMachineTrustStatus::Approved,
+                        presence: crate::local::RemoteMachinePresence::Online,
+                        pending: false,
+                        kernel_count: 1,
+                        available_providers: vec!["managed-dev-stub".into()],
+                        provider_accounts: Vec::new(),
+                        kernels: Vec::new(),
+                    }],
+                    offline_machines: Vec::new(),
+                },
+                Vec::new(),
+            );
+        }
+        let joined = settle_lost_turn_and_read_reason(&fixture).await;
+        fixture.finish().await;
+        assert!(
+            joined.ends_with(
+                " lost this turn. The turn may have partly run; Chariox did not run it again"
+            ) && !joined.starts_with(" lost"),
+            "cold-cache lost turn notice must resolve a plain machine name: {joined:?}"
+        );
+        assert!(
+            !joined.contains("skills-stale-worker") && !joined.contains("skills-stale-machine"),
+            "lost turn notice must not expose raw kernel or machine IDs: {joined:?}"
+        );
+        assert!(
+            !joined.to_ascii_lowercase().contains("worker kernel")
+                && !joined.to_ascii_lowercase().contains("lease"),
+            "lost turn notice must not expose inner jargon: {joined:?}"
+        );
+    });
+}

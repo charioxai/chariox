@@ -25,7 +25,7 @@ function waitRetry(ms,signal){
  });
 }
 
-export async function resizeBrowserPage(host,tab,command,signal){
+export async function resizeBrowserPage(host,tab,command,signal,{waitForFrame=true}={}){
  if(!Number.isSafeInteger(command.width)||!Number.isSafeInteger(command.height)||command.width<320||command.height<200||command.width>pageLimit.side||command.height>pageLimit.side||command.width*command.height>pageLimit.area)throw new ResizeRefusal('viewport_bounds');
  if(command.width%2||command.height%2)throw new ResizeRefusal('even_dimensions');
  // BH: a headed browser (a live owned Linux desktop or display; every Linux host has a desktop object, bound or not) lays
@@ -76,7 +76,7 @@ export async function resizeBrowserPage(host,tab,command,signal){
  }else{
   // Headless Tabs can retain different emulated layouts. Only the shared
   // window's last size (or its launch size) describes its actual content area.
-  page=host.windowLayout??displayGeometry;
+  page=host.windowLayout??host.chromium?.launchWindowSize??displayGeometry;
  }
  const {windowId,bounds}=await connection.send('Browser.getWindowForTarget',{targetId:tab.target_id});current();
  if(bounds?.windowState!=='normal')throw new ResizeRefusal('window_not_normal');
@@ -111,7 +111,7 @@ export async function resizeBrowserPage(host,tab,command,signal){
  await connection.send('Browser.setWindowBounds',{windowId,bounds:outer});current();
  // Every Tab shares the one window: all of them, and Tabs opened later, are laid out at its size.
  const layout=host.windowLayout={width,height};
- await Promise.all([...host.tabs.values()].map(other=>desktopBound?host.setLayout(other,'resize',{width,height},Promise.resolve({target_id:other.target_id,width,height})):host.setLayout(other,'resize',{width,height})));current();
+ await Promise.all([...host.tabs.values()].filter(other=>other.tab_id===tab.tab_id||!host.isDeferredUnloaded?.(other.tab_id)).map(other=>desktopBound?host.setLayout(other,'resize',{width,height},Promise.resolve({target_id:other.target_id,width,height})):host.setLayout(other,'resize',{width,height})));current();
  for(const stream of host.displays.values())if(!stream.regionTarget){stream.css_width=width;stream.css_height=height;stream.invalidate(true,'resize');}
  host.stateSignal.notify();
  const rebindAfterResize=async()=>{
@@ -139,12 +139,14 @@ export async function resizeBrowserPage(host,tab,command,signal){
  void rebindResizedDisplays(host);
  // A headed Chrome reports the new window and page sizes at once, but routes input by the last frame it drew: until it
  // draws one at the new size, a click or wheel in the newly exposed area is dropped or reaches the frame that was there
- // before (real Chromium: 200-500 ms). A capture of the shown Tab's viewport draws that frame before the answer. It is
+ // before (real Chromium: 200-500 ms). Both people and agents acting without a viewer need that drawn frame, so every
+ // ordinary headed resize captures the shown Tab's viewport before answering. Only cold-start restoreWindowLayout passes
+ // waitForFrame: false, because the restored Tab is still about:blank and gets its first frame by loading. The capture is
  // unclipped (a clip is in document coordinates and would move a scrolled page) at the page's own scale, so it changes
  // no presentation and bypasses the presentation fence. A hidden or minimized Tab, or a renderer too busy to say, draws
  // nothing to wait for. The wait is best-effort and bounded: the resize is already applied, so a frame not drawn within a
  // second, or a failed read, is recorded and the resize answered.
- if(headed){
+ if(headed&&waitForFrame){
   let answered=false;
   const frame=(async()=>{
    if(await browser.inputCapture?.visibility?.(connection,sessionId,true)!==true||answered)return null;

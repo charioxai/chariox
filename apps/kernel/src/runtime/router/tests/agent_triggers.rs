@@ -1339,3 +1339,120 @@ async fn address_keys_of_another_room() {
         assert!(!answer.contains(trigger.address_key().unwrap()), "{answer}");
     }
 }
+
+#[tokio::test]
+async fn row2208_owners_agent_may_update_trigger_while_full_collaborator_is_refused() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row2208-trigger-owner");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+    let (room, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let mut invited = app.session_state_store().get_session(room.id()).unwrap();
+    invited.add_member(
+        "collaborator",
+        None,
+        crate::session::CollaborationLevel::Full,
+    );
+    app.sessions_mut().restore_session(invited);
+    let token = launch_test_provider(&mut app, room.id(), agent.id(), "dev-stub", "dev-stub", "m")
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_string();
+    let trigger = app
+        .session_state_store()
+        .write()
+        .create_agent_http_trigger(
+            room.id(),
+            agent.id(),
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            std::num::NonZeroU16::new(32129).unwrap(),
+            crate::session::AgentHttpOptions::from_request(Default::default()).unwrap(),
+            crate::session::AgentTriggerBusyPolicy::Queue,
+            None,
+        )
+        .unwrap();
+    let daemon_id = app.config().daemon_id.clone();
+    app.persist_cloud_relay_profile(Some(crate::config::PersistedCloudRelayProfile {
+        user_id: "enrolled-owner".into(),
+        realm_id: "owner-realm".into(),
+        kernel_id: Some(daemon_id),
+        ..Default::default()
+    }))
+    .unwrap();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+
+    // Owner's own agent can update its owner's trigger (e.g. visitor_access).
+    let enable_files = serde_json::json!({ "UpdateAgentTrigger": {
+        "session_id": room.id(),
+        "trigger_id": trigger.id(),
+        "visitor_access": { "change_files": true },
+    } });
+    let answer = router
+        .dispatch_authenticated_runtime_tool_call(
+            &token,
+            "chariox_kernel_request",
+            serde_json::json!({ "request": enable_files }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        answer.ok,
+        "owner's own agent must be allowed: {}",
+        answer.payload
+    );
+
+    // A Room collaborator with Full collaboration is refused on the same UpdateAgentTrigger.
+    let disable_files: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "UpdateAgentTrigger": {
+            "session_id": room.id(),
+            "trigger_id": trigger.id(),
+            "visitor_access": { "change_files": false },
+        }
+    }))
+    .unwrap();
+    let mut command =
+        KernelCommand::from_local_request("collab-update", None, None, &disable_files);
+    command.source = KernelCommandSource::RelayClient;
+    let mut caller = KernelCaller::for_source(&KernelCommandSource::RelayClient)
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    caller.caller_id = "collab-client".into();
+    caller.client_id = Some("collab-client".into());
+    caller.user_id = Some("collaborator".into());
+    command.caller = caller;
+    let err = router
+        .dispatch(command, disable_files.clone())
+        .await
+        .expect_err("Full Room collaborator must not update the owner's agent trigger");
+    assert!(
+        matches!(err, DaemonError::OwnershipAccessDenied { .. }),
+        "expected OwnershipAccessDenied, got {err:?}"
+    );
+
+    // An enrolled owner acting for their pre-enrollment `local` Room may update the trigger.
+    let mut owner_cmd =
+        KernelCommand::from_local_request("enrolled-owner-update", None, None, &disable_files);
+    owner_cmd.source = KernelCommandSource::RelayClient;
+    let mut owner_caller = KernelCaller::for_source(&KernelCommandSource::RelayClient)
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    owner_caller.caller_id = "owner-client".into();
+    owner_caller.client_id = Some("owner-client".into());
+    owner_caller.user_id = Some("enrolled-owner".into());
+    owner_caller.realm_id = Some("owner-realm".into());
+    owner_cmd.caller = owner_caller;
+    let LocalDaemonResponse::AgentTriggerUpdated {
+        trigger: updated, ..
+    } = router
+        .dispatch(owner_cmd, disable_files)
+        .await
+        .expect("enrolled owner acting for pre-enrollment room must be allowed")
+    else {
+        panic!("expected AgentTriggerUpdated");
+    };
+    assert!(
+        !updated.visitor_access().unwrap().change_files,
+        "enrolled owner update must take effect"
+    );
+}

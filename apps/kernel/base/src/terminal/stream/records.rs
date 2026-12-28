@@ -126,6 +126,8 @@ pub struct RuntimeNoticeRecord {
     pub agent_id: Option<String>,
     pub recipient_attachment_ids: Vec<String>,
     pub pending_recipient_attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub notice_kind: crate::history::RuntimeNoticeKind,
     pub message: String,
 }
 

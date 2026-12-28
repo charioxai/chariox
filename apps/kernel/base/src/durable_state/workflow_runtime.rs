@@ -266,17 +266,50 @@ impl DurableKernelStateStore {
         session: &RuntimeSession,
         reason: &str,
     ) -> Result<u64, DaemonError> {
+        let assistant_id = session.assistant().map(|a| a.assistant_id.clone());
+        let tombstone = session.durable_deletion_tombstone();
+        let payload_value = if let Some(assistant_id) = assistant_id {
+            serde_json::json!({
+                "session": tombstone,
+                "reason": reason,
+                "assistant_id": assistant_id,
+            })
+        } else {
+            serde_json::json!({
+                "session": tombstone,
+                "reason": reason,
+            })
+        };
+        self.write_session_deleted(session, payload_value)
+    }
+
+    /// The Room goes without a person having deleted it, so everything written in it stays, here and
+    /// in its own record. Only its inbox notices go, with their snoozes: nobody can open them any more.
+    pub fn persist_session_deleted_keeping_words(
+        &self,
+        session: &RuntimeSession,
+        reason: &str,
+    ) -> Result<u64, DaemonError> {
+        let payload = serde_json::json!({
+            "session": session.durable_runtime_snapshot(),
+            "reason": reason,
+            "words_kept": true,
+        });
+        self.write_session_deleted(session, payload)
+    }
+
+    fn write_session_deleted(
+        &self,
+        session: &RuntimeSession,
+        payload_value: serde_json::Value,
+    ) -> Result<u64, DaemonError> {
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", super::rand_suffix());
-        let hot_session = session.durable_runtime_snapshot();
-        let payload_json = serde_json::to_string(&serde_json::json!({
-            "session": hot_session,
-            "reason": reason,
-        }))
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "durable_state.encode_session_deleted",
-            message: error.to_string(),
-        })?;
+        let payload_json =
+            serde_json::to_string(&payload_value).map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.encode_session_deleted",
+                message: error.to_string(),
+            })?;
         self.writer.execute(DurableWriteOperation::SessionDelete {
             event_id,
             timestamp_ms,
@@ -666,30 +699,35 @@ pub fn write_session_delete(
     owner_id: &str,
     session_id: &str,
 ) -> Result<u64, rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO durable_state_events (
-            event_id, kind, subject_id, timestamp_ms, payload_json
-         ) VALUES (?1, 'session.deleted', ?2, ?3, ?4)",
-        params![event_id, session_id, timestamp_ms as i64, payload_json],
-    )?;
-    let sequence = transaction.last_insert_rowid().max(0) as u64;
-    super::retired_sessions::apply_event(transaction, "session.deleted", payload_json)?;
-    transaction.execute(
-        "DELETE FROM durable_workflow_hot_entities
-         WHERE owner_id = ?1 AND session_id = ?2",
-        params![owner_id, session_id],
-    )?;
-    transaction.execute(
-        "DELETE FROM durable_workflow_runs
-         WHERE owner_id = ?1 AND session_id = ?2",
-        params![owner_id, session_id],
-    )?;
-    transaction.execute(
-        "DELETE FROM durable_event_delivery_receipts
-         WHERE owner_id = ?1 AND session_id = ?2",
-        params![owner_id, session_id],
-    )?;
-    Ok(sequence)
+    super::overwriting_deleted(transaction, || {
+        // Delete snoozes strictly for THIS session's notices BEFORE inserting `session.deleted`
+        // (whose trigger deletes `person_inbox_notices`), avoiding any whole-table scan.
+        super::session_purge::delete_session_inbox_snoozes_in(transaction, session_id)?;
+        transaction.execute(
+            "INSERT INTO durable_state_events (
+                event_id, kind, subject_id, timestamp_ms, payload_json
+             ) VALUES (?1, 'session.deleted', ?2, ?3, ?4)",
+            params![event_id, session_id, timestamp_ms as i64, payload_json],
+        )?;
+        let sequence = transaction.last_insert_rowid().max(0) as u64;
+        super::retired_sessions::apply_event(transaction, "session.deleted", payload_json)?;
+        transaction.execute(
+            "DELETE FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2",
+            params![owner_id, session_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM durable_workflow_runs
+             WHERE owner_id = ?1 AND session_id = ?2",
+            params![owner_id, session_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM durable_event_delivery_receipts
+             WHERE owner_id = ?1 AND session_id = ?2",
+            params![owner_id, session_id],
+        )?;
+        Ok(sequence)
+    })
 }
 
 pub fn write_workflow_runtime_migration(

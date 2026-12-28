@@ -449,6 +449,7 @@ test("reconnect controller drops permanently rejected session subscriptions", as
     message: "attachment `attachment-1` does not belong to session `session-1` (code=invalid_request retryable=false)",
     lane: "event",
     recoverable: false,
+    subscriptionDropped: true,
   })
   assert.equal(harness.logs.at(-2)?.event, "relay_event_reconnect_subscription_dropped")
   assert.equal(harness.logs.at(-1)?.event, "relay_event_reconnect_resumed")
@@ -546,6 +547,7 @@ test("reconnect controller continues resumable subscriptions after dropping stal
     message: "attachment rejected",
     lane: "event",
     recoverable: false,
+    subscriptionDropped: true,
   }])
 })
 

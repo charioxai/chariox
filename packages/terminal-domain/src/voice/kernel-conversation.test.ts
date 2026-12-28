@@ -40,6 +40,7 @@ test("a conversation starts with the agent it talks to", () => {
 test("the feed reads every kernel event and refuses malformed ones", () => {
   assert.deepEqual(voiceConversationFeedEventOf({ kind: "ready", conversation: view }), { kind: "ready", conversation: view })
   assert.deepEqual(voiceConversationFeedEventOf({ kind: "state", state: "thinking" }), { kind: "state", state: "thinking" })
+  assert.deepEqual(voiceConversationFeedEventOf({ kind: "state", state: "reconnecting" }), { kind: "state", state: "reconnecting" })
   assert.deepEqual(
     voiceConversationFeedEventOf({ kind: "caption", line: 3, speaker: "voice", text: "On it" }),
     { kind: "caption", line: 3, speaker: "voice", text: "On it" },

@@ -516,6 +516,7 @@ async fn row931_granted_external_agent_answers_provider_stall_and_keeps_human_on
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         })
     };
     let on_behalf_of = OnBehalfOf {
@@ -811,6 +812,7 @@ async fn row931_owners_reach_agent_answers_provider_stall_decision() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     assert!(
         !fam.runtime.reach_answer_person_only(&stall_answer),
@@ -860,6 +862,7 @@ async fn row931_owners_reach_agent_answers_provider_stall_decision() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     assert!(fam.runtime.reach_answer_person_only(&secret_answer));
     let refused = fam
@@ -1270,6 +1273,7 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     let request = crate::local::LocalDaemonRequest::RespondToInteraction(answer.clone());
 
@@ -1369,6 +1373,7 @@ async fn row818_owner_grant_and_cross_kernel_gateway_can_answer_provider_stall_c
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     let critical_request =
         crate::local::LocalDaemonRequest::RespondToInteraction(critical_answer.clone());
@@ -1674,6 +1679,242 @@ async fn row1421_ten_minute_quiet_antigravity_command_keeps_turn_alive_and_compl
 
     let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
     assert!(stall_cards(&room, &team.child).is_empty());
+}
+
+/// Row 2252: an Antigravity agent whose `run_command` backgrounds after `WaitMsBeforeAsync`,
+/// emits brief text (or zero text), and pauses on `Stop` (`fullyIdle: false, continuationActive: true`)
+/// must NOT raise "Agent stalled" while its own command runs; once the command finishes and the
+/// turn resumes, a genuine provider stall afterward still raises "Agent stalled".
+#[tokio::test]
+async fn row2252_antigravity_continuation_paused_long_command_raises_no_agent_stalled_card() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let team = team_with("row2252-agy-cont-paused", None, true).await;
+    team.runtime.owned.note_prompt_started(&team.child_run);
+
+    let dir = crate::test_temp_dir::TestTempDir::new("row2252-stall-integration");
+    let script = dir.path().join("mock-acp-r2252-stall.py");
+    let gate_file = dir.path().join("release.gate");
+    let body = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+session_id = "ag-r2252-stall-1"
+gate_path = {gate_path:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_build_2252", "name": "run_command", "status": "in_progress", "args": {{"CommandLine": "./build.sh", "WaitMsBeforeAsync": 5000}}}}}}}})
+        time.sleep(0.05)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "WAITING_FOR_BUILD"}}}}}}}})
+        deadline = time.time() + 10.0
+        while not os.path.exists(gate_path) and time.time() < deadline:
+            time.sleep(0.02)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": " RESUMED_AFTER_BUILD"}}}}}}}})
+        time.sleep(10.0)
+"#,
+        gate_path = gate_file.display().to_string()
+    );
+    std::fs::write(&script, body).expect("write mock script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    let request = crate::provider::LaunchProviderRequest::new(
+        &team.room,
+        "antigravity",
+        "antigravity",
+        "default",
+        "",
+    )
+    .with_working_directory(dir.path().to_path_buf())
+    .with_execution_mode(crate::provider::AgentExecutionMode::Build)
+    .with_permission_level(crate::provider::AgentPermissionLevel::Yolo);
+    let mut launch = crate::provider::ProviderLaunchResult {
+        endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+        process_label: "antigravity:acp".to_string(),
+        pty_target: None,
+        pty_program: Some(script.display().to_string()),
+        pty_args: Vec::new(),
+        pty_env: std::collections::BTreeMap::new(),
+        pty_env_remove: Vec::new(),
+        working_directory: Some(dir.path().to_path_buf()),
+        structured_endpoint: Some("stdio://antigravity".to_string()),
+    };
+    let mut hook_guard =
+        crate::provider::antigravity_runtime::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+    let hook_root = hook_guard.path().to_path_buf();
+    hook_guard.persist_for_launch();
+
+    let agy_run = crate::provider::RuntimeProviderRun::new(&team.child_run, &request, launch);
+    let mut binding =
+        crate::provider::antigravity_runtime::initialize_antigravity_runtime(&agy_run)
+            .expect("init");
+    let turn = crate::prompt_assembly::PromptEnvelope::new(
+        "RUN_LONG_BUILD",
+        "",
+        Vec::new(),
+        Default::default(),
+    );
+    crate::provider::antigravity_runtime::submit_antigravity_prompt(
+        &agy_run,
+        &mut binding.state,
+        &turn,
+    )
+    .expect("submit");
+
+    // Drain tool_call + WAITING_FOR_BUILD into the kernel runtime state.
+    let mut saw_waiting = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !saw_waiting {
+        let batch = crate::provider::antigravity_runtime::drain_antigravity_events(
+            &agy_run,
+            &mut binding.state,
+            None,
+        )
+        .expect("drain");
+        if batch.chunks.iter().any(|chunk| {
+            chunk.kind == crate::terminal::TerminalOutputKind::ProviderOutput
+                && String::from_utf8_lossy(&chunk.bytes).contains("WAITING_FOR_BUILD")
+        }) {
+            saw_waiting = true;
+        }
+        if !batch.chunks.is_empty() || batch.provider_activity {
+            team.runtime
+                .apply_owned_structured_output_batch(&team.room, &team.child_run, Vec::new(), batch)
+                .await
+                .unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(saw_waiting);
+
+    // Fire non-final Stop hook (`continuationActive: true`), writing `continuation-paused`.
+    let mut hook_child = Command::new("node")
+        .arg("./chariox-steer-hook.mjs")
+        .current_dir(hook_root.join(".agents"))
+        .env(
+            crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+            &hook_root,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn steer hook");
+    hook_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
+        )
+        .unwrap();
+    let out = hook_child.wait_with_output().expect("hook output");
+    assert!(out.status.success(), "hook failed: {:?}", out.stderr);
+
+    // Drain the continuation-paused lifecycle batch into the kernel.
+    let paused_batch = crate::provider::antigravity_runtime::drain_antigravity_events(
+        &agy_run,
+        &mut binding.state,
+        None,
+    )
+    .expect("drain paused");
+    if !paused_batch.chunks.is_empty() || paused_batch.provider_activity {
+        team.runtime
+            .apply_owned_structured_output_batch(
+                &team.room,
+                &team.child_run,
+                Vec::new(),
+                paused_batch,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Sweep 11 minutes later while the command is still running: must NOT raise "Agent stalled".
+    let eleven_min = crate::session::unix_epoch_ms() + 11 * 60 * 1000;
+    team.runtime
+        .sweep_agent_lifecycle_at_for_test(eleven_min)
+        .await
+        .unwrap();
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert!(
+        stall_cards(&room, &team.child).is_empty(),
+        "continuation-paused Antigravity turn waiting on its own run_command must not raise Agent stalled"
+    );
+    let activity = team
+        .runtime
+        .agent_activity_for_session_at(&room, None, eleven_min);
+    assert!(!activity[&team.child].liveness.stalled);
+    let wait = activity[&team.child]
+        .liveness
+        .waiting_on
+        .as_ref()
+        .expect("liveness must name the running tool");
+    assert_eq!(wait.kind, crate::runtime::projection::AgentWaitKind::Tool);
+
+    // Release gate: command completes and model resumes with text, then genuinely goes silent.
+    std::fs::write(&gate_file, "go").expect("release gate");
+    let mut saw_resumed = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !saw_resumed {
+        let batch = crate::provider::antigravity_runtime::drain_antigravity_events(
+            &agy_run,
+            &mut binding.state,
+            None,
+        )
+        .expect("drain resumed");
+        if batch.chunks.iter().any(|chunk| {
+            chunk.kind == crate::terminal::TerminalOutputKind::ProviderOutput
+                && String::from_utf8_lossy(&chunk.bytes).contains("RESUMED_AFTER_BUILD")
+        }) {
+            saw_resumed = true;
+        }
+        if !batch.chunks.is_empty() || batch.provider_activity {
+            team.runtime
+                .apply_owned_structured_output_batch(&team.room, &team.child_run, Vec::new(), batch)
+                .await
+                .unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(saw_resumed);
+
+    let later_stall = crate::session::unix_epoch_ms() + 11 * 60 * 1000;
+    team.runtime
+        .sweep_agent_lifecycle_at_for_test(later_stall)
+        .await
+        .unwrap();
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert_eq!(
+        stall_cards(&room, &team.child).len(),
+        1,
+        "a genuine post-command provider silence must still raise Agent stalled"
+    );
+    drop(binding);
 }
 
 fn stall_cards<'a>(

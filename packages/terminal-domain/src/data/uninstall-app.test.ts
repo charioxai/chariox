@@ -11,6 +11,17 @@ const kernelId = "k1" as KernelId
 test("row 1166: uninstallInstalledApp refuses system apps without calling kernel", async () => {
   const sent: unknown[] = []
   const navigator = { requestKernel: async (_k: KernelId, req: unknown) => { sent.push(req); return {} } }
+  for (const required of [
+    "com.chariox.mail",
+    "com.chariox.calendar",
+    "com.chariox.contacts",
+    "com.chariox.phone",
+    "com.chariox.camera",
+    "com.chariox.files",
+    "com.chariox.music",
+  ]) {
+    assert.equal(isSystemAppId(required), true, `${required} is a system app`)
+  }
   for (const appId of SYSTEM_APP_IDS) {
     assert.equal(isSystemAppId(appId), true)
     const outcome = await uninstallInstalledApp(navigator, {

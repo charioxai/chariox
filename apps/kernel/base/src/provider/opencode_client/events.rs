@@ -28,6 +28,45 @@ pub enum OpenCodeEvent {
     PermissionAsked {
         request: OpenCodePermissionRequest,
     },
+    QuestionAsked {
+        request: OpenCodeQuestionRequest,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenCodeQuestionFieldType {
+    String,
+    MultiSelect,
+    Boolean,
+    Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeQuestionOption {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeQuestionInfo {
+    pub key: String,
+    pub question: String,
+    pub header: Option<String>,
+    pub options: Vec<OpenCodeQuestionOption>,
+    pub field_type: OpenCodeQuestionFieldType,
+    pub multiple: bool,
+    pub custom: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeQuestionRequest {
+    pub id: String,
+    pub session_id: String,
+    pub title: Option<String>,
+    pub questions: Vec<OpenCodeQuestionInfo>,
+    pub message_id: Option<String>,
+    pub call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

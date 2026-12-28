@@ -3,10 +3,6 @@
 //! settlement it reports, so a turn end is never lost between the ledger and the outbox.
 use super::*;
 
-/// How many undelivered outcomes one subscriber kernel may hold; the oldest go first.
-const OUTBOX_PER_KERNEL: i64 = 1_000;
-/// An outcome nobody received in a day is no longer news.
-const OUTBOX_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 /// The occurrence of a followed agent or room that is gone; the follower's event says so.
 pub const SOURCE_LOST_OCCURRENCE: &str = "source-lost-";
 
@@ -53,6 +49,19 @@ pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
         "CREATE TABLE IF NOT EXISTS peer_agent_followers(subscription_id TEXT PRIMARY KEY,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,generation INTEGER NOT NULL,live INTEGER NOT NULL,creator INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS peer_agent_followers_target ON peer_agent_followers(target_room,target_agent);
         CREATE TABLE IF NOT EXISTS peer_agent_outbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,delivery_id TEXT NOT NULL UNIQUE,subscription_id TEXT NOT NULL,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,occurrence_id TEXT NOT NULL,event TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt_at_ms INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,public_answer TEXT);",
+    )
+    .map_err(sql)?;
+    // A rollback still filters and prunes by this column. Retire the deadlines
+    // of pending deliveries too, including those queued before the upgrade.
+    add_column(
+        db,
+        "peer_agent_outbox",
+        "expires_at_ms",
+        "INTEGER NOT NULL DEFAULT 9223372036854775807",
+    )?;
+    db.execute(
+        "UPDATE peer_agent_outbox SET expires_at_ms=?1 WHERE expires_at_ms<>?1",
+        [i64::MAX],
     )
     .map_err(sql)?;
     // Tables made before outcomes carried the followed agent's answer to its creator.
@@ -145,11 +154,17 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             generation,
         } => {
             // Only the kernel that follows ends its follow, and never with an older generation.
-            tx.execute(
+            let matched = tx.execute(
                 "UPDATE peer_agent_followers SET live=0 WHERE subscription_id=?1 AND subscriber_kernel_id=?2 AND generation<=?3",
                 params![subscription, kernel, sql_integer(generation)?],
             )
             .map_err(sql)?;
+            if matched != 0 {
+                tx.execute(
+                    "DELETE FROM peer_agent_outbox WHERE subscription_id=?1 AND subscriber_kernel_id=?2",
+                    params![subscription, kernel],
+                ).map_err(sql)?;
+            }
             Ok(Outcome::Saved)
         }
         Operation::PeerSourceLost { room, agent, now } => {
@@ -179,15 +194,10 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             .map_err(sql)?;
             Ok(Outcome::Saved)
         }
-        Operation::PeerOutboxRetry { delivery, at, now } => {
+        Operation::PeerOutboxRetry { delivery, at } => {
             tx.execute(
                 "UPDATE peer_agent_outbox SET attempts=attempts+1,next_attempt_at_ms=?2 WHERE delivery_id=?1",
                 params![delivery, sql_integer(at)?],
-            )
-            .map_err(sql)?;
-            tx.execute(
-                "DELETE FROM peer_agent_outbox WHERE expires_at_ms<=?1",
-                params![sql_integer(now)?],
             )
             .map_err(sql)?;
             Ok(Outcome::Saved)
@@ -196,10 +206,24 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
     }
 }
 
-/// A followed agent's turn ended: one outcome per live follower. The follow goes on; only the
-/// loss of the agent or the follower's unfollow ends it. The answer goes only to the kernels
-/// whose agent created this one: every outcome owed to such a kernel carries it, so the first of
-/// them to arrive there records the same end as the creator's own.
+/// A follower gets the bounded, redacted answer and the reference needed to read the
+/// rest. Goal evidence and failure details belong to the creator's receipt.
+pub(super) fn follower_answer(answer: &serde_json::Value) -> Option<serde_json::Value> {
+    let excerpt = answer.get("excerpt")?.as_str()?;
+    if excerpt.is_empty() {
+        return None;
+    }
+    let mut result = serde_json::json!({"excerpt": excerpt});
+    for key in ["agent_id", "prompt_id", "task_id", "missing_chars"] {
+        if let Some(value) = answer.get(key) {
+            result[key] = value.clone();
+        }
+    }
+    Some(result)
+}
+
+/// Deliver the same answer to every subscription on a kernel. The receiving kernel
+/// chooses the creator's full receipt or the follower's excerpt for each recipient.
 pub fn turn_ended(
     tx: &Transaction<'_>,
     room: &str,
@@ -218,8 +242,13 @@ pub fn turn_ended(
         crate::transport::relay_peer_agents::PeerEventKind::TurnFailed
     };
     let creators = creator_kernels(tx, room, agent)?;
+    let excerpt = public_answer.and_then(follower_answer);
     for follower in live_followers(tx, room, agent)? {
-        let answer = public_answer.filter(|_| creators.contains(&follower.kernel));
+        let answer = if creators.contains(&follower.kernel) {
+            public_answer
+        } else {
+            excerpt.as_ref()
+        };
         owe(tx, &follower, occurrence, event, answer, now)?;
     }
     Ok(())
@@ -298,32 +327,23 @@ fn owe(
             occurrence,
             event,
             sql_integer(now)?,
-            sql_integer(now.saturating_add(OUTBOX_TTL_MS))?,
+            i64::MAX,
             public_answer.map(encode).transpose()?,
         ],
-    )
-    .map_err(sql)?;
-    tx.execute(
-        "DELETE FROM peer_agent_outbox WHERE subscriber_kernel_id=?1 AND sequence NOT IN (SELECT sequence FROM peer_agent_outbox WHERE subscriber_kernel_id=?1 ORDER BY sequence DESC LIMIT ?2)",
-        params![follower.kernel, OUTBOX_PER_KERNEL],
     )
     .map_err(sql)?;
     Ok(())
 }
 
 impl DurableKernelStateStore {
-    /// Outcomes due by `due_by`, oldest first; ones expired at `now` are not news any more.
-    pub fn peer_agent_outbox_due(
-        &self,
-        due_by: u64,
-        now: u64,
-    ) -> Result<Vec<PeerOutboxRow>, DaemonError> {
+    /// Outcomes due by `due_by`, oldest first. A disconnected subscriber keeps its place.
+    pub fn peer_agent_outbox_due(&self, due_by: u64) -> Result<Vec<PeerOutboxRow>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.peer_outbox")?;
         let mut q = db
-            .prepare("SELECT delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,public_answer FROM peer_agent_outbox WHERE next_attempt_at_ms<=?1 AND expires_at_ms>?2 ORDER BY sequence LIMIT 256")
+            .prepare("SELECT delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,public_answer FROM peer_agent_outbox WHERE next_attempt_at_ms<=?1 ORDER BY sequence LIMIT 256")
             .map_err(sql)?;
         let rows = q
-            .query_map(params![sql_integer(due_by)?, sql_integer(now)?], |r| {
+            .query_map([sql_integer(due_by)?], |r| {
                 Ok((
                     PeerOutboxRow {
                         delivery_id: r.get(0)?,
@@ -459,5 +479,173 @@ impl DurableKernelStateStore {
             )
             .map_err(sql)?;
         u64::try_from(sequence).map_err(|_| error("corrupt source sequence"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::Fixture;
+    use super::*;
+
+    fn followed_answers(count: u64) -> Fixture {
+        let f = Fixture::new();
+        f.apply(Operation::FollowPeer {
+            kernel: "remote".into(),
+            owner: "owner".into(),
+            subscription: "sub".into(),
+            room: "room".into(),
+            agent: "agent".into(),
+            generation: 2,
+            creator: true,
+        });
+        {
+            let mut db = Connection::open(f.root.join("state.sqlite")).unwrap();
+            let tx = db.transaction().unwrap();
+            for n in 1..=count {
+                turn_ended(
+                    &tx,
+                    "room",
+                    "agent",
+                    &format!("task-terminal-{n}"),
+                    true,
+                    Some(&serde_json::json!({"answer":n})),
+                    n,
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        f
+    }
+
+    // Exercise the previous release's SQL against the upgraded file, including its
+    // mandatory expiry on insert and both uses of that column during delivery.
+    fn insert_v012(db: &Connection, id: &str, expires: i64) {
+        db.execute(
+            "INSERT INTO peer_agent_outbox(delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,next_attempt_at_ms,expires_at_ms,public_answer) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,?11) ON CONFLICT(delivery_id) DO NOTHING",
+            params![id, "sub", "remote", "owner", "room", "agent", id, "turn_ended", 1, expires, r#"{"answer":1}"#],
+        ).unwrap();
+    }
+
+    fn check_rollback(f: &Fixture) {
+        let path = f.root.join("state.sqlite");
+        {
+            let mut db = Connection::open(&path).unwrap();
+            initialize(&db).unwrap();
+            let tx = db.transaction().unwrap();
+            turn_ended(
+                &tx,
+                "room",
+                "agent",
+                "task-terminal-2",
+                true,
+                Some(&serde_json::json!({"answer":2})),
+                2,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            let before = db.total_changes();
+            initialize(&db).unwrap();
+            assert_eq!(db.total_changes(), before);
+        }
+        let answers = f.store.peer_agent_outbox_due(3).unwrap();
+        assert_eq!(answers.len(), 2);
+        assert_eq!(
+            answers[0].public_answer,
+            Some(serde_json::json!({"answer":1}))
+        );
+        let db = Connection::open(path).unwrap();
+        let now = i64::MAX - 1;
+        assert_eq!(
+            db.execute(
+                "DELETE FROM peer_agent_outbox WHERE expires_at_ms<=?1",
+                [now]
+            )
+            .unwrap(),
+            0
+        );
+        insert_v012(&db, "after", i64::MAX);
+        let mut read = db.prepare("SELECT delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,public_answer FROM peer_agent_outbox WHERE next_attempt_at_ms<=?1 AND expires_at_ms>?2 ORDER BY sequence LIMIT 256").unwrap();
+        let rows = read
+            .query_map([now, now], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(9)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("before".to_string(), r#"{"answer":1}"#.to_string()),
+                (
+                    "sub:task-terminal-2".to_string(),
+                    r#"{"answer":2}"#.to_string()
+                ),
+                ("after".to_string(), r#"{"answer":1}"#.to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn v012_outbox_stays_deliverable_after_upgrade_and_rollback() {
+        let f = followed_answers(0);
+        {
+            let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+            db.execute_batch("DROP TABLE peer_agent_outbox;
+                CREATE TABLE IF NOT EXISTS peer_agent_outbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,delivery_id TEXT NOT NULL UNIQUE,subscription_id TEXT NOT NULL,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,occurrence_id TEXT NOT NULL,event TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt_at_ms INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,public_answer TEXT);").unwrap();
+            insert_v012(&db, "before", 1);
+        }
+        check_rollback(&f);
+    }
+
+    #[test]
+    fn trial_outbox_without_expiry_is_repaired_for_rollback() {
+        let f = followed_answers(1);
+        {
+            let db = Connection::open(f.root.join("state.sqlite")).unwrap();
+            if db
+                .prepare("SELECT expires_at_ms FROM peer_agent_outbox")
+                .is_ok()
+            {
+                db.execute_batch("ALTER TABLE peer_agent_outbox DROP COLUMN expires_at_ms")
+                    .unwrap();
+            }
+            db.execute("UPDATE peer_agent_outbox SET delivery_id='before'", [])
+                .unwrap();
+        }
+        check_rollback(&f);
+    }
+
+    #[test]
+    fn row2615_peer_retains_earliest_undelivered_answer_past_one_thousand() {
+        let f = followed_answers(1001);
+        let rows = f.store.peer_agent_outbox_due(1001).unwrap();
+        assert_eq!(rows[0].public_answer, Some(serde_json::json!({"answer":1})));
+    }
+
+    #[test]
+    fn row2615_peer_retries_after_a_day_until_delivery_or_matching_unfollow() {
+        let f = followed_answers(2);
+        let later = 48 * 60 * 60 * 1000;
+        let due = || f.store.peer_agent_outbox_due(later).unwrap();
+        let delivery = "sub:task-terminal-1".to_string();
+        f.apply(Operation::PeerOutboxRetry {
+            delivery: delivery.clone(),
+            at: later,
+        });
+        assert_eq!(due().len(), 2);
+        f.apply(Operation::PeerOutboxDelivered { delivery });
+        let unfollow = |kernel: &str, generation| {
+            f.apply(Operation::UnfollowPeer {
+                kernel: kernel.into(),
+                subscription: "sub".into(),
+                generation,
+            })
+        };
+        unfollow("remote", 1);
+        unfollow("another", 2);
+        assert_eq!(due().len(), 1);
+        unfollow("remote", 2);
+        assert!(due().is_empty());
     }
 }

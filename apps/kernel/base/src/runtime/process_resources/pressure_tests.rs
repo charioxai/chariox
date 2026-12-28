@@ -23,10 +23,69 @@ if sys.platform == \"linux\": ctypes.CDLL(None).prctl(1,9)
 start,rate,top=map(int,sys.argv[1:4])
 b=[bytearray(start*1048576)] if start else []
 total=start
+step=8/rate if rate else 0
+next_at=time.monotonic()
 while rate and total<top:
-    b.append(bytearray(8*1048576)); total+=8; time.sleep(8/rate)
+    b.append(bytearray(8*1048576)); total+=8
+    next_at+=step
+    delay=next_at-time.monotonic()
+    if delay>0: time.sleep(delay)
+    elif delay<-step: next_at=time.monotonic()
 time.sleep(60)
 ";
+
+/// Under CPU contention, faulting an 8 MiB chunk takes non-zero time; pacing
+/// against `time.monotonic()` keeps the effective growth rate near `rate`
+/// instead of drifting below `RATE * 3 / 4`, while resetting after a long
+/// pause (`SIGSTOP`/`SIGCONT`) avoids a catch-up allocation burst.
+#[test]
+fn alloc_paces_against_allocation_overhead_and_does_not_burst_after_a_stall() {
+    let check = r#"import ctypes,sys,time,types
+source=sys.argv[1]
+now=[0.0]
+def fake_monotonic():
+    return now[0]
+sleeps=[]
+def fake_sleep(dt):
+    if dt == 60:
+        return
+    sleeps.append(dt)
+    now[0]+=dt
+alloc_times=[]
+step_num=[0]
+class FakeBytearray(bytes):
+    def __new__(cls, n):
+        if n == 8*1048576:
+            step_num[0]+=1
+            # Simulate 18 ms allocation/page-fault overhead per 8 MiB step,
+            # plus a 200 ms pause (as from SIGSTOP/SIGCONT) on step 10.
+            now[0]+=0.018
+            if step_num[0] == 10:
+                now[0]+=0.200
+            alloc_times.append(now[0])
+        return b""
+fake_time=types.SimpleNamespace(sleep=fake_sleep, monotonic=fake_monotonic)
+sys.argv=["alloc.py","100","200","300"]
+scope={"bytearray":FakeBytearray,"__fake_time":fake_time}
+exec(source.replace("import ctypes,sys,time","import ctypes,sys; time=__fake_time"),scope)
+# Steps 1..9 (before the simulated pause): effective rate must stay near 200 MiB/s.
+steady_elapsed=alloc_times[8]-alloc_times[0]
+steady_rate=(8*8)/steady_elapsed
+assert 150.0 <= steady_rate <= 250.0, f"steady_rate={steady_rate}"
+# Steps 11..25 (after the 200 ms pause): must resume paced, not burst immediately.
+post_pause_gaps=[alloc_times[i]-alloc_times[i-1] for i in range(11,len(alloc_times))]
+assert min(post_pause_gaps) >= 0.035, f"post-pause burst detected: min gap {min(post_pause_gaps)}"
+"#;
+    let output = std::process::Command::new("python3")
+        .args(["-c", check, ALLOC])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 /// Exercise both workloads with the platform and libc surface macOS provides.
 #[test]
@@ -568,10 +627,17 @@ fn a_command_a_shell_leaves_behind_keeps_the_growth_it_had_inside_it() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_command_paused_on_a_full_pool_that_never_stalls_ends_after_the_bounded_wait() {
-    let (mut a, mut b, _c, _pool) = pressure(false, 300, 48, 0);
-    until("the newest growing command was not paused", || {
-        b.waiting("grow")
-    });
+    let (mut a, mut b, _c, pool) = pressure(false, 300, 48, 0);
+    // `grow`'s 300 MiB startup allocation can trigger a transient spike pause while
+    // the pool still has room above `growth_room`; wait for a pause on a full pool
+    // where admission cannot resume `grow` without freeing memory.
+    until(
+        "the newest growing command was not paused on a full pool",
+        || {
+            b.waiting("grow")
+                && pool.room(&pool.members()).memory < admission::growth_room(pool.ceiling)
+        },
+    );
     settle(3);
     assert!(
         b.alive("grow") && b.waiting("grow"),
@@ -859,19 +925,61 @@ fn overdue_pauses_continue_when_room_returned_for_all_of_them() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_paused_job_of_a_released_workload_resumes_after_its_root_ended() {
+    // Isolate process-wide OWNER_ENDS, released-job handover, and adopted
+    // admission tables so a concurrent kernel-stop test calling
+    // `end_owner(None, None)` cannot abort `workload.domain.release(...)`.
+    crate::test_support::isolated_env_test!();
     let pool = pool(1536);
-    let jobs = "sh -c 'python3 \"$1/alloc.py\" 800 0 0 & echo $! > \"$1/big.pid\"; python3 \"$1/alloc.py\" 300 48 1000 & echo $! > \"$1/grow.pid\"; wait' sh \"$0\"";
+    let jobs = "sh -c 'python3 \"$1/alloc.py\" 800 0 0 & echo $! > \"$1/big.pid.tmp\" && mv \"$1/big.pid.tmp\" \"$1/big.pid\"; while [ ! -e \"$1/start_grow\" ]; do sleep 0.02; done; python3 \"$1/alloc.py\" 300 48 1000 & echo $! > \"$1/grow.pid.tmp\" && mv \"$1/grow.pid.tmp\" \"$1/grow.pid\"; wait' sh \"$0\"";
     let mut workload = Workload::run(domain(&pool, "agent", false), &[("jobs", jobs.into())]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !workload.dir.join("big.pid").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the holder job did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Wait for `big` to finish its startup allocation before starting `grow`,
+    // matching `pressure_in()` so `big`'s startup burst cannot race with `grow`.
+    let jobs_pid = u32::try_from(workload.pid("jobs")).expect("the jobs PID should be positive");
+    let big_pid = u32::try_from(workload.pid("big")).expect("the holder PID should be positive");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let ready = workload
+            .domain
+            .state
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|command| {
+                (command.pid == jobs_pid || command.pid == big_pid)
+                    && command.resident >= 800 * MIB
+                    && command.measured_growth == 0
+            });
+        if ready {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the holder job never finished its startup allocation"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(workload.dir.join("start_grow"), "").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !workload.dir.join("grow.pid").exists() {
         assert!(
             std::time::Instant::now() < deadline,
-            "the jobs did not start"
+            "the growing job did not start"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    settle(11);
-    assert!(workload.waiting("grow"), "the growing job was not paused");
+    until("the growing job was not paused", || {
+        workload.waiting("grow")
+            && pool.room(&pool.members()).memory < admission::growth_room(pool.ceiling)
+    });
     let held: Vec<HeldCommand> =
         serde_json::from_slice(&serde_json::to_vec(&pool.held_commands()).unwrap()).unwrap();
 
@@ -902,16 +1010,61 @@ fn a_paused_job_of_a_released_workload_resumes_after_its_root_ended() {
 
     adopt_admission(held);
     handover::adopt_released(handed);
-    settle(5);
+    until(
+        "the paused job of the released workload stayed stopped",
+        || !workload.waiting("grow"),
+    );
     assert!(
         workload.alive("grow") && workload.alive("jobs"),
         "the job or its shell was ended where room had freed"
     );
-    assert!(
-        !workload.waiting("grow"),
-        "the paused job of the released workload stayed stopped"
-    );
     stop_released(Some(session), Some(&owner));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_paused_job_of_a_released_workload_survives_concurrent_end_owner() {
+    crate::test_support::isolated_env_test!();
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    struct StopGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_thread.load(Ordering::Relaxed) {
+            // Simulate a concurrent kernel-stop test calling end_owner(None, None)
+            // in the shared test process.
+            super::end_owner(None, None);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let _guard = StopGuard {
+        stop,
+        handle: Some(handle),
+    };
+    let runner = std::thread::Builder::new()
+        .name(
+            "runtime::process_resources::pressure_tests::a_paused_job_of_a_released_workload_resumes_after_its_root_ended"
+                .into(),
+        )
+        .spawn(a_paused_job_of_a_released_workload_resumes_after_its_root_ended)
+        .expect("spawn released-workload test thread");
+    if let Err(payload) = runner.join() {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 fn runaway_is_paused_before_the_line(cgroup: bool) {
@@ -1045,6 +1198,7 @@ fn a_startup_spike_does_not_keep_a_slow_grower_paused() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_steady_fast_grower_stays_paused_once_and_ends_with_the_reason() {
+    crate::test_support::isolated_env_test!();
     take_wait_events();
     const RATE: u64 = 200;
     let pool = pool(1536);

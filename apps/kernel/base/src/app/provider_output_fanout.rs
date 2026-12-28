@@ -323,11 +323,14 @@ impl ProviderOutputFanout {
                 continues_replacement: false,
             };
         }
+        let mut prompt_metadata =
+            self.active_prompt_transcript_metadata_for_agent(session_id, agent_id);
         if let (TerminalOutputKind::ProviderOutput, Some(agent_id)) = (&kind, agent_id) {
             // Row 1248: read aloud as it is written.
-            self.voice_replies.publish(
+            self.voice_replies.publish_for_prompt(
                 session_id,
                 agent_id,
+                prompt_metadata.prompt_id.as_deref(),
                 merge_key.as_deref(),
                 &delta_bytes,
                 replaces,
@@ -343,8 +346,6 @@ impl ProviderOutputFanout {
             );
             self.with_metaagent_trace_recipient_ids(session_id, agent_id, recipient_attachment_ids)
         };
-        let mut prompt_metadata =
-            self.active_prompt_transcript_metadata_for_agent(session_id, agent_id);
         // History first, so the live record carries its history sequence.
         let mut sequence = None;
         if kind != TerminalOutputKind::PromptEcho && kind != TerminalOutputKind::ProviderTerminal {
@@ -493,6 +494,23 @@ impl ProviderOutputFanout {
         recipient_attachment_ids: Vec<String>,
         message: impl Into<String>,
     ) -> RuntimeNoticeRecord {
+        self.record_notice_with_kind(
+            session_id,
+            provider_run_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Status,
+            message,
+        )
+    }
+
+    pub fn record_notice_with_kind(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        notice_kind: crate::history::RuntimeNoticeKind,
+        message: impl Into<String>,
+    ) -> RuntimeNoticeRecord {
         let message = message.into();
         let agent_id = provider_run_id.and_then(|run_id| {
             self.provider_store
@@ -500,11 +518,12 @@ impl ProviderOutputFanout {
                 .ok()
                 .and_then(|run| run.agent_instance_id().map(str::to_string))
         });
-        self.record_notice_for_agent(
+        self.record_notice_for_agent_with_kind(
             session_id,
             provider_run_id,
             agent_id.as_deref(),
             recipient_attachment_ids,
+            notice_kind,
             message,
         )
     }
@@ -517,6 +536,25 @@ impl ProviderOutputFanout {
         recipient_attachment_ids: Vec<String>,
         message: impl Into<String>,
     ) -> RuntimeNoticeRecord {
+        self.record_notice_for_agent_with_kind(
+            session_id,
+            provider_run_id,
+            agent_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Status,
+            message,
+        )
+    }
+
+    pub fn record_notice_for_agent_with_kind(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        agent_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        notice_kind: crate::history::RuntimeNoticeKind,
+        message: impl Into<String>,
+    ) -> RuntimeNoticeRecord {
         let message = message.into();
         let recipient_attachment_ids = self.agent_trace_recipient_attachment_ids(
             session_id,
@@ -525,17 +563,19 @@ impl ProviderOutputFanout {
         );
         let recipient_attachment_ids =
             self.with_metaagent_trace_recipient_ids(session_id, agent_id, recipient_attachment_ids);
-        let record = self.terminal.record_notice(
+        let record = self.terminal.record_notice_with_kind(
             session_id,
             provider_run_id,
             agent_id,
             recipient_attachment_ids,
+            notice_kind,
             message.clone(),
         );
         self.notify_metaagent_trace_activity(session_id, agent_id);
         self.append_history_entry(
             session_id,
-            SessionHistoryEntry::notice(session_id, provider_run_id, agent_id, message),
+            SessionHistoryEntry::notice(session_id, provider_run_id, agent_id, message)
+                .with_notice_kind(notice_kind),
         );
         record
     }

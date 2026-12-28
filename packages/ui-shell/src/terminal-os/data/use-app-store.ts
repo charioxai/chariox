@@ -7,15 +7,20 @@
 // measures them (`readStoreInstalls`), whichever page started them: a reload finds its install again.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  desktopAppsResource, storeAppDetailResource, storeCatalogResource, type DesktopApp, type KernelId, type Navigator, type StoreAppDetail, type StoreAppSummary, type StoreCatalogListing,
+  desktopAppsResource, deviceLockRefusal, deviceLockResource, storeAppDetailResource, storeCatalogResource, uninstallInstalledApp, type DesktopApp, type KernelId, type Navigator, type StoreAppDetail, type StoreAppSummary, type StoreCatalogListing,
 } from "@chariox/terminal-domain"
+import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import {
   getStoreApp, installStoreApp, listStoreApps, readStoreInstalls, storeInstallFraction, type StoreInstallProgress, type StoreInstallStep,
 } from "@chariox/terminal-domain/app-store"
 import { appInstallFailureReason } from "@chariox/terminal-domain/passkeys/app-install-follow"
 import { reportBackgroundReadError } from "../ui-error.js"
+import type { UninstallAppTarget, WatchReinstall } from "../uninstall-app-confirm.js"
+import { usePasskeyHub } from "../passkey-context.js"
+import { documentVisibility } from "../visible-poll.js"
 import { useOptionalDataStore } from "./data-context.js"
 import { useAction } from "./use-action.js"
+import { refusedByLock } from "./use-reads-after-unlock.js"
 import { useOptionalResource } from "./use-resource.js"
 
 export interface StoreInstallTracker {
@@ -36,6 +41,15 @@ export interface StoreActionError {
 export function plainStoreErrorMessage(err: unknown, mode: "read" | "install"): string {
   const raw = (err instanceof Error ? err.message : String(err ?? "")).trim()
   const lower = raw.toLowerCase()
+  const lockRefusal = deviceLockRefusal(err)
+  if (lockRefusal.code === "device_locked" || lower === "device_locked" || lower.includes("device_locked")) {
+    const message = lockRefusal.code === "device_locked" && lockRefusal.message && !/^device_locked$/i.test(lockRefusal.message)
+      ? lockRefusal.message
+      : null
+    return message ?? (mode === "install"
+      ? "This device is locked. Unlock it to install Apps from the Store."
+      : "This device is locked. Unlock it to use the Store.")
+  }
   if (lower.includes("publisher_revoked") || lower.includes("publisher was revoked")) {
     return "This publisher was revoked on this machine. Re-enable it in Settings before installing."
   }
@@ -105,13 +119,14 @@ const hasEnded = (install: StoreInstallProgress): boolean =>
 
 /** A Store failure keeps the Store's wording, a failure of the App install service its own. */
 const installFailureMessage = (code: string | null): string =>
-  code?.startsWith("store_") || code === "publisher_revoked" || code === "storage_unavailable"
+  code?.startsWith("store_") || code === "publisher_revoked" || code === "storage_unavailable" || code === "device_locked"
     ? plainStoreErrorMessage(code, "install")
     : appInstallFailureReason(code)
 
-/** How often a running install is read, and how many reads in a row may fail before the page gives up on the machine. */
+/** How often a running install is read, how often an open Store checks for installs started outside it, and how many reads in a row may fail before the page gives up on the machine. */
 const progressReadMs = 400
 const waitingReadMs = 1_000
+const idleWatchReadMs = 1_500
 const failedReadLimit = 30
 
 const detailKey = (kernelId: KernelId, appId: string): string => `${kernelId}\u0000${appId}`
@@ -129,8 +144,11 @@ export function useAppStore(
   navigator: Navigator,
   kernelId: KernelId | null,
   selectedAppId: string | null,
+  refreshRevision = 0,
+  onAppUninstalled?: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void,
 ) {
   const dataStore = useOptionalDataStore()
+  const passkeyHub = usePasskeyHub()
   const catalogView = useOptionalResource(storeCatalogResource, kernelId, undefined)
   const detailParams = useMemo(() => ({ appId: selectedAppId ?? "" }), [selectedAppId])
   const detailView = useOptionalResource(
@@ -139,6 +157,8 @@ export function useAppStore(
     detailParams,
   )
   const desktopAppsView = useOptionalResource(desktopAppsResource, kernelId, undefined)
+  const lockView = useOptionalResource(deviceLockResource, kernelId, undefined)
+  const kernelLocked = lockView.state === "data" && lockView.data.locked && lockView.data.enforced_for_client
   const desktopAppsSig = useMemo(
     () => (desktopAppsView.state === "data" ? releaseAppsSignature(desktopAppsView.data) : null),
     [desktopAppsView],
@@ -153,9 +173,15 @@ export function useAppStore(
   fallbackDetailsRef.current = fallbackDetails
   const [loadingCatalogFor, setLoadingCatalogFor] = useState<KernelId | null>(null)
   const [loadingDetailKey, setLoadingDetailKey] = useState<string | null>(null)
-  const [readErrorByScope, setReadErrorByScope] = useState<{ readonly scope: string; readonly message: string } | null>(null)
-  const [actionErrorByScope, setActionErrorByScope] = useState<{ readonly scope: string; readonly appId: string; readonly message: string } | null>(null)
+  const [settledCatalogFor, setSettledCatalogFor] = useState<KernelId | null>(null)
+  const [settledDetailKey, setSettledDetailKey] = useState<string | null>(null)
+  const [catalogErrorByKernel, setCatalogErrorByKernel] = useState<{ readonly kernelId: KernelId; readonly message: string; readonly locked?: boolean } | null>(null)
+  const [detailErrorByKey, setDetailErrorByKey] = useState<{ readonly key: string; readonly message: string; readonly locked?: boolean } | null>(null)
+  const [actionErrorByScope, setActionErrorByKernel] = useState<{ readonly kernelId: KernelId; readonly appId: string; readonly message: string; readonly locked?: boolean } | null>(null)
   const [installs, setInstalls] = useState<readonly StoreInstallTracker[]>([])
+  const [uninstallingScope, setUninstallingScope] = useState<{ readonly kernelId: KernelId; readonly appId: string } | null>(null)
+  const onAppUninstalledRef = useRef(onAppUninstalled)
+  onAppUninstalledRef.current = onAppUninstalled
 
   const activeKernelRef = useRef<KernelId | null>(kernelId)
   const activeAppRef = useRef<string | null>(selectedAppId)
@@ -169,47 +195,76 @@ export function useAppStore(
   const followRun = useRef(0)
   /** Installs this page saw running, by request id. Only these may end with a message or a refresh. */
   const followed = useRef<Map<string, StoreInstallTracker>>(new Map())
+  /** Ended installs already accounted for on this Store session, keyed by `${kernelId}\0${requestId}`. */
+  const seenEnded = useRef<Set<string>>(new Set())
+  /** Machines whose initial ended-install baseline has been recorded (so pre-existing failures stay silent). */
+  const hasBaseline = useRef<Set<KernelId>>(new Set())
   /** This page's own install requests that the kernel has not answered yet. */
   const asking = useRef<Set<string>>(new Set())
+  /** Active claims on PasskeyHub suppressing duplicate failure sheets while Store shows failures inline. */
+  const claimedFailures = useRef<Map<string, () => void>>(new Map())
   const lastDesktopSigByKernel = useRef<Map<KernelId, string>>(new Map())
+  const lastRefreshRevisionRef = useRef(refreshRevision)
+  const refusedByLockRef = useRef<{ kernelId: KernelId | null; catalog: boolean; detailAppId: string | null; installs: boolean }>({
+    kernelId,
+    catalog: false,
+    detailAppId: null,
+    installs: false,
+  })
+  if (refusedByLockRef.current.kernelId !== kernelId) {
+    refusedByLockRef.current = { kernelId, catalog: false, detailAppId: null, installs: false }
+  }
+  const lockStateRef = useRef<{ kernelId: KernelId | null; locked: boolean }>({ kernelId, locked: kernelLocked })
+  const unlockEpochRef = useRef(0)
 
-  const currentScope = `${kernelId ?? ""}\u0000${selectedAppId ?? ""}`
 
   const loadCatalog = useCallback(async (targetKernelId: KernelId) => {
     const seq = (catalogSeqByKernel.current.get(targetKernelId) ?? 0) + 1
+    const startedUnlock = unlockEpochRef.current
     catalogSeqByKernel.current.set(targetKernelId, seq)
     if (activeKernelRef.current === targetKernelId) {
       setLoadingCatalogFor(targetKernelId)
-      setReadErrorByScope(prev => (prev?.scope.startsWith(`${targetKernelId}\u0000`) ? null : prev))
+      setCatalogErrorByKernel(prev => (prev?.kernelId === targetKernelId ? null : prev))
     }
     try {
       const listing = await listStoreApps(req => navigator.requestKernel(targetKernelId, req))
       // Fence cache writes per kernel key so an older slow read can never overwrite a fresher read.
       if (catalogSeqByKernel.current.get(targetKernelId) !== seq) return
+      if (refusedByLockRef.current.kernelId === targetKernelId) refusedByLockRef.current.catalog = false
       if (dataStore) {
         dataStore.put(storeCatalogResource, targetKernelId, undefined, listing)
       } else {
         setFallbackCatalogs(prev => new Map(prev).set(targetKernelId, listing))
       }
       if (activeKernelRef.current === targetKernelId) {
-        setReadErrorByScope(prev => (prev?.scope.startsWith(`${targetKernelId}\u0000`) ? null : prev))
+        setCatalogErrorByKernel(prev => (prev?.kernelId === targetKernelId ? null : prev))
       }
     } catch (err) {
       if (catalogSeqByKernel.current.get(targetKernelId) === seq) {
+        const isLockRefusal = refusedByLock(err)
+        if (isLockRefusal && activeKernelRef.current === targetKernelId && unlockEpochRef.current !== startedUnlock) {
+          void loadCatalog(targetKernelId)
+          return
+        }
+        if (isLockRefusal && refusedByLockRef.current.kernelId === targetKernelId) {
+          refusedByLockRef.current.catalog = true
+        }
         const hasRemembered = dataStore
           ? dataStore.view(storeCatalogResource, targetKernelId, undefined).state === "data"
           : fallbackCatalogsRef.current.has(targetKernelId)
         if (hasRemembered) {
-          reportBackgroundReadError("store.catalog", err)
+          if (!isLockRefusal) reportBackgroundReadError("store.catalog", err)
         } else if (activeKernelRef.current === targetKernelId) {
-          setReadErrorByScope({
-            scope: `${targetKernelId}\u0000${activeAppRef.current ?? ""}`,
+          setCatalogErrorByKernel({
+            kernelId: targetKernelId,
             message: plainStoreErrorMessage(err, "read"),
+            locked: isLockRefusal,
           })
         }
       }
     } finally {
       if (catalogSeqByKernel.current.get(targetKernelId) === seq) {
+        setSettledCatalogFor(targetKernelId)
         setLoadingCatalogFor(prev => (prev === targetKernelId ? null : prev))
       }
     }
@@ -218,39 +273,53 @@ export function useAppStore(
   const loadDetail = useCallback(async (targetKernelId: KernelId, appId: string) => {
     const key = detailKey(targetKernelId, appId)
     const seq = (detailSeqByKey.current.get(key) ?? 0) + 1
+    const startedUnlock = unlockEpochRef.current
     detailSeqByKey.current.set(key, seq)
     if (activeKernelRef.current === targetKernelId && activeAppRef.current === appId) {
       setLoadingDetailKey(key)
-      setReadErrorByScope(prev => (prev?.scope === key ? null : prev))
+      setDetailErrorByKey(prev => (prev?.key === key ? null : prev))
     }
     try {
       const res = await getStoreApp(req => navigator.requestKernel(targetKernelId, req), appId)
       // Fence cache writes per (kernel, appId) key so reversed responses cannot resurrect stale status.
       if (detailSeqByKey.current.get(key) !== seq) return
+      if (refusedByLockRef.current.kernelId === targetKernelId && refusedByLockRef.current.detailAppId === appId) {
+        refusedByLockRef.current.detailAppId = null
+      }
       if (dataStore) {
         dataStore.put(storeAppDetailResource, targetKernelId, { appId }, res.app)
       } else {
         setFallbackDetails(prev => new Map(prev).set(key, res.app))
       }
       if (activeKernelRef.current === targetKernelId && activeAppRef.current === appId) {
-        setReadErrorByScope(prev => (prev?.scope === key ? null : prev))
+        setDetailErrorByKey(prev => (prev?.key === key ? null : prev))
       }
     } catch (err) {
       if (detailSeqByKey.current.get(key) === seq) {
+        const isLockRefusal = refusedByLock(err)
+        if (isLockRefusal && activeKernelRef.current === targetKernelId && activeAppRef.current === appId && unlockEpochRef.current !== startedUnlock) {
+          void loadDetail(targetKernelId, appId)
+          return
+        }
+        if (isLockRefusal && refusedByLockRef.current.kernelId === targetKernelId) {
+          refusedByLockRef.current.detailAppId = appId
+        }
         const hasRemembered = dataStore
           ? dataStore.view(storeAppDetailResource, targetKernelId, { appId }).state === "data"
           : fallbackDetailsRef.current.has(key)
         if (hasRemembered) {
-          reportBackgroundReadError("store.detail", err)
+          if (!isLockRefusal) reportBackgroundReadError("store.detail", err)
         } else if (activeKernelRef.current === targetKernelId && activeAppRef.current === appId) {
-          setReadErrorByScope({
-            scope: key,
+          setDetailErrorByKey({
+            key,
             message: plainStoreErrorMessage(err, "read"),
+            locked: isLockRefusal,
           })
         }
       }
     } finally {
       if (detailSeqByKey.current.get(key) === seq) {
+        setSettledDetailKey(key)
         setLoadingDetailKey(prev => (prev === key ? null : prev))
       }
     }
@@ -274,6 +343,15 @@ export function useAppStore(
     void loadDetail(kernelId, selectedAppId)
   }, [kernelId, selectedAppId, loadDetail])
 
+  // Refresh Store state immediately when an App is uninstalled from the shell's confirmation dialog.
+  useEffect(() => {
+    if (refreshRevision === lastRefreshRevisionRef.current) return
+    lastRefreshRevisionRef.current = refreshRevision
+    if (!kernelId) return
+    void loadCatalog(kernelId)
+    if (selectedAppId) void loadDetail(kernelId, selectedAppId)
+  }, [refreshRevision, kernelId, selectedAppId, loadCatalog, loadDetail])
+
   // Refresh Store state automatically when another client installs or uninstalls an App on this kernel.
   useEffect(() => {
     if (!kernelId || desktopAppsSig === null) return
@@ -285,10 +363,29 @@ export function useAppStore(
     }
   }, [kernelId, desktopAppsSig, selectedAppId, loadCatalog, loadDetail])
 
-  const showInstallError = useCallback((tracker: StoreInstallTracker, message: string) => {
-    if (activeKernelRef.current !== tracker.kernelId) return
-    setActionErrorByScope({ scope: `${tracker.kernelId}\u0000${activeAppRef.current ?? ""}`, appId: tracker.appId, message })
+  const claimInstallFailure = useCallback((targetKernelId: KernelId, requestId: string) => {
+    if (!passkeyHub?.claimInstallFailure || claimedFailures.current.has(requestId)) return
+    claimedFailures.current.set(requestId, passkeyHub.claimInstallFailure(targetKernelId, requestId))
+  }, [passkeyHub])
+
+  const releaseInstallFailureClaim = useCallback((requestId: string) => {
+    const release = claimedFailures.current.get(requestId)
+    if (!release) return
+    claimedFailures.current.delete(requestId)
+    release()
   }, [])
+
+  const releaseAllInstallFailureClaims = useCallback(() => {
+    for (const release of claimedFailures.current.values()) release()
+    claimedFailures.current.clear()
+  }, [])
+
+  const showInstallError = useCallback((tracker: StoreInstallTracker, message: string, locked = false) => {
+    if (activeKernelRef.current !== tracker.kernelId) return
+    passkeyHub?.acknowledgeInstallFailure?.(tracker.kernelId, tracker.requestId)
+    releaseInstallFailureClaim(tracker.requestId)
+    setActionErrorByKernel({ kernelId: tracker.kernelId, appId: tracker.appId, message, locked })
+  }, [passkeyHub, releaseInstallFailureClaim])
 
   const endInstall = useCallback((requestId: string): StoreInstallTracker | null => {
     const tracker = followed.current.get(requestId) ?? null
@@ -297,25 +394,44 @@ export function useAppStore(
     return tracker
   }, [])
 
-  // Reads what the kernel measured until no install runs on this machine any more. The kernel is the only source: an
-  // install another page or an agent started shows the same way, and one that ended before this page saw it stays silent.
+  // Reads what the kernel measured while Store is open. Installs started outside this page (for example by an agent)
+  // appear the same way; failures that already ended before Store opened stay silent, while new failures show inline.
   const followInstalls = useCallback((targetKernelId: KernelId) => {
     if (followTimer.current) clearTimeout(followTimer.current)
     const run = ++followRun.current
+    const visibility = documentVisibility()
     let failedReads = 0
     const isCurrent = () => followRun.current === run && activeKernelRef.current === targetKernelId
+    const scheduleNext = (delayMs: number) => {
+      if (!isCurrent()) return
+      if (followTimer.current) clearTimeout(followTimer.current)
+      followTimer.current = setTimeout(() => void read(), delayMs)
+    }
     const read = async (): Promise<void> => {
+      const startedUnlock = unlockEpochRef.current
       let listed: readonly StoreInstallProgress[]
       try {
         listed = await readStoreInstalls(req => navigator.requestKernel(targetKernelId, req))
         failedReads = 0
+        if (refusedByLockRef.current.kernelId === targetKernelId) refusedByLockRef.current.installs = false
       } catch (err) {
         if (!isCurrent()) return
+        if (refusedByLock(err)) {
+          if (unlockEpochRef.current !== startedUnlock) {
+            void read()
+            return
+          }
+          if (refusedByLockRef.current.kernelId === targetKernelId) refusedByLockRef.current.installs = true
+          return
+        }
         failedReads += 1
         const waiting = [...followed.current.values()].filter(tracker => tracker.kernelId === targetKernelId)
-        if (waiting.length === 0) return
+        if (waiting.length === 0) {
+          if (visibility.visible()) scheduleNext(Math.min(idleWatchReadMs * 2 ** Math.min(failedReads, 4), 30_000))
+          return
+        }
         if (failedReads < failedReadLimit) {
-          followTimer.current = setTimeout(() => void read(), waitingReadMs)
+          scheduleNext(waitingReadMs)
           return
         }
         for (const tracker of waiting) {
@@ -325,11 +441,23 @@ export function useAppStore(
         return
       }
       if (!isCurrent()) return
+      const isBaseline = !hasBaseline.current.has(targetKernelId)
+      hasBaseline.current.add(targetKernelId)
       const ended: StoreInstallProgress[] = []
+      const externalEnded: StoreInstallProgress[] = []
       let moving = false
       for (const install of listed) {
         if (hasEnded(install)) {
-          if (followed.current.has(install.requestId)) ended.push(install)
+          const endedKey = `${targetKernelId}\u0000${install.requestId}`
+          if (followed.current.has(install.requestId)) {
+            seenEnded.current.add(endedKey)
+            ended.push(install)
+          } else if (isBaseline) {
+            seenEnded.current.add(endedKey)
+          } else if (!seenEnded.current.has(endedKey)) {
+            seenEnded.current.add(endedKey)
+            externalEnded.push(install)
+          }
           continue
         }
         moving ||= install.step !== "awaiting_approval" && install.step !== "queued"
@@ -337,13 +465,15 @@ export function useAppStore(
           appId: install.appId, kernelId: targetKernelId, requestId: install.requestId,
           label: stepLabels[install.step], fraction: storeInstallFraction(install),
         })
+        claimInstallFailure(targetKernelId, install.requestId)
       }
       // The kernel no longer knows it (it restarted): the Store's own state says what happened.
       const lost = [...followed.current.values()].filter(tracker =>
         tracker.kernelId === targetKernelId && !asking.current.has(tracker.requestId)
         && !listed.some(install => install.requestId === tracker.requestId))
       setInstalls([...followed.current.values()].filter(tracker => tracker.kernelId === targetKernelId))
-      if (ended.some(install => install.step === "installed") || lost.length > 0) {
+      const allEnded = [...ended, ...externalEnded]
+      if (allEnded.some(install => install.step === "installed") || lost.length > 0) {
         // The card shows Open before its ring goes, never Get in between.
         await loadCatalog(targetKernelId)
         if (activeAppRef.current) await loadDetail(targetKernelId, activeAppRef.current)
@@ -351,24 +481,100 @@ export function useAppStore(
       for (const install of ended) {
         const tracker = endInstall(install.requestId)
         if (tracker && install.step === "failed") showInstallError(tracker, installFailureMessage(install.failure))
+        else releaseInstallFailureClaim(install.requestId)
+        if (tracker && install.step === "installed") {
+          setActionErrorByKernel(prev => (prev && prev.kernelId === targetKernelId && prev.appId === tracker.appId ? null : prev))
+        }
       }
-      for (const tracker of lost) endInstall(tracker.requestId)
+      for (const install of externalEnded) {
+        if (install.step === "failed") {
+          showInstallError(
+            { appId: install.appId, kernelId: targetKernelId, requestId: install.requestId, label: stepLabels.failed, fraction: null },
+            installFailureMessage(install.failure),
+          )
+        } else if (install.step === "installed") {
+          setActionErrorByKernel(prev => (prev && prev.kernelId === targetKernelId && prev.appId === install.appId ? null : prev))
+        }
+      }
+      for (const tracker of lost) {
+        endInstall(tracker.requestId)
+        releaseInstallFailureClaim(tracker.requestId)
+      }
       if (!isCurrent()) return
       const waiting = [...followed.current.values()].some(tracker => tracker.kernelId === targetKernelId)
-      if (waiting) followTimer.current = setTimeout(() => void read(), moving || asking.current.size > 0 ? progressReadMs : waitingReadMs)
+      if (waiting) scheduleNext(moving || asking.current.size > 0 ? progressReadMs : waitingReadMs)
+      else if (visibility.visible()) scheduleNext(idleWatchReadMs)
     }
+    const offVisibility = visibility.onChange(() => {
+      if (!isCurrent()) return
+      if (!visibility.visible()) {
+        const waiting = [...followed.current.values()].some(tracker => tracker.kernelId === targetKernelId)
+        if (!waiting && followTimer.current) {
+          clearTimeout(followTimer.current)
+          followTimer.current = null
+        }
+        return
+      }
+      failedReads = 0
+      scheduleNext(0)
+    })
     void read()
-  }, [navigator, loadCatalog, loadDetail, endInstall, showInstallError])
+    return () => {
+      offVisibility()
+      if (followRun.current === run && followTimer.current) {
+        clearTimeout(followTimer.current)
+        followTimer.current = null
+      }
+    }
+  }, [navigator, loadCatalog, loadDetail, endInstall, showInstallError, claimInstallFailure, releaseInstallFailureClaim])
+
+  const stopFollow = useRef<(() => void) | null>(null)
 
   // An install that already runs on this machine (this page was reloaded, or another one started it) shows its ring.
   useEffect(() => {
     setInstalls([])
-    if (kernelId) followInstalls(kernelId)
+    stopFollow.current?.()
+    stopFollow.current = null
+    if (kernelId) {
+      hasBaseline.current.delete(kernelId)
+      stopFollow.current = followInstalls(kernelId)
+    }
     return () => {
       followRun.current += 1
+      stopFollow.current?.()
+      stopFollow.current = null
       if (followTimer.current) clearTimeout(followTimer.current)
+      releaseAllInstallFailureClaims()
     }
-  }, [kernelId, followInstalls])
+  }, [kernelId, followInstalls, releaseAllInstallFailureClaims])
+
+  // Re-read Store catalog, detail, and running installs right after the locked device unlocks.
+  useEffect(() => {
+    const prev = lockStateRef.current
+    const unlocked = prev.kernelId === kernelId && prev.locked && !kernelLocked
+    lockStateRef.current = { kernelId, locked: kernelLocked }
+    if (!unlocked || !kernelId) return
+    unlockEpochRef.current += 1
+    setCatalogErrorByKernel(current => (current?.locked && current.kernelId === kernelId ? null : current))
+    setDetailErrorByKey(current => (current?.locked && current.key.startsWith(`${kernelId}\u0000`) ? null : current))
+    setActionErrorByKernel(current => (current?.locked && current.kernelId === kernelId ? null : current))
+    const pending = refusedByLockRef.current
+    if (pending.kernelId !== kernelId) return
+    if (pending.catalog) {
+      pending.catalog = false
+      void loadCatalog(kernelId)
+    }
+    if (selectedAppId && pending.detailAppId === selectedAppId) {
+      pending.detailAppId = null
+      void loadDetail(kernelId, selectedAppId)
+    }
+    const hasTrackedInstalls = [...followed.current.values()].some(tracker => tracker.kernelId === kernelId)
+    if (pending.installs || hasTrackedInstalls) {
+      pending.installs = false
+      stopFollow.current?.()
+      stopFollow.current = followInstalls(kernelId)
+    }
+  }, [kernelId, kernelLocked, selectedAppId, loadCatalog, loadDetail, followInstalls])
 
   const installing = installs.length > 0
 
@@ -379,24 +585,29 @@ export function useAppStore(
     const tracker: StoreInstallTracker = { appId: app.appId, kernelId: targetKernelId, requestId, label: "Installing…", fraction: null }
     followed.current.set(requestId, tracker)
     asking.current.add(requestId)
+    claimInstallFailure(targetKernelId, requestId)
     setInstalls([tracker])
-    setActionErrorByScope(null)
+    setActionErrorByKernel(null)
     const asked = installStoreApp(req => navigator.requestKernel(targetKernelId, req), {
       appId: app.appId,
       version: app.version,
       requestId,
     })
-    followInstalls(targetKernelId)
+    stopFollow.current?.()
+    stopFollow.current = followInstalls(targetKernelId)
     try {
       await asked
       asking.current.delete(requestId)
     } catch (err) {
       asking.current.delete(requestId)
-      // A lost answer is not a failed install: while the kernel still works on it, the ring goes on.
-      const running = await readStoreInstalls(req => navigator.requestKernel(targetKernelId, req))
-        .then(listed => listed.some(install => install.requestId === requestId && !hasEnded(install)), () => false)
-      if (running) return
-      if (endInstall(requestId)) showInstallError(tracker, plainStoreErrorMessage(err, "install"))
+      const isLockRefusal = refusedByLock(err)
+      if (!isLockRefusal) {
+        // A lost answer is not a failed install: while the kernel still works on it, the ring goes on.
+        const running = await readStoreInstalls(req => navigator.requestKernel(targetKernelId, req))
+          .then(listed => listed.some(install => install.requestId === requestId && !hasEnded(install)), () => false)
+        if (running) return
+      }
+      if (endInstall(requestId)) showInstallError(tracker, plainStoreErrorMessage(err, "install"), isLockRefusal)
     }
   })
 
@@ -407,9 +618,65 @@ export function useAppStore(
     [installAction],
   )
 
+  const uninstallAction = useAction("store.uninstall", async (app: StoreAppDetail, kernelName: string) => {
+    const targetKernelId = activeKernelRef.current
+    if (!targetKernelId || !app.installationId || installing) return
+    setUninstallingScope({ kernelId: targetKernelId, appId: app.appId })
+    setActionErrorByKernel(null)
+    try {
+      const outcome = await uninstallInstalledApp(navigator, {
+        kernelId: targetKernelId,
+        installationId: app.installationId,
+        appId: app.appId,
+        ...(app.generation ? { generation: app.generation } : {}),
+        deleteData: false,
+      })
+      if (!outcome.ok) {
+        if (activeKernelRef.current === targetKernelId) {
+          setActionErrorByKernel({
+            kernelId: targetKernelId,
+            appId: app.appId,
+            message: outcome.message,
+          })
+        }
+        return
+      }
+      const target: UninstallAppTarget = {
+        kernelId: targetKernelId,
+        kernelName,
+        installationId: app.installationId,
+        appId: app.appId,
+        name: app.displayName,
+        channel: "release",
+        ...(app.generation ? { generation: app.generation } : {}),
+      }
+      onAppUninstalledRef.current?.(target, dismiss => navigator.watchKernelResource(targetKernelId, appInstallationsResource, undefined, {}, listed => {
+        const restored = listed.some(entry => {
+          if (!entry.hasActiveRelease || entry.appId !== target.appId) return false
+          if (entry.installationId !== target.installationId) return false
+          return entry.generation !== undefined && BigInt(entry.generation) > BigInt(outcome.removedGeneration)
+        })
+        if (restored) dismiss()
+      }))
+      await loadCatalog(targetKernelId)
+      if (activeKernelRef.current === targetKernelId && activeAppRef.current === app.appId) {
+        await loadDetail(targetKernelId, app.appId)
+      }
+    } finally {
+      setUninstallingScope(prev => (prev && prev.kernelId === targetKernelId && prev.appId === app.appId ? null : prev))
+    }
+  })
+
+  const startUninstall = useCallback(
+    async (app: StoreAppDetail, kernelName: string) => {
+      await uninstallAction.run(app, kernelName)
+    },
+    [uninstallAction],
+  )
+
   const retry = useCallback(() => {
     if (!kernelId) return
-    setActionErrorByScope(null)
+    setActionErrorByKernel(null)
     void loadCatalog(kernelId)
     if (selectedAppId) void loadDetail(kernelId, selectedAppId)
   }, [kernelId, selectedAppId, loadCatalog, loadDetail])
@@ -430,12 +697,21 @@ export function useAppStore(
     : null
   const detail: StoreAppDetail | null = rawDetail && rawDetail.appId === selectedAppId ? rawDetail : null
 
-  const loading = kernelId !== null && loadingCatalogFor === kernelId
-  const detailLoading = kernelId !== null && selectedAppId !== null && loadingDetailKey === detailKey(kernelId, selectedAppId)
-  const error = readErrorByScope && readErrorByScope.scope === currentScope ? readErrorByScope.message : null
-  const actionError: StoreActionError | null = actionErrorByScope && actionErrorByScope.scope === currentScope
+  const catalogError = kernelId && catalogErrorByKernel?.kernelId === kernelId ? catalogErrorByKernel.message : null
+  const currentDetailKey = kernelId && selectedAppId ? detailKey(kernelId, selectedAppId) : null
+  const detailError = currentDetailKey && detailErrorByKey?.key === currentDetailKey ? detailErrorByKey.message : null
+  const error = selectedAppId ? (detailError ?? catalogError) : catalogError
+  const loading = kernelId !== null
+    && (loadingCatalogFor === kernelId || (activeCatalog === null && catalogError === null && settledCatalogFor !== kernelId))
+  const detailLoading = kernelId !== null && currentDetailKey !== null
+    && (loadingDetailKey === currentDetailKey || (detail === null && detailError === null && settledDetailKey !== currentDetailKey))
+  const locked = kernelLocked || Boolean(
+    (catalogError && catalogErrorByKernel?.locked) || (detailError && detailErrorByKey?.locked)
+  )
+  const actionError: StoreActionError | null = actionErrorByScope && actionErrorByScope.kernelId === kernelId && (!selectedAppId || selectedAppId === actionErrorByScope.appId)
     ? { appId: actionErrorByScope.appId, message: actionErrorByScope.message }
     : null
 
-  return { apps, notConfigured, loading, error, actionError, detail, detailLoading, installs, installing, startInstall, retry }
+  const uninstallingAppId = uninstallingScope && uninstallingScope.kernelId === kernelId ? uninstallingScope.appId : null
+  return { apps, notConfigured, loading, locked, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry }
 }

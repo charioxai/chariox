@@ -272,7 +272,11 @@ test("in the narrow Room bar nothing lies over an icon: a press on it opens its 
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
       await page.mouse.down()
       await page.mouse.up()
-      await page.waitForTimeout(200)
+      // A busy renderer may not start painting the hover until after a wall-clock delay.
+      // Check the final opacity once the button's own transition finishes.
+      await extra.evaluate(async node => {
+        await Promise.all(node.getAnimations().filter(animation => animation instanceof CSSTransition && animation.transitionProperty === "opacity").map(animation => animation.finished))
+      })
       const under = await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest("button")?.dataset.view ?? null, [box.x + box.width / 2, box.y + box.height / 2])
       assert.equal(under, view, `${view} at ${width} px, ${narrow ? "narrow" : "wide"}`)
       assert.equal(await extra.evaluate(node => getComputedStyle(node).visibility === "visible" && getComputedStyle(node).opacity === "1"), !narrow, `the button beside ${view}`)
@@ -652,6 +656,70 @@ test("conversation status notice wraps so permission change value stays readable
     assert.equal(report.clipped, false, `${spec.name} status notice must not clip horizontally (${JSON.stringify(report)})`)
     assert.notEqual(report.whiteSpace, "nowrap", `${spec.name} status notice must allow wrapping (${JSON.stringify(report)})`)
     assert.ok(report.chevronOverflow <= 1, `${spec.name} chevron must stay inside header (${JSON.stringify(report)})`)
+    await page.close()
+  }
+})
+
+// Row 2511: In a narrow pane (such as a Room showing an agent and sub-agent side by side on a 390 px phone),
+// the "status" label stacks above the notice text so the text uses the full pane width instead of a 3-letter column.
+test("row 2511: status notice stacks label above full-width text in a narrow side-by-side phone pane and stays inline when wide", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { freeformStyles } = await import("@chariox/ui-shell/styles/freeform")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const noticeText = "A message from agent-1 is waiting for worker, which you stopped. It is delivered after your next prompt to worker, or once worker gets a new parent."
+  for (const spec of [
+    { name: "narrow-140-14px", paneWidth: 140, textSize: "14px", stacked: true },
+    { name: "narrow-156-20px", paneWidth: 156, textSize: "20px", stacked: true },
+    { name: "wide-420-14px", paneWidth: 420, textSize: "14px", stacked: false },
+  ]) {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}\n${freeformStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light" style="--ui-text:${spec.textSize};--ui-text-user:${spec.textSize};font-size:${spec.textSize}">
+        <div class="shell variant-a" style="display:block;width:${spec.paneWidth}px;box-sizing:border-box">
+          <section class="freeform-message freeform-agent-output freeform-status-output freeform-collapsible-output" data-expanded="false">
+            <button class="freeform-blob-header" type="button" data-freeform-blob-toggle aria-expanded="false">
+              <span class="freeform-blob-title">status</span>
+              <span class="freeform-blob-action">${noticeText}</span>
+              <span class="freeform-blob-chevron" aria-hidden="true">&gt;</span>
+            </button>
+          </section>
+        </div>
+      </div></body></html>`)
+    const report = await page.evaluate(() => {
+      const header = document.querySelector(".freeform-blob-header").getBoundingClientRect()
+      const title = document.querySelector(".freeform-blob-title").getBoundingClientRect()
+      const actionEl = document.querySelector(".freeform-blob-action")
+      const action = actionEl.getBoundingClientRect()
+      const chevron = document.querySelector(".freeform-blob-chevron").getBoundingClientRect()
+      return {
+        headerWidth: Math.round(header.width),
+        titleLeft: Math.round(title.left),
+        titleTop: Math.round(title.top),
+        titleBottom: Math.round(title.bottom),
+        titleRight: Math.round(title.right),
+        actionLeft: Math.round(action.left),
+        actionTop: Math.round(action.top),
+        actionWidth: Math.round(action.width),
+        actionScrollWidth: actionEl.scrollWidth,
+        actionClientWidth: actionEl.clientWidth,
+        chevronTop: Math.round(chevron.top),
+        chevronRight: Math.round(chevron.right),
+        headerRight: Math.round(header.right),
+      }
+    })
+    assert.ok(report.actionScrollWidth <= report.actionClientWidth + 1, `${spec.name} must not clip horizontally (${JSON.stringify(report)})`)
+    assert.ok(report.chevronRight <= report.headerRight + 1, `${spec.name} chevron must stay inside header (${JSON.stringify(report)})`)
+    if (spec.stacked) {
+      assert.ok(report.actionTop >= report.titleBottom - 1, `${spec.name} status label must sit above notice text (${JSON.stringify(report)})`)
+      assert.ok(Math.abs(report.actionLeft - report.titleLeft) <= 1, `${spec.name} notice text must start at left edge (${JSON.stringify(report)})`)
+      assert.ok(report.actionWidth >= report.headerWidth - 2, `${spec.name} notice text must use full pane width (${JSON.stringify(report)})`)
+      assert.ok(report.chevronTop < report.actionTop, `${spec.name} chevron stays on the title row (${JSON.stringify(report)})`)
+    } else {
+      assert.ok(Math.abs(report.actionTop - report.titleTop) <= 4, `${spec.name} wide pane keeps label inline with notice (${JSON.stringify(report)})`)
+      assert.ok(report.actionLeft > report.titleRight, `${spec.name} wide pane places notice to the right of label (${JSON.stringify(report)})`)
+    }
     await page.close()
   }
 })

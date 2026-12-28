@@ -176,6 +176,7 @@ async fn owner_context_review_rejects_sudo() {
                     custom_reply: None,
                     passkey: None,
                     passkey_remember_minutes: None,
+                    files: None,
                 })
             )
             .is_err(),
@@ -803,6 +804,7 @@ async fn sudo_cannot_mint_authority_answer_sudo_popup_or_submit_passkeys() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     assert!(f
         .state
@@ -1700,6 +1702,7 @@ async fn external_sudo_submit_prompt_whitespace_is_refusable(text: &str) {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             },
         )
         .await
@@ -1878,6 +1881,7 @@ async fn external_sudo_popup_names_os_requester_target_session_and_full_prompt()
         custom_reply: None,
         passkey: Some(ApprovalPasskey::new(PASSKEY)),
         passkey_remember_minutes: None,
+        files: None,
     };
     assert!(f
         .state
@@ -1983,6 +1987,7 @@ async fn external_sudo_revoked_holder_cancels_popup_and_busy_queue() {
                         custom_reply: None,
                         passkey: Some(ApprovalPasskey::new(PASSKEY)),
                         passkey_remember_minutes: None,
+                        files: None,
                     },
                 )
                 .await
@@ -2061,6 +2066,7 @@ async fn remote_sudo_request_raises_the_popup_here_and_ends_with_the_origin_gran
                         custom_reply: None,
                         passkey: Some(ApprovalPasskey::new(PASSKEY)),
                         passkey_remember_minutes: None,
+                        files: None,
                     },
                 )
                 .await
@@ -2106,6 +2112,7 @@ async fn a_remote_requester_whose_origin_goes_silent_ends_here_without_any_repor
                         custom_reply: None,
                         passkey: Some(ApprovalPasskey::new(PASSKEY)),
                         passkey_remember_minutes: None,
+                        files: None,
                     },
                 )
                 .await

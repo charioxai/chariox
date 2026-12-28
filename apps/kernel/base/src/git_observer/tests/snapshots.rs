@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::super::{
     CompletedGitTurnSnapshot, CompletedGitTurnSnapshotStore, CompletedTurnSettlementStatus,
     GitTurnSnapshotStore,
@@ -51,6 +54,30 @@ fn queued_prompt_snapshot_does_not_replace_completed_prompt_snapshot() {
     assert_eq!(
         snapshots.get("provider-run-1", "prompt-2"),
         Some(promoted_prompt)
+    );
+}
+
+#[test]
+fn put_back_after_next_turn_started_does_not_resurrect_ended_snapshot() {
+    let snapshots = GitTurnSnapshotStore::default();
+    let first = tracked_snapshot(false, "");
+    let mut second = first.clone();
+    second.prompt_id = "prompt-2".to_string();
+    second.turn_id = "prompt-2".to_string();
+
+    snapshots.replace_for_provider_run(first.clone());
+    let (taken, _, ended) = snapshots
+        .take_for_provider_run_to_observe("provider-run-1")
+        .expect("first turn snapshot should be taken");
+    assert_eq!(taken.prompt_id, "prompt-1");
+
+    snapshots.replace_for_provider_run(second.clone());
+    snapshots.put_back_if_no_next_turn(taken, &ended);
+
+    assert_eq!(snapshots.get("provider-run-1", "prompt-1"), None);
+    assert_eq!(
+        snapshots.get_for_provider_run("provider-run-1"),
+        Some(second)
     );
 }
 

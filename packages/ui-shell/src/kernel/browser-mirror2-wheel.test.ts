@@ -8,6 +8,7 @@ type FakeEl = {
   ownerDocument: FakeDoc
   parentElement: FakeEl | null
   assignedSlot: FakeEl | null
+  hasAttribute: (name: string) => boolean
   isConnected: boolean
   scrollLeft: number
   scrollTop: number
@@ -51,6 +52,7 @@ function makeFakeDoc(styles: WeakMap<FakeEl, FakeStyle>): { doc: FakeDoc; makeEl
       ownerDocument: doc,
       parentElement: null,
       assignedSlot: null,
+      hasAttribute: () => false,
       isConnected: true,
       scrollLeft: 0,
       scrollTop: 0,
@@ -119,4 +121,42 @@ test('Mirror2Wheel respects CSS Containment 2 body overflow propagation and inde
   assert.equal(wheel3.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100), 'native')
   assert.equal(doc.defaultView.scrollY, windowY)
   wheel3.close()
+})
+
+test('Mirror2Wheel notifies onWrite synchronously on glide steps including post-stall final step, and skips settle', () => {
+  const styles = new WeakMap<FakeEl, FakeStyle>()
+  const { doc, makeEl } = makeFakeDoc(styles)
+  const child = makeEl({}, { parentElement: doc.body })
+  const callbacks: FrameRequestCallback[] = []
+  const writes: number[] = []
+  const wheel = new Mirror2Wheel(
+    fn => { callbacks.push(fn); return callbacks.length },
+    () => {},
+    () => false,
+    el => { writes.push((el as unknown as FakeEl) === doc.scrollingElement ? doc.defaultView.scrollY : el.scrollTop) },
+  )
+  assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100, doc as unknown as Document), 'scrolled')
+  assert.equal(writes.length, 1, 'initial slice in take() notifies onWrite synchronously')
+  assert.ok(writes[0]! > 0 && writes[0]! < 120)
+  // Simulate a >500ms frame stall before the final rAF tick finishes the glide.
+  const origNow = performance.now
+  performance.now = () => 750
+  try {
+    const tick = callbacks.shift()!
+    tick(750)
+  } finally {
+    performance.now = origNow
+  }
+  assert.equal(doc.defaultView.scrollY, 120)
+  assert.equal(wheel.active(doc as unknown as Node), false)
+  assert.deepEqual(writes.at(-1), 120, 'final post-stall step notifies onWrite synchronously before glide removal')
+
+  // settle() handles its own scroll_to reporting and must not fire onWrite.
+  const beforeSettle = writes.length
+  assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 1000, doc as unknown as Document), 'scrolled')
+  assert.equal(writes.length, beforeSettle + 1)
+  wheel.settle()
+  assert.equal(doc.defaultView.scrollY, 240)
+  assert.equal(writes.length, beforeSettle + 1, 'settle() does not double-fire onWrite')
+  wheel.close()
 })

@@ -1383,17 +1383,12 @@ impl KernelRuntimeState {
                 selections.clone(),
             )?;
             let selections = if original.remote_execution().is_none() {
-                let catalog_wait = if context.at_turn_end {
-                    super::agent_model_resolution::CatalogWait::HeldOnly
-                } else {
-                    super::agent_model_resolution::CatalogWait::Discover
-                };
                 self.resolve_updated_agent_selection(
                     caller_user_id,
                     &original,
                     &target,
                     selections,
-                    catalog_wait,
+                    context.at_turn_end,
                 )
                 .await?
             } else {

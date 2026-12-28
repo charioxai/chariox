@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Claude Code's own terminal as an agent pane (docs/PROTOCOL.md section 3.3.2.1). The run's
 //! MCP notification stream reads the kernel's pane feed and translates it: the status line
 //! shows it, a card opens as Claude's own MCP elicitation dialog, and a model or mode switch
@@ -33,7 +35,11 @@ static DIALOGS: LazyLock<Mutex<HashMap<String, Dialog>>> = LazyLock::new(Default
 
 // A reconnect belongs to the same provider run: it keeps dismissals and observed
 // settings. Only a live GET owns a dialog offer. Discard ended runs whenever another terminal connects or answers.
-static RUN_PANES: LazyLock<Mutex<HashMap<String, RunPane>>> = LazyLock::new(Default::default);
+// Keyed by (router pointer, run_id) so distinct routers in the same process (such as parallel tests)
+// never share or evict each other's pane state.
+type RunPaneKey = (usize, String);
+
+static RUN_PANES: LazyLock<Mutex<HashMap<RunPaneKey, RunPane>>> = LazyLock::new(Default::default);
 
 #[cfg(test)]
 pub mod test_pause;
@@ -61,23 +67,29 @@ struct OpenDialog {
     card_id: String,
 }
 
+fn router_key(router: &Arc<CommandRouter>) -> usize {
+    Arc::as_ptr(router) as usize
+}
+
 fn run_state(router: &Arc<CommandRouter>, token: &str, run_id: &str) -> Arc<Mutex<RunPaneState>> {
+    let key_router = router_key(router);
     let mut panes = RUN_PANES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    panes.retain(|id, pane| {
+    panes.retain(|(pane_router, id), pane| {
         let running = pane.router.upgrade().is_some_and(|router| {
             router
                 .runtime_mcp_catalog_run(&pane.token)
                 .is_some_and(|run| run.id() == id)
         });
         if !running {
-            dialogs().retain(|_, dialog| &dialog.run_id != id);
+            dialogs()
+                .retain(|_, dialog| !(dialog.router_key == *pane_router && dialog.run_id == *id));
         }
         running
     });
     panes
-        .entry(run_id.to_string())
+        .entry((key_router, run_id.to_string()))
         .or_insert_with(|| RunPane {
             router: Arc::downgrade(router),
             token: token.to_string(),
@@ -89,6 +101,7 @@ fn run_state(router: &Arc<CommandRouter>, token: &str, run_id: &str) -> Arc<Mute
 
 #[derive(Debug, Clone, PartialEq)]
 struct Dialog {
+    router_key: usize,
     run_id: String,
     session_id: String,
     owner_user_id: String,
@@ -288,7 +301,12 @@ impl Pane {
                     .as_ref()
                     .is_some_and(|open| open.stream_id == self.stream_id);
                 if owns_offer {
-                    test_pause::at(&self.run_id, test_pause::Point::OwnerBeforeFeedRead).await;
+                    test_pause::at(
+                        self.router.as_ptr() as usize,
+                        &self.run_id,
+                        test_pause::Point::OwnerBeforeFeedRead,
+                    )
+                    .await;
                 }
             }
             self.read_feed(router).await;
@@ -303,7 +321,12 @@ impl Pane {
                 .as_ref()
                 .is_some_and(|open| open.stream_id != self.stream_id);
             if behind_another_offer {
-                test_pause::at(&self.run_id, test_pause::Point::FeedReadBehindOffer).await;
+                test_pause::at(
+                    self.router.as_ptr() as usize,
+                    &self.run_id,
+                    test_pause::Point::FeedReadBehindOffer,
+                )
+                .await;
             }
         }
         let Some(feed) = &self.feed else {
@@ -349,6 +372,7 @@ impl Pane {
             if let Some((request, dialog)) = next.and_then(|card| dialog_for(card, feed)) {
                 let request_id = next_request_id();
                 let dialog = Dialog {
+                    router_key: self.router.as_ptr() as usize,
                     run_id: self.run_id.clone(),
                     session_id: self.session_id.clone(),
                     owner_user_id: self.owner_user_id.clone(),
@@ -680,6 +704,7 @@ fn answer_for(dialog: &Dialog, result: &Value) -> Option<RespondToInteractionReq
         custom_reply,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     if let (Some(reply_choice), Some(reply)) = (reply_choice, field("reply")) {
         return Some(respond(reply_choice, Some(reply.to_string())));
@@ -709,6 +734,7 @@ pub async fn answer(router: Arc<CommandRouter>, token: &str, payload: &Value) {
     let Some(run) = router.runtime_mcp_catalog_run(token) else {
         return;
     };
+    let key_router = router_key(&router);
     let state = run_state(&router, token, run.id());
     let dialog = {
         let mut state = state
@@ -716,7 +742,7 @@ pub async fn answer(router: Arc<CommandRouter>, token: &str, payload: &Value) {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut dialogs = dialogs();
         match dialogs.get(request_id) {
-            Some(dialog) if dialog.run_id == run.id() => {
+            Some(dialog) if dialog.router_key == key_router && dialog.run_id == run.id() => {
                 let dialog = dialogs.remove(request_id).expect("the run owns the dialog");
                 // Consuming a POST and recording its dismissal use the same offer
                 // lock as GET drop/reoffer, so disconnect cannot reopen it midway.
@@ -730,7 +756,7 @@ pub async fn answer(router: Arc<CommandRouter>, token: &str, payload: &Value) {
         return;
     };
     #[cfg(test)]
-    test_pause::at(request_id, test_pause::Point::AnswerTaken).await;
+    test_pause::at(key_router, request_id, test_pause::Point::AnswerTaken).await;
     let Some(answer) = payload
         .get("result")
         .and_then(|result| answer_for(&dialog, result))

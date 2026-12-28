@@ -1348,8 +1348,6 @@ impl LeasedTree {
                 tokio::time::Instant::now() < deadline,
                 "the home must take the worker's word that the stopped turn is over"
             );
-            // Its refusal of the stop evicts its cached key once the home has read it.
-            self.worker_back().await;
             let envelope = tokio::select! {
                 Some(envelope) = self.priority_rx.recv() => envelope,
                 () = tokio::time::sleep(std::time::Duration::from_millis(20)) => continue,
@@ -1654,9 +1652,6 @@ async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
         .unwrap()
         .expect("settled cancellation should succeed")
         .expect("remote cancellation should be handled");
-    // Any peer error response evicts the cached worker key; restore it since the worker is still
-    // online in this in-memory relay fixture.
-    tree.worker_back().await;
 
     let active_prompt = |tree: &LeasedTree| {
         let session = tree
@@ -1688,37 +1683,62 @@ async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
 
     // Let the worker apply the new limits for the moved subtree.
     tree.answer(waiting).await;
-    let mut submitted_fresh_turn: Option<String> = None;
-    loop {
-        tokio::select! {
-            result = &mut placement => {
-                result.unwrap().unwrap();
-                break;
-            }
-            Some(envelope) = tree.priority_rx.recv() => {
-                let (request_id, request) = tree.read_peer_request(envelope);
-                match request {
-                    RelayPeerRequest::Ping { value } => {
-                        tree.answer_ping(request_id, value).await;
-                    }
-                    RelayPeerRequest::UpdateLeasedAgentConfig {
-                        leased_agent_id,
-                        execution_mode,
-                        permission_level,
-                    } => {
-                        tree.answer((request_id, leased_agent_id, execution_mode, permission_level))
-                            .await;
-                    }
-                    RelayPeerRequest::SubmitLeasedPrompt {
-                        leased_agent_id: req_agent,
-                        prompt,
-                        ..
-                    } if req_agent == leased_agent_id => {
-                        submitted_fresh_turn = Some(prompt);
-                    }
-                    other => panic!("unexpected worker request during handover: {other:?}"),
+    // The worker submission can race placement completion. Both can also race the last
+    // projection drain: the lifecycle sweep and immediate settlement may both have asked
+    // about the stopped run before either one discharged the stop.
+    let mut placed = false;
+    let mut submitted_fresh_turn = None;
+    while !placed || submitted_fresh_turn.is_none() {
+        let (request_id, request) = if placed {
+            tree.next_peer_request().await
+        } else {
+            tokio::select! {
+                result = &mut placement => {
+                    result.unwrap().unwrap();
+                    placed = true;
+                    continue;
                 }
+                envelope = tree.priority_rx.recv() => tree.read_peer_request(envelope.unwrap()),
             }
+        };
+        match request {
+            RelayPeerRequest::Ping { value } => tree.answer_ping(request_id, value).await,
+            RelayPeerRequest::UpdateLeasedAgentConfig {
+                leased_agent_id,
+                execution_mode,
+                permission_level,
+            } if !placed => {
+                tree.answer((
+                    request_id,
+                    leased_agent_id,
+                    execution_mode,
+                    permission_level,
+                ))
+                .await;
+            }
+            RelayPeerRequest::DrainLeasedRuntimeProjection {
+                leased_agent_id: req_agent,
+                provider_run_id,
+                pump_output: true,
+                acknowledged_projection_sequence: 0,
+            } if req_agent == leased_agent_id && provider_run_id == worker_run_id => {
+                tree.respond(
+                    request_id,
+                    RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                        event: None,
+                        projection_sequence: None,
+                    },
+                )
+                .await;
+            }
+            RelayPeerRequest::SubmitLeasedPrompt {
+                leased_agent_id: req_agent,
+                prompt,
+                ..
+            } if req_agent == leased_agent_id && submitted_fresh_turn.is_none() => {
+                submitted_fresh_turn = Some(prompt);
+            }
+            other => panic!("unexpected worker request during handover: {other:?}"),
         }
     }
 
@@ -1729,23 +1749,6 @@ async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
         .last()
         .is_some_and(AgentTaskExecution::stopped_by_owner);
     assert!(!stopped, "the applied move lifts the owner's Stop");
-
-    // The worker submission can race placement completion. Observe that handoff
-    // before checking which prompt the home kernel has bound to the turn.
-    if submitted_fresh_turn.is_none() {
-        let (_, request) = tree.next_peer_request().await;
-        match request {
-            RelayPeerRequest::SubmitLeasedPrompt {
-                leased_agent_id: req_agent,
-                prompt,
-                ..
-            } => {
-                assert_eq!(req_agent, leased_agent_id);
-                submitted_fresh_turn = Some(prompt);
-            }
-            other => panic!("expected SubmitLeasedPrompt for the fresh turn, got {other:?}"),
-        }
-    }
 
     let delivered_event = store
         .agent_inbox(&tree.room, &child, 0)

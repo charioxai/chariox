@@ -9,7 +9,7 @@ use crate::local::{DestroyAgentRequest, LocalDaemonRequest};
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::state::peer_agent_inbound::peer_spawn_key;
 use crate::transport::relay_peer::{
-    RelayPeerRequest, RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION,
+    RelayPeerRequest, RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION,
 };
 use std::time::Duration;
 
@@ -124,13 +124,13 @@ impl CommandRouter {
         request: RelayPeerRequest,
     ) -> Result<RelayPeerResponse, DaemonError> {
         let RelayPeerRequest::DeleteRoomPeer {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id,
             sender: _,
         } = request
         else {
             return Err(crate::durable_state::agent_lifecycle::error(
-                "peer agent protocol version mismatch",
+                crate::transport::relay_peer::PEER_AGENT_VERSION_MISMATCH,
             ));
         };
         if request_id.trim().is_empty() || request_id.len() > 128 {
@@ -143,7 +143,7 @@ impl CommandRouter {
             .claim_peer_spawn_when_free(kernel, &request_id)
             .await;
         let deleted = |duplicate| RelayPeerResponse::RoomPeerDeleted {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             duplicate,
         };
         let spawn_key = peer_spawn_key(kernel, &request_id);
@@ -169,7 +169,7 @@ impl CommandRouter {
             .peer_room_of_owner(owner, peer.session_id())
         {
             return Ok(RelayPeerResponse::PeerAgentRefused {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 refusal,
             });
         }

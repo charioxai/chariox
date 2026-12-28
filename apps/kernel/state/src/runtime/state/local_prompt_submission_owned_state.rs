@@ -1,9 +1,18 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local prompt admission and queueing mutations.
 //!
 //! This module owns admitting a prepared prompt onto a local agent/provider run and producing the
 //! prompt dispatch envelope when the prompt starts immediately.
 
 use super::*;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Runs once on a submission's thread after it read whether the agent has a turn, before it
+    /// looks at the agent's run.
+    pub static AFTER_ACTIVE_TURN_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
 
 impl KernelRuntimeOwnedState {
     pub fn submit_local_prepared_prompt(
@@ -153,6 +162,12 @@ impl KernelRuntimeOwnedState {
             .prompt_state_owner
             .active_prompt_for_agent(&session, &target_agent_id)
             .is_some();
+        #[cfg(any(test, feature = "test-support"))]
+        AFTER_ACTIVE_TURN_READ.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         let has_queued = self
             .prompt_state_owner
             .peek_next_queued_prompt(&session, &target_agent_id)
@@ -178,10 +193,26 @@ impl KernelRuntimeOwnedState {
                 }
                 Some(provider_run_id.to_string())
             }
-            None => self
-                .provider_store
-                .get_run_for_agent(&session_id, &target_agent_id)
-                .map(|run| run.id().to_string()),
+            None => {
+                let candidate = self
+                    .provider_store
+                    .get_run_for_agent(&session_id, &target_agent_id)
+                    .map(|run| run.id().to_string());
+                if let Some(id) = candidate.as_deref() {
+                    // A turn seen above may have ended since. This prompt then starts at once and
+                    // needs a run to start on: it takes the dead one, and its dispatch replaces it.
+                    if !queued_while_active
+                        && self.provider_store.provider_child_exited_while_idle(id)
+                        && !self.end_runs_whose_idle_process_exited(Some(id)).is_empty()
+                    {
+                        None
+                    } else {
+                        candidate
+                    }
+                } else {
+                    None
+                }
+            }
         };
         let mut selected_run = provider_run_id
             .as_deref()
@@ -385,7 +416,7 @@ impl KernelRuntimeOwnedState {
             crate::session::PromptSubmissionOutcome::Queued { prompt }
                 if !crate::session::is_internal_prompt_echo_id(prompt.id()) =>
             {
-                self.record_notice_for_agent(
+                self.record_internal_notice_for_agent(
                     &session_id,
                     provider_run_id.as_deref(),
                     Some(&target_agent_id),

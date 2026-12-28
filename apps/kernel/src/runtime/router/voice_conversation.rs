@@ -18,8 +18,11 @@ use crate::runtime::command::KernelCommand;
 use crate::runtime::state::PromptAnswer;
 use crate::session::PromptSubmissionOutcome;
 use crate::voice::conversation::{conversation_error, NewConversation, NewReadAloud};
+use crate::voice::replies::{Piece, ReplySignal, SentenceSplitter};
+use crate::voice::spoken::{prepare_spoken_text, DEFAULT_MAX_SPOKEN_CHARS};
 use crate::voice_capabilities::{
-    AgentPromptHandler, AgentToolInvocation, LiveVoiceMode, LiveVoicePick, SpokenAgentToolBridge,
+    AgentToolInvoker, AgentToolOutcome, BoxFuture, LiveVoiceMode, LiveVoicePick,
+    ToolInvocationOutcome, EMPTY_AGENT_REPLY_FALLBACK,
 };
 
 /// How long the live model waits for one agent turn before it tells the person the agent is still working.
@@ -127,7 +130,7 @@ impl CommandRouter {
             .sessions()
             .configured_duplex_providers(owner, Some(vault.clone()))
             .await?;
-        let live_voice = self.runtime_state.voice_service().live_voice(owner);
+        let live_voice = self.runtime_state.voice_service().talk_live_voice(owner);
         // Only a locked Vault hides which keys exist: ask for the unlock then, and hold it while the session reads
         // its key. A person with no key is never asked; one who does not unlock talks on the step-by-step voices.
         let mut _unlocked = None;
@@ -178,28 +181,11 @@ impl CommandRouter {
                 "The conversation could not join the agent's Room. Press Talk again.",
             ));
         };
-        let asker = Arc::new(PromptTheAgent {
+        let invoker: Arc<dyn AgentToolInvoker> = Arc::new(PromptTheAgent {
             router: self.clone(),
             command: command.clone(),
             attachment_id: attachment.id().to_owned(),
         });
-        let handler: AgentPromptHandler = Arc::new(move |invocation: AgentToolInvocation| {
-            let asker = Arc::clone(&asker);
-            Box::pin(async move {
-                asker
-                    .ask(
-                        &invocation.room_session_id,
-                        &invocation.agent_id,
-                        &invocation.prompt,
-                    )
-                    .await
-            })
-        });
-        // The bridge keeps code, diffs and logs out of what is read aloud; `ask` ends its own wait first.
-        let invoker = Arc::new(
-            SpokenAgentToolBridge::new(handler)
-                .with_timeout(AGENT_ANSWER_TIMEOUT + Duration::from_secs(5)),
-        );
         let voice_service = self.runtime_state.voice_service();
         let from_device_screen =
             self.is_device_screen_caller(&command.caller, command.same_computer);
@@ -244,98 +230,84 @@ impl CommandRouter {
             view.engine,
             crate::local::VoiceConversationEngine::Live { .. }
         ) {
-            if let Some(mut events) = conversations.subscribe_feed(owner, &view.conversation_id) {
-                let state = self.runtime_state.clone();
-                let session_id = view.target.session_id.clone();
-                let agent_id = view.target.agent_id.clone();
-                let conversation_id = view.conversation_id.clone();
-                tokio::spawn(async move {
-                    let mut last_sent = std::collections::HashMap::<u64, String>::new();
-                    let mut turn_seq: u64 = 0;
-                    let mut active_turn_prompt_id: Option<String> = None;
-                    let mut voice_spoke = false;
-                    let settle_open =
-                        |active_turn_prompt_id: &mut Option<String>, voice_spoke: &mut bool| {
-                            if let Some(prompt_id) = active_turn_prompt_id.take() {
-                                state.settle_voice_conversation_turn(
-                                    &session_id,
-                                    &agent_id,
-                                    &conversation_id,
-                                    &prompt_id,
-                                );
-                            }
-                            *voice_spoke = false;
-                        };
-                    loop {
-                        match events.recv().await {
-                            Ok(crate::local::VoiceConversationFeedEvent::Caption {
-                                line,
-                                speaker,
-                                text,
-                            }) => {
-                                let turn_prompt_id = match speaker {
-                                    crate::local::VoiceCaptionSpeaker::Person => {
-                                        if voice_spoke {
-                                            settle_open(
-                                                &mut active_turn_prompt_id,
-                                                &mut voice_spoke,
-                                            );
-                                        }
-                                        if active_turn_prompt_id.is_none() {
-                                            turn_seq += 1;
-                                            active_turn_prompt_id = Some(format!(
-                                                "voice:{conversation_id}:t{turn_seq}"
-                                            ));
-                                        }
-                                        active_turn_prompt_id.clone().unwrap()
-                                    }
-                                    crate::local::VoiceCaptionSpeaker::Voice => {
-                                        voice_spoke = true;
-                                        if active_turn_prompt_id.is_none() {
-                                            turn_seq += 1;
-                                            active_turn_prompt_id = Some(format!(
-                                                "voice:{conversation_id}:t{turn_seq}"
-                                            ));
-                                        }
-                                        active_turn_prompt_id.clone().unwrap()
-                                    }
-                                };
-                                let delta = match last_sent.get(&line) {
-                                    Some(prev) => {
-                                        text.strip_prefix(prev.as_str()).unwrap_or("").to_owned()
-                                    }
-                                    None => text.clone(),
-                                };
-                                last_sent.insert(line, text.clone());
-                                state.record_voice_conversation_caption(
-                                    &session_id,
-                                    &agent_id,
-                                    &conversation_id,
-                                    &turn_prompt_id,
-                                    line,
-                                    speaker,
-                                    &text,
-                                    &delta,
-                                );
-                            }
-                            Ok(crate::local::VoiceConversationFeedEvent::State {
-                                state: crate::local::VoiceConversationState::Listening,
-                                ..
-                            }) if voice_spoke => {
-                                settle_open(&mut active_turn_prompt_id, &mut voice_spoke);
-                            }
-                            Ok(crate::local::VoiceConversationFeedEvent::Ended { .. })
-                            | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                settle_open(&mut active_turn_prompt_id, &mut voice_spoke);
-                                break;
-                            }
-                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        }
-                    }
-                });
+            if let Some(events) =
+                conversations.subscribe_history_mirror(owner, &view.conversation_id)
+            {
+                tokio::spawn(mirror_voice_history(
+                    self.runtime_state.clone(),
+                    view.target.session_id.clone(),
+                    view.target.agent_id.clone(),
+                    view.conversation_id.clone(),
+                    events,
+                ));
             }
         }
         Ok(view)
+    }
+}
+
+pub(super) async fn mirror_voice_history(
+    state: crate::runtime::state::KernelRuntimeState,
+    session_id: String,
+    agent_id: String,
+    conversation_id: String,
+    mut events: tokio::sync::broadcast::Receiver<crate::local::VoiceConversationFeedEvent>,
+) {
+    use crate::local::{VoiceCaptionSpeaker, VoiceConversationFeedEvent as Event};
+    let mut lines = std::collections::HashMap::new();
+    let mut turn_seq = 0u64;
+    let mut active = None;
+    let settle = |active: &mut Option<String>| {
+        if let Some(prompt_id) = active.take() {
+            state.settle_voice_conversation_turn(
+                &session_id,
+                &agent_id,
+                &conversation_id,
+                &prompt_id,
+            );
+        }
+    };
+    loop {
+        match events.recv().await {
+            Ok(Event::Caption {
+                line,
+                speaker,
+                text,
+            }) => {
+                // A handed-off reply is already in the pane, so its readback never
+                // reaches this feed. The person's next line starts a turn on its own.
+                let (prompt_id, previous) = lines.entry(line).or_insert_with(|| {
+                    if speaker == VoiceCaptionSpeaker::Person {
+                        settle(&mut active);
+                    }
+                    let id = active.get_or_insert_with(|| {
+                        turn_seq += 1;
+                        format!("voice:{conversation_id}:t{turn_seq}")
+                    });
+                    (id.clone(), String::new())
+                });
+                let delta = text.strip_prefix(previous.as_str()).unwrap_or("");
+                state.record_voice_conversation_caption(
+                    &session_id,
+                    &agent_id,
+                    &conversation_id,
+                    prompt_id,
+                    line,
+                    speaker,
+                    &text,
+                    delta,
+                );
+                *previous = text;
+            }
+            Ok(Event::State {
+                state: crate::local::VoiceConversationState::Listening,
+            }) => settle(&mut active),
+            Ok(Event::Ended { .. }) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                settle(&mut active);
+                break;
+            }
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+        }
     }
 }
 
@@ -365,11 +337,11 @@ impl CommandRouter {
 /// `ask_chariox_agent` of a conversation: the request becomes the person's prompt to the agent from the
 /// conversation's attachment, and the agent's answer to that prompt is what the live model hears back. Dropped with
 /// the live session, it leaves the Room.
-struct PromptTheAgent {
-    router: CommandRouter,
+pub(super) struct PromptTheAgent {
+    pub(super) router: CommandRouter,
     /// The person's Start request: who they are.
-    command: KernelCommand,
-    attachment_id: String,
+    pub(super) command: KernelCommand,
+    pub(super) attachment_id: String,
 }
 
 impl Drop for PromptTheAgent {
@@ -395,15 +367,200 @@ impl Drop for PromptTheAgent {
     }
 }
 
+fn spoken_answer_or_fallback(raw: &str) -> String {
+    let spoken = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS).text;
+    if spoken.trim().is_empty() {
+        EMPTY_AGENT_REPLY_FALLBACK.to_owned()
+    } else {
+        spoken
+    }
+}
+
+fn emit_spoken_sentences(
+    sentences: Vec<Piece>,
+    on_sentence: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    streamed: &mut Vec<String>,
+) {
+    let Some(sender) = on_sentence else {
+        return;
+    };
+    for sentence in sentences {
+        let prose = sentence.words(DEFAULT_MAX_SPOKEN_CHARS);
+        let text = prose.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if sender.send(text.to_owned()).is_ok() {
+            streamed.push(text.to_owned());
+        }
+    }
+}
+
+fn emit_spoken_text(
+    raw: &str,
+    on_sentence: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    streamed: &mut Vec<String>,
+) {
+    let Some(sender) = on_sentence else {
+        return;
+    };
+    let prose = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
+    let text = prose.text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if sender.send(text.to_owned()).is_ok() {
+        streamed.push(text.to_owned());
+    }
+}
+
+// A queued prompt may already be active by the time we read the previous turn's chunks.
+fn reply_belongs_to_prompt(piece: &crate::voice::replies::ReplyText, prompt_id: &str) -> bool {
+    piece.prompt_id.as_deref() == Some(prompt_id)
+        && !piece
+            .merge_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("voice:"))
+}
+
+fn normalize_spoken_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+enum StreamCoverage {
+    Complete,
+    MissingTail(String),
+    Diverged,
+}
+
+fn stream_coverage(streamed: &[String], final_reply: &str, raw: &str) -> StreamCoverage {
+    if streamed.is_empty() {
+        return StreamCoverage::Diverged;
+    }
+    let spoken = normalize_spoken_whitespace(&streamed.join(" "));
+    let target = normalize_spoken_whitespace(final_reply);
+    if spoken == target {
+        return StreamCoverage::Complete;
+    }
+    // Speech is budgeted per sentence. The tool result has one budget for the whole turn.
+    if spoken.len() > target.len() {
+        let full = prepare_spoken_text(raw, usize::MAX);
+        if spoken == normalize_spoken_whitespace(&full.text) {
+            return StreamCoverage::Complete;
+        }
+    }
+    if let Some(rest) = target.strip_prefix(&spoken) {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            let tail = rest.trim();
+            if tail.is_empty() {
+                return StreamCoverage::Complete;
+            }
+            return StreamCoverage::MissingTail(tail.to_owned());
+        }
+    }
+    StreamCoverage::Diverged
+}
+
+impl AgentToolInvoker for PromptTheAgent {
+    fn invoke_agent<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        Box::pin(async move {
+            Ok(self
+                .ask_streaming_with_timeout(
+                    session_id,
+                    agent_id,
+                    prompt,
+                    None,
+                    AGENT_ANSWER_TIMEOUT,
+                )
+                .await?
+                .reply)
+        })
+    }
+
+    fn invoke_agent_outcome<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<AgentToolOutcome, DaemonError>> {
+        Box::pin(async move { self.ask(session_id, agent_id, prompt).await })
+    }
+
+    fn invoke_agent_streaming<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+        on_sentence: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<'a, Result<ToolInvocationOutcome, DaemonError>> {
+        Box::pin(async move {
+            self.ask_streaming(session_id, agent_id, prompt, Some(on_sentence))
+                .await
+        })
+    }
+}
+
 impl PromptTheAgent {
-    async fn ask(
+    pub(super) async fn ask(
         &self,
         session_id: &str,
         agent_id: &str,
         prompt: &str,
-    ) -> Result<String, DaemonError> {
+    ) -> Result<AgentToolOutcome, DaemonError> {
+        self.ask_with_timeout(session_id, agent_id, prompt, AGENT_ANSWER_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn ask_with_timeout(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<AgentToolOutcome, DaemonError> {
+        let outcome = self
+            .ask_streaming_with_timeout(session_id, agent_id, prompt, None, timeout)
+            .await?;
+        Ok(AgentToolOutcome {
+            text: outcome.reply,
+            stored_in_pane: outcome.stored_in_pane,
+        })
+    }
+
+    async fn ask_streaming(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        on_sentence: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<ToolInvocationOutcome, DaemonError> {
+        self.ask_streaming_with_timeout(
+            session_id,
+            agent_id,
+            prompt,
+            on_sentence,
+            AGENT_ANSWER_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn ask_streaming_with_timeout(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        on_sentence: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        timeout: Duration,
+    ) -> Result<ToolInvocationOutcome, DaemonError> {
         let state = self.router.runtime_state();
-        // Subscribe before submitting so the completion of a fast turn cannot be missed.
+        // Subscribe to both live reply chunks and durable settlement before submitting so neither
+        // early sentences nor a fast completion can be missed.
+        let mut replies = state.voice_service().replies().listen(session_id, agent_id);
         let mut appended = state.durable_state_store().subscribe_appended_events();
         let submitted = self
             .router
@@ -432,34 +589,630 @@ impl PromptTheAgent {
                 ))
             }
         };
-        let deadline = tokio::time::Instant::now() + AGENT_ANSWER_TIMEOUT;
+        let mut splitter = SentenceSplitter::starting_early();
+        let mut streamed_sentences: Vec<String> = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             match state.completed_prompt_answer(session_id, agent_id, &prompt_id)? {
-                PromptAnswer::Answered(text) => return Ok(text),
+                PromptAnswer::Answered(text) => {
+                    loop {
+                        match replies.try_recv() {
+                            Ok(piece) => {
+                                if reply_belongs_to_prompt(&piece, &prompt_id) {
+                                    match piece.signal {
+                                        ReplySignal::Chunk => emit_spoken_sentences(
+                                            splitter.pieces(&piece),
+                                            on_sentence.as_ref(),
+                                            &mut streamed_sentences,
+                                        ),
+                                        ReplySignal::TurnComplete => emit_spoken_sentences(
+                                            splitter.finish_turn(),
+                                            on_sentence.as_ref(),
+                                            &mut streamed_sentences,
+                                        ),
+                                        ReplySignal::TurnCancelled => splitter.clear_unsaid(),
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(
+                                tokio::sync::broadcast::error::TryRecvError::Empty
+                                | tokio::sync::broadcast::error::TryRecvError::Closed,
+                            ) => break,
+                        }
+                    }
+                    let tail = splitter.finish_turn();
+                    if !streamed_sentences.is_empty() {
+                        emit_spoken_sentences(tail, on_sentence.as_ref(), &mut streamed_sentences);
+                    }
+                    let final_reply = spoken_answer_or_fallback(&text);
+                    let coverage = stream_coverage(&streamed_sentences, &final_reply, &text);
+                    let streamed_all = match coverage {
+                        StreamCoverage::Complete => true,
+                        StreamCoverage::MissingTail(missing) => {
+                            let before = streamed_sentences.len();
+                            emit_spoken_text(
+                                &missing,
+                                on_sentence.as_ref(),
+                                &mut streamed_sentences,
+                            );
+                            streamed_sentences.len() > before
+                        }
+                        StreamCoverage::Diverged => false,
+                    };
+                    return Ok(ToolInvocationOutcome {
+                        reply: final_reply,
+                        streamed_all,
+                        stored_in_pane: true,
+                    });
+                }
                 PromptAnswer::EndedWithoutAnswer { last_words } => {
-                    return Ok(match last_words {
-                        Some(words) => format!("The agent stopped before answering: {words}"),
-                        None => "The agent stopped without an answer.".to_owned(),
-                    })
+                    loop {
+                        match replies.try_recv() {
+                            Ok(piece) => {
+                                if reply_belongs_to_prompt(&piece, &prompt_id) {
+                                    match piece.signal {
+                                        ReplySignal::Chunk => emit_spoken_sentences(
+                                            splitter.pieces(&piece),
+                                            on_sentence.as_ref(),
+                                            &mut streamed_sentences,
+                                        ),
+                                        ReplySignal::TurnComplete => emit_spoken_sentences(
+                                            splitter.finish_turn(),
+                                            on_sentence.as_ref(),
+                                            &mut streamed_sentences,
+                                        ),
+                                        ReplySignal::TurnCancelled => splitter.clear_unsaid(),
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(
+                                tokio::sync::broadcast::error::TryRecvError::Empty
+                                | tokio::sync::broadcast::error::TryRecvError::Closed,
+                            ) => break,
+                        }
+                    }
+                    if !streamed_sentences.is_empty() {
+                        emit_spoken_sentences(
+                            splitter.finish_turn(),
+                            on_sentence.as_ref(),
+                            &mut streamed_sentences,
+                        );
+                    }
+                    let (msg, stored_in_pane) = match last_words {
+                        Some(words) => {
+                            let spoken = prepare_spoken_text(&words, DEFAULT_MAX_SPOKEN_CHARS).text;
+                            if spoken.trim().is_empty() {
+                                ("The agent stopped without an answer.".to_owned(), false)
+                            } else {
+                                (
+                                    format!("The agent stopped before answering: {spoken}"),
+                                    true,
+                                )
+                            }
+                        }
+                        None => ("The agent stopped without an answer.".to_owned(), false),
+                    };
+                    if !streamed_sentences.is_empty() {
+                        if let Some(sender) = on_sentence.as_ref() {
+                            let _ = sender.send(msg.clone());
+                        }
+                        return Ok(ToolInvocationOutcome {
+                            reply: msg,
+                            streamed_all: true,
+                            stored_in_pane,
+                        });
+                    }
+                    return Ok(ToolInvocationOutcome {
+                        reply: msg,
+                        streamed_all: false,
+                        stored_in_pane,
+                    });
                 }
                 PromptAnswer::Pending => {}
             }
-            // Any durable write may be the settlement of this turn; check again after each.
-            match tokio::time::timeout_at(deadline, appended.recv()).await {
-                Err(_) => {
-                    return Ok(
-                        "The agent is still working on it; the answer will be in its pane."
-                            .to_owned(),
-                    )
+
+            tokio::select! {
+                biased;
+                piece = replies.recv(), if on_sentence.is_some() => match piece {
+                    Ok(piece) => {
+                        if reply_belongs_to_prompt(&piece, &prompt_id) {
+                            match piece.signal {
+                                ReplySignal::Chunk => emit_spoken_sentences(
+                                    splitter.pieces(&piece),
+                                    on_sentence.as_ref(),
+                                    &mut streamed_sentences,
+                                ),
+                                ReplySignal::TurnComplete => emit_spoken_sentences(
+                                    splitter.finish_turn(),
+                                    on_sentence.as_ref(),
+                                    &mut streamed_sentences,
+                                ),
+                                ReplySignal::TurnCancelled => splitter.clear_unsaid(),
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                },
+                appended_res = tokio::time::timeout_at(deadline, appended.recv()) => match appended_res {
+                    Err(_) => {
+                        let msg = "The agent is still working on it; the answer will be in its pane.".to_owned();
+                        if !streamed_sentences.is_empty() {
+                            if let Some(sender) = on_sentence.as_ref() {
+                                let _ = sender.send(msg.clone());
+                            }
+                            return Ok(ToolInvocationOutcome {
+                                reply: msg,
+                                streamed_all: true,
+                                stored_in_pane: false,
+                            });
+                        }
+                        return Ok(ToolInvocationOutcome {
+                            reply: msg,
+                            streamed_all: false,
+                            stored_in_pane: false,
+                        });
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                        return Err(conversation_error(
+                            "voice_conversation_kernel_stopping",
+                            "The kernel is stopping.",
+                        ))
+                    }
+                    Ok(_) => {}
                 }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
-                    return Err(conversation_error(
-                        "voice_conversation_kernel_stopping",
-                        "The kernel is stopping.",
-                    ))
-                }
-                Ok(_) => {}
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-group-runtime"))]
+mod tests {
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::local::test_support::LocalRouterTestHarness;
+    use crate::local::{
+        AttachToSessionRequest, CancelActivePromptRequest, CompletePromptRequest,
+        FocusAgentRequest, SubmitPromptRequest, VoiceConversationRequest,
+    };
+    use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+
+    fn poll_once<F: std::future::Future>(fut: &mut std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        let mut cx = Context::from_waker(Waker::noop());
+        fut.as_mut().poll(&mut cx)
+    }
+
+    fn setup_prompt_harness() -> (
+        LocalRouterTestHarness,
+        String,
+        String,
+        String,
+        String,
+        PromptTheAgent,
+    ) {
+        let harness = LocalRouterTestHarness::new();
+        let req = harness.fixture_session_request("row2505-voice-conv");
+        let session = harness.with_app_mut(|app| {
+            crate::app::KernelSessionService::new(app)
+                .create_session(req)
+                .unwrap()
+                .0
+        });
+        let session_id = session.id().to_owned();
+        let agent_id = harness
+            .spawn_workflow_test_agent(&session_id, "ada")
+            .id()
+            .to_owned();
+        harness.launch_workflow_test_provider(&session_id, &agent_id);
+        let provider_run_id = harness.with_app(|app| {
+            app.providers()
+                .get_run_for_agent(&session_id, &agent_id)
+                .unwrap()
+                .id()
+                .to_owned()
+        });
+        let LocalDaemonResponse::SessionAttached { attachment } = harness
+            .dispatch(LocalDaemonRequest::AttachToSession(
+                AttachToSessionRequest {
+                    session_id: session_id.clone(),
+                    client_id: "talk-test".into(),
+                    capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("expected SessionAttached");
+        };
+        let attachment_id = attachment.id().to_owned();
+        let start_req = LocalDaemonRequest::VoiceConversation(VoiceConversationRequest {
+            command: VoiceConversationCommand::List,
+        });
+        let command = KernelCommand::from_local_request_with_caller(
+            "row2505-test-cmd",
+            KernelCommandSource::LocalCli,
+            KernelCaller::default()
+                .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+            None,
+            None,
+            &start_req,
+        );
+        let invoker = PromptTheAgent {
+            router: harness.router_for_test(),
+            command,
+            attachment_id: attachment_id.clone(),
+        };
+        (
+            harness,
+            session_id,
+            agent_id,
+            provider_run_id,
+            attachment_id,
+            invoker,
+        )
+    }
+
+    fn write_agent_text(
+        harness: &LocalRouterTestHarness,
+        session_id: &str,
+        provider_run_id: &str,
+        agent_id: &str,
+        text: &str,
+    ) {
+        harness.with_app_mut(|app| {
+            app.fan_out_output_for_agent(
+                session_id,
+                provider_run_id,
+                Some(agent_id),
+                crate::terminal::TerminalOutputKind::ProviderOutput,
+                None,
+                Vec::new(),
+                text.as_bytes(),
+            );
+        });
+    }
+
+    fn wait_for_active_prompt<F: std::future::Future>(
+        harness: &LocalRouterTestHarness,
+        session_id: &str,
+        agent_id: &str,
+        fut: &mut std::pin::Pin<&mut F>,
+    ) {
+        for _ in 0..200 {
+            assert!(
+                harness
+                    .block_on(async {
+                        let p = poll_once(fut);
+                        tokio::task::yield_now().await;
+                        p
+                    })
+                    .is_pending(),
+                "prompt must remain pending before agent writes"
+            );
+            let active = harness.with_app(|app| {
+                app.sessions()
+                    .get_session(session_id)
+                    .is_ok_and(|s| s.active_prompt_for_agent(agent_id).is_some())
+            });
+            if active {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("prompt did not become active");
+    }
+
+    #[test]
+    fn row2505_fully_streamed_long_answer_does_not_request_another_response() {
+        let (harness, session_id, agent_id, provider_run_id, _, invoker) = setup_prompt_harness();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let fut = invoker.ask_streaming(&session_id, &agent_id, "Check all stations.", Some(tx));
+        tokio::pin!(fut);
+        wait_for_active_prompt(&harness, &session_id, &agent_id, &mut fut);
+
+        let sentences: Vec<_> = (1..=12)
+            .map(|n| format!("The train at station {n} is running on schedule today."))
+            .collect();
+        let answer = sentences.join(" ");
+        write_agent_text(&harness, &session_id, &provider_run_id, &agent_id, &answer);
+        harness
+            .dispatch(LocalDaemonRequest::FocusAgent(FocusAgentRequest {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+            }))
+            .unwrap();
+        harness
+            .dispatch(LocalDaemonRequest::CompletePrompt(CompletePromptRequest {
+                session_id: session_id.clone(),
+            }))
+            .unwrap();
+
+        let outcome = harness.block_on(fut).unwrap();
+        let spoken: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(spoken.join(" "), answer);
+        assert!(outcome.reply.chars().count() <= DEFAULT_MAX_SPOKEN_CHARS);
+        assert!(outcome.reply.len() < answer.len());
+        assert!(outcome.streamed_all, "Talk would request a second answer");
+    }
+
+    #[test]
+    fn row2505_lagged_stream_after_first_sentence_does_not_drop_unspoken_tail() {
+        let (harness, session_id, agent_id, provider_run_id, _attachment_id, invoker) =
+            setup_prompt_harness();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let fut = invoker.ask_streaming(
+            &session_id,
+            &agent_id,
+            "Check the staging server status.",
+            Some(tx),
+        );
+        tokio::pin!(fut);
+
+        wait_for_active_prompt(&harness, &session_id, &agent_id, &mut fut);
+
+        // Step 2: write sentence 1 and poll until it streams out.
+        write_agent_text(
+            &harness,
+            &session_id,
+            &provider_run_id,
+            &agent_id,
+            "First check is green. ",
+        );
+        let mut got_first = false;
+        for _ in 0..50 {
+            assert!(harness.block_on(async { poll_once(&mut fut) }).is_pending());
+            if rx.try_recv().is_ok() {
+                got_first = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(got_first, "sentence 1 must stream before completion");
+
+        // Step 3: while ask_streaming is parked, write sentence 2, overflow replies broadcast
+        // buffer (>1024) so replies genuinely lags past sentence 2, and complete the turn.
+        write_agent_text(
+            &harness,
+            &session_id,
+            &provider_run_id,
+            &agent_id,
+            "Second check found a warning.",
+        );
+        let state = harness.runtime_state();
+        let voice = state.voice_service();
+        let replies = voice.replies();
+        for i in 0..1100 {
+            replies.publish(
+                &session_id,
+                &agent_id,
+                Some(&format!("voice:lag-{i}")),
+                b"x",
+                false,
+            );
+        }
+        harness
+            .dispatch(LocalDaemonRequest::FocusAgent(FocusAgentRequest {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+            }))
+            .unwrap();
+        harness
+            .dispatch(LocalDaemonRequest::CompletePrompt(CompletePromptRequest {
+                session_id: session_id.clone(),
+            }))
+            .unwrap();
+
+        let outcome = harness.block_on(fut).unwrap();
+        let mut remaining_emitted = Vec::new();
+        while let Ok(s) = rx.try_recv() {
+            remaining_emitted.push(s);
+        }
+        let tail_spoken_via_stream = remaining_emitted
+            .iter()
+            .any(|s| s.contains("Second check found a warning."));
+        assert!(
+            tail_spoken_via_stream || !outcome.streamed_all,
+            "lagged tail after sentence 1 must either be emitted on stream or leave streamed_all=false (outcome={outcome:?}, remaining={remaining_emitted:?})"
+        );
+    }
+
+    #[test]
+    fn row2505_ended_without_answer_ignores_voice_captions_in_replies() {
+        let (harness, session_id, agent_id, _provider_run_id, attachment_id, invoker) =
+            setup_prompt_harness();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let fut = invoker.ask_streaming(
+            &session_id,
+            &agent_id,
+            "Summarize the release notes.",
+            Some(tx),
+        );
+        tokio::pin!(fut);
+
+        let mut prompt_id = None;
+        for _ in 0..200 {
+            assert!(harness
+                .block_on(async {
+                    let p = poll_once(&mut fut);
+                    tokio::task::yield_now().await;
+                    p
+                })
+                .is_pending());
+            prompt_id = harness.with_app(|app| {
+                app.sessions().get_session(&session_id).ok().and_then(|s| {
+                    s.active_prompt_for_agent(&agent_id)
+                        .map(|p| p.id().to_owned())
+                })
+            });
+            if prompt_id.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let prompt_id = prompt_id.expect("prompt must become active");
+        // Ensure ask_streaming has finished SubmitPrompt and parked at select!.
+        assert!(harness.block_on(async { poll_once(&mut fut) }).is_pending());
+
+        // Cancel active prompt and wait until durable state settles EndedWithoutAnswer while
+        // ask_streaming stays parked. Then publish a "voice:" caption after TurnCancelled.
+        harness
+            .dispatch(LocalDaemonRequest::CancelActivePrompt(
+                CancelActivePromptRequest {
+                    session_id: session_id.clone(),
+                    attachment_id: attachment_id.clone(),
+                    target_agent_id: Some(agent_id.clone()),
+                    expected_prompt_id: None,
+                    expected_stop_ends: None,
+                },
+            ))
+            .unwrap();
+        let state = harness.runtime_state();
+        for _ in 0..200 {
+            if matches!(
+                state.completed_prompt_answer(&session_id, &agent_id, &prompt_id),
+                Ok(PromptAnswer::EndedWithoutAnswer { .. })
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                state.completed_prompt_answer(&session_id, &agent_id, &prompt_id),
+                Ok(PromptAnswer::EndedWithoutAnswer { .. })
+            ),
+            "prompt must settle EndedWithoutAnswer before publishing caption"
+        );
+        state.voice_service().replies().publish_for_prompt(
+            &session_id,
+            &agent_id,
+            Some(&prompt_id),
+            Some("voice:vc-1:t1"),
+            b"Handover caption echoed during cancel. ",
+            false,
+        );
+
+        let _outcome = harness.block_on(fut).unwrap();
+        let mut emitted = Vec::new();
+        while let Ok(s) = rx.try_recv() {
+            emitted.push(s);
+        }
+        assert!(
+            !emitted
+                .iter()
+                .any(|s| s.contains("Handover caption echoed during cancel.")),
+            "EndedWithoutAnswer must ignore voice: captions in replies, got: {emitted:?}"
+        );
+    }
+
+    #[test]
+    fn row2505_queued_prompt_ignores_prior_turns_buffered_replies() {
+        let (harness, session_id, agent_id, provider_run_id, attachment_id, invoker) =
+            setup_prompt_harness();
+
+        // Submit Prompt 1 so the agent is busy when Talk queues Prompt 2.
+        let LocalDaemonResponse::PromptSubmitted {
+            outcome: PromptSubmissionOutcome::Started { .. },
+            ..
+        } = harness
+            .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                session_id: session_id.clone(),
+                attachment_id: attachment_id.clone(),
+                target_agent_id: Some(agent_id.clone()),
+                prompt: "Background check one.".into(),
+                attachments: Vec::new(),
+            }))
+            .unwrap()
+        else {
+            panic!("expected Prompt 1 to start");
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let fut = invoker.ask_streaming(
+            &session_id,
+            &agent_id,
+            "Check the train schedule.",
+            Some(tx),
+        );
+        tokio::pin!(fut);
+
+        // Poll until Prompt 2 is queued and ask_streaming is parked.
+        for _ in 0..200 {
+            assert!(harness
+                .block_on(async {
+                    let p = poll_once(&mut fut);
+                    tokio::task::yield_now().await;
+                    p
+                })
+                .is_pending());
+            let queued = harness.with_app(|app| {
+                app.sessions().get_session(&session_id).is_ok_and(|s| {
+                    s.queued_prompts_for_agent(&agent_id)
+                        .is_some_and(|q| !q.is_empty())
+                })
+            });
+            if queued {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // While ask_streaming is parked: Prompt 1 writes output and completes, activating Prompt 2.
+        write_agent_text(
+            &harness,
+            &session_id,
+            &provider_run_id,
+            &agent_id,
+            "Prior turn sentence one. ",
+        );
+        harness
+            .dispatch(LocalDaemonRequest::FocusAgent(FocusAgentRequest {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+            }))
+            .unwrap();
+        harness
+            .dispatch(LocalDaemonRequest::CompletePrompt(CompletePromptRequest {
+                session_id: session_id.clone(),
+            }))
+            .unwrap();
+
+        // Poll once now that Prompt 2 is active while Prompt 1's buffered chunk is still in replies.
+        assert!(harness.block_on(async { poll_once(&mut fut) }).is_pending());
+
+        // Now Prompt 2 writes its real answer and completes.
+        write_agent_text(
+            &harness,
+            &session_id,
+            &provider_run_id,
+            &agent_id,
+            "The next train leaves at nine.",
+        );
+        harness
+            .dispatch(LocalDaemonRequest::CompletePrompt(CompletePromptRequest {
+                session_id: session_id.clone(),
+            }))
+            .unwrap();
+
+        let outcome = harness.block_on(fut).unwrap();
+        let mut emitted = Vec::new();
+        while let Ok(s) = rx.try_recv() {
+            emitted.push(s);
+        }
+        assert!(
+            !emitted
+                .iter()
+                .any(|s| s.contains("Prior turn sentence one.")),
+            "queued prompt must not speak prior turn's buffered chunks: emitted={emitted:?}, outcome={outcome:?}"
+        );
+        assert!(
+            emitted
+                .iter()
+                .any(|s| s.contains("The next train leaves at nine."))
+                || !outcome.streamed_all,
+            "Prompt 2's actual answer must be spoken: emitted={emitted:?}, outcome={outcome:?}"
+        );
     }
 }

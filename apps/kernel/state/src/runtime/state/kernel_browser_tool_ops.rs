@@ -49,11 +49,11 @@ enum ToolCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u32>,
     },
-    /// A scroll that names a snapshot node instead of a pointer position.
+    /// Agent-only pointer/scroll inputs that stay off the terminal protocol: node scroll and pointer hover.
     Input {
         tab_id: String,
         generation: u64,
-        input: NodeScroll,
+        input: AgentInput,
     },
     /// Open a URL with an explicit `new_tab` preference (agent-only; terminal `open` always creates a tab).
     Open { url: String, new_tab: bool },
@@ -61,8 +61,9 @@ enum ToolCommand {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum NodeScroll {
+enum AgentInput {
     Scroll { target: String },
+    Move { x: u32, y: u32 },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -83,7 +84,9 @@ pub fn handles(arguments: &serde_json::Value) -> bool {
             .any(|key| command.get(key).is_some()),
         Some("save" | "wait") => true,
         Some("input") => {
-            command["input"]["kind"] == "scroll" && command["input"].get("target").is_some()
+            command["input"]["kind"] == "move"
+                || (command["input"]["kind"] == "scroll"
+                    && command["input"].get("target").is_some())
         }
         Some("open") => command.get("new_tab").is_some(),
         _ => false,
@@ -183,13 +186,22 @@ pub fn params(arguments: serde_json::Value) -> Result<serde_json::Value, DaemonE
         ToolCommand::Input {
             tab_id,
             generation,
-            input: NodeScroll::Scroll { target },
+            input: AgentInput::Scroll { target },
         } => {
             if !observed_tab(tab_id, *generation) {
                 return Err(invalid("input needs tab_id and generation"));
             }
             if !node_ref_is_top_level(target) {
                 return Err(invalid(NODE_REF_REASON));
+            }
+        }
+        ToolCommand::Input {
+            tab_id,
+            generation,
+            input: AgentInput::Move { .. },
+        } => {
+            if !observed_tab(tab_id, *generation) {
+                return Err(invalid("input needs tab_id and generation"));
             }
         }
         ToolCommand::Save {
@@ -412,6 +424,39 @@ mod tests {
                 params(json!({ "command": command })).is_err(),
                 "accepted {command}"
             );
+        }
+    }
+
+    #[test]
+    fn row_2488_pointer_move_becomes_host_parameters_with_observed_document() {
+        let hover = json!({
+            "document_id": "doc-1",
+            "command": {
+                "op": "input",
+                "tab_id": "t",
+                "generation": 2,
+                "input": {"kind": "move", "x": 180, "y": 110}
+            }
+        });
+        assert!(handles(&hover));
+        let sent = params(hover.clone()).unwrap();
+        assert_eq!(sent["op"], "input");
+        assert_eq!(sent["document_id"], "doc-1");
+        assert_eq!(sent["input"], json!({"kind": "move", "x": 180, "y": 110}));
+        assert_eq!(sent["focused_agent"], true);
+
+        let mut without_doc = hover.clone();
+        without_doc.as_object_mut().unwrap().remove("document_id");
+        assert!(params(without_doc).is_err());
+
+        for bad_input in [
+            json!({"kind": "move", "x": -1, "y": 10}),
+            json!({"kind": "move", "x": 10}),
+            json!({"kind": "move", "x": 10, "y": 20, "button": "left"}),
+        ] {
+            let mut bad = hover.clone();
+            bad["command"]["input"] = bad_input;
+            assert!(params(bad).is_err());
         }
     }
 }

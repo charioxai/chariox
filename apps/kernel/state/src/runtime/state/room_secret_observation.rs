@@ -861,7 +861,7 @@ impl RoomSecretObservations {
         (protection.value_count() > 0).then(|| protection.redactor())
     }
 
-    fn withholds_history(&self, room: &str, timestamp_ms: u64) -> bool {
+    pub fn withholds_history(&self, room: &str, timestamp_ms: u64) -> bool {
         let room = self.room_key(room);
         if self.blocked(room, false).is_err() {
             return true;

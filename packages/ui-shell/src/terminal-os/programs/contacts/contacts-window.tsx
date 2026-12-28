@@ -4,7 +4,7 @@
 import { memo, useContext } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import type { KernelContactsClient, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
-import { useContactsData } from "../../data/use-contacts-client.js"
+import { pickConnectedContactsKernelId, useContactsData } from "../../data/use-contacts-client.js"
 import { OpenMessagesContext, OpenPhoneContext } from "../../pane-turn-info.js"
 import { PlaceholderView } from "../program-window.js"
 import { contactsProgramStyles } from "./contacts-styles.js"
@@ -34,7 +34,9 @@ export const ContactsWindow = memo(function ContactsWindow({
   const openPhone = useContext(OpenPhoneContext)
   const openMessages = useContext(OpenMessagesContext)
 
-  if (!data.client && !data.unavailable && data.contacts.length === 0) {
+  const connecting = Boolean(navigator?.openViewLink && pickConnectedContactsKernelId(initial, kernels))
+
+  if (!data.client && !connecting && !data.unavailable && data.contacts.length === 0) {
     return (
       <div className="contacts-window" data-contacts-window>
         <PlaceholderView

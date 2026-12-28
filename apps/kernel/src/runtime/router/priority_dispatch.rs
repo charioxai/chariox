@@ -13,7 +13,7 @@ use crate::runtime::credential_enrollment_control::{
     execute_arm_credential_enrollment, execute_credential_enrollment_interaction,
 };
 use crate::runtime::daemon_health_projection::execute_daemon_health_request;
-use crate::runtime::debug_bundle_control::execute_export_debug_bundle_request;
+use crate::runtime::debug_bundle_control::execute_export_debug_bundle_request_with_scrubbers;
 use crate::runtime::external_provider_session_control::execute_external_provider_session_request;
 use crate::runtime::history_executor::{
     authorize_history_request, execute_history_request, execute_prompt_input_request,
@@ -150,17 +150,30 @@ impl CommandRouter {
                         .press_sound_on_lock_screen(&command.caller, from_device_screen, plays)
                         .await?;
                 }
-                // Only the person in front of the locked screen turns its microphone on or off there.
-                if matches!(
-                    request.command,
-                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::Talk { .. })
-                ) && !self.is_device_screen_locked(&command.caller, command.same_computer)
-                {
-                    return Err(crate::voice::refuse(
-                        "device_not_locked",
-                        "Talking to the locked device starts on its own locked screen.",
-                        false,
-                    ));
+                // Only the person in front of the device's own screen can talk: starting talk from
+                // the page requires the locked screen (unlocked talk starts only from the hardware
+                // power key), while stopping/closing an active unlocked talk panel is allowed from
+                // the device's own screen (row 2429). Remote clients are always refused.
+                match request.command {
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::Talk {
+                        on: true,
+                    }) if !self.is_device_screen_locked(&command.caller, command.same_computer) => {
+                        return Err(crate::voice::refuse(
+                            "device_not_locked",
+                            "Talking to the locked device starts on its own locked screen.",
+                            false,
+                        ));
+                    }
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::Talk {
+                        on: false,
+                    }) if !from_device_screen => {
+                        return Err(crate::voice::refuse(
+                            "device_not_locked",
+                            "Talking to the locked device starts on its own locked screen.",
+                            false,
+                        ));
+                    }
+                    _ => {}
                 }
                 // Which agent the person sees is said by the device's own screen, and only while they can use it.
                 if matches!(
@@ -192,8 +205,13 @@ impl CommandRouter {
                 if let crate::local::DeviceResult::Lock { lock } = &mut result {
                     lock.enforced_for_client =
                         self.is_device_screen_caller(&command.caller, command.same_computer);
-                    if lock.locked && lock.enforced_for_client {
+                    // Row 2429: expose talk state to the phone's own screen both while locked and
+                    // while unlocked (double press on Power over an open App/Browser); never to remote clients.
+                    if lock.enforced_for_client {
                         lock.talk = self.runtime_state.device_services().talk();
+                        if !lock.locked {
+                            lock.talk_to = self.runtime_state.device_services().talk_to();
+                        }
                     }
                     if lock.locked && command.is_terminal_caller() {
                         let locked_since_ms =
@@ -426,9 +444,53 @@ impl CommandRouter {
             LocalDaemonRequest::GetKernelResourceTelemetry(_) => boxed_handler(|| async move {
                 execute_kernel_resource_telemetry_request(self.config_projection.snapshot())
             }),
-            LocalDaemonRequest::ExportDebugBundle(request) => {
-                boxed_handler(|| async move { execute_export_debug_bundle_request(request) })
-            }
+            LocalDaemonRequest::ExportDebugBundle(request) => boxed_handler(|| async move {
+                if command.source == crate::runtime::command::KernelCommandSource::RelayClient
+                    && !self.relay_caller_acts_for_owner(&command.caller)
+                {
+                    let owner_user_id = crate::runtime::self_host_terminal_grants::owner_user_id(
+                        &self.config_projection.snapshot(),
+                    );
+                    return Err(DaemonError::OwnershipAccessDenied {
+                        user_id: command.caller.user_id.clone().unwrap_or_default(),
+                        owner_user_id,
+                        resource: "this kernel".into(),
+                        operation: "export debug bundle",
+                    });
+                }
+                let own_browser_scope =
+                    crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key("local");
+                let (browser_scopes, withhold_all) =
+                    match self.runtime_state.owned.kernel_browser_host.profile_keys() {
+                        Ok(mut scopes) => {
+                            if !scopes.contains(&own_browser_scope) {
+                                scopes.push(own_browser_scope);
+                            }
+                            (scopes, false)
+                        }
+                        Err(_) => (vec![own_browser_scope], true),
+                    };
+                let session_id = request.session_id.clone();
+                let mut scrubbers: Vec<(
+                    &crate::runtime::state::room_secret_observation::RoomSecretObservations,
+                    &str,
+                )> = Vec::with_capacity(1 + browser_scopes.len());
+                scrubbers.push((
+                    &self.runtime_state.owned.room_secret_observations,
+                    session_id.as_str(),
+                ));
+                for scope in &browser_scopes {
+                    scrubbers.push((
+                        &self.runtime_state.owned.kernel_browser_secret_observations,
+                        scope.as_str(),
+                    ));
+                }
+                execute_export_debug_bundle_request_with_scrubbers(
+                    request,
+                    &scrubbers,
+                    withhold_all,
+                )
+            }),
             LocalDaemonRequest::GetAgentUsageSnapshot(request) => boxed_handler(|| async move {
                 let (_, kernels) = self.remote_relay_inventory_projection.snapshot();
                 let runtime_state = self.runtime_state.clone();
@@ -479,33 +541,19 @@ impl CommandRouter {
                 )
                 .await
             }),
-            request @ (LocalDaemonRequest::ListSlices(_)
-            | LocalDaemonRequest::CreateSlice(_)
-            | LocalDaemonRequest::GetSlice(_)
-            | LocalDaemonRequest::StartSlice(_)
-            | LocalDaemonRequest::StopSlice(_)
-            | LocalDaemonRequest::DeleteSlice(_)
-            | LocalDaemonRequest::ImportSliceProviderAuth(_)
-            | LocalDaemonRequest::RemoveSliceProviderAuth(_)
-            | LocalDaemonRequest::StartSliceProviderLogin(_)
-            | LocalDaemonRequest::GetSliceDisplayEndpoint(_)
-            | LocalDaemonRequest::GetSliceLogs(_)
-            | LocalDaemonRequest::ListSliceAudit(_)
-            | LocalDaemonRequest::SaveSliceState(_)
-            | LocalDaemonRequest::GetSliceStateStatus(_)
-            | LocalDaemonRequest::ResetSliceState(_)
-            | LocalDaemonRequest::CreateSliceBackup(_)
-            | LocalDaemonRequest::RestoreSliceBackup(_)) => boxed_handler(|| async move {
-                execute_slice_request(
-                    &self.runtime_state,
-                    &self.config_projection,
-                    Some(Arc::clone(&self.relay_state)),
-                    &command.caller,
-                    self.managed_kernel_registration.as_ref(),
-                    request,
-                )
-                .await
-            }),
+            request if super::slice_authorization::is_slice_request(&request) => {
+                boxed_handler(|| async move {
+                    execute_slice_request(
+                        &self.runtime_state,
+                        &self.config_projection,
+                        Some(Arc::clone(&self.relay_state)),
+                        &command.caller,
+                        self.managed_kernel_registration.as_ref(),
+                        request,
+                    )
+                    .await
+                })
+            }
             // The relay connection that holds the subscription answers it before the router.
             LocalDaemonRequest::RegisterUiSurface(_)
             | LocalDaemonRequest::UpdateUiState(_)
@@ -646,11 +694,9 @@ impl CommandRouter {
             | LocalDaemonRequest::UpdatePromptSetting(_)
             | LocalDaemonRequest::PreviewPromptSetting(_)
             | LocalDaemonRequest::ResetPromptSetting(_)
-            | LocalDaemonRequest::ResetAllPromptSettings(_)) => {
-                boxed_handler(
-                    || async move { execute_prompt_settings_request(&command, request).await },
-                )
-            }
+            | LocalDaemonRequest::ResetAllPromptSettings(_)) => boxed_handler(|| async move {
+                execute_prompt_settings_request(&self.config_projection, &command, request).await
+            }),
             request @ LocalDaemonRequest::DeleteKernel(_) => boxed_handler(|| async move {
                 execute_kernel_lifecycle_request(
                     &self.config_projection,

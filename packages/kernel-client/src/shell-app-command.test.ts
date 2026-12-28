@@ -140,22 +140,25 @@ test("App automation errors describe revision conflicts, missing targets and lim
   assert.equal((await run("limit_exceeded")).message, "An App limit was reached.")
 })
 
-test("App open targets the attached session unless one is given", async () => {
-  const opened = { AppViewOpened: { installation_id: "todo", target_id: "t1", origin: "https://a1.app.chariox.internal", bound_agent_id: "agent-1" } }
-  const sent: Record<string, unknown>[] = []
-  const client = { send: async (request: Record<string, unknown>) => { sent.push(request); return opened } }
-  const attached = await executeAppCommand(["open", "todo"], client, { sessionId: "s1" })
-  assert.equal(attached.ok, true)
-  assert.match(attached.message!, /Room browser Tab/)
-  assert.match(attached.message!, /available to the focus agent \(agent-1\)/)
-  await executeAppCommand(["open", "todo", "--session", "s2"], client, { sessionId: "s1" })
-  assert.deepEqual(sent, [
-    { OpenAppView: { session_id: "s1", installation_id: "todo" } },
-    { OpenAppView: { session_id: "s2", installation_id: "todo" } },
-  ])
-  const detached = await executeAppCommand(["open", "todo"], { send: async () => { throw new Error("unexpected request") } })
-  assert.equal(detached.ok, false)
-  assert.match(detached.message!, /Attach to a session/)
+test("App open uses the owner's view with or without a Room", async () => {
+  const view = { installation_id: "todo", view_id: "v1", generation: "1", origin: "app" }
+  const client = { send: async (request: Record<string, unknown>) => {
+    assert.deepEqual(request, { OpenUserAppView: { installation_id: "todo" } })
+    return { UserAppViewOpened: { view } }
+  } }
+  for (const defaults of [{ sessionId: "s1" }, {}]) {
+    const result = await executeAppCommand(["open", "todo"], client, defaults)
+    assert.equal(result.ok, true)
+    assert.equal(result.message, "Opened todo (view v1).")
+  }
+})
+
+test("App open requires a view ID for the requested installation", async () => {
+  for (const view of [{ installation_id: "todo" }, { installation_id: "other", view_id: "v1" }]) {
+    await assert.rejects(executeAppCommand(["open", "todo"], {
+      send: async () => ({ UserAppViewOpened: { view } }),
+    }), /invalid App view/)
+  }
 })
 
 test("App uninstall is fenced by the generation it just read", async () => {
@@ -248,10 +251,10 @@ test("an inbox test payload is taken from the raw line in every shell", () => {
 
 
 test("App open argument errors show only open usage without sending", async () => {
-  for (const args of [["open"], ["open", "todo", "--session"], ["open", "--session", "s"], ["open", "todo", "--session", "--bad"], ["open", "todo", "extra"]]) {
+  for (const args of [["open"], ["open", "--session"], ["open", "todo", "--session"], ["open", "todo", "--session", "s1"], ["open", "--session", "s"], ["open", "todo", "--session", "--bad"], ["open", "todo", "extra"]]) {
     const result = await executeAppCommand(args, { send: async () => { throw new Error("unexpected request") } })
     assert.equal(result.ok, false)
-    assert.equal(result.message, "usage: app open <installation-id> [--session <session-id>]")
+    assert.equal(result.message, "usage: app open <installation-id>")
   }
 })
 

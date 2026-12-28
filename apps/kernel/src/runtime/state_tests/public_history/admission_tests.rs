@@ -238,8 +238,8 @@ fn public_history_runtime_denies_foreign_scope_refs_and_stale_runs() {
                 assert!(invoke(serde_json::json!({"query":"foreign_private_marker","session_id":foreign.id()})).await.is_err());
                 assert!(invoke(serde_json::json!({"query":"foreign_private_marker","owner_user_id":foreign_actor.owner_user_id()})).await.is_err());
                 let result=invoke(serde_json::json!({"query":"foreign_private_marker"})).await.unwrap();assert!(result.payload["hits"].as_array().unwrap().is_empty());
-                let foreign_read=state.read_room_history(&room,&actor,foreign_event.event_id,None).await.unwrap();
-                let guessed_read=state.read_room_history(&room,&actor,"evt_guessed".into(),None).await.unwrap();
+                let foreign_read=state.read_room_history(&room,&actor,foreign_event.event_id,None,0).await.unwrap();
+                let guessed_read=state.read_room_history(&room,&actor,"evt_guessed".into(),None,0).await.unwrap();
                 assert!(!foreign_read.ok);assert_eq!(foreign_read.payload,guessed_read.payload);
                 let stale=state.with_room_provider_origin(Some(actor.id()),Some("retired-provider-run"));
                 assert!(stale.search_room_history(&room,&actor,serde_json::from_value(serde_json::json!({"query":"authorized_peer_task"})).unwrap()).await.is_err());
@@ -285,6 +285,185 @@ fn public_history_revision_change_is_a_retryable_error() {
             );
             drop(state);
             let _ = std::fs::remove_dir_all(root);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn a_two_mib_answer_is_whole_for_the_person_and_marked_cut_for_an_agent() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let dir = crate::test_support::TestTempDir::new("long-public-answer");
+                    let root = dir.join("work");
+                    std::fs::create_dir(&root).unwrap();
+                    let mut config = crate::config::DaemonConfig::for_tests()
+                        .with_session_history_root(dir.join("history"));
+                    config.room_agent_tools = true;
+                    let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+                    let (room, actor) = crate::app::KernelSessionService::new(&mut app)
+                        .create_session(crate::session::CreateSessionRequest::new(
+                            root.to_string_lossy(),
+                            root.to_string_lossy(),
+                        ))
+                        .unwrap();
+                    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+                        Arc::new(Mutex::new(app)),
+                        1,
+                    );
+                    let state = router.runtime_state();
+                    let text = format!(
+                        "{}{}最終",
+                        "abcd ".repeat(420_000),
+                        "標題\\\"\n".repeat(12_000)
+                    );
+                    // It arrives the way a provider streams it: one message in 200 pieces.
+                    let context = || crate::history::HistoryEventTurnContext {
+                        session_id: Some(room.id().into()),
+                        agent_id: Some(actor.id().into()),
+                        provider_run_id: Some("run".into()),
+                        prompt_id: Some("prompt".into()),
+                        turn_id: Some("prompt".into()),
+                        public_history_owner_user_id: Some(room.owner_user_id().into()),
+                        ..Default::default()
+                    };
+                    let store = &state.owned.operational_history_store;
+                    let mut prompt = crate::history::SessionHistoryEntry::user_prompt(
+                        room.id(),
+                        "attachment",
+                        actor.id(),
+                        "write a long answer",
+                    );
+                    prompt.merge_key = Some("prompt:prompt".into());
+                    store.append_transcript(&prompt, context()).unwrap();
+                    let characters = text.chars().collect::<Vec<_>>();
+                    let mut event = None;
+                    for piece in characters.chunks(characters.len().div_ceil(200)) {
+                        let entry = crate::history::SessionHistoryEntry::provider_output(
+                            room.id(),
+                            "run",
+                            Some(actor.id()),
+                            crate::terminal::TerminalOutputKind::ProviderOutput,
+                            Some("message".into()),
+                            piece.iter().collect::<String>(),
+                        );
+                        event = Some(store.append_transcript(&entry, context()).unwrap());
+                    }
+                    let event = event.unwrap();
+
+                    // The person's page asks for the outline and opens what it lists.
+                    let ask = |request: crate::local::LocalDaemonRequest| {
+                        let command = crate::runtime::command::KernelCommand::from_local_request(
+                            "page", None, None, &request,
+                        );
+                        router.dispatch(command, request)
+                    };
+                    let outline = ask(crate::local::LocalDaemonRequest::GetSessionHistoryOutline(
+                        crate::local::GetSessionHistoryOutlineRequest {
+                            session_id: room.id().into(),
+                            agent_ids: Some(vec![actor.id().into()]),
+                            latest_prompt_count: None,
+                            cursor: None,
+                            after_sequence: None,
+                            include_prefetched_content: false,
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                    let crate::local::LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
+                        outline
+                    else {
+                        panic!("no outline")
+                    };
+                    let turn = agents[0].turns.last().unwrap();
+                    let mut shown = turn
+                        .entries
+                        .iter()
+                        .chain(&turn.summary)
+                        .map(|entry| entry.entry.text.clone())
+                        .filter(|entry| entry.len() > 1_000)
+                        .collect::<Vec<_>>();
+                    for blob in turn.blobs.iter().filter(|blob| blob.total_chars > 1_000) {
+                        let opened = ask(
+                            crate::local::LocalDaemonRequest::GetSessionHistoryBlobContent(
+                                crate::local::GetSessionHistoryBlobContentRequest {
+                                    session_id: room.id().into(),
+                                    agent_id: actor.id().into(),
+                                    blob_id: blob.blob_id.clone(),
+                                },
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        let crate::local::LocalDaemonResponse::SessionHistoryBlobContent {
+                            entries,
+                            ..
+                        } = opened
+                        else {
+                            panic!("no content")
+                        };
+                        shown.push(entries.iter().map(|e| e.entry.text.as_str()).collect());
+                    }
+                    let shown_lengths = shown.iter().map(String::len).collect::<Vec<_>>();
+                    assert!(
+                        shown.contains(&text),
+                        "the person sees {shown_lengths:?} of {}",
+                        text.len()
+                    );
+
+                    let mut args = serde_json::json!({"event_ref":event.event_id});
+                    let mut assembled = String::new();
+                    for _ in 0..100 {
+                        let read = state
+                            .dispatch_meta_runtime_tool_call_for_agent(
+                                room.id(),
+                                actor.id(),
+                                "chariox.history.read",
+                                args.clone(),
+                            )
+                            .await
+                            .unwrap();
+                        assert!(read.ok);
+                        let (content, payload) =
+                            crate::runtime::state::mcp_tool_content::runtime_tool_content_ordered(
+                                read.payload,
+                                &[],
+                            );
+                        assert_ne!(
+                            payload["chariox_truncated"], true,
+                            "history must fit the MCP result including the event metadata"
+                        );
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(
+                                content[0]["text"].as_str().unwrap()
+                            )
+                            .unwrap(),
+                            payload
+                        );
+                        let part = payload["event"]["text"].as_str().unwrap();
+                        assert!(!part.is_empty() && part.chars().count() <= 65536);
+                        assembled.push_str(part);
+                        if let Some(next) = payload["next_offset"].as_u64() {
+                            assert_eq!(next, assembled.chars().count() as u64);
+                            args["offset"] = next.into();
+                        } else {
+                            assert_eq!(
+                                payload["event"]["truncated"], true,
+                                "the last page must say that the answer went on"
+                            );
+                            break;
+                        }
+                    }
+                    assert_eq!(assembled.chars().count(), 64 * 1024);
+                    assert!(text.starts_with(&assembled));
+                });
         })
         .unwrap()
         .join()

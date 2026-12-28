@@ -39,11 +39,24 @@ pub struct ExternalImportHistoryEntry {
 }
 
 /// How a prompt ended, as history stores it.
+#[derive(Debug, Clone)]
 pub struct PromptEnding {
     pub ended_at_ms: u64,
     pub status: crate::git_observer::CompletedTurnSettlementStatus,
     pub outcome: crate::provider::TurnOutcome,
 }
+
+const PROMPT_TURN_BOUNDARIES_SQL: &str =
+    "SELECT MIN(CASE WHEN merge_key != ?5 THEN sequence END), MAX(sequence)
+     FROM history_events
+     WHERE session_id = ?1 AND agent_id = ?2 AND merge_key IN (?3, ?4, ?5)
+       AND kind = 'user_prompt'";
+const PROMPT_TURN_ROWS_SQL: &str = "SELECT event_json, sequence FROM history_events
+     WHERE session_id = ?1 AND agent_id = ?2 AND sequence >= ?3
+     ORDER BY sequence";
+const MANAGED_OUTPUT_SQL: &str = "SELECT event_json FROM history_events
+     WHERE session_id = ?1 AND agent_id = ?2 AND merge_key = ?3
+       AND kind = 'provider_output'";
 
 impl OperationalHistoryStore {
     pub fn lock_legacy_import(&self) -> Result<MutexGuard<'_, ()>, DaemonError> {
@@ -364,6 +377,43 @@ impl OperationalHistoryStore {
             .map_err(|error| DaemonError::SessionHistoryFailed {
                 session_id: Some(session_id.to_string()),
                 operation: "check provider session history",
+                message: error.to_string(),
+            })
+    }
+
+    /// The latest sequence where `provider_session_id` answered `agent_id` in
+    /// `session_id` (including answers reconciled from the provider's external
+    /// transcript). Returns `None` if this session never answered or its
+    /// answers have been pruned by retention.
+    pub fn load_latest_provider_session_output_sequence(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_session_id: &str,
+    ) -> Result<Option<u64>, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        connection
+            .query_row(
+                "SELECT sequence
+                 FROM history_events
+                 WHERE session_id = ?1
+                   AND agent_id = ?2
+                   AND kind = 'provider_output'
+                   AND (
+                       json_extract(event_json, '$.provider_session_id') = ?3
+                       OR json_extract(event_json, '$.metadata.external_provider_session_id') = ?3
+                   )
+                 ORDER BY sequence DESC
+                 LIMIT 1",
+                params![session_id, agent_id, provider_session_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|sequence| sequence.map(|value| value as u64))
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "load latest provider session output sequence",
                 message: error.to_string(),
             })
     }
@@ -750,17 +800,30 @@ impl OperationalHistoryStore {
         agent_id: &str,
         prompt_id: &str,
     ) -> Result<Option<PromptEnding>, DaemonError> {
+        Ok(self
+            .prompt_ending_with_run(session_id, agent_id, prompt_id)?
+            .map(|(ending, _)| ending))
+    }
+
+    /// When and how the prompt ended, together with the provider run that settled it.
+    pub fn prompt_ending_with_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<(PromptEnding, Option<String>)>, DaemonError> {
         let event = self.load_prompt_settlement_event(session_id, agent_id, prompt_id)?;
         Ok(event.and_then(|event| {
             let field = |key: &str| event.metadata.get(key).cloned();
-            Some(PromptEnding {
+            let ending = PromptEnding {
                 ended_at_ms: field(super::PROMPT_SETTLED_AT_MS_METADATA_KEY)?.as_u64()?,
                 status: serde_json::from_value(field(
                     super::PROMPT_SETTLEMENT_STATUS_METADATA_KEY,
                 )?)
                 .ok()?,
                 outcome: serde_json::from_value(field(super::TURN_OUTCOME_METADATA_KEY)?).ok()?,
-            })
+            };
+            Some((ending, event.provider_run_id))
         }))
     }
 
@@ -840,7 +903,10 @@ impl OperationalHistoryStore {
             operation: "load operational history events",
             message: error.to_string(),
         })?;
-        read_history_events_from_rows(session_id, &mut rows)
+        let events = read_history_events_from_rows(session_id, &mut rows)?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.range_cache.count_decoded(events.len());
+        Ok(events)
     }
 
     /// The agent's newest events, oldest first, up to about `max_bytes` of
@@ -851,6 +917,29 @@ impl OperationalHistoryStore {
         &self,
         session_id: &str,
         agent_id: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<HistoryEvent>, bool), DaemonError> {
+        self.load_newest_agent_events_since(session_id, agent_id, None, max_bytes)
+    }
+
+    /// The agent's newest events strictly after `after_sequence`, oldest first,
+    /// up to about `max_bytes` of stored event data, and whether older events
+    /// after `after_sequence` were left out.
+    pub fn load_newest_agent_events_after_sequence(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        after_sequence: u64,
+        max_bytes: usize,
+    ) -> Result<(Vec<HistoryEvent>, bool), DaemonError> {
+        self.load_newest_agent_events_since(session_id, agent_id, Some(after_sequence), max_bytes)
+    }
+
+    fn load_newest_agent_events_since(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        after_sequence: Option<u64>,
         max_bytes: usize,
     ) -> Result<(Vec<HistoryEvent>, bool), DaemonError> {
         self.delay_read_if_configured();
@@ -865,15 +954,26 @@ impl OperationalHistoryStore {
         };
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
-            .prepare(
+            .prepare(if after_sequence.is_some() {
                 "SELECT event_json FROM history_events
-                 WHERE session_id = ?1 AND agent_id = ?2
-                 ORDER BY sequence DESC",
-            )
+                 WHERE session_id = ?1
+                   AND agent_id = ?2
+                   AND sequence > ?3
+                 ORDER BY sequence DESC"
+            } else {
+                "SELECT event_json FROM history_events
+                 WHERE session_id = ?1
+                   AND agent_id = ?2
+                 ORDER BY sequence DESC"
+            })
             .map_err(failed("prepare newest operational history load"))?;
-        let mut rows = statement
-            .query(params![session_id, agent_id])
-            .map_err(failed("load newest operational history events"))?;
+        let mut rows = match after_sequence {
+            Some(after_sequence) => {
+                statement.query(params![session_id, agent_id, after_sequence as i64])
+            }
+            None => statement.query(params![session_id, agent_id]),
+        }
+        .map_err(failed("load newest operational history events"))?;
         let (mut events, mut bytes) = (Vec::new(), 0);
         while let Some(row) = rows
             .next()
@@ -1127,6 +1227,130 @@ impl OperationalHistoryStore {
             .filter_map(|event| event.to_session_history_entry())
             .filter(|entry| !entry.is_external_provider_observed_state_signal())
             .collect())
+    }
+
+    /// What `load_session_history_entries` returns, reduced to what `prompt`'s answer reads: the
+    /// rows from its first boundary to the first other prompt after its last one, and before them
+    /// the managed original of any item an import replayed inside. Empty without a boundary.
+    pub fn load_prompt_turn_history_entries(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Vec<SessionHistoryEntry>, DaemonError> {
+        self.delay_read_if_configured();
+        let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "load prompt turn history",
+            message: error.to_string(),
+        };
+        let decode = |row: &rusqlite::Row<'_>| -> Result<Option<SessionHistoryEntry>, DaemonError> {
+            #[cfg(any(test, feature = "test-support"))]
+            self.range_cache.count_decoded(1);
+            let json = row.get::<_, String>(0).map_err(read_error)?;
+            let event = serde_json::from_str::<HistoryEvent>(&json).map_err(|error| {
+                DaemonError::SessionHistoryFailed {
+                    session_id: Some(session_id.to_string()),
+                    operation: "decode prompt turn history",
+                    message: error.to_string(),
+                }
+            })?;
+            Ok(event
+                .to_session_history_entry()
+                .filter(|entry| !entry.is_external_provider_observed_state_signal()))
+        };
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let own = format!("prompt:{prompt_id}");
+        let steered = super::steering_prompt_merge_key(prompt_id);
+        let resumed = super::resumed_prompt_merge_key(prompt_id);
+        let (first, last) = connection
+            .prepare_cached(PROMPT_TURN_BOUNDARIES_SQL)
+            .map_err(read_error)?
+            .query_row(
+                params![session_id, agent_id, own, steered, resumed],
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+            .map_err(read_error)?;
+        let (Some(first), Some(last)) = (first, last) else {
+            return Ok(Vec::new());
+        };
+        let mut turn = connection
+            .prepare_cached(PROMPT_TURN_ROWS_SQL)
+            .map_err(read_error)?;
+        let mut rows = turn
+            .query(params![session_id, agent_id, first])
+            .map_err(read_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(read_error)? {
+            let Some(entry) = decode(row)? else { continue };
+            let next_prompt = entry.kind == SessionHistoryEntryKind::UserPrompt
+                && !entry.is_external_recovery_envelope()
+                && !entry
+                    .merge_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with(STEERING_PROMPT_MERGE_KEY_PREFIX));
+            if next_prompt && row.get::<_, i64>(1).map_err(read_error)? > last {
+                break;
+            }
+            entries.push(entry);
+        }
+        let replayed = entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == SessionHistoryEntryKind::ProviderOutput
+                    && entry.is_external_provider_observed()
+            })
+            .filter_map(|entry| entry.merge_key.as_deref())
+            .filter_map(super::parse_external_provider_observed_id)
+            .map(|id| id.provider_turn_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut managed = connection
+            .prepare_cached(MANAGED_OUTPUT_SQL)
+            .map_err(read_error)?;
+        let mut originals = Vec::new();
+        for item in replayed {
+            let mut rows = managed
+                .query(params![session_id, agent_id, item])
+                .map_err(read_error)?;
+            while let Some(row) = rows.next().map_err(read_error)? {
+                if let Some(entry) =
+                    decode(row)?.filter(|entry| !entry.is_external_provider_observed())
+                {
+                    originals.push(entry);
+                    break;
+                }
+            }
+        }
+        // Ahead of the boundary they are outside the turn and only name its replayed items.
+        originals.append(&mut entries);
+        Ok(originals)
+    }
+
+    /// How SQLite answers each statement of `load_prompt_turn_history_entries`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn prompt_turn_query_plans(&self) -> Vec<String> {
+        let connection = self.lock_read_connection(None).unwrap();
+        [
+            PROMPT_TURN_BOUNDARIES_SQL,
+            PROMPT_TURN_ROWS_SQL,
+            MANAGED_OUTPUT_SQL,
+        ]
+        .into_iter()
+        .map(|sql| {
+            let mut plan = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let blank = vec![""; plan.parameter_count()];
+            let steps = plan
+                .query_map(rusqlite::params_from_iter(blank), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            steps.join("; ")
+        })
+        .collect()
     }
 
     pub fn load_external_import_history_index(

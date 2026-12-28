@@ -145,6 +145,87 @@ enum AccountCopyPhase {
     Installed,
 }
 
+/// Legacy auto-generated labels like `Copied account 41a700be` or `Linked account 41a700be`
+/// that carry no account or machine name and should be replaced whenever real metadata is known.
+pub(crate) fn is_generated_copy_label(label: &str, profile_id: &str) -> bool {
+    let Some(short) = profile_id
+        .strip_prefix("copy-")
+        .and_then(|rest| rest.get(..8))
+    else {
+        return false;
+    };
+    label.eq_ignore_ascii_case(&format!("Copied account {short}"))
+        || label.eq_ignore_ascii_case(&format!("Linked account {short}"))
+}
+
+fn clean_copy_label_part(raw: Option<&str>, profile_id: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(id) = profile_id {
+        if is_generated_copy_label(trimmed, id) {
+            return None;
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+pub(crate) fn format_copied_account_label(
+    account_name: Option<&str>,
+    machine_name: Option<&str>,
+    provider: &str,
+) -> String {
+    let account = clean_copy_label_part(account_name, None);
+    let machine = clean_copy_label_part(machine_name, None);
+    match (account, machine) {
+        (Some(acct), Some(mach)) => {
+            let suffix = format!("({mach})");
+            if acct
+                .to_ascii_lowercase()
+                .ends_with(&suffix.to_ascii_lowercase())
+            {
+                acct
+            } else {
+                format!("{acct} ({mach})")
+            }
+        }
+        (Some(acct), None) => acct,
+        (None, Some(mach)) => format!(
+            "{} ({mach})",
+            crate::provider_account_copy::provider_display_name(provider)
+        ),
+        (None, None) => format!(
+            "{} copy",
+            crate::provider_account_copy::provider_display_name(provider)
+        ),
+    }
+}
+
+fn unique_automatic_profile_label(
+    document: &RegistryDocument,
+    owner: &str,
+    provider: &str,
+    desired: &str,
+    exclude_index: Option<usize>,
+) -> String {
+    let taken = |candidate: &str| {
+        document.profiles.iter().enumerate().any(|(idx, stored)| {
+            exclude_index != Some(idx)
+                && stored.public.owner_user_id == owner
+                && stored.public.provider == provider
+                && stored.public.label.eq_ignore_ascii_case(candidate)
+        })
+    };
+    let mut candidate = desired.to_string();
+    let mut suffix = 2_u64;
+    while taken(&candidate) {
+        candidate = format!("{desired}-{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
 impl ProviderAccountProfileRegistry {
     /// Read a committed operation fact, without opening a credential or reinstalling a profile.
     pub fn committed_account_copy_receipt(
@@ -295,6 +376,18 @@ impl ProviderAccountProfileRegistry {
         binding: &ProviderAccountCopyBinding,
         credential: &ProviderAccountCopyCredential,
     ) -> Result<AccountCopyInstall, DaemonError> {
+        self.install_account_copy_with_origin_labels(config, owner, binding, credential, None, None)
+    }
+
+    pub fn install_account_copy_with_origin_labels(
+        &self,
+        config: &crate::config::DaemonConfig,
+        owner: &str,
+        binding: &ProviderAccountCopyBinding,
+        credential: &ProviderAccountCopyCredential,
+        source_account_label: Option<&str>,
+        source_machine_label: Option<&str>,
+    ) -> Result<AccountCopyInstall, DaemonError> {
         binding.validate()?;
         let map_storage = |_| failure("provider_account_copy_install_failed");
         let mut guard = self.write_document().map_err(map_storage)?;
@@ -372,6 +465,14 @@ impl ProviderAccountProfileRegistry {
                                 crate::provider::ClaudeCredentialCheckError::Rejected => {
                                     failure("provider_account_copy_rejected")
                                 }
+                                crate::provider::ClaudeCredentialCheckError::Confinement {
+                                    nested: true,
+                                    ..
+                                } => failure("provider_account_copy_nested_confinement"),
+                                crate::provider::ClaudeCredentialCheckError::Confinement {
+                                    nested: false,
+                                    ..
+                                } => failure("provider_account_copy_confinement_unavailable"),
                                 crate::provider::ClaudeCredentialCheckError::Inconclusive(_) => {
                                     failure("provider_account_copy_verification_failed")
                                 }
@@ -465,14 +566,34 @@ impl ProviderAccountProfileRegistry {
             }
         }
         let mut next = guard.clone();
+        let clean_account =
+            clean_copy_label_part(source_account_label, Some(&binding.source_profile_id));
+        let clean_machine = clean_copy_label_part(source_machine_label, None);
+        let desired_label = format_copied_account_label(
+            clean_account.as_deref(),
+            clean_machine.as_deref(),
+            &binding.provider,
+        );
+        let label_source = if clean_account.is_some() {
+            ProviderAccountLabelSource::AutomaticIdentity
+        } else {
+            ProviderAccountLabelSource::AutomaticAlias
+        };
         let mut public = existing
             .map(|index| next.profiles[index].public.clone())
             .unwrap_or_else(|| {
+                let unique_label = unique_automatic_profile_label(
+                    &next,
+                    owner,
+                    &binding.provider,
+                    &desired_label,
+                    None,
+                );
                 new_public_profile(
                     owner,
                     &binding.provider,
                     &profile_id,
-                    &format!("Copied account {}", &profile_id[5..13]),
+                    &unique_label,
                     ProviderAccountProfileOrigin::CharioxCreated,
                     false,
                 )
@@ -484,14 +605,32 @@ impl ProviderAccountProfileRegistry {
         public.services.clear();
         public.usage = ProviderAccountUsageSnapshot::unavailable(&profile_id, &binding.provider);
         public.last_validated_at_ms = Some(crate::session::unix_epoch_ms());
+        let observed_antigravity_id = locator.antigravity_account_id();
         // A remote launch from the source kernel with this account runs on this copy.
         let transferred_from = Some(TransferredAccountOrigin {
             source_kernel_id: binding.source_kernel_id.clone(),
             source_profile_id: binding.source_profile_id.clone(),
+            source_account_label: clean_account.clone(),
+            source_machine_label: clean_machine.clone(),
         });
         if let Some(index) = existing {
+            let can_update_label = next.profiles[index]
+                .label_source
+                .is_none_or(|source| source.is_automatic())
+                || is_generated_copy_label(&public.label, &profile_id);
+            if can_update_label && (clean_account.is_some() || clean_machine.is_some()) {
+                public.label = unique_automatic_profile_label(
+                    &next,
+                    owner,
+                    &binding.provider,
+                    &desired_label,
+                    Some(index),
+                );
+                next.profiles[index].label_source = Some(label_source);
+            }
             next.profiles[index].public = public;
             next.profiles[index].provider_account_id = None;
+            next.profiles[index].antigravity_account_id = observed_antigravity_id;
             next.profiles[index].transferred_from = transferred_from;
             next.profiles[index].local_credential_source = None;
         } else {
@@ -499,8 +638,8 @@ impl ProviderAccountProfileRegistry {
                 public,
                 locator,
                 provider_account_id: None,
-                antigravity_account_id: None,
-                label_source: Some(ProviderAccountLabelSource::Explicit),
+                antigravity_account_id: observed_antigravity_id,
+                label_source: Some(label_source),
                 materialized_replica: false,
                 pending_native_validation: false,
                 legacy_unpinned_replica: false,
@@ -518,6 +657,83 @@ impl ProviderAccountProfileRegistry {
         Ok(AccountCopyInstall::Fresh(
             ProviderAccountCopyReceipt::installed(binding),
         ))
+    }
+
+    pub fn apply_copied_account_labels(
+        &self,
+        owner: &str,
+        provider: &str,
+        profile_id: &str,
+        source_account_label: Option<&str>,
+        source_machine_label: Option<&str>,
+    ) -> Result<bool, DaemonError> {
+        let provider = normalize_provider(provider)?;
+        let mut document = self.write_document()?;
+        let Some(index) = document.profiles.iter().position(|stored| {
+            stored.public.owner_user_id == owner
+                && stored.public.provider == provider
+                && stored.public.profile_id == profile_id
+        }) else {
+            return Ok(false);
+        };
+        let clean_account = clean_copy_label_part(source_account_label, Some(profile_id));
+        let clean_machine = clean_copy_label_part(source_machine_label, None);
+        if clean_account.is_none() && clean_machine.is_none() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        if let Some(origin) = document.profiles[index].transferred_from.as_mut() {
+            if clean_account.is_some() && origin.source_account_label != clean_account {
+                origin.source_account_label = clean_account.clone();
+                changed = true;
+            }
+            if clean_machine.is_some() && origin.source_machine_label != clean_machine {
+                origin.source_machine_label = clean_machine.clone();
+                changed = true;
+            }
+        }
+        let can_relabel = document.profiles[index]
+            .label_source
+            .is_none_or(|source| source.is_automatic())
+            || is_generated_copy_label(&document.profiles[index].public.label, profile_id);
+        if can_relabel {
+            let effective_account = clean_account
+                .or_else(|| {
+                    document.profiles[index]
+                        .transferred_from
+                        .as_ref()
+                        .and_then(|o| o.source_account_label.clone())
+                })
+                .or_else(|| {
+                    identity_label_base(document.profiles[index].public.identity_summary.as_deref())
+                        .map(str::to_string)
+                });
+            let effective_machine = clean_machine.or_else(|| {
+                document.profiles[index]
+                    .transferred_from
+                    .as_ref()
+                    .and_then(|o| o.source_machine_label.clone())
+            });
+            let desired = format_copied_account_label(
+                effective_account.as_deref(),
+                effective_machine.as_deref(),
+                provider,
+            );
+            let unique =
+                unique_automatic_profile_label(&document, owner, provider, &desired, Some(index));
+            if document.profiles[index].public.label != unique {
+                document.profiles[index].public.label = unique;
+                changed = true;
+            }
+            if effective_account.is_some() {
+                document.profiles[index].label_source =
+                    Some(ProviderAccountLabelSource::AutomaticIdentity);
+            }
+        }
+        if changed {
+            self.persist_locked(&document)?;
+        }
+        Ok(changed)
     }
 
     pub fn install_account_link(
@@ -561,14 +777,23 @@ impl ProviderAccountProfileRegistry {
         if existing.is_some() && !binding.replace {
             return Err(failure("provider_account_copy_conflict"));
         }
+        let source_label = source.public.label.clone();
+        let linked_desired = format!("{source_label} (linked)");
+        let linked_label = unique_automatic_profile_label(
+            &document,
+            owner,
+            &binding.provider,
+            &linked_desired,
+            existing,
+        );
         let mut linked = source;
         linked.public.profile_id = id.clone();
-        linked.public.label = format!("Linked account {}", &id[5..13]);
+        linked.public.label = linked_label;
         linked.public.origin = ProviderAccountProfileOrigin::Linked;
         linked.public.is_default = false;
         linked.public.usage.profile_id = id;
         linked.public.materializations.clear();
-        linked.label_source = Some(ProviderAccountLabelSource::Explicit);
+        linked.label_source = Some(ProviderAccountLabelSource::AutomaticIdentity);
         linked.materialized_replica = false;
         linked.pending_native_validation = false;
         linked.legacy_unpinned_replica = false;
@@ -579,6 +804,8 @@ impl ProviderAccountProfileRegistry {
         linked.transferred_from = Some(TransferredAccountOrigin {
             source_kernel_id: binding.source_kernel_id.clone(),
             source_profile_id: binding.source_profile_id.clone(),
+            source_account_label: Some(source_label),
+            source_machine_label: None,
         });
         if let Some(index) = existing {
             document.profiles[index] = linked;

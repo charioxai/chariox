@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+use crate::runtime::state::pending_runtime_state::CardDelegate;
 
 impl KernelRuntimeState {
     pub fn audit_access_terminal_attempt(
@@ -54,7 +55,10 @@ impl KernelRuntimeState {
             return Err(Refusal::HumanOnly.error());
         }
         let owner = self.grant_owner(grant_id)?;
-        if grant_restricted_request(grant_id, request) || is_messages_rule_write(request) {
+        if grant_restricted_request(grant_id, request)
+            || is_messages_rule_write(request)
+            || is_external_slice_auth_request(grant_id, request)
+        {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
         }
@@ -86,9 +90,11 @@ impl KernelRuntimeState {
                 ))
             };
         }
-        if let Some(refusal) =
-            messages_write_refusal(&self.forwarding_grant_id(grant_id, request), request)
-        {
+        if let Some(refusal) = messages_write_refusal(
+            &self.forwarding_grant_id(grant_id, request),
+            request,
+            || self.reach_is_assistant(grant_id),
+        ) {
             let owner = if grant_id.starts_with(super::reach::REACH_PREFIX) {
                 self.reach_for_id(grant_id)
                     .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?
@@ -109,11 +115,25 @@ impl KernelRuntimeState {
         } else {
             self.grant_owner(grant_id)?
         };
-        if grant_restricted_request(grant_id, request) {
+        if grant_restricted_request(grant_id, request)
+            || is_external_slice_auth_request(grant_id, request)
+        {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
         }
         Ok(())
+    }
+
+    /// Only a live Assistant of this owner, or one vouched for by a paired kernel.
+    /// Keep the agent identity for checks and attribution at the operation itself.
+    pub fn is_owner_assistant(&self, command: &crate::runtime::command::KernelCommand) -> bool {
+        if command.forwarded_for_agent.is_some() {
+            return command.forwarded_assistant_origin.is_some()
+                && self.is_owners_own_agent(command);
+        }
+        self.assistant_caller(command).is_some_and(|(reach, _)| {
+            reach.owner_user_id == crate::runtime::command::command_caller_user_id(command)
+        })
     }
 
     /// Non-lock reach authorization checks (`HumanOnly`, `Excluded`, `PersonCard`, self-deadline,
@@ -137,7 +157,7 @@ impl KernelRuntimeState {
                 }
             }
         }
-        if self.answers_a_person_only_card(request) {
+        if self.person_only_for_request(request, || self.local_card_delegate(id)) {
             self.audit_human_only_denial(id, &caller.owner_user_id);
             return Err(Refusal::PersonCard.error());
         }
@@ -304,24 +324,96 @@ impl KernelRuntimeState {
                 super::reach::reach_need(request),
                 super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded
             );
-        let assistant_allowed = on_behalf_of.assistant && assistant_allowed_request(request);
+        let assistant_allowed =
+            on_behalf_of.is_owner_assistant() && assistant_allowed_request(request);
         let subject = format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id);
         if carries_passkey(request)
+            || is_external_slice_auth_request(&on_behalf_of.grant_id, request)
             || (!assistant_allowed
                 && (grant_restricted_request(&on_behalf_of.grant_id, request) || kept_from_agents))
         {
             self.audit_human_only_denial(&subject, &on_behalf_of.harness);
             return Err(Refusal::HumanOnly.error());
         }
-        if let Some(refusal) = messages_write_refusal(&on_behalf_of.grant_id, request) {
+        if let Some(refusal) = messages_write_refusal(&on_behalf_of.grant_id, request, || {
+            on_behalf_of.is_owner_assistant()
+        }) {
             self.audit_human_only_denial(&subject, &on_behalf_of.harness);
             return Err(refusal.error());
         }
-        if self.answers_a_person_only_card(request) {
+        if self.person_only_for_request(request, || {
+            if on_behalf_of.is_owner_assistant() {
+                CardDelegate::RemoteAssistant
+            } else {
+                CardDelegate::Ordinary
+            }
+        }) {
             self.audit_human_only_denial(&subject, &on_behalf_of.harness);
             return Err(Refusal::PersonCard.error());
         }
         Ok(())
+    }
+
+    /// Whether the kernel `kernel_id` looks for a guest's words before it vouches for an Assistant
+    /// (`OnBehalfOf.assistant`), as far as this kernel's machine list knows.
+    fn guest_check_of(&self, kernel_id: &str) -> GuestCheck {
+        let (_, kernels) = self.owned.notification_inventory_projection.snapshot();
+        match kernels
+            .iter()
+            .find(|kernel| kernel.kernel_id == kernel_id)
+            .and_then(|kernel| kernel.local_protocol)
+        {
+            Some(version) if version >= ASSISTANT_GUEST_CHECK_PROTOCOL => GuestCheck::Yes,
+            Some(_) => GuestCheck::Older,
+            None => GuestCheck::Unknown,
+        }
+    }
+
+    pub fn kernel_checks_for_guests(&self, kernel_id: &str) -> bool {
+        self.guest_check_of(kernel_id) == GuestCheck::Yes
+    }
+
+    /// Why an Assistant on the kernel `kernel_id` is refused what only a kernel that checks for a
+    /// guest's words may pass on, and whether trying again can help; None when it is allowed.
+    ///
+    /// Call it only where the answer without it is a refusal. The machine list can be older than
+    /// that kernel's update, so the list is read again first. Requests share one such pass, and
+    /// only the caller waits for it, holding nothing.
+    pub async fn assistant_word_refusal(&self, kernel_id: &str) -> Option<(&'static str, bool)> {
+        use crate::runtime::projection::machine_list_renewal::outcome_within;
+        if self.kernel_checks_for_guests(kernel_id) {
+            return None;
+        }
+        let list = self.owned.notification_inventory_projection.clone();
+        let config = self.owned.config_projection.clone();
+        let client = self.owned.relay_peer_client.clone();
+        let now_ms = crate::session::unix_epoch_ms();
+        let renewal = self
+            .owned
+            .notification_inventory_projection
+            .renewal()
+            .request(
+                now_ms.saturating_sub(MACHINE_LIST_WAIT.as_millis() as u64),
+                now_ms,
+                move || async move {
+                    client
+                        .refresh_remote_inventory_projection(config, list)
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+            );
+        let renewed = outcome_within(renewal, MACHINE_LIST_WAIT).await;
+        match self.guest_check_of(kernel_id) {
+            GuestCheck::Yes => None,
+            GuestCheck::Older if renewed == Some(Ok(())) => Some((
+                "The other computer needs the current version of Chariox for this.",
+                false,
+            )),
+            GuestCheck::Older | GuestCheck::Unknown => Some((
+                "This computer does not know yet which version the other one runs. Try again in a moment.",
+                true,
+            )),
+        }
     }
 
     /// Sweeps ended grants, then names the grant's owner; an ended grant is an error.
@@ -415,7 +507,11 @@ impl KernelRuntimeState {
     // including refusal, without exposing interaction metadata. A pending decision that
     // cannot be classified is refused.
     pub fn interaction_person_only(&self, answer: &RespondToInteractionRequest) -> bool {
-        self.card_person_only(&answer.session_id, &answer.interaction_id)
+        self.card_person_only(
+            &answer.session_id,
+            &answer.interaction_id,
+            &CardDelegate::Ordinary,
+        )
     }
 
     /// Whether an owner's agent driving a Room through reach must leave `answer` to the person:
@@ -423,28 +519,55 @@ impl KernelRuntimeState {
     /// payment the owner decides each time; this path has none of the requester checks of
     /// `agent answer --room` (`refuse_self_approval`).
     pub fn reach_answer_person_only(&self, answer: &RespondToInteractionRequest) -> bool {
+        self.reach_answer_person_only_for(answer, None)
+    }
+
+    pub fn reach_answer_person_only_for(
+        &self,
+        answer: &RespondToInteractionRequest,
+        reach: Option<&str>,
+    ) -> bool {
         crate::runtime::state::machine_acquisition::is_machine_acquisition_decision(
             &answer.interaction_id,
         ) || crate::runtime::state::messages_runtime::is_sms_send_preview_interaction_id(
             &answer.interaction_id,
-        ) || self.interaction_person_only(answer)
+        ) || self.card_person_only(
+            &answer.session_id,
+            &answer.interaction_id,
+            &reach
+                .map(|id| self.local_card_delegate(id))
+                .unwrap_or_default(),
+        )
     }
 
     /// Whether `request` answers a card only the person answers: a Room's card, or one outside
     /// any Room by the same rule.
     pub fn answers_a_person_only_card(&self, request: &LocalDaemonRequest) -> bool {
+        self.person_only_for_request(request, CardDelegate::default)
+    }
+
+    fn person_only_for_request(
+        &self,
+        request: &LocalDaemonRequest,
+        delegate: impl FnOnce() -> CardDelegate,
+    ) -> bool {
         match request {
             LocalDaemonRequest::RespondToInteraction(answer) => {
-                self.interaction_person_only(answer)
+                self.card_person_only(&answer.session_id, &answer.interaction_id, &delegate())
             }
             LocalDaemonRequest::AnswerUserDomainInteraction(answer) => {
-                self.card_person_only("", &answer.interaction_id)
+                self.card_person_only("", &answer.interaction_id, &delegate())
             }
             _ => false,
         }
     }
 
-    fn card_person_only(&self, session_id: &str, interaction_id: &str) -> bool {
+    fn card_person_only(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        delegate: &CardDelegate,
+    ) -> bool {
         let pending = self
             .owned
             .pending_interactions
@@ -466,7 +589,8 @@ impl KernelRuntimeState {
                     .find(|interaction| interaction.id() == interaction_id)
                     .cloned()
             });
-        interaction.is_none_or(|interaction| pending.person_only(&interaction).is_some())
+        interaction
+            .is_none_or(|interaction| pending.person_only_for(&interaction, delegate).is_some())
     }
 }
 
@@ -494,6 +618,15 @@ fn carries_passkey(request: &LocalDaemonRequest) -> bool {
     }
 }
 
+pub fn is_messages_set_rules(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+            command: crate::local::MessagesCommand::SetRules { .. },
+        })
+    )
+}
+
 /// Whether `request` sends a text.
 pub fn is_sms_send(request: &LocalDaemonRequest) -> bool {
     matches!(
@@ -512,7 +645,14 @@ fn is_messages_rule_write(request: &LocalDaemonRequest) -> bool {
 
 /// Why a Messages write forwarded under `grant_id` is refused, if it is. A text itself is decided
 /// by the kernel with the phone, from the person's switch there (row 1628).
-fn messages_write_refusal(grant_id: &str, request: &LocalDaemonRequest) -> Option<Refusal> {
+fn messages_write_refusal(
+    grant_id: &str,
+    request: &LocalDaemonRequest,
+    assistant: impl FnOnce() -> bool,
+) -> Option<Refusal> {
+    if is_messages_set_rules(request) && assistant() {
+        return None;
+    }
     if grant_id.starts_with(super::reach::OWNER_GRANT_PREFIX) {
         return None;
     }
@@ -533,13 +673,20 @@ pub fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
 }
 
 /// Requests the person's switches for agents decide: a change of a switch itself, the camera, which
-/// the Camera App's switches cover too, and Location with its own switch for agents. From an agent
-/// they never run as the person's own.
+/// the Camera App's switches cover too, Location with its own switch for agents, and App account /
+/// sign-in control requests covered by the App's switches. From an agent they never run as the
+/// person's own.
 pub fn is_decided_by_agent_switches(request: &LocalDaemonRequest) -> bool {
     is_camera_request(request)
         || matches!(
             request,
             LocalDaemonRequest::SetAppAgentRule(_)
+                | LocalDaemonRequest::StartAppOAuth(_)
+                | LocalDaemonRequest::GetAppOAuthStatus(_)
+                | LocalDaemonRequest::CancelAppOAuth(_)
+                | LocalDaemonRequest::ListAppAccounts(_)
+                | LocalDaemonRequest::GrantAppAccount(_)
+                | LocalDaemonRequest::RevokeAppAccount(_)
                 | LocalDaemonRequest::Device(crate::local::DeviceRequest {
                     command: crate::local::DeviceCommand::Location(_),
                 })
@@ -629,6 +776,7 @@ pub fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::ConfigureRelay(_)
                 | LocalDaemonRequest::IssueCloudRelayClientToken(_)
                 | LocalDaemonRequest::ResolveKernelClientConnection(_)
+                | LocalDaemonRequest::ExportDebugBundle(_)
         )
         || matches!(request, LocalDaemonRequest::SetUserConfigValue(config)
             if protected_config(&config.path))
@@ -636,13 +784,61 @@ pub fn restricted_request(request: &LocalDaemonRequest) -> bool {
             if protected_config(&config.path))
 }
 
-/// Row 1628 (tracker #388): pairing and Cloud device sign-in approval are open to an Assistant
-/// acting for the person, while remaining refused to ordinary Room agents, `/sudo`, and external
-/// agents. Only payments, accepting an external agent, and unlocking the Vault stay person-only.
+/// Exceptions to the shared reach restrictions for the owner's Assistant alone.
+/// The handler still enforces the same ownership and device constraints as for the person.
 pub fn assistant_allowed_request(request: &LocalDaemonRequest) -> bool {
     matches!(
         request,
-        LocalDaemonRequest::ApproveCloudRelayLogin(_)
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Location(
+                crate::local::LocationCommand::SetEnabled { .. }
+                    | crate::local::LocationCommand::SetAgents { .. }
+            ),
+        }) | LocalDaemonRequest::SetAppAgentPermission(_)
+            | LocalDaemonRequest::SetProjectEnvironmentSecret(
+                crate::local::SetProjectEnvironmentSecretRequest {
+                    source: crate::local::ProjectEnvironmentSecretSource::VaultEntry(_),
+                    ..
+                }
+            )
+            | LocalDaemonRequest::ApproveCloudRelayLogin(_)
+            | LocalDaemonRequest::CreatePairingInvite(_)
+            | LocalDaemonRequest::JoinPairingInvite(_)
+            | LocalDaemonRequest::CreateTerminalPairingLink(_)
+            | LocalDaemonRequest::JoinTerminalPairingLink(_)
+            | LocalDaemonRequest::JoinKernelLink(_)
+            | LocalDaemonRequest::RecordPairedClient(_)
+            | LocalDaemonRequest::ExportDebugBundle(_)
+    )
+}
+
+/// The first released local protocol whose kernels vouch for an Assistant only while no guest wrote
+/// in its turn. This compares a number that exists; it changes no protocol.
+pub const ASSISTANT_GUEST_CHECK_PROTOCOL: u32 = 1117;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuestCheck {
+    Yes,
+    Older,
+    /// Not in the machine list, or listed without its version. It counts as older.
+    Unknown,
+}
+
+/// How long a request that would be refused waits for the machine list. A pass that began this
+/// short a time ago is taken instead of a new one.
+const MACHINE_LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What an Assistant could already do on the owner's other machines when its kernel did not yet
+/// look for a guest's words (v0.1.2). A kernel that old gets this for its Assistant and nothing
+/// else. The list stays as it is: a new right for Assistants does not belong here.
+pub fn assistant_allowed_without_guest_check(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::OpenUserAppView(_)
+            | LocalDaemonRequest::ListUserAppViews(_)
+            | LocalDaemonRequest::CloseUserAppView(_)
+            | LocalDaemonRequest::CallUserAppView(_)
+            | LocalDaemonRequest::ApproveCloudRelayLogin(_)
             | LocalDaemonRequest::CreatePairingInvite(_)
             | LocalDaemonRequest::JoinPairingInvite(_)
             | LocalDaemonRequest::CreateTerminalPairingLink(_)
@@ -690,6 +886,22 @@ fn provider_updates_need_only_the_owners_authority() {
             "the owner's agent is refused {request:?}"
         );
     }
+}
+
+/// External agents (`ExternalAgent` grants, not `reach:`, `owner:`, or `sudo:`) cannot perform
+/// slice provider authentication operations; checking this before dispatch avoids any slice-existence
+/// oracle on both origin and target kernels.
+fn is_external_slice_auth_request(grant_id: &str, request: &LocalDaemonRequest) -> bool {
+    let owners_agent = grant_id.starts_with(super::reach::REACH_PREFIX)
+        || grant_id.starts_with(super::reach::OWNER_GRANT_PREFIX)
+        || grant_id.starts_with("sudo:");
+    !owners_agent
+        && matches!(
+            request,
+            LocalDaemonRequest::StartSliceProviderLogin(_)
+                | LocalDaemonRequest::ImportSliceProviderAuth(_)
+                | LocalDaemonRequest::RemoveSliceProviderAuth(_)
+        )
 }
 
 /// These operations must run on the kernel that holds their authority.

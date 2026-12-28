@@ -11,8 +11,9 @@ use super::camera_settle::{
     PHOTO_MAX_SETTLE_WAIT,
 };
 use super::camera_thermal::{
-    thermal_stop_error, CameraThermalGuard, ThermalAction, VIEWFINDER_THERMAL_DOWNSHIFT_FPS,
+    CameraThermalGuard, ThermalAction, VIEWFINDER_THERMAL_DOWNSHIFT_FPS,
     VIEWFINDER_THERMAL_DOWNSHIFT_MAX_H, VIEWFINDER_THERMAL_DOWNSHIFT_MAX_W,
+    VIEWFINDER_THERMAL_LOW_FPS, VIEWFINDER_THERMAL_LOW_MAX_H, VIEWFINDER_THERMAL_LOW_MAX_W,
 };
 use super::camera_viewfinder::{JpegFrameExtractor, StreamFailure, ViewfinderStream};
 use crate::error::DaemonError;
@@ -149,8 +150,8 @@ pub struct LinuxCameraBackend {
     viewfinder: ViewfinderStream,
     /// Deadline for one viewfinder picture (startup or fresh frame after a mid-stream stall).
     preview_timeout: Duration,
-    /// Linux thermal guard: downshifts live preview to `640x360 @ 10 fps` after 20 s >= 60 C and
-    /// stops preview cleanly at >= 70 C.
+    /// Linux thermal guard: never stops preview; steps down to `640x360 @ 10 fps` from `60 C` and
+    /// `320x180 @ 5 fps` from `80 C`, stepping back up with 5 C hysteresis.
     thermal: CameraThermalGuard,
 }
 
@@ -891,20 +892,8 @@ impl CameraBackend for LinuxCameraBackend {
         self.thermal.reset();
     }
 
-    fn check_viewfinder_thermal_stop(&self) -> Result<(), DaemonError> {
-        if self.thermal.evaluate() == ThermalAction::Stop {
-            self.viewfinder.stop();
-            return Err(thermal_stop_error());
-        }
-        Ok(())
-    }
-
     fn warm_preview(&self, camera: &CameraDevice, resolution: CameraResolution, zoom_tenths: u16) {
         let thermal = self.thermal.evaluate();
-        if thermal == ThermalAction::Stop {
-            self.viewfinder.stop();
-            return;
-        }
         let Ok(node) = self.resolve_node(&camera.id) else {
             return;
         };
@@ -914,12 +903,7 @@ impl CameraBackend for LinuxCameraBackend {
         let Some(name) = node.libcamera_name.as_deref() else {
             return;
         };
-        let plan = ViewfinderPlan::for_node(
-            &node,
-            resolution,
-            zoom_tenths,
-            thermal == ThermalAction::Downshift,
-        );
+        let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths, thermal);
         let key = plan.key(name, zoom_tenths);
         self.viewfinder
             .warm(&key, || self.build_stream_preview_cmd(&node, name, plan));
@@ -936,20 +920,12 @@ impl CameraBackend for LinuxCameraBackend {
             return None;
         }
         let thermal = self.thermal.evaluate();
-        if thermal == ThermalAction::Stop {
-            return None;
-        }
         let nodes = self
             .fresh_nodes()
             .or_else(|| self.cached_pipewire_nodes())?;
         let node = nodes.into_iter().find(|n| n.device.id == camera.id)?;
         let name = node.libcamera_name.as_deref()?;
-        let plan = ViewfinderPlan::for_node(
-            &node,
-            resolution,
-            zoom_tenths,
-            thermal == ThermalAction::Downshift,
-        );
+        let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths, thermal);
         let key = plan.key(name, zoom_tenths);
         let bytes = self.viewfinder.try_take_ready(&key)?;
         if bytes.len() > super::camera_media::MAX_APP_MEDIA_RAW_BYTES {
@@ -990,21 +966,8 @@ impl CameraBackend for LinuxCameraBackend {
         _flash: CameraFlashMode,
     ) -> Result<CaptureOutput, DaemonError> {
         let thermal = self.thermal.evaluate();
-        if thermal == ThermalAction::Stop {
-            self.viewfinder.stop();
-            super::log_warn(
-                "Camera viewfinder paused by thermal guard",
-                serde_json::json!({"camera": camera.id}),
-            );
-            return Err(thermal_stop_error());
-        }
         let node = self.resolve_node(&camera.id)?;
-        let plan = ViewfinderPlan::for_node(
-            &node,
-            resolution,
-            zoom_tenths,
-            thermal == ThermalAction::Downshift,
-        );
+        let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths, thermal);
         if let (true, Some(name)) = (
             self.libcamerasrc_installed(),
             node.libcamera_name.as_deref(),
@@ -1014,15 +977,11 @@ impl CameraBackend for LinuxCameraBackend {
         // Switching from a libcamerasrc camera to a PipeWire/V4L2 camera must release the previous stream first.
         self.viewfinder.stop();
         // The PipeWire/V4L2 one-shot path rescales after `videocrop`, so its output dimensions are the
-        // full oriented preview resolution (capped to 640x360 when thermal downshift is active).
+        // full oriented preview resolution (capped to 640x360 or 320x180 under thermal step-down).
         let base_preview = preview_resolution(resolution);
         let preview_res = oriented_resolution(
             node.device.rotation_degrees,
-            if thermal == ThermalAction::Downshift {
-                thermal_downshift_resolution(base_preview)
-            } else {
-                base_preview
-            },
+            thermal_capped_resolution(base_preview, thermal),
         );
         let tmp = std::env::temp_dir().join(format!(
             "chariox-camera-preview-{}-{}.jpg",
@@ -1063,9 +1022,8 @@ impl CameraBackend for LinuxCameraBackend {
         // full-resolution JPEG without tearing down or restarting the sensor pipeline (~100 ms vs ~1.05 s).
         if flash == CameraFlashMode::Off && self.libcamerasrc_installed() {
             if let Some(name) = node.libcamera_name.as_deref() {
-                let thermal_downshift = self.thermal.evaluate() == ThermalAction::Downshift;
-                let plan =
-                    ViewfinderPlan::for_node(&node, resolution, zoom_tenths, thermal_downshift);
+                let thermal = self.thermal.evaluate();
+                let plan = ViewfinderPlan::for_node(&node, resolution, zoom_tenths, thermal);
                 if plan.zsl_res == Some(out_res) {
                     let key = plan.key(name, zoom_tenths);
                     let zsl_timeout = self.capture_timeout.min(Duration::from_secs(3));
@@ -1377,7 +1335,7 @@ struct ViewfinderPlan {
     cropped_res: CameraResolution,
     /// Actual post-crop, post-rotation preview dimensions reported to clients.
     preview_res: CameraResolution,
-    /// Viewfinder frame-rate cap (`15` normally, `10` under thermal downshift).
+    /// Viewfinder frame-rate cap (`15` normally, `10` at >= 60 C, `5` at >= 80 C).
     max_fps: u32,
     /// Non-`None` only when the actual viewfinder JPEG matches the requested oriented photo dimensions.
     /// High-zoom (`> 2.0x`) and thermally downshifted frames smaller than the requested size return `None`
@@ -1391,21 +1349,22 @@ impl ViewfinderPlan {
         node: &LinuxCameraNode,
         requested: CameraResolution,
         zoom_tenths: u16,
-        thermal_downshift: bool,
+        thermal: ThermalAction,
     ) -> Self {
         let rot = node.device.rotation_degrees;
         let base_sensor = preview_resolution(requested);
-        let source_res = if thermal_downshift {
-            thermal_downshift_resolution(base_sensor)
-        } else {
-            preview_source_resolution(base_sensor, zoom_tenths)
+        let source_res = match thermal {
+            ThermalAction::Normal => preview_source_resolution(base_sensor, zoom_tenths),
+            ThermalAction::Downshift | ThermalAction::Low => {
+                thermal_capped_resolution(base_sensor, thermal)
+            }
         };
         let cropped_res = preview_cropped_resolution(source_res, zoom_tenths);
         let preview_res = oriented_resolution(rot, cropped_res);
-        let max_fps = if thermal_downshift {
-            VIEWFINDER_THERMAL_DOWNSHIFT_FPS
-        } else {
-            VIEWFINDER_MAX_FPS
+        let max_fps = match thermal {
+            ThermalAction::Normal => VIEWFINDER_MAX_FPS,
+            ThermalAction::Downshift => VIEWFINDER_THERMAL_DOWNSHIFT_FPS,
+            ThermalAction::Low => VIEWFINDER_THERMAL_LOW_FPS,
         };
         let requested_oriented = oriented_resolution(rot, requested);
         // Zero-Shutter-Lag reuses the single lightweight viewfinder stream only when the actual
@@ -1434,18 +1393,26 @@ impl ViewfinderPlan {
     }
 }
 
-/// Aspect-preserving even resolution clamped inside `640x360` when thermal downshift is active.
-fn thermal_downshift_resolution(base: CameraResolution) -> CameraResolution {
+/// Aspect-preserving even resolution clamped inside the thermal envelope (`640x360` at >= 60 C,
+/// `320x180` at >= 80 C).
+fn thermal_capped_resolution(base: CameraResolution, thermal: ThermalAction) -> CameraResolution {
+    let (max_w, max_h) = match thermal {
+        ThermalAction::Normal => return base,
+        ThermalAction::Downshift => (
+            VIEWFINDER_THERMAL_DOWNSHIFT_MAX_W,
+            VIEWFINDER_THERMAL_DOWNSHIFT_MAX_H,
+        ),
+        ThermalAction::Low => (VIEWFINDER_THERMAL_LOW_MAX_W, VIEWFINDER_THERMAL_LOW_MAX_H),
+    };
     let w = base.width.max(2);
     let h = base.height.max(2);
-    if w <= VIEWFINDER_THERMAL_DOWNSHIFT_MAX_W && h <= VIEWFINDER_THERMAL_DOWNSHIFT_MAX_H {
+    if w <= max_w && h <= max_h {
         return CameraResolution {
             width: (w & !1).max(2),
             height: (h & !1).max(2),
         };
     }
-    let scale = (f64::from(VIEWFINDER_THERMAL_DOWNSHIFT_MAX_W) / f64::from(w))
-        .min(f64::from(VIEWFINDER_THERMAL_DOWNSHIFT_MAX_H) / f64::from(h));
+    let scale = (f64::from(max_w) / f64::from(w)).min(f64::from(max_h) / f64::from(h));
     CameraResolution {
         width: (((f64::from(w) * scale).round() as u32) & !1).max(2),
         height: (((f64::from(h) * scale).round() as u32) & !1).max(2),

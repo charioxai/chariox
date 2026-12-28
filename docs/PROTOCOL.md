@@ -3,6 +3,19 @@
 
 # Chariox v1 Protocol
 
+### Room request fields (local 1115, row 2403)
+
+`CreateSession`, `GetSessionState` and `DeleteSession` reject unknown fields
+with `invalid_request` before dispatch. The message names the field. This also
+applies inside `agent_defaults`, `project_selection`, `setup` and
+`worktree_placement`. To place a Room in an existing Project, send
+`"project_selection": {"kind":"existing","project_id":"..."}`. Omitting
+`project_selection` still selects the default Project. Read a Room with
+`session_id` and delete it with `session_ref`.
+
+The relay peer protocol stays at 481. Valid requests retain their wire forms
+and clients need no higher minimum version.
+
 ### Catalog workflow copy reuse and run provenance (local 1041 / row 844)
 
 Workflows started from the catalog (`RunWorkflowRegistryEntry` / `LoadWorkflowRegistryEntry`) keep one installed `WorkflowDefinition` copy per catalog entry + version and reuse it across starts. `WorkflowRegistryEntryMetadata` adds optional `version` (the `source_sha256` for single-file/builtin entries, or a canonical digest of all entry files for multi-file directories). `WorkflowDefinition`, `WorkflowRun`, and `RoomWorkflowRunSummary` add optional `registry_source: { entry_name, version, source_scope, source_sha256, definition_sha256 }` (omitted on non-catalog workflows and runs), pinning each run to the catalog entry + version it started from even after the catalog entry is updated.
@@ -1148,7 +1161,9 @@ change after the command's own tool call ends.
 `agent settings [<agent>]` shows the active settings and any pending profile. Add `--at-turn-end`
 to a provider profile change to keep a local agent's active turn on its current profile. The
 command takes the same selections as the ordinary profile update and sends
-`UpdateAgentProfileAtTurnEnd`. An idle agent returns `now`. A busy agent returns `at_turn_end`
+`UpdateAgentProfileAtTurnEnd`. If validation needs a model list that is still loading, the
+request waits for that account's list and reports any discovery error directly. Once validated,
+an idle agent returns `now`. A busy agent returns `at_turn_end`
 with `agent.pending_profile` containing the validated provider, account profile, model and effort.
 The kernel saves that profile and applies it at settlement, before the next turn starts. If the
 kernel restarts during the turn, the pending profile remains until recovery settles the turn.
@@ -1336,6 +1351,13 @@ MP-08 / MP-10 / MP-11 G08: legacy recall tools (`chariox.search_recall`,
 Both values resolve to the caller's own session, including under `/sudo`; any
 other `session_id` is denied before lookup. The room history tools
 (`chariox.history.search`, `chariox.history.read`) follow the same rule.
+`chariox.history.read` returns up to 65,536 Unicode characters from a protected
+public message. Start with its `event_ref` alone. While `next_offset` is a number,
+pass it as `offset` with that same reference. A null `next_offset` ends what is kept:
+the first 65,536 characters of a message. `event.truncated` stays true on that last page
+when the message was longer; the person's view of the conversation shows all of it.
+Every page checks the caller's current access and protection rules. Search indexes
+the same characters and reports longer messages in `coverage.truncated_events`.
 `chariox.history.turn` also reads one turn in another room of the same owner: its answer and, when
 it failed, its `outcome` and `failure_reason`, and nothing else. The caller names the exact
 `agent_ref` (agent id) and `turn_ref`, and either is above that agent or was told that turn's answer
@@ -1585,8 +1607,10 @@ cancelled.
 Owner controls use the existing `SubmitPrompt` frame:
 `/goal pause|resume|cancel|interval|edit <goal-id> <task-revision> [value]`.
 The TUI binds short commands to its displayed goal revision; web buttons send
-the same command. Stale/foreign controls fail. Pause/edit suspend looping while
-retaining obligations; edit fences prior evaluations. Resume revalidates retained
+the same command. Stale/foreign controls fail. Pause suspends looping while
+retaining obligations; edit fences prior evaluations, continues a running goal
+automatically with the updated objective, and keeps a paused or blocked goal
+paused/blocked. Resume revalidates retained
 resources and admits one continuation without renewing sudo. Source events and
 reconnect cannot resume a blocked goal. All clients read the same home goal row.
 
@@ -1723,6 +1747,8 @@ Row 868. An agent whose turn ended while long work runs shows as waiting, and cl
    `chariox.events.terminal`. `events.process` runs on Linux and macOS (process-group ownership
    from the containment layer; macOS cannot reach a member that left the group). By default
    `events.process` launches `argv` confined inside Bubblewrap/Seatbelt (`confinement: "confined"`).
+   When the starting run has CLI access, a watched command can run `chariox` by name
+   with the same access as the agent's shell. A disposable home receives no such access.
    An owner-acting Chariox Full-access unrestricted build run on a local host kernel (not a leased
    worker, guest, non-owner, or managed-isolation kernel) may pass `confinement: "unconfined"` for
    namespace-using commands, disposable test kernels, and browser drills; there is no silent
@@ -2202,7 +2228,7 @@ Current slice-management surface:
 - Relay peer protocol v23 adds an offline-recovery credential beside the short-lived active credential. The recovery token is bound to the same slice relay key and exactly one owner target, permits only `daemon.register`, `daemon.heartbeat`, and `peer.request`, and is capped at 30 days. It cannot route packets or receive peer events. The slice persists it atomically with the relay owner and key, uses it only when the active credential is missing or expired, then asks that owner for a replacement active/recovery pair over the encrypted peer lane. Each successful refresh rotates the recovery credential. A restart after an outage spanning active-token expiry must retain this same-key recovery path; a key or owner mismatch fails closed.
 - Relay peer protocol v24 adds the nonce-bound `ConfirmManagedSliceRelayToken` request and `ManagedSliceRelayTokenActivated` response. The bootstrap credential cannot send a valid confirmation because it lacks the worker-key-bound kernel identity required by the owner. Owner expectations and worker retries are short-lived and bounded; a matching confirmation remains idempotently acknowledgeable for a short window so response loss does not strand the worker. A v24 owner rejects a worker that returns the older install response or cannot perform the confirmation handshake, so mixed-version activation fails closed and requires the owner and slice worker to run the same release.
 - MP-08 / MP-09 / MP-10 / MP-11: a Docker slice has 20 reserved Codex session endpoints. Worker admission counts idle and running Codex leased agents against that pool and refuses another agent with `provider_capacity_reached` before creating its backing session or agent. Delete an unused Codex agent or choose another worker. The endpoint ceiling does not guarantee that the container can run 20 providers: the default 4 GiB memory and 1024-process/thread limits supported roughly 12 Codex agents in a startup drill, with the actual count depending on provider threads, desktop activity and tools. Set `slices.linux.memory_mb` and the provisioner's `CHARIOX_SLICE_DOCKER_PIDS_LIMIT` for a larger workload, then validate it; increasing these resources does not enlarge the endpoint pool.
-- Slice saved state is a kernel-owned product concept, not a Docker-management UX. `slice.state.save` overwrites the active state for the slice, `slice.state.status` returns the active saved-state metadata, `slice.state.reset` removes the active state and leaves the slice's own container and home as they are, `slice.backup.create` creates an immutable named backup, and `slice.backup.restore` transactionally restores a stopped, agent-free slice. Protocol v301 adds backup archive digests and Docker image identities: restore rejects legacy, corrupt, mismatched, cross-slice, or ambiguous backups before mutation, captures an internal rollback generation, and durably journals that recovery intent before it recreates the container or home volume. The restored state and journal resolution are published in one durable event; only then may the kernel reclaim the previous active generation and rollback backup. If replacement, active-state capture, or durable publication fails, the kernel restores the rollback generation and republishes it as active. After a process or host interruption, durable replay finds any unresolved journal and performs the same rollback before normal runtime reconciliation; failed rollback remains journaled and retains its artifacts so startup fails closed instead of accepting an uncertain machine state. While that journal remains unresolved, the kernel quarantines the slice and rejects start, stop, delete, state, backup, authentication, and Environment operations; it also refuses to journal a second restore for the slice. Durable commit or rollback resolution clears the quarantine. On managed slices, that same resolution event records the broker acknowledgement still owed for the published home generation; the kernel retries it at startup and before the slice's next restore, refuses a new restore while it is owed, retains any rollback archive it names until acknowledged, and never rolls the committed resolution back. A successful restore leaves the slice stopped. Saved state is composite: a Docker image tag and a `/home/slice` archive under the Chariox slice state root. Before save or backup mutates either generation, every local kernel sharing the Docker engine contends on one host-wide disk-admission lock. Chariox first quiesces the source; live capture stops the desktop and pauses the remaining container processes. While the source remains quiesced and the admission lock remains held, Chariox measures the real home volume, target writable layer, Docker capacity, and state-root capacity, budgets archive overhead, retains 2 GiB on both filesystems, and completes commit and archive publication. Missing or unsafe measurements fail closed, the read-only measurement helper is removed, and a paused live source is resumed even when admission rejects the snapshot. Slice records expose only metadata (`saved_state_ref`, `saved_state_status`, `saved_state_updated_at_ms`); clients must not inspect archive contents or expose them to provider transcripts.
+- Slice saved state is a kernel-owned product concept, not a Docker-management UX. `slice.state.save` overwrites the active state for the slice, `slice.state.status` returns the active saved-state metadata, `slice.state.reset` removes the active state and leaves the slice's own container and home as they are, `slice.backup.create` creates an immutable named backup, and `slice.backup.restore` transactionally restores a stopped, agent-free slice. Protocol v301 adds backup archive digests and Docker image identities: restore rejects legacy, corrupt, mismatched, cross-slice, or ambiguous backups before mutation, captures an internal rollback generation, and durably journals that recovery intent before it recreates the container or home volume. The restored state and journal resolution are published in one durable event; only then may the kernel reclaim the previous active generation and rollback backup. If replacement, active-state capture, or durable publication fails, the kernel restores the rollback generation and republishes it as active. After a process or host interruption, durable replay finds any unresolved journal and performs the same rollback before normal runtime reconciliation; failed rollback remains journaled and retains its artifacts so startup fails closed instead of accepting an uncertain machine state. While that journal remains unresolved, the kernel quarantines the slice and rejects stop, delete, state, backup, authentication, and Environment operations; it also refuses to journal a second restore for the slice. Starting the slice (`slice.start`) or retrying `slice.backup.restore` retries the pending rollback inside the running kernel before proceeding, without requiring a kernel restart. Durable commit or rollback resolution clears the quarantine. On managed slices, that same resolution event records the broker acknowledgement still owed for the published home generation; the kernel retries it at startup, after an in-kernel rollback, and before the slice's next restore, refuses a new restore while it is owed, retains any rollback archive it names until acknowledged, retires any abandoned failed-restore generation volume once acknowledged, and never rolls the committed resolution back. A successful restore leaves the slice stopped. Saved state is composite: a Docker image tag and a `/home/slice` archive under the Chariox slice state root. Before save or backup mutates either generation, every local kernel sharing the Docker engine contends on one host-wide disk-admission lock. Chariox first quiesces the source; live capture stops the desktop and pauses the remaining container processes. While the source remains quiesced and the admission lock remains held, Chariox measures the real home volume, target writable layer, Docker capacity, and state-root capacity, budgets archive overhead, retains 2 GiB on both filesystems, and completes commit and archive publication. Missing or unsafe measurements fail closed, the read-only measurement helper is removed, and a paused live source is resumed even when admission rejects the snapshot. Slice records expose only metadata (`saved_state_ref`, `saved_state_status`, `saved_state_updated_at_ms`); clients must not inspect archive contents or expose them to provider transcripts.
 
 The saved-state archive budget includes apparent home bytes, compression slack,
 and a conservative per-entry tar-metadata bound. When Docker and state storage
@@ -3765,44 +3791,12 @@ Workflow trigger and deployment direction:
   workflow ownership. The kernel derives the owner; requests name only the
   installation and cannot supply an owner, generation or host path. Automation
   requests use the active release's verified catalog and need no running worker.
-- protocol 346 adds `OpenAppView {session_id, installation_id}`, which returns
-  `AppViewOpened {installation_id, target_id, origin}`. The view is a managed
-  Tab in the session's Room browser, so people and agents share one DOM and
-  profile. The kernel re-verifies the active release and serves only its signed
-  `ui/` files on a per-owner, per-installation `https://app.<label>.invalid`
-  origin through browser request interception. Each installation has a distinct
-  registrable domain beneath the reserved `.invalid` suffix: parent-domain
-  cookies and `document.domain` cannot cross installation boundaries. Upgrading
-  from the former shared parent origin closes legacy App Tabs; browser-local
-  storage from those origins is not migrated (kernel-owned App data is retained).
-  All other requests from the Tab
-  are blocked, a strict CSP applies, and popups are closed. The room-controller
-  relay command `app_view` (`open`, `calls`, `respond`) carries this between
-  the home and worker kernels. `window.chariox.call(tool, input)` runs the App's
-  own tool as the human owner through the same catalog validation and durable
-  path as agent tool calls; the kernel binds each call to the Tab's
-  installation, never to page-supplied identity. A view call runs as the view
-  owner whoever drives the Tab (a person or an agent in the shared Room): the
-  view is the owner's surface and there is no separate view privilege
-  (V-SDK-04); critical effects still require kernel human validation, which a
-  view click cannot supply. The App document's CSP includes
-  `sandbox allow-scripts allow-same-origin allow-forms` (no popups, top
-  navigation, downloads or modals), responses send `X-DNS-Prefetch-Control:
-  off`, and WebRTC constructors are removed before App code runs (an in-page
-  defense per document; a browser-level WebRTC policy is future work). Every new
-  controller CDP connection (whatever command caused it) drops the previous
-  connection's App Tabs and closes App-origin Tabs it does not own, before that
-  command lists any Tab (a slice restart's restored App windows are closed
-  before the Room start's reconcile, and one still closing drops out of it
-  instead of failing it). Each poll
-  reports the controller's open App targets; the kernel drops bindings for
-  closed Tabs registered before that poll and stops polling when none remain.
-  Each call also names the Tab's document (its top-level CDP loader) and each
-  poll reports every open Tab's current document: a call whose Tab closed,
-  reloaded or navigated is cancelled (the worker gets `cancel` and the call's
-  slot is freed), and the controller answers a call only in the document that
-  made it. These fields are optional; an older controller's calls end only with
-  their Tab. UI files are limited to 2 MiB per view.
+- Local protocol 1116 removes the Room browser App Tab open request and reply.
+  Use `OpenUserAppView {installation_id}` to open a view in the user domain.
+  `UserAppViewOpened {view, frontend}` identifies the instance by `view.view_id`.
+  Clients fetch the signed frontend through `ClientAppView`. Use
+  `ListUserAppViews` to find open instances and `CloseUserAppView {view_id}`
+  to close one. Opening a view needs no Room or agent.
 - protocol 347 adds `UninstallApp {installation_id, expected_generation}`,
   returning `AppInstallation` with no active release. A stale
   `expected_generation` returns `conflict` before any side effect. Otherwise the
@@ -3848,14 +3842,6 @@ Workflow trigger and deployment direction:
   worker is drained (the App may have acted), or one that finds no worker
   while the approved update is under way. A call whose worker was stopped at
   its memory limit fails with `APP_MEMORY_LIMIT`.
-- protocol 350: opening an App view foregrounds the App in its session and
-  binds it to the session's focus agent with the same `ExtensionGrant::App` an
-  explicit grant or an agent's self-grant creates (a direct user action, so no
-  separate approval, under YOLO or Ask). `AppViewOpened` gains
-  `bound_agent_id` (null with no focus agent or when the opener does not own
-  the App). A later focus change binds the new focus agent too; bindings are
-  additive grants. Uninstall revokes the App's grants from every agent, which
-  refreshes their runtime tool catalogs.
 - protocol 351: App view Tabs carry `app` in the Room snapshot
   (`{installation_id, panel?}`; absent on every other Tab). An App view opens
   in its own fullscreen browser window. Every App view has the private
@@ -3967,13 +3953,6 @@ Workflow trigger and deployment direction:
   tree), so each follows its parent and hoisted text keeps its place.
   Terminals present it so App views and other pages can be read with a screen
   reader or keyboard; it grants no input.
-- One App Tab (no shape change, with this release's kernel and controller):
-  a Room holds one Tab per installation. `OpenAppView` again (from another
-  terminal, or after a kernel restart) returns the same `target_id`, shows
-  that Tab and navigates it again with the current assets. A view's first
-  call after it loads re-projects the Room, so the Tab shows the App's title
-  and URL. Bridge call ids are unique per document, so an answer meant for
-  the previous document never resolves a call in the new one.
 - protocol 358: App inbox routes fed by event generator connections.
   `CreateAppInboxRoute` takes an optional `connection {generator_id,
   connection_id, connection_scope, filter?}`: the owner's connection at an
@@ -7141,19 +7120,26 @@ no other detail.
 
 Allocated local protocol 585 covers the external-agent / agent-model union,
 outside event subscriptions and agent deadlines; relay peer 181 retains the
-merged peer contracts. The event requests are available to external Unix
-access grants and their kernel gateway only. They are absent from session-agent
-tools and sudo's allowed request vocabulary.
+merged peer contracts. External Unix access grants and agents of the kernel's
+owner can use the outside event inbox. An owner's agent uses its run identity
+from the CLI, including in a watched command. The requests are absent from
+session-agent tools and sudo's allowed request vocabulary.
 
 `SubscribeEvents { targets, sources? }` follows `{ kernel, session_id, agent_id? }` targets;
-omitting the agent follows every agent in the session, including later additions. `sources`
+omitting the agent follows every agent in the session, including later additions.
+The CLI supplies `local` for session targets when `--kernel` is omitted. `sources`
 names notification source ids of this kernel (see `EVENT_TRIGGER_PROTOCOL.md`, "Outside agent
 grants"); their occurrences arrive as `notification` events, and `ListNotificationSources {}` (answer
 `NotificationSources { sources }`) lists the ones the grant can follow.
 `UnsubscribeEvents { targets, sources, all }`, `GetEventSubscription`, `ListEvents
 { since?, limit }`, `WaitEvents { since?, timeout_ms, limit }` and `AckEvents
 { cursor }` share one grant-owned inbox. A wait returns pending records immediately
-or an empty timed-out batch, with a maximum wait of nine minutes (540 s): a longer `timeout_ms` is refused at once with `events_refused`, and the CLI refuses a longer `--timeout` before sending it. Batches are
+or an empty timed-out batch. The kernel refuses a `timeout_ms` above 540 seconds
+with `events_refused`. The CLI splits longer `events wait --timeout` values
+across requests and resumes each one at the previous `next_cursor`.
+With `--turn-end`, it reports only agent records with an outcome, gaps and
+subscription endings. Filtering advances the read cursor without acknowledging
+records. A later acknowledgement covers all records through that cursor. Batches are
 oldest first, limited to 1,000 records and the existing relay envelope budget.
 Omitting `since` starts after the acknowledged cursor. Cursor expiry returns
 `EventsCursorExpired { oldest_cursor }` rather than skipping missing records.
@@ -7312,10 +7298,10 @@ kernel's other targets from being pulled: the home kernel drops it and records
 agent target) for it, with an empty `machine`. Any other permanent error of the install
 is a health failure of the kernel and ends no target. A kernel that holds no part of the
 subscription settles the cleanup the home kernel owes it.
-An ended subscription keeps its unread events and ending receipt for 24 hours;
-after that it is deleted with its events, unless a remote cleanup it owes is still
-pending, and a request for it is answered like one for a subscription that never
-existed.
+An ended subscription keeps its ending receipt for at least 24 hours. Unread
+events and pending remote cleanup each keep the subscription alive beyond that
+window. Once both are clear and the window has elapsed, maintenance removes
+the subscription. Later requests see the same result as for an unknown subscription.
 The relay remains an opaque carrier and clients need no health polling.
 
 File writes and file transfers alone are not inbox events. Lane coordination
@@ -7672,6 +7658,10 @@ These private peer carriers require peer protocol 241. Existing public Move requ
 their shapes; local protocol 639 binds the integrated contract.
 
 ### MP-08 / MP-09 / MP-10 / MP-11: kernel-owned deferred Move (639)
+
+`MoveAgentToRemote.machine_ref` accepts a kernel label from the gateway's live machine list.
+The kernel resolves the label before checking Room placement and keeps that kernel ID if the
+Move waits. Duplicate labels require a kernel ID. A machine ID still selects a worker on that machine.
 
 A `MoveAgentToRemote` / `MoveAgentToLocal` request made while the agent's turn
 runs is acknowledged at once. The reply is the ordinary `AgentMovedToRemote` /
@@ -9320,7 +9310,9 @@ Row 812 (relay peer 460): a followed peer's `event` outcome carries `public_answ
 answer (bounded excerpt, secrets redacted) that a follower on the peer's own kernel gets with its
 `turn_ended` or `turn_failed`, so a parent following a child on another kernel learns what the child
 reported, as a same-kernel parent does from `child_finished`. The followed kernel keeps the answer
-in its outbox row until the follower takes it; `source_lost` carries none.
+in its outbox until the follower acknowledges delivery or ends the follow. Pending
+answers survive disconnection regardless of their age or count. The `source_lost`
+event carries no answer.
 
 ### Chunked kernel uploads and the measured window — relay peer 441
 
@@ -10294,3 +10286,11 @@ inside that place. The page paints that colour over the video (the hole) and dec
 Focused checks: `cargo test -p chariox-kernel --lib row1363`, `cargo test -p chariox-kernel-display --features
 native-display below`, `kernel-browser-film-below.test.mjs`, `browser-mirror2-film-below.test.ts` and
 `browser-mirror2-film-hole.browser-test.mjs`, and `native-capture-film.test.mjs` for the one copy.
+
+
+### Agent file-request cards and OpenCode forms (protocol 1112 / relay peer 483)
+
+- `RuntimeInteraction` gains optional `file_request: { multiple?: boolean, accept?: string[] }` for agent `request_popup` cards asking the person for one or more files. Each `accept` entry is validated when the agent asks and must be `*/*`, a file extension (`.ext`), a MIME wildcard (`type/*`), or a MIME type (`type/subtype`).
+- `RespondToInteraction` gains optional `files: [{ name, contents_base64, mime_type? }]` (valid only with `choice_id: "files"` on an active card with `file_request`). The kernel enforces file count (`1..=8`, or `1` when `!multiple`), safe filenames (`1..=255` bytes, no `.`, `..`, `/`, `\`, or control chars), optional `accept` matching, base64 decoding, and `512 KiB` per-file/total caps, then writes `0600` private copies inside per-delivery `0700` subdirectories of the agent's inline attachment root and returns `files: [{ name, path, bytes, mime_type? }]` to the agent.
+- `RelayPeerResponse::NativeInteractionResolved` (`ProviderNativeInteractionResolution`) gains optional `files: InteractionFileReply[]` (peer protocol 483) so a home kernel carries validated file payloads back over the encrypted peer link and the worker kernel running a leased agent materializes the private `0600` copies locally.
+- OpenCode v2 `form.created` events bridge into kernel `Question` cards (or `card_action` when `custom: false` with preset choices), routing native window `POST /api/session/:id/form/:formId/reply` through `RespondToInteraction` and withdrawing the card cleanly if OpenCode settles or cancels the form elsewhere.

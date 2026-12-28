@@ -15,6 +15,21 @@ export type DeferredChunk<M> = {
 const CHUNK_FETCH_FAILURE = /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module/i
 const CHUNK_RETRY_DELAYS_MS = [300, 700] as const
 
+const chunkFailureListeners = new Set<() => void>()
+
+/** Subscribes to failed dynamic chunk fetches (e.g. HTTP 404 after a deploy) for on-demand build checks. */
+export function subscribeChunkLoadFailure(listener: () => void): () => void {
+  chunkFailureListeners.add(listener)
+  return () => { chunkFailureListeners.delete(listener) }
+}
+
+/** Notifies subscribers that a dynamic chunk fetch failed after retries. */
+export function notifyChunkLoadFailure(): void {
+  for (const listener of [...chunkFailureListeners]) {
+    try { listener() } catch { /* isolate watcher errors from chunk callers */ }
+  }
+}
+
 function isChunkFetchFailure(error: unknown): error is TypeError {
   return error instanceof TypeError && CHUNK_FETCH_FAILURE.test(error.message)
 }
@@ -109,7 +124,13 @@ export function deferredChunk<M extends object>(
       const loading = loadDeferredChunkWithRetry(importChunk, { nextToken: () => nextRetryToken++ })
       pending = wrap ? wrap(loading) : loading
     } catch (error) { pending = Promise.reject(error) }
-    return chunk = pending.then(module => { settle(module); return module }, (error: unknown) => { chunk = undefined; reportUiError(scope, error); settle("failed"); throw error })
+    return chunk = pending.then(module => { settle(module); return module }, (error: unknown) => {
+      chunk = undefined
+      reportUiError(scope, error)
+      settle("failed")
+      if (isChunkFetchFailure(error)) notifyChunkLoadFailure()
+      throw error
+    })
   }
   return {
     load,

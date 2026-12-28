@@ -5,12 +5,12 @@ use crate::error::DaemonError;
 use crate::local::{InvokeWorkflowEndpointRequest, LocalDaemonRequest, LocalDaemonResponse};
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::transport::relay_peer::{
-    PeerAgentRefusal, RelayPeerRequest, RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION,
+    PeerAgentRefusal, RelayPeerRequest, RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION,
 };
 
 fn refused(refusal: PeerAgentRefusal) -> RelayPeerResponse {
     RelayPeerResponse::PeerAgentRefused {
-        protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
         refusal,
     }
 }
@@ -30,7 +30,7 @@ impl CommandRouter {
         request: RelayPeerRequest,
     ) -> Result<RelayPeerResponse, DaemonError> {
         let RelayPeerRequest::StartRoomWorkflow {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id,
             room,
             workflow_ref,
@@ -40,7 +40,7 @@ impl CommandRouter {
         } = request
         else {
             return Err(crate::durable_state::agent_lifecycle::error(
-                "peer agent protocol version mismatch",
+                crate::transport::relay_peer::PEER_AGENT_VERSION_MISMATCH,
             ));
         };
         if request_id.trim().is_empty() || request_id.len() > 128 {
@@ -121,7 +121,7 @@ impl CommandRouter {
                 endpoint,
                 ..
             }) => RelayPeerResponse::RoomWorkflowStarted {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 duplicate: false,
                 disposition: "invoked".into(),
                 workflow_run_id: workflow_run.id().to_string(),
@@ -139,7 +139,7 @@ impl CommandRouter {
                 endpoint,
                 ..
             }) => RelayPeerResponse::RoomWorkflowStarted {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 duplicate: false,
                 disposition: "enqueued".into(),
                 workflow_run_id: queued_prompt
@@ -156,7 +156,7 @@ impl CommandRouter {
             },
             Ok(LocalDaemonResponse::WorkflowEntryAccepted { entry }) => {
                 RelayPeerResponse::RoomWorkflowStarted {
-                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                     duplicate: false,
                     disposition: "entry_accepted".into(),
                     workflow_run_id: entry.entry_id,
@@ -207,7 +207,7 @@ impl CommandRouter {
                 let (workflow_alias, endpoint_alias) =
                     workflow_aliases_for_recovery(session.as_ref(), &workflow_id, &endpoint_id);
                 Ok(RelayPeerResponse::RoomWorkflowStarted {
-                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                     duplicate: true,
                     disposition: "entry_accepted".into(),
                     workflow_run_id: entry_id,
@@ -236,7 +236,7 @@ impl CommandRouter {
                         .find(|run| run.queue_item_id() == Some(queue_item_id.as_str()))
                     {
                         return Ok(RelayPeerResponse::RoomWorkflowStarted {
-                            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                             duplicate: true,
                             disposition: "invoked".into(),
                             workflow_run_id: run.id().to_string(),
@@ -255,7 +255,7 @@ impl CommandRouter {
                         .find(|item| item.id() == queue_item_id)
                     {
                         return Ok(RelayPeerResponse::RoomWorkflowStarted {
-                            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                             duplicate: true,
                             disposition: "enqueued".into(),
                             workflow_run_id: queued
@@ -285,7 +285,7 @@ impl CommandRouter {
                         .find(|run| run.queue_item_id() == Some(queue_item_id.as_str()))
                     {
                         return Ok(RelayPeerResponse::RoomWorkflowStarted {
-                            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                             duplicate: true,
                             disposition: "invoked".into(),
                             workflow_run_id: run.id().to_string(),
@@ -300,7 +300,7 @@ impl CommandRouter {
                     }
                 }
                 Ok(RelayPeerResponse::RoomWorkflowStarted {
-                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                     duplicate: true,
                     disposition: "enqueued".into(),
                     workflow_run_id: String::new(),

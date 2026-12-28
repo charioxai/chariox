@@ -13,6 +13,7 @@ import { renameMachineThrough } from "./data/rename-machine-through.js"
 import { useAction } from "./data/use-action.js"
 import { Icon } from "./icon.js"
 import { KernelStatus, phoneConnectivityState, useKernelConnectivity } from "./kernel-status.js"
+import { MachineName } from "./machine-name.js"
 import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { KernelChooser } from "./lazy-surfaces.js"
 import { useSelectedMachine } from "./selected-machine.js"
@@ -86,7 +87,7 @@ export const MachineChip = memo(function MachineChip({ navigator, kernels: outli
     {selected ? <button type="button" className="sidebar-kernel-chooser prompt-setting machine-chip" data-machine-chip={selected.id} data-connectivity-state={phoneStatus?.kind} data-agent-elsewhere={agentMachine ? "true" : undefined} aria-label={phoneStatus ? `Machine ${selected.name}, ${phoneStatus.hint}` : `Machine ${selected.name}`} title={phoneStatus ? `${selected.name} — ${phoneStatus.hint}` : undefined} aria-haspopup="menu" aria-expanded={chooser !== null}
       onClick={event => setChooser(chooser ? null : event.currentTarget)}>
       <KernelStatus connectivity={selectedConnectivity} name={selected.name} kernelId={selected.id} />
-      {phoneStatus ? <span className="machine-chip-status" data-connectivity-label={phoneStatus.kind}>{phoneStatus.label}</span> : <span>{selected.name}</span>}
+      {phoneStatus ? <span className="machine-chip-status" data-connectivity-label={phoneStatus.kind}>{phoneStatus.label}</span> : <MachineName name={selected.name} />}
       {warningText ? <span className="machine-chip-warning" data-agent-elsewhere-warning role="img" aria-label={warningText} data-tooltip={warningText} data-tooltip-placement="bottom" data-tooltip-align="end"><Icon name="warning" /></span> : null}
       <Icon name="chevron" />
     </button> : null}

@@ -1,7 +1,8 @@
 mod relay_metadata;
 pub use relay_metadata::{
     relay_metadata_discovery_config, relay_metadata_discovery_config_for,
-    relay_metadata_discovery_config_granting,
+    relay_metadata_discovery_config_granting, relay_metadata_discovery_config_to_find,
+    SearchGrants,
 };
 use serde::Deserialize;
 

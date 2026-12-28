@@ -3,6 +3,8 @@ use super::*;
 use crate::durable_state::app_inbox::AppInboxOperation;
 use chariox_app_runtime::app_inbox::{InboxRoute, InboxSource};
 
+mod words;
+
 const DEPLOYMENT: &str = "deployment-1";
 const RELEASE: &str = "release-1";
 const PEM: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA/pMgE2dD4Y9eL57S6f9+lve+T2A4M0ueD5GmOZfHjkI=\n-----END PUBLIC KEY-----\n";
@@ -120,6 +122,7 @@ fn approve(harness: &LocalRouterTestHarness, deployed: &Deployed, release: &str)
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             },
         ))
         .unwrap();

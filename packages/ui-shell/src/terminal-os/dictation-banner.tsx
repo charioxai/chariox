@@ -9,9 +9,9 @@ export const dictationBannerStyles = `
 .terminal-os .dictation-error { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: calc(var(--px) * 6) calc(var(--px) * 10); border-radius: var(--density-radius); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: color-mix(in srgb, var(--panel) 64%, transparent); color: var(--ink); }
 .terminal-os .prompt-bar > .dictation-error { margin-bottom: var(--density-gap); background: var(--lens, var(--panel)); box-shadow: var(--window-shadow); }
 .terminal-os .dictation-error-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-.terminal-os .dictation-action { display: inline-flex; align-items: center; justify-content: center; min-height: calc(var(--px) * 30); padding: 0 calc(var(--px) * 12); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: var(--density-radius); background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); touch-action: manipulation; flex: 0 0 auto; }
+.terminal-os .dictation-action { display: inline-flex; align-items: center; justify-content: center; min-height: calc(var(--px) * 30); padding: 0 calc(var(--px) * 12); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: var(--density-radius); background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); touch-action: pan-x pan-y; flex: 0 0 auto; }
 .terminal-os .dictation-action:disabled { opacity: 0.6; }
-.terminal-os .dictation-dismiss { display: inline-grid; place-items: center; min-width: calc(var(--px) * 28); min-height: calc(var(--px) * 28); border: 0; border-radius: calc(var(--px) * 999); background: transparent; color: var(--muted); font: inherit; cursor: var(--cursor-pointer); touch-action: manipulation; flex: 0 0 auto; }
+.terminal-os .dictation-dismiss { display: inline-grid; place-items: center; min-width: calc(var(--px) * 28); min-height: calc(var(--px) * 28); border: 0; border-radius: calc(var(--px) * 999); background: transparent; color: var(--muted); font: inherit; cursor: var(--cursor-pointer); touch-action: pan-x pan-y; flex: 0 0 auto; }
 @media (max-width: 700px) { .terminal-os .shell .prompt-bar > .dictation-error { margin-bottom: var(--density-gap); } .terminal-os .dictation-action { min-height: var(--touch-target); padding: 0 calc(var(--px) * 16); } .terminal-os .dictation-dismiss { min-width: var(--touch-target); min-height: var(--touch-target); } }
 `
 warmHeadStyle("dictation-banner", dictationBannerStyles)
@@ -19,12 +19,14 @@ warmHeadStyle("dictation-banner", dictationBannerStyles)
 export const DictationBanner = memo(function DictationBanner({
   problem,
   actionLabel,
+  actionName = "unmute-microphone",
   actionBusy,
   onAction,
   onDismiss,
 }: {
   readonly problem: string | null
   readonly actionLabel?: string | undefined
+  readonly actionName?: string | undefined
   readonly actionBusy?: boolean | undefined
   readonly onAction?: (() => void) | undefined
   readonly onDismiss: () => void
@@ -35,7 +37,7 @@ export const DictationBanner = memo(function DictationBanner({
     <div className="dictation-error" role="alert" data-dictation-problem>
       <span className="dictation-error-text">{problem}</span>
       {actionLabel && onAction ? (
-        <button type="button" className="dictation-action" data-action="unmute-microphone" disabled={actionBusy} aria-busy={actionBusy || undefined} onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onAction}>{actionBusy ? "Unmuting…" : actionLabel}</button>
+        <button type="button" className="dictation-action" data-action={actionName} disabled={actionBusy} aria-busy={actionBusy || undefined} onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onAction}>{actionBusy ? "Unmuting…" : actionLabel}</button>
       ) : null}
       <button type="button" className="dictation-dismiss" data-action="dismiss-dictation-error" aria-label="Dismiss dictation error" onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onDismiss}>×</button>
     </div>

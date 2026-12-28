@@ -4,7 +4,9 @@
 //! disk space: what fills a disk is often outside every agent.
 use super::*;
 use crate::durable_state::messages::forget::LeftWords;
+use crate::durable_state::storage_full::DurableWriterCondition;
 use crate::durable_state::storage_maintenance::StorageFingerprint;
+use crate::runtime::person_inbox::low_space::StorageSpace;
 use crate::runtime::process_resources;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -137,6 +139,35 @@ impl KernelRuntimeState {
                 storage = Some(run);
             }
             let volume_floor = state.disk_volume_floor();
+            // The history and state files can live on different volumes, even on a
+            // machine with no open Rooms. A failed probe cannot confirm recovery.
+            let mut space = StorageSpace::Available;
+            let mut scanned = true;
+            for path in [
+                state.durable_state_store().path(),
+                state.operational_history_store().path(),
+            ] {
+                if cancelled.load(Ordering::Acquire) {
+                    scanned = false;
+                    break;
+                }
+                match volume_floor(path) {
+                    Some((_, 0, _)) => {
+                        space = StorageSpace::Full;
+                        break;
+                    }
+                    Some((_, free, floor)) if free < floor => space = StorageSpace::Low,
+                    None => scanned = false,
+                    _ => {}
+                }
+            }
+            if state.durable_state_store().writer_condition() == DurableWriterCondition::StorageFull
+            {
+                space = StorageSpace::Full;
+            }
+            if scanned || space != StorageSpace::Available {
+                state.observe_storage_space(space);
+            }
             let short = state.volumes_below_floor(|path| {
                 (!cancelled.load(Ordering::Acquire))
                     .then(|| volume_floor(path))
@@ -145,7 +176,7 @@ impl KernelRuntimeState {
             if cancelled.load(Ordering::Acquire) || short.is_empty() {
                 return DiskScanOutcome {
                     unhelped_short: Vec::new(),
-                    pressure_active: false,
+                    pressure_active: space != StorageSpace::Available,
                     storage,
                 };
             }

@@ -114,13 +114,17 @@ pub struct UiClient {
 pub struct UiSurfaces {
     inner: Arc<Mutex<Registry>>,
     detach_grace: Duration,
+    /// Bumped whenever a surface registers or resumes so deferred unlock reveals wake at once.
+    registered: watch::Sender<u64>,
 }
 
 impl Default for UiSurfaces {
     fn default() -> Self {
+        let (registered, _) = watch::channel(0);
         Self {
             inner: Arc::default(),
             detach_grace: DETACH_GRACE,
+            registered,
         }
     }
 }
@@ -156,6 +160,13 @@ enum ReattachState {
     Ended,
 }
 
+struct RegistrationMismatch {
+    name: Option<String>,
+    kind: Option<UiSurfaceKind>,
+    decode_failed: bool,
+    reason: String,
+}
+
 struct Stream {
     generation: u64,
     /// The person client that opened the subscription, and the key it signed it with: only they may use it.
@@ -163,6 +174,8 @@ struct Stream {
     key: String,
     push: mpsc::UnboundedSender<KernelEvent>,
     surface: Option<Surface>,
+    /// Set when `RegisterUiSurface` on this open stream could not be decoded or its actions mismatched.
+    mismatch: Option<RegistrationMismatch>,
 }
 
 struct Surface {
@@ -352,10 +365,22 @@ fn checked_registrations(registrations: &[UiActionDeclaration]) -> Result<(), Ui
 impl UiSurfaces {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_detach_grace(detach_grace: Duration) -> Self {
+        let (registered, _) = watch::channel(0);
         Self {
             inner: Arc::default(),
             detach_grace,
+            registered,
         }
+    }
+
+    /// Wakes whenever any UI surface registers or resumes (for example right after phone unlock).
+    pub fn subscribe_registered(&self) -> watch::Receiver<u64> {
+        self.registered.subscribe()
+    }
+
+    /// Whether any live UI surface of `kind` is currently registered.
+    pub fn has_live_surface_of_kind(&self, kind: UiSurfaceKind) -> bool {
+        self.lock().live().any(|surface| surface.kind == kind)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
@@ -415,6 +440,7 @@ impl UiSurfaces {
                 key: key.to_owned(),
                 push,
                 surface: None,
+                mismatch: None,
             },
         );
         if let Some(previous) = previous {
@@ -446,8 +472,26 @@ impl UiSurfaces {
             ));
         }
         let focused_at_ms = checked_state(&request.state)?;
-        checked_registrations(&request.registrations)
-            .map_err(|mismatch| refusal("ui_action_mismatch", mismatch.to_string()))?;
+        if let Err(mismatch) = checked_registrations(&request.registrations) {
+            let reason = mismatch.to_string();
+            let mut registry = self.lock();
+            if let Some(stream) = registry
+                .streams
+                .get_mut(&request.subscription_request_id)
+                .filter(|stream| stream.owner == *client)
+            {
+                stream.mismatch = Some(RegistrationMismatch {
+                    name: Some(name.to_owned()),
+                    kind: Some(request.kind),
+                    decode_failed: false,
+                    reason: reason.clone(),
+                });
+            }
+            return Err(refusal(
+                "ui_action_mismatch",
+                format!("{reason}; page and machine versions do not match — reload the page to register this screen"),
+            ));
+        }
         let id = format!("uis-{:032x}", rand::random::<u128>());
         let mut registry = self.lock();
         let Some(stream_owner) = registry
@@ -523,6 +567,7 @@ impl UiSurfaces {
                     .streams
                     .get_mut(&request.subscription_request_id)
                     .expect("validated stream");
+                stream.mismatch = None;
                 let previous = stream.surface.replace(surface);
                 for (call_id, code) in pending_cancels {
                     let _ = stream.push.send(KernelEvent::UiActionCancelled {
@@ -537,29 +582,72 @@ impl UiSurfaces {
                 if let Some(notify) = reattached {
                     let _ = notify.send(ReattachState::Attached);
                 }
+                drop(registry);
+                self.registered
+                    .send_modify(|seq| *seq = seq.wrapping_add(1));
                 return Ok(resumed_id);
             }
         }
-        let previous = registry
+        let stream = registry
             .streams
             .get_mut(&request.subscription_request_id)
-            .expect("validated stream")
-            .surface
-            .replace(Surface {
-                id: id.clone(),
-                client: client.clone(),
-                name: name.to_owned(),
-                kind: request.kind,
-                registrations: request.registrations,
-                state: request.state,
-                revision: 0,
-                focused_at_ms,
-                queue: Arc::default(),
-                changes: changes::ChangeLog::default(),
-                changed: watch::Sender::new(()),
-            });
+            .expect("validated stream");
+        stream.mismatch = None;
+        let previous = stream.surface.replace(Surface {
+            id: id.clone(),
+            client: client.clone(),
+            name: name.to_owned(),
+            kind: request.kind,
+            registrations: request.registrations,
+            state: request.state,
+            revision: 0,
+            focused_at_ms,
+            queue: Arc::default(),
+            changes: changes::ChangeLog::default(),
+            changed: watch::Sender::new(()),
+        });
         registry.end_surface(previous);
+        drop(registry);
+        self.registered
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
         Ok(id)
+    }
+
+    /// Records a `RegisterUiSurface` refusal (e.g. decode error from an older page) on the client's open stream.
+    pub fn note_registration_refusal(
+        &self,
+        subscription_id: Option<&str>,
+        client: &UiClient,
+        name: Option<String>,
+        kind: Option<UiSurfaceKind>,
+        reason: String,
+    ) {
+        let mut registry = self.lock();
+        if let Some(sub_id) = subscription_id {
+            if let Some(stream) = registry
+                .streams
+                .get_mut(sub_id)
+                .filter(|stream| stream.owner == *client && stream.surface.is_none())
+            {
+                stream.mismatch = Some(RegistrationMismatch {
+                    decode_failed: true,
+                    name,
+                    kind,
+                    reason,
+                });
+                return;
+            }
+        }
+        for stream in registry.streams.values_mut() {
+            if stream.owner == *client && stream.surface.is_none() {
+                stream.mismatch = Some(RegistrationMismatch {
+                    decode_failed: true,
+                    name: name.clone(),
+                    kind,
+                    reason: reason.clone(),
+                });
+            }
+        }
     }
 
     /// Keeps the newer state; answers the revision the kernel now holds.

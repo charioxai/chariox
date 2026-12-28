@@ -85,6 +85,19 @@ test("Row 1248: Prompt bar Talk button starts a live voice conversation with no 
   await settle(20)
   assert.equal(audio.downlinkStops, 1, "barge-in stop_playback halts downlink audio")
 
+  // 3b. While reconnecting, Talk leaves "speaking", shows "Reconnecting", and returns to "listening" once recovered.
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "state", state: "reconnecting" })
+  })
+  await settle(20)
+  assert.equal(talkBtn.dataset.voiceState, "reconnecting")
+  assert.equal(talkBtn.dataset.tooltip, "Reconnecting — press to end")
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "state", state: "listening" })
+  })
+  await settle(20)
+  assert.equal(talkBtn.dataset.voiceState, "listening")
+
   // 4. Talk stays active when switching to another window (Voice everywhere).
   await shell.click("[data-dock-item='files']")
   await settle(30)
@@ -287,37 +300,45 @@ test("Row 1248: unmuted read-aloud suspends during Talk and resumes automaticall
   assert.equal(playedReadAloud.length, 1, "subsequent reply after Talk ends plays aloud without toggling mute")
 })
 
-test("Row 1248: prompt bar speaker icon mutes and unmutes live Talk output while Talk goes on, without altering read-aloud preference", async t => {
+test("Row 1248 / tracker #1465: one speaker state governs Talk and typed read-aloud with no second switch", async t => {
   const audio = fakeAudioDriver()
-  const shell = await mount(t, { voiceAudioDriver: audio.driver })
+  const playedReadAloud: number[] = []
+  const voicePlayer = {
+    async play(pcm: Uint8Array) { playedReadAloud.push(pcm.byteLength) },
+    stop() {},
+    unlock() {},
+    async close() {},
+  }
+  const shell = await mount(t, { voiceAudioDriver: audio.driver, voicePlayer })
+  shell.kernel.voice.configured = true
   await act(async () => { shell.kernel.setStatus(connected) })
   await shell.openRoom()
   await settle(60)
 
   const muteBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")!
   const talkBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")!
-  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "read-aloud starts muted")
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "speaker starts muted")
 
-  // Start Talk -> live talk starts with speaker on, so prompt bar speaker reflects unmuted live output.
+  // Start Talk (voice question) -> turns the single speaker button ON.
   await act(async () => { talkBtn.click() })
   await settle(60)
   assert.equal(talkBtn.dataset.voiceState, "listening", "Talk is active")
-  assert.equal(muteBtn.getAttribute("aria-pressed"), "false", "prompt speaker reflects live Talk speaker=true")
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "false", "starting Talk turns the single speaker button ON")
 
   // Play one live audio frame.
   await act(async () => {
     shell.kernel.emitVoiceConversation("voice-1", { kind: "audio", seq: 1, sample_rate_hz: 24_000, pcm_base64: btoa("\x01\x00\x02\x00") })
   })
-  assert.equal(audio.played.length, 1, "live audio plays while speaker is on")
+  assert.equal(audio.played.length, 1, "live audio plays while speaker is ON")
 
-  // Click the prompt bar speaker icon -> mutes live Talk output immediately, Talk keeps going.
+  // One tap on the speaker button silences live Talk immediately and sets the single state OFF.
   await act(async () => { muteBtn.click() })
   await settle(40)
   assert.ok(
     shell.kernel.voiceConversations.some(c => c.op === "set_speaker" && c.speaker === false),
-    "prompt bar speaker icon sends set_speaker(false) for active Talk",
+    "speaker button sends set_speaker(false) for active Talk",
   )
-  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "prompt speaker shows muted during Talk")
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "speaker shows OFF at once")
   assert.ok(audio.downlinkStops >= 1, "live downlink stops immediately on mute")
   assert.equal(talkBtn.dataset.voiceState, "listening", "Talk stays active while output is muted")
 
@@ -325,26 +346,84 @@ test("Row 1248: prompt bar speaker icon mutes and unmutes live Talk output while
   await act(async () => {
     shell.kernel.emitVoiceConversation("voice-1", { kind: "audio", seq: 2, sample_rate_hz: 24_000, pcm_base64: btoa("\x01\x00\x02\x00") })
   })
-  assert.equal(audio.played.length, 1, "audio dropped while live Talk speaker is muted")
+  assert.equal(audio.played.length, 1, "audio dropped while speaker is OFF")
 
-  // Click prompt bar speaker icon again -> unmutes live Talk output.
-  await act(async () => { muteBtn.click() })
-  await settle(40)
-  assert.ok(
-    shell.kernel.voiceConversations.some(c => c.op === "set_speaker" && c.speaker === true),
-    "prompt bar speaker icon sends set_speaker(true) for active Talk",
-  )
-  assert.equal(muteBtn.getAttribute("aria-pressed"), "false", "prompt speaker shows unmuted again")
-  await act(async () => {
-    shell.kernel.emitVoiceConversation("voice-1", { kind: "audio", seq: 3, sample_rate_hz: 24_000, pcm_base64: btoa("\x01\x00\x02\x00") })
-  })
-  assert.equal(audio.played.length, 2, "live audio resumes after unmuting via prompt bar speaker icon")
-
-  // End Talk -> prompt bar speaker returns to stored read-aloud preference (still muted) and does not start read_aloud.
+  // Ending Talk while speaker is OFF keeps the single speaker button OFF (typed questions stay silent).
   await act(async () => { talkBtn.click() })
   await settle(60)
-  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "read-aloud preference remained muted after Talk ended")
-  assert.equal(shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length, 0, "no spurious read_aloud started")
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "speaker remains OFF after Talk ends")
+  assert.equal(shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length, 0, "no read_aloud started while speaker is OFF")
+
+  // Starting Talk again turns the single speaker button back ON; ending Talk while ON keeps speaker ON so typed questions follow it.
+  await act(async () => { talkBtn.click() })
+  await settle(60)
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "false", "new voice Talk turns single speaker button ON")
+  await act(async () => { talkBtn.click() })
+  await settle(60)
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "false", "speaker stays ON after Talk ends (single state, no second switch)")
+  assert.equal(shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length, 1, "read_aloud opens so subsequent typed replies follow the ON speaker button")
+})
+
+test("tracker #1465: remounting PromptSound after tapping speaker off keeps speaker off instead of re-applying old voice question", async t => {
+  const { default: PromptSound } = await import("./prompt-sound.js")
+  const { createElement, useState } = await import("react")
+  const { createRoot } = await import("react-dom/client")
+  const shell = await mount(t)
+  await act(async () => { shell.kernel.setStatus(connected) })
+  const values = new Map<string, unknown>()
+  const storage: import("@chariox/terminal-domain").ClientStorage = {
+    read: key => values.get(key.name) as never,
+    write: (key, value) => { values.set(key.name, value); return { saved: true } },
+  }
+  const host = shell.doc.createElement("div")
+  shell.doc.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  let triggerVoiceQuestion!: () => void
+  let setMounted!: (shown: boolean) => void
+  function Harness() {
+    const [voiceQuestionNonce, setNonce] = useState(0)
+    const [shown, setShown] = useState(true)
+    triggerVoiceQuestion = () => setNonce(n => n + 1)
+    setMounted = setShown
+    return shown
+      ? createElement(PromptSound, {
+          navigator: shell.navigator,
+          storage,
+          principal: "owner",
+          focusedAgent: null,
+          kernelId: null,
+          openVoiceSettings: () => {},
+          notify: () => {},
+          voiceQuestionNonce,
+          onVoiceQuestionHandled: (nonce: number) => setNonce(cur => (cur === nonce ? 0 : cur)),
+        })
+      : null
+  }
+
+  await act(async () => { root.render(createElement(Harness)) })
+  const btn = () => host.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")!
+  assert.equal(btn().getAttribute("aria-pressed"), "true", "starts OFF")
+
+  // Voice question turns speaker ON and clears the pending trigger.
+  await act(async () => { triggerVoiceQuestion() })
+  await settle(20)
+  assert.equal(btn().getAttribute("aria-pressed"), "false", "voice question turns speaker ON")
+
+  // Person taps speaker OFF.
+  await act(async () => { btn().click() })
+  await settle(20)
+  assert.equal(btn().getAttribute("aria-pressed"), "true", "tap turns speaker OFF")
+
+  // PromptSound unmounts and mounts anew -> must stay OFF.
+  await act(async () => { setMounted(false) })
+  await act(async () => { setMounted(true) })
+  await settle(20)
+  assert.equal(btn().getAttribute("aria-pressed"), "true", "remounted PromptSound stays OFF after person tapped off")
 })
 
 test("folded phone prompt during Talk shows live Talk state and End button without blocking folding, and End stops the microphone", async t => {
@@ -389,4 +468,133 @@ test("folded phone prompt during Talk shows live Talk state and End button witho
   assert.ok(shell.kernel.voiceConversations.some(cmd => cmd.op === "end"), "End dispatches VoiceConversation.end")
   assert.equal(shell.doc.querySelector("[data-action='end-voice-conversation']"), null, "folded Talk button disappears once Talk ends")
   assert.equal(bar.getAttribute("data-phone-folded"), "true", "prompt bar stays folded after ending Talk")
+})
+
+test("Row 2567: PromptSound never opens the microphone during read-aloud by default (even with stale v1 enabled), mute still stops, and explicit opt-in works", async t => {
+  const { default: PromptSound } = await import("./prompt-sound.js")
+  const { promptSoundKey, voiceBargeInKey, notifyVoiceBargeInChanged } = await import("@chariox/terminal-domain/voice")
+  const { createElement } = await import("react")
+  const { createRoot } = await import("react-dom/client")
+  const shell = await mount(t)
+  shell.kernel.voice.configured = true
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+
+  const values = new Map<string, unknown>([
+    [promptSoundKey("owner").name, "audible"],
+    // Stale v1 "enabled" from an older build must NOT keep barge-in active.
+    ["chariox.os.v1.voice-barge-in.owner", "enabled"],
+  ])
+  const storage: import("@chariox/terminal-domain").ClientStorage = {
+    read: key => values.get(key.name) as never,
+    write: (key, value) => { values.set(key.name, value); return { saved: true } },
+  }
+
+  let beginLiveCalls = 0
+  let livePcmCb: ((pcm: Uint8Array) => void) | null = null
+  const recorder: import("@chariox/terminal-domain").DictationRecorder = {
+    async begin() { return { stop: async () => new Uint8Array(0), abort() {} } },
+    async beginLive(onPcm) {
+      beginLiveCalls += 1
+      livePcmCb = onPcm
+      return { stop: async () => {}, abort() { livePcmCb = null } }
+    },
+  }
+
+  let playerStops = 0
+  let playedChunks = 0
+  const pendingPlays: Array<() => void> = []
+  const player: import("@chariox/ui-web-platform/browser-voice-player").VoicePlayer = {
+    async play() {
+      playedChunks += 1
+      await new Promise<void>(resolve => { pendingPlays.push(resolve) })
+    },
+    stop() {
+      playerStops += 1
+      while (pendingPlays.length > 0) pendingPlays.shift()!()
+    },
+    async close() {
+      while (pendingPlays.length > 0) pendingPlays.shift()!()
+    },
+  }
+
+  let bargeInTriggers = 0
+  const speakerBridgeRef: { current: import("./use-dictation.js").VoicePlaybackBridge | null } = { current: null }
+  const host = shell.doc.createElement("div")
+  shell.doc.body.append(host)
+  const root = createRoot(host)
+  let unmounted = false
+  const unmountHost = async () => {
+    if (unmounted) return
+    unmounted = true
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+  t.after(unmountHost)
+
+  const focusedAgent = { kernelId: shell.kernel.kernelId, sessionId: "session-1", agentId: "agent-1" }
+  await act(async () => {
+    root.render(createElement(PromptSound, {
+      navigator: shell.navigator,
+      storage,
+      principal: "owner",
+      focusedAgent,
+      kernelId: shell.kernel.kernelId,
+      openVoiceSettings: () => {},
+      notify: () => {},
+      player,
+      dictationRecorder: recorder,
+      speakerBridgeRef,
+      onBargeIn: handoff => {
+        bargeInTriggers += 1
+        handoff.takeLiveRecording?.(() => {})?.abort()
+      },
+    }))
+  })
+  await settle(30)
+
+  const readAloudId = `voice-${shell.kernel.voiceConversations.filter(c => c.op === "read_aloud" || c.op === "start").length}`
+  await act(async () => {
+    shell.kernel.emitVoiceConversation(readAloudId, { kind: "state", state: "speaking" })
+    shell.kernel.emitVoiceConversation(readAloudId, { kind: "audio", seq: 0, sample_rate_hz: 22_050, pcm_base64: "AAAAAA==" })
+  })
+  await settle(40)
+
+  assert.equal(playedChunks, 1, "read-aloud audio plays")
+  assert.equal(beginLiveCalls, 0, "microphone must NOT open during read-aloud when barge-in is OFF by default")
+  assert.equal(speakerBridgeRef.current?.isBargeInEnabled(), false, "speaker bridge reports barge-in disabled by default")
+  assert.equal(bargeInTriggers, 0)
+
+  // Mute button stops playback immediately.
+  const muteBtn = host.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")!
+  const stopsBeforeMute = playerStops
+  await act(async () => { muteBtn.click() })
+  await settle(30)
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "mute button turns speaker OFF")
+  assert.ok(playerStops > stopsBeforeMute, "mute button stops playback immediately")
+
+  // Re-unmute and explicitly opt in via the current setting -> mic opens and sustained speech interrupts.
+  await act(async () => { muteBtn.click() })
+  await settle(30)
+  storage.write(voiceBargeInKey("owner"), "enabled")
+  await act(async () => { notifyVoiceBargeInChanged("owner", "enabled") })
+  const nextReadAloudId = `voice-${shell.kernel.voiceConversations.filter(c => c.op === "read_aloud" || c.op === "start").length}`
+  await act(async () => {
+    shell.kernel.emitVoiceConversation(nextReadAloudId, { kind: "state", state: "speaking" })
+    shell.kernel.emitVoiceConversation(nextReadAloudId, { kind: "audio", seq: 0, sample_rate_hz: 22_050, pcm_base64: "BBBBBB==" })
+  })
+  await settle(60)
+  assert.equal(beginLiveCalls, 1, "explicitly opted-in user opens barge-in mic while speaking")
+  assert.ok(livePcmCb, "live PCM callback registered after explicit opt-in")
+
+  // Sustained loud frames trigger barge-in once opted in.
+  const loud = new Uint8Array(640 * 4)
+  const dv = new DataView(loud.buffer)
+  for (let i = 0; i < loud.byteLength / 2; i += 1) {
+    dv.setInt16(i * 2, i % 2 === 0 ? 14_000 : -14_000, true)
+  }
+  await act(async () => { livePcmCb!(loud) })
+  await settle(30)
+  assert.equal(bargeInTriggers, 1, "explicit opt-in still interrupts on sustained speech")
+  await unmountHost()
 })

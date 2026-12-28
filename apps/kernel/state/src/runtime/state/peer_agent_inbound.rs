@@ -9,7 +9,7 @@ use crate::transport::relay_peer::{
     RelayPeerResponse,
 };
 
-const VERSION: u32 = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+const VERSION: u32 = crate::transport::relay_peer::PEER_AGENT_PROTOCOL_VERSION;
 
 fn refused(refusal: PeerAgentRefusal) -> RelayPeerResponse {
     RelayPeerResponse::PeerAgentRefused {
@@ -153,9 +153,9 @@ impl KernelRuntimeState {
             }
             RelayPeerRequest::PeerAgentMessage { .. }
             | RelayPeerRequest::PeerAppMessage { .. }
-            | RelayPeerRequest::PeerAgentCancel { .. } => {
-                Err(ledger::error("peer agent protocol version mismatch"))
-            }
+            | RelayPeerRequest::PeerAgentCancel { .. } => Err(ledger::error(
+                crate::transport::relay_peer::PEER_AGENT_VERSION_MISMATCH,
+            )),
             RelayPeerRequest::SpawnRoomPeer { .. } => Err(ledger::error(
                 "a peer spawn from another kernel runs through the command router",
             )),
@@ -416,7 +416,7 @@ impl KernelRuntimeState {
             unreachable!()
         };
         if !duplicate {
-            self.owned.record_notice_for_agent(
+            self.owned.record_internal_notice_for_agent(
                 room,
                 None,
                 Some(target.id()),

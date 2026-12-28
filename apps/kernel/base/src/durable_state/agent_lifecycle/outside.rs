@@ -41,7 +41,51 @@ pub use producers::{publish_deadline, publish_task};
 pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     inbox_limit()?;
     outside_now_ms()?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS agent_outside_subscriptions(id TEXT PRIMARY KEY,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS agent_outside_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),kernel TEXT NOT NULL,machine TEXT NOT NULL); CREATE INDEX IF NOT EXISTS agent_inbox_notification_deadline ON agent_inbox(json_extract(payload,'$.value.deadline_ms')) WHERE room_id='' AND json_extract(payload,'$.type')='notification';").map_err(sql)
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_outside_interaction_history(
+            sequence INTEGER PRIMARY KEY, subscription_id TEXT NOT NULL, payload TEXT NOT NULL
+         );",
+    )
+    .map_err(sql)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS agent_outside_subscriptions(id TEXT PRIMARY KEY,payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS agent_outside_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),kernel TEXT NOT NULL,machine TEXT NOT NULL); CREATE INDEX IF NOT EXISTS agent_inbox_notification_deadline ON agent_inbox(json_extract(payload,'$.value.deadline_ms')) WHERE room_id='' AND json_extract(payload,'$.type')='notification';").map_err(sql)?;
+    // Outside subscribers have no recipient Room. Match the event's source instead. A Room that
+    // went without a person having deleted it (`words_kept`) takes nothing along; the triggers of
+    // the first name, which did not ask, go.
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS outside_inbox_session_deleted;
+         CREATE TRIGGER IF NOT EXISTS outside_inbox_session_deleted_by_person
+         AFTER INSERT ON durable_state_events WHEN NEW.kind = 'session.deleted'
+              AND json_extract(NEW.payload_json, '$.words_kept') IS NULL
+         BEGIN
+            DELETE FROM agent_inbox
+            WHERE room_id = ''
+              AND source_id = (SELECT kernel FROM agent_outside_identity WHERE singleton = 1)
+              AND json_extract(payload, '$.session_id') = NEW.subject_id;
+         END;",
+    )
+    .map_err(sql)?;
+    // An acknowledgement may already have removed the reference. Delete the
+    // projected words themselves in the same transaction in either case.
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS outside_interaction_source
+         ON agent_outside_interaction_history(json_extract(payload, '$.kernel'), json_extract(payload, '$.session_id'));
+         CREATE TRIGGER IF NOT EXISTS outside_interaction_deleted
+         AFTER DELETE ON agent_outside_interaction_history
+         BEGIN
+            DELETE FROM agent_inbox
+            WHERE sequence = OLD.sequence AND room_id = '' AND agent_id = OLD.subscription_id;
+         END;
+         DROP TRIGGER IF EXISTS outside_interactions_session_deleted;
+         CREATE TRIGGER IF NOT EXISTS outside_interactions_session_deleted_by_person
+         AFTER INSERT ON durable_state_events WHEN NEW.kind = 'session.deleted'
+              AND json_extract(NEW.payload_json, '$.words_kept') IS NULL
+         BEGIN
+            DELETE FROM agent_outside_interaction_history
+            WHERE json_extract(payload, '$.kernel') = (SELECT kernel FROM agent_outside_identity WHERE singleton = 1)
+              AND json_extract(payload, '$.session_id') = NEW.subject_id;
+         END;",
+    )
+    .map_err(sql)
 }
 pub fn read(db: &Connection, id: &str) -> Result<Option<Part>, DaemonError> {
     db.query_row(
@@ -89,6 +133,37 @@ fn matches(part: &Part, event: &OutsideEvent) -> bool {
                 ))
     })
 }
+const INBOX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+// The stored cursor may grow to 19 digits on delivery. Reserve space for it
+// and the event separator. Never present a shortened set of choices.
+fn oversized_decision(event: &OutsideEvent, encoded_bytes: usize) -> Option<OutsideEvent> {
+    if encoded_bytes + 20 <= INBOX_PAGE_BYTES {
+        return None;
+    }
+    let OutsideEventValue::Interaction { state, .. } = event.value else {
+        return None;
+    };
+    Some(OutsideEvent {
+        value: OutsideEventValue::Interaction {
+            state,
+            question: None,
+            resolution: None,
+            pointer: None,
+            shown_in: None,
+        },
+        summary: "This decision is too large for the inbox. Open the Room on the source machine."
+            .into(),
+        cursor: event.cursor,
+        kernel: event.kernel.clone(),
+        machine: event.machine.clone(),
+        session_id: event.session_id.clone(),
+        agent_id: event.agent_id.clone(),
+        at_ms: event.at_ms,
+        refs: event.refs.clone(),
+    })
+}
+
 fn append(
     tx: &Transaction<'_>,
     part: &mut Part,
@@ -99,12 +174,37 @@ fn append(
         subscription_id: part.id.clone(),
     };
     let (room, agent) = recipient.address();
-    let inserted = tx.execute("INSERT OR IGNORE INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,?2,?3,?4,?5)", params![room, agent, event.kernel, occurrence, stored_event(event)?]).map_err(sql)?;
+    // The inbox sequence is also the reference to a decision in history. An
+    // acknowledgement retires only the reference. Never store unprojected text.
+    let payload = stored_event(event)?;
+    let decision = matches!(event.value, OutsideEventValue::Interaction { .. });
+    // A previous kernel reads the inbox without joining the archive. Keep
+    // the complete projected decision in history even if it cannot be sent.
+    let notice = oversized_decision(event, payload.len())
+        .as_ref()
+        .map(stored_event)
+        .transpose()?;
+    let row = notice.as_deref().unwrap_or(&payload);
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload)
+         VALUES(?1,?2,?3,?4,?5)",
+            params![room, agent, event.kernel, occurrence, row],
+        )
+        .map_err(sql)?;
     if inserted > 0 {
-        part.latest = tx
-            .last_insert_rowid()
+        let sequence = tx.last_insert_rowid();
+        part.latest = sequence
             .try_into()
             .map_err(|_| error("invalid inbox sequence"))?;
+        if decision {
+            tx.execute(
+                "INSERT INTO agent_outside_interaction_history(sequence,subscription_id,payload)
+                 VALUES(?1,?2,?3)",
+                params![sequence, agent, payload],
+            )
+            .map_err(sql)?;
+        }
     }
     Ok(())
 }
@@ -692,7 +792,16 @@ impl DurableKernelStateStore {
                 "cursor is ahead of the inbox; use the cursor returned by list",
             ));
         }
-        let mut q = snapshot.prepare("SELECT sequence,payload FROM agent_inbox WHERE room_id='' AND agent_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3").map_err(sql)?;
+        let mut q = snapshot
+            .prepare(
+                "SELECT i.sequence,coalesce(h.payload,i.payload)
+             FROM agent_inbox i LEFT JOIN agent_outside_interaction_history h
+               ON h.sequence=i.sequence AND h.subscription_id=i.agent_id
+               AND i.payload='{\"type\":\"interaction\"}'
+             WHERE i.room_id='' AND i.agent_id=?1 AND i.sequence>?2
+             ORDER BY i.sequence LIMIT ?3",
+            )
+            .map_err(sql)?;
         let rows = q
             .query_map(
                 params![id, sql_integer(after)?, limit.clamp(1, 1000) as i64],
@@ -705,17 +814,20 @@ impl DurableKernelStateStore {
         let mut bytes = 0;
         for (cursor, payload) in rows {
             let mut event = read_event(&payload)?;
+            if let Some(notice) = oversized_decision(&event, payload.len()) {
+                event = notice;
+            }
             event.cursor = cursor;
             let length = serde_json::to_vec(&event)
                 .map_err(|_| error("outside event encoding failed"))?
                 .len()
                 + 1;
-            if length > 2 * 1024 * 1024 {
+            if length > INBOX_PAGE_BYTES {
                 return Err(error(
                     "outside event exceeds the transport budget; inspect the source kernel",
                 ));
             }
-            if bytes + length > 2 * 1024 * 1024 {
+            if bytes + length > INBOX_PAGE_BYTES {
                 break;
             }
             bytes += length;

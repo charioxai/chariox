@@ -86,6 +86,8 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
 for (const [name, two] of [["shown", false], ["behind another Tab", true]]) test(`Row 2059: the state stays readable while a page is being left for a slow one (${name})`, () => mirrored('<title>first</title><a id="go" href="/slow">go</a>', async ({ next, host, evaluate, requested, tab_id }) => {
   await next(); const shown = host.tabs.get(tab_id), origin = new URL(shown.url).origin, pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const other = two && await host.request({ op: "open", url: `${origin}/other` });
+  // The open answers while the page still loads: its title follows with the state signal.
+  for (let i = 0; two && i < 200 && (await host.request({ op: "state" })).tabs.find(tab => tab.tab_id === other.tab_id)?.title !== "other"; i++) await pause(10);
   await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 300 && !requested.includes("/slow"); i++) await pause(10);
   for (let read = 0; read < 2; read++) {
     const at = performance.now(), state = await host.request({ op: "state" }), ms = performance.now() - at;
@@ -1821,8 +1823,10 @@ test("MP-10: a subscription whose observer instance was evicted resyncs (reset w
 
 // MP-08/MP-10: a lazy image far below the view has no bytes yet, but it is an image: Chromium lays it out by its
 // width/height, never as its alt text. Its source travels as a key, so the viewer keeps it an image.
+// Blink's lazy-load margin reaches 8000 px when offline/slow-2g (e.g. --network none containers), so keep lazy fixtures 20000 px below.
+const LAZY_BELOW_VIEW = '<div style="height:20000px"></div>';
 test("MP-10: a lazy image that has not loaded yet still travels with its source key", () => mirrored(
-  `<p>top</p><div style="height:6000px"></div><img id="lazy" loading="lazy" src="/lazy.png" width="30" height="40" alt="A long alternative text">`, async ({ next, evaluate }) => {
+  `<p>top</p>${LAZY_BELOW_VIEW}<img id="lazy" loading="lazy" src="/lazy.png" width="30" height="40" alt="A long alternative text">`, async ({ next, evaluate }) => {
     assert.equal(await evaluate("document.getElementById('lazy').currentSrc"), "", "MP-10: the fixture image has not started loading");
     const image = (await next()).nodes.find(row => row[2] === "img");
     assert.match(image?.[4]?.res ?? "", /^r[0-9]+$/, "MP-10: the pending image has a source key");
@@ -1830,7 +1834,7 @@ test("MP-10: a lazy image that has not loaded yet still travels with its source 
 
 // MP-08/MP-10: currentSrc changes on load without a src/srcset mutation.
 for (const picture of [false, true]) test(`MP-10: a lazy ${picture ? 'picture' : 'srcset image'} updates its key to the selected resource`, () => mirrored(
-  `<p>top</p><div style="height:6000px"></div>${picture ? '<picture><source srcset="/candidate.svg">' : ''}<img id="lazy" loading="lazy" src="/fallback.svg" ${picture ? '' : 'srcset="/candidate.svg 1x, /retina.svg 2x"'} width="30" height="40" alt="lazy">${picture ? '</picture>' : ''}`, async ({ next, evaluate }) => {
+  `<p>top</p>${LAZY_BELOW_VIEW}${picture ? '<picture><source srcset="/candidate.svg">' : ''}<img id="lazy" loading="lazy" src="/fallback.svg" ${picture ? '' : 'srcset="/candidate.svg 1x, /retina.svg 2x"'} width="30" height="40" alt="lazy">${picture ? '</picture>' : ''}`, async ({ next, evaluate }) => {
     assert.equal(await evaluate("document.getElementById('lazy').currentSrc"), "");
     const snapshot = await next(), image = rows(snapshot.nodes).find(row => row.attrs?.id === 'lazy');
     let key = image.res, delivered = [...snapshot.resources];
@@ -1889,7 +1893,7 @@ test("MP-10: a srcset change at viewer density 2 sends the new density-2 candida
 // the page's candidate not drawn yet -> it travels, nothing else loads; drawn, the viewer's loading -> the page's
 // travels; the viewer's loaded (with the page's cookies) -> it travels with its density; the viewer's failed -> the page's stays.
 test("MP-10: an image the page has not drawn yet (lazy, below the view) keeps its own candidate and loads no other", () => mirrored(
-  `<div style="height:6000px"></div><img id="x" loading="lazy" src="/one.svg" srcset="/one.svg 1x, /two.svg 2x" width="30" height="40">`, async ({ next, evaluate, requested }) => {
+  `${LAZY_BELOW_VIEW}<img id="x" loading="lazy" src="/one.svg" srcset="/one.svg 1x, /two.svg 2x" width="30" height="40">`, async ({ next, evaluate, requested }) => {
     const view = imageViews(await next(), ['x']);
     for (let i = 0; i < 3; i++) view.add(await next(300));
     assert.equal(view.now()[0][2], null, 'MP-10: no density-2 candidate travels before the page draws the image');
@@ -1904,13 +1908,29 @@ test("MP-10: while the viewer's candidate loads the image keeps the page's drawn
     assert.deepEqual(await settleImages(next, view, [['x', '0000ff', '2']]), [['x', '0000ff', '2']], 'MP-10: then the 2x once it has loaded');
   }, { ...DENSITY_ROUTES, '/two.svg': { ...SVG('0000ff'), delay_ms: 4000 } }, { device_scale_factor: 2 }));
 // The viewer's candidate on another origin (an image host) behind a cookie of that host: the page's load carries it,
-// a credential-less read of the URL gets the host's sign-in answer instead.
+// a credential-less read of the URL gets the host's sign-in answer instead. Partitioned under the page's top-level site
+// (CHIPS) so Chromium with third-party cookie blocking still sends it on the page's own cross-site image load.
 test("MP-10: a viewer candidate behind its host's cookie loads with that cookie, never as the cookie-less answer", () => mirrored(
   `<img id="x" srcset="/one.svg 1x, http://localhost:PORT/two.svg 2x" width="30" height="40">`, async ({ host, tab_id, subscribe }) => {
-    const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(tab_id).target_id), port = new URL((await connection.send('Runtime.evaluate', { expression: 'location.href', returnByValue: true }, sessionId)).result.value).port;
-    assert((await connection.send('Network.setCookie', { name: 'signed', value: '1', url: `http://localhost:${port}/`, sameSite: 'None', secure: true }, sessionId)).success);
+    const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(tab_id).target_id), url = new URL((await connection.send('Runtime.evaluate', { expression: 'location.href', returnByValue: true }, sessionId)).result.value), port = url.port;
+    const topLevelSite = `${url.protocol}//${url.hostname}`;
+    assert((await connection.send('Network.setCookie', { name: 'signed', value: '1', url: `http://localhost:${port}/`, sameSite: 'None', secure: true, partitionKey: { topLevelSite, hasCrossSiteAncestor: true } }, sessionId)).success);
     const viewer = await subscribe({ device_scale_factor: 2 });
     assert.deepEqual(await settleImages(viewer.next, imageViews(await viewer.next(), ['x']), [['x', '0000ff', '2']]), [['x', '0000ff', '2']]);
+    const { frameTree } = await connection.send('Page.getFrameTree', {}, sessionId);
+    const { resource } = await connection.send('Network.loadNetworkResource', { frameId: frameTree.frame.id, url: `http://localhost:${port}/two.svg`, options: { disableCache: true, includeCredentials: false } }, sessionId);
+    assert(resource?.success && resource.stream, 'MP-10: credential-less read returns a response stream');
+    try {
+      let body = '';
+      for (;;) {
+        const read = await connection.send('IO.read', { handle: resource.stream, size: 65536 }, sessionId);
+        body += read.base64Encoded ? Buffer.from(read.data, 'base64').toString() : read.data;
+        if (read.eof) break;
+      }
+      assert.match(body, /fill="#00ff00"/, 'MP-10: a credential-less read still gets the cookie-less denied answer');
+    } finally {
+      await connection.send('IO.close', { handle: resource.stream }, sessionId).catch(() => {});
+    }
   }, { ...DENSITY_ROUTES, '/two.svg': { ...SVG('0000ff'), cookie: 'signed=1', denied: SVG('00ff00') } }));
 test("MP-10: a viewer candidate that fails to load (not an image) leaves the image on the page's drawn candidate", () => mirrored(
   `<img id="x" srcset="/one.svg 1x, /two.svg 2x" width="30" height="40">`, async ({ next }) => {
@@ -5159,7 +5179,8 @@ test('Row 1449: unknown HTML input type omits attrs.type instead of fabricating 
 
     // Dynamic attribute mutation: text -> unknown type must clear type attribute rather than leaving type="text".
     await evaluate(`document.getElementById('t').setAttribute('type', 'query'); document.getElementById('q').setAttribute('type', 'text'); true`);
-    const delta = await next();
+    // The page's own change is sent after its next frame: ask with a wait, as a viewer does.
+    const delta = await next(1000);
     const attrOps = (delta.ops ?? []).filter(op => op.op === 'attr' && op.name === 'type');
     const tOp = attrOps.find(op => op.id === byId.get('t').id);
     const qOp = attrOps.find(op => op.id === byId.get('q').id);
@@ -7214,7 +7235,7 @@ test('MP-08/MP-10 Row 1449: mirrored cross-origin CSS preserves rules after @imp
 test('MP-08/MP-10/MP-11: decoded images emit chariox-intrinsic, pending/broken omit it, and replacement/error/srcset stay consistent', () => {
   const rectSvg = (w, h, fill) => ({ type: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="${w}" height="${h}" fill="#${fill}"/></svg>` });
   return mirrored(
-    `<img id="loaded" src="/a.svg"><img id="broken" src="/missing.svg" chariox-intrinsic="888x888"><img id="retina" srcset="/one.svg 1x, /two.svg 2x" src="/one.svg"><div style="height:6000px"></div><img id="pending" loading="lazy" src="/slow.svg" chariox-intrinsic="999x999">`,
+    `<img id="loaded" src="/a.svg"><img id="broken" src="/missing.svg" chariox-intrinsic="888x888"><img id="retina" srcset="/one.svg 1x, /two.svg 2x" src="/one.svg">${LAZY_BELOW_VIEW}<img id="pending" loading="lazy" src="/slow.svg" chariox-intrinsic="999x999">`,
     async ({ next, evaluate }) => {
       const snap = await next();
       const byId = new Map(rows(snap.nodes).filter(r => r.tag === 'img' && r.attrs?.id).map(r => [r.attrs.id, r]));
@@ -7263,6 +7284,42 @@ test('MP-08/MP-10/MP-11: decoded images emit chariox-intrinsic, pending/broken o
       '/two.svg': rectSvg(400, 240, 'aa2255'),
     },
     { device_scale_factor: 2 },
+  );
+});
+
+test('Row 2546: viewBox-only SVG images emit ratio-only chariox-intrinsic ("W:H") while sized SVGs and raster PNGs keep definite ("WxH")', () => {
+  const b64Wide = Buffer.from('<svg viewBox="0 0 600 300" xmlns="http://www.w3.org/2000/svg"><rect width="600" height="300"/></svg>').toString('base64');
+  const png150 = Buffer.from(encodePng(150, 150, Buffer.alloc(150 * 150 * 4, 255)), 'base64');
+  return mirrored(
+    `<style>.c{width:41px}</style>`
+    + `<div class="c"><img id="data_vb" src="data:image/svg+xml,%3csvg%20viewBox='0%200%20300%20300'%20xmlns='http://www.w3.org/2000/svg'%3e%3crect%20width='300'%20height='300'/%3e%3c/svg%3e"></div>`
+    + `<div class="c"><img id="data_b64_vb" src="data:image/svg+xml;base64,${b64Wide}"></div>`
+    + `<div class="c"><img id="data_style_pct" src="data:image/svg+xml,%3csvg%20style='width:100%25'%20viewBox='0%200%20300%20300'%20xmlns='http://www.w3.org/2000/svg'%3e%3crect%20width='300'%20height='300'/%3e%3c/svg%3e"></div>`
+    + `<div class="c"><img id="data_style_px" src="data:image/svg+xml,%3csvg%20style='width:150px;height:150px'%20viewBox='0%200%20300%20300'%20xmlns='http://www.w3.org/2000/svg'%3e%3crect%20width='300'%20height='300'/%3e%3c/svg%3e"></div>`
+    + `<div class="c"><img id="ext_vb" src="/vb.svg"></div>`
+    + `<div class="c"><img id="ext_pct" src="/pct.svg"></div>`
+    + `<div class="c"><img id="ext_sized" src="/sized.svg"></div>`
+    + `<div class="c"><img id="ext_png" src="/box.png"></div>`
+    + `<div class="c"><img id="ext_png_clamped" style="max-width:100%;height:auto" src="/box.png"></div>`,
+    async ({ next }) => {
+      const snap = await next();
+      const intrinsicById = Object.fromEntries(rows(snap.nodes).filter(r => r.tag === 'img' && r.attrs?.id).map(r => [r.attrs.id, r.attrs['chariox-intrinsic'] ?? null]));
+      assert.equal(intrinsicById.data_vb, '150:150', 'URI-encoded viewBox-only data SVG emits ratio-only intrinsic');
+      assert.equal(intrinsicById.data_b64_vb, '300:150', 'base64 viewBox-only data SVG emits ratio-only intrinsic');
+      assert.equal(intrinsicById.data_style_pct, '150:150', 'percentage inline style on data SVG emits ratio-only intrinsic');
+      assert.equal(intrinsicById.data_style_px, '150x150', 'definite pixel inline style on data SVG keeps definite intrinsic');
+      assert.equal(intrinsicById.ext_vb, '150:150', 'external viewBox-only SVG emits ratio-only intrinsic');
+      assert.equal(intrinsicById.ext_pct, '150:150', 'external percentage-sized SVG emits ratio-only intrinsic');
+      assert.equal(intrinsicById.ext_sized, '150x150', 'external SVG with definite width/height keeps definite intrinsic');
+      assert.equal(intrinsicById.ext_png, '150x150', 'raster 150x150 PNG keeps definite intrinsic');
+      assert.equal(intrinsicById.ext_png_clamped, '150x150', 'clamped raster 150x150 PNG keeps definite intrinsic');
+    },
+    {
+      '/vb.svg': { type: 'image/svg+xml', body: '<svg viewBox="0 0 300 300" xmlns="http://www.w3.org/2000/svg"><rect width="300" height="300"/></svg>' },
+      '/pct.svg': { type: 'image/svg+xml', body: '<svg width="100%" height="100%" viewBox="0 0 300 300" xmlns="http://www.w3.org/2000/svg"><rect width="300" height="300"/></svg>' },
+      '/sized.svg': { type: 'image/svg+xml', body: '<svg width="150" height="150" viewBox="0 0 150 150" xmlns="http://www.w3.org/2000/svg"><rect width="150" height="150"/></svg>' },
+      '/box.png': { type: 'image/png', binary: png150 },
+    },
   );
 });
 
@@ -7964,3 +8021,481 @@ test("Row 1835: after a load that comes to nothing the page that stays stands wh
   assert.ok((await to(700)).ms < 1500); assert.ok(await stands(700));
   assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "a" }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#f').value"), "a");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
+
+test("Row 2532: agent foreground open/navigate grants one-document audible playback in a fresh Chrome profile while next page, background tab, decorative muted media, and popup stay silent", async () => {
+  // Build a valid 0.8s 440 Hz 16-bit mono PCM WAV in memory so Chrome decodes real audible sound.
+  const sampleRate = 8000, samples = Math.floor(sampleRate * 0.8), dataBytes = samples * 2;
+  const wav = Buffer.alloc(44 + dataBytes);
+  wav.write("RIFF", 0); wav.writeUInt32LE(36 + dataBytes, 4); wav.write("WAVE", 8);
+  wav.write("fmt ", 12); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24); wav.writeUInt32LE(sampleRate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write("data", 36); wav.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < samples; i++) wav.writeInt16LE(Math.round(Math.sin(2 * Math.PI * 440 * i / sampleRate) * 16000), 44 + i * 2);
+
+  const server = createServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/tone.wav") {
+      res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": wav.length, "Cache-Control": "no-store" });
+      res.end(wav);
+      return;
+    }
+    if (u.pathname === "/autoplay") {
+      res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><audio id="a" src="/tone.wav" autoplay loop></audio>`);
+      return;
+    }
+    if (u.pathname === "/muted-fallback") {
+      res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><audio id="a" src="/tone.wav" loop></audio><script>
+        const a = document.getElementById('a');
+        a.play().catch(() => { a.muted = true; a.play().catch(() => {}); });
+      </script>`);
+      return;
+    }
+    if (u.pathname === "/decorative-muted") {
+      res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><audio id="a" src="/tone.wav" autoplay muted loop></audio>`);
+      return;
+    }
+    if (u.pathname === "/popup-opener") {
+      const target = u.searchParams.get("target") || "";
+      res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><body style="margin:0"><button id="open-pop" style="position:fixed;left:0;top:0;width:240px;height:120px">Open</button><script>document.getElementById('open-pop').addEventListener('click', () => { window.open(${JSON.stringify(target)}, '_blank'); });</script></body>`);
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise(resolve => server.listen(0, "0.0.0.0", resolve));
+  const port = server.address().port;
+  const dir = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2532-autoplay-"));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2532-apps-"));
+  const host = new KernelBrowserHost(dir, { appStorageRoot: apps, chromium: new HostChromium(dir, { appStorageRoot: apps, environment: process.env }) });
+  const evalTab = async (tabId, expression) => {
+    const tab = host.tabs.get(tabId);
+    const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
+    const r = await connection.send("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+    return r?.result?.value;
+  };
+  const readAudio = (tabId) => evalTab(tabId, `(() => {
+    const a = document.getElementById('a');
+    return a ? { paused: a.paused, muted: a.muted, defaultMuted: a.defaultMuted, currentTime: a.currentTime, active: Boolean(navigator.userActivation?.hasBeenActive) } : null;
+  })()`);
+  const waitAudio = async (tabId, predicate, ms = 4000) => {
+    const deadline = Date.now() + ms;
+    let last = null;
+    while (Date.now() < deadline) {
+      last = await readAudio(tabId);
+      if (last && predicate(last)) return last;
+      await settle(100);
+    }
+    return last;
+  };
+  const sampleOpusStream = async (tabId, generation, durationMs = 1200) => {
+    if (!host.tabGroups) return null;
+    const sub = await host.request({ op: "audio_subscribe", tab_id: tabId, generation });
+    let frames = 0, nonSilentFrames = 0, totalBytes = 0;
+    const deadline = Date.now() + durationMs;
+    try {
+      while (Date.now() < deadline) {
+        // As the kernel's own entry answers audio_next: a wait for sound does not queue behind the Tab's requests.
+        const batch = await host.audio.next({ subscription_id: sub.subscription_id, wait_ms: Math.min(350, Math.max(50, deadline - Date.now())) });
+        for (const frame of batch.frames ?? []) {
+          const bytes = Buffer.from(frame.data_base64, "base64").byteLength;
+          frames++;
+          totalBytes += bytes;
+          if (bytes > 10) nonSilentFrames++;
+        }
+      }
+    } finally {
+      await host.request({ op: "audio_unsubscribe", subscription_id: sub.subscription_id }).catch(() => {});
+    }
+    return { frames, nonSilentFrames, totalBytes };
+  };
+  try {
+    // 1. Agent foreground open (_bring_to_front: true) starts audible immediately in a fresh profile.
+    const fg = await host.request({ op: "open", url: `http://127.0.0.1:${port}/autoplay`, focused_agent: true, _bring_to_front: true });
+    const fgState = await waitAudio(fg.tab_id, s => !s.paused && !s.muted && s.currentTime > 0);
+    assert.equal(fgState?.paused, false, `foreground _bring_to_front open must play: ${JSON.stringify(fgState)}`);
+    assert.equal(fgState?.muted, false, `foreground _bring_to_front open must be unmuted: ${JSON.stringify(fgState)}`);
+    assert.ok((fgState?.currentTime ?? 0) > 0, `foreground audio must advance: ${JSON.stringify(fgState)}`);
+    assert.equal(fgState?.active, true, "userActivation.hasBeenActive set for this requested document");
+    const fgStream = await sampleOpusStream(fg.tab_id, fg.generation, 1500);
+    if (fgStream) assert.ok(fgStream.nonSilentFrames >= 5, `Browser Opus stream must carry audible frames on foreground open: ${JSON.stringify(fgStream)}`);
+
+    // 2. Agent foreground navigate (_bring_to_front: true) to muted-fallback page recovers unmuted playback.
+    await host.request({ op: "navigate", tab_id: fg.tab_id, generation: fg.generation, url: `http://localhost:${port}/muted-fallback`, focused_agent: true, _bring_to_front: true });
+    const fbState = await waitAudio(fg.tab_id, s => !s.paused && !s.muted && s.currentTime > 0);
+    assert.equal(fbState?.paused, false, `foreground muted-fallback must play: ${JSON.stringify(fbState)}`);
+    assert.equal(fbState?.muted, false, `foreground muted-fallback must be unmuted: ${JSON.stringify(fbState)}`);
+    assert.ok((fbState?.currentTime ?? 0) > 0);
+    const fbStream = await sampleOpusStream(fg.tab_id, fg.generation, 1500);
+    if (fbStream) assert.ok(fbStream.nonSilentFrames >= 5, `Browser Opus stream must carry audible frames after muted-fallback recovery: ${JSON.stringify(fbStream)}`);
+
+    // 3. Permission ends at the next page: ordinary navigation without _bring_to_front stays blocked.
+    await host.request({ op: "navigate", tab_id: fg.tab_id, generation: fg.generation, url: `http://127.0.0.2:${port}/autoplay` });
+    await settle(600);
+    const nextState = await readAudio(fg.tab_id);
+    assert.equal(nextState?.paused, true, `next page without _bring_to_front must stay blocked by Chrome autoplay policy: ${JSON.stringify(nextState)}`);
+    assert.equal(nextState?.active, false, "next page must not inherit user activation");
+    const nextStream = await sampleOpusStream(fg.tab_id, fg.generation, 900);
+    if (nextStream) assert.equal(nextStream.nonSilentFrames, 0, `next page Browser Opus stream must stay silent: ${JSON.stringify(nextStream)}`);
+
+    // 4. Decorative muted media (<audio autoplay muted>) stays muted even with _bring_to_front: true.
+    await host.request({ op: "navigate", tab_id: fg.tab_id, generation: fg.generation, url: `http://127.0.0.1:${port}/decorative-muted`, focused_agent: true, _bring_to_front: true });
+    const decoState = await waitAudio(fg.tab_id, s => !s.paused && s.currentTime > 0);
+    assert.equal(decoState?.muted, true, `decorative muted media must remain muted: ${JSON.stringify(decoState)}`);
+    assert.equal(decoState?.defaultMuted, true);
+    const decoStream = await sampleOpusStream(fg.tab_id, fg.generation, 900);
+    if (decoStream) assert.equal(decoStream.nonSilentFrames, 0, `decorative muted media stream must stay silent: ${JSON.stringify(decoStream)}`);
+
+    // 5. Regular Room agent background open (no _bring_to_front) stays silent.
+    const bg = await host.request({ op: "open", url: `http://127.0.0.3:${port}/autoplay`, focused_agent: true });
+    await settle(600);
+    const bgState = await readAudio(bg.tab_id);
+    assert.equal(bgState?.paused, true, `background agent tab must stay silent: ${JSON.stringify(bgState)}`);
+    assert.equal(bgState?.active, false);
+    const bgStream = await sampleOpusStream(bg.tab_id, bg.generation, 900);
+    if (bgStream) assert.equal(bgStream.nonSilentFrames, 0, `background agent tab stream must stay silent: ${JSON.stringify(bgStream)}`);
+
+    // 6. Pop-up opened by a page stays silent (gets no playback grant).
+    await host.request({ op: "navigate", tab_id: fg.tab_id, generation: fg.generation, url: `http://127.0.0.1:${port}/popup-opener?target=${encodeURIComponent(`http://127.0.0.4:${port}/autoplay`)}` });
+    for (let i = 0; i < 50; i++) {
+      if (await evalTab(fg.tab_id, "document.readyState === 'complete' && !!document.getElementById('open-pop')")) break;
+      await settle(50);
+    }
+    const beforeIds = new Set(host.tabs.keys());
+    await host.request({ op: "input", tab_id: fg.tab_id, generation: fg.generation, input: { kind: "click", x: 100, y: 40 } });
+    let popTabId = null;
+    for (let i = 0; i < 40 && !popTabId; i++) {
+      const st = await host.request({ op: "state" });
+      for (const t of st.tabs ?? []) if (!beforeIds.has(t.tab_id)) { popTabId = t.tab_id; break; }
+      if (!popTabId) await settle(100);
+    }
+    assert.ok(popTabId, "popup tab opened");
+    await settle(600);
+    const popState = await readAudio(popTabId);
+    assert.equal(popState?.paused, true, `popup tab must stay silent: ${JSON.stringify(popState)}`);
+    assert.equal(popState?.active, false);
+    const popStream = await sampleOpusStream(popTabId, host.generation, 900);
+    if (popStream) assert.equal(popStream.nonSilentFrames, 0, `popup stream must stay silent: ${JSON.stringify(popStream)}`);
+  } finally {
+    await host.stop().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});
+
+test("Row 2564: scrolling a new card under a stationary pointer refreshes both JS mouseenter (.hover) and CSS :hover on the kernel page", () => mirrored(
+  `<style>
+    body { margin: 0; }
+    .card { width: 400px; height: 400px; margin: 20px; display: block; }
+    .card .img { width: 200px; height: 200px; background: #369; transform: scale(1); }
+    .card.js-hover .img { transform: scale(1.1); }
+    .tc-card:hover .img { transform: scale(1.03); }
+    .tc-card:hover .title { text-decoration: underline; }
+  </style>
+  <div id="c1" class="card"><div class="img"></div><a class="title">Top card</a></div>
+  <div id="c2" class="card mit-card"><div class="img"></div><a class="title">MIT card</a></div>
+  <div id="c3" class="card tc-card"><div class="img"></div><a class="title">TC card</a></div>
+  <div id="c4" class="card tc-card"><div class="img"></div><a class="title">Bottom card</a></div>
+  <div style="height: 1200px"></div>
+  <script>
+    const mit = document.getElementById("c2");
+    mit.addEventListener("mouseenter", () => mit.classList.add("js-hover"));
+    mit.addEventListener("mouseleave", () => mit.classList.remove("js-hover"));
+  </script>`,
+  async ({ next, input, evaluate }) => {
+    const snapshot = await next(0, true);
+    const c1 = byId(snapshot, "c1");
+    // Hover on top card at (100, 120) — viewport point stays fixed while cards scroll underneath.
+    await input(snapshot.sequence, { kind: "move", node_id: c1, x: 80, y: 100 });
+    assert.equal(await evaluate("document.getElementById('c2').classList.contains('js-hover')"), false);
+
+    // Scroll MIT card (#c2, top=420) under (100, 120) -> JS mouseenter fires once scrolling settles (.js-hover + scale(1.1)).
+    await input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 400 });
+    for (let i = 0; i < 40 && !(await evaluate("document.getElementById('c2').classList.contains('js-hover')")); i++) await settle(15);
+    assert.equal(await evaluate("document.getElementById('c2').classList.contains('js-hover')"), true, "MIT pattern: mouseenter adds .js-hover after scroll_to settles");
+    assert.equal(await evaluate("getComputedStyle(document.querySelector('#c2 .img')).transform"), "matrix(1.1, 0, 0, 1.1, 0, 0)");
+
+    // Scroll TechCrunch card (#c3, top=840) under (100, 120) -> #c2 leaves and #c3 matches CSS :hover once scrolling settles (scale(1.03) + underline).
+    await input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 820 });
+    for (let i = 0; i < 40 && !(await evaluate("document.getElementById('c3').matches(':hover')")); i++) await settle(15);
+    assert.equal(await evaluate("document.getElementById('c2').classList.contains('js-hover')"), false, "mouseleave clears previous card on scroll_to");
+    assert.equal(await evaluate("document.getElementById('c3').matches(':hover')"), true, "TechCrunch pattern: :hover matches newly arrived card after scroll_to settles");
+    assert.equal(await evaluate("getComputedStyle(document.querySelector('#c3 .img')).transform"), "matrix(1.03, 0, 0, 1.03, 0, 0)");
+    assert.match(await evaluate("getComputedStyle(document.querySelector('#c3 .title')).textDecorationLine"), /underline/);
+
+    // After pointer leaves, scrolling #c4 under that point must NOT hover #c4.
+    await input(snapshot.sequence, { kind: "leave" });
+    await input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 1240 });
+    await settle(150);
+    assert.equal(await evaluate("document.getElementById('c4').matches(':hover')"), false, "scroll_to after leave must not hover");
+  }));
+
+test("Row 2553: constructed adoptedStyleSheets recover raw source per sheet without colliding on identical lossy CSSOM text", () => mirrored(
+  `<div id="first"></div><div id="second"></div><div id="both"></div><div id="later"></div><script>
+    const sFirst = new CSSStyleSheet();
+    sFirst.replaceSync(".card { background: var(--first); background-size: cover; }");
+    const sSecond = new CSSStyleSheet();
+    sSecond.replaceSync(".card { background: var(--second); background-size: cover; }");
+    const first = document.getElementById("first").attachShadow({ mode: "open" });
+    first.innerHTML = '<div class="card" style="--first: linear-gradient(rgb(12, 34, 56), rgb(20, 40, 80))">10 C</div>';
+    first.adoptedStyleSheets = [sFirst];
+    const second = document.getElementById("second").attachShadow({ mode: "open" });
+    second.innerHTML = '<div class="card" style="--second: linear-gradient(rgb(80, 20, 10), rgb(120, 40, 20))">20 C</div>';
+    second.adoptedStyleSheets = [sSecond];
+    const both = document.getElementById("both").attachShadow({ mode: "open" });
+    both.innerHTML = '<div class="card">both</div>';
+    both.adoptedStyleSheets = [sFirst, sSecond];
+    window.__sFirst = sFirst;
+  </script>`,
+  async ({ next, evaluate }) => {
+    const sheetsByDigest = new Map();
+    const resolveSheet = item => typeof item === "string" ? item : item?.ref ? (sheetsByDigest.get(item.ref) ?? "") : "";
+    const hostIdByDomId = new Map();
+    const shadowByHostId = new Map();
+    const adoptedByShadow = new Map();
+    const recordPacket = packet => {
+      for (const [digest, text] of Object.entries(packet.sheets ?? {})) sheetsByDigest.set(digest, text);
+      const trackNodes = (rows, contextParent) => {
+        const ids = [];
+        let num = 0;
+        for (let i = 0; i < (rows?.length ?? 0); i++) {
+          const row = rows[i];
+          num += row[0];
+          const id = `n${num}`;
+          ids.push(id);
+          const parentId = row[1] ? ids[i - row[1]] : contextParent;
+          const tagOrKind = row[2], attrs = row[3], extra = row[4];
+          if (typeof tagOrKind === "string" && attrs && typeof attrs === "object" && attrs.id) hostIdByDomId.set(attrs.id, id);
+          if (tagOrKind === 2) {
+            if (parentId) shadowByHostId.set(parentId, id);
+            if (Array.isArray(extra?.adopted)) adoptedByShadow.set(id, extra.adopted.map(resolveSheet));
+          }
+        }
+      };
+      if (packet.nodes) trackNodes(packet.nodes, null);
+      for (const op of packet.ops ?? []) {
+        if (op.op === "children") trackNodes(op.nodes, op.id);
+        if (op.op === "adopted" && Array.isArray(op.sheets)) adoptedByShadow.set(op.id, op.sheets.map(resolveSheet));
+      }
+    };
+    const sheetsOf = domId => adoptedByShadow.get(shadowByHostId.get(hostIdByDomId.get(domId))) ?? [];
+    recordPacket(await next(0, true));
+    for (let i = 0; i < 8 && !(sheetsOf("first")[0]?.includes("var(--first)") && sheetsOf("second")[0]?.includes("var(--second)")); i++) {
+      recordPacket(await next(300));
+    }
+    const firstCss = sheetsOf("first"), secondCss = sheetsOf("second"), bothCss = sheetsOf("both");
+    assert.equal(firstCss.length, 1, `first shadow must have 1 adopted sheet, got: ${JSON.stringify(firstCss)}`);
+    assert.ok(firstCss[0].includes("var(--first)") && !firstCss[0].includes("var(--second)") && !/background-image:\s*;/.test(firstCss[0]),
+      `first shadow must keep var(--first) without colliding with second, got: ${JSON.stringify(firstCss)}`);
+    assert.equal(secondCss.length, 1, `second shadow must have 1 adopted sheet, got: ${JSON.stringify(secondCss)}`);
+    assert.ok(secondCss[0].includes("var(--second)") && !secondCss[0].includes("var(--first)") && !/background-image:\s*;/.test(secondCss[0]),
+      `second shadow must keep var(--second) without colliding with first, got: ${JSON.stringify(secondCss)}`);
+    assert.equal(bothCss.length, 2, `combined shadow must have 2 adopted sheets, got: ${JSON.stringify(bothCss)}`);
+    assert.ok(bothCss[0].includes("var(--first)") && bothCss[1].includes("var(--second)"),
+      `combined shadow must preserve distinct sources in order, got: ${JSON.stringify(bothCss)}`);
+
+    // In-place replaceSync to another var() with identical lossy CSSOM output must update only that sheet.
+    await evaluate(`(() => {
+      window.__sFirst.replaceSync(".card { background: var(--updated); background-size: cover; }");
+      const later = document.getElementById("later").attachShadow({ mode: "open" });
+      later.innerHTML = '<div class="card">later</div>';
+      const sLater = new CSSStyleSheet();
+      sLater.replaceSync(".card { background: var(--later); background-size: cover; }");
+      later.adoptedStyleSheets = [sLater];
+    })()`);
+    for (let i = 0; i < 12 && !(sheetsOf("first")[0]?.includes("var(--updated)") && sheetsOf("later")[0]?.includes("var(--later)")); i++) {
+      recordPacket(await next(300));
+    }
+    assert.ok(sheetsOf("first")[0]?.includes("var(--updated)") && !/background-image:\s*;/.test(sheetsOf("first")[0]),
+      `in-place replaceSync must update first shadow to var(--updated), got: ${JSON.stringify(sheetsOf("first"))}`);
+    assert.ok(sheetsOf("second")[0]?.includes("var(--second)") && !sheetsOf("second")[0]?.includes("var(--updated)"),
+      `second shadow must stay var(--second) after first updated, got: ${JSON.stringify(sheetsOf("second"))}`);
+    assert.ok(sheetsOf("both")[0]?.includes("var(--updated)") && sheetsOf("both")[1]?.includes("var(--second)"),
+      `combined shadow must update slot 0 while keeping slot 1 intact, got: ${JSON.stringify(sheetsOf("both"))}`);
+    assert.ok(sheetsOf("later")[0]?.includes("var(--later)") && !/background-image:\s*;/.test(sheetsOf("later")[0]),
+      `dynamically adopted colliding shadow sheet must recover var(--later), got: ${JSON.stringify(sheetsOf("later"))}`);
+  },
+));
+
+test("Row 2520: half-written form text survives real Browser restart without saving passwords, OTPs, or clobbering site drafts", async () => {
+  const root = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2520-form-"));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2520-apps-"));
+  const formHtml = `<!doctype html><form id="composer">
+    <input id="subject" name="subject" type="text">
+    <textarea id="body" name="body"></textarea>
+    <input id="pwd" name="password" type="password">
+    <input id="otp" name="code" type="text" autocomplete="one-time-code">
+    <input id="siteDraft" name="siteDraft" type="text">
+  </form><script>
+    window.__events = [];
+    const wire = el => {
+      el.addEventListener("input", () => window.__events.push("input:" + el.id + ":" + el.value));
+      el.addEventListener("change", () => window.__events.push("change:" + el.id + ":" + el.value));
+    };
+    for (const id of ["subject", "body", "siteDraft"]) wire(document.getElementById(id));
+    const saved = localStorage.getItem("site_draft");
+    if (saved) document.getElementById("siteDraft").value = saved;
+    setTimeout(() => {
+      const late = document.createElement("textarea");
+      late.id = "lateBody";
+      late.name = "lateBody";
+      wire(late);
+      document.getElementById("composer").append(late);
+    }, 350);
+  </script>`;
+  const server = createServer((req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    if (req.url === "/done") { res.end("<!doctype html><p>submitted</p>"); return; }
+    res.end(formHtml);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const formUrl = `http://127.0.0.1:${server.address().port}/compose`;
+  const makeHost = () => {
+    const h = new KernelBrowserHost(root, { appStorageRoot: apps, chromium: new HostChromium(root, { appStorageRoot: apps, environment: process.env }) });
+    if (process.platform === "linux") { h.chromium.scale = 1; h.viewport = () => hostViewport(false); }
+    return h;
+  };
+  const evalIn = async (h, tabId, expression) => {
+    const { connection, sessionId } = await h.browser.resolvePageTarget(h.tabs.get(tabId).target_id);
+    const reply = await connection.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId);
+    assert(!reply.exceptionDetails, `eval failed: ${reply.exceptionDetails?.exception?.description}`);
+    return reply.result.value;
+  };
+  const waitLoaded = async (h, tabId) => {
+    for (let i = 0; i < 200; i++) {
+      if (await evalIn(h, tabId, "location.pathname === '/compose' && document.readyState === 'complete'").catch(() => false) === true) return;
+      await settle(25);
+    }
+    throw new Error("Row 2520 fixture page did not load");
+  };
+  let host = makeHost();
+  try {
+    // 1. Clean stop/start restart preserves subject + body + async-mounted lateBody, excludes password + OTP, and preserves site localStorage draft.
+    const opened = await host.request({ op: "open", url: formUrl });
+    await waitLoaded(host, opened.tab_id);
+    for (let i = 0; i < 60 && !await evalIn(host, opened.tab_id, "Boolean(document.getElementById('lateBody'))"); i++) await settle(25);
+    await evalIn(host, opened.tab_id, `(() => {
+      document.getElementById("subject").value = "Quarterly plan";
+      document.getElementById("body").value = "Half-written notes\\nline 2";
+      document.getElementById("lateBody").value = "Async composer paragraph";
+      document.getElementById("pwd").value = "super-secret-password";
+      document.getElementById("otp").value = "654321";
+      localStorage.setItem("site_draft", "from-site-storage");
+      document.getElementById("siteDraft").value = "older-value";
+      return true;
+    })()`);
+    await host.stop();
+    const savedText = await readFile(path.join(root, "tabs.json"), "utf8");
+    assert.ok(!savedText.includes("super-secret-password"), "password field must never be written to tabs.json");
+    assert.ok(!savedText.includes("654321"), "one-time-code field must never be written to tabs.json");
+
+    host = makeHost();
+    await host.start();
+    await waitLoaded(host, opened.tab_id);
+    let state;
+    for (let i = 0; i < 80; i++) {
+      state = await evalIn(host, opened.tab_id, `({
+        subject: document.getElementById("subject").value,
+        body: document.getElementById("body").value,
+        lateBody: document.getElementById("lateBody")?.value ?? null,
+        pwd: document.getElementById("pwd").value,
+        otp: document.getElementById("otp").value,
+        siteDraft: document.getElementById("siteDraft").value,
+        events: window.__events,
+      })`);
+      if (state.subject === "Quarterly plan" && state.body === "Half-written notes\nline 2" && state.lateBody === "Async composer paragraph") break;
+      await settle(50);
+    }
+    assert.equal(state.subject, "Quarterly plan");
+    assert.equal(state.body, "Half-written notes\nline 2");
+    assert.equal(state.lateBody, "Async composer paragraph", "async-mounted field restores after immediate fields");
+    assert.equal(state.pwd, "", "password stays empty after restart");
+    assert.equal(state.otp, "", "OTP stays empty after restart");
+    assert.equal(state.siteDraft, "from-site-storage", "site-saved localStorage draft is not overwritten");
+    assert.ok(state.events.includes("input:subject:Quarterly plan") && state.events.includes("change:body:Half-written notes\nline 2") && state.events.includes("input:lateBody:Async composer paragraph"));
+
+    // 2. Sudden Chromium crash (SIGKILL) after debounced post-input checkpoint still restores the latest unsaved text.
+    host.formDraftCheckpointMs = 100;
+    await evalIn(host, opened.tab_id, `(() => { const b = document.getElementById("body"); b.focus(); b.value = "Saved before crash"; return true; })()`);
+    const liveTab = host.tabs.get(opened.tab_id);
+    await host.request({ op: "input", tab_id: opened.tab_id, generation: host.generation, document_id: liveTab.document_id, input: { kind: "key", key: "!" } });
+    for (let i = 0; i < 40; i++) {
+      const disk = await readFile(path.join(root, "tabs.json"), "utf8");
+      if (disk.includes("Saved before crash")) break;
+      await settle(50);
+    }
+    assert.ok((await readFile(path.join(root, "tabs.json"), "utf8")).includes("Saved before crash"), "debounced checkpoint wrote draft before crash");
+    const crashPid = host.chromium.child?.pid;
+    assert.ok(Number.isInteger(crashPid) && crashPid > 0, "real Chromium PID exists");
+    process.kill(crashPid, "SIGKILL");
+    for (let i = 0; i < 80 && host.isBrowserLive(); i++) await settle(50);
+    await host.stop().catch(() => {});
+    host = makeHost();
+    await host.start();
+    await waitLoaded(host, opened.tab_id);
+    let afterCrash = "";
+    for (let i = 0; i < 80; i++) {
+      afterCrash = await evalIn(host, opened.tab_id, `document.getElementById("body").value`);
+      if (afterCrash.includes("Saved before crash")) break;
+      await settle(50);
+    }
+    assert.ok(afterCrash.includes("Saved before crash"), `crash recovery restored draft (got ${JSON.stringify(afterCrash)})`);
+
+    // 3. Once the async field has also mounted and restored, clearing the form and restarting does not resurrect old text.
+    for (let i = 0; i < 80; i++) {
+      const lateVal = await evalIn(host, opened.tab_id, `document.getElementById("lateBody")?.value ?? null`);
+      if (lateVal === "Async composer paragraph" && !host.formDrafts.pendingFor(opened.tab_id)) break;
+      await settle(50);
+    }
+    assert.equal(await evalIn(host, opened.tab_id, `document.getElementById("lateBody")?.value`), "Async composer paragraph");
+    await evalIn(host, opened.tab_id, `document.getElementById("subject").value = ""; document.getElementById("body").value = ""; document.getElementById("lateBody").value = ""; localStorage.removeItem("site_draft"); document.getElementById("siteDraft").value = ""; true`);
+    await host.stop();
+    assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft, undefined);
+    host = makeHost();
+    await host.start();
+    await waitLoaded(host, opened.tab_id);
+    await settle(300);
+    assert.equal(await evalIn(host, opened.tab_id, `document.getElementById("subject").value + "|" + document.getElementById("body").value`), "|");
+  } finally {
+    await host.stop().catch(() => {});
+    if (host.chromium.browserUser) await rm(host.chromium.browserUser.root, { recursive: true, force: true });
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});
+
+test("initial mirror reset waits for render-blocking stylesheet before first paint instead of shipping unstyled FOUC", () => mirrored(
+  `<title>Start</title><a id="go" href="/styled">go</a>`,
+  async ({ next, evaluate }) => {
+    const startPkt = await next(0, true);
+    const navStarted = performance.now();
+    await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)");
+    let first = null;
+    while (performance.now() - navStarted < 10_000) {
+      const pkt = await next(2500);
+      if (pkt.reset && !pkt.fallback && pkt.document_id !== startPkt.document_id) {
+        first = pkt;
+        break;
+      }
+    }
+    const elapsedMs = performance.now() - navStarted;
+    assert.ok(first, "must receive non-fallback reset packet for /styled");
+    assert.ok(elapsedMs < 3000, `must not wait for non-matching print.css (took ${Math.round(elapsedMs)} ms)`);
+    assert.equal(first.snapshot_viewport_complete, true, "first packet must arrive viewport-complete after render-blocking main.css loads");
+    const serialized = JSON.stringify(first.nodes) + JSON.stringify(first.ops ?? []) + JSON.stringify(first.sheets ?? {});
+    assert.ok(/height:\s*40px/.test(serialized), "first reset packet must already include delayed render-blocking main.css rules (no unstyled FOUC)");
+  },
+  {
+    "/styled": {
+      type: "text/html",
+      body: `<!doctype html><head><title>Styled</title></head><body><h1>Title</h1><link rel="stylesheet" href="/main.css"><link rel="stylesheet" media="print" href="/print.css">${Array.from({ length: 40 }, (_, i) => `<div class="card"><h2>Card ${i}</h2><p>Item ${i}</p></div>`).join("")}</body>`,
+    },
+    "/main.css": { type: "text/css", body: "body{margin:0}.card{display:inline-block;width:100px;height:40px;overflow:hidden}", delay_ms: 900 },
+    "/print.css": { type: "text/css", body: "body{color:#000}", delay_ms: 4000 },
+  },
+  { viewport_first: true }
+));

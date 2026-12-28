@@ -11,6 +11,7 @@ import { ActionControl } from "./action-control.js"
 import type { PhoneStartState } from "./agents-panel/phone-start-state.js"
 import type { PersonLayout } from "./person-layout.js"
 import { leaveMoving } from "./phone-leave.js"
+import { usePhoneOverlay } from "./phone-overlay.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
@@ -81,6 +82,7 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
 }) {
   const slot = useRef<HTMLElement>(null), shade = useRef<HTMLDivElement>(null)
   const { open, controls } = panel
+  usePhoneOverlay(() => slot.current, Boolean(compact && open), controls.close)
   const leave = useRef<() => void>(undefined)
   useLayoutEffect(() => {
     const element = slot.current, behind = shade.current, host = element?.parentElement

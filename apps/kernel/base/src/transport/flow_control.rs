@@ -40,20 +40,22 @@ pub fn note_prompt_started(app: &mut DaemonApp, provider_run_id: &str) {
                     .get(provider_run_id)
                     .and_then(|existing| existing.prompt_id.as_deref())
                     == incoming_prompt_id;
-        let (active_tools, active_tool_started_at_ms, active_background_tools) = if same_turn {
-            prompt_activity
-                .get(provider_run_id)
-                .map(|existing| {
-                    (
-                        existing.active_tools.clone(),
-                        existing.active_tool_started_at_ms.clone(),
-                        existing.active_background_tools.clone(),
-                    )
-                })
-                .unwrap_or_default()
-        } else {
-            Default::default()
-        };
+        let (active_tools, active_tool_started_at_ms, active_tool_output, active_background_tools) =
+            if same_turn {
+                prompt_activity
+                    .get(provider_run_id)
+                    .map(|existing| {
+                        (
+                            existing.active_tools.clone(),
+                            existing.active_tool_started_at_ms.clone(),
+                            existing.active_tool_output.clone(),
+                            existing.active_background_tools.clone(),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
         prompt_activity.insert(
             provider_run_id.to_string(),
             ActivePromptState {
@@ -64,10 +66,12 @@ pub fn note_prompt_started(app: &mut DaemonApp, provider_run_id: &str) {
                 settlement_requested: false,
                 active_tools,
                 active_tool_started_at_ms,
+                active_tool_output,
                 active_background_tools,
             },
         );
     }
+    crate::runtime::process_resources::wake_for_key(provider_run_id);
     if let Some(turn) = active_turn {
         app.active_turns.start(turn);
         app.active_turns.mark_awaiting_first_output(provider_run_id);
@@ -87,6 +91,7 @@ pub fn clear_prompt_activity(app: &mut DaemonApp, provider_run_id: &str) {
         }
     }
     app.active_turns.clear(provider_run_id);
+    crate::runtime::process_resources::set_open_tools_for_key(provider_run_id, false, false);
     if app.release_prompt_workspace_claim(provider_run_id) {
         crate::app::workflow_runtime::retry_blocked_workflow_claims_from_runtime(app);
     }
@@ -108,6 +113,7 @@ pub fn note_prompt_settlement_requested(app: &mut DaemonApp, provider_run_id: &s
             settlement_requested: true,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         });
 }
@@ -132,6 +138,7 @@ pub fn note_projected_prompt_tool_output(
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         })
         .observe_provider_tool(merge_key, bytes);
@@ -146,7 +153,14 @@ pub fn note_prompt_tool_output(
     {
         let mut prompt_activity = app.prompt_activity.write();
         if let Some(state) = prompt_activity.get_mut(provider_run_id) {
-            state.observe_provider_tool(merge_key, bytes);
+            let opened = state.observe_provider_tool(merge_key, bytes);
+            let has_open_tools = !state.active_tools.is_empty();
+            drop(prompt_activity);
+            crate::runtime::process_resources::set_open_tools_for_key(
+                provider_run_id,
+                has_open_tools,
+                opened,
+            );
             return;
         }
     }
@@ -163,14 +177,22 @@ pub fn note_prompt_tool_output(
                 .map(|prompt| prompt.id().to_owned())
         });
     if let Some(prompt_id) = active_prompt_id {
-        let mut prompt_activity = app.prompt_activity.write();
-        let entry = prompt_activity
-            .entry(provider_run_id.to_string())
-            .or_default();
-        if entry.prompt_id.is_none() {
-            entry.prompt_id = Some(prompt_id);
-        }
-        entry.observe_provider_tool(merge_key, bytes);
+        let (opened, has_open_tools) = {
+            let mut prompt_activity = app.prompt_activity.write();
+            let entry = prompt_activity
+                .entry(provider_run_id.to_string())
+                .or_default();
+            if entry.prompt_id.is_none() {
+                entry.prompt_id = Some(prompt_id);
+            }
+            let opened = entry.observe_provider_tool(merge_key, bytes);
+            (opened, !entry.active_tools.is_empty())
+        };
+        crate::runtime::process_resources::set_open_tools_for_key(
+            provider_run_id,
+            has_open_tools,
+            opened,
+        );
     }
 }
 

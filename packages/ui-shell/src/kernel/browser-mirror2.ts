@@ -19,16 +19,17 @@ import { mirrorChordKey, mirrorPageShortcut } from '../kernel-browser/page-short
 import { browserTabShortcut, browserTabShortcutEvent } from '../kernel-browser/tab-strip-keys.js'
 import { supportsPointerCursor } from '../kernel-browser/mirror-policy.js'
 import { focusBeyond, isPaneKey, leavePageByPaneKey, pageKeyExit } from '../kernel-browser/page-key-exit.js'
-import { getCurrentMirrorKeyboardTarget, isPhoneKeyboardActive, notifyBrowserHardwareKey, notifyBrowserKeyboardFocus, notifyBrowserKeyboardTap, type BrowserKeyboardTarget } from '../kernel-browser/phone-keyboard-sink.js'
-import { hideViewerControls, isRegionOverlay, keepRegionSurfaceLayout, raisePatches } from './browser-mirror2-region-surface.js'
+import { getCurrentMirrorKeyboardTarget, isPhoneFieldDictating, isPhoneKeyboardActive, notifyBrowserHardwareKey, notifyBrowserKeyboardContextChange, notifyBrowserKeyboardFocus, notifyBrowserKeyboardTap, type BrowserDictationKey, type BrowserKeyboardTarget } from '../kernel-browser/phone-keyboard-sink.js'
+import { hideViewerControls, isRegionOverlay, keepRegionSurfaceLayout, raisePatches, syncFullscreenPatches } from './browser-mirror2-region-surface.js'
 import { isTileInk, paddingOrigin, paintTileInk, tileOutsideBox } from './browser-mirror2-tile-ink.js'
 import type { Mirror2RegionSend, Mirror2RegionSlot } from './browser-mirror2-regions.js'
 import { Mirror2Wheel } from './browser-mirror2-wheel.js'
 import { WheelScrollAccumulator } from '../screenshot/wheel-scroll.js'
 import { Mirror2Navigation, documentModeOf, pressesMirrorLink, writeDocumentMode, type Mirror2HistorySave } from './browser-mirror2-navigation.js'
 import { anchorShift, scrollAnchors, type ScrollAnchor } from './scroll-anchor.js'
+import { kioskWindow } from '../terminal-os/kiosk-links.js'
 import { browserChildSpliceProtocolVersion, browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
-import { notePageFrame, notePageSite, pageOfFrame, staysOnSite } from './mirror-input-page.js'
+import { notePageFrame, notePageSite, pageOfFrame, samePageUrl, staysOnSite } from './mirror-input-page.js'
 import { Mirror2InputStale, aimOf, reaim, staleMirrorInput, type Aim } from './browser-mirror2-reaim.js'
 import type { HeldAction, NodeLocator, PagePoint, Pin } from './mirror-typing-hold.js'
 import { findNode, locateNode } from './mirror-locator.js'
@@ -84,6 +85,8 @@ const attrValue = (element: Element, name: string, value: string): string => nam
 // while packets are big (a typical packet above CREDIT_BYTES / 8), so an input echo never queues behind many of them.
 const CREDIT_WINDOW = 8 // credits in flight at most (attachBrowserMirror2)
 const FOCUS_HOLD_MS = 200 // bounded reconcile window when a click/focus handler keeps kernel focus at hold.previous
+// The same window once the kernel named the viewer's field as focused in its reply: only packets drained before that are late.
+const CONFIRMED_FOCUS_HOLD_MS = 2000
 const CREDIT_FLOOR = 4 // ...and at least, once packets are big
 const CREDIT_BYTES = 96 * 1024 // wire bytes one window of typical packets may hold
 const BULK_ACK_BYTES = 24 * 1024 // conservative threshold below the kernel's 32 KB bulk gate
@@ -180,6 +183,8 @@ const isTextEditableTarget = (el: Element): boolean =>
   || isEditableElement(el)
 // A plain physical key as the kernel's native key; shift keeps its meaning where it has one: a line break where Enter sends, back-tab, extending a range.
 type FocusBoundary = { refusedThrough: number; error?: unknown }
+// Steps that can move the page's focus: their reply names where it is now.
+const FOCUS_STEPS: readonly string[] = ['click', 'focus', 'selection']
 const unaddressed = (action: Mirror2Input): boolean => action.kind === 'key' || action.kind === 'text' && !action.node_id
 const keyAction = (key: string, shiftKey: boolean): Mirror2Action | null =>
   key === ' ' && shiftKey ? { kind: 'key', key: 'Shift+Space' } : /^[^\p{C}]$/u.test(key) ? { kind: 'key', key } : SPECIAL_KEYS.includes(key) ? { kind: 'key', key: shiftKey && SHIFTED_KEYS.includes(key) ? `Shift+${key}` : key } : null
@@ -193,6 +198,8 @@ type Mirror2Input = Mirror2Action | Chord | MirrorPageDrag
 // The most one forwarded wheel step may move per axis (the kernel's input refuses larger steps).
 const WHEEL_STEP_MAX = 10000
 // B3: the pointer's own actions (a hover move, a leave): the newest replaces a queued one, and nothing waits for them.
+// Row 2564: the viewer's scroll counts as at rest this long after its last step; below the kernel's own settling (80 ms).
+const HOVER_SCROLL_REST_MS = 60
 const pointerOnly = (action: Mirror2Input): boolean => action.kind === 'move' || action.kind === 'leave'
 const HISTORY: Record<string, Chord> = { historyUndo: { kind: 'key', key: 'z', modifiers: 2 }, historyRedo: { kind: 'key', key: 'z', modifiers: 10 } }
 // A key kept with its modifiers for the video, as this copy sends it. Null: the copy has no such combination.
@@ -236,19 +243,22 @@ type AdoptedSheetSlot = { raw: string; rendered: string; sheet: CSSStyleSheet }
 type Styled = { kind: 'css' | 'attr'; raw: string; node: Element; keys: string[]; fontStyle?: Mirror2FontStyle } | { kind: 'adopted'; raw: string[]; node: Document | ShadowRoot; keys: string[]; adopted?: AdoptedSheetSlot[] }
 // The kernel's still for a canvas proven clear (kernel-browser-mirror2.mjs CLEAR_STILL: a 1x1 transparent PNG).
 const CLEAR_STILL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='
-const PENDING_IMAGE_START = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22'
-const PENDING_IMAGE = `${PENDING_IMAGE_START}0%22 height=%220%22/%3E`
-const INTRINSIC_IMAGE_SIZE = /^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/
-/** A well-formed `chariox-intrinsic` ("240x160", CSS px), or null. */
-function intrinsicSize(intrinsic?: string): [number, number] | null {
+const PENDING_IMAGE_START = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 '
+const PENDING_IMAGE = `${PENDING_IMAGE_START}width=%220%22 height=%220%22/%3E`
+const INTRINSIC_IMAGE_SIZE = /^(\d+(?:\.\d+)?)([x:])(\d+(?:\.\d+)?)$/
+/** A well-formed `chariox-intrinsic` ("240x160" definite CSS px, or "150:150" aspect-ratio-only), or null. */
+function intrinsicSize(intrinsic?: string): [number, number, boolean] | null {
   const match = intrinsic ? INTRINSIC_IMAGE_SIZE.exec(intrinsic) : null
   if (!match) return null
-  const width = Number(match[1]), height = Number(match[2])
-  return width >= 0.001 && height >= 0.001 && width <= 65536 && height <= 65536 ? [width, height] : null
+  const width = Number(match[1]), height = Number(match[3])
+  return width >= 0.001 && height >= 0.001 && width <= 65536 && height <= 65536 ? [width, height, match[2] === ':'] : null
 }
 function pendingImageUrl(intrinsic?: string): string {
   const size = intrinsicSize(intrinsic)
-  return size ? `${PENDING_IMAGE_START}${size[0]}%22 height=%22${size[1]}%22 viewBox=%220 0 ${size[0]} ${size[1]}%22/%3E` : PENDING_IMAGE
+  if (!size) return PENDING_IMAGE
+  return size[2]
+    ? `${PENDING_IMAGE_START}viewBox=%220 0 ${size[0]} ${size[1]}%22/%3E`
+    : `${PENDING_IMAGE_START}width=%22${size[0]}%22 height=%22${size[1]}%22 viewBox=%220 0 ${size[0]} ${size[1]}%22/%3E`
 }
 /** The shown picture lays out like the pending one, to the pixel its own size was rounded to (a low-quality preview is tiny). */
 function sameShape(image: HTMLImageElement, intrinsic?: string): boolean {
@@ -396,7 +406,10 @@ export class BrowserMirror2Renderer {
   }
   private pointerFocus: string | null = null // a focus taken by a pointer press: its click focuses in the kernel
   // After the kernel acknowledged a viewer focus, packets already in flight (one per credit) may have been drained
-  // before it applied: those still naming the old kernel focus leave the viewer's alone (until the window passes).
+  // before it applied: those still naming the old kernel focus leave the viewer's alone until the kernel answers this
+  // step (mirror_focused on the input reply, a packet changing focus, a reset, or the credit window).
+  // A kernel before mirror_focused only says that the step was taken, so its hold stays short: a quiet refusal reconciles
+  // after FOCUS_HOLD_MS. A confirmed focus may wait CONFIRMED_FOCUS_HOLD_MS for late packets.
   private focusHold: { id: string, previous: string | null, until: number, timer?: ReturnType<typeof setTimeout> } | null = null
   private kernelFocus: string | null = null // the latest packet's focus
   private kernelFocusVisible = false // whether the page draws a focus ring on it (it matches :focus-visible there)
@@ -452,8 +465,9 @@ export class BrowserMirror2Renderer {
   private queueWake: (() => void) | undefined
   private leaveTimer: ReturnType<typeof setTimeout> | undefined
   private moveTimer: ReturnType<typeof setTimeout> | undefined
-  private pendingMove: Extract<Mirror2Action, { kind: 'move' }> | null = null
+  private pendingMove: { doc: Document; x: number; y: number; move: Extract<Mirror2Action, { kind: 'move' }> | null } | null = null
   private phoneKeyboardTarget: BrowserKeyboardTarget | null = null
+  private phoneKeyboardAttrs: { readonly dictationKey: BrowserDictationKey; readonly mode: 'alpha' | 'numeric' } | null = null
   private phoneKeyboardSuppressed = new Set<HTMLElement>()
   private editableMirrorControl(node: EventTarget | null): HTMLElement | null {
     if (!node || typeof (node as Element).localName !== 'string') return null
@@ -476,8 +490,27 @@ export class BrowserMirror2Renderer {
     if (el.getAttribute('inputmode') !== 'none') el.setAttribute('inputmode', 'none')
     this.phoneKeyboardSuppressed.add(el)
   }
+  private syncMirrorPhoneKeyboardContext(el: HTMLElement): void {
+    const target = this.phoneKeyboardTarget
+    if (!target || target.element !== el || this.active() !== el) return
+    const nextCtx = target.readContext?.()
+    if (!nextCtx) return
+    const nextKey: BrowserDictationKey = nextCtx.dictationKey ?? 'dictate'
+    const nextMode = nextCtx.mode
+    if (!this.phoneKeyboardAttrs
+      || this.phoneKeyboardAttrs.dictationKey !== nextKey
+      || this.phoneKeyboardAttrs.mode !== nextMode) {
+      this.phoneKeyboardAttrs = { dictationKey: nextKey, mode: nextMode }
+      notifyBrowserKeyboardContextChange(target)
+    }
+  }
   private attachMirrorPhoneKeyboard(el: HTMLElement): void {
     this.suppressMirrorSystemKeyboard(el)
+    if (this.phoneKeyboardTarget?.element === el) {
+      this.syncMirrorPhoneKeyboardContext(el)
+      if (!this.applying) notifyBrowserKeyboardFocus(this.phoneKeyboardTarget)
+      return
+    }
     const target: BrowserKeyboardTarget = {
       element: el,
       sendText: text => {
@@ -492,7 +525,10 @@ export class BrowserMirror2Renderer {
           return
         }
         this.syncRange()
-        this.enqueueText(text)
+        const chunks = this.textChunks(text)
+        const echoed = chunks.length ? this.applyLocalTextEcho(el, text, chunks.length) : undefined
+        if (!echoed) this.supersedeLocalEcho()
+        for (const chunk of chunks) this.enqueue({ kind: 'text', text: chunk }, echoed)
       },
       sendKey: key => {
         if (this.disposed || !this.acceptsInput || !key) return
@@ -507,7 +543,13 @@ export class BrowserMirror2Renderer {
         const isFormField = tag === 'input' || tag === 'textarea'
         const orig = (el.getAttribute('data-chariox-orig-inputmode') ?? el.getAttribute('inputmode') ?? '').toLowerCase()
         const type = tag === 'input' ? ((el as HTMLInputElement).type || 'text').toLowerCase() : ''
-        const sensitiveType = type === 'password' || type === 'email' || type === 'url' || type === 'number' || type === 'tel'
+        const autocomplete = (el.getAttribute('autocomplete') ?? '').toLowerCase()
+        // Mirror2 rewrites <input type="password"> to type="text" with inert chariox-password="1"
+        // (never emitting type="password" to the viewer while preserving login input[type=text] CSS).
+        const isPassword = type === 'password'
+          || (tag === 'input' && el.getAttribute('chariox-password') === '1')
+          || /(?:^|\s)(?:current-password|new-password|one-time-code)(?:\s|$)/.test(autocomplete)
+        const sensitiveType = isPassword || type === 'email' || type === 'url' || type === 'number' || type === 'tel'
         const sensitiveMode = orig === 'email' || orig === 'url' || orig === 'numeric' || orig === 'decimal' || orig === 'tel'
         const smartTextDisabled = !isFormField || this.currentProtected || sensitiveType || sensitiveMode
           || el.getAttribute('autocorrect') === 'off' || el.getAttribute('spellcheck') === 'false'
@@ -515,18 +557,67 @@ export class BrowserMirror2Renderer {
         const hint = (el.getAttribute('enterkeyhint') ?? '').toLowerCase()
         const enterLabel = hint === 'send' ? 'Send' : hint === 'search' || type === 'search' ? 'Go' : hint === 'done' ? 'Done' : hint === 'next' ? 'Next' : '↵'
         const field = el as HTMLInputElement | HTMLTextAreaElement
-        let caret = 0
-        let selectionEnd = 0
-        if (!smartTextDisabled && isFormField) {
-          try {
-            caret = field.selectionStart ?? field.value.length
-            selectionEnd = field.selectionEnd ?? caret
-          } catch {
-            caret = field.value.length
-            selectionEnd = caret
+        const withholdDictationText = this.currentProtected || isPassword
+        let rawValue = ''
+        let rawCaret = 0
+        let rawSelectionEnd = 0
+        if (!withholdDictationText) {
+          if (isFormField) {
+            rawValue = field.value
+            try {
+              rawCaret = field.selectionStart ?? rawValue.length
+              rawSelectionEnd = field.selectionEnd ?? rawCaret
+            } catch {
+              rawCaret = rawValue.length
+              rawSelectionEnd = rawCaret
+            }
+          } else if (el.isContentEditable) {
+            rawValue = el.textContent ?? ''
+            rawCaret = rawValue.length
+            rawSelectionEnd = rawCaret
+            try {
+              const sel = el.ownerDocument.getSelection()
+              if (sel && sel.rangeCount > 0) {
+                const range = sel.getRangeAt(0)
+                if (el.contains(range.startContainer) && el.contains(range.endContainer)) {
+                  const blockOf = (node: Node): HTMLElement => {
+                    let cur: Node | null = node.nodeType === 1 ? node : node.parentNode
+                    while (cur && cur !== el) {
+                      if (cur.nodeType === 1 && /^(?:p|div|li|h[1-6]|blockquote|pre|tr|td|th|dt|dd|section|article|header|footer)$/.test((cur as Element).localName)) {
+                        return cur as HTMLElement
+                      }
+                      cur = cur.parentNode
+                    }
+                    return el
+                  }
+                  const startBlock = blockOf(range.startContainer)
+                  const endBlock = blockOf(range.endContainer)
+                  const prefix = el.ownerDocument.createRange()
+                  prefix.selectNodeContents(startBlock)
+                  prefix.setEnd(range.startContainer, range.startOffset)
+                  const before = prefix.toString()
+                  const suffix = el.ownerDocument.createRange()
+                  suffix.selectNodeContents(endBlock)
+                  suffix.setStart(range.endContainer, range.endOffset)
+                  const after = suffix.toString()
+                  rawValue = `${before}${after}`
+                  rawCaret = before.length
+                  rawSelectionEnd = before.length
+                }
+              }
+            } catch {
+              rawCaret = rawValue.length
+              rawSelectionEnd = rawCaret
+            }
           }
         }
+        const caret = (!smartTextDisabled && isFormField) ? rawCaret : 0
+        const selectionEnd = (!smartTextDisabled && isFormField) ? rawSelectionEnd : 0
         const autoCap = (el.getAttribute('autocapitalize') ?? '').toLowerCase()
+        const dictationKey = this.currentProtected || isPassword || type === 'email' || orig === 'email' ? 'at' : 'dictate'
+        const dictationText = withholdDictationText
+          ? null
+          : { value: rawValue, caret: rawCaret, selectionEnd: rawSelectionEnd }
         return {
           value: smartTextDisabled ? '' : field.value,
           caret,
@@ -535,18 +626,26 @@ export class BrowserMirror2Renderer {
           mode,
           enterLabel,
           autocapitalizeOff: smartTextDisabled || autoCap === 'off' || autoCap === 'none',
+          dictationKey,
+          dictationText,
         }
       },
       isConnected: () => !this.disposed && el.isConnected,
+      isFocused: () => !this.disposed && el.isConnected && this.phoneKeyboardTarget?.element === el && this.active() === el,
       dismiss: () => { el.blur?.() },
     }
     this.phoneKeyboardTarget = target
+    const initialCtx = target.readContext?.()
+    this.phoneKeyboardAttrs = initialCtx
+      ? { dictationKey: initialCtx.dictationKey ?? 'dictate', mode: initialCtx.mode }
+      : null
     notifyBrowserKeyboardFocus(target)
     try { el.scrollIntoView?.({ block: 'center', behavior: 'instant' as ScrollBehavior }) } catch { /* ignore */ }
   }
   private releaseMirrorPhoneKeyboard(restoreAll = false): void {
     const prev = this.phoneKeyboardTarget
     this.phoneKeyboardTarget = null
+    this.phoneKeyboardAttrs = null
     if (prev && getCurrentMirrorKeyboardTarget() === prev) notifyBrowserKeyboardFocus(null)
     if (restoreAll) {
       for (const el of this.phoneKeyboardSuppressed) {
@@ -576,6 +675,7 @@ export class BrowserMirror2Renderer {
   private scrollAnsweredAt = -Infinity
   private kernelOwnsScroll = true
   private applied = new WeakMap<Node, [number, number]>() // kernel-applied positions (their scroll events are not viewer input)
+  private scrollSentByTarget = new WeakMap<Node, [number, number]>() // last viewer scroll position queued per scroller (dedups trailing async scroll event after synchronous wheel write)
   private deferred = new Map<Node, [number, number]>() // latest kernel position per scroller that arrived while that scroller scrolled
   private deferredRoot: [number, number] | null = null
   private lastKernelRootScroll: [number, number] | null = null
@@ -589,7 +689,7 @@ export class BrowserMirror2Renderer {
   private deferredFlushTimer: ReturnType<typeof setTimeout> | undefined
   private atRestAnchor: { base: [number, number]; timer: ReturnType<typeof setTimeout> } | null = null
   private scrollCooldownSuppressed = false // after a click/key handoff: the in-flight scroll_to answer ends viewer ownership at once
-  private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), doc => this.placeKept && doc === this.doc)
+  private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), doc => this.placeKept && doc === this.doc, el => this.wheelWritten(el))
   private scrollPendingForDoc(): boolean {
     return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId)
       || this.queue.some(q => q.action.kind === 'scroll_to' && q.epoch.document_id === this.documentId)
@@ -1341,7 +1441,7 @@ export class BrowserMirror2Renderer {
           this.pendingInputs = Math.max(0, this.pendingInputs - 1); this.onInputDropped?.('focus_refused'); this.settleFocus(); this.progressed(); continue
         }
         const before = this.kernelFocus
-        const boundary: FocusBoundary | undefined = ['click', 'focus', 'selection'].includes(next.action.kind) ? this.focusBoundary = { refusedThrough: 0 } : undefined
+        const boundary: FocusBoundary | undefined = FOCUS_STEPS.includes(next.action.kind) ? this.focusBoundary = { refusedThrough: 0 } : undefined
         if (next.action.kind === 'scroll_to') { this.scrollReplies.add(next); if (next.action.node_id === null) this.rootScrollReplies.add(next) }
         let written = () => {}
         const sent = new Promise<void>(resolve => { written = resolve })
@@ -1351,7 +1451,7 @@ export class BrowserMirror2Renderer {
         let echoFailed = false
         const replied:Promise<void> = Promise.resolve().then(() => {
           if (!this.disposed) return this.deliver(next, written)
-        }).then(reply => { if (!this.disposed && next.resetSerial === this.resetSerial) { this.holdFocus(next.action, before); if (next.action.kind === 'selection' && this.selectionHold?.key === JSON.stringify(next.action) && this.selectionHold.epoch === next.epoch.sequence && next.epoch.document_id === this.documentId) this.selectionHold.until = this.sequence + CREDIT_WINDOW; next.onReply?.(reply) } })
+        }).then(reply => { if (!this.disposed && next.resetSerial === this.resetSerial) { this.holdFocus(next.action, before, this.focusBoundary !== boundary || this.queue.some(later => FOCUS_STEPS.includes(later.action.kind)) ? undefined : reply); if (next.action.kind === 'selection' && this.selectionHold?.key === JSON.stringify(next.action) && this.selectionHold.epoch === next.epoch.sequence && next.epoch.document_id === this.documentId) this.selectionHold.until = this.sequence + CREDIT_WINDOW; next.onReply?.(reply) } })
           .catch(error => { echoFailed = true; if (next.resetSerial === this.resetSerial && next.action.kind === 'selection' && this.selectionHold?.key === JSON.stringify(next.action) && this.selectionHold.epoch === next.epoch.sequence && next.epoch.document_id === this.documentId) { this.selectionFailure = true; this.selectionHold = null; this.selectionSent = '' } if (boundary) { boundary.refusedThrough = this.enqueued; boundary.error = error } if (!this.disposed) this.frame.dataset.mirrorRefusals = String(Number(this.frame.dataset.mirrorRefusals ?? 0) + 1) })
           .finally(() => {
             if (next.localEchoId && this.localEcho?.id === next.localEchoId) {
@@ -1404,6 +1504,10 @@ export class BrowserMirror2Renderer {
             }
             this.inputReplies.delete(replied); this.moveReplies.delete(replied); this.focusOutcomes.delete(replied); this.rootScrollReplies.delete(next)
             const scrollDone = this.scrollReplies.delete(next)
+            if (next.action.kind === 'scroll_to') {
+              const target = next.action.node_id === null ? this.doc : this.dom.get(next.action.node_id)
+              if (echoFailed && target) this.scrollSentByTarget.delete(target)
+            }
             if (next.action.kind === 'scroll_to' && next.action.node_id === null) {
               if (!echoFailed) this.rootScrollIncluded = Math.max(this.rootScrollIncluded, next.serial)
               else if (next.serial === this.rootScrollExpected) this.rootScrollExpected = 0 // it never arrives: the kernel's position counts
@@ -1469,11 +1573,14 @@ export class BrowserMirror2Renderer {
           seenSeq = epoch.sequence
           let action = next.action
           if (!staysOnSite(next.epoch.document_id, epoch.document_id)) { this.onInputDropped?.('other_site'); throw lastError }
-          // A click is aimed at what the person saw: nothing proves a look-alike in another document is that link.
+          // A click is aimed at what the person saw: nothing proves a look-alike in another document is that link,
+          // except when the new document is a reload/re-open of the exact same page URL (Row 1840) and the target was unique in both documents.
           // When a click on a text field waited across a same-site page change, focus that field without pressing it so typing behind it still lands there.
-          const crossDocumentClick = Boolean(next.aim && next.action.kind === 'click' && epoch.document_id !== next.epoch.document_id)
+          const sameDoc = next.epoch.document_id === epoch.document_id
+          const sameUrlReload = !sameDoc && samePageUrl(next.epoch.document_id, epoch.document_id)
+          const crossDocumentClick = Boolean(next.aim && next.action.kind === 'click' && !sameDoc && !sameUrlReload)
           if (next.aim) {
-            const target = this.doc ? reaim(this.doc, next.aim, action.kind === 'click') : 'gone', id = typeof target === 'string' ? undefined : this.ids.get(target.element)
+            const target = this.doc ? reaim(this.doc, next.aim, action.kind === 'click', sameUrlReload && action.kind === 'click') : 'gone', id = typeof target === 'string' ? undefined : this.ids.get(target.element)
             if (crossDocumentClick) {
               if (typeof target === 'string' || !id || !isTextEditableTarget(target.element)) { this.onInputDropped?.('document'); throw lastError }
               action = { kind: 'focus', node_id: id }
@@ -1536,19 +1643,40 @@ export class BrowserMirror2Renderer {
     if (withheldFocus !== undefined) this.takeFocus(withheldFocus)
     if (withheldSelection !== undefined && !this.selectionHold) this.applySelection(withheldSelection.selection, withheldSelection.key)
   }
-  private holdFocus(action: Mirror2Input, before: string | null): void {
-    // A packet since the input was sent already moved the kernel's focus: it reflects the input, nothing to hold.
-    if (!['focus', 'click', 'selection'].includes(action.kind) || this.kernelFocus !== before) return
+  /** `reply` is the kernel's answer to the viewer's newest focus step; undefined when a newer one is on its way, whose
+   *  answer is the one that says where the focus is. */
+  private holdFocus(action: Mirror2Input, before: string | null, reply?: unknown): void {
+    if (!FOCUS_STEPS.includes(action.kind)) return
     const active = this.active(), id = active && active !== active.ownerDocument.body && active !== active.ownerDocument.documentElement ? this.ids.get(active) : undefined
+    const answered = !!reply && typeof reply === 'object' && Object.hasOwn(reply, 'mirror_focused')
+    if (answered) {
+      // The kernel named the page's focused node after this step. When focus moved on or stayed elsewhere (a button returning
+      // focus, a form refusing it), the viewer follows at once instead of waiting for a timer.
+      const raw = (reply as { mirror_focused?: unknown }).mirror_focused
+      const actual = typeof raw === 'string' ? raw : null
+      if (actual !== (id ?? null)) {
+        this.clearFocusHold()
+        this.kernelFocus = actual
+        this.focusWithheld = actual
+        return
+      }
+      // An older packet's focus: the kernel just confirmed the viewer's. A packet that already names this field is taken as
+      // before, with its focus ring and caret; without it the caret would travel once more before the next text.
+      if (this.focusWithheld !== actual) this.focusWithheld = undefined
+    } else if (this.kernelFocus !== before) return // a packet since the input was sent already moved the kernel's focus: nothing to hold
     if (id && id !== this.kernelFocus && this.records.get(id)?.kind === 'element') {
       this.clearFocusHold()
-      const hold: { id: string; previous: string | null; until: number; timer?: ReturnType<typeof setTimeout> } = { id, previous: this.kernelFocus, until: this.sequence + CREDIT_WINDOW }
+      const hold: { id: string; previous: string | null; until: number; timer?: ReturnType<typeof setTimeout> } = {
+        id,
+        previous: this.kernelFocus,
+        until: this.sequence + CREDIT_WINDOW,
+      }
       hold.timer = setTimeout(() => {
         if (this.disposed || this.focusHold !== hold) return
         this.focusHold = null
         if (this.focusWithheld === undefined) this.focusWithheld = this.kernelFocus
         this.settleFocus()
-      }, FOCUS_HOLD_MS)
+      }, answered ? CONFIRMED_FOCUS_HOLD_MS : FOCUS_HOLD_MS)
       this.focusHold = hold
     }
   }
@@ -1564,7 +1692,10 @@ export class BrowserMirror2Renderer {
     this.focusElement(id)
   }
   private focusElement(id: string | null): void {
-    const outside = this.frame.ownerDocument.activeElement, elsewhere = !!outside && outside !== this.frame && outside !== this.frame.ownerDocument.body
+    const parentDoc = this.frame.ownerDocument
+    const outside = parentDoc?.activeElement
+    const promptDictating = typeof parentDoc?.querySelector === 'function' && Boolean(parentDoc.querySelector('[data-prompt-bar][data-dictating="true"]'))
+    const elsewhere = promptDictating || (!!outside && outside !== this.frame && outside !== parentDoc?.body)
     const focused = id && !elsewhere ? this.dom.get(id) as HTMLElement | undefined : undefined, active = this.active() as HTMLElement | null
     this.focusSent = id
     // The copy draws a focus ring only where the page does: a script focus() alone would draw one after a mouse press.
@@ -1856,7 +1987,7 @@ export class BrowserMirror2Renderer {
     for (let cur: Node | null | undefined = node, depth = 0; cur && depth < 512; depth++) {
       const id = this.ids.get(cur)
       if (id && this.records.get(id)?.kind === 'mask') return true
-      if (cur.nodeType === 1 && (cur as Element).localName === 'input' && ((cur as HTMLInputElement).type || '').toLowerCase() === 'password') return true
+      if (cur.nodeType === 1 && (cur as Element).localName === 'input' && (((cur as HTMLInputElement).type || '').toLowerCase() === 'password' || (cur as Element).getAttribute('chariox-password') === '1')) return true
       cur = (cur as Element | Text).assignedSlot ?? cur.parentNode ?? (cur.nodeType === 11 ? (cur as ShadowRoot).host ?? null : null)
     }
     return false
@@ -2107,7 +2238,7 @@ export class BrowserMirror2Renderer {
       const [kx, ky] = this.lastKernelRootScroll
       if (Math.abs(view.scrollX - kx) >= 1 || Math.abs(view.scrollY - ky) >= 1) {
         const prev = this.applying; this.applying = true
-        try { scrollInstantly(view, kx, ky); this.applied.set(this.doc, [view.scrollX, view.scrollY]) }
+        try { scrollInstantly(view, kx, ky); this.applied.set(this.doc, [view.scrollX, view.scrollY]); this.scrollSentByTarget.delete(this.doc) }
         finally { this.applying = prev }
       }
     }, 180)
@@ -2155,6 +2286,7 @@ export class BrowserMirror2Renderer {
     this.localScrollByTarget = new WeakMap()
     this.scrollAnsweredByTarget = new WeakMap()
     this.kernelOwnsByTarget = new WeakMap()
+    this.scrollSentByTarget = new WeakMap()
     this.deferredRoot = null
     this.clearDeferredScrollFlush()
     this.scrollCooldownSuppressed = false
@@ -2167,11 +2299,13 @@ export class BrowserMirror2Renderer {
       if (view) {
         scrollInstantly(view, x, y)
         this.applied.set(doc, [view.scrollX, view.scrollY])
+        this.scrollSentByTarget.delete(doc)
       }
       return
     }
     if (element.scrollLeft !== x || element.scrollTop !== y) scrollInstantly(element, x, y)
     this.applied.set(element, [element.scrollLeft, element.scrollTop])
+    this.scrollSentByTarget.delete(element)
   }
   private applyDeferredScrolls(force: boolean): void {
     for (const [element, [x, y]] of [...this.deferred.entries()] as Array<[Element, [number, number]]>) {
@@ -2213,6 +2347,7 @@ export class BrowserMirror2Renderer {
         this.deferredRoot = null
         view.scrollTo({ left: x, top: y, behavior: 'instant' as ScrollBehavior })
         this.applied.set(this.doc, [view.scrollX, view.scrollY])
+        this.scrollSentByTarget.delete(this.doc)
       }
       if (this.positionDue() && !this.targetScrolling(this.doc)) { this.positionAskedFor = this.rootScrollExpected; this.onPositionDue?.() }
     } finally { this.applying = false }
@@ -2341,7 +2476,7 @@ export class BrowserMirror2Renderer {
       // Row 1448: the button is down and a click may follow. The kernel's page gets the pointer's place now, as an ordinary
       // hover, so the place is looked up and the page's hover is drawn before the release. Nothing is pressed here.
       // Buttons too: a press on one may become a drag, which is sent at the release.
-      if (hit && e.pointerType === 'mouse') this.enqueue({ kind: 'move', node_id: hit.id, ...offset(hit.el, e) })
+      if (hit && e.pointerType === 'mouse') { this.pointerReported = true; this.enqueue({ kind: 'move', node_id: hit.id, ...offset(hit.el, e) }) }
       if (nativePress) {
         e.preventDefault()
         this.arrestLocalScroll()
@@ -2375,28 +2510,39 @@ export class BrowserMirror2Renderer {
       clearMousePress()
       activePointerId = null; this.releasePointer(); origin = null; nativePress = null; this.pointerFocus = null; pressed = null; dragged = false
     })
+    const frameCursor = (e: PointerEvent, hit: ReturnType<typeof element>): void => {
+      if (this.frameCursor) this.pointFrameCursor(hit && this.records.get(hit.id)?.tag === 'iframe' ? hit.el as HTMLElement : null, doc, e)
+    }
+    const hover = (e: PointerEvent, hit: ReturnType<typeof element>): void => {
+      // B3: a pointer with no button held hovers the kernel's page where the viewer's pointer is.
+      // Briefly coalesce hover moves so a click that follows immediately is not serialized behind a hover move on the kernel.
+      if (e.pointerType === 'touch') return
+      if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
+      if (!e.buttons && (hit || this.pendingMove)) this.queueHoverMove(doc, e.clientX, e.clientY, hit)
+    }
     on('pointermove', event => {
       const e = event as PointerEvent, pid = e.pointerId ?? 0, hit = element(event)
-      if (this.frameCursor) this.pointFrameCursor(hit && this.records.get(hit.id)?.tag === 'iframe' ? hit.el as HTMLElement : null, doc, e)
+      frameCursor(e, hit)
       // Mouse button chord: releasing the primary button while another button stays held emits pointermove with buttons & 1 === 0.
       if (activePointerId !== null && pid === activePointerId && e.pointerType !== 'touch' && (e.buttons & 1) === 0) { finishPrimary(e); return }
       if (activePointerId !== null && pid === activePointerId && origin && (e.buttons & 1) && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) dragged = true
-      // B3: a pointer with no button held hovers the kernel's page where the viewer's pointer is.
-      // Briefly coalesce hover moves so a click that follows immediately is not serialized behind a hover move on the kernel.
-      if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
-      if (!e.buttons && hit && e.pointerType !== 'touch') {
-        this.pendingMove = { kind: 'move', node_id: hit.id, ...offset(hit.el, e) }
-        if (this.moveTimer === undefined) this.moveTimer = setTimeout(() => {
-          this.moveTimer = undefined
-          const move = this.pendingMove; this.pendingMove = null
-          if (move && !this.disposed && !this.pointerDown) this.enqueue(move)
-        }, 12)
-      }
+      hover(e, hit)
+    })
+    // Row 2564: when the page changes under a resting pointer outside active local wheel scrolling, Chrome reports
+    // pointerover without pointermove. Ignore the synthetic pointerover Chrome fires when a new document first
+    // appears under a resting cursor before any pointer or scroll input on this document.
+    on('pointerover', event => {
+      const e = event as PointerEvent, hit = element(event)
+      frameCursor(e, hit)
+      if (!this.pointerReported && this.pendingMove === null && !this.scrollTargets.size && this.localScrollAt === -Infinity) return
+      if ((this.pointerReported || this.pendingMove !== null) && performance.now() - this.localScrollAt < 150) return
+      hover(e, hit)
     })
     // B3: the pointer left this document with no button held: the kernel's mouse leaves the page too (mouseleave runs, :hover
     // ends), unless a move inside the copy follows in the same input (from a nested document back to its parent).
     on('mouseleave', event => {
       if (event.target !== doc || (event as MouseEvent).buttons) return
+      this.pointerReported = false
       this.clearFrameCursor()
       if (this.leaveTimer !== undefined) return
       this.cancelPendingMove()
@@ -2525,8 +2671,11 @@ export class BrowserMirror2Renderer {
         const prevTarget = this.phoneKeyboardTarget
         setTimeout(() => {
           if (this.disposed || this.phoneKeyboardTarget !== prevTarget) return
-          const parentActive = this.container.ownerDocument.activeElement
-          if (parentActive && (parentActive === this.frame || parentActive.closest?.('[data-phone-keyboard]'))) {
+          const parentDoc = this.container.ownerDocument
+          const parentActive = parentDoc.activeElement
+          const keepOnParent = (parentActive && (parentActive === this.frame || parentActive.closest?.('[data-phone-keyboard], [data-phone-field-dictation]')))
+            || (isPhoneFieldDictating() && (!parentActive || parentActive === parentDoc.body || parentActive === parentDoc.documentElement))
+          if (keepOnParent) {
             const active = this.active()
             if (active && this.editableMirrorControl(active)) return
           }
@@ -2609,6 +2758,8 @@ export class BrowserMirror2Renderer {
         this.localScrollAt = performance.now(); this.scrollCooldownSuppressed = false
         if (rootDoc && (this.wheel.rootTarget(rootDoc) || Boolean(rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry)))) this.localRootScrollAt = this.localScrollAt
         if (taken !== 'page' && !wheel.ctrlKey) {
+          // Row 2564: a wheel before any pointer move is the first word of where the pointer rests.
+          if (!wheel.buttons && !this.pointerReported && this.pendingMove === null) this.queueHoverMove(doc, wheel.clientX, wheel.clientY, null)
           const moved = candidates.find(c => c.el.scrollLeft !== c.left || c.el.scrollTop !== c.top)?.el
           const rootMoved = (doc === this.doc && this.wheel.rootTarget(doc) !== null) || view.scrollX !== x || view.scrollY !== y
           const dx = wheel.shiftKey && !wheel.deltaX ? wheel.deltaY : wheel.deltaX
@@ -2856,46 +3007,131 @@ export class BrowserMirror2Renderer {
   private scrollTargets = new Set<Node>()
   private scrollFrame = 0
   private scrollFlushQueued = false
+  private pointerReported = false
+  // `hit` null: what lies under the point is looked up when the move leaves.
+  private queueHoverMove(doc: Document, x: number, y: number, hit: { id: string; el: Element } | null): void {
+    const r = hit?.el.getBoundingClientRect()
+    this.pendingMove = { doc, x, y, move: hit && r ? { kind: 'move', node_id: hit.id, x: x - r.left, y: y - r.top } : null }
+    if (this.moveTimer === undefined) this.moveTimer = setTimeout(this.sendHoverMove, 12)
+  }
+  // Row 2564: a move names a place inside an element, so it is true only for the scroll position it was measured at. While the
+  // viewer scrolls it waits; once the scroll is at rest and sent, the pointer's place is looked up anew and reported once.
+  private isCurrentDocument(doc: Document): boolean {
+    let cur: Document | null = doc
+    for (let depth = 0; cur && depth < 32; depth++) {
+      if (cur === this.doc) return true
+      let frameEl: Element | null = null
+      try { frameEl = cur.defaultView?.frameElement ?? null } catch { return false }
+      if (!frameEl || !frameEl.isConnected) return false
+      cur = frameEl.ownerDocument
+    }
+    return false
+  }
+  private sendHoverMove = (): void => {
+    this.moveTimer = undefined
+    const pending = this.pendingMove
+    if (!pending || this.disposed || this.pointerDown || !this.isCurrentDocument(pending.doc)) { this.pendingMove = null; return }
+    const rest = this.localScrollAt + HOVER_SCROLL_REST_MS - performance.now()
+    // The scroll that brought this element under the pointer goes first: the kernel drops a move to one out of view.
+    if (rest <= 0 && this.scrollTargets.size) this.flushScrollTargets()
+    // A scroll_to still queued takes in later positions, ahead of a move queued behind it.
+    if (rest > 0 || this.queue.some(entry => entry.action.kind === 'scroll_to')) {
+      pending.move = null
+      this.moveTimer = setTimeout(this.sendHoverMove, Math.max(12, rest))
+      return
+    }
+    this.pendingMove = null
+    const move = pending.move ?? this.moveAtPoint(pending.doc, pending.x, pending.y)
+    if (!move) return
+    this.pointerReported = true
+    this.enqueue(move)
+  }
+  private moveAtPoint(doc: Document, x: number, y: number): Extract<Mirror2Action, { kind: 'move' }> | null {
+    if (!this.isCurrentDocument(doc)) return null
+    let hitEl: Element | null = doc.elementFromPoint?.(x, y) ?? null
+    for (let depth = 0; hitEl?.shadowRoot?.elementFromPoint && depth < 32; depth++) {
+      const inner = hitEl.shadowRoot.elementFromPoint(x, y)
+      if (!inner || inner === hitEl) break
+      hitEl = inner
+    }
+    let found: { id: string; el: Element } | null = null
+    for (let el: Element | null = hitEl, depth = 0; el && depth < 512; el = this.composedParent(el), depth++) {
+      const id = this.ids.get(el)
+      if (id) {
+        const kind = this.records.get(id)?.kind
+        if (kind === 'mask') return null
+        if (!found && kind !== 'text') found = { id, el }
+      }
+    }
+    if (!found) return null
+    const r = found.el.getBoundingClientRect()
+    return { kind: 'move', node_id: found.id, x: x - r.left, y: y - r.top }
+  }
   private flushScrollTargets(): void {
     const targets = this.scrollTargets; this.scrollTargets = new Set()
     for (const target of targets) this.sendScrollPosition(target)
     if (!this.scrollSyncPending()) this.regionSlots?.scrollSynced?.()
   }
+  private wheelWritten(el: Element): void {
+    if (this.disposed || this.applying) return
+    const doc = el.ownerDocument
+    const target: Node = el === doc.scrollingElement || el === doc.documentElement || el === doc.body ? doc : el
+    const now: [number, number] = target === doc ? [doc.defaultView?.scrollX ?? 0, doc.defaultView?.scrollY ?? 0] : [el.scrollLeft, el.scrollTop]
+    this.recordLocalScroll(target, now, true)
+  }
   private scrolled = (event: Event): void => {
     const target = event.target as Node, kernel = this.applied.get(target)
-    const now = target.nodeType === 9 ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0] : [(target as Element).scrollLeft, (target as Element).scrollTop]
+    const now: [number, number] = target.nodeType === 9 ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0] : [(target as Element).scrollLeft, (target as Element).scrollTop]
     if (this.applying || kernel && Math.abs(kernel[0] - now[0]!) < 1 && Math.abs(kernel[1] - now[1]!) < 1) return
+    this.recordLocalScroll(target, now, false)
+  }
+  private recordLocalScroll(target: Node, now: readonly [number, number], fromWheel: boolean): void {
     this.applied.delete(target)
     // The viewer's own scroll is the last writer of this scroller.
     this.deferred.delete(target); if (target.nodeType === 9) this.deferred.delete((target as Document).documentElement)
     if (target === this.doc) { this.deferredRoot = null; this.clearAtRestAnchor() }
     const at = performance.now()
-    this.localScrollAt = at; this.kernelOwnsScroll = false; this.scrollCooldownSuppressed = false; this.scrollTargets.add(target)
+    this.localScrollAt = at; this.kernelOwnsScroll = false; this.scrollCooldownSuppressed = false
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
-    if (target === this.doc) { this.localRootScrollAt = at; this.keepPlaceWhileScrolling() }
-    // Flush the first scroll in a frame via microtask (avoiding an extra +16.7ms rAF delay after
-    // Mirror2Wheel's own rAF step), then pace follow-up scrolls within the same frame to the next rAF.
-    if (!this.scrollFrame && !this.scrollFlushQueued) {
-      this.scrollFlushQueued = true
-      const pace = () => {
-        this.scrollFrame = requestAnimationFrame(() => {
-          this.scrollFrame = 0
-          if (!this.disposed && this.scrollTargets.size) { this.flushScrollTargets(); pace() }
+    if (target === this.doc) {
+      this.localRootScrollAt = at
+      if (!fromWheel) this.keepPlaceWhileScrolling()
+    }
+    const sent = this.scrollSentByTarget.get(target)
+    const alreadySent = !fromWheel && !!sent && sent[0] === now[0] && sent[1] === now[1]
+    if (!alreadySent) {
+      this.scrollTargets.add(target)
+      // Flush the first scroll in a frame via microtask (avoiding an extra +16.7ms rAF delay after
+      // Mirror2Wheel's own rAF step), then pace follow-up scrolls within the same frame to the next rAF.
+      if (!this.scrollFrame && !this.scrollFlushQueued) {
+        this.scrollFlushQueued = true
+        const pace = () => {
+          this.scrollFrame = requestAnimationFrame(() => {
+            this.scrollFrame = 0
+            if (!this.disposed && this.scrollTargets.size) { this.flushScrollTargets(); pace() }
+          })
+        }
+        queueMicrotask(() => {
+          this.scrollFlushQueued = false
+          if (this.disposed || !this.scrollTargets.size) return
+          this.flushScrollTargets()
+          if (!this.scrollFrame) pace()
         })
       }
-      queueMicrotask(() => {
-        this.scrollFlushQueued = false
-        if (this.disposed || !this.scrollTargets.size) return
-        this.flushScrollTargets()
-        if (!this.scrollFrame) pace()
-      })
     }
     this.regionSlots?.suspendForScroll?.(target)
   }
   private sendScrollPosition(target: Node): void {
     const doc = target.nodeType === 9 ? target as Document : null, id = this.ids.get(target)
-    if (doc) this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x: doc.defaultView?.scrollX ?? 0, y: doc.defaultView?.scrollY ?? 0 })
-    else if (id) this.enqueue({ kind: 'scroll_to', node_id: id, x: (target as Element).scrollLeft, y: (target as Element).scrollTop })
+    if (doc) {
+      const x = doc.defaultView?.scrollX ?? 0, y = doc.defaultView?.scrollY ?? 0
+      this.scrollSentByTarget.set(target, [x, y])
+      this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x, y })
+    } else if (id) {
+      const x = (target as Element).scrollLeft, y = (target as Element).scrollTop
+      this.scrollSentByTarget.set(target, [x, y])
+      this.enqueue({ kind: 'scroll_to', node_id: id, x, y })
+    }
   }
 
   // A wheel step the kernel's page takes (an opaque region) must add to the scroll the steps before it began: the viewer's
@@ -3063,6 +3299,8 @@ export class BrowserMirror2Renderer {
   private shadows = new WeakMap<Document, CSSStyleSheet>()
   private shadowKeys = new WeakMap<Document, string>()
   private shadowScrollbars = new WeakMap<Document, CSSStyleSheet>()
+  private fullscreenShownPopovers = new WeakSet<Element>()
+  private fullscreenAddedPopoverAttr = new WeakSet<Element>()
   private shadowScrollbarSheet(doc: Document | null | undefined): CSSStyleSheet | undefined {
     if (!doc) return undefined
     let sheet = this.shadowScrollbars.get(doc)
@@ -3154,7 +3392,8 @@ export class BrowserMirror2Renderer {
     if (record.kind === 'mask' || record.kind === 'tile') {
       const style = (element as HTMLElement).style
       const [width, height] = record.size ?? [0, 0]
-      style.setProperty('box-sizing', 'border-box', 'important'); style.setProperty('width', `${width}px`, 'important'); style.setProperty('height', `${height}px`, 'important')
+      const fsBox = Boolean(record.state?.fullscreen) && element !== element.ownerDocument?.documentElement
+      style.setProperty('box-sizing', 'border-box', 'important'); style.setProperty('width', fsBox ? '100%' : `${width}px`, 'important'); style.setProperty('height', fsBox ? '100%' : `${height}px`, 'important')
       style.setProperty('overflow', 'hidden', 'important'); style.setProperty('color', 'transparent', 'important')
       // The black placeholder stands for protected masks and non-canvas HTML tiles without a still or poster;
       // unpainted HTML <canvas> tiles keep the author's own background (transparent by default) like Chrome.
@@ -3168,7 +3407,20 @@ export class BrowserMirror2Renderer {
   }
   private uaState(element: Element): void {
     const record = this.records.get(this.ids.get(element) ?? ''), state: Mirror2State = record?.state ?? {}
-    if (!record || !element.isConnected) return
+    if (!record) return
+    if (!element.isConnected) {
+      if (element.hasAttribute('chariox-fullscreen') && !state.fullscreen) {
+        element.removeAttribute('chariox-fullscreen')
+        this.fullscreenShownPopovers.delete(element)
+        if (this.fullscreenAddedPopoverAttr.has(element)) {
+          this.fullscreenAddedPopoverAttr.delete(element)
+          if (record.attrs?.popover === undefined) element.removeAttribute('popover')
+        }
+        if (element.ownerDocument) syncFullscreenPatches(element.ownerDocument)
+        if (this.doc && element.ownerDocument !== this.doc) syncFullscreenPatches(this.doc)
+      }
+      return
+    }
     const html = element as HTMLElement
     // `:defined` is rewritten to :not([chariox-undefined]) by the kernel's sanitizer: no viewer registry
     // definition outlives its source document (a reset or replaced frame document reuses the viewer's).
@@ -3180,7 +3432,7 @@ export class BrowserMirror2Renderer {
         if (state.popover_open && !open) {
           if (element.localName === 'dialog' && (element as HTMLDialogElement).open) (element as HTMLDialogElement).close()
           html.showPopover(); raised = true
-        } else if (!state.popover_open && open) html.hidePopover()
+        } else if (!state.popover_open && !state.fullscreen && open) html.hidePopover()
       } catch { /* a popover state the viewer cannot take stays at its default */ }
     }
     if (element.localName === 'dialog') {
@@ -3197,8 +3449,59 @@ export class BrowserMirror2Renderer {
         }
       } catch { /* a modal state the viewer cannot take stays at its default */ }
     }
-    // Row 497: the page's own top-layer element just opened above the region patches; they show its composited pixels.
-    if (raised && element.ownerDocument) raisePatches(element.ownerDocument)
+    // Row 2423: mirror :fullscreen via [chariox-fullscreen] and promote non-:root elements into the
+    // real top layer so they escape ancestor clips/transforms and render ::backdrop identically.
+    const wasFullscreen = element.hasAttribute('chariox-fullscreen')
+    const isFullscreen = Boolean(state.fullscreen)
+    element.toggleAttribute('chariox-fullscreen', isFullscreen)
+    if (wasFullscreen !== isFullscreen && (record.kind === 'mask' || record.kind === 'tile')) {
+      this.opaqueLayout(record, element)
+    }
+    if (element !== element.ownerDocument?.documentElement) {
+      try {
+        if (isFullscreen) {
+          const inTopLayer = (element.localName === 'dialog' && (element as HTMLDialogElement).matches(':modal'))
+            || (element.hasAttribute('popover') && html.matches(':popover-open'))
+          if (!inTopLayer && typeof html.showPopover === 'function') {
+            let addedPopoverAttr = false
+            if (record.attrs?.popover === undefined && !element.hasAttribute('popover')) {
+              element.setAttribute('popover', 'manual')
+              this.fullscreenAddedPopoverAttr.add(element)
+              addedPopoverAttr = true
+            }
+            try {
+              html.showPopover()
+              this.fullscreenShownPopovers.add(element)
+              raised = true
+            } catch {
+              if (addedPopoverAttr) {
+                this.fullscreenAddedPopoverAttr.delete(element)
+                if (record.attrs?.popover === undefined) element.removeAttribute('popover')
+              }
+            }
+          }
+        } else {
+          if (this.fullscreenShownPopovers.has(element)) {
+            this.fullscreenShownPopovers.delete(element)
+            if (!state.popover_open && element.hasAttribute('popover') && html.matches(':popover-open')) html.hidePopover()
+          }
+          if (this.fullscreenAddedPopoverAttr.has(element)) {
+            this.fullscreenAddedPopoverAttr.delete(element)
+            if (record.attrs?.popover === undefined) element.removeAttribute('popover')
+          }
+        }
+      } catch { /* a fullscreen top-layer promotion the viewer cannot take keeps CSS [chariox-fullscreen] fixed layout */ }
+    }
+    // Row 497 / 2423: when fullscreen exits, immediately re-place hidden patches at their restored coordinates;
+    // when a top-layer or fullscreen element opens, raise patches inside it and hide/drop patches outside fullscreen.
+    if (wasFullscreen && !isFullscreen && element.ownerDocument) {
+      syncFullscreenPatches(element.ownerDocument)
+      if (this.doc && element.ownerDocument !== this.doc) syncFullscreenPatches(this.doc)
+    }
+    if ((raised || (!wasFullscreen && isFullscreen)) && element.ownerDocument) {
+      raisePatches(element.ownerDocument)
+      if (this.doc && element.ownerDocument !== this.doc) raisePatches(this.doc)
+    }
     try {
       if (element.localName === 'input') (element as HTMLInputElement).indeterminate = Boolean(state.indeterminate)
     } catch { /* a checkbox state the viewer cannot take stays at its default */ }
@@ -3730,6 +4033,10 @@ export class BrowserMirror2Renderer {
     if (packet.reset && (this.documentId && packet.document_id !== this.documentId || mode !== this.navigation.mode)) {
       this.wheel.cancel(); this.scrollTargets.clear()
       if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+      if (packet.document_id !== this.documentId) {
+        this.cancelPendingMove()
+        if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
+      }
       this.navigationAt = performance.now()
       await this.navigation.prepare(mode, historySave)
       if (this.disposed) throw Error('mirror closed during navigation')
@@ -3759,7 +4066,12 @@ export class BrowserMirror2Renderer {
     const rootScroll = packet.reset && packet.document_id === this.documentId && this.rootScrolling()
       ? this.wheel.rootTarget(this.doc) ?? [this.frame.contentWindow!.scrollX, this.frame.contentWindow!.scrollY] : null
     if (packet.reset && packet.document_id !== this.documentId) {
-      // Viewer scroll intent belongs to the document it came from, including its reply settle window.
+      // Viewer scroll and hover intent belong to the document they came from, including their reply settle window.
+      this.wheel.cancel(); this.scrollTargets.clear()
+      if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+      this.cancelPendingMove()
+      if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
+      this.pointerReported = false
       this.wheelRest = new WheelScrollAccumulator(); this.wheelRestTarget = null
       this.clearScrollOwnership()
       this.lastKernelRootScroll = null
@@ -3788,7 +4100,7 @@ export class BrowserMirror2Renderer {
       // A new document retires every video. Ordinary mutations keep them: the kernel re-measures each lease and
       // retires it when its region's identity or geometry changed, and a dropped tile closes its own slot.
       if (packet.reset) this.regionSlots?.retire()
-      if (packet.reset) { this.resetSerial++; this.materializeRequested = false; this.pendingSelectAll = null; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
+      if (packet.reset) { this.resetSerial++; this.materializeRequested = false; this.pendingSelectAll = null; this.pointerReported = false; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
       const hasDomLayoutOps = !packet.reset && (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text')
       const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
@@ -3840,7 +4152,7 @@ export class BrowserMirror2Renderer {
       // Release kept boxes and attach fonts before settling gutters and scroll positions so scroll clamping sees the final layout
       // height and initial resets avoid laying out twice.
       if (packet.snapshot_complete === true) this.releaseKept()
-      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel() }
+      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel(); this.scrollSentByTarget = new WeakMap() }
       for (const [element, x, y] of scrolls) {
         const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
         const target: Node = doc ?? element
@@ -3867,6 +4179,7 @@ export class BrowserMirror2Renderer {
           if (!actualDy) return false
           this.wheel.shift(this.doc!, 0, actualDy)
           this.applied.set(this.doc!, [view.scrollX, view.scrollY])
+          this.scrollSentByTarget.delete(this.doc!)
           if (syncKernel && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)) {
             anchoredRoot = [view.scrollX, view.scrollY]
           }
@@ -3878,14 +4191,14 @@ export class BrowserMirror2Renderer {
           const holdBase = this.atRestAnchor?.base
           const holdActive = !!holdBase && !kernelRootChanged && holdBase[0] === packet.scroll[0] && holdBase[1] === packet.scroll[1]
           if (freshAtOrigin) {
-            this.applied.set(this.doc, [0, 0])
+            this.applied.set(this.doc, [0, 0]); this.scrollSentByTarget.delete(this.doc)
           } else if (!force && !rootScroll && !kernelRootChanged && applyScrollAnchor(false)) {
             this.holdAtRestAnchor([packet.scroll[0]!, packet.scroll[1]!])
           } else if (holdActive) {
             // Keep the bounded speculative at-rest anchor across interleaved non-shifting packets
             // until Blink's deferred scroll reconciliation arrives or the timer reconciles back.
           } else if (force || rootScroll || held || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
-            scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
+            scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY]); this.scrollSentByTarget.delete(this.doc)
           }
         } else {
           this.clearAtRestAnchor()
@@ -3923,7 +4236,7 @@ export class BrowserMirror2Renderer {
       const selectionKey = packet.selection ? JSON.stringify({kind:'selection',anchor_id:packet.selection.anchor_id,anchor_offset:packet.selection.anchor_offset,focus_id:packet.selection.focus_id,focus_offset:packet.selection.focus_offset}) : ''
       if (this.selectionHold && (selectionKey === this.selectionHold.key || packet.sequence > this.selectionHold.until)) this.selectionHold = null
       const hold = this.focusHold
-      if (hold && (packet.focused !== hold.previous || packet.sequence > hold.until)) this.clearFocusHold()
+      if (hold && (packet.reset || packet.focused !== hold.previous || packet.sequence > hold.until)) this.clearFocusHold()
       if (this.pendingInputs || this.pointerFocus || this.focusHold || this.pointerDown) {
         this.focusWithheld = packet.focused
         this.selectionWithheld = !this.selectionHold && !rangeRestored ? { selection: packet.selection ?? null, key: selectionKey } : undefined
@@ -4042,10 +4355,17 @@ export class BrowserMirror2Renderer {
         // The renderer's own head nodes (the page policy and the scrollbar style) are not the page's:
         // a head update keeps them pinned at the front so @layer chariox-native-scrollbar stays first.
         // Forgotten before removal: a detached iframe no longer exposes its document.
+        let detachedFullscreen = false
         for (const child of Array.from(container.childNodes)) {
           if (keep.has(child) || isRegionOverlay(child) || isTileInk(child)) continue
           if (!this.ids.has(child) && child.nodeType === 1 && (child as Element).matches?.('meta[http-equiv], style[data-chariox-native-scrollbar]')) { headPrefix.push(child); continue }
+          if (child.nodeType === 1 && ((child as Element).hasAttribute?.('chariox-fullscreen') || Boolean((child as Element).querySelector?.('[chariox-fullscreen]')))) detachedFullscreen = true
           this.forgetTree(child); container.removeChild(child)
+        }
+        if (detachedFullscreen) {
+          const detachedDoc = node.nodeType === 9 ? node as Document : node.ownerDocument
+          if (detachedDoc) syncFullscreenPatches(detachedDoc)
+          if (this.doc && detachedDoc !== this.doc) syncFullscreenPatches(this.doc)
         }
         const ordered = headPrefix.length ? [...headPrefix, ...desired] : desired
         for (let i = 0; i < ordered.length; i++) if (container.childNodes[i] !== ordered[i]) {
@@ -4078,6 +4398,10 @@ export class BrowserMirror2Renderer {
           else if (keepSuppressedInputmode) { element.setAttribute('data-chariox-orig-inputmode', op.value); element.setAttribute('inputmode', 'none') }
           else element.setAttribute(op.name, attrValue(element, op.name, op.value))
         }
+        if (op.name === 'popover') {
+          if (op.value !== null) this.fullscreenAddedPopoverAttr.delete(element)
+          else if (record.state?.fullscreen) this.states.push(element)
+        }
         if (op.name === 'style' && op.value === null) { this.opaqueLayout(record, element); keepRegionSurfaceLayout(element as HTMLElement) }
         if (op.name === 'style' && element === element.ownerDocument.documentElement) this.scrollAnchoring(element.ownerDocument)
         if (op.name === 'href' && record.res !== undefined && element.localName === 'use') this.image(op.id, element, record.res) // its sprite file + the new fragment
@@ -4085,6 +4409,11 @@ export class BrowserMirror2Renderer {
         if (op.name === 'chariox-density' && record.res !== undefined && element.localName === 'img') this.image(op.id, element, record.res)
         if (op.name === 'chariox-intrinsic' && record.res !== undefined && element.localName === 'img' && !this.resources.has(record.res)) this.image(op.id, element, record.res)
         if (op.name !== 'style' && record.kind === 'tile' && this.tileUrls.has(op.id)) this.paintTile(op.id, element as HTMLElement)
+        if ((op.name === 'chariox-password' || op.name === 'type' || op.name === 'autocomplete' || op.name === 'inputmode')
+          && this.phoneKeyboardTarget?.element === element
+          && this.active() === element) {
+          this.syncMirrorPhoneKeyboardContext(element as HTMLElement)
+        }
         break
       }
       case 'text': node.textContent = op.text; this.records.get(op.id)!.text = op.text; break
@@ -4092,7 +4421,7 @@ export class BrowserMirror2Renderer {
       case 'adopted': this.setStyled(op.id, { kind: 'adopted', raw: op.sheets as string[], node: node as Document | ShadowRoot, keys: [] }); break
       case 'form': { const record = this.records.get(op.id)!, form = record.form = { value: '', checked: false, selected_index: -1, selection_start: null, selection_end: null, ...record.form, ...op.form }; this.form(node as Element, form); break }
       case 'scroll': scrolls.push([node as Element, op.scroll[0], op.scroll[1]]); break
-      case 'size': { const style = (node as HTMLElement).style; style.setProperty('width', `${op.size[0]}px`, 'important'); style.setProperty('height', `${op.size[1]}px`, 'important'); const record = this.records.get(op.id)!; record.size = op.size; if (record.kind === 'tile') this.paintTile(op.id, node as HTMLElement); break }
+      case 'size': { const style = (node as HTMLElement).style; const record = this.records.get(op.id)!; record.size = op.size; const fsBox = Boolean(record.state?.fullscreen) && node !== node.ownerDocument?.documentElement; style.setProperty('width', fsBox ? '100%' : `${op.size[0]}px`, 'important'); style.setProperty('height', fsBox ? '100%' : `${op.size[1]}px`, 'important'); if (record.kind === 'tile') this.paintTile(op.id, node as HTMLElement); break }
       case 'res': this.image(op.id, node as Element, op.res); break
       case 'fragment': { const record = this.records.get(op.id)!; if (op.fragment === null) delete record.fragment; else record.fragment = op.fragment; break }
       case 'state': { const record = this.records.get(op.id)!; record.state = { ...record.state, ...op.state }; this.states.push(node as Element); break }
@@ -4230,7 +4559,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.pointerReported = false; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)
@@ -4306,6 +4635,10 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   let typical = 0
   // Row 486: a hidden (warm) view keeps one long poll instead of a window: the kernel admits 64 pending controller replies
   // for every viewer together, and a dozen warm Tabs with eight credits each crossed it during fast switching.
+  const supportsLeft = transport.protocolVersion >= 1117
+  const pageView = container.ownerDocument?.defaultView
+  const onPhoneScreen = () => Boolean(pageView && kioskWindow(pageView, pageView.location?.href ?? ''))
+  onPhoneScreen()
   const cap = (): number => Math.max(1, Math.min(credits, liveCredits?.() ?? credits))
   const window = (): number => Math.min(cap(), Math.max(Math.min(CREDIT_FLOOR, cap()), Math.floor(CREDIT_BYTES / Math.max(typical, 1))))
   let answeredSheets = '', answeredFonts = '' // the retained-sheet and retained-font lists the kernel last answered a credit for
@@ -4474,7 +4807,13 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     if (afterSequence > sentAck) sentAck = afterSequence
     // A resend can return an older packet from history: it includes no scroll for certain.
     const includes = resend ? 0 : renderer.rootScrollIncluded
-    request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}), ...(flush ? { flush: true } : {}), ...(materialize ? { materialize: true } : {}) })
+    // A visible idle page also has just one poll. Mark the hidden poll explicitly
+    // so the host can wake a visible page without waiting for overlapping requests.
+    // On the phone's own screen (kiosk=1), visible polls send left:false so the host remembers
+    // this tab was viewed on the phone even if the stream later closes without rest({ left: true }).
+    const warm = !flush && supportsLeft && liveCredits?.() === 1
+    const phoneVisible = !flush && !warm && supportsLeft && onPhoneScreen()
+    request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}), ...(flush ? { flush: true } : {}), ...(warm ? { left: true } : phoneVisible ? { left: false } : {}), ...(materialize ? { materialize: true } : {}) })
       .then(async (packet: Mirror2WirePacket) => {
         if (closed) return
         answered = true
@@ -4504,7 +4843,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
       })
       .finally(() => { outstanding.splice(outstanding.indexOf(entry), 1); if (outstanding[0] && !outstanding[0].oldestAt) outstanding[0].oldestAt = performance.now(); if (resend) resendOutstanding = false; inflight--; if (!closed) { if (failures) setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1))); else queueMicrotask(fill) } })
   }
-  // Row 1905: the kernel takes a flush for a hide unless several questions follow it, so a page that is seen asks on.
+  // Row 1905: a flush marks the page hidden, so a visible page immediately asks again.
   const askOn = (): void => { if (applied > 0 && liveCredits?.() !== 1) { activeAt = performance.now(); fill() } }
   // Pipelined credits start once a snapshot is applied; a reset or a resend is a single credit and never waits
   // behind credits in flight (the kernel ends their wait).
@@ -4544,17 +4883,27 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   }
   // A page that hangs answers no flush either: hiding and showing it again and again must not leave one behind each time.
   // A hide that finds one still open is told once that is answered, if the page is still hidden then.
-  let ending = false, hideUntold = false
-  const endWaits = (mirror: { synchronize(): Promise<Mirror2Packet>; rest(): void }): void => { if (ending) return; ending = true; void mirror.synchronize().catch(() => {}).finally(() => { ending = false; if (hideUntold && liveCredits?.() === 1) mirror.rest() }) }
+  let ending = false, hideUntold: { left: boolean } | null = null
+  const endWaits = (mirror: { synchronize(options?: { left?: boolean }): Promise<Mirror2Packet>; rest(options?: { left?: boolean }): void }, left = false): void => {
+    if (ending) return
+    ending = true
+    void mirror.synchronize(left ? { left: true } : undefined).catch(() => {}).finally(() => {
+      ending = false
+      const pending = hideUntold
+      hideUntold = null
+      if (pending && liveCredits?.() === 1) mirror.rest(pending)
+    })
+  }
   const firstWait=setTimeout(()=>{if(!closed&&!applied)handlers.diagnostic?.("mirror_first_packet_wait","no_applied_packet",0)},8000)
   return {
     renderer,
     // A fresh drain is queued after all earlier credits. Call only after native
     // input receipts; unlike resend it never reuses an old observer packet.
-    async synchronize(): Promise<Mirror2Packet> {
+    async synchronize(options?: { left?: boolean }): Promise<Mirror2Packet> {
       if (closed) throw Error('mirror closed')
       const includes = renderer.rootScrollIncluded
-      const asked = request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true})
+      const leftArg = supportsLeft ? (options?.left ? { left: true } : onPhoneScreen() ? { left: false } : {}) : {}
+      const asked = request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true,...leftArg})
       askOn()
       const wire = await asked as Mirror2WirePacket
       if (!wire || wire.wire !== 2 || !Number.isSafeInteger(wire.sequence) || wire.sequence <= 0) throw Error('foreign mirror packet')
@@ -4573,12 +4922,20 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     wake() {
       if (closed) return
       activeAt = performance.now()
+      hideUntold = null
       if (outstanding.some(entry => entry.wait > waitMs)) endWaits(this)
       fill()
     },
-    /** Row 1905: the page is hidden. One flush ends the questions of its window and tells the kernel that nobody sees this copy.
+    /** Row 1905 / 2285: the page is hidden. One flush ends the questions of its window; `left: true` tells the kernel
+     * the person left the page (Home or lit lock), while omitting it keeps activeTarget watched on a dark screen (Row 1826).
      * Before the first packet it would ask for the whole page a second time; the kernel counts such a copy as never seen anyway. */
-    rest() { if (closed || !applied) return; hideUntold = ending; endWaits(this) },
+    rest(options?: { left?: boolean }) {
+      if (closed || !applied) return
+      const left = options?.left === true
+      if (ending) { hideUntold = { left }; return }
+      hideUntold = null
+      endWaits(this, left)
+    },
     async close(options?:{preserveFrame?:boolean}) { clearTimeout(refillTimer); refillTimer = undefined; releasePriority(); releaseRetention(); clearTimeout(firstWait); if (!closed) { closed = true; inflater?.close() } renderer.close(options); await closeRemote() },
     takeover: () => request({ op: 'display_takeover', tab_id: binding.tab_id, generation: binding.generation }),
     release: () => request({ op: 'display_release', tab_id: binding.tab_id, generation: binding.generation }),

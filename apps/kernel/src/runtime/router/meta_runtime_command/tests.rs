@@ -345,6 +345,19 @@ fn account_copy_commands_keep_pinned_identity_and_operation() {
         parse("provider accounts copy-offers").unwrap(),
         LocalDaemonRequest::ListProviderAccountCopyOffers(_)
     ));
+    assert!(matches!(
+        parse("provider accounts list").unwrap(),
+        LocalDaemonRequest::ListProviderAccountProfiles(req) if req.provider.is_none()
+    ));
+    assert!(matches!(
+        parse("provider accounts list antigravity").unwrap(),
+        LocalDaemonRequest::ListProviderAccountProfiles(req) if req.provider.as_deref() == Some("antigravity")
+    ));
+    assert!(matches!(
+        parse("provider accounts remove antigravity empty-entry").unwrap(),
+        LocalDaemonRequest::RemoveProviderAccountProfile(req)
+            if req.provider == "antigravity" && req.account_profile == "empty-entry"
+    ));
 }
 
 #[test]
@@ -353,6 +366,9 @@ fn account_copy_commands_are_discovered_and_admitted() {
         execution_policy, tokenize_command, MetaCommandExecutionPolicy,
     };
     for command in [
+        "provider accounts list",
+        "provider accounts list antigravity",
+        "provider accounts remove antigravity empty-entry",
         "provider accounts copy-offers",
         "provider accounts copy-targets",
         "provider accounts copy-from opencode work source key operation",

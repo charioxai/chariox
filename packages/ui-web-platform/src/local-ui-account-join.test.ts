@@ -161,3 +161,35 @@ test("an App that several accounts use waits for the person's choice; one of an 
   await settle()
   assert.deepEqual(sent[1], { action: "join", accounts: ["a"], apps: { mail: "a" } })
 })
+
+test("when the page is not let back in after the restart, the join ends cleanly instead of spinning", async () => {
+  let linkCalls = 0
+  const waits: (() => void)[] = []
+  const answers: unknown[] = [
+    view(line("now", "approved"), [line("a", "approved")]),
+    view(line("now"), [line("a")], { state: "ordered", accounts: ["a"] }),
+  ]
+  const joining = localUiAccountJoin({
+    bringAlong: false,
+    wait: () => new Promise(resolve => { waits.push(resolve) }),
+    linkUp: async () => {
+      linkCalls += 1
+      if (linkCalls > 1) throw new Error("Chariox was restarted and this page was not let back in. Open Chariox again from its icon to check your accounts.")
+    },
+    async request() { return answers.shift() },
+  })
+  await joining.look()
+  joining.open()
+  const joined = joining.join()
+  await settle()
+  assert.equal(joining.state.get().joining, true)
+  waits.shift()!()
+  await joined
+  assert.deepEqual(
+    [joining.state.get().joining, joining.state.get().result, joining.state.get().problem],
+    [false, undefined, undefined],
+  )
+  assert.match(joining.state.get().disconnected ?? "", /Open Chariox again from its icon/)
+  joining.close()
+  assert.equal(joining.state.get().open, false, "Close works after the join ends disconnected")
+})

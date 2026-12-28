@@ -7,6 +7,7 @@ import { refusedByKernel, type ClientStorage, type KernelId, type KernelLink } f
 
 import {
   acknowledgeAppViewPrepareReady,
+  AppViewAppUpdateRequiredError,
   AppViewMachineUpdateRequiredError,
   AppViewOperationReceiptError,
   decodeAppViewOperationReceipt,
@@ -73,11 +74,15 @@ export interface AppViewSession {
 
 export type AppViewFailure =
   | { readonly kind: "needs-update"; readonly protocol: number | null }
+  | { readonly kind: "app-needs-update" }
   | { readonly kind: "failed" }
 
 function classifyOpenFailure(error: unknown): AppViewFailure {
   if (error instanceof AppViewMachineUpdateRequiredError) {
     return { kind: "needs-update", protocol: error.protocol }
+  }
+  if (error instanceof AppViewAppUpdateRequiredError) {
+    return { kind: "app-needs-update" }
   }
   return { kind: "failed" }
 }

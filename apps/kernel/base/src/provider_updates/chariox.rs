@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1042: Chariox's own signed latest-release feed and Setup-installed self-update.
 //!
 //! Setup-installed kernels (`~/.local/share/chariox/machines/<installId>/`) carry their pinned
@@ -39,13 +42,17 @@ const USER_AGENT: &str = "chariox-kernel/chariox-updates";
 const FEED_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PREPARE_OPENCODE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_FEED_BYTES: u64 = 256 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 1024;
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_INSTALL_MARKER_BYTES: u64 = 64 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_ARCHIVE_FILES: usize = 4096;
+// Row 2306: scripts/release-limits.mjs reads these four and refuses to build a release that passes
+// half of one. An installed kernel keeps the values it was built with, so raising them here does
+// not let it install a bigger release.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_UNPACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_FILES: usize = 50_000;
 const MIN_SETUP_PROTOCOL: u64 = 479;
 
 /// A verified Setup-installed Chariox kernel on disk.
@@ -303,6 +310,7 @@ pub fn stage_and_activate(
         0o644,
     )?;
     probe_staged_kernel(&staged_bundle.join("bin/chariox-kernel"))?;
+    prepare_managed_opencode_if_needed(&staged_bundle.join("bin/chariox-setup"));
 
     let releases_dir = setup.root.join("releases");
     let destination = releases_dir.join(&manifest_sha);
@@ -384,7 +392,7 @@ fn fetch_verified_feed(feed_url: &str, public_key_hex: &str) -> Result<LatestRel
             feed.schema
         ));
     }
-    if !is_dotted_numeric(&feed.version) {
+    if !is_release_version(&feed.version) {
         return Err(format!(
             "invalid Chariox release version `{}`",
             feed.version
@@ -800,6 +808,64 @@ fn probe_staged_kernel(binary: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Row 2344: a Setup-installed kernel updating from a release that used OpenCode 1.x prepares
+/// Chariox's own pinned OpenCode 2 via the staged Setup binary before hot-reloading, without
+/// touching the person's OpenCode 1.x installation or Setup's install lock.
+fn prepare_managed_opencode_if_needed(setup_binary: &Path) {
+    if !setup_binary.is_file() {
+        return;
+    }
+    let needs_managed = match crate::provider::peek_opencode_executable_unlocked() {
+        None => true,
+        Some(path) => crate::provider::is_opencode_older_than_2(&path),
+    };
+    if !needs_managed {
+        return;
+    }
+    let mut cmd = crate::process_spawn::command(setup_binary);
+    cmd.arg("--prepare-opencode").env_clear();
+    for key in [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    match capture::capture(cmd, PREPARE_OPENCODE_TIMEOUT) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            crate::logging::warn_with_fields(
+                "daemon.provider_updates",
+                "staged Setup could not prepare OpenCode 2 during Chariox self-update",
+                serde_json::json!({
+                    "exit_code": out.status.code(),
+                }),
+            );
+        }
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "daemon.provider_updates",
+                "staged Setup failed to run --prepare-opencode during Chariox self-update",
+                serde_json::json!({
+                    "error": format!("{error:?}"),
+                }),
+            );
+        }
+    }
+}
+
 fn atomic_flip_current(root: &Path, target: &Path) -> Result<(), String> {
     let pending = root.join(".current-new");
     if let Ok(meta) = fs::symlink_metadata(&pending) {
@@ -872,7 +938,7 @@ fn read_manifest_version(path: &Path) -> Option<String> {
         version: Option<String>,
     }
     let parsed: MinimalManifest = serde_json::from_slice(&bytes).ok()?;
-    parsed.version.filter(|version| is_dotted_numeric(version))
+    parsed.version.filter(|version| is_release_version(version))
 }
 
 fn decode_verifying_key(hex: &str) -> Result<VerifyingKey, String> {
@@ -980,10 +1046,8 @@ fn is_valid_install_id(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-fn is_dotted_numeric(version: &str) -> bool {
-    let mut parts = version.split('.');
-    let count = version.split('.').count();
-    count >= 2 && parts.all(|part| part.parse::<u64>().is_ok())
+fn is_release_version(version: &str) -> bool {
+    super::rank(version).is_some_and(|(numbers, ..)| numbers.len() >= 2)
 }
 
 #[cfg(unix)]

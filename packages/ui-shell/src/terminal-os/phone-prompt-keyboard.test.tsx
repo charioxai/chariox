@@ -52,6 +52,59 @@ test("row 1070: the focused phone prompt is the field alone, then + and the mode
   assert.equal(bar.dataset.phoneExpanded, "false", "unfocused and empty, it is the one-line bar again")
 })
 
+test("row 2219: tapping typed text in collapsed phone prompt expands without triggering Select model, while an intentional model tap opens it", async t => {
+  const shell = await phoneRoom(t)
+  const win = shell.doc.defaultView!
+  const bar = shell.doc.querySelector<HTMLElement>(".prompt-bar")!
+  const composer = field(shell)
+
+  // Type a message, then blur so the phone prompt collapses with text still in the field.
+  await act(async () => { composer.focus() })
+  const setValue = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, "value")!.set!
+  await act(async () => {
+    setValue.call(composer, "Fix the header alignment")
+    composer.dispatchEvent(new win.Event("input", { bubbles: true }))
+  })
+  await act(async () => { composer.blur() })
+  assert.equal(bar.dataset.phoneExpanded, "false")
+  assert.equal(composer.value, "Fix the header alignment")
+
+  // Wait for the model trigger to have loaded its config so a real tap would open Select model.
+  const trigger = await appears(
+    () => bar.querySelector<HTMLButtonElement>("[data-phone-model-trigger]:not(:disabled)"),
+    "model trigger ready",
+  )
+
+  // Simulate touching the typed text while collapsed: pointerdown + focus expands the bar upward
+  // so [data-phone-model-trigger] slides under the finger right before the synthesized click fires.
+  await act(async () => {
+    composer.dispatchEvent(new win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 93, clientY: 810 }))
+    composer.focus()
+  })
+  assert.equal(bar.dataset.phoneExpanded, "true")
+  await act(async () => {
+    trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, clientX: 93, clientY: 810 }))
+  })
+  assert.equal(trigger.getAttribute("aria-expanded"), "false", "tap-through from touching typed text must not open Select model")
+  assert.equal(shell.doc.activeElement, composer, "composer keeps focus so the person can edit the message")
+
+  // A rapid follow-up tap at the exact same coordinates (e.g. double-tapping typed text to edit/select a word)
+  // right after the bar expands upward must also not open Select model.
+  await act(async () => {
+    trigger.dispatchEvent(new win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 96, clientY: 812 }))
+    trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, detail: 2, clientX: 96, clientY: 812 }))
+  })
+  assert.equal(trigger.getAttribute("aria-expanded"), "false", "same-spot rapid follow-up tap after expand must not open Select model")
+  assert.equal(shell.doc.activeElement, composer, "composer keeps focus after guarded rapid follow-up tap")
+
+  // A subsequent intentional tap on [data-phone-model-trigger] away from the collapsed-tap spot opens Select model.
+  await act(async () => {
+    trigger.dispatchEvent(new win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 145, clientY: 810 }))
+    trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, clientX: 145, clientY: 810 }))
+  })
+  assert.equal(trigger.getAttribute("aria-expanded"), "true", "intentional tap on Select model still opens the sheet")
+})
+
 const requireBrowser = process.env.REQUIRE_BROWSER_TESTS === "1" || process.env.CI === "true"
 const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"]
   .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)))

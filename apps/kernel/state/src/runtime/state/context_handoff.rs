@@ -10,7 +10,7 @@ pub mod builder;
 pub mod facts;
 pub mod protection;
 pub mod remote;
-use builder::{load_agent_conversation, AgentConversation};
+use builder::{load_agent_conversation, load_agent_conversation_after_sequence, AgentConversation};
 
 const HIDDEN_HANDOFF_SUFFIX: &str = "The active user request is supplied separately.";
 /// The packet's share of the target model's window, and the bytes it allows
@@ -476,6 +476,37 @@ impl super::KernelRuntimeOwnedState {
         })
     }
 
+    fn agent_conversation_after_sequence(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        after_sequence: u64,
+        dispatching_prompt_id: Option<&str>,
+    ) -> Option<AgentConversation> {
+        load_agent_conversation_after_sequence(
+            &self.operational_history_store,
+            session_id,
+            agent_id,
+            after_sequence,
+            dispatching_prompt_id,
+            &self.room_secret_observations,
+        )
+        .map(|conversation| (!conversation.is_empty()).then_some(conversation))
+        .unwrap_or_else(|error| {
+            crate::logging::warn_with_fields(
+                "daemon.provider_context_handoff",
+                "failed to build the missed-turn catch-up for a resumed provider session",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "after_sequence": after_sequence,
+                    "error": error.to_string(),
+                }),
+            );
+            None
+        })
+    }
+
     /// Whether the native session the agent resumes is the one that gave its latest answer. A
     /// session restored from an earlier account or provider has missed the turns since. An answer
     /// recorded without a session id counts as the resumed session's own, and so does one that
@@ -664,11 +695,46 @@ impl super::KernelRuntimeOwnedState {
                         || answered_without_session_id(latest, run_session)
                 })
         };
+        // When the target run is resuming a native session that already answered
+        // this agent earlier, send only the turns written after its last answer
+        // (such as Talk live voice lines) instead of replaying the full history
+        // or spawning a brief fold.
+        let already_holds = latest.as_ref().is_some_and(holds_conversation);
+        let resumed_after_sequence = if already_holds {
+            None
+        } else if let Some(run_session) = run_session {
+            self.operational_history_store
+                .load_latest_provider_session_output_sequence(session_id, agent_id, run_session)
+                .inspect_err(|error| {
+                    crate::logging::warn_with_fields(
+                        "daemon.provider_context_handoff",
+                        "failed to locate the resumed provider session's latest answer",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "agent_id": agent_id,
+                            "provider_session_id": run_session,
+                            "error": error.to_string(),
+                        }),
+                    );
+                })
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         // An agent no provider ever answered has its prompts and errors to
         // carry; only an empty conversation leaves nothing to transfer.
-        let conversation = match &latest {
-            Some(latest) if holds_conversation(latest) => None,
-            _ => self.agent_conversation(session_id, agent_id, Some(prompt_id)),
+        let conversation = if already_holds {
+            None
+        } else if let Some(after_sequence) = resumed_after_sequence {
+            self.agent_conversation_after_sequence(
+                session_id,
+                agent_id,
+                after_sequence,
+                Some(prompt_id),
+            )
+        } else {
+            self.agent_conversation(session_id, agent_id, Some(prompt_id))
         };
         let Some(mut conversation) = conversation else {
             self.pending_agent_context_handoffs
@@ -676,23 +742,42 @@ impl super::KernelRuntimeOwnedState {
             return Ok(None);
         };
         self.add_session_facts(session_id, agent_id, prompt_id, &mut conversation);
-        // The packet carries the last stored brief where it needs one; a harness
-        // that writes briefs brings it up to date in the background, never ahead
-        // of the turn.
-        conversation.brief = self.stored_handoff_brief(session_id, agent_id);
+        // The packet carries the last stored brief only for a fresh session
+        // that does not already hold earlier history; a resumed session only
+        // catches up on the turns it missed.
+        if resumed_after_sequence.is_none() {
+            conversation.brief = self.stored_handoff_brief(session_id, agent_id);
+        }
         let latest = latest.as_ref();
-        crate::logging::info_with_fields(
-            "daemon.provider_context_handoff",
-            "transferring the agent conversation to a new provider session",
-            serde_json::json!({
-                "session_id": session_id,
-                "agent_id": agent_id,
-                "source_provider_run_id": latest.and_then(|latest| latest.provider_run_id.as_deref()),
-                "source_provider_session_id": latest.and_then(answered_session),
-                "target_provider_run_id": target_run.id(),
-                "derive_ms": started.elapsed().as_millis() as u64,
-            }),
-        );
+        if let Some(after_sequence) = resumed_after_sequence {
+            crate::logging::info_with_fields(
+                "daemon.provider_context_handoff",
+                "catching up a resumed provider session with missed turns",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "source_provider_run_id": latest.and_then(|latest| latest.provider_run_id.as_deref()),
+                    "source_provider_session_id": latest.and_then(answered_session),
+                    "target_provider_run_id": target_run.id(),
+                    "target_provider_session_id": run_session,
+                    "after_sequence": after_sequence,
+                    "derive_ms": started.elapsed().as_millis() as u64,
+                }),
+            );
+        } else {
+            crate::logging::info_with_fields(
+                "daemon.provider_context_handoff",
+                "transferring the agent conversation to a new provider session",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "source_provider_run_id": latest.and_then(|latest| latest.provider_run_id.as_deref()),
+                    "source_provider_session_id": latest.and_then(answered_session),
+                    "target_provider_run_id": target_run.id(),
+                    "derive_ms": started.elapsed().as_millis() as u64,
+                }),
+            );
+        }
         Ok(Some(
             PendingAgentContextHandoff {
                 source_provider: latest
@@ -1656,6 +1741,296 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resumed_session_receives_only_missed_voice_turns_not_prior_history_or_brief_fold() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(
+            1,
+            "PRIOR-HISTORY-ALREADY-IN-SID-OLD: remember secret codename velvet-otter",
+        );
+        fixture.output(
+            2,
+            "run-before-restart",
+            "claude-p",
+            Some("sid-old"),
+            "Confirmed velvet-otter",
+        );
+        // Make the prior history already held by sid-old larger than
+        // MAX_PROMPT_HANDOFF_BYTES (256 KiB) so a full-history rebuild exceeds
+        // the packet budget and spawns a background brief fold.
+        let padding = "x".repeat(8_000);
+        let mut seq = 3u64;
+        for turn in 0..24 {
+            fixture.user(seq, &format!("prior question {turn}: {padding}"));
+            seq += 1;
+            fixture.output(
+                seq,
+                "run-before-restart",
+                "claude-p",
+                Some("sid-old"),
+                &format!("prior answer {turn}: {padding}"),
+            );
+            seq += 1;
+        }
+        fixture
+            .history
+            .save_agent_handoff_brief(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &crate::history::AgentHandoffBrief {
+                    brief: "## Goal\nSTORED-BRIEF-SHOULD-NOT-REPLAY\n".to_string(),
+                    covered_through_sequence: seq - 1,
+                },
+            )
+            .unwrap();
+
+        // After a kernel restart, Talk live voice writes one missed exchange
+        // into the assistant's history under a voice run id.
+        let voice_user_seq = seq;
+        fixture.user(
+            voice_user_seq,
+            "MISSED-VOICE-QUESTION: what is the weather in Madrid?",
+        );
+        fixture.output(
+            voice_user_seq + 1,
+            "voice:assistant-1:42",
+            "voice",
+            None,
+            "MISSED-VOICE-ANSWER: 18 degrees and sunny.",
+        );
+        let next_prompt_seq = voice_user_seq + 2;
+
+        // Resuming sid-old must deliver ONLY the missed voice turn, without
+        // replaying prior history or the stored brief, and without needing a
+        // brief fold.
+        let resumed = fixture.run("run-after-restart", "claude-p", Some("sid-old"));
+        assert_eq!(native_session_id(&resumed), Some("sid-old"));
+        let handoff = fixture
+            .runtime
+            .owned
+            .context_handoff_for_dispatch(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &resumed,
+                &format!("prompt-{next_prompt_seq}"),
+                false,
+            )
+            .unwrap()
+            .expect("resumed session must receive the missed voice turn");
+        assert!(
+            !handoff.needs_brief(),
+            "a short missed voice delta must not trigger a brief fold"
+        );
+        let rendered = handoff
+            .render(handoff.budget())
+            .expect("delta handoff must render");
+        assert!(rendered.contains("MISSED-VOICE-QUESTION"), "{rendered}");
+        assert!(rendered.contains("MISSED-VOICE-ANSWER"), "{rendered}");
+        assert!(
+            !rendered.contains("PRIOR-HISTORY-ALREADY-IN-SID-OLD"),
+            "resumed session already holds earlier turns: {rendered}"
+        );
+        assert!(
+            !rendered.contains("prior question 0:"),
+            "resumed session must not replay prior turns: {rendered}"
+        );
+        assert!(
+            !rendered.contains("STORED-BRIEF-SHOULD-NOT-REPLAY"),
+            "resumed session must not replay old brief: {rendered}"
+        );
+
+        // A genuinely fresh session that never answered this agent still
+        // receives the full history and stored brief.
+        let fresh = fixture.run("run-fresh", "claude-p", Some("sid-brand-new"));
+        let fresh_handoff = fixture
+            .runtime
+            .owned
+            .context_handoff_for_dispatch(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &fresh,
+                &format!("prompt-{next_prompt_seq}"),
+                false,
+            )
+            .unwrap()
+            .expect("fresh session must receive the full conversation");
+        assert!(
+            fresh_handoff.needs_brief(),
+            "fresh session with large prior history still needs a brief"
+        );
+        let fresh_rendered = fresh_handoff
+            .render(fresh_handoff.budget())
+            .expect("fresh handoff must render");
+        assert!(
+            fresh_rendered.contains("STORED-BRIEF-SHOULD-NOT-REPLAY"),
+            "{fresh_rendered}"
+        );
+        assert!(
+            fresh_rendered.contains("MISSED-VOICE-ANSWER"),
+            "{fresh_rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resumed_observed_session_delta_survives_policy_revalidation() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "PRIOR-OBSERVED-TURN-ALREADY-HELD");
+        let mut observed = crate::history::HistoryEvent::transcript(
+            2,
+            &crate::history::SessionHistoryEntry::provider_output(
+                &fixture.session_id,
+                "",
+                Some(&fixture.agent_id),
+                crate::terminal::TerminalOutputKind::ProviderOutput,
+                None,
+                "PRIOR-OBSERVED-ANSWER",
+            ),
+            crate::history::HistoryEventTurnContext::default(),
+        );
+        observed.provider = None;
+        observed.provider_run_id = None;
+        observed.provider_session_id = None;
+        observed
+            .metadata
+            .insert("external_provider".into(), serde_json::json!("claude"));
+        observed.metadata.insert(
+            "external_provider_session_id".into(),
+            serde_json::json!("sid-observed"),
+        );
+        fixture.history.append(&observed).unwrap();
+
+        fixture.user(3, "VOICE-DELTA-PROMPT with VOICE-SECRET-99");
+        fixture.output(
+            4,
+            "voice:assistant-1:9",
+            "voice",
+            None,
+            "VOICE-DELTA-ANSWER",
+        );
+
+        let resumed = fixture.run("provider-run-2", "claude-p", Some("sid-observed"));
+        assert_eq!(native_session_id(&resumed), Some("sid-observed"));
+        let handoff = fixture
+            .runtime
+            .owned
+            .context_handoff_for_dispatch(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &resumed,
+                "prompt-5",
+                false,
+            )
+            .unwrap()
+            .expect("resumed observed session must receive the missed voice turn");
+        assert_eq!(handoff.conversation.history_after_sequence(), Some(2));
+        // Advance the Room's secret-observation policy revision so
+        // revalidate_context_handoff executes its policy_changed rebuild path.
+        fixture
+            .runtime
+            .owned
+            .room_secret_observations
+            .register(&fixture.session_id, "VOICE-SECRET-99")
+            .unwrap();
+        let revalidated = fixture
+            .runtime
+            .owned
+            .revalidate_context_handoff(handoff, &fixture.session_id, &fixture.agent_id, "prompt-5")
+            .unwrap();
+        assert_eq!(revalidated.conversation.history_after_sequence(), Some(2));
+        let rendered = revalidated
+            .render(revalidated.budget())
+            .expect("revalidated delta handoff must render");
+        assert!(rendered.contains("VOICE-DELTA-PROMPT"), "{rendered}");
+        assert!(rendered.contains("VOICE-DELTA-ANSWER"), "{rendered}");
+        assert!(
+            !rendered.contains("VOICE-SECRET-99"),
+            "revalidation must scrub newly registered secret: {rendered}"
+        );
+        assert!(
+            !rendered.contains("PRIOR-OBSERVED-TURN-ALREADY-HELD"),
+            "revalidation must keep the after_sequence boundary: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn large_resumed_delta_brief_refresh_does_not_skip_earlier_history_watermark() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "EARLY-UNFOLDED-TURN-1");
+        fixture.output(
+            2,
+            "run-before",
+            "claude-p",
+            Some("sid-old"),
+            "EARLY-ANSWER-1",
+        );
+        // Append missed voice turns exceeding MAX_PROMPT_HANDOFF_BYTES (256 KiB)
+        // while staying under MAX_HANDOFF_SOURCE_BYTES (1024 KiB) so
+        // older_history_left_out is false yet needs_brief() is true.
+        let padding = "v".repeat(8_000);
+        let mut seq = 3u64;
+        for turn in 0..20 {
+            fixture.user(seq, &format!("voice delta q{turn}: {padding}"));
+            seq += 1;
+            fixture.output(
+                seq,
+                "voice:assistant-1:99",
+                "voice",
+                None,
+                &format!("voice delta a{turn}: {padding}"),
+            );
+            seq += 1;
+        }
+        let resumed = fixture.run("run-after", "claude-p", Some("sid-old"));
+        let handoff = fixture
+            .runtime
+            .owned
+            .context_handoff_for_dispatch(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &resumed,
+                &format!("prompt-{seq}"),
+                false,
+            )
+            .unwrap()
+            .expect("resumed session receives missed delta");
+        assert_eq!(handoff.conversation.history_after_sequence(), Some(2));
+        assert!(!handoff.conversation.older_history_left_out);
+        assert!(handoff.needs_brief());
+        // Call brief_refresh's actual reuse guard: a delta handoff with an
+        // after_sequence lower bound must NOT reuse delta-only source_events
+        // for durable brief folding, so earlier unfolded turns stay included.
+        let source_revision = fixture
+            .runtime
+            .owned
+            .room_secret_observations
+            .revision(&fixture.session_id)
+            .unwrap();
+        let reused = brief_refresh::reusable_source_events_for_brief(&handoff, source_revision);
+        assert!(
+            reused.is_none(),
+            "delta source_events must not be passed as full history to brief folding"
+        );
+        let (_stored, unfolded) = fixture
+            .runtime
+            .owned
+            .handoff_brief_update_history(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &format!("prompt-{seq}"),
+                reused.as_deref().map(Vec::as_slice),
+            )
+            .unwrap();
+        assert!(
+            unfolded.iter().any(|event| {
+                event
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| text.contains("EARLY-UNFOLDED-TURN-1"))
+            }),
+            "durable brief fold must still read earlier unfolded turns before after_sequence"
+        );
+    }
+
+    #[tokio::test]
     async fn a_new_session_receives_the_conversation_once() {
         let fixture = DerivedHandoffFixture::new().await;
         fixture.user(1, "remember the codename amber-kestrel");
@@ -2067,14 +2442,19 @@ mod tests {
         model: &str,
         provider_session_id: Option<&str>,
     ) -> RuntimeProviderRun {
+        let adapter_key = crate::provider::adapter_key_for_provider(provider);
         let mut resume_state = crate::provider::ProviderResumeState::default();
         if let Some(session_id) = provider_session_id {
-            resume_state.set_provider_session_id(provider, session_id);
+            resume_state.set_provider_session_id(adapter_key, session_id);
         }
         test_run_from_request(
             run_id,
             crate::provider::LaunchProviderRequest::new(
-                "session", provider, provider, "default", model,
+                "session",
+                adapter_key,
+                provider,
+                "default",
+                model,
             )
             .with_agent_id(agent_id)
             .with_resume_state(resume_state),

@@ -2679,7 +2679,22 @@ fn a_login_added_after_connect_is_published_to_the_relay() {
 #[test]
 fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay() {
     crate::test_support::isolated_env_test!();
-    run_async_with_large_test_stack("account-copy-newer-peer-relay", move || async move {
+    run_copy_with_another_release(
+        "account-copy-newer-peer-relay",
+        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION + 5,
+    );
+}
+
+/// v0.1.1 and v0.1.2 answer the probe with 481. A borrowed agent there starts only once its
+/// account is copied; 480 is still refused, before anything is sent.
+#[test]
+fn an_account_is_copied_to_a_machine_that_was_not_updated_yet() {
+    crate::test_support::isolated_env_test!();
+    run_copy_with_another_release("account-copy-installed-peer-relay", 481);
+}
+
+fn run_copy_with_another_release(name: &'static str, peer_protocol: u32) {
+    run_async_with_large_test_stack(name, move || async move {
         let _relay = relay_client_test_guard().await;
         let _home = RelayTestHome::new();
         let root = PathBuf::from(std::env::var_os("CHARIOX_HOME").unwrap());
@@ -2802,7 +2817,10 @@ fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay
             local.relay_token.clone().unwrap(),
         ));
 
-        let future_peer_protocol = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION + 5;
+        let newer = peer_protocol > crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+        let answered_protocol = Arc::new(std::sync::atomic::AtomicU32::new(peer_protocol));
+        let installs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (peer_answers, peer_installs) = (answered_protocol.clone(), installs.clone());
         let (stop_peer, mut stopped_peer) = watch::channel(false);
         let peer_url = url.clone();
         let peer_for_task = peer_cfg.clone();
@@ -2898,7 +2916,26 @@ fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay
                                     &RelayPeerResponse::Pong {
                                         value,
                                         daemon_id: peer_for_task.daemon_id.clone(),
-                                        relay_peer_protocol_version: Some(future_peer_protocol),
+                                        relay_peer_protocol_version: Some(
+                                            peer_answers.load(std::sync::atomic::Ordering::SeqCst),
+                                        ),
+                                    },
+                                )
+                                .unwrap()
+                            }
+                            RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } if !newer => {
+                                crate::transport::relay_peer::seal_peer_plaintext(
+                                    &RelayPeerResponse::ProviderAccountCopyReceiptRead {
+                                        receipt: None,
+                                    },
+                                )
+                                .unwrap()
+                            }
+                            RelayPeerRequest::InstallProviderAccountCopy { binding, .. } if !newer => {
+                                peer_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                crate::transport::relay_peer::seal_peer_plaintext(
+                                    &RelayPeerResponse::ProviderAccountCopyInstalled {
+                                        receipt: crate::provider_account_copy::ProviderAccountCopyReceipt::installed(&binding),
                                     },
                                 )
                                 .unwrap()
@@ -2941,61 +2978,97 @@ fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay
         let peer_thumb =
             crate::runtime::terminal_pairings::public_key_thumbprint(&peer_cfg.relay_public_key);
 
-        // 1. Pull copy from an older source that could not decode this newer kernel's reply.
-        let pull_err = source_request(
-            &local_router,
-            serde_json::json!({
-                "CopyProviderAccountFromKernel": {
-                    "provider": "claude",
-                    "account_profile": offered_profile,
-                    "operation_id": "pull-source-older-decode",
-                    "source_kernel_id": peer_cfg.daemon_id,
-                    "source_key_thumbprint": peer_thumb,
-                    "replace": false,
-                }
-            }),
-        )
-        .await
-        .expect_err("pull copy must refuse when older source reports peer_newer");
-        let pull_public = crate::transport::kernel_protocol::map_kernel_error(&pull_err);
-        assert_eq!(pull_public.code, "provider_account_copy_unsupported");
-        assert!(!pull_public.retryable);
-        assert!(
-            pull_public.message.contains("source kernel")
-                && pull_public.message.contains("update the source kernel")
-                && !pull_public.message.contains("update this kernel"),
-            "pull-copy refusal must advise updating the source kernel, got: {}",
-            pull_public.message
-        );
-        assert!(!format!("{pull_err:?} {pull_public:?}").contains(canary));
+        if !newer {
+            let push = |operation: &'static str| {
+                source_request(
+                    &local_router,
+                    serde_json::json!({
+                        "CopyProviderAccountToKernel": {
+                            "provider": "claude",
+                            "account_profile": local_source_profile.profile_id,
+                            "operation_id": operation,
+                            "target_kernel_id": peer_cfg.daemon_id,
+                            "target_key_thumbprint": peer_thumb,
+                            "replace": false,
+                        }
+                    }),
+                )
+            };
+            push("push-target-installed")
+                .await
+                .expect("the account reaches a machine that was not updated yet");
+            assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // 2. Push copy to a newer target that answers with an undecodable future payload.
-        let push_err = source_request(
-            &local_router,
-            serde_json::json!({
-                "CopyProviderAccountToKernel": {
-                    "provider": "claude",
-                    "account_profile": local_source_profile.profile_id,
-                    "operation_id": "push-target-newer-decode",
-                    "target_kernel_id": peer_cfg.daemon_id,
-                    "target_key_thumbprint": peer_thumb,
-                    "replace": false,
-                }
-            }),
-        )
-        .await
-        .expect_err("push copy must refuse with newer-release decode error");
-        let push_public = crate::transport::kernel_protocol::map_kernel_error(&push_err);
-        assert_eq!(
-            push_public.code,
-            crate::provider_account_copy::PEER_RESPONSE_UNREADABLE
-        );
-        assert!(!push_public.retryable);
-        assert!(
+            answered_protocol.store(480, std::sync::atomic::Ordering::SeqCst);
+            let too_old = push("push-target-too-old")
+                .await
+                .expect_err("a machine that is really too old is refused");
+            let public = crate::transport::kernel_protocol::map_kernel_error(&too_old);
+            assert_eq!(public.code, "provider_account_copy_unsupported");
+            assert!(
+                public
+                    .message
+                    .contains("480, which is older than the required 481"),
+                "{}",
+                public.message
+            );
+            assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        } else {
+            // 1. Pull copy from an older source that could not decode this newer kernel's reply.
+            let pull_err = source_request(
+                &local_router,
+                serde_json::json!({
+                    "CopyProviderAccountFromKernel": {
+                        "provider": "claude",
+                        "account_profile": offered_profile,
+                        "operation_id": "pull-source-older-decode",
+                        "source_kernel_id": peer_cfg.daemon_id,
+                        "source_key_thumbprint": peer_thumb,
+                        "replace": false,
+                    }
+                }),
+            )
+            .await
+            .expect_err("pull copy must refuse when older source reports peer_newer");
+            let pull_public = crate::transport::kernel_protocol::map_kernel_error(&pull_err);
+            assert_eq!(pull_public.code, "provider_account_copy_unsupported");
+            assert!(!pull_public.retryable);
+            assert!(
+                pull_public.message.contains("source kernel")
+                    && pull_public.message.contains("update the source kernel")
+                    && !pull_public.message.contains("update this kernel"),
+                "pull-copy refusal must advise updating the source kernel, got: {}",
+                pull_public.message
+            );
+            assert!(!format!("{pull_err:?} {pull_public:?}").contains(canary));
+
+            // 2. Push copy to a newer target that answers with an undecodable future payload.
+            let push_err = source_request(
+                &local_router,
+                serde_json::json!({
+                    "CopyProviderAccountToKernel": {
+                        "provider": "claude",
+                        "account_profile": local_source_profile.profile_id,
+                        "operation_id": "push-target-newer-decode",
+                        "target_kernel_id": peer_cfg.daemon_id,
+                        "target_key_thumbprint": peer_thumb,
+                        "replace": false,
+                    }
+                }),
+            )
+            .await
+            .expect_err("push copy must refuse with newer-release decode error");
+            let push_public = crate::transport::kernel_protocol::map_kernel_error(&push_err);
+            assert_eq!(
+                push_public.code,
+                crate::provider_account_copy::PEER_RESPONSE_UNREADABLE
+            );
+            assert!(!push_public.retryable);
+            assert!(
             push_public.message.contains("newer Chariox release")
                 && push_public
                     .message
-                    .contains(&future_peer_protocol.to_string())
+                    .contains(&peer_protocol.to_string())
                 && push_public.message.contains("update this kernel")
                 && !push_public
                     .message
@@ -3004,7 +3077,8 @@ fn account_copy_pull_and_push_newer_peer_decode_refusals_through_encrypted_relay
             "push-copy decode refusal must name newer release and updating this kernel, got: {}",
             push_public.message
         );
-        assert!(!format!("{push_err:?} {push_public:?}").contains(canary));
+            assert!(!format!("{push_err:?} {push_public:?}").contains(canary));
+        }
 
         crate::secret::lock_chariox_encrypted_vault(&local_vault).unwrap();
         let _ = stop_peer.send(true);

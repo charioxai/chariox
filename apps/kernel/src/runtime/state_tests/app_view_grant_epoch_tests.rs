@@ -648,6 +648,8 @@ async fn execute_app_view_request_rejects_empty_session_inspect_for_non_terminal
     );
 }
 
+#[path = "app_guest_consent_tests.rs"]
+mod guest_consent_tests;
 #[path = "app_host_concurrency_tests.rs"]
 mod host_concurrency_tests;
 

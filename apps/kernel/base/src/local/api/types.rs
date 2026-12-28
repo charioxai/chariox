@@ -215,13 +215,10 @@ pub use workspace::*;
 /// approvals and publisher enrollment) onto the main protocol line.
 /// Version 345 adds owner-scoped App worker control (status/start/stop/restart)
 /// and App automation list/configure/disable requests.
-/// Version 346 opens App views as managed Room Tabs (`OpenAppView`) and adds
-/// the room-controller `app_view` command.
+/// Version 346 added the room-controller `app_view` command.
 /// Version 347 adds owner-scoped `UninstallApp` at an expected generation.
 /// Version 348 adds `GetAppLogs` for the App's own `log.write` entries.
 /// Version 349 adds `BeginAppUpdate`, a local release replacement.
-/// Version 350 binds a foreground App to the focus agent: `AppViewOpened`
-/// gains `bound_agent_id`.
 /// Version 351 marks App view Tabs in the Room snapshot: `EnvironmentTab.app`
 /// with the installation and the reserved private conversation panel.
 /// Version 352 adds `CreateAgentWorkflow`: a visible one-node workflow for an
@@ -1014,6 +1011,18 @@ pub use workspace::*;
 ///   brings what several accounts of one person made on this kernel together, after an approval by each of them.
 ///
 /// Local 1100 (row 2214, relay peer unchanged): CallPolicy drops outbound_requires_confirmation and outbound_allowed_numbers.
+/// Local 1101 (row 2350, relay peer unchanged): AppInstallationSummary adds `needs_update`, and AppRequestErrorCode adds `app_update_required` for installed Apps on an older App contract.
 /// Local 1102 (row 2406, relay peer unchanged): MirrorNext adds optional `materialize` to flush scroll-gated mirror2 backfills on demand.
 /// Local 1103 (row 1409, relay peer unchanged): opt-in "Hey phone" wake word while locked (`LockCommand::SetHeyPhoneWhileLocked`, `LockState.hey_phone_while_locked`, `LockState.hey_phone_status`).
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1103;
+/// Local 1104 (rows 2215/2518, relay peer unchanged): separate Talk live voice (`VoiceStatus.talk_live_voice`, `VoiceCommand::SetTalkLiveVoice`) and open both `SetLiveVoice` and `SetTalkLiveVoice` to the owner's agents.
+/// Local 1106 (row 2174, relay peer 482): `RuntimeNoticeKind`
+/// (`notice_kind`: `status` | `error` | `internal`) on `SessionHistoryEntry`, `RuntimeNoticeRecord`, and
+/// `RelayProjectedNotice`, plus `SessionHistoryNoticeReason::{SteerUnconfirmed, PromptUnconfirmed}` so
+/// clients render notices without text regexes.
+/// Local 1109 (rows 2240, 2432, 2498, relay peer unchanged): `VoiceConversationState::Reconnecting` emitted while Talk reconnects across outages.
+/// Local 1110 (row 2507, relay peer unchanged): LockState.talk_to exposes the persisted target agent for this device's own unlocked screen so Home bar, Talk and double press keep the chosen assistant across kernel and page restarts.
+/// Local 1114 (row 2542, relay peer unchanged): `CallSnapshot` adds optional typed `end_cause` (`CallEndCause`: `busy`, `declined`, `busy_or_refused`, `no_answer`, `credit_or_barred`, `network`).
+/// Local 1115 (row 2409, relay peer 483): `RuntimeInteraction.file_request` and `RespondToInteractionRequest.files` let agents ask the person for files on a Question card.
+/// Local 1116 (row 2426, relay peer unchanged) removes the obsolete Room App Tab open request and reply.
+/// Local 1117 (row 2534, relay peer unchanged): `SmsDeliveryState::Uncertain` for an outbound SMS handed to the modem whose outcome is not confirmed yet.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1117;

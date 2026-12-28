@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Runtime MCP tool dispatch.
 //!
 //! Provider tool calls enter here and are routed to workspace live sync handlers or other runtime-owned
@@ -86,8 +88,8 @@ use workspace_live_sync_managed_fanout::*;
 pub fn sudo_tool_spec() -> crate::transport::runtime_tools::RuntimeToolSpec {
     crate::transport::runtime_tools::RuntimeToolSpec {
         name: sudo::SUDO_TOOL.into(),
-        description: "Act as the owner on this kernel or, with kernel, another of the owner's kernels, several of them (a list) or all of them (\"all\"); no /sudo, card or passkey. Submit a LocalDaemonRequest as case-sensitive externally tagged JSON, e.g. {\"request\":{\"ListSessions\":null}}; never method/params or type fields. With several kernels the answer is {\"GatewayFanOut\":{\"results\":[...]}}, one entry per kernel: outcome answered (its response), not_applicable (that kernel has no such request or setting: skipped, not an error) or failed (its own error code, e.g. kernel_offline). Refused: payments, opening the Vault, raw credentials, pairing links, relay tokens.".into(),
-        input_schema: serde_json::json!({"type":"object","required":["request"],"properties":{"request":{"type":"object"},"kernel":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"minItems":1}],"description":"Another owner kernel, by name or id (ListGatewayKernels); a list of them; or \"all\" for every kernel of the owner including this one, whatever any screen has selected. A kernel really named all is addressed by its kernel id. Omit for this kernel only."}},"additionalProperties":false}),
+        description: "Act as the owner on this kernel or, with kernel, another of the owner's kernels, several of them (a list) or all of them (\"all\"); no /sudo, card or passkey. Submit a LocalDaemonRequest as case-sensitive externally tagged JSON, e.g. {\"request\":{\"ListSessions\":null}}; never method/params or type fields. ListSessions, ListArchivedSessions and ListRoomListSessions return compact paged overviews within the 64 KiB MCP limit; pass cursor (from next_cursor) and optional limit for more pages, and use GetSessionState for one Room's full state. With several kernels the answer is {\"GatewayFanOut\":{\"results\":[...]}}, one entry per kernel: outcome answered (its response), not_applicable (that kernel has no such request or setting: skipped, not an error) or failed (its own error code, e.g. kernel_offline). Refused: payments, opening the Vault, raw credentials, pairing links, relay tokens.".into(),
+        input_schema: serde_json::json!({"type":"object","required":["request"],"properties":{"request":{"type":"object"},"kernel":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"minItems":1}],"description":"Another owner kernel, by name or id (ListGatewayKernels); a list of them; or \"all\" for every kernel of the owner including this one, whatever any screen has selected. A kernel really named all is addressed by its kernel id. Omit for this kernel only."},"cursor":{"type":["string","null"],"description":"Opaque next_cursor from a previous page of ListSessions, ListArchivedSessions, or ListRoomListSessions."},"limit":{"type":["integer","null"],"minimum":1,"description":"Maximum items to return in one page of ListSessions, ListArchivedSessions, or ListRoomListSessions."}},"additionalProperties":false}),
     }
 }
 
@@ -108,6 +110,7 @@ pub fn extra_runtime_tool_specs_for_test() -> Vec<crate::transport::runtime_tool
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     specs.extend(app::app_builtin_tool_specs_for_test());
     specs.push(sudo_tool_spec());
+    specs.push(crate::transport::runtime_tools::cloud_account::spec());
     specs.push(super::vault_generate::vault_generate_spec());
     specs.extend(super::visual::visual_tool_specs());
     specs.extend(super::environment_tools::environment_tool_specs());
@@ -335,6 +338,7 @@ impl KernelRuntimeState {
         {
             specs.push(sudo_tool_spec());
             specs.push(crate::transport::runtime_tools::wifi::spec());
+            specs.push(crate::transport::runtime_tools::cloud_account::spec());
             specs.push(super::vault_generate::vault_generate_spec());
             specs.extend(ui_agent::specs());
             specs.extend(super::visual::visual_tool_specs());

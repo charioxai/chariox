@@ -88,10 +88,28 @@ impl KernelRuntimeState {
         session_id: &str,
         operation: &'static str,
     ) -> Result<RoomEnvironmentSnapshot, DaemonError> {
+        let _start_guard = self
+            .owned
+            .room_environment_health_probes
+            .begin_start(session_id);
         if !self.browser_controller_enabled_for_room(session_id) {
-            return self
-                .room_environment_snapshot(session_id)
-                .map_err(|error| environment_runtime_error(operation, error));
+            let _ = self.update_room_environment_component_health(
+                session_id,
+                EnvironmentComponent::BrowserController,
+                EnvironmentComponentHealthState::Unavailable,
+                Some("controller_not_configured"),
+            );
+            let _ = self.update_room_environment_component_health(
+                session_id,
+                EnvironmentComponent::Browser,
+                EnvironmentComponentHealthState::Unavailable,
+                Some("controller_not_configured"),
+            );
+            let _ = self.transition_room_environment(session_id, EnvironmentLifecycle::Failed);
+            return Err(DaemonError::LocalTransport {
+                operation,
+                message: "environment_controller_not_configured: Room Environment has no bound slice or browser controller configured; bind an Environment slice or configure CHARIOX_BROWSER_CONTROLLER_SCRIPT".into(),
+            });
         }
         // Starting belongs to the actual runtime/generation transition. A delayed
         // completion or health refresh must not regress an already recovered Room.
@@ -104,6 +122,12 @@ impl KernelRuntimeState {
                 let _ = self.update_room_environment_component_health(
                     session_id,
                     EnvironmentComponent::BrowserController,
+                    EnvironmentComponentHealthState::Unavailable,
+                    Some("controller_start_failed"),
+                );
+                let _ = self.update_room_environment_component_health(
+                    session_id,
+                    EnvironmentComponent::Browser,
                     EnvironmentComponentHealthState::Unavailable,
                     Some("controller_start_failed"),
                 );
@@ -133,7 +157,7 @@ impl KernelRuntimeState {
         .map_err(|error| environment_runtime_error(operation, error))?;
         match self.reconcile_started_browser(session_id).await {
             Ok(_) => {
-                let environment = self
+                let _ = self
                     .update_room_environment_component_health(
                         session_id,
                         EnvironmentComponent::Browser,
@@ -141,8 +165,7 @@ impl KernelRuntimeState {
                         None,
                     )
                     .map_err(|error| environment_runtime_error(operation, error))?;
-                let result =
-                    self.complete_bound_slice_computer_start(session_id, environment, operation);
+                let result = self.complete_room_environment_start(session_id, operation);
                 if result.is_ok() {
                     self.owned
                         .room_environment_health_probes
@@ -152,12 +175,21 @@ impl KernelRuntimeState {
                 result
             }
             Err(error) => {
+                let (browser_diag, display_diag) = classify_start_reconcile_diagnostic(&error);
                 let _ = self.update_room_environment_component_health(
                     session_id,
                     EnvironmentComponent::Browser,
                     EnvironmentComponentHealthState::Unavailable,
-                    Some("browser_reconcile_failed"),
+                    Some(browser_diag),
                 );
+                if let Some(display_diag) = display_diag {
+                    let _ = self.update_room_environment_component_health(
+                        session_id,
+                        EnvironmentComponent::Desktop,
+                        EnvironmentComponentHealthState::Unavailable,
+                        Some(display_diag),
+                    );
+                }
                 let _ = self.transition_room_environment(
                     session_id,
                     self.owned
@@ -201,44 +233,72 @@ impl KernelRuntimeState {
         }
     }
 
-    fn complete_bound_slice_computer_start(
+    fn complete_room_environment_start(
         &self,
         session_id: &str,
-        environment: RoomEnvironmentSnapshot,
         operation: &'static str,
     ) -> Result<RoomEnvironmentSnapshot, DaemonError> {
-        let Some(slice) = self.owned.slice_store.environment_slice(session_id) else {
-            return Ok(environment);
-        };
-        if slice.status != crate::slice::SliceStatus::Running
-            || slice.display_mode != crate::slice::SliceDisplayMode::Headed
-        {
-            return Ok(environment);
+        if let Some(slice) = self.owned.slice_store.environment_slice(session_id) {
+            if slice.status != crate::slice::SliceStatus::Running {
+                let _ = self.update_room_environment_component_health(
+                    session_id,
+                    EnvironmentComponent::Desktop,
+                    EnvironmentComponentHealthState::Unavailable,
+                    Some("slice_not_running"),
+                );
+                let _ = self.update_room_environment_component_health(
+                    session_id,
+                    EnvironmentComponent::Streamer,
+                    EnvironmentComponentHealthState::Unavailable,
+                    Some("slice_not_running"),
+                );
+                let _ = self.transition_room_environment(session_id, EnvironmentLifecycle::Failed);
+                return Err(DaemonError::LocalTransport {
+                    operation,
+                    message: "browser_controller_unavailable: slice is not running".into(),
+                });
+            }
+            if slice.display_mode == crate::slice::SliceDisplayMode::Headed {
+                // A headed slice is not published as running until its provisioner has
+                // started and health-checked both the desktop and selected streamer,
+                // then discovered the worker kernel. Controller reconciliation above
+                // proves that this is still the bound worker for the Room.
+                self.update_room_environment_component_health(
+                    session_id,
+                    EnvironmentComponent::Desktop,
+                    EnvironmentComponentHealthState::Ready,
+                    None,
+                )
+                .map_err(|error| environment_runtime_error(operation, error))?;
+                let environment = self
+                    .update_room_environment_component_health(
+                        session_id,
+                        EnvironmentComponent::Streamer,
+                        EnvironmentComponentHealthState::Ready,
+                        None,
+                    )
+                    .map_err(|error| environment_runtime_error(operation, error))?;
+                if environment.lifecycle == EnvironmentLifecycle::Ready {
+                    return Ok(environment);
+                }
+                return self
+                    .transition_room_environment(session_id, EnvironmentLifecycle::Ready)
+                    .map_err(|error| environment_runtime_error(operation, error));
+            }
         }
-        // A headed slice is not published as running until its provisioner has
-        // started and health-checked both the desktop and selected streamer,
-        // then discovered the worker kernel. Controller reconciliation above
-        // proves that this is still the bound worker for the Room.
-        self.update_room_environment_component_health(
-            session_id,
-            EnvironmentComponent::Desktop,
-            EnvironmentComponentHealthState::Ready,
-            None,
-        )
-        .map_err(|error| environment_runtime_error(operation, error))?;
+        // Without a bound headed slice, never advertise Desktop/Streamer as Ready,
+        // and preserve Degraded readiness fences for computer input recovery.
+        // Still complete Starting -> Ready once BrowserController and Browser are
+        // verified so local or non-headed starts never remain stuck in Starting.
         let environment = self
-            .update_room_environment_component_health(
-                session_id,
-                EnvironmentComponent::Streamer,
-                EnvironmentComponentHealthState::Ready,
-                None,
-            )
+            .room_environment_snapshot(session_id)
             .map_err(|error| environment_runtime_error(operation, error))?;
-        if environment.lifecycle == EnvironmentLifecycle::Ready {
-            return Ok(environment);
+        if environment.lifecycle == EnvironmentLifecycle::Starting {
+            return self
+                .transition_room_environment(session_id, EnvironmentLifecycle::Ready)
+                .map_err(|error| environment_runtime_error(operation, error));
         }
-        self.transition_room_environment(session_id, EnvironmentLifecycle::Ready)
-            .map_err(|error| environment_runtime_error(operation, error))
+        Ok(environment)
     }
 
     pub async fn restore_browser_controller_viewport(
@@ -1408,6 +1468,40 @@ fn transient_started_browser_error(error: &DaemonError) -> bool {
                 &crate::runtime::browser_controller_process::controller_error_marker(code),
             )
         })
+}
+
+/// Specific health diagnostics for Room start reconciliation failures so the
+/// Room snapshot never obscures why a start failed (missing/slow display,
+/// controller timeout, or browser reconcile error).
+fn classify_start_reconcile_diagnostic(
+    error: &DaemonError,
+) -> (&'static str, Option<&'static str>) {
+    let message = error.to_string();
+    if message.contains(
+        &crate::runtime::browser_controller_process::controller_error_marker(
+            "display_program_missing",
+        ),
+    ) {
+        return ("display_program_missing", Some("display_program_missing"));
+    }
+    if message.contains(
+        &crate::runtime::browser_controller_process::controller_error_marker(
+            "display_program_timeout",
+        ),
+    ) {
+        return ("display_program_timeout", Some("display_program_timeout"));
+    }
+    if message.contains(
+        &crate::runtime::browser_controller_process::controller_error_marker(
+            "viewport_apply_failed",
+        ),
+    ) {
+        return ("viewport_apply_failed", Some("viewport_apply_failed"));
+    }
+    if message.contains("timed out after") {
+        return ("controller_reconcile_timeout", None);
+    }
+    ("browser_reconcile_failed", None)
 }
 
 fn controller_generation_error(message: &str) -> DaemonError {

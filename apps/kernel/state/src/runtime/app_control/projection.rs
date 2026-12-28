@@ -47,6 +47,7 @@ pub fn installation(value: Installation) -> AppInstallationSummary {
             .map(|generation| generation.to_string()),
         admission_paused: value.admission_paused,
         data_kept,
+        needs_update: false,
         events: Vec::new(),
         agent_groups: Vec::new(),
     }
@@ -58,28 +59,38 @@ pub fn installation_with_events(
     owner: &str,
     value: Installation,
 ) -> AppInstallationSummary {
-    let events = store
-        .active_app_event_catalog(owner, &value.installation_id)
-        .map(|catalog| {
+    let (events, needs_update) = match store.active_app_event_catalog(owner, &value.installation_id)
+    {
+        Ok(catalog) => (
             catalog
                 .outgoing_events()
                 .map(|(name, title)| AppEventSummary {
                     name: name.to_owned(),
                     label: title.unwrap_or(name).to_owned(),
                 })
-                .collect()
+                .collect(),
+            false,
+        ),
+        Err(crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract) => {
+            (Vec::new(), true)
+        }
+        Err(_) => (Vec::new(), false),
+    };
+    let agent_groups = if needs_update {
+        Vec::new()
+    } else {
+        crate::runtime::state::app_agent_rules_runtime::current_rules(
+            store,
+            owner,
+            &value.installation_id,
+        )
+        .map(|(groups, rules)| {
+            crate::runtime::state::app_agent_rules_runtime::agent_groups(&groups, &rules)
         })
-        .unwrap_or_default();
-    let agent_groups = crate::runtime::state::app_agent_rules_runtime::current_rules(
-        store,
-        owner,
-        &value.installation_id,
-    )
-    .map(|(groups, rules)| {
-        crate::runtime::state::app_agent_rules_runtime::agent_groups(&groups, &rules)
-    })
-    .unwrap_or_default();
+        .unwrap_or_default()
+    };
     AppInstallationSummary {
+        needs_update,
         events,
         agent_groups,
         ..installation(value)

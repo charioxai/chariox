@@ -7,12 +7,14 @@ pub mod agent_call;
 pub mod agent_loop;
 pub mod alsa_bridge;
 pub mod answering;
+mod barge_in;
 mod book;
 pub mod bridge;
 mod call_output;
 pub mod callaudiod;
 pub mod caller_voice;
 pub mod context;
+pub mod dial_country;
 pub mod dsp_bridge;
 pub mod emergency;
 pub mod generic_bridge;
@@ -27,12 +29,14 @@ pub mod playback_pacer;
 pub mod policy;
 pub mod qmi_voice;
 pub mod remote_audio;
+pub mod reply_trim;
 pub mod resampler;
 pub mod ring_program;
 pub mod speaker_profile;
 pub mod system_prompt;
 mod turn_end;
 pub mod turn_timing;
+mod uplink_proof;
 mod voice_driver;
 mod voice_stream;
 pub mod watcher;
@@ -93,7 +97,7 @@ pub use bridge::{
     BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, CallStreams,
     LoopbackCallBridge, DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
-pub use context::{numbers_called, other_name, other_names_in, NamedNumber};
+pub use context::{near_numbers_called, numbers_called, other_name, other_names_in, NamedNumber};
 pub use context::{CallContext, CallParty};
 pub use dsp_bridge::{DspCallBridge, DspProfile};
 pub use generic_bridge::GenericCallAudioBridge;
@@ -105,9 +109,9 @@ pub use modem::{
 pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
     load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
-    save_policy, CallAgentChoice, CallAgentRef, CallPolicy, InboundCallMode, InboundDecision,
-    QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
-    POLICY_FILE_NAME,
+    save_policy, CallAgentChoice, CallAgentRef, CallAgentUsageLimit, CallPolicy, InboundCallMode,
+    InboundDecision, QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS,
+    MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
 };
 pub use remote_audio::{
     decode_remote_uplink_pcm, AttachedRemoteAudio, BridgeRemoteAudioFactory,
@@ -166,16 +170,6 @@ pub enum CallAgentStartBlock {
     Failed,
 }
 
-/// Account exhaustion observed on a call-agent turn (row 1273), kept on the call service instead
-/// of arming a `UsageLimitStop` continuation that could redial a finished phone call hours later.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CallAgentUsageLimit {
-    pub provider: String,
-    pub account_profile: String,
-    pub stopped_at_ms: u64,
-    pub reset_at_ms: Option<u64>,
-}
-
 struct CallServiceState {
     policy: CallPolicy,
     policy_warning: Option<&'static str>,
@@ -201,6 +195,14 @@ struct CallServiceState {
     /// New modem calls that got no card because an answer ran and they might be its call listed again. Looked at once
     /// more when the answer is over.
     held_back: BTreeMap<(String, String), ModemCall>,
+    /// Latest `ModemManager1.Call.StateChanged` reason per ModemManager call id, kept across fast `CallDeleted` bursts (row 2542).
+    modem_state_changes: BTreeMap<String, watcher::ModemCallStateChanged>,
+    /// Recent QMI `QMI_VOICE_ALL_CALL_STATUS_IND` call end reasons from baseband QRTR (row 2542).
+    qmi_end_reasons: std::collections::VecDeque<qmi_voice::QmiCallEndRecord>,
+    /// True when a modem signal reconciled while a tracked call had `acting == true` and therefore
+    /// skipped it. Cleared on the next reconcile so actions that finish afterward look at the modem
+    /// again and never leave a caller hang-up stuck as active (row 2094).
+    reconcile_skipped_acting: bool,
 }
 
 /// A ringing call whose card is not up yet, until this is dropped.
@@ -262,6 +264,9 @@ pub struct CallService {
     decline_timeout: std::time::Duration,
     /// Each search for the voice modem, and whether it got no list of modems.
     modem_searches: tokio::sync::watch::Sender<bool>,
+    /// Incremented whenever `watch_modem` discovers or recovers a voice-capable modem, so late-starting
+    /// baseband listeners (e.g. QMI voice indications) re-arm without spinning.
+    modem_ready: tokio::sync::watch::Sender<u64>,
     /// The waits between the attempts to end a call that was perhaps accepted, and one attempt at a time.
     unaccepted_retry_delays: &'static [std::time::Duration],
     ending_unaccepted: tokio::sync::Mutex<()>,
@@ -492,6 +497,11 @@ impl CallService {
             std::time::Duration::from_millis(10),
             std::time::Duration::from_millis(20),
         ];
+        service.live_voice.mid_call_retry_backoffs = vec![
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(30),
+        ];
         service.into_arc()
     }
 
@@ -599,6 +609,8 @@ impl CallService {
             }
         };
         let call_agent = policy::load_call_agent_ref(&dir);
+        let call_agent_usage_limit =
+            policy::load_call_agent_usage_limit(&dir, crate::session::unix_epoch_ms());
         let openings = opening::KeptOpenings::new(&dir);
         let remote_audio_factory: Arc<dyn remote_audio::RemoteAudioFactory> =
             Arc::new(remote_audio::BridgeRemoteAudioFactory::new(bridge.clone()));
@@ -612,13 +624,16 @@ impl CallService {
                 call_agent,
                 discovered_run: None,
                 start_block: None,
-                call_agent_usage_limit: None,
+                call_agent_usage_limit,
                 active_calls: BTreeMap::new(),
                 modem: None,
                 calls: BTreeMap::new(),
                 modem_ended: BTreeSet::new(),
                 kernel_ended: BTreeSet::new(),
                 held_back: BTreeMap::new(),
+                modem_state_changes: BTreeMap::new(),
+                qmi_end_reasons: std::collections::VecDeque::new(),
+                reconcile_skipped_acting: false,
             }),
             changes: Default::default(),
             raising_cards: tokio::sync::watch::Sender::new(0),
@@ -629,6 +644,7 @@ impl CallService {
                 sessions: crate::voice_capabilities::DuplexSessionManager::new(),
                 vault: None,
                 start_retry_backoffs: live_voice::default_start_retry_backoffs(),
+                mid_call_retry_backoffs: live_voice::default_mid_call_retry_backoffs(),
                 early_replies: live_voice::early_replies(),
             },
             openings,
@@ -647,6 +663,7 @@ impl CallService {
             decline_retry_delays: TEST_DECLINE_RETRY_DELAYS,
             decline_timeout: DEFAULT_DECLINE_TIMEOUT,
             modem_searches: tokio::sync::watch::Sender::new(false),
+            modem_ready: tokio::sync::watch::Sender::new(0),
             unaccepted_retry_delays: UNACCEPTED_RETRY_DELAYS,
             ending_unaccepted: tokio::sync::Mutex::new(()),
             reconciling: tokio::sync::Mutex::new(()),
@@ -735,13 +752,36 @@ impl CallService {
     }
 
     pub fn record_call_agent_usage_limit(&self, limit: CallAgentUsageLimit) {
-        self.lock().call_agent_usage_limit = Some(limit);
+        let mut state = self.lock();
+        if let Err(error) = policy::save_call_agent_usage_limit(&self.dir, Some(&limit)) {
+            crate::logging::warn_with_fields(
+                "calls.policy",
+                "could not persist the call agent usage limit",
+                serde_json::json!({
+                    "dir": self.dir.display().to_string(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        state.call_agent_usage_limit = Some(limit);
+        drop(state);
         self.changes.record_change();
     }
 
     pub fn clear_call_agent_usage_limit(&self) {
         let mut state = self.lock();
-        if state.call_agent_usage_limit.take().is_some() {
+        let had_limit = state.call_agent_usage_limit.take().is_some();
+        if let Err(error) = policy::save_call_agent_usage_limit(&self.dir, None) {
+            crate::logging::warn_with_fields(
+                "calls.policy",
+                "could not remove the saved call agent usage limit",
+                serde_json::json!({
+                    "dir": self.dir.display().to_string(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        if had_limit {
             drop(state);
             self.changes.record_change();
         }
@@ -763,6 +803,17 @@ impl CallService {
         if state.call_agent != call_agent || runtime_changed {
             state.discovered_run = None;
             state.start_block = None;
+            state.call_agent_usage_limit = None;
+            if let Err(error) = policy::save_call_agent_usage_limit(&self.dir, None) {
+                crate::logging::warn_with_fields(
+                    "calls.policy",
+                    "could not clear the saved call agent usage limit after policy change",
+                    serde_json::json!({
+                        "dir": self.dir.display().to_string(),
+                        "error": error.to_string(),
+                    }),
+                );
+            }
         }
         state.call_agent = call_agent;
         let saved = policy::save_policy(&self.dir, &policy)?;
@@ -1258,39 +1309,82 @@ impl CallService {
         drop(self.audio_ops.lock().await);
     }
 
-    async fn dial(&self, modem_id: &str, number: &str) -> Result<ModemCall, DaemonError> {
+    pub(super) fn emergency_numbers(&self) -> Vec<String> {
+        self.lock()
+            .modem
+            .as_ref()
+            .map(|modem| modem.emergency_numbers.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn emergency_dial_number(&self, number: &str) -> Option<String> {
+        emergency::emergency_dial_number(number, &self.emergency_numbers())
+    }
+
+    pub fn is_emergency_number(&self, number: &str) -> bool {
+        self.emergency_dial_number(number).is_some()
+    }
+
+    async fn dial(
+        &self,
+        modem_id: &str,
+        number: &str,
+        source: dial_country::DialSource,
+    ) -> Result<(ModemCall, String), DaemonError> {
+        // An emergency uses the short number accepted by the modem even while
+        // roaming or unregistered. Keep the person's number in call history.
+        if let Some(short) = self.emergency_dial_number(number) {
+            let call = self.backend.create_and_start_call(modem_id, &short).await?;
+            return Ok((call, number.to_owned()));
+        }
+        let mut dial_number = number.to_owned();
         // A SIM swap can leave the watched modem voice-capable but unregistered.
-        // Never delay an emergency dial on an ordinary service check.
-        if !emergency::is_emergency_number(number, &[]) {
-            let modems = self.backend.list_modems().await.map_err(|_| {
+        let modems = self.backend.list_modems().await.map_err(|_| {
+            refuse(
+                "call_service_unavailable",
+                "Could not check mobile service. Try again in a moment.",
+                true,
+            )
+        })?;
+        let modem = modems
+            .iter()
+            .find(|modem| modem.id == modem_id && modem.voice_capable)
+            .ok_or_else(|| {
                 refuse(
                     "call_service_unavailable",
-                    "Could not check mobile service. Try again in a moment.",
+                    "The phone is not ready. Wait for mobile service, then try again.",
                     true,
                 )
             })?;
-            let modem = modems
-                .iter()
-                .find(|modem| modem.id == modem_id && modem.voice_capable)
-                .ok_or_else(|| {
-                    refuse(
-                        "call_service_unavailable",
-                        "The phone is not ready. Wait for mobile service, then try again.",
-                        true,
-                    )
-                })?;
-            if !matches!(
-                modem.state.as_str(),
-                "registered" | "connecting" | "connected" | "disconnecting"
-            ) {
-                return Err(refuse(
-                    "call_service_unavailable",
-                    "Only emergency numbers are available. Wait for mobile service, then try again.",
-                    true,
-                ));
-            }
+        if !matches!(
+            modem.state.as_str(),
+            "registered" | "connecting" | "connected" | "disconnecting"
+        ) {
+            return Err(refuse(
+                "call_service_unavailable",
+                "Only emergency numbers are available. Wait for mobile service, then try again.",
+                true,
+            ));
         }
-        self.backend.create_and_start_call(modem_id, number).await
+        if source == dial_country::DialSource::SavedContactWithoutCountryCode
+            && dial_country::needs_abroad_qualification(number)
+            && (modem.is_roaming() || modem.network_operator_code.is_some())
+        {
+            let sim_home_mcc = if modem.sim_home_mcc.is_some() {
+                modem.sim_home_mcc.clone()
+            } else if let Some(sim_id) = modem.sim_id.as_deref() {
+                self.backend.read_sim_home_mcc(sim_id).await.ok().flatten()
+            } else {
+                None
+            };
+            dial_number =
+                dial_country::qualify_for_dial(number, source, modem, sim_home_mcc.as_deref());
+        }
+        let call = self
+            .backend
+            .create_and_start_call(modem_id, &dial_number)
+            .await?;
+        Ok((call, dial_number))
     }
 
     /// Hangs up a call and tears down its audio bridge without leaking state.
@@ -1392,6 +1486,34 @@ impl CallService {
             });
         }
         Ok(live_voice.pick(&keys.provider_ids))
+    }
+
+    /// Whether the phone's own cascade voice (local Piper runtime + model) can speak on a call now.
+    pub fn local_voice_ready(&self) -> bool {
+        self.voice_kit.cascade_ready()
+    }
+
+    /// Checks whether at least one voice can speak for an agent call (row 2224):
+    /// - if the phone's own local voice is ready, cascade can always speak (`Ok(())`);
+    /// - otherwise a live voice must be planned (`LiveVoicePick::Live`); live voice is verified
+    ///   before accepting on the modem or cutting the microphone, so topping up credit or waiting
+    ///   out a rate limit works on the next call without changing phone settings.
+    pub async fn check_call_voice_ready(
+        &self,
+        owner_id: &str,
+        live_voice: &crate::voice_capabilities::LiveVoiceSettings,
+    ) -> Result<(), String> {
+        use crate::voice_capabilities::LiveVoicePick;
+        if self.local_voice_ready() {
+            return Ok(());
+        }
+        match self.plan_call_voice(owner_id, live_voice).await {
+            Ok(LiveVoicePick::Live { .. }) => Ok(()),
+            Ok(LiveVoicePick::StepByStep { reason }) => {
+                Err(live_voice::no_cascade_voice_note(reason.as_deref()))
+            }
+            Err(_) => Err(live_voice::no_cascade_voice_note(None)),
+        }
     }
 
     /// Hangs up any active calls whose duration reached `policy.max_call_duration_secs`.

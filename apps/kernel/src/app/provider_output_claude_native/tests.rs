@@ -74,6 +74,7 @@ impl ProviderNativeInteractionBridge for RecordingPermissionBridge {
             choice_id: Some("allow_once".to_string()),
             reply: Some("allow".to_string()),
             withdrawn: false,
+            files: Vec::new(),
         })
     }
 }
@@ -3955,6 +3956,7 @@ impl ProviderNativeInteractionBridge for RefusedPermissionBridge {
             choice_id: None,
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         })
     }
 }
@@ -4644,7 +4646,21 @@ mod skill_hook_fakes {
     }
     pub static TYPED_RECEIPTS: std::sync::Mutex<Vec<TypedReceipt>> =
         std::sync::Mutex::new(Vec::new());
-    pub struct DeliverSkill;
+    pub struct DeliverSkill {
+        home: std::path::PathBuf,
+    }
+    impl DeliverSkill {
+        pub fn for_app(app: &DaemonApp) -> Self {
+            Self {
+                home: app
+                    .config()
+                    .user_config_path()
+                    .parent()
+                    .unwrap()
+                    .to_path_buf(),
+            }
+        }
+    }
     impl crate::provider::skill_delivery::SkillPromptBridge for DeliverSkill {
         fn acknowledge_hook_context(
             &self,
@@ -4726,16 +4742,13 @@ mod skill_hook_fakes {
                 home_agent_id: authority.home_agent_id.clone(),
                 leased_agent_id: authority.leased_agent_id.clone(),
             };
-            let home = crate::config::DaemonConfig::default_user_config_path()
-                .parent()
-                .unwrap()
-                .to_path_buf();
+            let home = &self.home;
             let mut hidden_context = String::new();
             let mut loads = Vec::new();
             if let Some(names) = names {
                 for skill in names.resolve(prompt.prompt()) {
                     let cached = crate::skill::transfer::read_cached_skill(
-                        &home,
+                        home,
                         &sync,
                         lease_id,
                         &skill.skill_id,
@@ -4967,8 +4980,8 @@ fn claude_native_receipt_hook_context_keeps_the_selected_skill_body() {
     use skill_hook_fakes::{DeliverSkill, PassthroughPolicy};
     let worktree = crate::test_support::TestWorktree::new("claude-receipt-skill-body");
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
-    app.providers
-        .set_skill_prompt_bridge(std::sync::Arc::new(DeliverSkill));
+    let bridge = std::sync::Arc::new(DeliverSkill::for_app(&app));
+    app.providers.set_skill_prompt_bridge(bridge);
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request())
         .unwrap();
@@ -5091,8 +5104,8 @@ fn claude_native_typed_skill_reaches_the_hook_context() {
     use skill_hook_fakes::{DeliverSkill, PassthroughPolicy};
     let worktree = crate::test_support::TestWorktree::new("claude-typed-skill");
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
-    app.providers
-        .set_skill_prompt_bridge(std::sync::Arc::new(DeliverSkill));
+    let bridge = std::sync::Arc::new(DeliverSkill::for_app(&app));
+    app.providers.set_skill_prompt_bridge(bridge);
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request())
         .unwrap();

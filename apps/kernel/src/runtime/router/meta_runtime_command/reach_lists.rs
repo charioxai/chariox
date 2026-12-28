@@ -25,8 +25,21 @@ impl CommandRouter {
                     }
                 }
             }
-            [first, second, room] if first == "room" && second == "agents" => {
-                match self.runtime_state.owner_room_agents(caller.id(), room) {
+            [first, second, args @ ..] if first == "room" && second == "agents" => {
+                let result = match args {
+                    [] => self.runtime_state.owner_agent_page(session, caller, None),
+                    [flag, after] if flag == "--after" => {
+                        self.runtime_state
+                            .owner_agent_page(session, caller, Some(after))
+                    }
+                    [room] if room != "--after" => {
+                        self.runtime_state.owner_room_agents(caller.id(), room)
+                    }
+                    _ => Err(super::result::meta_command_error(
+                        "usage: room agents [<room-id> | --after <cursor>]",
+                    )),
+                };
+                match result {
                     Ok(response) => response,
                     Err(error) => {
                         return Some(super::result::meta_command_failure_result(command, error));

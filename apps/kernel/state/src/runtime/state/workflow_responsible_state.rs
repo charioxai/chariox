@@ -19,7 +19,7 @@ use crate::session::{
 };
 use crate::transport::relay_peer::{
     PeerAgentAddress, RelayPeerRequest, RelayPeerResponse, ResponsibleTriggerAction,
-    RELAY_PEER_PROTOCOL_VERSION,
+    PEER_AGENT_PROTOCOL_VERSION,
 };
 
 /// The part of a responsible agent's prompt that is the same for every run: the kernel's own
@@ -395,7 +395,7 @@ impl KernelRuntimeState {
                 room.owner_user_id(),
                 agent.kernel_id,
                 RelayPeerRequest::ApplyWorkflowResponsible {
-                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                     action: ResponsibleTriggerAction::Attach,
                     workflow: for_workflow,
                     source,
@@ -436,7 +436,7 @@ impl KernelRuntimeState {
             room.owner_user_id(),
             agent.kernel_id,
             RelayPeerRequest::ApplyWorkflowResponsible {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 action: ResponsibleTriggerAction::Detach,
                 workflow: for_workflow,
                 source,
@@ -885,7 +885,7 @@ impl KernelRuntimeState {
                 &owner,
                 kernel,
                 RelayPeerRequest::SetWorkflowResponsible {
-                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                     sender,
                     room: room.into(),
                     workflow_ref: workflow_ref.into(),
@@ -909,7 +909,7 @@ impl KernelRuntimeState {
     ) -> Result<RelayPeerResponse, DaemonError> {
         match request {
             RelayPeerRequest::SetWorkflowResponsible {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 sender,
                 room,
                 workflow_ref,
@@ -923,7 +923,7 @@ impl KernelRuntimeState {
                     .resolve_workflow_ref(room.id(), &workflow_ref)?;
                 let Some(responsible) = responsible else {
                     return Ok(RelayPeerResponse::WorkflowResponsibleChanged {
-                        protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                         workflow,
                     });
                 };
@@ -949,12 +949,12 @@ impl KernelRuntimeState {
                 self.append_session_durable_event("session.updated", &session, "workflow")
                     .await?;
                 Ok(RelayPeerResponse::WorkflowResponsibleChanged {
-                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                     workflow,
                 })
             }
             RelayPeerRequest::ApplyWorkflowResponsible {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 action,
                 workflow,
                 source,
@@ -980,7 +980,7 @@ impl KernelRuntimeState {
                             )
                             .await?;
                         Ok(RelayPeerResponse::WorkflowResponsibleApplied {
-                            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                             label,
                         })
                     }
@@ -996,11 +996,17 @@ impl KernelRuntimeState {
                             .await?;
                         }
                         Ok(RelayPeerResponse::WorkflowResponsibleApplied {
-                            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                             label: String::new(),
                         })
                     }
                 }
+            }
+            RelayPeerRequest::SetWorkflowResponsible { .. }
+            | RelayPeerRequest::ApplyWorkflowResponsible { .. } => {
+                Err(crate::durable_state::agent_lifecycle::error(
+                    crate::transport::relay_peer::PEER_AGENT_VERSION_MISMATCH,
+                ))
             }
             _ => Err(unavailable()),
         }

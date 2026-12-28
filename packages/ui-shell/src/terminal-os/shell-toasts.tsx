@@ -1,28 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shell-level toast and delete-Undo subscriptions isolated from the root shell component.
-import { memo, useLayoutEffect, useRef, useState } from "react"
+import { memo, useLayoutEffect, useRef } from "react"
 import { agentsOfRoom, createStore, type Navigator } from "@chariox/terminal-domain"
+import type { ReloadNoticeProps } from "./data/ui-surface.js"
 import type { DownloadAnnouncement } from "./download-announcement.js"
 import type { ShellNotice } from "./shell-notice.js"
 import { ActionControl } from "./action-control.js"
+import { FloatingUndoToast } from "./floating-undo-toast.js"
 import { useMessagePlace } from "./message-place.js"
 import { Toast } from "./toast.js"
 import { useStore } from "./use-store.js"
 
 const emptyAgentDeletes = createStore<ReturnType<Navigator["prompts"]["pendingDeletes"]["get"]>>([])
 
-function floatingUndoBottom(doc: Document): string | undefined {
-  const view = doc.defaultView
-  if (!view) return undefined
-  let highestTop = view.innerHeight
-  for (const el of doc.querySelectorAll<HTMLElement>(".prompt-bar, .room-window-footer")) {
-    const box = el.getBoundingClientRect()
-    if (box.height > 0 && box.width > 0 && box.top < highestTop && box.top > view.innerHeight * 0.4) {
-      highestTop = box.top
-    }
-  }
-  const clearance = Math.max(0, Math.ceil(view.innerHeight - highestTop))
-  return clearance > 0 ? `calc(${clearance}px + var(--density-gap))` : undefined
+export function ReloadNotice({ names, onReload, onDismiss }: ReloadNoticeProps) {
+  return (
+    <Toast
+      message={`This page and ${names} are on different versions. Reload the page so agents can open Apps here.`}
+      persistent
+      action={{ label: "Reload", onClick: onReload, actionId: "shell.reload" }}
+      onDismiss={onDismiss}
+    />
+  )
 }
 
 export interface ShellToastsProps {
@@ -73,26 +72,6 @@ export const ShellToasts = memo(function ShellToasts({
     if (![...shell.children].some(child => child.classList.contains("toast"))) delete shell.dataset.hasToast
   }, [host, hasRoomDeletes])
 
-  const [undoBottom, setUndoBottom] = useState<string | undefined>(undefined)
-  useLayoutEffect(() => {
-    if (!latestAgentDelete) { setUndoBottom(undefined); return }
-    const doc = host.ownerDocument
-    const update = () => setUndoBottom(floatingUndoBottom(doc))
-    update()
-    const view = doc.defaultView
-    if (!view) return
-    const ResizeObs = view.ResizeObserver
-    const observer = ResizeObs ? new ResizeObs(update) : null
-    if (observer) {
-      for (const el of doc.querySelectorAll<HTMLElement>(".prompt-bar, .room-window-footer")) observer.observe(el)
-    }
-    view.addEventListener("resize", update)
-    return () => {
-      observer?.disconnect()
-      view.removeEventListener("resize", update)
-    }
-  }, [host, latestAgentDelete])
-
   return (
     <>
       {!hasRoomDeletes ? (
@@ -117,12 +96,15 @@ export const ShellToasts = memo(function ShellToasts({
         <RoomDeleted key={`${latestRoomDelete.kernelId}\n${latestRoomDelete.roomId}`} roomId={latestRoomDelete.roomId} title={latestRoomDelete.title} undo={() => navigator.undoRoomDelete(latestRoomDelete.kernelId, latestRoomDelete.roomId)} />
       ) : null}
       {latestAgentDelete ? (
-        <div className="ds-toast-region" style={undoBottom ? { bottom: undoBottom } : undefined} onKeyDown={event => event.stopPropagation()}>
-          <div key={`${latestAgentDelete.agent.kernelId}/${latestAgentDelete.agent.sessionId}/${latestAgentDelete.agent.agentId}`} className="ds-toast" role="status" data-undo-delete={latestAgentDelete.agent.agentId}>
-            <span className="ds-toast-message">{`${deletedAgentName} deleted`}</span>
-            <ActionControl action="agent.undo_delete"><button type="button" className="window-tab-action" data-action="undo-delete" onClick={() => navigator.prompts.undoDelete(latestAgentDelete.agent)}>Undo</button></ActionControl>
-          </div>
-        </div>
+        <FloatingUndoToast
+          host={host}
+          toastKey={`${latestAgentDelete.agent.kernelId}/${latestAgentDelete.agent.sessionId}/${latestAgentDelete.agent.agentId}`}
+          undoId={latestAgentDelete.agent.agentId}
+          message={`${deletedAgentName} deleted`}
+          action="agent.undo_delete"
+          buttonAction="undo-delete"
+          onUndo={() => navigator.prompts.undoDelete(latestAgentDelete.agent)}
+        />
       ) : null}
     </>
   )

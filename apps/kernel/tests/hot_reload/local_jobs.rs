@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
 fn a_local_job_completes_once_with_its_output_after_two_hot_reloads() {
-    let scratch = std::env::temp_dir().join(format!("hr-job-{}", std::process::id()));
+    let scratch = TestTempDir::new("hr-job");
     let record = scratch.join("record");
     let mut env = ready_codex(&scratch, &record);
     env.push((
@@ -239,7 +241,7 @@ async fn wait_for(label: &str, mut predicate: impl FnMut() -> bool) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_corrupt_local_job_entry_ends_its_command_and_closes_its_pipes_while_another_job_continues() {
-    let scratch = std::env::temp_dir().join(format!("hr-job-reject-{}", std::process::id()));
+    let scratch = TestTempDir::new("hr-job-reject");
     let record = scratch.join("record");
     let mut env = ready_codex(&scratch, &record);
     env.push((

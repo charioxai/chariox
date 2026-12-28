@@ -348,6 +348,45 @@ pub async fn list_live_kernels_for_machine_over(
     }
 }
 
+/// What a name given by an agent or a person names.
+pub enum NamedPeer {
+    Kernel(Box<RelayKernelPresence>),
+    /// The live kernels of the machine of that name; none if there is no such machine now.
+    Machine(Vec<RelayKernelPresence>),
+}
+
+/// The kernel `named` names or, if there is none, the kernels of the machine of that name.
+///
+/// Cloud's list is asked a bounded number of times, so both looks can have used a list from
+/// before this call: a machine that connected since is not in it. If both found nothing, `wait`
+/// has this wait until the list may be asked for again, at most the 5 s it is kept, and look once
+/// more.
+pub async fn find_kernel_or_machine(
+    config: &DaemonConfig,
+    named: &str,
+    wait: bool,
+) -> Result<NamedPeer, DaemonError> {
+    let since = tokio::time::Instant::now();
+    let mut again = false;
+    loop {
+        match get_live_kernel(config, named).await {
+            Ok(kernel) => return Ok(NamedPeer::Kernel(Box::new(kernel))),
+            Err(error @ DaemonError::CloudDiscoveryLimited { .. }) => return Err(error),
+            Err(_) => {}
+        }
+        let looked = tokio::time::Instant::now();
+        let kernels = list_live_kernels_for_machine(config, named).await?;
+        if !kernels.is_empty()
+            || again
+            || !wait
+            || !authorization::wait_for_newer_list(config, named, since, looked).await
+        {
+            return Ok(NamedPeer::Machine(kernels));
+        }
+        again = true;
+    }
+}
+
 pub async fn get_live_kernel(
     config: &DaemonConfig,
     kernel_ref: &str,
@@ -661,12 +700,20 @@ async fn query_relay_once_body(
     query: RelayMetadataQuery,
     #[cfg(any(test, feature = "test-support"))] mut trace: Option<&mut TemporaryPeerTestTrace>,
 ) -> Result<RelayEnvelope, DaemonError> {
-    let discovery_config =
-        crate::runtime::cloud_api_client::relay_metadata_discovery_config_granting(
-            config,
-            authorization::GrantedKernels::for_query(&query),
-        )
-        .await?;
+    use crate::runtime::cloud_api_client::{
+        relay_metadata_discovery_config_granting, relay_metadata_discovery_config_to_find,
+    };
+    let discovery_config = match &query {
+        // The kernel may have connected after the kept list was read. A grant from that list
+        // hides it from the relay's answer.
+        RelayMetadataQuery::GetLiveKernel { kernel_ref } => {
+            relay_metadata_discovery_config_to_find(config, kernel_ref, Duration::ZERO).await?
+        }
+        _ => {
+            let granted = authorization::GrantedKernels::for_query(&query);
+            relay_metadata_discovery_config_granting(config, granted).await?
+        }
+    };
     if discovery_config.cloud_relay.is_some() {
         return inventory_batches::query(&discovery_config, main, query).await;
     }
@@ -1125,3 +1172,5 @@ mod tests {
 
 #[cfg(test)]
 mod authorization_tests;
+#[cfg(test)]
+mod grant_wait_tests;

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::local::{
     GetTerminalCommandCatalogRequest, TerminalCommandCatalog,
@@ -8,6 +10,7 @@ use crate::local::{
 mod account_kernels;
 mod account_limits;
 mod agent_deadline;
+mod agent_finished_cleanup;
 mod agent_instructions;
 mod agent_lifecycle;
 mod agent_liveness;
@@ -66,6 +69,7 @@ mod machine_acquire;
 mod machine_billed_cost;
 mod machine_name;
 mod machine_presence;
+mod machines_without_asking;
 mod managed_activity;
 mod managed_context;
 mod managed_environment;
@@ -152,6 +156,7 @@ fn history_page_entry(
                 _ => None,
             },
             kind,
+            notice_kind: None,
             notice_reason: None,
             merge_key: None,
             source: None,

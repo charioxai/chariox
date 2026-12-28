@@ -22,7 +22,7 @@ use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeIntera
 use std::sync::Arc;
 
 pub const BLUETOOTH_PAIR_OPERATION: &str = "bluetooth-pair:";
-const BLUETOOTH_PAIR_CARD_PREFIX: &str = "bluetooth-pair-";
+pub const BLUETOOTH_PAIR_CARD_PREFIX: &str = "bluetooth-pair-";
 const BLUETOOTH_PAIR_CHOICE: &str = "pair";
 const BLUETOOTH_DECLINE_CHOICE: &str = "do_not_pair";
 const BLUETOOTH_CODE_CHOICE: &str = "code";
@@ -124,6 +124,14 @@ impl KernelRuntimeState {
         self.owned.device.handle(command).await
     }
 
+    fn is_owner_terminal_or_own_agent(&self, caller: &KernelCommand) -> bool {
+        let user = crate::runtime::command::command_caller_user_id(caller);
+        (caller.forwarded_for_agent.is_none()
+            && caller.is_terminal_caller()
+            && self.acts_for_kernel_owner(&user))
+            || self.is_owners_own_agent(caller)
+    }
+
     #[cfg(all(
         any(test, feature = "test-support"),
         target_os = "linux",
@@ -212,8 +220,9 @@ impl KernelRuntimeState {
         };
         let pairing = match &command {
             DeviceCommand::Bluetooth(BluetoothCommand::Pair { .. }) => {
-                // A person's tap on Pair is their yes. Anyone else's pairing waits for one.
-                if !caller.is_terminal_caller() {
+                // Row 2248: the owner's tap or the owner's own agent pairs directly with no
+                // pre-pair card. Outside agents and guests still wait for the owner's yes.
+                if !self.is_owner_terminal_or_own_agent(caller) {
                     self.ask_to_pair(services, &command).await?;
                 }
                 Some(self.bluetooth_pairing_asker())
@@ -400,7 +409,10 @@ impl KernelRuntimeState {
         let agent = caller.caller.is_agent();
         let actor = connectivity_actor_label(caller);
 
-        if agent {
+        // The owner's own agent changes it at once, from another of the owner's machines too: who
+        // wrote in its turn there is not known here. Anyone else's agent, and the owner's on a
+        // guest's words, waits for the owner's yes.
+        if (agent || caller.forwarded_for_agent.is_some()) && !self.is_owners_own_agent(caller) {
             self.request_connectivity_agent_approval(&owner, &actor, change, revert_secs)
                 .await?;
         }
@@ -902,7 +914,10 @@ impl KernelRuntimeState {
         if matches!(command, L::Status {}) {
             return services.location_for(command, None).await;
         }
-        if caller.is_terminal_caller() {
+        if caller.is_terminal_caller()
+            || (matches!(command, L::SetEnabled { .. } | L::SetAgents { .. })
+                && self.is_owner_assistant(caller))
+        {
             if matches!(command, L::Current {} | L::Summary {} | L::Track { .. })
                 && !caller.same_computer
             {
@@ -952,6 +967,20 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Whether the owner's consent comes with what `caller` asks for: one of the owner's own agents
+    /// asks, and no guest wrote in its turn. An agent on another kernel brings it only when that
+    /// kernel vouches that the person asked, because who wrote in its turn is not known here.
+    pub fn carries_owners_consent(&self, caller: &KernelCommand) -> bool {
+        self.is_owners_own_agent(caller)
+            && !matches!(
+                &caller.forwarded_for_agent,
+                Some(crate::runtime::command::ForwardedAgent::InChariox {
+                    person_asked: false,
+                    ..
+                })
+            )
+    }
+
     /// Whether `caller` is one of this kernel owner's own Chariox agents AND the owner wrote in
     /// its current turn (never an outside agent, guest, guest-written turn, or an agent acting on
     /// its own from a timer, schedule or event).
@@ -970,6 +999,109 @@ impl KernelRuntimeState {
                     && self.reach_person_asked(&caller.caller.caller_id)
             }
         }
+    }
+
+    /// Consent metadata for an App install asked by one of the kernel owner's own Chariox agents
+    /// in a turn the person started (Row 2571). `None` for outside agents, guests, direct human
+    /// UI clicks, and autonomous timer/schedule/event turns.
+    pub fn owner_agent_install_consent_for_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::durable_state::app_installation_operations::OwnerTurnConsent> {
+        let session = self.owned.session_store.get_session(session_id).ok()?;
+        if !self.acts_for_kernel_owner(session.owner_user_id()) {
+            return None;
+        }
+        if self.agent_sends_for_a_guest(agent_id)
+            || self.a_guest_wrote_in_the_turn(&session, agent_id)
+        {
+            return None;
+        }
+        let prompt = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)?;
+        prompt.person_asked_at_ms()?;
+        let agent_name = self
+            .owned
+            .agent_store
+            .get_agent(agent_id)
+            .ok()
+            .and_then(|agent| {
+                agent
+                    .alias()
+                    .map(str::trim)
+                    .filter(|alias| !alias.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "Assistant".to_owned());
+        Some(
+            crate::durable_state::app_installation_operations::OwnerTurnConsent {
+                agent_id: agent_id.to_owned(),
+                agent_name,
+                session_id: session_id.to_owned(),
+                turn_id: prompt.id().to_owned(),
+            },
+        )
+    }
+
+    /// The same consent check for a `KernelCommand` caller (e.g. `chariox_kernel_request`
+    /// `Store` / `BeginAppInstall` / `BeginAppUpdate`).
+    pub fn owner_agent_install_consent(
+        &self,
+        caller: &KernelCommand,
+    ) -> Option<crate::durable_state::app_installation_operations::OwnerTurnConsent> {
+        if !self.owner_agent_asked_by_person(caller) {
+            return None;
+        }
+        match &caller.forwarded_for_agent {
+            Some(crate::runtime::command::ForwardedAgent::InChariox {
+                kernel,
+                grant_id,
+                person_asked: true,
+            }) => Some(
+                crate::durable_state::app_installation_operations::OwnerTurnConsent {
+                    agent_id: format!("{kernel}:{grant_id}"),
+                    agent_name: grant_id.clone(),
+                    session_id: caller.session_id.clone().unwrap_or_default(),
+                    turn_id: caller.command_id.clone(),
+                },
+            ),
+            Some(_) => None,
+            None => {
+                let reach = self.reach_for_id(&caller.caller.caller_id)?;
+                let session_id = self.reach_agent_session_id(&reach.agent_id)?;
+                self.owner_agent_install_consent_for_run(&session_id, &reach.agent_id)
+            }
+        }
+    }
+
+    /// Posts one plain-language line in the conversation where the owner's agent installed an App
+    /// on the owner's turn consent, naming what was installed and what access it may use (Row 2571).
+    pub fn record_owner_agent_install_notice(
+        &self,
+        consent: &crate::durable_state::app_installation_operations::OwnerTurnConsent,
+        message: String,
+    ) {
+        if consent.session_id.trim().is_empty() {
+            return;
+        }
+        let recipients = self
+            .owned
+            .attachment_store
+            .list_session_attachment_ids(&consent.session_id);
+        let entry = crate::history::SessionHistoryEntry::notice(
+            &consent.session_id,
+            None,
+            Some(&consent.agent_id),
+            message,
+        );
+        self.owned.record_notice_entry_in_turn(
+            entry,
+            recipients,
+            (!consent.turn_id.trim().is_empty()).then_some(consent.turn_id.as_str()),
+        );
     }
 
     async fn camera_request_for_caller(

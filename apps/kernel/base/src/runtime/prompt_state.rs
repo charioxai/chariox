@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -363,6 +366,10 @@ pub struct PromptStateOwner {
     provider_launch_admission: Arc<std::sync::RwLock<ProviderLaunchAdmission>>,
     has_provider_launch_waiters: Arc<std::sync::atomic::AtomicBool>,
     provider_launch_waiter_notify: Arc<tokio::sync::Notify>,
+    /// Wakes the finished-task publisher when an agent's active or queued prompt leaves, so a
+    /// finished task that waited for the agent to be between turns publishes without waiting for
+    /// another ledger commit.
+    prompt_cleared: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -480,6 +487,15 @@ impl PromptStateOwner {
 
     pub fn provider_launch_waiter_notify(&self) -> &Arc<tokio::sync::Notify> {
         &self.provider_launch_waiter_notify
+    }
+
+    fn notify_prompt_cleared(&self) {
+        self.prompt_cleared.notify_one();
+    }
+
+    /// Returns when an agent's active or queued prompt left since the last return.
+    pub async fn prompt_cleared(&self) {
+        self.prompt_cleared.notified().await;
     }
 
     fn mark_provider_launch_waiters(&self) {
@@ -672,8 +688,13 @@ impl PromptStateOwner {
         if settled.launch_wait().is_some() {
             self.mark_provider_launch_waiters();
         }
+        let cleared = next.is_none();
         state.set_active_prompt(next);
         state.queued_prompts = queued;
+        drop(owner);
+        if cleared {
+            self.notify_prompt_cleared();
+        }
         Ok(Some(settled))
     }
 
@@ -1312,6 +1333,8 @@ impl PromptStateOwner {
         }
         let mut completed = state.take_active_prompt()?;
         completed.set_status(PromptStatus::Completed);
+        drop(owner);
+        self.notify_prompt_cleared();
         Some(completed)
     }
 
@@ -1339,6 +1362,8 @@ impl PromptStateOwner {
             .take_active_prompt()
             .expect("the active prompt was checked above under this lock");
         completed.set_status(PromptStatus::Completed);
+        drop(owner);
+        self.notify_prompt_cleared();
         Ok(Some(completed))
     }
 
@@ -1362,6 +1387,8 @@ impl PromptStateOwner {
         }
         let mut completed = state.take_active_prompt()?;
         completed.set_status(PromptStatus::Completed);
+        drop(owner);
+        self.notify_prompt_cleared();
         Some(completed)
     }
 
@@ -1377,6 +1404,8 @@ impl PromptStateOwner {
         let state = owner.ensure_agent_state(session, agent_id);
         let mut cancelled = state.take_active_prompt()?;
         cancelled.set_status(PromptStatus::Cancelled);
+        drop(owner);
+        self.notify_prompt_cleared();
         Some(cancelled)
     }
 
@@ -1399,7 +1428,12 @@ impl PromptStateOwner {
         {
             return None;
         }
-        state.take_active_prompt()
+        let taken = state.take_active_prompt();
+        drop(owner);
+        if taken.is_some() {
+            self.notify_prompt_cleared();
+        }
+        taken
     }
 
     /// Puts back a turn whose removal was not written, keeping every prompt queued meanwhile. Its
@@ -2462,6 +2496,8 @@ impl PromptStateOwner {
                     .is_some_and(|active| active.is_external())
                 {
                     state.set_active_prompt(None);
+                    drop(owner);
+                    self.notify_prompt_cleared();
                     return true;
                 }
                 false
@@ -2491,6 +2527,10 @@ impl PromptStateOwner {
         let state = owner.ensure_agent_state(session, agent_id);
         let removed = state.queued_prompts.len();
         state.queued_prompts.clear();
+        drop(owner);
+        if removed > 0 {
+            self.notify_prompt_cleared();
+        }
         removed
     }
 
@@ -2523,7 +2563,12 @@ impl PromptStateOwner {
         state
             .queued_prompts
             .retain(|prompt| !prompt.notification_expired(now) || prompt.remote_steer_reserved());
-        before - state.queued_prompts.len()
+        let removed = before - state.queued_prompts.len();
+        drop(owner);
+        if removed > 0 {
+            self.notify_prompt_cleared();
+        }
+        removed
     }
 
     pub fn remove_queued_prompt(
@@ -2540,7 +2585,12 @@ impl PromptStateOwner {
             .queued_prompts
             .iter()
             .position(|prompt| prompt.id() == prompt_id)?;
-        state.queued_prompts.remove(index)
+        let removed = state.queued_prompts.remove(index);
+        drop(owner);
+        if removed.is_some() {
+            self.notify_prompt_cleared();
+        }
+        removed
     }
 
     /// Puts back a prompt `remove_queued_prompt` took out, at its old place.
@@ -2747,9 +2797,13 @@ impl PromptStateOwner {
             .keys()
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
+        let mut cleared = false;
         owner.states.retain(|key, state| {
             if key.session_id != session.id() || restored_agent_ids.contains(&key.agent_id) {
                 return true;
+            }
+            if state.active_prompt.is_some() || !state.queued_prompts.is_empty() {
+                cleared = true;
             }
             // Keep only an idle agent's sudo hold; the mirror has no prompts.
             state.sudo_entry_id = None;
@@ -2784,14 +2838,34 @@ impl PromptStateOwner {
                 && restored.queued_prompts.is_empty()
                 && restored.sudo_work.is_none()
             {
-                owner
+                if owner
                     .states
-                    .remove(&PromptStateKey::new(session.id(), agent_id));
+                    .remove(&PromptStateKey::new(session.id(), agent_id))
+                    .is_some_and(|prev| {
+                        prev.active_prompt.is_some() || !prev.queued_prompts.is_empty()
+                    })
+                {
+                    cleared = true;
+                }
             } else {
+                if owner
+                    .states
+                    .get(&PromptStateKey::new(session.id(), agent_id))
+                    .is_some_and(|prev| {
+                        (prev.active_prompt.is_some() && restored.active_prompt.is_none())
+                            || prev.queued_prompts.len() > restored.queued_prompts.len()
+                    })
+                {
+                    cleared = true;
+                }
                 owner
                     .states
                     .insert(PromptStateKey::new(session.id(), agent_id), restored);
             }
+        }
+        drop(owner);
+        if cleared {
+            self.notify_prompt_cleared();
         }
     }
 
@@ -2911,6 +2985,10 @@ impl PromptStateOwner {
                     state.queued_prompts.push_back(prompt);
                 }
             }
+        }
+        drop(owner);
+        if !removed.is_empty() {
+            self.notify_prompt_cleared();
         }
         removed
     }

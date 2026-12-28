@@ -954,3 +954,476 @@ async fn row1649_resume_is_refused_until_the_goals_first_message_arrived() {
     );
     assert!(room.queued(agent).is_empty(), "the work is sent once");
 }
+
+/// Row 2092: while a provider run is starting for a message, another device or reloaded view
+/// sees the agent as working in both session agent_activity and the Room list, and stopping the
+/// start returns both to idle. An idle launch without a message stays idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2092_another_device_sees_starting_agent_as_working_in_activity_and_room_list() {
+    use crate::runtime::projection::{AgentPromptRuntimeStatus, AgentRuntimeStatus};
+    use crate::runtime::room_list_projection::{
+        build_room_list_snapshot_from_cached_shared, RoomListCaller,
+        RoomListSessionSummaryProjectionStore,
+    };
+    let room = Room::new(2);
+    let (starting_agent, idle_agent) = (room.agents[0].as_str(), room.agents[1].as_str());
+    let summary_projection = RoomListSessionSummaryProjectionStore::default();
+    let config_projection = room.runtime.owned.config_projection.clone();
+    let caller = RoomListCaller::new(crate::session::DEFAULT_LOCAL_USER_ID, &config_projection);
+    let room_list = || {
+        let (sessions, working_agents, session_revision, working_generation) =
+            room.runtime.owned.session_projection.room_list_snapshot();
+        let sessions = sessions.unwrap_or_default();
+        build_room_list_snapshot_from_cached_shared(
+            sessions.as_ref(),
+            session_revision,
+            &summary_projection,
+            &room.runtime.owned.metaagent_events,
+            working_generation,
+            &working_agents,
+            &[],
+            &[],
+            Vec::new(),
+            false,
+            None,
+            crate::local::RelayStatus {
+                local_daemon_protocol_version: crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                runtime_process_identity: None,
+                capabilities: Vec::new(),
+                configured: false,
+                connected: false,
+                relay_url: None,
+                registration_refused: None,
+                relay_token_configured: false,
+                daemon_id: "daemon".to_string(),
+                machine_id: "machine".to_string(),
+                machine_alias: None,
+                os_machine_name: None,
+                machine_name_chosen: false,
+            },
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            crate::session::unix_epoch_ms(),
+            &caller,
+        )
+        .expect("room list snapshot builds")
+    };
+
+    // Before submitting: both agents are idle in agent_activity and in the Room list.
+    let session = room.runtime.owned.session_snapshot(&room.session).unwrap();
+    let before_activity = room.runtime.agent_activity_for_session(&session);
+    assert_eq!(
+        before_activity[starting_agent].status,
+        AgentRuntimeStatus::Idle
+    );
+    assert!(!before_activity[starting_agent].busy);
+    let before_list = room_list();
+    let before_room = before_list
+        .sessions
+        .iter()
+        .find(|s| s.id == room.session)
+        .unwrap();
+    assert_eq!(before_room.activity.working_agent_count, 0);
+
+    let seq_before = room.runtime.owned.session_projection.change_sequence();
+    let session_seq_before = room
+        .runtime
+        .owned
+        .session_projection
+        .session_change_sequence(&room.session);
+
+    let hold = ProviderInitializationHold::install(starting_agent, HOLD_LIMIT);
+    let submission = room.submit(starting_agent, "hello while starting", false);
+    until("the start is held", || hold.holding()).await;
+
+    // Subscriptions were notified and both projections report the starting agent as working.
+    assert!(
+        room.runtime.owned.session_projection.change_sequence() > seq_before,
+        "room list subscribers must wake when a prompt starts a provider run"
+    );
+    assert!(
+        room.runtime
+            .owned
+            .session_projection
+            .session_change_sequence(&room.session)
+            > session_seq_before,
+        "session subscribers must wake when a prompt starts a provider run"
+    );
+    let during_session = room.runtime.owned.session_snapshot(&room.session).unwrap();
+    let during_activity = room.runtime.agent_activity_for_session(&during_session);
+    let entry = &during_activity[starting_agent];
+    assert_eq!(entry.status, AgentRuntimeStatus::Working);
+    assert!(entry.busy);
+    assert_eq!(entry.prompt_status, AgentPromptRuntimeStatus::Dispatching);
+    assert!(entry.active_turn.is_none());
+    assert!(!entry.unread_idle_output);
+    assert!(!entry.waiting);
+    assert_eq!(during_activity[idle_agent].status, AgentRuntimeStatus::Idle);
+    assert!(!during_activity[idle_agent].busy);
+
+    let lightweight = room
+        .runtime
+        .agent_activity_status_for_session(&during_session);
+    assert_eq!(
+        lightweight[starting_agent].status,
+        AgentRuntimeStatus::Working
+    );
+    assert!(lightweight[starting_agent].busy);
+
+    let during_list = room_list();
+    let during_room = during_list
+        .sessions
+        .iter()
+        .find(|s| s.id == room.session)
+        .unwrap();
+    let starting_summary = during_room
+        .agents
+        .iter()
+        .find(|agent| agent.id == starting_agent)
+        .unwrap();
+    let idle_summary = during_room
+        .agents
+        .iter()
+        .find(|agent| agent.id == idle_agent)
+        .unwrap();
+    assert!(starting_summary.activity.working);
+    assert!(!starting_summary.activity.waiting);
+    assert!(!starting_summary.activity.unread_idle_output);
+    assert_eq!(during_room.activity.working_agent_count, 1);
+    assert!(!idle_summary.activity.working);
+
+    // Stopping the starting run settles the turn as cancelled and returns both views to idle.
+    room.stop_held_start(starting_agent, hold).await;
+    room.ended_as_stopped(starting_agent, submission).await;
+
+    let after_session = room.runtime.owned.session_snapshot(&room.session).unwrap();
+    let after_activity = room.runtime.agent_activity_for_session(&after_session);
+    assert_eq!(
+        after_activity[starting_agent].status,
+        AgentRuntimeStatus::Idle
+    );
+    assert!(!after_activity[starting_agent].busy);
+    let after_list = room_list();
+    let after_room = after_list
+        .sessions
+        .iter()
+        .find(|s| s.id == room.session)
+        .unwrap();
+    assert_eq!(after_room.activity.working_agent_count, 0);
+    assert!(
+        !after_room
+            .agents
+            .iter()
+            .find(|agent| agent.id == starting_agent)
+            .unwrap()
+            .activity
+            .working
+    );
+}
+
+/// Row 2058: Pressing Stop while `SubmitPrompt` is still fetching the OpenCode model list — before
+/// the agent's own provider run enters `Starting` — must answer immediately and settle the prompt
+/// as stopped without waiting for the catalog fetch or starting the agent's OpenCode server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2058_stop_during_opencode_catalog_fetch_before_server_start_answers_immediately() {
+    crate::test_support::isolated_env_test!();
+    use std::os::unix::fs::PermissionsExt;
+
+    let worktree = crate::test_support::TestWorktree::new("row2058-stop-before-start");
+    let started_marker = worktree.path().join("catalog-started");
+    let release_marker = worktree.path().join("catalog-release");
+    let fake_opencode = worktree.path().join("fake-opencode.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         for a in \"$@\"; do\n\
+           if [ \"$a\" = serve ]; then\n\
+             echo started > \"{}\"\n\
+             i=0\n\
+             while [ ! -f \"{}\" ] && [ \"$i\" -lt 300 ]; do\n\
+               sleep 0.05\n\
+               i=$((i + 1))\n\
+             done\n\
+             exit 1\n\
+           fi\n\
+         done\n\
+         exit 0\n",
+        started_marker.display(),
+        release_marker.display(),
+    );
+    std::fs::write(&fake_opencode, script).unwrap();
+    std::fs::set_permissions(&fake_opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    struct RestoreEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+        release_marker: std::path::PathBuf,
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.release_marker, "release");
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+    let _restore = RestoreEnv {
+        key: "CHARIOX_OPENCODE_BIN",
+        previous: std::env::var_os("CHARIOX_OPENCODE_BIN"),
+        release_marker: release_marker.clone(),
+    };
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &fake_opencode);
+
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "opencode".into(),
+                account_profile: Some("default".into()),
+                model: Some("opencode/big-pickle".into()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2058-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let router = Arc::new(
+        crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ),
+    );
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment.id().to_string();
+
+    let submit_router = Arc::clone(&router);
+    let submit_req =
+        crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: session_id.clone(),
+            attachment_id: attachment_id.clone(),
+            target_agent_id: Some(agent_id.clone()),
+            prompt: "hello before server starts".into(),
+            attachments: Vec::new(),
+        });
+    let submit = tokio::spawn(async move {
+        let cmd = crate::runtime::command::KernelCommand::from_local_request(
+            "row2058-submit",
+            None,
+            None,
+            &submit_req,
+        );
+        submit_router.dispatch(cmd, submit_req).await
+    });
+
+    until("OpenCode catalog fetch started", || started_marker.exists()).await;
+    let runtime = router.runtime_state();
+    assert!(
+        runtime
+            .starting_run_id_without_active_prompt(&session_id, &agent_id)
+            .is_none(),
+        "no Starting provider run exists yet while fetching the OpenCode model list"
+    );
+
+    let stop_req = crate::local::LocalDaemonRequest::CancelActivePrompt(
+        crate::local::CancelActivePromptRequest {
+            session_id: session_id.clone(),
+            attachment_id: attachment_id.clone(),
+            target_agent_id: Some(agent_id.clone()),
+            expected_prompt_id: None,
+            expected_stop_ends: None,
+        },
+    );
+    let stop_cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "row2058-stop",
+        None,
+        None,
+        &stop_req,
+    );
+    let stop_response =
+        tokio::time::timeout(Duration::from_secs(2), router.dispatch(stop_cmd, stop_req))
+            .await
+            .expect("Stop must not wait behind the OpenCode catalog fetch")
+            .expect("Stop before server start must succeed");
+    let crate::local::LocalDaemonResponse::AgentTaskUpdated { task, .. } = &stop_response else {
+        panic!("expected AgentTaskUpdated (AgentWorkUpdated) when stopping during pre-start preparation, got: {stop_response:?}");
+    };
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+        "early Stop must cancel the admitted task rather than reporting NothingToStop"
+    );
+
+    let submit_result = tokio::time::timeout(Duration::from_secs(2), submit)
+        .await
+        .expect("SubmitPrompt must unblock promptly when stopped during catalog fetch")
+        .unwrap();
+    let Ok(crate::local::LocalDaemonResponse::PromptSubmitted {
+        outcome: PromptSubmissionOutcome::Started { prompt },
+        ..
+    }) = &submit_result
+    else {
+        panic!(
+            "a prompt stopped before server start must settle as a stopped turn: {submit_result:?}"
+        );
+    };
+    assert_eq!(prompt.target_agent_id(), agent_id);
+    assert_eq!(task.prompt_id, prompt.id());
+    assert_eq!(
+        runtime
+            .owned
+            .durable_state_store
+            .agent_task(prompt.id())
+            .unwrap()
+            .expect("cancelled task stays recorded")
+            .state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+    );
+    assert!(
+        runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&session_id, &agent_id)
+            .is_none(),
+        "stopping during catalog fetch must not start the agent's own OpenCode server"
+    );
+    let snapshot = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&snapshot, &agent_id)
+        .is_none());
+    // Release the background catalog probe so its stub script exits before TestWorktree drops.
+    let _ = std::fs::write(&release_marker, "release");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2058_pre_start_error_withdraws_admitted_agent_task() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row2058-pre-start-err");
+    let failing_bin = worktree.path().join("missing-opencode");
+    struct RestoreEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+    let _restore = RestoreEnv {
+        key: "CHARIOX_OPENCODE_BIN",
+        previous: std::env::var_os("CHARIOX_OPENCODE_BIN"),
+    };
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &failing_bin);
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "opencode".into(),
+                account_profile: Some("default".into()),
+                model: Some("opencode/big-pickle".into()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2058-err-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let router = Arc::new(
+        crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ),
+    );
+    let submit_req =
+        crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: session.id().to_string(),
+            attachment_id: attachment.id().to_string(),
+            target_agent_id: Some(agent.id().to_string()),
+            prompt: "fails before server start".into(),
+            attachments: Vec::new(),
+        });
+    let cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "row2058-err-submit",
+        None,
+        None,
+        &submit_req,
+    );
+    let err = tokio::time::timeout(Duration::from_secs(10), router.dispatch(cmd, submit_req))
+        .await
+        .expect("missing OpenCode binary must fail promptly")
+        .expect_err("missing OpenCode binary must fail prompt submission");
+    assert!(!err.to_string().is_empty());
+    let tasks = router
+        .runtime_state()
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(session.id()), Some(agent.id()))
+        .unwrap();
+    assert!(
+        tasks.is_empty(),
+        "failed pre-start preparation must withdraw its admitted agent task (A02): {tasks:?}"
+    );
+}
+
+#[test]
+fn row2058_preparing_prompt_start_handoff_is_atomic() {
+    let store = crate::provider::ProviderProcessServiceStore::new(
+        crate::provider::ProviderProcessService::new(),
+    );
+    let mut guard = store.begin_preparing_prompt_start("room-1", "agent-1");
+    let id = store
+        .preparing_prompt_start_id("room-1", "agent-1")
+        .expect("active preparation id");
+    assert!(store.stop_preparing_prompt_start(
+        "room-1",
+        "agent-1",
+        id,
+        crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
+    ));
+    assert!(guard.cancellation().is_cancelled());
+    assert_eq!(
+        guard.finish_and_take_stopped_by(),
+        Some(crate::durable_state::agent_lifecycle::CancelInitiator::Owner)
+    );
+    assert!(store
+        .preparing_prompt_start_id("room-1", "agent-1")
+        .is_none());
+
+    // Once finish_and_take_stopped_by completes without Stop, a late Stop sees false so the
+    // caller falls through to the newly registered Starting run.
+    let mut second = store.begin_preparing_prompt_start("room-1", "agent-1");
+    let second_id = store
+        .preparing_prompt_start_id("room-1", "agent-1")
+        .expect("second active preparation id");
+    assert_eq!(second.finish_and_take_stopped_by(), None);
+    assert!(!store.stop_preparing_prompt_start(
+        "room-1",
+        "agent-1",
+        second_id,
+        crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
+    ));
+}

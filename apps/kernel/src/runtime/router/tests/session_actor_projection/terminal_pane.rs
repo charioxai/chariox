@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Claude Code's own terminal as an agent pane, through the kernel's MCP HTTP endpoint the
 //! terminal uses: its status line, cards as elicitation dialogs, and settings it reports.
 use super::*;
@@ -218,13 +220,15 @@ async fn next_message(stream: &mut Incoming, method: &str, within: Duration) -> 
 async fn a_card_opens_as_claudes_own_dialog_and_one_answer_there_closes_it_everywhere() {
     let terminal = terminal().await;
     let mut stream = terminal.stream().await;
-    let resolved = terminal.raise(question("ask", &terminal.agent_id)).await;
+    let resolved = terminal
+        .raise(question("ask-dialog-answer", &terminal.agent_id))
+        .await;
 
     let dialog = next_message(&mut stream, "elicitation/create", Duration::from_secs(3))
         .await
         .expect("the card opens as an elicitation dialog in the terminal");
     assert_eq!(dialog["params"]["mode"], "form");
-    assert_eq!(dialog["params"]["message"], "Question ask");
+    assert_eq!(dialog["params"]["message"], "Question ask-dialog-answer");
     assert_eq!(
         dialog["params"]["requestedSchema"]["properties"]["choice"]["oneOf"],
         json!([{ "const": "allow", "title": "Allow" }, { "const": "deny", "title": "Deny" }])
@@ -257,18 +261,21 @@ async fn a_card_opens_as_claudes_own_dialog_and_one_answer_there_closes_it_every
 async fn a_card_answered_in_another_client_closes_the_terminal_dialog_within_two_seconds() {
     let terminal = terminal().await;
     let mut stream = terminal.stream().await;
-    let _resolved = terminal.raise(question("ask", &terminal.agent_id)).await;
+    let _resolved = terminal
+        .raise(question("ask-other-client", &terminal.agent_id))
+        .await;
     let dialog = next_message(&mut stream, "elicitation/create", Duration::from_secs(3))
         .await
         .expect("the card opens in the terminal");
 
     let request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
         session_id: terminal.session_id.clone(),
-        interaction_id: "ask".into(),
+        interaction_id: "ask-other-client".into(),
         choice_id: "allow".into(),
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     let command = KernelCommand::from_local_request("web", None, None, &request);
     terminal
@@ -291,7 +298,9 @@ async fn a_card_answered_in_another_client_closes_the_terminal_dialog_within_two
 async fn a_dismissed_dialog_leaves_the_card_open_and_does_not_reopen() {
     let terminal = terminal().await;
     let mut stream = terminal.stream().await;
-    let _resolved = terminal.raise(question("ask", &terminal.agent_id)).await;
+    let _resolved = terminal
+        .raise(question("ask-dismissed", &terminal.agent_id))
+        .await;
     let dialog = next_message(&mut stream, "elicitation/create", Duration::from_secs(3))
         .await
         .expect("the card opens in the terminal");
@@ -577,6 +586,7 @@ async fn an_external_answer_cancels_the_dialog_on_the_get_that_offered_it() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     let command = KernelCommand::from_local_request("web", None, None, &request);
     terminal
@@ -615,7 +625,11 @@ async fn a_cancelled_dialog_stays_dismissed_when_its_get_disconnects_during_the_
     let dialog = next_message(&mut original, "elicitation/create", Duration::from_secs(3))
         .await
         .expect("the original GET offers the dialog");
-    let mut paused = pause(dialog["id"].as_str().unwrap(), Point::AnswerTaken);
+    let mut paused = pause(
+        &terminal.router,
+        dialog["id"].as_str().unwrap(),
+        Point::AnswerTaken,
+    );
     let posting = terminal.clone();
     let post = tokio::spawn(async move {
         posting
@@ -660,7 +674,11 @@ async fn a_stale_replacement_get_never_reopens_a_card_answered_in_another_client
     let dialog = next_message(&mut original, "elicitation/create", Duration::from_secs(3))
         .await
         .expect("the original GET offers the dialog");
-    let mut paused = pause(&terminal.run_id, Point::FeedReadBehindOffer);
+    let mut paused = pause(
+        &terminal.router,
+        &terminal.run_id,
+        Point::FeedReadBehindOffer,
+    );
     let connecting = terminal.clone();
     let replacement = tokio::spawn(async move { connecting.stream().await });
     paused.reached().await;
@@ -671,6 +689,7 @@ async fn a_stale_replacement_get_never_reopens_a_card_answered_in_another_client
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     let command = KernelCommand::from_local_request("web", None, None, &request);
     terminal
@@ -715,11 +734,19 @@ async fn a_replacement_get_refreshes_after_its_owner_disconnects_before_observin
     let _dialog = next_message(&mut original, "elicitation/create", Duration::from_secs(3))
         .await
         .expect("the original GET offers the dialog");
-    let mut paused = pause(&terminal.run_id, Point::FeedReadBehindOffer);
+    let mut paused = pause(
+        &terminal.router,
+        &terminal.run_id,
+        Point::FeedReadBehindOffer,
+    );
     let connecting = terminal.clone();
     let replacement = tokio::spawn(async move { connecting.stream().await });
     paused.reached().await;
-    let mut owner_read = pause(&terminal.run_id, Point::OwnerBeforeFeedRead);
+    let mut owner_read = pause(
+        &terminal.router,
+        &terminal.run_id,
+        Point::OwnerBeforeFeedRead,
+    );
     let request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
         session_id: terminal.session_id.clone(),
         interaction_id: "answered-before-owner-disconnect".into(),
@@ -727,6 +754,7 @@ async fn a_replacement_get_refreshes_after_its_owner_disconnects_before_observin
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     let command = KernelCommand::from_local_request("web", None, None, &request);
     terminal
@@ -738,6 +766,7 @@ async fn a_replacement_get_refreshes_after_its_owner_disconnects_before_observin
     drop(original);
     tokio::time::timeout(Duration::from_secs(3), async {
         while crate::transport::mcp_server::terminal_pane_test_pause::offer_is_open(
+            &terminal.router,
             &terminal.run_id,
         ) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -759,4 +788,43 @@ async fn a_replacement_get_refreshes_after_its_owner_disconnects_before_observin
         "a replacement must refresh its old feed after the owner disconnects without observing the answer"
     );
     assert!(terminal.feed().await.cards.is_empty());
+}
+
+#[tokio::test]
+async fn two_routers_with_the_same_run_id_keep_separate_pane_dismissals() {
+    let first = terminal().await;
+    let second = terminal().await;
+    assert_eq!(first.run_id, second.run_id);
+
+    let first_stream = first.stream().await;
+    let mut second_stream = second.stream().await;
+    let _resolved = second
+        .raise(question("ask-two-routers", &second.agent_id))
+        .await;
+    let dialog = next_message(
+        &mut second_stream,
+        "elicitation/create",
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("the second router opens its card");
+    let dismiss = json!({ "jsonrpc": "2.0", "id": dialog["id"], "result": { "action": "cancel" } });
+    second.http(Method::POST, dismiss.to_string()).await;
+
+    // Dropping the first router must not evict the second router's dismissals even
+    // though both routers assigned the same run_id ("provider-run-1").
+    drop(first_stream);
+    drop(first);
+    drop(second_stream);
+    let mut reconnected = second.stream().await;
+    assert!(
+        next_message(
+            &mut reconnected,
+            "elicitation/create",
+            Duration::from_millis(2500),
+        )
+        .await
+        .is_none(),
+        "dropping another router with the same run_id must not reopen a dismissed card"
+    );
 }

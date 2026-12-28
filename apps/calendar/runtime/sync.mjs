@@ -28,7 +28,7 @@ export function remoteCalendars(accounts, request, clock = Date.now) {
     async sync(store, target) {
       if (target) {
         const a = (await accounts()).find((a) => matches(a, target));
-        if (!a) throw Error('Reconnect the account in Mail.');
+        if (!a) throw Error('Reconnect the account in Calendar or Mail.');
         const { hidden, ...clean } = target;
         await syncCalendar(store, provider(a), clean);
         return;
@@ -48,6 +48,7 @@ export function remoteCalendars(accounts, request, clock = Date.now) {
               host: a.host,
               bindingId: a.bindingId,
               account: a.account,
+              authKind: a.authKind,
             };
             try {
               await syncCalendar(store, api, c);
@@ -59,7 +60,8 @@ export function remoteCalendars(accounts, request, clock = Date.now) {
           failed = true;
         }
       }
-      if (failed) throw Error('Some calendars could not sync. Check your connection and account in Mail.');
+      if (failed)
+        throw Error('Some calendars could not sync. Check your connection and account in Calendar or Mail.');
     },
     async loadRange(store, { startMs, endMs, calendarId = null }) {
       const targets = store
@@ -90,7 +92,7 @@ export function remoteCalendars(accounts, request, clock = Date.now) {
     },
     async mutate(c, action, event, operation) {
       const a = (await accounts()).find((a) => matches(a, c));
-      if (!a) throw Object.assign(Error('Reconnect the account in Mail.'), { notSent: true });
+      if (!a) throw Object.assign(Error('Reconnect the account in Calendar or Mail.'), { notSent: true });
       return provider(a).mutate(c, action, event, operation);
     },
   };

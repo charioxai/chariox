@@ -116,6 +116,7 @@ interface Shared {
   /** The link's status, with silence counted as reconnecting. */
   readonly status: () => KernelLinkStatus
   readonly send: KernelLink["send"]
+  readonly watchRoomList: KernelLink["watchRoomList"]
   readonly watchResources: KernelLink["watchResources"]
   /** The holders' own event handlers, for what the link itself has to say to all of them. */
   readonly eventHandlers: Set<(event: KernelEventRecord) => void>
@@ -318,6 +319,13 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
         hear()
         return answer
       }) as KernelLink["send"],
+      watchRoomList: () => {
+        const asked = unlocks
+        return link.watchRoomList().catch(error => {
+          if (withheldByDeviceLock(error)) refusedWhileLocked(asked)
+          throw error
+        })
+      },
       watchResources: async watches => {
         const asked = unlocks
         const askedProofs = proofs
@@ -415,7 +423,10 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
         const stopTelling = own(() => { entry.eventHandlers.delete(tell) })
         return () => { leaseHandlers.delete(handler); stop(); stopTelling() }
       },
-      watchRoomList: async () => await live().watchRoomList(),
+      watchRoomList: () => {
+        try { live() } catch (error) { return Promise.reject(error) }
+        return entry.watchRoomList()
+      },
       watchResources: async watches => { live(); return await entry.watchResources(watches) },
       async watchSession(roomId, attachmentId, options) {
         const link = live()

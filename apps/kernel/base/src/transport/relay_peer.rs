@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub use super::relay_peer_agents::{
     PeerAgentAddress, PeerAgentOutcome, PeerAgentRefusal, PeerAgentStamp, PeerAppStamp,
-    PeerCallerAuthority, PeerFollow, PeerOutcomeAck,
+    PeerCallerAuthority, PeerFollow, PeerOutcomeAck, PEER_AGENT_PROTOCOL_VERSION,
+    PEER_AGENT_VERSION_MISMATCH,
 };
 use crate::agent::GitWorktreePlacement;
 use crate::durable_state::person_contacts::ReadUpTo;
@@ -290,7 +291,9 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// (`AppConfirmationFrame.group_name`, `.labels`), and the person's Allow, Ask or Off is decided at home.
 /// Peer 474 (local 1052, row 1482): the person's contacts between the kernels of one owner (`ReadContactChanges`,
 /// `ContactsChanged`, `ReadContactPhoto`), each of which keeps a full copy.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 481;
+/// Peer 482 (local 1106, row 2174): `RelayPeerEvent::LeasedRuntimeProjection` adds `notice_kinds` beside the
+/// unchanged texts in `notices`, so leased worker `Error`/`Status` kinds survive projection.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 483;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -322,7 +325,10 @@ pub struct FolderSyncManifestEntry {
 }
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
-pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
+/// The number of v0.1.1 and v0.1.2: the additions since (`notice_kinds`, `file_request`, `files`) are
+/// optional and skipped by those kernels, so an agent keeps working on a machine that is updated later.
+/// Raise it only when this kernel needs something an older worker cannot do.
+pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = 481;
 /// MP-08/MP-11: typed leased Computer grants require peer 109.
 pub const MINIMUM_LEASED_COMPUTER_PEER_VERSION: u32 = 109;
 /// The worker refused a leased prompt before admission because the selected
@@ -2342,6 +2348,25 @@ pub struct RelayProjectedPrompt {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayProjectedNotice {
+    pub message: String,
+    pub notice_kind: crate::history::RuntimeNoticeKind,
+}
+
+impl RelayProjectedNotice {
+    pub fn new(message: impl Into<String>, notice_kind: crate::history::RuntimeNoticeKind) -> Self {
+        Self {
+            message: message.into(),
+            notice_kind,
+        }
+    }
+
+    pub fn status(message: impl Into<String>) -> Self {
+        Self::new(message, crate::history::RuntimeNoticeKind::Status)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RelayPeerEvent {
@@ -2354,9 +2379,82 @@ pub enum RelayPeerEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         prompts: Vec<RelayProjectedPrompt>,
         output_chunks: Vec<RelayProjectedOutputChunk>,
-        notices: Vec<String>,
+        #[serde(flatten, with = "projected_notices_wire")]
+        notices: Vec<RelayProjectedNotice>,
         completions: Vec<RelayProjectedCompletion>,
     },
+}
+
+/// A home kernel accepts a worker with a newer peer version than its own, so a peer 481 home
+/// reads this event too: `notices` stays the list of texts it knows, and the kinds travel beside
+/// it in `notice_kinds`, which it skips. Text and kind belong together by position. A kind this
+/// kernel does not know is read as `Status`, and so are all of them when the two lists differ in
+/// length; no text is dropped for it.
+mod projected_notices_wire {
+    use super::RelayProjectedNotice;
+    use crate::history::RuntimeNoticeKind;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    struct Written<'a> {
+        notices: Vec<&'a str>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        notice_kinds: Vec<RuntimeNoticeKind>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Notice {
+        Text(String),
+        /// Written by kernels built between v0.1.2 and v0.1.3.
+        Object {
+            message: String,
+            #[serde(default)]
+            notice_kind: serde_json::Value,
+        },
+    }
+
+    #[derive(Deserialize)]
+    struct Read {
+        notices: Vec<Notice>,
+        #[serde(default)]
+        notice_kinds: Vec<serde_json::Value>,
+    }
+
+    pub fn serialize<S: Serializer>(
+        notices: &[RelayProjectedNotice],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Written {
+            notices: notices.iter().map(|n| n.message.as_str()).collect(),
+            notice_kinds: notices.iter().map(|n| n.notice_kind).collect(),
+        }
+        .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<RelayProjectedNotice>, D::Error> {
+        let read = Read::deserialize(deserializer)?;
+        let paired = read.notice_kinds.len() == read.notices.len();
+        let mut kinds = read.notice_kinds.into_iter().filter(|_| paired);
+        Ok(read
+            .notices
+            .into_iter()
+            .map(|notice| {
+                let beside = kinds.next();
+                let (message, kind) = match notice {
+                    Notice::Text(message) => (message, beside),
+                    Notice::Object {
+                        message,
+                        notice_kind,
+                    } => (message, Some(notice_kind)),
+                };
+                let kind = kind.and_then(|kind| serde_json::from_value(kind).ok());
+                RelayProjectedNotice::new(message, kind.unwrap_or_default())
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -2583,7 +2681,98 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "e725bfb4f89b8986d93820ab10c8233550a353a24226fb8d71d775439b96e4c2",
+            "280787e019eb4d889c232d6554ea354339b3c83b50cf1ef5284cce712ee7c2aa",
+        );
+    }
+
+    #[test]
+    fn projected_notices_stay_readable_by_a_peer_481_home() {
+        use crate::history::RuntimeNoticeKind;
+
+        // The fields of this event as kernels of peer 481 (v0.1.2) declare them.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Peer481Event {
+            LeasedRuntimeProjection {
+                notices: Vec<String>,
+                completions: Vec<RelayProjectedCompletion>,
+            },
+        }
+
+        let event = |notices| RelayPeerEvent::LeasedRuntimeProjection {
+            home_session_id: "home-session".into(),
+            home_agent_id: "home-agent".into(),
+            provider_run_id: "worker-run".into(),
+            provider_run: None,
+            prompts: Vec::new(),
+            output_chunks: Vec::new(),
+            notices,
+            completions: Vec::new(),
+        };
+        let sent = event(vec![
+            RelayProjectedNotice::status("calm"),
+            RelayProjectedNotice::new("broken", RuntimeNoticeKind::Error),
+        ]);
+        let wire = serde_json::to_value(&sent).unwrap();
+        assert_eq!(wire["notices"], serde_json::json!(["calm", "broken"]));
+        assert_eq!(wire["notice_kinds"], serde_json::json!(["status", "error"]));
+
+        let Peer481Event::LeasedRuntimeProjection {
+            notices,
+            completions,
+        } = serde_json::from_value(wire.clone()).expect("a peer 481 home should read the event");
+        assert_eq!(notices, ["calm", "broken"]);
+        assert!(completions.is_empty());
+        assert_eq!(
+            serde_json::from_value::<RelayPeerEvent>(wire.clone()).unwrap(),
+            sent
+        );
+
+        // Kernels built between v0.1.2 and v0.1.3 send objects.
+        let mut objects = wire.clone();
+        objects.as_object_mut().unwrap().remove("notice_kinds");
+        objects["notices"] = serde_json::json!([
+            {"message": "calm"},
+            {"message": "broken", "notice_kind": "error"},
+        ]);
+        assert_eq!(
+            serde_json::from_value::<RelayPeerEvent>(objects).unwrap(),
+            sent
+        );
+
+        // No kinds (peer 481), fewer or more kinds than texts, a kind of a later kernel:
+        // every text arrives, without a kind of its own as a calm line.
+        let calm = event(vec![
+            RelayProjectedNotice::status("calm"),
+            RelayProjectedNotice::status("broken"),
+        ]);
+        for (kinds, expected) in [
+            (None, &calm),
+            (Some(serde_json::json!([])), &calm),
+            (Some(serde_json::json!(["error"])), &calm),
+            (Some(serde_json::json!(["error", "error", "error"])), &calm),
+            (Some(serde_json::json!(["status", "a_later_kind"])), &calm),
+            (Some(serde_json::json!(["status", "error"])), &sent),
+        ] {
+            let mut read = wire.clone();
+            let fields = read.as_object_mut().unwrap();
+            fields.remove("notice_kinds");
+            if let Some(kinds) = kinds {
+                fields.insert("notice_kinds".into(), kinds);
+            }
+            assert_eq!(
+                serde_json::from_value::<RelayPeerEvent>(read).unwrap(),
+                *expected
+            );
+        }
+
+        let empty = event(Vec::new());
+        let wire = serde_json::to_value(&empty).unwrap();
+        assert_eq!(wire["notices"], serde_json::json!([]));
+        assert!(wire.get("notice_kinds").is_none());
+        assert_eq!(
+            serde_json::from_value::<RelayPeerEvent>(wire).unwrap(),
+            empty
         );
     }
 
@@ -3144,28 +3333,28 @@ mod workflow_notification_shapes {
         };
         let requests = vec![
             RelayPeerRequest::ListWorkflowNotificationSources {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             },
             RelayPeerRequest::SubscribeWorkflowNotifications {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 source_id: "source".into(),
                 target_ref: sub.clone(),
                 generation: 3,
             },
             RelayPeerRequest::DeliverWorkflowNotification {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 subscription_id: "sub".into(),
                 envelope: env,
             },
             RelayPeerRequest::UnsubscribeWorkflowNotifications {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 subscription_id: "sub".into(),
                 generation: 4,
             },
         ];
         let responses = vec![
             RelayPeerResponse::WorkflowNotificationSources {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 sources: vec![WorkflowNotificationSourceSummary {
                     kind: crate::local::NotificationSourceKind::WorkflowExit,
                     source_id: "source".into(),
@@ -3192,7 +3381,7 @@ mod workflow_notification_shapes {
         for collection in ["requests", "responses"] {
             for message in wire[collection].as_array_mut().unwrap() {
                 if let Some(version) = message.get_mut("protocol_version") {
-                    assert_eq!(*version, RELAY_PEER_PROTOCOL_VERSION);
+                    assert_eq!(*version, PEER_AGENT_PROTOCOL_VERSION);
                     *version = serde_json::json!(0);
                 }
             }
@@ -3475,7 +3664,9 @@ mod mp08_transport_compatibility_tests {
             (Some(114), false),
             (Some(121), false),
             (Some(128), false),
-            (Some(super::RELAY_PEER_PROTOCOL_VERSION - 1), false),
+            (Some(480), false),
+            // Written out: installed workers of v0.1.1 and v0.1.2.
+            (Some(481), true),
             (Some(super::RELAY_PEER_PROTOCOL_VERSION), true),
             (Some(super::RELAY_PEER_PROTOCOL_VERSION + 1), true),
         ] {

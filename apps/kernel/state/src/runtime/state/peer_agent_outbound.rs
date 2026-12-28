@@ -9,7 +9,7 @@ use crate::durable_state::agent_lifecycle::Operation;
 use crate::runtime::room_tool_admission::{denied, retry_later};
 use crate::transport::relay_peer::{
     PeerAgentAddress, PeerAgentRefusal, PeerAgentStamp, PeerCallerAuthority, RelayPeerRequest,
-    RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION,
+    RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION,
 };
 
 const PEER_AGENT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -238,6 +238,15 @@ impl KernelRuntimeState {
     /// The other kernel `kernel_ref` names, as [`Self::resolve_peer_kernel`] finds it, with the
     /// presence it was found by.
     pub async fn resolve_peer(&self, kernel_ref: &str) -> Result<Option<PeerKernel>, DaemonError> {
+        self.look_for_peer(kernel_ref, true).await
+    }
+
+    /// `wait`: before it refuses, it may wait for Cloud's next kernel list.
+    pub(super) async fn look_for_peer(
+        &self,
+        kernel_ref: &str,
+        wait: bool,
+    ) -> Result<Option<PeerKernel>, DaemonError> {
         let kernel_ref = kernel_ref.trim();
         let config = self.owned.config_projection.snapshot();
         if super::session_lifecycle_runtime_state::kernel_ref_matches_local_config(
@@ -262,18 +271,16 @@ impl KernelRuntimeState {
             _ => return Err(ambiguous_machine(kernel_ref)),
         }
         use crate::transport::relay_discovery;
-        match relay_discovery::get_live_kernel(&config, kernel_ref).await {
-            Ok(presence) => return Ok(Some(PeerKernel::live(presence))),
+        let kernels = match relay_discovery::find_kernel_or_machine(&config, kernel_ref, wait).await
+        {
+            Ok(relay_discovery::NamedPeer::Kernel(presence)) => {
+                return Ok(Some(PeerKernel::live(*presence)))
+            }
+            // A machine of the owner names the one kernel it runs.
+            Ok(relay_discovery::NamedPeer::Machine(kernels)) => kernels,
             Err(error @ DaemonError::CloudDiscoveryLimited { .. }) => return Err(error),
-            Err(_) => {}
-        }
-        // A machine of the owner names the one kernel it runs.
-        let kernels = relay_discovery::list_live_kernels_for_machine(&config, kernel_ref)
-            .await
-            .map_err(|error| match error {
-                DaemonError::CloudDiscoveryLimited { .. } => error,
-                _ => kernel_unreachable(kernel_ref),
-            })?;
+            Err(_) => return Err(kernel_unreachable(kernel_ref)),
+        };
         match kernels.as_slice() {
             [] => Err(kernel_unreachable(kernel_ref)),
             [kernel] if kernel.kernel_id == config.daemon_id => Ok(None),
@@ -293,7 +300,8 @@ impl KernelRuntimeState {
         let Some(name) = kernel_ref.as_deref() else {
             return Ok(None);
         };
-        match self.resolve_peer_kernel(name).await {
+        // Placement searches for a kernel that is not found here, and this holds up the Room.
+        match self.look_for_peer(name, false).await {
             Ok(None) => Ok(None),
             Err(error @ DaemonError::CloudDiscoveryLimited { .. }) => Err(error),
             Err(error) if error.to_string().contains(AMBIGUOUS_MACHINE) => Err(error),
@@ -340,7 +348,7 @@ impl KernelRuntimeState {
                 urgent,
                 reply_requested,
             } => RelayPeerRequest::PeerAgentMessage {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 request_id,
                 sender: caller.stamp,
                 target,
@@ -350,7 +358,7 @@ impl KernelRuntimeState {
                 caller_authority: caller.authority,
             },
             PeerAgentCall::Cancel => RelayPeerRequest::PeerAgentCancel {
-                protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 request_id,
                 sender: caller.stamp,
                 target,
@@ -382,7 +390,7 @@ impl KernelRuntimeState {
         }
         let caller = self.peer_agent_caller(sender, kernel)?;
         let request = RelayPeerRequest::SubscribePeerAgent {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id: subscription.clone(),
             sender: caller.stamp,
             target,
@@ -405,7 +413,7 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         let caller = self.peer_agent_caller(sender, kernel)?;
         let request = RelayPeerRequest::UnsubscribePeerAgent {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             subscription_id: subscription.into(),
             generation: PEER_FOLLOW_GENERATION,
         };
@@ -494,7 +502,7 @@ impl KernelRuntimeState {
         // peer: only a link this attempt wrote is its to take back.
         let link_is_new = self.record_created_peer(created.clone())?;
         let request = RelayPeerRequest::SpawnRoomPeer {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id,
             sender: caller.stamp,
             sender_name: sender
@@ -586,7 +594,7 @@ impl KernelRuntimeState {
             ));
         };
         let request = RelayPeerRequest::DeleteRoomPeer {
-            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             request_id: created.peer.clone(),
             sender: PeerAgentStamp {
                 kernel_id: config.daemon_id,
@@ -762,7 +770,7 @@ impl KernelRuntimeState {
                 &owner,
                 start.kernel,
                 RelayPeerRequest::StartRoomWorkflow {
-                    protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                    protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                     request_id: start.request_id,
                     sender,
                     room: start.room.into(),

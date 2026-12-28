@@ -1,6 +1,9 @@
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
-use crate::transport::relay_discovery::authorization::GrantedKernels;
+use crate::transport::relay_discovery::authorization::{
+    lists_online, lists_online_for_start, GrantedKernels,
+};
+use std::time::Duration;
 
 // MP-08 / MP-10 / MP-11: hosted metadata reads use the client-scoped grant
 // (owner-visible targets); peer registration keeps the kernel grant. A
@@ -21,6 +24,87 @@ pub async fn relay_metadata_discovery_config_granting(
         .as_deref()
         .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
     scoped_metadata_config(config, hosted.then_some(granted)).await
+}
+
+/// `relay_metadata_discovery_config` to reach `wanted`, a kernel or machine. A grant names the
+/// kernels Cloud lists online, so a kept list without `wanted` is asked again first, for up to
+/// `wait`; the grant is then made as always.
+pub async fn relay_metadata_discovery_config_to_find(
+    config: &DaemonConfig,
+    wanted: &str,
+    wait: Duration,
+) -> Result<DaemonConfig, DaemonError> {
+    let hosted = config
+        .relay_url
+        .as_deref()
+        .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
+    if let Some(profile) = config.cloud_relay.as_ref().filter(|_| hosted) {
+        let deadline = tokio::time::Instant::now() + wait;
+        while !lists_online(profile, wanted).await? && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    relay_metadata_discovery_config(config).await
+}
+
+/// Newer grants for a search that is already running. A Cloud that does not answer may hold the
+/// whole search up for `left` at most; after that it goes on with the grant it has.
+pub struct SearchGrants {
+    left: Duration,
+}
+
+impl Default for SearchGrants {
+    fn default() -> Self {
+        Self::within(Duration::from_secs(10))
+    }
+}
+
+impl SearchGrants {
+    pub fn within(left: Duration) -> Self {
+        Self { left }
+    }
+
+    pub async fn renew(&mut self, config: &DaemonConfig, wanted: &str) -> Option<DaemonConfig> {
+        self.newer(relay_metadata_discovery_config_to_find(
+            config,
+            wanted,
+            Duration::ZERO,
+        ))
+        .await
+    }
+
+    /// `renew` for a start ordered at `since`, which has a question of its own.
+    pub async fn renew_for_start(
+        &mut self,
+        config: &DaemonConfig,
+        wanted: &str,
+        since: tokio::time::Instant,
+    ) -> Option<DaemonConfig> {
+        let hosted = config
+            .relay_url
+            .as_deref()
+            .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
+        self.newer(async {
+            if let Some(profile) = config.cloud_relay.as_ref().filter(|_| hosted) {
+                lists_online_for_start(profile, wanted, since).await?;
+            }
+            relay_metadata_discovery_config(config).await
+        })
+        .await
+    }
+
+    async fn newer(
+        &mut self,
+        asking: impl std::future::Future<Output = Result<DaemonConfig, DaemonError>>,
+    ) -> Option<DaemonConfig> {
+        if self.left.is_zero() {
+            return None;
+        }
+        let asked = tokio::time::Instant::now();
+        let newer = tokio::time::timeout(self.left, asking).await;
+        self.left = self.left.saturating_sub(asked.elapsed());
+        newer.ok()?.ok()
+    }
 }
 
 // A read of one named target. A hosted slice worker never reports presence to
@@ -45,7 +129,7 @@ pub async fn relay_metadata_discovery_config_for(
                 grant.token,
             ))
         }
-        _ => relay_metadata_discovery_config(config).await,
+        _ => relay_metadata_discovery_config_to_find(config, target_ref, Duration::ZERO).await,
     }
 }
 

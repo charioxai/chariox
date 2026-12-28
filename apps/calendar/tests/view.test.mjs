@@ -1235,3 +1235,175 @@ test('a short timed entry shows its title and time on one line, never half a lin
     await page.close();
   }
 });
+
+test('Row 2225: initial load failure shows what happened with Try again and recovers on click', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.UTC(2030, 0, 2, 10, 0),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  let failBoot = true;
+  const page = await browser.newPage({ timezoneId: 'UTC', locale: 'en-US', viewport: { width: 1280, height: 800 } });
+  page.setDefaultTimeout(2500);
+  await page.exposeFunction('invoke', (name, input) => {
+    if (failBoot) {
+      throw new Error('Not enough free memory to start the App right now. Close another App or try again.');
+    }
+    return app.tools[name](input);
+  });
+  await page.route('https://calendar.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+      body: '<!doctype html><div id="' + source.rootId + '"></div>',
+    }),
+  );
+  await page.goto('https://calendar.test/');
+  await page.addStyleTag({ content: source.style });
+  await page.evaluate(() => {
+    window.chariox = { call: window.invoke };
+  });
+  await page.addScriptTag({ content: source.script });
+
+  await page.locator('#status').getByText('Not enough free memory to start the App right now.').waitFor();
+  await page.locator('#retry').waitFor({ state: 'visible' });
+  // Clicking a view button while still unloaded must keep Try again visible.
+  await page.click('[data-mode=week]');
+  await page.locator('#retry').waitFor({ state: 'visible' });
+  failBoot = false;
+  await page.locator('#retry').click();
+  await page.locator('#grid.week').waitFor();
+  await page.locator('#retry').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#status').innerText(), '');
+  await page.close();
+});
+
+test('row 2517: phone shows all 5 view tabs with zero overflow, CalDAV editor exposes rich fields, and Add account starts standalone OAuth', { skip: !stage }, async (t) => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox'],
+  });
+  t.after(() => browser.close());
+  const html = readFileSync(stage + '/ui/index.html', 'utf8');
+  const source = JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+  const fixedNow = Date.UTC(2030, 0, 2, 9, 0);
+  const oauthCalls = [];
+  let oauthPolls = 0;
+  let syncCalls = 0;
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => fixedNow,
+    remote: {
+      sync(store) {
+        syncCalls += 1;
+        store.replace(
+          { id: 'dav-work', name: 'Work DAV', account: 'work-dav', authKind: 'secret' },
+          { events: [], full: true, cursor: null },
+        );
+        store.replace(
+          { id: 'google-main', name: 'Google Main', account: 'work-google', authKind: 'oauth2' },
+          { events: [], full: true, cursor: null },
+        );
+      },
+      mutate(_cal, _action, event) {
+        return { ...event, id: event.id || 'dav-ev-1', revision: 'v1' };
+      },
+    },
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_sync();
+
+  for (const [width, height] of [
+    [360, 760],
+    [390, 844],
+  ]) {
+    const context = await browser.newContext({
+      timezoneId: 'UTC',
+      locale: 'en-US',
+      viewport: { width, height },
+    });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(3000);
+    await page.exposeFunction('invoke', async (name, input) => {
+      if (name === 'chariox.oauth.start') {
+        oauthCalls.push({ method: name, input });
+        return { flow_id: 'flow-2517', status: 'pending' };
+      }
+      if (name === 'chariox.oauth.status') {
+        oauthPolls += 1;
+        return { flow_id: 'flow-2517', status: 'completed', binding_status: 'bound' };
+      }
+      if (name === 'chariox.oauth.cancel') {
+        oauthCalls.push({ method: name, input });
+        return { ok: true };
+      }
+      return app.tools[name](input);
+    });
+    await page.route('https://calendar.test/', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+        body: '<!doctype html><div id="' + source.rootId + '"></div>',
+      }),
+    );
+    await page.goto('https://calendar.test/');
+    await page.addStyleTag({ content: source.style });
+    await page.evaluate(() => {
+      window.chariox = { call: window.invoke };
+    });
+    await page.addScriptTag({ content: source.script });
+    await page.locator('#grid.month').waitFor();
+
+    // 1. All 5 view buttons (Year, Month, Week, Day, List) are visible & clickable with zero horizontal overflow.
+    for (const mode of ['year', 'month', 'week', 'day', 'list']) {
+      const btn = page.locator(`nav [data-mode="${mode}"]`);
+      assert.ok(await btn.isVisible(), `${mode} tab must be visible at ${width}px`);
+      await btn.click();
+      await page.locator(`#grid.${mode}`).waitFor();
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.equal(overflow, 0, `zero horizontal overflow in ${mode} at ${width}px`);
+    }
+
+    // 2. Event editor exposes repeat, travel, second alert, and URL for CalDAV (and hides them for Google REST).
+    await page.click('#add');
+    await page.locator('#editor').waitFor({ state: 'visible' });
+    await page.selectOption('#calendar', 'dav-work');
+    for (const id of ['repeat', 'travel', 'second', 'url']) {
+      assert.ok(await page.locator(`#${id}`).isVisible(), `#${id} must be visible for CalDAV`);
+    }
+    await page.selectOption('#calendar', 'google-main');
+    for (const id of ['repeat', 'travel', 'second', 'url']) {
+      assert.ok(await page.locator(`#${id}`).isHidden(), `#${id} must stay hidden for OAuth REST`);
+    }
+    await page.click('#cancel');
+    await page.locator('#editor').waitFor({ state: 'hidden' });
+
+    // 3. Standalone Add account dialog in Calendars panel starts Google OAuth and syncs on completion.
+    if (width === 390) {
+      const syncsBefore = syncCalls;
+      await page.click('#calendars');
+      await page.locator('#addAccount').waitFor({ state: 'visible' });
+      await page.click('#addAccount');
+      await page.locator('#connectDialog').waitFor({ state: 'visible' });
+      await page.fill('#connectEmail', 'alice@example.com');
+      await page.click('#connectSubmit');
+      await page.locator('#connectDialog').waitFor({ state: 'hidden', timeout: 5000 });
+      assert.ok(oauthCalls.some((c) => c.method === 'chariox.oauth.start' && c.input.sign_in === 'google'));
+      assert.ok(oauthPolls >= 1);
+      assert.ok(syncCalls > syncsBefore, 'completed standalone OAuth must trigger calendar_sync');
+    }
+    await context.close();
+  }
+});

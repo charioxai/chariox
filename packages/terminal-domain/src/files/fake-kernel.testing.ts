@@ -9,6 +9,53 @@ type Fields = Record<string, any>
 let jobClock = 5000
 interface Node { kind: "file" | "directory" | "symlink" | "other"; bytes: Uint8Array; revision: number; /** What a link points to, as the kernel lists it; absent for a broken link. */ targetKind?: "file" | "directory" | "other" }
 
+const isAsciiDigit = (code: number): boolean => code >= 48 && code <= 57
+
+function compareNamesNatural(a: string, b: string): number {
+  let i = 0
+  let j = 0
+  while (i < a.length && j < b.length) {
+    const aDigit = isAsciiDigit(a.charCodeAt(i))
+    const bDigit = isAsciiDigit(b.charCodeAt(j))
+    if (aDigit && bDigit) {
+      let ai = i
+      while (ai < a.length && isAsciiDigit(a.charCodeAt(ai))) ai += 1
+      let bj = j
+      while (bj < b.length && isAsciiDigit(b.charCodeAt(bj))) bj += 1
+      let aSig = i
+      while (aSig < ai && a.charCodeAt(aSig) === 48) aSig += 1
+      let bSig = j
+      while (bSig < bj && b.charCodeAt(bSig) === 48) bSig += 1
+      const lenDiff = (ai - aSig) - (bj - bSig)
+      if (lenDiff !== 0) return lenDiff
+      const aNum = a.slice(aSig, ai), bNum = b.slice(bSig, bj)
+      if (aNum !== bNum) return aNum < bNum ? -1 : 1
+      i = ai
+      j = bj
+      continue
+    }
+    const ac = a[i]!.toLowerCase()
+    const bc = b[j]!.toLowerCase()
+    if (ac !== bc) return ac < bc ? -1 : 1
+    i += 1
+    j += 1
+  }
+  if (i < a.length) return 1
+  if (j < b.length) return -1
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function compareFakeEntries(
+  a: { readonly name: string; readonly kind: string; readonly target_kind?: string },
+  b: { readonly name: string; readonly kind: string; readonly target_kind?: string },
+): number {
+  const rank = (entry: { readonly kind: string; readonly target_kind?: string }) => {
+    const effective = entry.kind === "symlink" && entry.target_kind ? entry.target_kind : entry.kind
+    return effective === "directory" ? 0 : effective === "file" ? 1 : 2
+  }
+  return rank(a) - rank(b) || compareNamesNatural(a.name, b.name)
+}
+
 export class FakeKernel {
   readonly home = "/home/me"
   readonly nodes = new Map<string, Node>([["/", { kind: "directory", bytes: new Uint8Array(0), revision: 1 }], ["/home", { kind: "directory", bytes: new Uint8Array(0), revision: 1 }], ["/home/me", { kind: "directory", bytes: new Uint8Array(0), revision: 1 }]])
@@ -141,7 +188,7 @@ export class FakeKernel {
     if (folder?.kind !== "directory") throw Error(`${path} is not a folder.`)
     const prefix = path === "/" ? "/" : path + "/"
     const all = [...this.nodes.entries()].filter(([key]) => key.startsWith(prefix) && key.length > prefix.length && !key.slice(prefix.length).includes("/")).map(([key, node]) => ({ name: key.slice(prefix.length), kind: node.kind, ...(node.targetKind ? { target_kind: node.targetKind } : {}), size: node.bytes.length, modified_ms: 1000 + node.revision, revision: `r${node.revision}`, mode: 0o644 }))
-    all.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    all.sort(compareFakeEntries)
     const entries = all.slice(params.offset, params.offset + this.pageSize)
     return { KernelDirectoryListed: { path, entries, truncated: params.offset + entries.length < all.length } }
   }

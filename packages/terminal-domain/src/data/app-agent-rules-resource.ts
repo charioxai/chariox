@@ -53,15 +53,19 @@ export const appAgentExceptionsResource = defineResource<readonly AppAgentExcept
 /** Row 1628: what agents' texts stand under in place of an App; no installation can have this id. */
 export const agentTextsId = "chariox:texts"
 
+function switchFromRules(value: unknown): AppAgentSwitch | undefined {
+  if (!isRecord(value) || value.installation_id !== agentTextsId) return undefined
+  return readAppAgentGroups(value.groups).find(group => group.id === "send")?.value
+}
+
 /** Whether agents may send texts from this machine, from the same answer an App's switches come in. */
 export function agentTextsSwitchFromReply(reply: unknown): AppAgentSwitch | undefined {
-  if (!isRecord(reply) || !isRecord(reply.AppAgentRules) || reply.AppAgentRules.installation_id !== agentTextsId) return undefined
-  return readAppAgentGroups(reply.AppAgentRules.groups).find(group => group.id === "send")?.value
+  return isRecord(reply) ? switchFromRules(reply.AppAgentRules) : undefined
 }
 
 export const agentTextsSwitchResource = defineResource<AppAgentSwitch, undefined>({
-  name: "messages.agent_texts", scope: "kernel", params: noParams, cache: "memory", maxBytes: 64, schema: 1, revision: "kernel-request", feed: null,
+  name: "messages.agent_texts", scope: "kernel", params: noParams, cache: "memory", maxBytes: 64, schema: 1, revision: "kernel-feed", feed: "agent_texts",
   owners: ["settings"],
-  sanitize: value => isSwitch(value) ? value : undefined,
+  sanitize: value => isSwitch(value) ? value : switchFromRules(value),
   merge: mergeValue,
 })

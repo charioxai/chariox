@@ -33,7 +33,7 @@ function hasComposedAncestor(el: Element, selector: string): boolean {
 }
 
 function isVisibleControl(el: HTMLElement): boolean {
-  if (!el.isConnected || hasComposedAncestor(el, "[inert],[hidden]")) return false
+  if (!el.isConnected || hasComposedAncestor(el, "[inert],[hidden],[data-under-sheet]")) return false
   if (el.getClientRects().length === 0) return false
   const vis = el.ownerDocument.defaultView?.getComputedStyle(el)?.visibility
   return vis !== "hidden" && vis !== "collapse"
@@ -61,7 +61,7 @@ export function focusBeyond(frame: HTMLElement, backwards: boolean): void {
     if (depth > 64 || visited.has(el)) return
     visited.add(el)
     if (el === frame) { seenFrame = true; return }
-    if (el.hasAttribute("inert") || el.hasAttribute("hidden")) return
+    if (el.matches("[inert],[hidden],[data-under-sheet]")) return
     const html = el as HTMLElement
     const isTabStop = html.tabIndex >= 0 || (html.isContentEditable && !el.parentElement?.isContentEditable && el.getAttribute("tabindex") === null)
     if (

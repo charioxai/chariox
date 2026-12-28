@@ -413,6 +413,7 @@ fn remote_runtime_projection_records_output_and_completion_on_home_session() {
         agent.id(),
         crate::runtime::metaagent_trace::MetaagentTraceMode::Compact,
     );
+    let clock = crate::session::test_clock::pin(1_700_000_000_000);
     let prompt = app
         .submit_prompt(
             session.id(),
@@ -433,9 +434,12 @@ fn remote_runtime_projection_records_output_and_completion_on_home_session() {
         .find(|event| event.prompt_id.as_deref() == Some(prompt.id()))
         .expect("prompt history event should exist")
         .timestamp_ms;
-    // A turn never completes before its last visible output, which the projection records now:
-    // the worker's completion time is after it, however long the host took to get here.
-    let completed_at_ms = crate::session::unix_epoch_ms().saturating_add(9_000);
+    assert_eq!(started_at_ms, 1_700_000_000_000);
+    // Pin the history clock so projected output is strictly earlier than completion
+    // regardless of host load.
+    let output_at_ms = started_at_ms + 4_000;
+    let completed_at_ms = started_at_ms + 9_000;
+    clock.set(output_at_ms);
     let projected_completion = RelayProjectedCompletion {
         model_usage: Vec::new(),
         background_notifications: Vec::new(),
@@ -461,7 +465,9 @@ fn remote_runtime_projection_records_output_and_completion_on_home_session() {
                     merge_key: Some("assistant-1".to_string()),
                     bytes: b"remote output".to_vec(),
                 }],
-                notices: vec!["remote notice".to_string()],
+                notices: vec![crate::transport::relay_peer::RelayProjectedNotice::status(
+                    "remote notice",
+                )],
                 completions: vec![projected_completion.clone(), projected_completion],
             },
         )
@@ -522,6 +528,14 @@ fn remote_runtime_projection_records_output_and_completion_on_home_session() {
         .is_none());
 
     let operational_history = app.operational_history_store();
+    let recorded_output = operational_history
+        .load_session_events(session.id(), Some(agent.id()))
+        .expect("output history should load")
+        .into_iter()
+        .find(|event| event.kind == crate::history::HistoryEventKind::ProviderOutput)
+        .expect("projected provider output should be recorded");
+    assert_eq!(recorded_output.timestamp_ms, output_at_ms);
+    drop(clock);
     drop(app);
     let response = tokio::runtime::Builder::new_current_thread()
         .enable_all()

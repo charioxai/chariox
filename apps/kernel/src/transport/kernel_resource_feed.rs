@@ -56,7 +56,7 @@ const WATCH_INBOX_CAPACITY: usize = 8;
 const PERSON_INBOX_SETTLE: Duration = Duration::from_millis(100);
 
 /// Command types that change a feed resource; reads among them change nothing.
-const CHANGING_COMMANDS: [&str; 15] = [
+const CHANGING_COMMANDS: [&str; 16] = [
     "credential",
     "vault.",
     "provider_account.",
@@ -65,6 +65,7 @@ const CHANGING_COMMANDS: [&str; 15] = [
     "app.install",
     "app.update",
     "app.uninstall",
+    "app.agent_rule.",
     // A Room archived, restored or deleted, alone or with its Project.
     "session.end",
     "session.restore",
@@ -183,6 +184,8 @@ enum FeedResource {
     },
     /// Cellular SMS status and unread count; pushed whenever messages state changes (zero polling).
     Messages,
+    /// Whether agents may send texts from this machine (`chariox:texts`); pushed on rule changes.
+    AgentTexts,
     /// Generic synced folders on this machine and their live status/conflicts.
     FolderSyncs,
 }
@@ -210,6 +213,7 @@ impl FeedResource {
 
             "device_areas" => allow_only(&[]).map(|()| Self::DeviceAreas),
             "messages" => allow_only(&[]).map(|()| Self::Messages),
+            "agent_texts" => allow_only(&[]).map(|()| Self::AgentTexts),
             "device_area" => {
                 allow_only(&["area"])?;
                 let area = params
@@ -509,6 +513,7 @@ impl Feed {
                 | FeedResource::OwnerView
                 | FeedResource::Calls
                 | FeedResource::Messages
+                | FeedResource::AgentTexts
                 | FeedResource::ProviderAccounts
                 | FeedResource::DeviceArea { .. }
                 | FeedResource::DeviceAreas => false,
@@ -779,11 +784,10 @@ impl Feed {
                     let caller = self.authorize_locked_feed_read(
                         &LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
                     )?;
-                    let response =
-                        crate::runtime::person_inbox::locked_incoming_call_inbox_response(
-                            &self.router.runtime_state(),
-                            &caller,
-                        )?;
+                    let response = crate::runtime::person_inbox::locked_call_inbox_response(
+                        &self.router.runtime_state(),
+                        &caller,
+                    )?;
                     Self::project(&response)
                 } else {
                     self.read_request(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
@@ -892,6 +896,14 @@ impl Feed {
                     }))
                     .await
                 }
+            }
+            FeedResource::AgentTexts => {
+                self.read_request(LocalDaemonRequest::ListAppAgentRules(
+                    crate::local::AppWorkerRequest {
+                        installation_id: crate::runtime::state::agent_texts::AGENT_TEXTS_ID.into(),
+                    },
+                ))
+                .await
             }
         }
     }
@@ -1348,7 +1360,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 } else if let Some(watch) = app_sound_watches.into_iter().next() {
                     let keep_existing = app_sound_watch
                         .as_ref()
-                        .is_some_and(|existing| existing.matches_authorized(&feed.router, &update.caller, update.same_computer));
+                        .is_some_and(|existing| existing.matches_authorized(&feed.router, &update.caller, update.same_computer, &watch));
                     if !keep_existing {
                         app_sound_watch = None;
                         match app_sound::start(Arc::clone(&feed.router), &update.caller, update.same_computer, &watch, app_sound_events.clone()) {

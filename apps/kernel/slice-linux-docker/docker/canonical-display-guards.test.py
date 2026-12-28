@@ -39,6 +39,40 @@ class CanonicalDisplayGuardsTest(unittest.TestCase):
                 with self.assertRaisesRegex(canonical_display.DisplayError, "VNC port invalid"):
                     canonical_display.apply_vnc(1280, 720)
 
+    def test_run_classifies_missing_and_timed_out_display_programs(self):
+        import subprocess
+        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError(2, "No such file", "xrandr")):
+            with self.assertRaisesRegex(canonical_display.DisplayError, r"^display_program_missing:.*xrandr"):
+                canonical_display.run("xrandr", "--query")
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["cvt", "-r"], 1)):
+            with self.assertRaisesRegex(canonical_display.DisplayError, r"^display_program_timeout:.*cvt"):
+                canonical_display.run("cvt", "-r", "1280", "720", "60")
+
+    def test_apply_vnc_preserves_missing_timeout_and_deadline_across_rollback(self):
+        import sys
+        import types
+
+        class FakeObserver:
+            def __init__(self, _port, _remaining):
+                self.size = (1280, 720)
+            def prime(self): pass
+            def request_update(self): pass
+            def expect_resize(self, _w, _h): pass
+            def close(self): pass
+
+        fake_vnc = types.SimpleNamespace(VncGeometry=FakeObserver)
+        for exc, pattern in [
+            (canonical_display.DisplayError("display_program_missing: required display program `xrandr` is not installed"), "display_program_missing:"),
+            (canonical_display.DisplayError("display_program_timeout: display command `cvt` timed out"), "display_program_timeout:"),
+            (canonical_display.DisplayError("canonical display deadline expired"), "canonical display deadline expired"),
+        ]:
+            with mock.patch.dict(sys.modules, {"canonical_vnc": fake_vnc}), \
+                 mock.patch.dict(os.environ, {"CHARIOX_SLICE_DISPLAY_SERVER": "Xorg", "CHARIOX_SLICE_VNC_PORT": "5900"}), \
+                 mock.patch.object(canonical_display, "geometry", return_value=(1280, 720)), \
+                 mock.patch.object(canonical_display, "resize", side_effect=exc):
+                with self.assertRaisesRegex(canonical_display.DisplayError, pattern):
+                    canonical_display.apply_vnc(1024, 768)
+
 
 if __name__ == "__main__":
     unittest.main()

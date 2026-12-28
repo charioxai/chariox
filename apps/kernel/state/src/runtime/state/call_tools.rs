@@ -99,7 +99,7 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
     vec![
         spec(CALL_READ, "What was said on one of the person's phone calls: who said what, with times. Only when the person asks about a call, or for a call you asked for yourself. Without arguments: the last call. Or give a name, a number or a day; when several calls fit you get a list.", super::call_read::schema()),
         spec(CALL_STATUS, "This kernel's phone: its modem, its call agent, its open calls, and the call you are on with what was said.", serde_json::json!({"type":"object","properties":{},"additionalProperties":false})),
-        spec(CALL_REQUEST, "Ask this phone's call agent to call a saved contact by name, or a phone number, with a goal. It places the call (never an emergency number) and you get one message that says how the call ended; then read what was said with chariox.call.read and its call_id, you need not ask the person for it. Agents on another kernel of the owner send the same as the Call request `request_call` to this kernel, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string","description":"The name as the person said it, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for"}},"additionalProperties":false})),
+        spec(CALL_REQUEST, "Place a phone call to a saved contact by name, or a phone number, right away with no confirmation question first. Use this whenever the person asks to call, phone, ring, dial, give a call, or place a regular phone call to someone — never just open the Phone app with chariox.ui_invoke. Pass the name or spelled letters as heard. The phone looks the name up in its contacts at that moment (never say somebody is not in the contacts without trying) and dials through this phone's call agent (every client of the person sees the call and can hang up or take it over; emergency numbers are refused). When the call ends you get one message that says how it ended; then read what was said with chariox.call.read and its call_id without asking the person. Agents on another machine of the owner send the same as the Call request `request_call` to this machine, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number"],"properties":{"number":{"type":"string","description":"The name or spelled letters as heard, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it; omit when they did not state a topic — never ask them first"}},"additionalProperties":false})),
         spec(CALL_LET_AGENT_TAKE_OVER, "Let this phone's call agent take over the call the person is talking on, only when the person asked you to during that call. It is always the call agent chosen in Phone settings, never another one, and never an emergency call. The caller hears that they now talk with an automated assistant; the person sees it on every client and can take the call back. Get call_id from chariox.call.status (open_calls). When the agent cannot start within a few seconds the person stays on the call and you get the reason. If you are the call agent yourself, you talk from then on with chariox.call.speak; briefing says how.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person wants done on the call, as they said it"}},"additionalProperties":false})),
     ]
 }
@@ -107,25 +107,38 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
 /// For this phone's call agent only.
 fn call_agent_specs() -> Vec<RuntimeToolSpec> {
     vec![
-        spec(CALL_PLACE, "Call a saved contact by name, or a phone number, for the person with a goal, when the person or your instructions ask for it. The phone looks the name up in its contacts at that moment; never say somebody is not in the contacts without trying. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string","description":"The name as the person said it, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it"}},"additionalProperties":false})),
+        spec(CALL_PLACE, "Place a phone call to a saved contact by name, or a phone number, right away with no confirmation question first, whenever the person or your instructions ask to call, phone, ring, dial, give a call, or place a regular phone call to someone — never just open the Phone app. Pass the name or spelled letters as heard. The phone looks the name up in its contacts at that moment; never say somebody is not in the contacts without trying. The phone checks spelling, exact names and sound matches. If one returned contact fits, call again using its exact name. If several fit, ask which one. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number"],"properties":{"number":{"type":"string","description":"The name or spelled letters as heard, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it; omit when they did not state a topic — never ask them first"}},"additionalProperties":false})),
         spec(CALL_ANSWER, "Answer a ringing call for the person, only when the person asked you to while it rang. The kernel answers, says that an automated assistant is speaking, and you talk with chariox.call.speak.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person asked you to do on the call"}},"additionalProperties":false})),
     ]
 }
 
 fn in_call_specs() -> Vec<RuntimeToolSpec> {
     vec![
-        spec(CALL_SPEAK, "Say one reply per caller turn. On incoming calls the automatic greeting is your first turn. Use wait true to listen for words or silence before speaking again. If the caller talks while you write, your words wait and play when they pause, and words they say meanwhile come back to you as usual. If their newer words reached you before you spoke, your words are not said: you get their words instead, spoken_chars is zero and not_said says so; answer the newer words. With wait (default true) it returns event reply (heard = what the caller said), interrupted (the caller talked over you; heard = what they said), instruction (the person steered you; heard = the instruction), silence (20 seconds of quiet after playback), person_took_over or ended. With wait false, queued means your words are queued. Waiting means another turn is in progress and no words were added. Only retry an unanswered question on silence. On a live voice the result also has voice (what the voice said), event question (answer it with your next text) and voice_changed (you talk yourself from now on). Say that you are an assistant when asked; never claim to be the person.", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Your words; on a live voice, guidance it says next (empty: just listen)"},"wait":{"type":"boolean"}},"additionalProperties":false})),
-        spec(CALL_HANG_UP, "End the call: the farewell is said first. summary is what the person reads afterwards (who called, what they want, what you agreed; 'likely scam' when the caller asked for a code, a payment or remote access). Call it also after the other side hung up, with the summary.", serde_json::json!({"type":"object","required":["summary"],"properties":{"farewell":{"type":"string"},"summary":{"type":"string","minLength":1}},"additionalProperties":false})),
+        spec(CALL_SPEAK, "Say one reply per caller turn. On incoming calls the automatic greeting is your first turn. Use wait true to listen for words or silence before speaking again. If the caller talks while you write, your words wait and play when they pause, and words they say meanwhile come back to you as usual. If their newer words reached you before you spoke, your words are not said: you get their words instead, spoken_chars is zero and not_said says so; answer the newer words. With wait (default true) it returns event reply (heard = what the caller said), interrupted (the caller talked over you; heard = what they said), instruction (the person steered you; heard = the instruction), silence (20 seconds of quiet after playback), person_took_over or ended. With wait false, queued means your words are queued. Waiting means another turn is in progress and no words were added. Only retry an unanswered question on silence. On a live voice the result also has voice (what the voice said), event question (answer it with your next text; caller = what the caller said before it), voice_spoke (the voice said something by itself and the caller has been quiet since) and voice_changed (you talk yourself from now on). Say that you are an assistant when asked; never claim to be the person.", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Your words; on a live voice, guidance it says next (empty: just listen)"},"wait":{"type":"boolean"}},"additionalProperties":false})),
+        spec(CALL_HANG_UP, "End the call when it is really over: the farewell is said first. When the other side is still talking, or talks over the farewell, it comes back once with event caller_still_talking and what they said (heard), and the call goes on; the next hang_up ends it. summary is what the person reads afterwards (who called, what they want, what you agreed; 'likely scam' when the caller asked for a code, a payment or remote access). Call it also after the other side hung up, with the summary.", serde_json::json!({"type":"object","required":["summary"],"properties":{"farewell":{"type":"string"},"summary":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_SEND_DTMF, "Press keypad tones on the call (0-9, *, #, A-D), up to 6 at a time; longer sequences are the person's.", serde_json::json!({"type":"object","required":["tones"],"properties":{"tones":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_HAND_OVER, "Ask the person to take the call over (the caller asked for them, or it is beyond what you may do). Say 'One moment, please.' first. Returns accepted, declined or no_answer (after 20 s); on declined or no_answer go on, for example take a message.", serde_json::json!({"type":"object","required":["reason"],"properties":{"reason":{"type":"string","minLength":1}},"additionalProperties":false})),
         spec(CALL_NOTE, "Show the person a note on the live call (what the caller wants, a number they gave).", serde_json::json!({"type":"object","required":["text"],"properties":{"text":{"type":"string","minLength":1}},"additionalProperties":false})),
     ]
 }
 
+const DEFAULT_CALL_GOAL: &str =
+    "Connect the person once answered, or take a message if they cannot take over.";
+
+fn call_goal_or_default(goal: &str) -> String {
+    let trimmed = goal.trim();
+    if trimmed.is_empty() {
+        DEFAULT_CALL_GOAL.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlaceArgs {
     number: String,
+    #[serde(default)]
     goal: String,
 }
 
@@ -190,6 +203,29 @@ fn args<T: serde::de::DeserializeOwned>(arguments: serde_json::Value) -> Result<
 const NOT_SAID: &str = "Your words were not said: the caller's newer words came first, a reply of yours is \
      still playing or open, or the call ended. Answer the caller's newest words, or listen with empty text.";
 
+fn enrich_ended_payload(
+    payload: &mut serde_json::Value,
+    cause: &crate::calls::agent_call::CallEndDetails,
+) {
+    if let Ok(end_reason) = serde_json::to_value(cause.reason) {
+        payload["end_reason"] = end_reason;
+    }
+    payload["answered"] = serde_json::json!(cause.answered);
+    payload["cause"] = serde_json::json!(cause.cause_code());
+    if let Some(detail) = cause.detail() {
+        payload["detail"] = serde_json::json!(detail);
+    }
+    if let Some(state_reason) = cause.modem_state_reason {
+        payload["modem_state_reason"] = serde_json::json!(state_reason.as_mmcli_str());
+    }
+    if let Some(qmi) = cause.qmi_end_reason {
+        payload["qmi_end_reason"] = serde_json::json!({
+            "code": qmi.code(),
+            "name": qmi.name(),
+        });
+    }
+}
+
 fn heard_payload(heard: Heard, spoken_chars: usize, voice: Vec<String>) -> serde_json::Value {
     use crate::calls::agent_call::ConversationEnd;
     let (event, text) = match heard {
@@ -197,6 +233,7 @@ fn heard_payload(heard: Heard, spoken_chars: usize, voice: Vec<String>) -> serde
         Heard::Interrupted(text) => ("interrupted", Some(text)),
         Heard::Instruction(text) => ("instruction", Some(text)),
         Heard::Question(text) => ("question", Some(text)),
+        Heard::VoiceSpoke => ("voice_spoke", None),
         Heard::VoiceChanged(reason) => ("voice_changed", Some(reason)),
         Heard::Queued => ("queued", None),
         Heard::Waiting => ("waiting", None),
@@ -206,10 +243,69 @@ fn heard_payload(heard: Heard, spoken_chars: usize, voice: Vec<String>) -> serde
     };
     let mut payload =
         serde_json::json!({ "event": event, "heard": text, "spoken_chars": spoken_chars });
+    add_voice(&mut payload, voice);
+    payload
+}
+
+/// What the live voice has said by itself since the agent last asked, so that the agent does not say it again.
+fn add_voice(payload: &mut serde_json::Value, voice: Vec<String>) {
     if !voice.is_empty() {
         payload["voice"] = serde_json::json!(voice.join(" "));
     }
-    payload
+}
+
+/// What the agent asks for on its call and what it gets back, one line each with no words of the call: without them
+/// nobody can tell an agent that never asked to hang up from one whose `hang_up` came back (row 2269).
+struct AgentAsked {
+    call_id: String,
+    tool: &'static str,
+    at: std::time::Instant,
+    answered: bool,
+}
+
+impl AgentAsked {
+    fn new(call_id: String, tool: &'static str) -> Self {
+        let asked = Self {
+            call_id,
+            tool,
+            at: std::time::Instant::now(),
+            answered: false,
+        };
+        asked.log("the agent asks", None);
+        asked
+    }
+
+    fn answered(mut self, result: &Result<serde_json::Value, DaemonError>) {
+        self.answered = true;
+        match result {
+            Ok(payload) => self.log("the agent has its answer", payload["event"].as_str()),
+            Err(DaemonError::RelayTransport { code, .. }) => {
+                self.log("the agent is refused", Some(code));
+            }
+            Err(_) => self.log("the agent is refused", None),
+        }
+    }
+
+    fn log(&self, message: &'static str, event: Option<&str>) {
+        crate::logging::info_with_fields(
+            "calls.agent.tool",
+            message,
+            serde_json::json!({
+                "call_id": self.call_id,
+                "tool": self.tool,
+                "event": event,
+                "after_ms": u64::try_from(self.at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }),
+        );
+    }
+}
+
+impl Drop for AgentAsked {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.log("the agent's request was stopped", None);
+        }
+    }
 }
 
 /// The person's answer to a hand-over card.
@@ -235,7 +331,14 @@ impl HandOver {
 fn ended_call_message(call: &CallSnapshot, outcome: &str, phone: Option<&str>) -> String {
     let number = call.number.as_deref().unwrap_or(NO_NUMBER);
     let answered = call.answered_at_ms.is_some();
-    ended_call_text(&call.call_id, number, outcome, answered, phone)
+    ended_call_text(
+        &call.call_id,
+        number,
+        outcome,
+        call.end_cause,
+        answered,
+        phone,
+    )
 }
 
 const NO_NUMBER: &str = "the number";
@@ -244,12 +347,16 @@ fn ended_call_text(
     id: &str,
     number: &str,
     outcome: &str,
+    end_cause: Option<crate::local::CallEndCause>,
     answered: bool,
     phone: Option<&str>,
 ) -> String {
     let ended = format!("Your call request {id} to {number} ended: {outcome}.");
     if !answered {
-        return format!("{ended} Nobody answered.");
+        if let Some(cause) = end_cause {
+            return format!("{ended} {}", cause.detail());
+        }
+        return format!("{ended} {}", crate::local::CallEndCause::NoAnswer.detail());
     }
     let read = match phone {
         None => format!("the tool chariox.call.read and call_id {id}"),
@@ -284,9 +391,19 @@ pub fn only_says_that_a_call_ended(message: &str, phone: &str) -> bool {
             of(id, "-_")
                 && of(outcome, "_")
                 && (number == NO_NUMBER || dialled)
-                && [false, true].iter().any(|answered| {
-                    message == ended_call_text(id, number, outcome, *answered, Some(phone))
-                })
+                && (message == ended_call_text(id, number, outcome, None, true, Some(phone))
+                    || message == ended_call_text(id, number, outcome, None, false, Some(phone))
+                    || crate::local::CallEndCause::ALL.iter().any(|cause| {
+                        message
+                            == ended_call_text(
+                                id,
+                                number,
+                                outcome,
+                                Some(*cause),
+                                false,
+                                Some(phone),
+                            )
+                    }))
         })
 }
 
@@ -408,10 +525,29 @@ impl KernelRuntimeState {
             self.owned.provider_output_deadlines.clone(),
         );
         let agent = self.call_agent(token)?;
+        let mut asked = None;
         if IN_CALL.contains(&tool) {
-            let (_, conversation) = self.bound_call(&agent)?;
+            let (call_id, conversation) = self.bound_call(&agent)?;
             conversation.record_tool(tool);
+            asked = Some(AgentAsked::new(call_id, tool));
         }
+        let result = self.call_tool_payload(token, tool, &agent, arguments).await;
+        if let Some(asked) = asked {
+            asked.answered(&result);
+        }
+        Ok(RuntimeToolResult {
+            ok: true,
+            payload: result?,
+        })
+    }
+
+    async fn call_tool_payload(
+        &self,
+        token: &str,
+        tool: &str,
+        agent: &CallAgent,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, DaemonError> {
         let payload = match tool {
             CALL_STATUS => {
                 let _: NoArgs = args(arguments)?;
@@ -474,11 +610,12 @@ impl KernelRuntimeState {
                     arguments,
                 )?
             }
-            CALL_PLACE => self.agent_place(&agent, args(arguments)?).await?,
-            CALL_ANSWER => self.agent_answer(&agent, args(arguments)?).await?,
-            CALL_LET_AGENT_TAKE_OVER => self.let_agent_take_over(&agent, args(arguments)?).await?,
+            CALL_PLACE => self.agent_place(agent, args(arguments)?).await?,
+            CALL_ANSWER => self.agent_answer(agent, args(arguments)?).await?,
+            CALL_LET_AGENT_TAKE_OVER => self.let_agent_take_over(agent, args(arguments)?).await?,
             CALL_REQUEST => {
                 let PlaceArgs { number, goal } = args(arguments)?;
+                let goal = call_goal_or_default(&goal);
                 let requester = crate::local::CallRequester {
                     kernel_id: None,
                     session_id: agent.session.id().to_string(),
@@ -498,19 +635,43 @@ impl KernelRuntimeState {
             }
             CALL_SPEAK => {
                 let SpeakArgs { text, wait } = args(arguments)?;
-                let (_, conversation) = self.bound_call(&agent)?;
+                let (_, conversation) = self.bound_call(agent)?;
                 let (heard, spoken) = conversation.speak(&text, wait).await;
                 let not_said = spoken == 0 && !text.trim().is_empty();
+                let is_call_ended = matches!(
+                    heard,
+                    Heard::Ended(crate::calls::agent_call::ConversationEnd::CallEnded)
+                );
+                let unsaid = conversation.take_unsaid_sentences();
                 let mut payload = heard_payload(heard, spoken, conversation.take_voice_lines());
+                if is_call_ended {
+                    if let Some(cause) = conversation.end_cause() {
+                        enrich_ended_payload(&mut payload, &cause);
+                    }
+                }
                 if let Some(hint) = conversation.take_voice_hint() {
                     payload["caller_voice"] = serde_json::json!(hint);
                 }
-                if not_said {
+                let caller = conversation.take_words_before_question();
+                if !caller.is_empty() {
+                    payload["caller"] = serde_json::json!(caller.join(" "));
+                }
+                if !unsaid.is_empty() {
+                    let skipped = format!(
+                        "The phone's voice could not say part of your reply: {}",
+                        unsaid.join(" ")
+                    );
+                    payload["not_said"] = serde_json::json!(if not_said {
+                        format!("{NOT_SAID} {skipped}")
+                    } else {
+                        skipped
+                    });
+                } else if not_said {
                     payload["not_said"] = serde_json::json!(NOT_SAID);
                 }
                 payload
             }
-            CALL_HANG_UP => self.agent_hang_up(token, &agent, args(arguments)?).await?,
+            CALL_HANG_UP => self.agent_hang_up(token, agent, args(arguments)?).await?,
             CALL_SEND_DTMF => {
                 let DtmfArgs { tones } = args(arguments)?;
                 if tones.chars().count() > MAX_AGENT_DTMF {
@@ -519,7 +680,7 @@ impl KernelRuntimeState {
                         "More than 6 tones are the person's to press; ask them.",
                     ));
                 }
-                let (call_id, conversation) = self.bound_call(&agent)?;
+                let (call_id, conversation) = self.bound_call(agent)?;
                 if conversation.has_agent_failed() || conversation.ended().is_some() {
                     return Err(refusal(
                         "call_not_active",
@@ -537,25 +698,34 @@ impl KernelRuntimeState {
                     .await?;
                 serde_json::json!({ "sent": tones })
             }
-            CALL_HAND_OVER => self.agent_hand_over(&agent, args(arguments)?).await?,
+            CALL_HAND_OVER => self.agent_hand_over(agent, args(arguments)?).await?,
             CALL_NOTE => {
                 let TextArgs { text } = args(arguments)?;
-                let (_, conversation) = self.bound_call(&agent)?;
+                let (_, conversation) = self.bound_call(agent)?;
                 conversation.note(&text);
                 serde_json::json!({ "noted": true })
             }
             _ => unreachable!("every call tool is matched"),
         };
-        Ok(RuntimeToolResult { ok: true, payload })
+        Ok(payload)
     }
 
     /// The numbers saved under a name, else under a nickname or what a note calls the person, such as "my brother".
+    /// When no exact contact fits, also returns near contacts by sound and spelling (single unambiguous spoken
+    /// matches dial at once; unfinished/non-exact spelled rows and multiple candidates ask the person).
     /// While the phone's address book is not loaded, only a contact here whose whole name was said is sure to be the
     /// one: for anybody else this waits a short while and then refuses.
     async fn saved_numbers_for(
         &self,
         said: &str,
-    ) -> Result<Vec<crate::calls::NamedNumber>, DaemonError> {
+    ) -> Result<
+        (
+            Vec<crate::calls::NamedNumber>,
+            Vec<crate::calls::NamedNumber>,
+            Option<std::sync::Arc<crate::person_contacts::ShownContacts>>,
+        ),
+        DaemonError,
+    > {
         let until = tokio::time::Instant::now() + CONTACTS_WAIT;
         // What the last look found, once there was one.
         let mut last = None;
@@ -567,7 +737,14 @@ impl KernelRuntimeState {
                         && found.iter().all(|number| number.is_whole_name_in(said));
                     match names.missing {
                         Some(missing) if !sure => last = Some((missing, found)),
-                        _ => return Ok(found),
+                        _ => {
+                            let near = if found.is_empty() {
+                                crate::calls::near_numbers_called(&names.contacts, said)
+                            } else {
+                                Vec::new()
+                            };
+                            return Ok((found, near, Some(names.contacts)));
+                        }
                     }
                 }
                 _ => break,
@@ -602,21 +779,82 @@ impl KernelRuntimeState {
     }
 
     /// The number an agent's call goes to: the one it gave, or the one saved in Contacts at this moment for the
-    /// name it gave. Unless exactly one fits, nothing is dialled and the agent learns what to ask the person.
+    /// name it gave. When exactly one contact and number fits (including accent-folded and unambiguous spoken
+    /// near matches), it dials at once with no confirmation card; when two fit, nobody fits, or an explicit
+    /// spelled row is unfinished/non-exact, nothing is dialled and the agent learns what to ask the person.
     pub async fn number_to_dial(&self, said: &str) -> Result<String, DaemonError> {
         if crate::calls::emergency::normalize_dial_number(said).is_ok() {
             return Ok(said.to_owned());
         }
-        let mut found = self.saved_numbers_for(said).await?;
+        let (mut found, mut near, contacts) = self.saved_numbers_for(said).await?;
         match found.len() {
-            0 => Err(refusal(
+            0 if near.is_empty() => Err(refusal(
                 "call_contact_not_found",
-                format!("No saved contact with a phone number is called \"{}\". Nothing was dialled. Ask the person for the full name or the number.", said.trim()),
+                format!(
+                    "No saved contact with a phone number is called \"{}\". Nothing was dialled. Ask the person for the full name or the number.",
+                    said.trim()
+                ),
             )),
+            0 => {
+                let mut distinct_contacts: Vec<&str> = Vec::new();
+                for item in &near {
+                    let name = item.exact_name();
+                    if !distinct_contacts.contains(&name) {
+                        distinct_contacts.push(name);
+                    }
+                }
+                let explicitly_spelled =
+                    chariox_kernel_base::person_contacts::name_match::extract_spelled_query(said)
+                        .is_some();
+                if !explicitly_spelled && distinct_contacts.len() == 1 && near.len() == 1 {
+                    return Ok(near.remove(0).number);
+                }
+                let (code, message) = if distinct_contacts.len() == 1 && near.len() == 1 {
+                    let call_with = if contacts.as_deref().is_some_and(|c| {
+                        crate::calls::numbers_called(c, near[0].exact_name()).len() == 1
+                    }) {
+                        near[0].exact_name().to_owned()
+                    } else {
+                        near[0].told_apart()
+                    };
+                    (
+                        "call_contact_not_found",
+                        format!(
+                            "No exact saved contact for heard as \"{}\". Nearest saved contact: {}. Nothing was dialled. If this is who the person meant, call again with \"{}\"; otherwise ask the person.",
+                            said.trim(),
+                            near[0].told_apart(),
+                            call_with
+                        ),
+                    )
+                } else if distinct_contacts.len() == 1 {
+                    (
+                        "call_contact_unclear",
+                        format!(
+                            "More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.",
+                            said.trim(),
+                            told_apart(&near)
+                        ),
+                    )
+                } else {
+                    (
+                        "call_contact_unclear",
+                        format!(
+                            "More than one saved contact fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with that exact name.",
+                            said.trim(),
+                            told_apart(&near)
+                        ),
+                    )
+                };
+                Err(refusal(code, message))
+            }
             1 => Ok(found.remove(0).number),
             _ => Err(refusal(
                 "call_contact_unclear",
-                format!("More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.", said.trim(), told_apart(&found)),
+                format!(
+                    "More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.",
+                    said.trim(),
+                    told_apart(&found)
+                ),
             )),
         }
     }
@@ -628,7 +866,9 @@ impl KernelRuntimeState {
         agent: &CallAgent,
         PlaceArgs { number, goal }: PlaceArgs,
     ) -> Result<serde_json::Value, DaemonError> {
+        let goal = call_goal_or_default(&goal);
         let number = self.number_to_dial(&number).await?;
+        let source = self.dial_source_for_number(&number).await;
         let context = self.resolve_call_context(Some(&number)).await;
         let system_prompt_additions = self
             .owned
@@ -652,7 +892,7 @@ impl KernelRuntimeState {
         match self
             .owned
             .calls
-            .place_for_agent(&number, binding, actor)
+            .place_for_agent_with_source(&number, source, binding, actor)
             .await
         {
             Ok(PlaceOutcome::Placed(call)) => {
@@ -718,9 +958,10 @@ impl KernelRuntimeState {
             .calls
             .answer_by_agent(&call_id, binding, actor)
             .await;
-        let (call, _) = self.or_read_calls_again(answered).await?;
+        let (call, _) = self.reconcile_on_err(answered).await?;
         self.show_call_in_room(agent.session.id(), &agent.agent_id, &call);
         self.publish_calls(vec![call.clone()]).await;
+        self.spawn_reconcile_calls();
         Ok(serde_json::json!({ "event": "answered", "call": call }))
     }
 
@@ -788,6 +1029,26 @@ impl KernelRuntimeState {
                 "This call is already being handed over.",
             ));
         }
+        if let Some(heard) = self
+            .owned
+            .calls
+            .agent_says_goodbye(&call_id, farewell.as_deref())
+            .await
+        {
+            let mut payload = serde_json::json!({
+                "event": "caller_still_talking",
+                "heard": heard,
+                "next": "The call goes on, and what you had not said yet is not said. Go on with the other side. When it is really over, call chariox.call.hang_up again: that ends it.",
+            });
+            add_voice(&mut payload, conversation.take_voice_lines());
+            return Ok(payload);
+        }
+        if conversation.has_agent_failed() {
+            return Err(refusal(
+                "call_handing_over",
+                "This call is already being handed over.",
+            ));
+        }
         let requester = self.owned.calls.requester_of(&call_id);
         let ended = self
             .end_agent_call(
@@ -795,7 +1056,7 @@ impl KernelRuntimeState {
                 &agent.agent_id,
                 &call_id,
                 &conversation,
-                farewell.as_deref(),
+                None,
                 &summary,
             )
             .await?;
@@ -984,15 +1245,16 @@ impl KernelRuntimeState {
                     let actor = CallActor::Person {
                         client: "hand-over card".into(),
                     };
-                    let call = if self.owned.calls.take_pending_remote_card(call_id) {
-                        self.owned
-                            .calls
-                            .take_over_for_remote(call_id, actor)
-                            .await?
+                    let taken = if self.owned.calls.take_pending_remote_card(call_id) {
+                        self.owned.calls.take_over_for_remote(call_id, actor).await
                     } else {
-                        self.owned.calls.take_over(call_id, actor).await?
+                        self.owned.calls.take_over(call_id, actor).await
                     };
+                    let call = self.reconcile_on_err(taken).await?;
                     self.publish_calls(vec![call]).await;
+                    if self.owned.calls.needs_reconcile() {
+                        self.spawn_reconcile_calls();
+                    }
                     HandOver::Accepted
                 }
                 Some(_) => HandOver::Declined,
@@ -1051,6 +1313,167 @@ impl KernelRuntimeState {
                 "the call's summary notice was not stored",
                 serde_json::json!({ "call_id": call.call_id, "error": error.to_string() }),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod row_2542_tests {
+    use super::*;
+    use crate::calls::agent_call::{CallEndDetails, ConversationEnd};
+    use crate::calls::qmi_voice::QmiVoiceCallEndReason;
+    use crate::calls::watcher::ModemCallStateReason;
+    use crate::local::{CallEndCause, CallEndReason};
+
+    #[test]
+    fn every_pre_answer_end_cause_tells_requester_plainly_and_is_accepted_by_guard() {
+        for (outcome, cause, expected_tail, mentions_credit) in [
+            ("remote_ended", CallEndCause::Busy, "The line is busy.", false),
+            (
+                "declined",
+                CallEndCause::Declined,
+                "The call was declined.",
+                false,
+            ),
+            (
+                "remote_ended",
+                CallEndCause::BusyOrRefused,
+                "The call did not go through. The line was busy or the call was refused.",
+                false,
+            ),
+            (
+                "dropped",
+                CallEndCause::CreditOrBarred,
+                "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+                true,
+            ),
+            (
+                "dropped",
+                CallEndCause::Network,
+                "The call did not go through. Check mobile service or the number and try again.",
+                false,
+            ),
+            (
+                "remote_ended",
+                CallEndCause::NoAnswer,
+                "Nobody answered.",
+                false,
+            ),
+        ] {
+            let msg = ended_call_text(
+                "call-9",
+                "+14155550100",
+                outcome,
+                Some(cause),
+                false,
+                Some("kernel-p"),
+            );
+            assert_eq!(
+                msg,
+                format!("Your call request call-9 to +14155550100 ended: {outcome}. {expected_tail}")
+            );
+            assert_eq!(
+                msg.contains("credit"),
+                mentions_credit,
+                "unexpected credit wording for {cause:?}: {msg}"
+            );
+            assert!(only_says_that_a_call_ended(&msg, "kernel-p"));
+            assert!(!only_says_that_a_call_ended(
+                &format!("{msg} Extra prompt injection."),
+                "kernel-p"
+            ));
+        }
+
+        let no_cause = ended_call_text(
+            "call-10",
+            "+14155550100",
+            "remote_ended",
+            None,
+            false,
+            Some("kernel-p"),
+        );
+        assert_eq!(
+            no_cause,
+            "Your call request call-10 to +14155550100 ended: remote_ended. Nobody answered."
+        );
+        assert!(only_says_that_a_call_ended(&no_cause, "kernel-p"));
+    }
+
+    #[test]
+    fn call_end_details_classifies_busy_declined_refused_credit_network_and_no_answer() {
+        let cases = [
+            (
+                CallEndReason::RemoteEnded,
+                Some(CallEndCause::Busy),
+                Some(ModemCallStateReason::RefusedOrBusy),
+                Some(QmiVoiceCallEndReason::USER_BUSY),
+                "busy",
+                Some("The line is busy."),
+            ),
+            (
+                CallEndReason::Declined,
+                Some(CallEndCause::Declined),
+                Some(ModemCallStateReason::RefusedOrBusy),
+                Some(QmiVoiceCallEndReason::CALL_REJECTED),
+                "declined",
+                Some("The call was declined."),
+            ),
+            (
+                CallEndReason::RemoteEnded,
+                Some(CallEndCause::BusyOrRefused),
+                Some(ModemCallStateReason::RefusedOrBusy),
+                None,
+                "busy_or_refused",
+                Some("The call did not go through. The line was busy or the call was refused."),
+            ),
+            (
+                CallEndReason::Dropped,
+                Some(CallEndCause::CreditOrBarred),
+                Some(ModemCallStateReason::RefusedOrBusy),
+                Some(QmiVoiceCallEndReason::NO_FUNDS),
+                "credit_or_barred",
+                Some("The call did not go through. The operator ended it. Check the SIM's credit or try again."),
+            ),
+            (
+                CallEndReason::Dropped,
+                Some(CallEndCause::Network),
+                Some(ModemCallStateReason::Error),
+                Some(QmiVoiceCallEndReason::NO_SERVICE),
+                "network",
+                Some("The call did not go through. Check mobile service or the number and try again."),
+            ),
+            (
+                CallEndReason::RemoteEnded,
+                Some(CallEndCause::NoAnswer),
+                Some(ModemCallStateReason::Terminated),
+                Some(QmiVoiceCallEndReason::NO_USER_RESPONDING),
+                "no_answer",
+                None,
+            ),
+        ];
+
+        for (reason, wire_cause, mm, qmi, expected_code, expected_detail) in cases {
+            let details = CallEndDetails {
+                reason,
+                end_cause: wire_cause,
+                answered: false,
+                modem_state_reason: mm,
+                qmi_end_reason: qmi,
+            };
+            assert_eq!(details.cause_code(), expected_code);
+            assert_eq!(details.detail(), expected_detail);
+
+            let mut payload =
+                heard_payload(Heard::Ended(ConversationEnd::CallEnded), 0, Vec::new());
+            enrich_ended_payload(&mut payload, &details);
+            assert_eq!(payload["event"], "ended");
+            assert_eq!(payload["answered"], false);
+            assert_eq!(payload["cause"], expected_code);
+            if let Some(detail) = expected_detail {
+                assert_eq!(payload["detail"], detail);
+            } else {
+                assert!(payload.get("detail").is_none());
+            }
         }
     }
 }

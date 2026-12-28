@@ -15,7 +15,7 @@ use super::super::remote_prompt_worker_submission_runtime::{
 use super::*;
 use crate::transport::relay_discovery;
 use crate::transport::relay_peer::RelayPeerEvent;
-use chariox_relay::protocol::RelayEnvelope;
+use chariox_relay::protocol::{RelayEnvelope, RelayMetadataQuery};
 use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
@@ -23,8 +23,8 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
 
 mod harvest_route;
-mod inline_acknowledgement;
 mod rejection_settlement_tests;
+mod successor_acknowledgement;
 
 #[derive(Clone)]
 struct ClaimTestRelayLifecycleProbe {
@@ -648,6 +648,38 @@ async fn send_fake_relay_envelope(
         .expect("fake relay envelope should send");
 }
 
+// A lost turn on a cold home asks for a display name before promoting its
+// successor. There is no named machine in this fixture.
+async fn answer_lost_turn_inventory(listener: &TcpListener) {
+    let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+        .await
+        .expect("home should ask for the lost worker's machine name")
+        .expect("fake relay should accept the inventory connection");
+    let mut socket = accept_async(stream)
+        .await
+        .expect("upgrade inventory connection");
+    let RelayEnvelope::ClientMetadataRequest {
+        request_id,
+        query: RelayMetadataQuery::ListLiveMachines,
+        ..
+    } = receive_fake_relay_envelope(&mut socket).await
+    else {
+        panic!("expected machine inventory before successor dispatch");
+    };
+    send_fake_relay_envelope(
+        &mut socket,
+        RelayEnvelope::ClientMetadataResponse {
+            request_id,
+            machines: Some(Vec::new()),
+            kernels: None,
+            kernel: None,
+            error: None,
+        },
+    )
+    .await;
+    close_claim_test_discovery(&mut socket, None).await;
+}
+
 async fn receive_fake_worker_peer_request(
     listener: &TcpListener,
     worker_id: &str,
@@ -666,8 +698,11 @@ async fn receive_fake_worker_peer_request(
     let mut discovery = accept_async(stream)
         .await
         .expect("fake relay should upgrade metadata connection");
-    let RelayEnvelope::ClientMetadataRequest { request_id, .. } =
-        receive_fake_relay_envelope(&mut discovery).await
+    let RelayEnvelope::ClientMetadataRequest {
+        request_id,
+        query: RelayMetadataQuery::GetLiveKernel { .. },
+        ..
+    } = receive_fake_relay_envelope(&mut discovery).await
     else {
         panic!("expected public kernel metadata request");
     };
@@ -1943,6 +1978,140 @@ mod receipt_reconciliation {
             )
             .await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row2159_interrupted_remote_agent_message_never_auto_resends_and_tells_sender() {
+        use crate::durable_state::agent_lifecycle::{occurrence, Operation, Outcome};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = make_receipt_reconciliation_fixture(&relay_url, "row2159-msg").await;
+        let store = &fixture.runtime.owned.durable_state_store;
+        let now = crate::session::unix_epoch_ms();
+        let sender_id = "agent-sender-row2159";
+
+        // Register the sender's task so delivery_failure::tell_sender knows it is a local agent.
+        store
+            .agent_lifecycle(Operation::Begin {
+                room: fixture.session_id.clone(),
+                owner: String::new(),
+                agent: sender_id.to_string(),
+                prompt: "sender-prompt".to_string(),
+                run: Some("sender-run".to_string()),
+                now,
+            })
+            .expect("sender task should start");
+
+        // Enqueue an urgent message from sender -> leased recipient and bind it to the interrupted prompt.
+        let mut msg = occurrence(
+            &fixture.session_id,
+            &fixture.agent_id,
+            sender_id,
+            "row2159-msg-1",
+            "message",
+            serde_json::json!({
+                "message": "Run the release script once",
+                "sender_room_id": fixture.session_id,
+            }),
+        );
+        msg.urgent = true;
+        let Outcome::Event(enqueued) = store
+            .agent_lifecycle(Operation::Send {
+                task: "sender-prompt".to_string(),
+                prompt: "sender-prompt".to_string(),
+                event: msg,
+            })
+            .expect("message should enqueue")
+        else {
+            panic!("expected enqueued event");
+        };
+        store
+            .agent_lifecycle(Operation::Attempt {
+                room: fixture.session_id.clone(),
+                agent: fixture.agent_id.clone(),
+                sequence: enqueued.sequence,
+                prompt: fixture.dispatch.prompt_id.clone(),
+                target: None,
+                run: None,
+                now,
+                work: None,
+                through: enqueued.sequence,
+            })
+            .expect("message attempt should bind to interrupted prompt");
+
+        let reason = format!(
+            "Worker kernel {} restarted while starting this turn, so it may have partly run.",
+            fixture.worker_id
+        );
+        let outcome = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::InterruptedByRestart,
+            false,
+            &reason,
+        );
+        fixture
+            .runtime
+            .end_interrupted_remote_prompt_admission(&fixture.dispatch, outcome)
+            .await
+            .expect("interrupted remote prompt admission should settle");
+
+        let recipient_inbox = store
+            .agent_inbox(&fixture.session_id, &fixture.agent_id, 0)
+            .expect("recipient inbox should load");
+        let settled_msg = recipient_inbox
+            .iter()
+            .find(|event| event.sequence == enqueued.sequence)
+            .expect("sent message row should remain in inbox");
+        assert_eq!(
+            settled_msg.state, "failed",
+            "interrupted remote agent message must never return to pending for auto-resend"
+        );
+
+        let sender_inbox = store
+            .agent_inbox(&fixture.session_id, sender_id, 0)
+            .expect("sender inbox should load");
+        let lost = sender_inbox
+            .iter()
+            .find(|event| event.kind == "source_lost")
+            .expect("sender must receive source_lost explaining the restart");
+        assert_eq!(
+            lost.payload["public_answer"]["reason"], "interrupted_by_restart",
+            "sender source_lost must identify interrupted_by_restart: {lost:?}"
+        );
+        let detail = lost.payload["public_answer"]["detail"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            detail.contains("restarted while starting this turn, so it may have partly run"),
+            "sender source_lost must carry the restart sentence: {lost:?}"
+        );
+
+        // Sender can explicitly send the message again after being told.
+        let mut resend = occurrence(
+            &fixture.session_id,
+            &fixture.agent_id,
+            sender_id,
+            "row2159-msg-2",
+            "message",
+            serde_json::json!({
+                "message": "Run the release script once",
+                "sender_room_id": fixture.session_id,
+            }),
+        );
+        resend.urgent = true;
+        let Outcome::Event(resent) = store
+            .agent_lifecycle(Operation::Send {
+                task: "sender-prompt".to_string(),
+                prompt: "sender-prompt".to_string(),
+                event: resend,
+            })
+            .expect("sender should be able to send the message again")
+        else {
+            panic!("expected resent event");
+        };
+        assert_eq!(resent.state, "pending");
     }
 
     // The interrupted admission's queued successor is a workflow node's prompt: it starts like
@@ -5798,7 +5967,12 @@ mod projection_drain {
         } = &output_event;
         assert!(provider_run.is_some(), "worker status should project");
         assert_eq!(output_chunks.len(), 1);
-        assert_eq!(notices, &["LIVE_RECOVERY_NOTICE_ONCE"]);
+        assert_eq!(
+            notices,
+            &[crate::transport::relay_peer::RelayProjectedNotice::status(
+                "LIVE_RECOVERY_NOTICE_ONCE",
+            )]
+        );
         assert!(completions.is_empty());
         let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
             output_chunks,
@@ -6226,6 +6400,463 @@ mod projection_drain {
                 &agent_id,
             )
             .is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row2076_missing_active_worker_run_binding_follows_successor_run_and_settles_prompt() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut home_config = crate::config::DaemonConfig::for_tests();
+        home_config.relay_url = Some(relay_url);
+        home_config.relay_token = Some("row2076-recovery-token".to_string());
+        home_config.relay_request_timeout_ms = 3_000;
+        let home_public_key = home_config.relay_public_key.clone();
+        let worker_config = crate::config::DaemonConfig::for_tests();
+        let (worker_public_key, worker_private_key) = (
+            worker_config.relay_public_key.clone(),
+            worker_config.relay_private_key.clone(),
+        );
+        let (worker_id, worker_machine_id) =
+            ("worker-row2076-recovery", "machine-row2076-recovery");
+        let mut app = crate::test_support::bootstrap_authenticated_app(home_config)
+            .expect("home app should bootstrap");
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::session::CreateSessionRequest::new(
+                "workspace-row2076-recovery",
+                "worktree-row2076-recovery",
+            ))
+            .expect("home session should be created");
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "client-row2076-recovery",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("home attachment should be created");
+        let prompt = crate::session::PromptQueueItem::new(
+            "prompt-row2076-recovery",
+            attachment.id(),
+            agent.id(),
+            "remote prompt after restart",
+            crate::session::PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+            .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+            .expect("remote prompt should start")
+        else {
+            panic!("remote prompt should start");
+        };
+        let prompt_id = prompt.id().to_string();
+        let worker = worker_after_login_recovery(session.id(), agent.id(), &prompt_id, false);
+        // Home has durable delivery on the retired run, but active_worker_provider_run_id is None
+        // (e.g. after a home restart or binding refresh), triggering recover_missing_run_binding.
+        let binding = crate::agent::RemoteAgentBinding {
+            worker_kernel_id: worker_id.to_string(),
+            worker_machine_id: worker_machine_id.to_string(),
+            execution_lease_id: "lease-login-recovery".to_string(),
+            leased_agent_id: worker.leased_agent_id.clone(),
+            active_worker_provider_run_id: None,
+            relay_url: None,
+            relay_token: None,
+            relay_peer_protocol_version: Some(
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            ),
+            worker_worktree_id: None,
+        };
+        app.agents
+            .bind_remote_execution(agent.id(), binding.clone())
+            .expect("home agent should bind to the worker");
+        app.mark_active_prompt_delivery(
+            session.id(),
+            agent.id(),
+            &prompt_id,
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(worker.retired_run_id.clone()),
+            None,
+        )
+        .expect("delivery metadata should persist");
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let (session_id, agent_id) = (session.id().to_string(), agent.id().to_string());
+
+        // Negative check: a successor completion for a different home prompt must NOT rebind.
+        let wrong_prompt_event = completed_worker_projection(
+            &session_id,
+            &agent_id,
+            &worker.replacement_run_id,
+            "other-home-prompt",
+        );
+        assert_eq!(
+            runtime
+                .rebind_remote_prompt_to_successor_run(
+                    &session_id,
+                    &agent_id,
+                    &binding,
+                    &worker.retired_run_id,
+                    &wrong_prompt_event,
+                )
+                .expect("mismatched prompt completion should not error"),
+            None,
+            "a completion for another prompt must not rebind a missing active run binding"
+        );
+
+        let drain = {
+            let runtime = runtime.clone();
+            let (session_id, agent_id) = (session_id.clone(), agent_id.clone());
+            tokio::spawn(async move {
+                runtime
+                    .drain_remote_prompt_projection_once(&session_id, &agent_id)
+                    .await
+            })
+        };
+        let drain_request = receive_fake_worker_peer_request(
+            &listener,
+            worker_id,
+            worker_machine_id,
+            &worker_public_key,
+            &worker_private_key,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            &drain_request.request,
+            RelayPeerRequest::DrainLeasedRuntimeProjection {
+                leased_agent_id,
+                provider_run_id,
+                ..
+            } if leased_agent_id == &worker.leased_agent_id
+                && provider_run_id == &worker.retired_run_id
+        ));
+        let mut worker_app = worker.app;
+        let (_, event) = crate::app::RemoteLeaseRuntime::new(&mut worker_app)
+            .drain_leased_runtime_projection_with_recovery(
+                &worker.leased_agent_id,
+                &worker.retired_run_id,
+                false,
+                true,
+            )
+            .expect("worker drain should succeed")
+            .expect("worker should project the replacement run");
+        send_fake_worker_peer_response(
+            drain_request,
+            worker_id,
+            &worker_private_key,
+            &home_public_key,
+            RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                event: Some(event),
+                projection_sequence: None,
+            },
+        )
+        .await;
+        tokio::pin!(drain);
+        let drain_result = tokio::select! {
+            result = &mut drain => result.unwrap(),
+            observation_request = receive_fake_worker_peer_request(
+                &listener,
+                worker_id,
+                worker_machine_id,
+                &worker_public_key,
+                &worker_private_key,
+                None,
+            ) => {
+                send_fake_worker_peer_response(
+                    observation_request,
+                    worker_id,
+                    &worker_private_key,
+                    &home_public_key,
+                    RelayPeerResponse::LeasedGitObserved {
+                        provider_run_id: worker.replacement_run_id.clone(),
+                        git_observations: Vec::new(),
+                        workspace_live_sync_change: None,
+                    },
+                )
+                .await;
+                drain.await.unwrap()
+            }
+        };
+        assert!(drain_result
+            .expect("drain with missing active_worker_provider_run_id must follow successor run"),);
+        let output = runtime
+            .owned
+            .terminal_stream
+            .drain_output_records(&session_id, attachment.id());
+        assert_eq!(
+            output
+                .iter()
+                .filter(|record| record.bytes == b"AFTER_LOGIN_OUTPUT_ONCE")
+                .count(),
+            1,
+            "the replacement run's output must reach home once"
+        );
+        assert!(
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(
+                    &runtime
+                        .owned
+                        .session_store
+                        .get_session(&session_id)
+                        .expect("home session should remain available"),
+                    &agent_id,
+                )
+                .is_none(),
+            "home prompt must settle instead of staying on Writing"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row2076_completed_receipt_reconciliation_follows_successor_run_and_settles_prompt() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut home_config = crate::config::DaemonConfig::for_tests();
+        home_config.relay_url = Some(relay_url);
+        home_config.relay_token = Some("row2076-receipt-token".to_string());
+        home_config.relay_request_timeout_ms = 3_000;
+        let home_public_key = home_config.relay_public_key.clone();
+        let worker_config = crate::config::DaemonConfig::for_tests();
+        let (worker_public_key, worker_private_key) = (
+            worker_config.relay_public_key.clone(),
+            worker_config.relay_private_key.clone(),
+        );
+        let (worker_id, worker_machine_id) = ("worker-row2076-receipt", "machine-row2076-receipt");
+        let mut app = crate::test_support::bootstrap_authenticated_app(home_config)
+            .expect("home app should bootstrap");
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::session::CreateSessionRequest::new(
+                "workspace-row2076-receipt",
+                "worktree-row2076-receipt",
+            ))
+            .expect("home session should be created");
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "client-row2076-receipt",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("home attachment should be created");
+        let prompt = crate::session::PromptQueueItem::new(
+            "prompt-row2076-receipt",
+            attachment.id(),
+            agent.id(),
+            "remote prompt whose ack was lost before relaunch",
+            crate::session::PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+            .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+            .expect("remote prompt should start")
+        else {
+            panic!("remote prompt should start");
+        };
+        let prompt_id = prompt.id().to_string();
+        let worker = worker_after_login_recovery(session.id(), agent.id(), &prompt_id, false);
+        let leased_info = worker
+            .app
+            .leased_agents
+            .get(&worker.leased_agent_id)
+            .expect("worker leased agent should exist")
+            .clone();
+        let backing_prompt_id = worker
+            .app
+            .completed_git_turn_snapshot_store()
+            .latest_projection_for_agent(
+                &leased_info.backing_session_id,
+                &leased_info.backing_agent_id,
+            )
+            .map(|turn| turn.prompt_id);
+        let binding = crate::agent::RemoteAgentBinding {
+            worker_kernel_id: worker_id.to_string(),
+            worker_machine_id: worker_machine_id.to_string(),
+            execution_lease_id: leased_info.lease_id.clone(),
+            leased_agent_id: worker.leased_agent_id.clone(),
+            active_worker_provider_run_id: None,
+            relay_url: None,
+            relay_token: None,
+            relay_peer_protocol_version: Some(
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            ),
+            worker_worktree_id: None,
+        };
+        app.agents
+            .bind_remote_execution(agent.id(), binding)
+            .expect("home agent should bind to the worker");
+        app.mark_active_prompt_delivery(
+            session.id(),
+            agent.id(),
+            &prompt_id,
+            crate::session::DurablePromptDeliveryPhase::Dispatching,
+            None,
+            None,
+        )
+        .expect("dispatching state should persist");
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let dispatch = crate::app::KernelRemotePromptDispatch {
+            session_id: session.id().to_string(),
+            agent_id: agent.id().to_string(),
+            prompt_id: prompt_id.clone(),
+            worker_kernel_id: worker_id.to_string(),
+            leased_agent_id: worker.leased_agent_id.clone(),
+            relay_url: None,
+            relay_token: None,
+            source_attachment_id: attachment.id().to_string(),
+            prompt: "remote prompt whose ack was lost before relaunch".to_string(),
+            hidden_system_context: String::new(),
+            attachments: Vec::new(),
+            workspace_live_sync_mode: None,
+            prompt_origin: crate::session::PromptOrigin::Chariox,
+            external_provider: None,
+            external_provider_session_id: None,
+            external_provider_turn_id: None,
+            workflow_context: None,
+        };
+        let mut worker_app = worker.app;
+        // Record the real worker admission receipt naming the retired run (as submit_relay_leased_prompt does).
+        worker_app
+            .worker_prompt_receipts
+            .persist(
+                crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptRecord {
+                    leased_agent_id: worker.leased_agent_id.clone(),
+                    receipt: crate::durable_state::worker_prompt_receipts::WorkerPromptReceipt {
+                        home_prompt_id: prompt_id.clone(),
+                        worker_provider_run_id: Some(worker.retired_run_id.clone()),
+                        execution_lease_id: leased_info.lease_id.clone(),
+                        phase: crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
+                    },
+                    caller: None,
+                    backing_prompt_id,
+                },
+            )
+            .expect("worker receipt should persist");
+        // Worker has already completed on the replacement run; first drain clears active_home_prompt_id
+        // and leaves replayable_completion so the worker's receipt reports Completed on retired_run_id.
+        let (_, _) = crate::app::RemoteLeaseRuntime::new(&mut worker_app)
+            .drain_leased_runtime_projection_with_recovery(
+                &worker.leased_agent_id,
+                &worker.retired_run_id,
+                false,
+                true,
+            )
+            .expect("initial worker drain should succeed")
+            .expect("worker should produce completion replay");
+        let worker_receipt = crate::app::RemoteLeaseRuntime::new(&mut worker_app)
+            .leased_prompt_receipt(&worker.leased_agent_id, &prompt_id)
+            .expect("receipt query should succeed")
+            .expect("worker must have a completed receipt");
+        assert_eq!(
+            worker_receipt.phase,
+            crate::transport::relay_peer::LeasedPromptReceiptPhase::Completed
+        );
+        assert_eq!(worker_receipt.worker_provider_run_id, worker.retired_run_id);
+
+        let reconcile = {
+            let runtime = runtime.clone();
+            let dispatch = dispatch.clone();
+            tokio::spawn(async move {
+                runtime
+                    .reconcile_remote_prompt_worker_receipt(&dispatch)
+                    .await
+            })
+        };
+        let receipt_req = receive_fake_worker_peer_request(
+            &listener,
+            worker_id,
+            worker_machine_id,
+            &worker_public_key,
+            &worker_private_key,
+            None,
+        )
+        .await;
+        send_fake_worker_peer_response(
+            receipt_req,
+            worker_id,
+            &worker_private_key,
+            &home_public_key,
+            RelayPeerResponse::LeasedPromptReceiptQueried {
+                receipt: Some(worker_receipt),
+            },
+        )
+        .await;
+
+        let drain_req = receive_fake_worker_peer_request(
+            &listener,
+            worker_id,
+            worker_machine_id,
+            &worker_public_key,
+            &worker_private_key,
+            None,
+        )
+        .await;
+        let (_, replay_event) = crate::app::RemoteLeaseRuntime::new(&mut worker_app)
+            .drain_leased_runtime_projection_with_recovery(
+                &worker.leased_agent_id,
+                &worker.retired_run_id,
+                false,
+                true,
+            )
+            .expect("worker replay drain should succeed")
+            .expect("worker should replay completion on replacement run");
+        send_fake_worker_peer_response(
+            drain_req,
+            worker_id,
+            &worker_private_key,
+            &home_public_key,
+            RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                event: Some(replay_event),
+                projection_sequence: None,
+            },
+        )
+        .await;
+
+        tokio::pin!(reconcile);
+        let reconcile_result = tokio::select! {
+            result = &mut reconcile => result.unwrap(),
+            obs_req = receive_fake_worker_peer_request(
+                &listener,
+                worker_id,
+                worker_machine_id,
+                &worker_public_key,
+                &worker_private_key,
+                None,
+            ) => {
+                send_fake_worker_peer_response(
+                    obs_req,
+                    worker_id,
+                    &worker_private_key,
+                    &home_public_key,
+                    RelayPeerResponse::LeasedGitObserved {
+                        provider_run_id: worker.replacement_run_id.clone(),
+                        git_observations: Vec::new(),
+                        workspace_live_sync_change: None,
+                    },
+                )
+                .await;
+                reconcile.await.unwrap()
+            }
+        };
+
+        let ended_on = reconcile_result
+            .expect("reconciliation must follow the completed receipt to its successor run");
+        assert_eq!(ended_on, worker.replacement_run_id);
+        assert!(
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(
+                    &runtime
+                        .owned
+                        .session_store
+                        .get_session(session.id())
+                        .expect("home session should remain available"),
+                    agent.id(),
+                )
+                .is_none(),
+            "home prompt must settle after reconciling the successor completion"
+        );
     }
 
     #[tokio::test]
@@ -7981,6 +8612,19 @@ mod lost_worker_run {
         ))
     }
 
+    /// The test takes home's place in following the turn: a home still asking its worker keeps
+    /// running, and a test that restarts it must let it stop.
+    pub(super) fn follow_in_place_of_home(
+        fixture: &ReceiptReconciliationFixture,
+    ) -> RemotePromptProjectionDrainClaim {
+        RemotePromptProjectionDrainClaim::try_acquire(
+            Arc::clone(&fixture.runtime.owned.remote_prompt_projection_drains),
+            &fixture.session_id,
+            &fixture.agent_id,
+        )
+        .expect("nobody follows the turn yet")
+    }
+
     /// The fake worker answers home's drain with the lease gone, then accepts
     /// home's queued successor.
     pub(super) async fn lose_the_accepted_turn(
@@ -8034,6 +8678,7 @@ mod lost_worker_run {
                 &format!("leased agent `{leased_agent_id}` was not found"),
             )
             .await;
+            answer_lost_turn_inventory(&listener).await;
             let next = receive_fake_worker_peer_request(
                 &listener,
                 &worker_id,
@@ -8337,6 +8982,7 @@ mod lost_worker_run {
         let lost_run = "worker-run-lost";
         let fixture = delivered_fixture(&relay_url, "lost-run", lost_run).await;
         let config = fixture.app.lock().await.config().clone();
+        let _following = follow_in_place_of_home(&fixture);
         lose_the_accepted_turn(listener, &fixture, lost_run).await;
         let successor_prompt_id = fixture.successor_prompt_id.clone();
 

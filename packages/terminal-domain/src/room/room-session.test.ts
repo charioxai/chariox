@@ -2175,9 +2175,9 @@ for (const outageMs of [1, 10_000]) test(`a retired Room link recovers while the
   const room = startRoomSession({ kernelId: away.kernelId, roomId: "r1", openKernelLink: () => opens++ === 0 ? away : back,
     retry: policy, acknowledge: async () => ({ acknowledged: true }), schedule: () => () => {} })
   await settle()
-  kernels.update(current => applyLinkStatus(current, away.kernelId, { state: "reconnecting", reason: "kernel restarting" }, 1))
-  kernels.update(current => applyLinkStatus(current, away.kernelId, { state: "reconnecting", reason: "kernel restarting" }, outageMs + 1))
-  assert.equal(kernels.get().byId.k1!.connectivity.state, outageMs < 5_000 ? "connected" : "reconnecting", "a short outage stays green during its display grace")
+  kernels.update(current => applyLinkStatus(current, away.kernelId, { state: "reconnecting", reason: "kernel restarting", transportReady: true }, 1))
+  kernels.update(current => applyLinkStatus(current, away.kernelId, { state: "reconnecting", reason: "kernel restarting", transportReady: true }, outageMs + 1))
+  assert.equal(kernels.get().byId.k1!.connectivity.state, outageMs < 5_000 ? "connected" : "reconnecting", "a short outage on an unchanged transport stays green during its display grace")
   away.setStatus({ state: "unreachable", reason: "retired kernel connection" }); await settle()
   assert.equal(policy.delay(), 0, "a reconnecting kernel still permits retries")
   kernels.update(current => applyLinkStatus(current, back.kernelId, back.status(), outageMs + 2))
@@ -2188,6 +2188,30 @@ for (const outageMs of [1, 10_000]) test(`a retired Room link recovers while the
   kernels.update(current => ({ ...current }))
   await settle()
   assert.equal(opens, 2, "ordinary connected updates do not reopen the Room")
+  await room.close()
+})
+
+test("row 2296: a lost Room link turns reconnecting immediately at 1ms and still recovers when back", async () => {
+  const away = new FakeLink(kernelId("k1")), back = new FakeLink(kernelId("k1"))
+  for (const link of [away, back]) {
+    link.statusValue = { state: "ready", protocol: 1006 }
+    link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: state(), history: outline() } } : "GetSessionState" in request ? state() : outline()
+  }
+  const kernels = createStore(applyLinkStatus(applyDirectory(noKernels, [entry("k1")], 0), away.kernelId, away.status(), 0))
+  const policy = kernelRetryPolicy(kernels, away.kernelId)
+  let opens = 0
+  const room = startRoomSession({ kernelId: away.kernelId, roomId: "r1", openKernelLink: () => opens++ === 0 ? away : back,
+    retry: policy, acknowledge: async () => ({ acknowledged: true }), schedule: () => () => {} })
+  await settle()
+  kernels.update(current => applyLinkStatus(current, away.kernelId, { state: "reconnecting", reason: "kernel restarting" }, 1))
+  kernels.update(current => applyLinkStatus(current, away.kernelId, { state: "reconnecting", reason: "kernel restarting" }, 2))
+  assert.equal(kernels.get().byId.k1!.connectivity.state, "reconnecting", "a lost link shows reconnecting at once without waiting for the 5 s display grace")
+  away.setStatus({ state: "unreachable", reason: "retired kernel connection" }); await settle()
+  assert.equal(policy.delay(), 0, "a reconnecting kernel still permits retries")
+  kernels.update(current => applyLinkStatus(current, back.kernelId, back.status(), 3))
+  await settle()
+  assert.equal(opens, 2, "the connected transition ends the old Room's retry pause")
+  assert.equal(room.state.get().phase, "ready")
   await room.close()
 })
 

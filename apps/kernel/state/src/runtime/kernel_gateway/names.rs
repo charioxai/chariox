@@ -83,6 +83,27 @@ pub fn find<'a>(
     .unwrap_or_else(|| Err(GatewayError::Unknown { name: name.into() }))
 }
 
+/// A Move can name a whole machine, leaving worker selection to the lease scheduler.
+/// Only a kernel's own label pins the Move to a particular worker.
+pub fn move_target(kernels: &[RelayKernelPresence], name: &str) -> Result<String, GatewayError> {
+    let name = name.trim();
+    if name.starts_with("slice:") || kernels.iter().any(|k| k.machine_id == name) {
+        return Ok(name.to_owned());
+    }
+    let candidates: Vec<_> = kernels
+        .iter()
+        .filter(|k| {
+            k.kernel_id == name
+                || k.kernel_alias.as_deref() == Some(name)
+                || k.relay_alias.as_deref() == Some(name)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(name.to_owned());
+    }
+    find(&candidates, name).map(|k| k.kernel_id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +126,33 @@ mod tests {
             local_protocol: None,
             kernel_started_at_ms: None,
         }
+    }
+
+    #[test]
+    fn row_2417_move_preserves_machine_selection_and_refuses_duplicate_labels() {
+        let mut kernels = [
+            kernel("first", "pc", Some("desk")),
+            kernel("second", "pc", Some("desk-2")),
+        ];
+        assert_eq!(move_target(&kernels, "desk-2").unwrap(), "second");
+        assert_eq!(move_target(&kernels, "pc").unwrap(), "pc");
+        kernels[0].kernel_alias = Some("machine-id-pc".into());
+        assert_eq!(
+            move_target(&kernels, "machine-id-pc").unwrap(),
+            "machine-id-pc"
+        );
+        kernels[0].kernel_alias = Some("desk-2".into());
+        assert_eq!(
+            move_target(&kernels, "desk-2").unwrap_err().code(),
+            "kernel_ambiguous"
+        );
+        kernels[0].kernel_alias = Some("second".into());
+        assert_eq!(move_target(&kernels, "second").unwrap(), "second");
+        kernels[0].kernel_alias = Some("slice:desktop".into());
+        assert_eq!(
+            move_target(&kernels, "slice:desktop").unwrap(),
+            "slice:desktop"
+        );
     }
 
     #[test]

@@ -8,6 +8,73 @@ enum PromptAbortDispatchOutcome {
     Done,
     Retry,
 }
+/// Temporary cleanup states that resolve on a later retry rather than representing a failure.
+pub(crate) fn prompt_abort_cleanup_pending(error: &DaemonError) -> bool {
+    crate::pty::cleanup_retained_for_retry(error)
+        || matches!(
+            error,
+            DaemonError::PtyCleanup { message, .. }
+                if matches!(
+                    message.as_str(),
+                    "cancelled Claude readers have not handed off their final output"
+                        | "cancelled Claude actor output is still leased"
+                        | "received provider output is still awaiting history publication"
+                )
+        )
+}
+type PromptAbortNoticeKey = (String, String, String);
+#[derive(Clone, Copy, Debug, Default)]
+struct PromptAbortCleanupNoticeFlags {
+    slow_reported: bool,
+    failure_reported: bool,
+}
+/// Deduplicates slow/failure cleanup notices across concurrent abort finishers for one prompt.
+#[derive(Clone, Debug, Default)]
+pub struct PromptAbortCleanupNotices {
+    entries: Arc<std::sync::Mutex<BTreeMap<PromptAbortNoticeKey, PromptAbortCleanupNoticeFlags>>>,
+}
+impl PromptAbortCleanupNotices {
+    fn key(dispatch: &crate::app::KernelPromptAbortDispatch) -> PromptAbortNoticeKey {
+        (
+            dispatch.session_id.clone(),
+            dispatch.provider_run_id.clone(),
+            dispatch.prompt_id.clone(),
+        )
+    }
+
+    fn claim_slow(&self, dispatch: &crate::app::KernelPromptAbortDispatch) -> bool {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let flags = guard.entry(Self::key(dispatch)).or_default();
+        if flags.slow_reported {
+            return false;
+        }
+        flags.slow_reported = true;
+        true
+    }
+
+    fn claim_failure(&self, dispatch: &crate::app::KernelPromptAbortDispatch) -> bool {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let flags = guard.entry(Self::key(dispatch)).or_default();
+        if flags.failure_reported {
+            return false;
+        }
+        flags.failure_reported = true;
+        true
+    }
+
+    fn clear(&self, dispatch: &crate::app::KernelPromptAbortDispatch) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&Self::key(dispatch));
+    }
+}
 /// What the settlement of one aborted turn did with its provider run.
 #[derive(PartialEq)]
 enum AbortedRun {
@@ -321,36 +388,54 @@ impl KernelRuntimeState {
                 .unwrap_or(true);
             // Interrupt admission is not physical settlement. The exact
             // finisher retains every owned native turn until cleanup completes.
-            let mut reported_cleanup_failure = false;
-            let mut reported_slow_cleanup = false;
-            let cleanup_started = std::time::Instant::now();
-            loop {
-                match state
-                    .finish_owned_prompt_abort(&dispatch, replace_run)
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) => {
-                        // A stop or reap still in progress retries quietly and, once slow, says
-                        // so once; a real failure is reported once, whenever it comes.
-                        if !crate::pty::cleanup_retained_for_retry(&error) {
-                            if !reported_cleanup_failure {
-                                state.record_prompt_abort_failure(&dispatch, &error);
-                                reported_cleanup_failure = true;
-                            }
-                        } else if !reported_slow_cleanup
-                            && cleanup_started.elapsed() >= CLEANUP_PENDING_NOTICE_AFTER
-                        {
-                            state.record_prompt_abort_slow_cleanup(&dispatch, &error);
-                            reported_slow_cleanup = true;
-                        }
-                        // A pending reap retains the turn and its workspace claim.
-                        // Yield between attempts without repeating the same notice.
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            state
+                .finish_owned_prompt_abort_until_cleaned(&dispatch, replace_run)
+                .await;
+        });
+    }
+
+    pub(crate) async fn finish_owned_prompt_abort_until_cleaned(
+        &self,
+        dispatch: &crate::app::KernelPromptAbortDispatch,
+        replace_run: bool,
+    ) {
+        let cleanup_started = std::time::Instant::now();
+        loop {
+            match self.finish_owned_prompt_abort(dispatch, replace_run).await {
+                Ok(()) => {
+                    self.prompt_abort_cleanup_notices.clear(dispatch);
+                    break;
+                }
+                Err(error) => {
+                    if self
+                        .owned
+                        .cancelling_prompt_for_abort(
+                            &dispatch.session_id,
+                            &dispatch.provider_run_id,
+                            &dispatch.prompt_id,
+                        )
+                        .is_none()
+                    {
+                        self.prompt_abort_cleanup_notices.clear(dispatch);
+                        break;
                     }
+                    // A stop, reap, or output handoff still in progress retries quietly and, once
+                    // slow, says so once; a real failure is reported once, whenever it comes.
+                    if !prompt_abort_cleanup_pending(&error) {
+                        if self.prompt_abort_cleanup_notices.claim_failure(dispatch) {
+                            self.record_prompt_abort_failure(dispatch, &error);
+                        }
+                    } else if cleanup_started.elapsed() >= CLEANUP_PENDING_NOTICE_AFTER
+                        && self.prompt_abort_cleanup_notices.claim_slow(dispatch)
+                    {
+                        self.record_prompt_abort_slow_cleanup(dispatch, &error);
+                    }
+                    // A pending reap retains the turn and its workspace claim.
+                    // Yield between attempts without repeating the same notice.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
-        });
+        }
     }
     fn record_prompt_abort_slow_cleanup(
         &self,
@@ -377,7 +462,7 @@ impl KernelRuntimeState {
         dispatch: &crate::app::KernelPromptAbortDispatch,
         error: &DaemonError,
     ) {
-        self.owned.record_notice(
+        self.owned.record_error_notice(
             &dispatch.session_id,
             Some(&dispatch.provider_run_id),
             self.owned

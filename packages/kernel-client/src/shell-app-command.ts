@@ -1,7 +1,7 @@
 import {
   configureAppAutomationRequest, controlAppWorkerRequest, disableAppAutomationRequest, getAppInstallationJournalRequest,
   getAppInstallationRequest, getAppWorkerRequest, listAppAutomationsRequest, listAppInstallationsRequest,
-  getAppLogsRequest, openAppViewRequest, uninstallAppRequest, createAppInboxRouteRequest, listAppInboxRoutesRequest,
+  getAppLogsRequest, openUserAppViewRequest, uninstallAppRequest, createAppInboxRouteRequest, listAppInboxRoutesRequest,
   type AppInboxConnection,
   removeAppInboxRouteRequest, setAppInboxRoutePausedRequest, pauseAppAutomationRequest, testAppInboxRouteRequest,
   grantAppConnectionRequest, revokeAppConnectionRequest, listAppConnectionsRequest, getAppSetRequest,
@@ -10,7 +10,7 @@ import {
   listAppAgentRulesRequest, setAppAgentSwitchRequest, endAppAgentExceptionRequest,
   revokeAppFileGrantsRequest, inspectAppViewRequest,
 } from "./ipc-app-requests.js"
-import type { AppViewCatalog, AppViewInspection, AppAutomationSummary, AppAccountSummary, AppConnectionSummary, AppAgentRules, AppCredentialSummary, AppInboxRouteSummary, AppInstallationSummary, AppUpdateSummary, AppWorkerSummary } from "./kernel-types-apps.js"
+import type { UserAppView, AppViewCatalog, AppViewInspection, AppAutomationSummary, AppAccountSummary, AppConnectionSummary, AppAgentRules, AppCredentialSummary, AppInboxRouteSummary, AppInstallationSummary, AppUpdateSummary, AppWorkerSummary } from "./kernel-types-apps.js"
 import { LocalIpcError } from "./local-ipc-error.js"
 import type { ShellCommandResult } from "./shell-core.js"
 
@@ -20,7 +20,7 @@ const usage = [
   "       app logs <installation-id> [--after <sequence>]",
   "       app worker <installation-id> | start <installation-id> | stop <installation-id> | restart <installation-id>",
   "       app actions [--tab <target-id>] [--session <session-id>] [--json]",
-  "       app open <installation-id> [--session <session-id>] | uninstall <installation-id> [--generation <n>] [--delete-data]",
+  "       app open <installation-id> | uninstall <installation-id> [--generation <n>] [--delete-data]",
   "       app automation list <installation-id>",
   "       app automation add <installation-id> <automation-id> <event> <session-id> <workflow> [--queue <queue>] [--scheduled] [--revision <n>]",
   "       app automation disable <installation-id> <automation-id> <revision> | pause <installation-id> <automation-id> <revision>",
@@ -85,13 +85,10 @@ export async function executeAppCommand(
   } else if ((action === "start" || action === "stop" || action === "restart") && rest.length === 1 && rest[0]) {
     request = controlAppWorkerRequest(rest[0], action)
   } else if (action === "open") {
-    if (!rest[0] || rest[0].startsWith("--") || !(rest.length === 1 ||
-      (rest.length === 3 && rest[1] === "--session" && rest[2] && !rest[2].startsWith("--")))) {
-      return { ok: false, message: "usage: app open <installation-id> [--session <session-id>]" }
+    if (rest.length !== 1 || !rest[0] || rest[0].startsWith("--")) {
+      return { ok: false, message: "usage: app open <installation-id>" }
     }
-    const sessionId = rest[2] ?? defaults.sessionId
-    if (!sessionId) return { ok: false, message: "Attach to a session or pass --session to open an App view." }
-    request = openAppViewRequest(sessionId, rest[0])
+    request = openUserAppViewRequest(rest[0])
   } else if (action === "uninstall" && rest[0] && uninstallFlags(rest.slice(1))) {
     // Fenced by --generation (the one the user reviewed) or, by default, the
     // generation read just now; the kernel refuses a stale one without effect.
@@ -184,10 +181,12 @@ export async function executeAppCommand(
     const data = expect<AppViewInspection>(response, "AppViewInspected")
     return { ok: true, message: catalogJson ? appViewCatalogJson(data) : formatAppViewInspection(data), data }
   }
-  if (hasOwn(response, "AppViewOpened") && response.AppViewOpened) {
-    const data = expect<{ installation_id: string; target_id: string; origin: string; bound_agent_id?: string | null }>(response, "AppViewOpened")
-    const bound = data.bound_agent_id ? ` Its tools are available to the focus agent (${data.bound_agent_id}).` : ""
-    return { ok: true, message: `Opened ${data.installation_id} as a Room browser Tab (${data.origin}). Use /room view to see it.${bound}`, data }
+  if (hasOwn(response, "UserAppViewOpened") && response.UserAppViewOpened) {
+    const data = expect<{ view: UserAppView }>(response, "UserAppViewOpened")
+    if (typeof data.view?.view_id !== "string" || !data.view.view_id || data.view.installation_id !== rest[0]) {
+      throw new Error("The kernel returned an invalid App view")
+    }
+    return { ok: true, message: `Opened ${data.view.installation_id} (view ${data.view.view_id}).`, data }
   }
   if (hasOwn(response, "AppConnections") && response.AppConnections) {
     const data = expect<{ installation_id: string; connections: AppConnectionSummary[] }>(response, "AppConnections")

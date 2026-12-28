@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { makeRepo } from '../lib/check-fixture.mjs'
@@ -47,5 +49,31 @@ test('a missing pins file is red', () => {
   const result = r.run(check.name)
   assert.equal(result.status, 1)
   assert.match(result.text, /run pnpm protocol:rehash/)
+  r.dispose()
+})
+
+test('row 2025: an unnamed protocol_shapes test file is refused, including commented-out mod lines', () => {
+  const shapesDir = 'apps/kernel/src/local/api/tests/protocol_shapes'
+  const r = makeRepo({
+    ...files(10, 5, { local: 10, relayPeer: 5 }),
+    [`${shapesDir}/mod.rs`]: '// mod orphan;\nmod wired;\n',
+    [`${shapesDir}/wired.rs`]: '#[test] fn wired() {}\n',
+    [`${shapesDir}/orphan.rs`]: '#[test] fn orphan() {}\n',
+  })
+  const bad = r.run(check.name)
+  assert.equal(bad.status, 1)
+  assert.match(bad.text, /protocol_shapes\/orphan\.rs:1: protocol shape test file is not declared/)
+  assert.doesNotMatch(bad.text, /protocol_shapes\/wired\.rs/)
+
+  r.write(`${shapesDir}/mod.rs`, 'mod orphan;\nmod wired;\n')
+  assert.equal(r.run(check.name).status, 0)
+
+  r.write(`${shapesDir}/mod.rs`, '#[path = "orphan.rs"]\nmod aliased;\nmod wired;\n')
+  assert.equal(r.run(check.name).status, 0)
+
+  r.write(`${shapesDir}/mod.rs`, '#[path = "wired.rs"]\nmod orphan;\n')
+  const redirected = r.run(check.name)
+  assert.equal(redirected.status, 1)
+  assert.match(redirected.text, /protocol_shapes\/orphan\.rs:1: protocol shape test file is not declared/)
   r.dispose()
 })

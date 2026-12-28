@@ -12,7 +12,12 @@ use crate::person_contacts::{details_on_card, CardNow, ContactRecord, Person, Sh
 use crate::person_doc::Stamp;
 
 use super::address_book::{address_book_is_absent, no_session_yet};
-use super::{KernelRuntimeState, RuntimeChangeSignal};
+use super::{KernelRuntimeOwnedState, KernelRuntimeState, RuntimeChangeSignal};
+
+/// Bounding the async contacts lookup on an assistant prompt turn so a slow address book never stalls prompt dispatch.
+const ASSISTANT_OWNER_NAME_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+
+const OWNER_PROFILE_TAG_OPEN: &str = "<chariox-owner-profile>";
 
 /// This many imports can be undone.
 const IMPORTS_TO_UNDO: usize = 8;
@@ -51,20 +56,125 @@ impl Held {
     }
 }
 
-impl KernelRuntimeState {
-    /// The contacts as they are now. Reads the store the first time only.
-    pub fn person_contacts(&self) -> Result<Arc<ShownContacts>, DaemonError> {
+impl KernelRuntimeOwnedState {
+    pub fn owner_profile_display_name(&self) -> Option<String> {
+        let config = self.config_projection.snapshot();
+        config.cloud_relay.as_ref().and_then(|profile| {
+            crate::calls::context::sanitize_owner_display_name(&profile.account_slug)
+        })
+    }
+
+    pub fn my_card_owner_display_name(contacts: &ShownContacts) -> Option<String> {
+        contacts
+            .people()
+            .iter()
+            .find(|person| person.details.is_me)
+            .and_then(|person| {
+                crate::calls::context::sanitize_owner_display_name(&person.details.name)
+            })
+    }
+
+    fn person_contacts_cached_or_loaded(&self) -> Result<Arc<ShownContacts>, DaemonError> {
         let shown = self
-            .owned
             .person_contacts
             .shown
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        match shown {
-            Some(shown) => Ok(shown),
-            None => self.with_person_contacts(|held| Ok(Arc::clone(&held.shown))),
+        if let Some(shown) = shown {
+            return Ok(shown);
         }
+        let mut held = self
+            .person_contacts
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.is_none() {
+            let store = &self.durable_state_store;
+            store.change_person_contacts(Vec::new(), crate::session::unix_epoch_ms())?;
+            let stored = store.person_contacts()?;
+            let records = stored
+                .records
+                .into_iter()
+                .map(|record| (record.id().to_owned(), record))
+                .collect();
+            *held = Some(Held::new(records, stored.sequence));
+        }
+        let shown = Arc::clone(&held.as_ref().expect("filled above").shown);
+        *self
+            .person_contacts
+            .shown
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&shown));
+        Ok(shown)
+    }
+
+    /// Resolves the owner's display name from local Contacts My Card, falling back to the
+    /// configured Chariox account profile slug. Never returns emails, handles, or internal IDs.
+    pub fn owner_display_name_cached(&self) -> Option<String> {
+        self.person_contacts_cached_or_loaded()
+            .ok()
+            .and_then(|contacts| Self::my_card_owner_display_name(&contacts))
+            .or_else(|| self.owner_profile_display_name())
+    }
+
+    pub fn assistant_owner_profile_note(owner_name: &str) -> String {
+        format!("{OWNER_PROFILE_TAG_OPEN}The owner's name is {owner_name}.</chariox-owner-profile>")
+    }
+
+    /// Supplies the owner's profile name to an Assistant turn so emails written in the owner's
+    /// name can be signed automatically without asking.
+    pub fn with_assistant_owner_profile_context(
+        &self,
+        agent_id: &str,
+        prompt_origin: crate::session::PromptOrigin,
+        hidden_system_context: String,
+        resolved_owner_name: Option<String>,
+    ) -> String {
+        if prompt_origin == crate::session::PromptOrigin::CompletionCheck
+            || hidden_system_context.contains(OWNER_PROFILE_TAG_OPEN)
+        {
+            return hidden_system_context;
+        }
+        let is_assistant = self
+            .agent_store
+            .get_agent(agent_id)
+            .is_ok_and(|agent| self.is_assistant_agent(&agent));
+        if !is_assistant {
+            return hidden_system_context;
+        }
+        let Some(owner_name) = resolved_owner_name.or_else(|| self.owner_display_name_cached())
+        else {
+            return hidden_system_context;
+        };
+        super::prompt::join_hidden_context(
+            &hidden_system_context,
+            &Self::assistant_owner_profile_note(&owner_name),
+        )
+    }
+}
+
+impl KernelRuntimeState {
+    /// Resolves the owner's display name for an Assistant prompt turn, checking the phone's
+    /// address book (bounded) when local Contacts My Card is not yet cached.
+    pub async fn resolve_assistant_owner_display_name(&self) -> Option<String> {
+        if let Some(name) = self.owned.owner_display_name_cached() {
+            return Some(name);
+        }
+        let from_contacts =
+            tokio::time::timeout(ASSISTANT_OWNER_NAME_TIMEOUT, self.contacts_for_names())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|contacts| {
+                    KernelRuntimeOwnedState::my_card_owner_display_name(&contacts)
+                });
+        from_contacts.or_else(|| self.owned.owner_profile_display_name())
+    }
+
+    /// The contacts as they are now. Reads the store the first time only.
+    pub fn person_contacts(&self) -> Result<Arc<ShownContacts>, DaemonError> {
+        self.owned.person_contacts_cached_or_loaded()
     }
 
     pub fn is_owner_of_this_machine(&self, user_id: &str) -> bool {

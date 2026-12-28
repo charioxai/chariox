@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-11: the kernel's tab-groups component extension.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -758,6 +760,35 @@ test('Row 1764 a sound that a screen elsewhere hears stays off the speaker of th
   await run;
 });
 
+test('Row 2272 offscreen capture toggles host speaker playback live without interrupting remote Opus frames', async () => {
+  const audible = { planes: [new Float32Array([0.2, -0.2]), new Float32Array([0.2, -0.2])] };
+  const h = await runOffscreenCaptureHarness({ audioFrames: [audible] });
+  const run = h.dispatch({ op: 'start', target: 'tab-live', streamId: 'stream-1', sampleRate: 48_000, channels: 2, bitrate: 64_000, speaker: false });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(h.posted.filter(m => m.op === 'frame').length, 1);
+  assert.equal(h.audioContexts.length, 0, 'remote-only capture must stay silent on host speakers');
+
+  // Local viewer joins: speaker=true connects host AudioContext without restarting capture.
+  await h.dispatch({ op: 'speaker', target: 'tab-live', speaker: true });
+  assert.equal(h.audioContexts.length, 1);
+  assert.deepEqual(h.audioContexts[0].sources[0].connectedTo, [h.audioContexts[0].destination]);
+  assert.equal(h.audioContexts[0].closed, 0);
+
+  // Redundant speaker=true does not create a second AudioContext.
+  await h.dispatch({ op: 'speaker', target: 'tab-live', speaker: true });
+  assert.equal(h.audioContexts.length, 1);
+
+  // Local viewer leaves: speaker=false disconnects and closes host AudioContext while track stays alive.
+  await h.dispatch({ op: 'speaker', target: 'tab-live', speaker: false });
+  assert.equal(h.audioContexts[0].sources[0].disconnected, 1);
+  assert.equal(h.audioContexts[0].closed, 1);
+  assert.equal(h.getTrackStopped(), 0, 'silencing host speaker must not stop the captured tab track');
+
+  await h.dispatch({ op: 'stop', target: 'tab-live' });
+  await run;
+  assert.equal(h.getTrackStopped(), 1);
+});
+
 test('Row 1347 offscreen frameHasSignal checks all stereo channels (encodes right-channel-only audio and gates only all-channel silence)', async () => {
   const silent = () => ({ planes: [new Float32Array([0, 0, 0, 0]), new Float32Array([0, 0, 0, 0])] });
   const rightOnly = () => ({ planes: [new Float32Array([0, 0, 0, 0]), new Float32Array([0.3, -0.3, 0.25, -0.25])] });
@@ -980,5 +1011,47 @@ test('Row 1449: overlapping ChromeTabGroups.sync() calls do not overwrite newer 
   const before = evals;
   assert.equal(await groups.sync(a), true, 're-syncing A after B must not be skipped by stale A signature');
   assert.equal(evals, before + 1);
+  groups.close();
+});
+
+test('Row 2016: load() passes slow-disk startup timeout to Extensions.loadUnpacked and ensureSession() waits before uninstalling on cold start', async () => {
+  const loadOptions = [];
+  let getTargetsCalls = 0;
+  let uninstallCalls = 0;
+  const connection = {
+    subscribe: () => () => {},
+    async send(method, params, _session, options) {
+      if (method === 'Extensions.loadUnpacked') {
+        loadOptions.push(options);
+        return { id: TAB_GROUPS_EXTENSION_ID };
+      }
+      if (method === 'Extensions.uninstall') {
+        uninstallCalls++;
+        return {};
+      }
+      if (method === 'Target.getTargets') {
+        getTargetsCalls++;
+        // Worker appears on poll 15 (> 500 ms after load on a slow disk).
+        const targetInfos = getTargetsCalls >= 15
+          ? [{ type: 'service_worker', targetId: 'sw-slow', url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }]
+          : [];
+        return { targetInfos };
+      }
+      if (method === 'Target.attachToTarget') return { sessionId: 'sess-slow' };
+      if (method === 'Runtime.evaluate') {
+        if (params?.expression === TAB_GROUPS_REVISION_CHECK) return { result: { value: true } };
+        if (params?.expression?.startsWith('charioxTabs.viewport(')) return { result: { value: { target_id: 'target-1', width: 1280, height: 800 } } };
+        return { result: { value: true } };
+      }
+      return {};
+    },
+  };
+  const groups = new ChromeTabGroups(connection, () => {});
+  await groups.load('/k/tab-groups-extension');
+  assert.ok(loadOptions.length === 1 && Number.isSafeInteger(loadOptions[0]?.timeoutMs) && loadOptions[0].timeoutMs >= 10_000,
+    `Extensions.loadUnpacked must carry a slow-disk timeout >= 10s (got ${JSON.stringify(loadOptions[0])})`);
+  const vp = await groups.viewport('target-1');
+  assert.deepEqual(vp, { target_id: 'target-1', width: 1280, height: 800 });
+  assert.equal(uninstallCalls, 0, 'cold service worker appearing after 15 polls must attach without uninstalling and reloading');
   groups.close();
 });

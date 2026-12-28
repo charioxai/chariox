@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Durable auto-revert guard for remote and agent connectivity changes (Wi-Fi off, mobile data
 //! off, airplane mode on). A phone kernel can lose every network path the moment a radio turns
 //! off; keeping the restore point on disk and arming a local revert timer ensures the machine

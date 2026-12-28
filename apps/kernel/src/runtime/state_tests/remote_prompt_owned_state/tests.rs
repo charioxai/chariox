@@ -261,7 +261,11 @@ async fn mp11_projection_drain_rebind_barrier_rejects_old_lease_without_notices(
                             provider_run: None,
                             prompts: vec![],
                             output_chunks: vec![],
-                            notices: vec!["must not project".into()],
+                            notices: vec![
+                                crate::transport::relay_peer::RelayProjectedNotice::status(
+                                    "must not project",
+                                ),
+                            ],
                             completions: vec![],
                         },
                     )

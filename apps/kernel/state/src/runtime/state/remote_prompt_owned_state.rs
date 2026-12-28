@@ -24,15 +24,30 @@ impl KernelRuntimeOwnedState {
         result: Result<&str, &DaemonError>,
     ) -> Result<RemotePromptDispatchSettlement, DaemonError> {
         match result {
-            Ok(run_id) => self.commit_remote_dispatch_if_current(
-                dispatch,
-                RemotePromptDelivery::Delivered(run_id),
-                None,
-            ),
+            Ok(run_id) => {
+                // Prepared here because it reads the state the commit holds locked.
+                let echo = self.prepare_remote_dispatch_echo(dispatch, run_id);
+                let settlement = self.commit_remote_dispatch_if_current(
+                    dispatch,
+                    RemotePromptDelivery::Delivered(run_id),
+                    None,
+                    echo.as_ref(),
+                )?;
+                if echo.is_some()
+                    && matches!(settlement, RemotePromptDispatchSettlement::Settled(_))
+                {
+                    self.notify_metaagent_trace_activity(
+                        &dispatch.session_id,
+                        Some(&dispatch.agent_id),
+                    );
+                }
+                Ok(settlement)
+            }
             Err(error) => self.commit_remote_dispatch_if_current(
                 dispatch,
                 RemotePromptDelivery::Rejected,
                 Some(error),
+                None,
             ),
         }
     }
@@ -46,6 +61,7 @@ impl KernelRuntimeOwnedState {
             dispatch,
             RemotePromptDelivery::WaitingForMemory(reason),
             None,
+            None,
         )
     }
 
@@ -56,6 +72,7 @@ impl KernelRuntimeOwnedState {
         dispatch: &crate::app::KernelRemotePromptDispatch,
         delivery: RemotePromptDelivery<'_>,
         rejection: Option<&DaemonError>,
+        echo: Option<&super::prompt_transcript_owned_state::PreparedPromptEcho>,
     ) -> Result<RemotePromptDispatchSettlement, DaemonError> {
         let delivered_run_id = match delivery {
             RemotePromptDelivery::Delivered(run_id) => Some(run_id),
@@ -168,6 +185,12 @@ impl KernelRuntimeOwnedState {
                         agents.set_agent_processing(&dispatch.agent_id, false)?;
                     }
                     rejected = record;
+                    // Whoever sees the receipt already finds the message in the open windows, and
+                    // only the one commit that stores the receipt shows it. The terminal stream
+                    // takes no ownership lock.
+                    if let Some(echo) = echo {
+                        self.show_prepared_prompt_echo(echo);
+                    }
                     Ok(true)
                 },
             )?;
@@ -439,7 +462,7 @@ impl KernelRuntimeOwnedState {
                 })
             }
             crate::session::PromptSubmissionOutcome::Queued { prompt } => {
-                self.record_notice_for_agent(
+                self.record_internal_notice_for_agent(
                     &session_id,
                     None,
                     Some(&target_agent_id),
@@ -831,7 +854,7 @@ impl KernelRuntimeOwnedState {
             .remote_execution()
             .map(|remote| remote.worker_kernel_id.clone())
             .unwrap_or_else(|| "remote".to_string());
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.other_attachment_ids(session_id, attachment_id),

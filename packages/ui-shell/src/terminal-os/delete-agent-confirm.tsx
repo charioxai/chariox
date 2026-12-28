@@ -94,7 +94,7 @@ export function runningAgentsForDelete(options: {
     const working = status === "working" || agent.working === true || listed?.working === true
     const waiting = status === "waiting"
     const goal = activeGoalOf(agent.banners)
-    const wake = agent.banners?.find(banner => banner.id.startsWith("wake:"))
+    const waitEvent = agent.waitEvents?.[0]
     const process = agent.banners?.find(banner => banner.processId !== undefined)
     const openTurn = openTurnOf(transcripts?.[target.agentId])
     const pending = pendingPrompts.find(row =>
@@ -102,7 +102,7 @@ export function runningAgentsForDelete(options: {
       row.agent.sessionId === target.sessionId &&
       row.agent.agentId === target.agentId,
     )
-    if (working || waiting || goal || openTurn || pending || wake || process) {
+    if (working || waiting || goal || openTurn || pending || waitEvent || process) {
       const prompt = openTurnPrompt(transcripts?.[target.agentId]) ?? (pending?.text ? clean(pending.text) : null)
       const wait = waitReasonText(agent.liveness, now) ?? null
       const work = goal
@@ -111,9 +111,8 @@ export function runningAgentsForDelete(options: {
           ? `${prompt} · ${wait}`
           : prompt
           ?? wait
-          ?? (wake?.text ? clean(wake.text) : null)
           ?? (process?.text ? clean(process.text) : null)
-          ?? (agent.waitEvents?.[0]?.label ? `waiting on ${clean(agent.waitEvents[0].label)}` : null)
+          ?? (waitEvent?.label ? `waiting on ${clean(waitEvent.label)}` : null)
           ?? (agent.interactions?.[0] ? clean(agent.interactions[0].title || agent.interactions[0].message) : null)
           ?? (waiting ? "waiting" : "running")
       entries.push({ id: target.agentId, name: agent.name, work, depth: 0 })

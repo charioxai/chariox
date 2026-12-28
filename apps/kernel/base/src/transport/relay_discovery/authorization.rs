@@ -47,10 +47,12 @@ pub async fn cloud_metadata_token_for_targets(
             message: "Cloud relay profile is not configured".into(),
         })?;
     // Issuance failure must never fall back to the kernel's runtime grant.
-    cache::shared(profile)
-        .lock()
-        .await
-        .token(profile, &config.daemon_id, targets)
+    let shared = cache::shared(profile);
+    let waiting_since = tokio::time::Instant::now();
+    let mut grants = shared.grants.lock().await;
+    let common = &shared.common;
+    grants
+        .token(profile, &config.daemon_id, targets, common, waiting_since)
         .await
 }
 
@@ -95,15 +97,28 @@ pub async fn granted_targets(
 
 #[derive(Clone)]
 pub struct VisibleDirectory {
-    pub revoked: std::collections::BTreeSet<String>,
     pub online: std::collections::BTreeSet<String>,
     /// Every kernel the account links, online or not; the last answer when Cloud does not
     /// answer now. It grants and filters; only `fresh_membership` is evidence of removal.
     pub linked: std::collections::BTreeSet<String>,
     /// Canonical display names Cloud assigns to linked kernels (`daemonId` -> `name`).
     pub names: std::collections::BTreeMap<String, String>,
+    /// The machines of the online kernels.
+    pub online_machines: std::collections::BTreeSet<String>,
     /// Only a successful fetch provides new evidence of what the account still links.
     pub fresh_membership: Option<DirectoryMembership>,
+}
+
+impl VisibleDirectory {
+    /// Whether an online kernel has this kernel id, machine id or Cloud name.
+    pub fn holds(&self, wanted: &str) -> bool {
+        self.online.contains(wanted)
+            || self.online_machines.contains(wanted)
+            || self
+                .online
+                .iter()
+                .any(|id| self.names.get(id).is_some_and(|name| name == wanted))
+    }
 }
 
 #[derive(Clone)]
@@ -114,7 +129,7 @@ pub struct DirectoryMembership {
     pub linked_machines: Option<std::collections::BTreeSet<String>>,
 }
 
-/// Only an inventory pass can count a Cloud answer toward unlink confirmation.
+/// Each fresh read can be counted once by the inventory, even if a different caller fetched it.
 pub async fn visible_directory(
     profile: &crate::config::PersistedCloudRelayProfile,
 ) -> Result<Option<VisibleDirectory>, DaemonError> {
@@ -127,60 +142,180 @@ pub async fn routing_directory(
     read_directory(profile, DirectoryUse::Routing).await
 }
 
-/// The peer sweep already gates these reads once per minute. A routing snapshot
-/// from before this sweep must not hide an unlink for another whole sweep.
-pub async fn revoked_kernels(
+/// Whether Cloud lists `wanted` online now. A kept list without it is asked again, within the
+/// bound of `Discovery::ask_again_for`; the grants made next use that newer list.
+pub async fn lists_online(
     profile: &crate::config::PersistedCloudRelayProfile,
-) -> Result<std::collections::BTreeSet<String>, DaemonError> {
-    Ok(read_directory(profile, DirectoryUse::Revocations)
+    wanted: &str,
+) -> Result<bool, DaemonError> {
+    Ok(read_directory(profile, DirectoryUse::Find(wanted))
         .await?
-        .map(|d| d.revoked)
-        .unwrap_or_default())
+        .is_none_or(|directory| directory.holds(wanted)))
 }
 
-enum DirectoryUse {
-    Revocations,
+/// For a search that began at `since` and found no `wanted`: waits until Cloud's list may be asked
+/// for again and says whether to look once more. It asks nothing itself. `looked` is when the
+/// search last looked for a kernel.
+///
+/// `false`, at once: the search already used a list from after `since`, the list has `wanted`
+/// online and only the relay does not, the last question failed, or Cloud's 429 wait runs.
+pub(super) async fn wait_for_newer_list(
+    config: &DaemonConfig,
+    wanted: &str,
+    since: tokio::time::Instant,
+    looked: tokio::time::Instant,
+) -> bool {
+    let hosted = config
+        .relay_url
+        .as_deref()
+        .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
+    let Some(profile) = config
+        .cloud_relay
+        .as_ref()
+        .filter(|profile| hosted && profile.kernel_credential.is_some())
+    else {
+        return false;
+    };
+    let shared = cache::shared(profile);
+    loop {
+        let wait = {
+            let list = shared.list.lock().await;
+            let Some(wait) = list.next_question_for(wanted, &shared.common) else {
+                return false;
+            };
+            if list.asked_since(since) {
+                // Somebody else's question can have ended after this search read the list.
+                return list.asked_since(looked) || list.holds(wanted);
+            }
+            if list.holds(wanted) {
+                return false;
+            }
+            wait
+        };
+        if wait.is_zero() {
+            return true;
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// For a start that a person or an agent ordered at `since`: `lists_online` with a question from
+/// the starts' own share, for which it waits up to the second between two questions. If it has
+/// none, the last list serves as it does for everyone.
+pub async fn lists_online_for_start(
+    profile: &crate::config::PersistedCloudRelayProfile,
+    wanted: &str,
+    since: tokio::time::Instant,
+) -> Result<bool, DaemonError> {
+    let shared = cache::shared(profile);
+    loop {
+        let wait = {
+            let list = shared.list.lock().await;
+            list.start_question_in(wanted, since, &shared.common)
+        };
+        match wait {
+            Some(wait) if !wait.is_zero() => tokio::time::sleep(wait).await,
+            _ => break,
+        }
+    }
+    Ok(read_directory(profile, DirectoryUse::Start(wanted, since))
+        .await?
+        .is_none_or(|directory| directory.holds(wanted)))
+}
+
+/// The peer sweep already gates these reads once per minute. A routing snapshot
+/// from before this sweep must not hide an unlink for another whole sweep.
+pub async fn peer_follow_membership(
+    profile: &crate::config::PersistedCloudRelayProfile,
+) -> Result<Option<DirectoryMembership>, DaemonError> {
+    Ok(read_directory(profile, DirectoryUse::PeerFollow)
+        .await?
+        .and_then(|directory| directory.fresh_membership))
+}
+
+/// One presence heartbeat.
+const KEPT: std::time::Duration =
+    std::time::Duration::from_millis(crate::config::DEFAULT_RELAY_HEARTBEAT_MS);
+
+enum DirectoryUse<'a> {
+    PeerFollow,
     Inventory,
     Routing,
+    /// Routing to this kernel or machine.
+    Find(&'a str),
+    /// A start on this kernel or machine, ordered then.
+    Start(&'a str, tokio::time::Instant),
 }
 
 async fn read_directory(
     profile: &crate::config::PersistedCloudRelayProfile,
-    usage: DirectoryUse,
+    usage: DirectoryUse<'_>,
 ) -> Result<Option<VisibleDirectory>, DaemonError> {
     if profile.kernel_credential.is_none() {
         return Ok(None);
     }
     let shared = cache::shared(profile);
-    let mut cache = shared.lock().await;
-    if let Some((until, directory)) = &cache.directory {
-        if !matches!(usage, DirectoryUse::Revocations) && *until > tokio::time::Instant::now() {
-            let mut answer = directory.clone();
+    let waiting_since = tokio::time::Instant::now();
+    let mut cache = shared.list.lock().await;
+    let now = tokio::time::Instant::now();
+    let routing = matches!(
+        usage,
+        DirectoryUse::Routing | DirectoryUse::Find(_) | DirectoryUse::Start(..)
+    );
+    let routes = routing && cache.routes_until.is_some_and(|until| until > now);
+    let kept = cache
+        .directory
+        .as_ref()
+        .filter(|(until, _)| *until > now || routes)
+        .map(|(_, directory)| directory.clone());
+    if let Some(mut answer) = kept {
+        let current = match usage {
+            DirectoryUse::PeerFollow => false,
+            DirectoryUse::Inventory | DirectoryUse::Routing => true,
+            DirectoryUse::Find(wanted) => {
+                // After a failed question the last list serves here too: one caller must not
+                // wait out Cloud's time limit with each of its attempts.
+                answer.holds(wanted) || routes || !cache.ask_again_for(wanted, &shared.common)
+            }
+            DirectoryUse::Start(wanted, since) => {
+                !cache.ask_for_start(wanted, since, &shared.common)
+            }
+        };
+        if current {
             if matches!(usage, DirectoryUse::Inventory) {
                 answer.fresh_membership = cache.pending_membership.take();
             }
             return Ok(Some(answer));
         }
     }
-    cache.admit()?;
-    let directory =
-        match crate::runtime::cloud_api_client::get_cloud_kernel_directory(profile).await {
-            Ok(directory) => directory,
-            Err(error) => {
-                let error = cache.failure(error);
-                if matches!(usage, DirectoryUse::Revocations)
-                    || matches!(error, DaemonError::CloudDiscoveryLimited { .. })
-                {
-                    return Err(error);
-                }
-                // A transient outage may use the last answer for routing, never as removal evidence.
-                return cache
-                    .directory
-                    .as_ref()
-                    .map(|(_, last)| Some(last.clone()))
-                    .ok_or(error);
+    shared.common.admit()?;
+    let asked = match cache.failed_while_waiting(waiting_since) {
+        Some(error) => Err(error),
+        None => {
+            cache.asking();
+            let asked = crate::runtime::cloud_api_client::get_cloud_kernel_directory(profile).await;
+            cache.asked(asked.as_ref().err());
+            asked
+        }
+    };
+    let directory = match asked {
+        Ok(directory) => directory,
+        Err(error) => {
+            let error = shared.common.failure(error);
+            if matches!(usage, DirectoryUse::PeerFollow)
+                || matches!(error, DaemonError::CloudDiscoveryLimited { .. })
+            {
+                return Err(error);
             }
-        };
+            cache.routes_until = Some(tokio::time::Instant::now() + KEPT);
+            // A transient outage may use the last answer for routing, never as removal evidence.
+            return cache
+                .directory
+                .as_ref()
+                .map(|(_, last)| Some(last.clone()))
+                .ok_or(error);
+        }
+    };
     if directory
         .get("accountId")
         .is_some_and(|id| id.as_str() != Some(profile.account_id.as_str()))
@@ -198,26 +333,22 @@ async fn read_directory(
         online: cloud_directory_discovery_targets(&directory)?,
         linked: linked.clone(),
         names: cloud_directory_names(&directory),
-        revoked: directory["targets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|target| target["status"] == "REVOKED")
-            .filter_map(|target| target["daemonId"].as_str().map(str::to_owned))
-            .collect(),
+        online_machines: cloud_directory_online_machines(&directory),
         fresh_membership: None,
     };
     // Cloud gives the directory no expiry. Resample after one presence heartbeat.
-    let until = tokio::time::Instant::now()
-        + std::time::Duration::from_millis(crate::config::DEFAULT_RELAY_HEARTBEAT_MS);
-    cache.directory = Some((until, visible.clone()));
+    let until = tokio::time::Instant::now() + KEPT;
+    shared.common.listed(visible.linked.clone());
+    cache.answered(until, visible.clone());
     cache.pending_membership = Some(DirectoryMembership {
         linked,
         linked_machines: cloud_directory_linked_machines(&directory),
     });
-    if matches!(usage, DirectoryUse::Inventory) {
-        visible.fresh_membership = cache.pending_membership.take();
-    }
+    visible.fresh_membership = match usage {
+        DirectoryUse::Inventory => cache.pending_membership.take(),
+        DirectoryUse::PeerFollow => cache.pending_membership.clone(),
+        DirectoryUse::Routing | DirectoryUse::Find(_) | DirectoryUse::Start(..) => None,
+    };
     Ok(Some(visible))
 }
 
@@ -230,7 +361,7 @@ pub fn cloud_directory_key(profile: &crate::config::PersistedCloudRelayProfile) 
     )
 }
 
-/// Canonical display names (`daemonId` -> trimmed `name`) Cloud assigns to non-revoked kernels.
+/// Canonical display names (`daemonId` -> trimmed `name`) Cloud assigns to linked kernels.
 fn cloud_directory_names(
     directory: &serde_json::Value,
 ) -> std::collections::BTreeMap<String, String> {
@@ -239,9 +370,6 @@ fn cloud_directory_names(
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|target| {
-            target.get("status").and_then(serde_json::Value::as_str) != Some("REVOKED")
-        })
         .filter_map(|target| {
             let daemon_id = target.get("daemonId").and_then(serde_json::Value::as_str)?;
             let name = target
@@ -254,8 +382,7 @@ fn cloud_directory_names(
         .collect()
 }
 
-/// Every kernel the account still links, whatever its status: an offline kernel stays; only a
-/// kernel that was removed (absent) or revoked is gone for good.
+/// Cloud omits removed kernels and keeps offline kernels in the list.
 fn cloud_directory_linked_targets(
     directory: &serde_json::Value,
 ) -> std::collections::BTreeSet<String> {
@@ -264,9 +391,6 @@ fn cloud_directory_linked_targets(
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|target| {
-            target.get("status").and_then(serde_json::Value::as_str) != Some("REVOKED")
-        })
         .filter_map(|target| {
             target
                 .get("daemonId")
@@ -285,9 +409,6 @@ fn cloud_directory_linked_machines(
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|target| {
-            target.get("status").and_then(serde_json::Value::as_str) != Some("REVOKED")
-        })
         .map(|target| {
             target
                 .get("daemonId")?
@@ -303,6 +424,19 @@ fn cloud_directory_linked_machines(
                 .filter(|id| !id.trim().is_empty())
                 .map(str::to_string)
         })
+        .collect()
+}
+
+fn cloud_directory_online_machines(
+    directory: &serde_json::Value,
+) -> std::collections::BTreeSet<String> {
+    directory
+        .get("targets")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|target| target.get("status").and_then(serde_json::Value::as_str) == Some("ONLINE"))
+        .filter_map(|target| target.get("machineId")?.as_str().map(str::to_string))
         .collect()
 }
 
@@ -346,12 +480,11 @@ mod tests {
     }
 
     #[test]
-    fn the_directory_links_the_machines_of_every_kernel_not_revoked() {
+    fn the_directory_links_the_machines_of_every_listed_kernel() {
         let linked = cloud_directory_linked_machines(&serde_json::json!({
             "targets": [
                 {"daemonId": "a", "machineId": "m-a", "status": "ONLINE"},
                 {"daemonId": "b", "machineId": "m-b", "status": "OFFLINE"},
-                {"daemonId": "c", "machineId": "m-c", "status": "REVOKED"}
             ]
         }));
         assert_eq!(linked, Some(["m-a".to_string(), "m-b".to_string()].into()));
@@ -370,7 +503,6 @@ mod tests {
             "targets": [
                 {"daemonId": "owner", "status": "ONLINE"},
                 {"daemonId": "sibling", "status": "OFFLINE"},
-                {"daemonId": "unlinked", "status": "REVOKED"},
                 {"daemonId": "sibling", "status": "STALE"},
                 {"status": "ONLINE"}
             ]
@@ -380,13 +512,12 @@ mod tests {
     }
 
     #[test]
-    fn cloud_directory_keeps_offline_kernels_linked_and_drops_revoked_ones() {
+    fn cloud_directory_keeps_offline_kernels_linked_when_others_are_removed() {
         let linked = cloud_directory_linked_targets(&serde_json::json!({
             "targets": [
                 {"daemonId": "owner", "status": "ONLINE"},
                 {"daemonId": "asleep", "status": "OFFLINE"},
                 {"daemonId": "stale", "status": "STALE"},
-                {"daemonId": "unlinked", "status": "REVOKED"},
                 {"status": "ONLINE"}
             ]
         }));
@@ -450,7 +581,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0_u8; 2048];
             let _ = stream.read(&mut request).unwrap();
-            let body = r#"{"targets":[{"daemonId":"k-online","status":"ONLINE"},{"daemonId":"k-offline","status":"OFFLINE"},{"daemonId":"k-revoked","status":"REVOKED"}]}"#;
+            let body = r#"{"targets":[{"daemonId":"k-online","status":"ONLINE"},{"daemonId":"k-offline","status":"OFFLINE"}]}"#;
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -507,13 +638,12 @@ mod tests {
     }
 
     #[test]
-    fn cloud_directory_names_extracts_trimmed_non_empty_names_for_non_revoked_targets() {
+    fn cloud_directory_names_extracts_trimmed_non_empty_names_for_linked_targets() {
         let names = cloud_directory_names(&serde_json::json!({
             "targets": [
                 {"daemonId": "k-aee8", "name": " ns3042610-7 (AEE8) ", "status": "ONLINE"},
                 {"daemonId": "k-offline", "name": "ns3042610-2", "status": "OFFLINE"},
                 {"daemonId": "k-stale", "name": "ns3042610-5", "status": "STALE"},
-                {"daemonId": "k-revoked", "name": "ns3042610-1", "status": "REVOKED"},
                 {"daemonId": "k-blank", "name": "   ", "status": "ONLINE"},
                 {"daemonId": "k-unnamed", "status": "ONLINE"},
                 {"name": "orphan", "status": "ONLINE"}

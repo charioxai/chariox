@@ -256,3 +256,402 @@ test("row 1867: the Apps page says which built-in Apps the machine could not add
   answer = { installations: [], builtin_apps_missing: null }
   assert.equal(await show(), null, "nothing is said once the Apps are there")
 })
+
+test("row 2350: Settings > Apps marks an old-contract App as needing an update and offers Update", async t => {
+  const kernelId = "k-2350" as KernelId
+  const kernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1101 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const sanitized = appInstallationsResource.sanitize({
+    installations: [
+      {
+        channel: "release",
+        dev_room_id: null,
+        installation_id: "inst-old-ui",
+        app_id: "com.example.old-ui",
+        generation: "1",
+        active_release: {
+          version: "1.0.0",
+          publisher_id: "com.example",
+          package_digest: `sha256:${"a".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Legacy Board",
+          has_view: true,
+        },
+        display_name: "Legacy Board",
+        has_view: true,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: true,
+        events: [],
+        agent_groups: [],
+      },
+      {
+        channel: "release",
+        dev_room_id: null,
+        installation_id: "inst-old-bg",
+        app_id: "com.example.old-bg",
+        generation: "1",
+        active_release: {
+          version: "1.0.0",
+          publisher_id: "com.example",
+          package_digest: `sha256:${"b".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Legacy Worker",
+          has_view: false,
+        },
+        display_name: "Legacy Worker",
+        has_view: false,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: true,
+        events: [],
+        agent_groups: [],
+      },
+      {
+        channel: "dev",
+        dev_room_id: "room-dev-1",
+        installation_id: "inst-old-dev",
+        app_id: "com.example.old-dev",
+        generation: "1",
+        active_release: {
+          version: "0.1.0",
+          publisher_id: "dev",
+          package_digest: `sha256:${"c".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Local Dev App",
+          has_view: true,
+        },
+        display_name: "Local Dev App",
+        has_view: true,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: true,
+        events: [],
+        agent_groups: [],
+      },
+    ],
+  })
+  assert.ok(sanitized)
+  store.put(appInstallationsResource, kernelId, undefined, sanitized)
+
+  const storeRequests: Record<string, unknown>[] = []
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Store" in req) {
+        const storeReq = req.Store as { readonly action?: string }
+        if (storeReq.action === "progress") {
+          return { Store: { result: { kind: "progress", installs: [] } } }
+        }
+        storeRequests.push(req)
+        return {
+          Store: {
+            result: {
+              kind: "install_started",
+              operation: {
+                request_id: "req-1",
+                phase: "committed",
+                installation_id: "inst-old-ui",
+                generation: "2",
+                interaction_id: null,
+                failure: null,
+              },
+            },
+          },
+        }
+      }
+      throw Error("unknown variant")
+    },
+  } as unknown as Navigator
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  const uiRow = container.querySelector("[data-settings-installed-app='inst-old-ui']")
+  const bgRow = container.querySelector("[data-settings-installed-app='inst-old-bg']")
+  const devRow = container.querySelector("[data-settings-installed-app='inst-old-dev']")
+  assert.equal(uiRow?.querySelector("[data-settings-app-state]")?.textContent, "Needs an update")
+  assert.equal(bgRow?.querySelector("[data-settings-app-state]")?.textContent, "Background · Needs an update")
+  assert.equal(devRow?.querySelector("[data-settings-app-state]")?.textContent, "Needs an update")
+  assert.equal(uiRow?.querySelector("button[data-action='open-installed-app']"), null, "incompatible App cannot be opened")
+  assert.equal(devRow?.querySelector("button[data-action='update-installed-app']"), null, "dev-channel App does not offer Store Update")
+  const updateBtn = uiRow?.querySelector<HTMLButtonElement>("button[data-action='update-installed-app']")
+  assert.ok(updateBtn, "incompatible App offers an Update button on its row")
+  await act(async () => { updateBtn.click() })
+  assert.equal(storeRequests.length, 1)
+  assert.equal((storeRequests[0] as { Store: { action: string; app_id: string } }).Store.action, "install")
+  assert.equal((storeRequests[0] as { Store: { action: string; app_id: string } }).Store.app_id, "com.example.old-ui")
+})
+
+test("row 2350: Settings > Apps follows an in-flight Store update instead of starting a duplicate install and surfaces GetAppInstallOperation errors", async t => {
+  const kernelId = "k-2350-follow" as KernelId
+  const kernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1108 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const sanitized = appInstallationsResource.sanitize({
+    installations: [
+      {
+        channel: "release",
+        dev_room_id: null,
+        installation_id: "inst-bg-updating",
+        app_id: "com.example.bg-updating",
+        generation: "1",
+        active_release: {
+          version: "1.0.0",
+          publisher_id: "com.example",
+          package_digest: `sha256:${"d".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Auto Updating Board",
+          has_view: true,
+        },
+        display_name: "Auto Updating Board",
+        has_view: true,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: true,
+        events: [],
+        agent_groups: [],
+      },
+    ],
+  })
+  assert.ok(sanitized)
+  store.put(appInstallationsResource, kernelId, undefined, sanitized)
+
+  let progressPolls = 0
+  let installCalls = 0
+  let opChecks = 0
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Store" in req) {
+        const storeReq = req.Store as { readonly action?: string }
+        if (storeReq.action === "progress") {
+          progressPolls++
+          if (progressPolls === 1) {
+            return {
+              Store: {
+                result: {
+                  kind: "progress",
+                  installs: [{
+                    app_id: "com.example.bg-updating",
+                    version: "1.1.0",
+                    request_id: "store-contract-update-existing",
+                    step: "downloading",
+                    received_bytes: 512,
+                    total_bytes: 1024,
+                    failure: null,
+                  }],
+                },
+              },
+            }
+          }
+          // Second poll: progress evicted (e.g. after kernel restart), triggering GetAppInstallOperation fallback.
+          return { Store: { result: { kind: "progress", installs: [] } } }
+        }
+        if (storeReq.action === "install") {
+          installCalls++
+          throw Error("duplicate install must not be started")
+        }
+      }
+      if ("GetAppInstallOperation" in req) {
+        opChecks++
+        return { AppRequestFailed: { code: "not_found" } }
+      }
+      throw Error("unknown variant")
+    },
+  } as unknown as Navigator
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  const row = container.querySelector("[data-settings-installed-app='inst-bg-updating']")
+  const updateBtn = row?.querySelector<HTMLButtonElement>("button[data-action='update-installed-app']")
+  assert.ok(updateBtn)
+  await act(async () => { updateBtn.click() })
+  // Wait for the 400ms poll timer to fire and hit GetAppInstallOperation -> not_found.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)) })
+  assert.equal(installCalls, 0, "must follow the active background Store update instead of starting a duplicate install")
+  assert.equal(opChecks, 1, "must query GetAppInstallOperation when Store progress no longer lists the request")
+  const errorEl = container.querySelector("[data-settings-app-update-error='inst-bg-updating']")
+  assert.ok(errorEl && errorEl.textContent && errorEl.textContent.length > 0, "must surface an error instead of treating AppRequestFailed as committed")
+})
+
+test("row 2586: Settings > Apps shows Start for a Stopped Browser, Starting… while starting, Restart when running, and reverts to Start if stopped again", async t => {
+  const kernelId = "k-2586" as KernelId
+  const kernel: OutlineKernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1086 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+    heartbeatAt: Date.now(),
+    lastSeenAt: Date.now(),
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  store.put(appInstallationsResource, kernelId, undefined, [])
+
+  let browserRunning = false
+  let releaseRestart: (() => void) | null = null
+  let restartCalls = 0
+  const host = {
+    open: () => ({
+      client: Promise.resolve({
+        send: async (request: { KernelBrowser?: { command?: { op?: string } } }) => {
+          const op = request.KernelBrowser?.command?.op
+          if (op === "restart") {
+            restartCalls++
+            await new Promise<void>(resolve => { releaseRestart = resolve })
+            browserRunning = true
+            return { KernelBrowser: { result: { restarted: true } } }
+          }
+          return { KernelBrowser: { result: { state: browserRunning ? "ready" : "stopped", sites: [] } } }
+        },
+      }),
+      close: async () => {},
+    }),
+  } as unknown as RoomBrowserHost
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={host} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  while (!t.signal.aborted && !container.querySelector("[data-signed-in-sites-stopped]")) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  }
+
+  const stateEl = () => container.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent
+  const actionBtn = () => container.querySelector<HTMLButtonElement>("[data-settings-app='browser'] [data-action='restart-browser']")!
+
+  assert.equal(stateEl(), "Stopped")
+  assert.equal(actionBtn().textContent, "Start", "Stopped Browser must offer a Start button, not Restart")
+  assert.equal(actionBtn().getAttribute("aria-label"), "Start the browser")
+  assert.equal(actionBtn().disabled, false)
+
+  // Click Start: enters Starting… and disables the button until the kernel finishes starting Chrome.
+  await act(async () => { actionBtn().click() })
+  assert.equal(restartCalls, 1)
+  assert.equal(stateEl(), "Starting…")
+  assert.equal(actionBtn().textContent, "Start")
+  assert.equal(actionBtn().disabled, true)
+
+  // Kernel completes starting the browser and signed-in sites refreshes to ready.
+  await act(async () => {
+    releaseRestart?.()
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  while (!t.signal.aborted && !container.querySelector("[data-signed-in-sites-empty]")) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  }
+  assert.equal(stateEl(), "Started")
+  assert.equal(actionBtn().textContent, "Restart", "Running Browser must show Restart")
+  assert.equal(actionBtn().getAttribute("aria-label"), "Restart the browser")
+  assert.equal(actionBtn().disabled, false)
+
+  // Click Restart on a running browser: enters Restarting…, then Restarted.
+  releaseRestart = null
+  await act(async () => { actionBtn().click() })
+  assert.equal(restartCalls, 2)
+  assert.equal(stateEl(), "Restarting…")
+  assert.equal(actionBtn().textContent, "Restart")
+  assert.equal(actionBtn().disabled, true)
+
+  await act(async () => {
+    releaseRestart?.()
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  assert.equal(stateEl(), "Restarted")
+  assert.equal(actionBtn().textContent, "Restart")
+  assert.equal(actionBtn().disabled, false)
+
+  // If Start completes but the follow-up status check still reports stopped, the row reverts to Stopped + Start.
+  const hostStoppedAfterRestart = {
+    open: () => ({
+      client: Promise.resolve({
+        send: async (request: { KernelBrowser?: { command?: { op?: string } } }) => {
+          if (request.KernelBrowser?.command?.op === "restart") return { KernelBrowser: { result: { restarted: true } } }
+          return { KernelBrowser: { result: { state: "stopped", sites: [] } } }
+        },
+      }),
+      close: async () => {},
+    }),
+  } as unknown as RoomBrowserHost
+  const c2 = document.createElement("div")
+  document.body.append(c2)
+  const r2 = createRoot(c2)
+  t.after(async () => { await act(async () => r2.unmount()); c2.remove() })
+  await act(async () => {
+    r2.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={hostStoppedAfterRestart} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  while (!t.signal.aborted && !c2.querySelector("[data-signed-in-sites-stopped]")) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  }
+  const btn2 = () => c2.querySelector<HTMLButtonElement>("[data-settings-app='browser'] [data-action='restart-browser']")!
+  const st2 = () => c2.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent
+  assert.equal(st2(), "Stopped")
+  assert.equal(btn2().textContent, "Start")
+  await act(async () => {
+    btn2().click()
+    await new Promise(resolve => setTimeout(resolve, 30))
+  })
+  assert.equal(st2(), "Stopped", "if Browser is still stopped after Start, row must not stay stuck on Started")
+  assert.equal(btn2().textContent, "Start")
+})

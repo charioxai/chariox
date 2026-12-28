@@ -5,7 +5,7 @@ import { useLayoutEffect, type RefObject } from "react"
 
 export interface Box { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
 
-const PRESSABLE = 'button,a[href],input,textarea,select,summary,[role="button"],[role="tab"],[role="menuitem"],[role="option"],[role="switch"],[role="slider"],[contenteditable="true"],.prompt-bar,.agent-work-item,.phone-status-bar,.phone-controls,.toast,.ds-toast'
+const PRESSABLE = 'button,a[href],input,textarea,select,summary,[role="button"],[role="tab"],[role="menuitem"],[role="option"],[role="switch"],[role="slider"],[contenteditable="true"],.prompt-bar,.agent-work-item,.center-card,.phone-status-bar,.phone-controls,.phone-bar,.toast,.ds-toast,[data-notification-banner]'
 /** A web page or a drawn screen can hold buttons this page does not know. */
 const UNKNOWN = "canvas,iframe,video"
 const GAP = 8
@@ -43,7 +43,7 @@ export function useMessagePlace(ref: RefObject<HTMLElement | null>, visible: boo
       const all = [...pressable, ...boxes(UNKNOWN)]
       let at = freePlace(area, own.width, own.height, all)
       if (all.some(box => meets({ ...at, right: at.left + own.width, bottom: at.top + own.height }, box))) at = freePlace(area, own.width, own.height, pressable)
-      el.style.left = `${at.left - origin.left}px`; el.style.top = `${at.top - origin.top}px`
+      el.style.left = `${at.left - origin.left}px`; el.style.top = `${at.top - origin.top}px`; el.style.right = "auto"
     }
     place()
     // The page may still be taking its shape under the message (a start, a window that opens), so what comes later is looked at too.

@@ -833,6 +833,7 @@ async function startEncryptedRelayStub(options: {
   server.on("upgrade", (req, socket, head) => {
     upgradeOrigins.push(req.headers.origin)
     sockets.add(socket)
+    socket.on("error", () => { sockets.delete(socket) })
     socket.once("close", () => { sockets.delete(socket) })
     const key = req.headers["sec-websocket-key"]
     if (typeof key !== "string") {
@@ -1407,4 +1408,55 @@ test("Chariox Desktop pairs first-time with a named remote wss:// relay through 
   assert.ok(bridgedTargets.some(url => url.startsWith(namedRemoteUrl)), `expected remote wss:// relay to connect via trusted-host bridge, got: ${JSON.stringify(bridgedTargets)}`)
   assert.ok(remoteRelay.admittedPublicKey, "named remote wss:// relay must complete pairing admission")
   assert.deepEqual(pageErrors, [])
+})
+
+test("row 2516: startEncryptedRelayStub absorbs upgraded TCP socket ECONNRESET without crashing", async t => {
+  const defer = createLifoCleanup(t)
+  const relay = await startEncryptedRelayStub({
+    port: 0,
+    daemonId: "daemon-reset-test",
+    roomId: "room-reset-test",
+    roomAlias: "Reset Room",
+    initialAdmittedPublicKey: null,
+    allowPairing: false,
+    visibleReplyText: "ok",
+  })
+  defer(async () => { await relay.close() })
+
+  const client = createConnection({ host: "127.0.0.1", port: relay.port })
+  await new Promise<void>((resolveReady, rejectReady) => {
+    let headers = ""
+    const onError = (err: Error) => rejectReady(err)
+    client.once("error", onError)
+    client.on("data", chunk => {
+      headers += chunk.toString("utf8")
+      if (headers.includes("\r\n\r\n")) {
+        client.off("error", onError)
+        client.on("error", () => {})
+        resolveReady()
+      }
+    })
+    client.write(
+      `GET / HTTP/1.1\r\nHost: 127.0.0.1:${relay.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+    )
+  })
+  // Abrupt TCP RST triggers ECONNRESET on the server's upgraded raw TCP socket.
+  client.resetAndDestroy()
+  await new Promise(resolveWait => setTimeout(resolveWait, 100))
+
+  // Stub must stay alive and accept a clean follow-up WebSocket upgrade.
+  const followUp = createConnection({ host: "127.0.0.1", port: relay.port })
+  defer(() => { followUp.destroy() })
+  const response = await new Promise<string>((resolveHead, rejectHead) => {
+    let headers = ""
+    followUp.once("error", rejectHead)
+    followUp.on("data", chunk => {
+      headers += chunk.toString("utf8")
+      if (headers.includes("\r\n\r\n")) resolveHead(headers)
+    })
+    followUp.write(
+      `GET / HTTP/1.1\r\nHost: 127.0.0.1:${relay.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+    )
+  })
+  assert.match(response, /^HTTP\/1\.1 101 Switching Protocols\r\n/)
 })

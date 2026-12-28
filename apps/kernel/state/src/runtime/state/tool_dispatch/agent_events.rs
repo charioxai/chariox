@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: authenticated source/task admission.
 use super::*;
 use crate::durable_state::agent_lifecycle::{self as ledger, Operation, Outcome, Registration};
@@ -476,7 +478,7 @@ impl KernelRuntimeState {
                     .agent_tasks(Some(room), Some(&target_id))?;
                 let waiting_tasks: Vec<_> = all_tasks
                     .iter()
-                    .filter(|t| t.wait.is_some())
+                    .filter(|t| t.state == ledger::ExecutionState::Waiting && t.wait.is_some())
                     .cloned()
                     .collect();
                 let mut cancelled_waits = Vec::new();

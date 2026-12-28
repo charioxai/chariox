@@ -60,10 +60,6 @@ export type MachineCommand =
       readonly choice?: string
     }
   | {
-      readonly kind: "undoKernelRemoval"
-      readonly machine?: string
-    }
-  | {
       readonly kind: "retryOffloadSave"
       readonly kernelId?: string
       readonly key?: "enabled" | "classes" | "max_machines" | "daily_cap_micros"

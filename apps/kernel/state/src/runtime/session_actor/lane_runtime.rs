@@ -32,6 +32,7 @@ struct SessionCommandEnvelope {
     telemetry: LaneCommandTrace,
     caller_user_id: String,
     answerer: crate::runtime::command::KernelCaller,
+    forwarded_assistant_origin: Option<String>,
     caller_metaagent_id: Option<String>,
     provider_run_id: Option<String>,
     terminal_caller: bool,
@@ -132,6 +133,7 @@ impl SessionRuntime {
             command_type,
             caller_user_id,
             answerer: command.caller.clone(),
+            forwarded_assistant_origin: command.forwarded_assistant_origin,
             caller_metaagent_id,
             provider_run_id,
             terminal_caller,
@@ -279,6 +281,7 @@ impl SessionRuntime {
             ),
             caller_user_id: DEFAULT_LOCAL_USER_ID.to_string(),
             answerer: crate::runtime::command::KernelCaller::default(),
+            forwarded_assistant_origin: None,
             caller_metaagent_id: None,
             provider_run_id: None,
             terminal_caller: false,
@@ -382,7 +385,10 @@ async fn run_session_command_lane(
                             envelope.caller_metaagent_id.as_deref(),
                             &envelope.request,
                         )
-                        .with_interaction_answerer(&envelope.answerer)
+                        .with_interaction_answerer(
+                            &envelope.answerer,
+                            envelope.forwarded_assistant_origin,
+                        )
                         .execute(
                             envelope.request,
                             envelope.caller_user_id,
@@ -572,6 +578,7 @@ mod tests {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             });
         let query = LocalDaemonRequest::GetRoomEnvironmentState(GetRoomEnvironmentStateRequest {
             session_id: "session-1".to_string(),

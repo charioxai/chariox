@@ -225,6 +225,220 @@ fn a_default_branch_that_cannot_be_determined_stops_the_commit_with_the_next_ste
     );
 }
 
+struct LocalOnlyFixture {
+    _root: crate::test_temp_dir::TestTempDir,
+    repo: PathBuf,
+}
+
+impl LocalOnlyFixture {
+    fn new(label: &str) -> Self {
+        let root = crate::test_temp_dir::TestTempDir::new(&format!("git-local-only-{label}"));
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.email", "tests@example.invalid"]);
+        git(&repo, &["config", "user.name", "Chariox Tests"]);
+        std::fs::write(repo.join("README.md"), "seed\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "seed"]);
+        Self { _root: root, repo }
+    }
+
+    fn path(&self) -> &str {
+        self.repo.to_str().unwrap()
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.repo.join(name), text).unwrap();
+    }
+}
+
+#[test]
+fn row_2415_local_only_repo_commits_to_explicit_branch_without_origin() {
+    let fixture = LocalOnlyFixture::new("explicit-branch");
+    let seed_sha = git(&fixture.repo, &["rev-parse", "main"]);
+    fixture.write("note.txt", "hello\n");
+    fixture.write("untouched.txt", "keep loose\n");
+
+    let first = commit_workspace_changes(
+        "w",
+        fixture.path(),
+        &["note.txt".to_string()],
+        "Add note",
+        Some("asst-test-branch"),
+        None,
+    )
+    .expect("commit in local-only repo with explicit branch should succeed");
+    assert!(first.created_branch);
+    assert_eq!(first.result.branch.as_deref(), Some("asst-test-branch"));
+    assert_eq!(
+        first.result.commit_sha,
+        Some(git(&fixture.repo, &["rev-parse", "HEAD"]))
+    );
+    assert_eq!(
+        git(&fixture.repo, &["show", "--name-only", "--format=", "HEAD"]),
+        "note.txt"
+    );
+    assert_eq!(git(&fixture.repo, &["rev-parse", "main"]), seed_sha);
+
+    fixture.write("note.txt", "hello again\n");
+    let second = commit_workspace_changes(
+        "w",
+        fixture.path(),
+        &["note.txt".to_string()],
+        "Update note",
+        Some("asst-test-branch"),
+        None,
+    )
+    .expect("second commit on existing branch should succeed");
+    assert!(!second.created_branch);
+    assert_eq!(second.result.branch.as_deref(), Some("asst-test-branch"));
+
+    fixture.write("note.txt", "invalid branch test\n");
+    let invalid = commit_workspace_changes(
+        "w",
+        fixture.path(),
+        &["note.txt".to_string()],
+        "Bad branch",
+        Some("-bad"),
+        None,
+    )
+    .err()
+    .map(|error| error.to_string())
+    .unwrap_or_default();
+    assert!(invalid.contains("not a usable feature branch"), "{invalid}");
+}
+
+#[test]
+fn local_only_repo_commits_without_explicit_branch_and_moves_off_detached_head() {
+    let fixture = LocalOnlyFixture::new("default-and-detached");
+    fixture.write("a.txt", "a\n");
+    let on_main = commit_workspace_changes(
+        "w",
+        fixture.path(),
+        &["a.txt".to_string()],
+        "Commit on local main",
+        None,
+        None,
+    )
+    .expect("commit on current local branch without origin should succeed");
+    assert!(!on_main.created_branch);
+    assert_eq!(on_main.result.branch.as_deref(), Some("main"));
+
+    git(&fixture.repo, &["checkout", "--detach"]);
+    fixture.write("b.txt", "b\n");
+    let detached = commit_workspace_changes(
+        "w",
+        fixture.path(),
+        &["b.txt".to_string()],
+        "Commit from detached",
+        None,
+        None,
+    )
+    .expect("commit from detached HEAD without origin should create feature branch");
+    assert!(detached.created_branch);
+    assert_eq!(
+        detached.result.branch.as_deref(),
+        Some("chariox/commit-from-detached")
+    );
+
+    let push_err = push_workspace_branch("w", fixture.path(), &PushCredential::from_token(TOKEN))
+        .unwrap_err()
+        .to_string();
+    assert!(push_err.contains("no `origin` remote"), "{push_err}");
+}
+
+#[test]
+fn row_2415_commit_succeeds_in_local_repo_without_origin_remote() {
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!(
+        "chariox-git-no-origin-{}-{}",
+        std::process::id(),
+        crate::session::unix_epoch_ms()
+    ));
+    let repo = root.join("local-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let _cleanup = Cleanup(root);
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "tests@example.invalid"]);
+    git(&repo, &["config", "user.name", "Chariox Tests"]);
+    std::fs::write(repo.join("README.md"), "seed\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "seed"]);
+    let path = repo.to_str().unwrap();
+
+    // 1. Explicit requested branch creates and switches to that branch without `origin`.
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    let named = commit_workspace_changes(
+        "w",
+        path,
+        &["a.txt".into()],
+        "Add a on explicit branch",
+        Some("asst-test-branch"),
+        None,
+    )
+    .unwrap();
+    assert!(named.created_branch);
+    assert_eq!(named.result.branch.as_deref(), Some("asst-test-branch"));
+    assert_eq!(
+        git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "asst-test-branch"
+    );
+
+    // 2. Invalid branch name is still rejected without `origin`.
+    std::fs::write(repo.join("bad.txt"), "bad\n").unwrap();
+    let invalid = commit_workspace_changes(
+        "w",
+        path,
+        &["bad.txt".into()],
+        "bad branch",
+        Some("-bad"),
+        None,
+    )
+    .err()
+    .expect("invalid branch name should be rejected")
+    .to_string();
+    assert!(invalid.contains("not a usable feature branch"), "{invalid}");
+
+    // 3. Committing without a requested branch stays on the current local branch.
+    git(&repo, &["switch", "main"]);
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    let on_current =
+        commit_workspace_changes("w", path, &["b.txt".into()], "Commit on main", None, None)
+            .unwrap();
+    assert!(!on_current.created_branch);
+    assert_eq!(on_current.result.branch.as_deref(), Some("main"));
+
+    // 4. Detached HEAD without `origin` still creates a `chariox/<slug>` branch.
+    git(&repo, &["checkout", "--detach", "HEAD"]);
+    std::fs::write(repo.join("c.txt"), "c\n").unwrap();
+    let detached = commit_workspace_changes(
+        "w",
+        path,
+        &["c.txt".into()],
+        "From detached head",
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(detached.created_branch);
+    assert_eq!(
+        detached.result.branch.as_deref(),
+        Some("chariox/from-detached-head")
+    );
+
+    // 5. Pushing still refuses when `origin` is absent.
+    let push_err = push_workspace_branch("w", path, &PushCredential::from_token(TOKEN))
+        .unwrap_err()
+        .to_string();
+    assert!(push_err.contains("no `origin` remote"), "{push_err}");
+}
+
 #[test]
 fn a_push_url_other_than_the_fetch_repository_is_refused() {
     let fixture = Fixture::new("push-url");

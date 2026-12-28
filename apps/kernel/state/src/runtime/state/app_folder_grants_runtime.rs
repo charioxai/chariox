@@ -19,6 +19,7 @@ pub fn folder_request_interaction_id(operation_id: &str) -> String {
 struct FolderRequestCardSpec {
     owner: String,
     installation_id: String,
+    app_id: String,
     names: super::app_request_card::AppRequestNames,
     session_id: String,
     operation_id: String,
@@ -110,12 +111,19 @@ impl KernelRuntimeState {
         let package_digest = match identity {
             Ok((digest, _)) => digest,
             Err(ActiveReleaseError::NotActive) => {
+                // Defer reconciliation while owner enrollment is moving installations and grants.
+                if folder_grants.is_enrollment_in_progress() {
+                    return Err(AppRequestErrorCode::StorageUnavailable);
+                }
                 // `active_app_release_identity` folds SQLite read errors into `NotActive`;
                 // confirm inactivity explicitly via `get_app_installation` before revoking.
                 if self
                     .is_installation_confirmed_inactive(owner, installation)
                     .await?
                 {
+                    if folder_grants.is_enrollment_in_progress() {
+                        return Err(AppRequestErrorCode::StorageUnavailable);
+                    }
                     folder_grants.clear_cached_user_folder_capability(owner, installation);
                     self.revoke_installation_folder_grants_and_prompts(owner, installation)
                         .await?;
@@ -180,8 +188,12 @@ impl KernelRuntimeState {
                     Err(AppRequestErrorCode::StorageUnavailable)
                 }
             }
-            // Untrusted/invalid publisher or transient archive/storage error: never permanently
-            // revoke existing grants; return an error so no new grants or cards are issued.
+            // Untrusted/invalid publisher, older App contract, or transient archive/storage error:
+            // never permanently revoke existing grants; return an error so no new grants or cards
+            // are issued.
+            Err(ActiveReleaseError::IncompatibleContract) => {
+                Err(AppRequestErrorCode::AppUpdateRequired)
+            }
             Err(ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid) => {
                 Err(AppRequestErrorCode::Conflict)
             }
@@ -224,8 +236,8 @@ impl KernelRuntimeState {
                 Ok(false) => continue,
                 Err(_) => continue,
             }
-            let Some(app_name) = self
-                .active_app_name(&req.owner_id, &req.installation_id)
+            let Some((app_id, app_name)) = self
+                .active_app_identity(&req.owner_id, &req.installation_id)
                 .await
             else {
                 continue;
@@ -236,6 +248,7 @@ impl KernelRuntimeState {
             self.admit_folder_request_card(FolderRequestCardSpec {
                 owner: req.owner_id,
                 installation_id: req.installation_id,
+                app_id,
                 names: self.names_of_app(app_name),
                 session_id,
                 operation_id: req.operation_id,
@@ -282,6 +295,7 @@ impl KernelRuntimeState {
         let FolderRequestCardSpec {
             owner,
             installation_id,
+            app_id,
             names,
             session_id,
             operation_id,
@@ -292,6 +306,7 @@ impl KernelRuntimeState {
         let card = crate::runtime::state::runtime_interaction_owned_state::app_folder_request_card(
             &operation_id,
             &installation_id,
+            Some(&app_id),
             &names,
             &reason,
             suggested_path,
@@ -329,6 +344,7 @@ impl KernelRuntimeState {
 
         let runtime = self.clone();
         tokio::spawn(async move {
+            let mut owner = owner;
             let mut receiver = initial_receiver;
             let mut retries = 0usize;
             let mut closed = false;
@@ -336,6 +352,13 @@ impl KernelRuntimeState {
                 closed = true;
                 if resolution.status != "answered" {
                     break;
+                }
+                let fg = runtime.app_control().folder_grants().clone();
+                let op_lookup = operation_id.clone();
+                if let Ok(Ok(Some(current_owner))) =
+                    tokio::task::spawn_blocking(move || fg.request_owner(&op_lookup)).await
+                {
+                    owner = current_owner;
                 }
                 match resolution.choice_id.as_deref() {
                     Some("decline") => {
@@ -418,6 +441,7 @@ impl KernelRuntimeState {
                             crate::runtime::state::runtime_interaction_owned_state::app_folder_request_card(
                                 &operation_id,
                                 &installation_id,
+                                Some(&app_id),
                                 &names,
                                 &reason,
                                 (!reply_path.trim().is_empty()).then_some(reply_path),

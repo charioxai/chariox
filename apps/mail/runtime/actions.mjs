@@ -15,6 +15,7 @@ import {
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
 import { generateRfc822MessageId, initRecipientOutcomes } from './outbox.mjs';
+import { normalizeAgentDraftHtmlSignOff, normalizeAgentDraftSignOff } from './draft-signoff.mjs';
 import { parseSanitizedFromAddress, sanitizeSenderDisplayName } from './sender-name.mjs';
 
 const SETTING_NAMES = {
@@ -94,6 +95,8 @@ export class MailActions {
     this.log = log;
     this.uiActions = uiActions ?? [];
     this.contacts = contacts;
+    this.ownerContactName = '';
+    this.contactSenderNamesByEmail = new Map();
     this.changeSeq = 0;
     this.changeLog = [];
     // Active agent-prepared draft to show visibly in Mail's Compose modal until sent or discarded.
@@ -322,15 +325,82 @@ export class MailActions {
 
   // ---- Core Mail Tools & Actions ----
 
+  /**
+   * Resolves the sanitized sender/owner display name for an account from:
+   * 1. the active/default identity name,
+   * 2. the account's displayName,
+   * 3. the person's Contacts My Card / self contact (cached via refreshOwnerSenderNames).
+   */
+  resolveAccountSenderName(account, identity = null) {
+    const email = identity?.email || account?.email || '';
+    const fromIdentity = sanitizeSenderDisplayName(identity?.name, email);
+    if (fromIdentity) return fromIdentity;
+    const fromAccount = sanitizeSenderDisplayName(account?.displayName, email);
+    if (fromAccount) return fromAccount;
+    const emailKey = String(email).trim().toLowerCase();
+    const fromEmailContact = emailKey
+      ? sanitizeSenderDisplayName(this.contactSenderNamesByEmail.get(emailKey), email)
+      : '';
+    if (fromEmailContact) return fromEmailContact;
+    return sanitizeSenderDisplayName(this.ownerContactName, email);
+  }
+
+  /**
+   * Best-effort lookup of the owner's name in Contacts (My Card `isMe` or matching self email)
+   * so accounts whose provider label was stripped still know the owner's name for signing.
+   */
+  async refreshOwnerSenderNames(accountId = null) {
+    if (!this.contacts) return;
+    const accounts = accountId
+      ? [this.db.getAccount(accountId)].filter(Boolean)
+      : this.db.listAccounts();
+    let foundMyCard = '';
+    for (const acc of accounts) {
+      const email = String(acc.email ?? '').trim();
+      if (!email || typeof this.contacts.lookup !== 'function') continue;
+      const emailKey = email.toLowerCase();
+      try {
+        const matches = (await this.contacts.lookup({ email })) ?? [];
+        const meMatch = matches.find((p) => p?.isMe) ?? matches[0];
+        const safe = sanitizeSenderDisplayName(meMatch?.name, email);
+        if (safe) {
+          this.contactSenderNamesByEmail.set(emailKey, safe);
+          if (meMatch?.isMe && !foundMyCard) foundMyCard = safe;
+        } else {
+          this.contactSenderNamesByEmail.delete(emailKey);
+        }
+      } catch (err) {
+        this.log?.write('debug', 'contacts sender lookup failed', JSON.stringify({ code: err?.code ?? 'UNKNOWN' }));
+      }
+    }
+    if (foundMyCard) {
+      this.ownerContactName = foundMyCard;
+    } else if (typeof this.contacts.search === 'function') {
+      try {
+        const people = (await this.contacts.search('', 50)) ?? [];
+        const myCard = people.find((p) => p?.isMe);
+        const safe = sanitizeSenderDisplayName(myCard?.name, '');
+        this.ownerContactName = safe;
+      } catch (err) {
+        this.log?.write('debug', 'contacts owner search failed', JSON.stringify({ code: err?.code ?? 'UNKNOWN' }));
+      }
+    }
+  }
+
   mailAccounts() {
     const accounts = this.db.listAccounts();
     return {
       accounts: accounts.map((a) => {
         const signInEnded = isSignInEndedCode(a.lastErrorCode);
+        const defaultIdentity = this.db.getDefaultIdentity(a.id);
+        const senderName = this.resolveAccountSenderName(a, defaultIdentity);
+        const signatureText = String(defaultIdentity?.signature_text ?? '').trim();
         return {
           id: a.id,
           email: a.email,
           displayName: a.displayName,
+          senderName,
+          ...(signatureText ? { signatureText } : {}),
           color: a.color,
           provider: a.providerId,
           authKind: a.authKind,
@@ -768,7 +838,7 @@ export class MailActions {
         : this.db.getDefaultIdentity(account.id);
     const identityId = identity?.id || input.identityId || `id-${account.id}-default`;
     const fromEmail = identity?.email || account.email;
-    const safeSenderName = sanitizeSenderDisplayName(identity?.name, fromEmail);
+    const safeSenderName = this.resolveAccountSenderName(account, identity);
     const from = safeSenderName ? `${safeSenderName} <${fromEmail}>` : fromEmail;
     const prefs = this.db.getPreferences();
 
@@ -814,6 +884,16 @@ export class MailActions {
     const hideTimezone =
       typeof input.hideTimezone === 'boolean' ? input.hideTimezone : Boolean(prefs.hideTimezone);
 
+    const rawTextBody = input.textBody ?? '';
+    const isAgentDraft = input.openCompose !== false;
+    const textBody = isAgentDraft
+      ? normalizeAgentDraftSignOff(rawTextBody, safeSenderName)
+      : rawTextBody;
+    const htmlBody =
+      isAgentDraft && typeof input.htmlBody === 'string'
+        ? normalizeAgentDraftHtmlSignOff(input.htmlBody, safeSenderName)
+        : input.htmlBody;
+
     const pinned = canonicalPinnedMessage({
       accountId: account.id,
       identityId,
@@ -829,8 +909,8 @@ export class MailActions {
       dispositionNotificationTo: input.dispositionNotificationTo,
       hideUserAgent,
       hideTimezone,
-      textBody: input.textBody ?? '',
-      htmlBody: input.htmlBody,
+      textBody,
+      htmlBody,
       parts,
     });
     const messageDigest = computeMessageDigest(pinned);

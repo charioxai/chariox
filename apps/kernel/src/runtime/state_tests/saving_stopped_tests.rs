@@ -138,3 +138,51 @@ async fn an_open_room_points_only_the_owner_to_the_notice_of_a_stopped_writer() 
         ]
     );
 }
+
+#[tokio::test]
+async fn row2615_low_history_space_warns_the_owner_even_without_an_agent() {
+    crate::test_support::isolated_env_test!();
+    let mut runtime = crate::test_support::allocation::runtime_with_rooms(0);
+    let me = KernelCaller::default();
+    let read = |state: &crate::runtime::state::KernelRuntimeState| {
+        machine_cards(execute_person_inbox_request(state, &me).unwrap())
+    };
+    assert!(read(&runtime).is_empty());
+    runtime.disk_volume_probe = Some(|_| Some((1, 1, 1_000)));
+    let mut pace = Default::default();
+    runtime.tend_disk(&mut pace).await;
+    let cards = read(&runtime);
+    assert_eq!(cards.len(), 1);
+    let warning = notice(&cards[0]);
+    assert_eq!(warning.title, copy("kernel_storage_low_title"));
+    assert_eq!(
+        warning.body.as_deref(),
+        Some(copy("kernel_storage_low_body"))
+    );
+    assert!(!cards[0].card_id.contains(":saving_stopped:"));
+    runtime.tend_disk(&mut pace).await;
+    assert_eq!(read(&runtime)[0].card_id, cards[0].card_id);
+    // A full history volume must supersede a milder warning about state.
+    runtime.disk_volume_probe = Some(|path| {
+        let free = if path.ends_with("operational.db") {
+            0
+        } else {
+            1
+        };
+        Some((1, free, 1_000))
+    });
+    runtime.tend_disk(&mut pace).await;
+    let full = read(&runtime);
+    assert_eq!(full.len(), 1);
+    let loss = "New messages are not saved until you free space.";
+    assert!(notice(&full[0]).body.as_deref().unwrap().contains(loss));
+    assert_ne!(notice(&full[0]).title, warning.title);
+    use crate::durable_state::storage_full::DurableWriterCondition;
+    assert!(DurableWriterCondition::StorageFull.notice().contains(loss));
+    assert!(!warning.body.as_deref().unwrap().contains(loss));
+    runtime.tend_disk(&mut pace).await;
+    assert_eq!(read(&runtime)[0].card_id, full[0].card_id);
+    runtime.disk_volume_probe = Some(|_| Some((1, 2_000, 1_000)));
+    runtime.tend_disk(&mut pace).await;
+    assert!(read(&runtime).is_empty());
+}

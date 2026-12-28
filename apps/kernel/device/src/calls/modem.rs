@@ -80,7 +80,30 @@ pub struct ModemInfo {
     pub model: Option<String>,
     pub state: String,
     pub own_numbers: Vec<String>,
+    #[serde(default)]
+    pub emergency_numbers: Vec<String>,
     pub voice_capable: bool,
+    /// Numeric SIM id extracted from `modem.generic.sim` (`/org/freedesktop/ModemManager1/SIM/<id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_id: Option<String>,
+    /// Optional 3-digit home mobile country code (MCC) read from the SIM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sim_home_mcc: Option<String>,
+    /// Currently registered 3GPP network operator PLMN (`modem.3gpp.operator-code`, first 3 digits = visited MCC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_operator_code: Option<String>,
+    /// 3GPP registration state (`modem.3gpp.registration-state`, e.g. `"home"` or `"roaming"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_state: Option<String>,
+}
+
+impl ModemInfo {
+    /// Whether the modem explicitly reports roaming registration on a foreign network.
+    pub fn is_roaming(&self) -> bool {
+        self.registration_state
+            .as_deref()
+            .is_some_and(|state| state.trim().eq_ignore_ascii_case("roaming"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +134,11 @@ impl ModemCall {
 
 pub trait ModemBackend: Send + Sync {
     fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>>;
+    /// Reads SIM-listed emergency numbers for `sim_id` (best-effort; empty when absent or unreadable).
+    /// Called when a modem is watched, never on the ordinary or emergency dial path.
+    fn list_sim_emergency_numbers(&self, _sim_id: &str) -> ModemFuture<'_, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>>;
     /// The ids of every call object the modem keeps, ended ones included, without reading any of them.
     fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>>;
@@ -183,6 +211,11 @@ pub trait ModemBackend: Send + Sync {
         _deadline: Instant,
         _retry_delays: &'static [Duration],
     ) -> ModemFuture<'_, Option<Result<(), DaemonError>>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Reads the SIM's 3-digit home mobile country code (MCC) when available.
+    /// Never fails a call; returns `Ok(None)` when the SIM is absent or cannot be read.
+    fn read_sim_home_mcc(&self, _sim_id: &str) -> ModemFuture<'_, Option<String>> {
         Box::pin(async { Ok(None) })
     }
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall>;
@@ -282,6 +315,7 @@ pub struct MmcliModemBackend {
     timeout: Duration,
     qmi_voice: Option<Arc<dyn QmiVoiceTransport>>,
     qmi_bindings: Arc<Mutex<BTreeMap<String, ModemQmiBinding>>>,
+    sim_home_mccs: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl std::fmt::Debug for MmcliModemBackend {
@@ -314,6 +348,7 @@ impl MmcliModemBackend {
             timeout: DEFAULT_MMCLI_TIMEOUT,
             qmi_voice,
             qmi_bindings: Arc::new(Mutex::new(BTreeMap::new())),
+            sim_home_mccs: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -323,6 +358,7 @@ impl MmcliModemBackend {
             timeout,
             qmi_voice: None,
             qmi_bindings: Arc::new(Mutex::new(BTreeMap::new())),
+            sim_home_mccs: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -336,6 +372,7 @@ impl MmcliModemBackend {
             timeout,
             qmi_voice: Some(qmi_voice),
             qmi_bindings: Arc::new(Mutex::new(BTreeMap::new())),
+            sim_home_mccs: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -531,6 +568,20 @@ impl ModemBackend for MmcliModemBackend {
                 modems.push(info);
             }
             Ok(modems)
+        })
+    }
+
+    fn list_sim_emergency_numbers(&self, sim_id: &str) -> ModemFuture<'_, Vec<String>> {
+        let sim_id = sim_id.to_owned();
+        Box::pin(async move {
+            validate_numeric_object_id(&sim_id, "sim")?;
+            let Ok(sim_stdout) = self
+                .run_mmcli(vec!["-J".to_string(), "-i".to_string(), sim_id])
+                .await
+            else {
+                return Ok(Vec::new());
+            };
+            Ok(parse_sim_emergency_numbers_json(&sim_stdout))
         })
     }
 
@@ -933,6 +984,36 @@ impl ModemBackend for MmcliModemBackend {
         })
     }
 
+    fn read_sim_home_mcc(&self, sim_id: &str) -> ModemFuture<'_, Option<String>> {
+        let sim_id = sim_id.to_string();
+        Box::pin(async move {
+            if validate_numeric_object_id(&sim_id, "sim").is_err() {
+                return Ok(None);
+            }
+            if let Ok(cache) = self.sim_home_mccs.lock() {
+                if let Some(cached) = cache.get(&sim_id) {
+                    return Ok(Some(cached.clone()));
+                }
+            }
+            let timeout = self.timeout.min(Duration::from_secs(2));
+            let stdout = match self
+                .run_mmcli_with_timeout(
+                    vec!["-J".to_string(), "-i".to_string(), sim_id.clone()],
+                    timeout,
+                )
+                .await
+            {
+                Ok(stdout) => stdout,
+                Err(_) => return Ok(None),
+            };
+            let mcc = parse_sim_home_mcc_json(&stdout);
+            if let (Some(mcc_val), Ok(mut cache)) = (mcc.as_ref(), self.sim_home_mccs.lock()) {
+                cache.insert(sim_id, mcc_val.clone());
+            }
+            Ok(mcc)
+        })
+    }
+
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall> {
         let modem_id = modem_id.to_string();
         let number = number.to_string();
@@ -1162,6 +1243,21 @@ pub fn parse_modem_detail_json(json: &str) -> Result<ModemInfo, DaemonError> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let sim_id = generic
+        .and_then(|node| node.get("sim"))
+        .and_then(Value::as_str)
+        .and_then(non_placeholder_str)
+        .filter(|path| path != "/")
+        .and_then(|path| extract_dbus_object_id(&path, "sim").ok());
+    let gpp = modem.get("3gpp");
+    let network_operator_code = gpp
+        .and_then(|node| node.get("operator-code"))
+        .and_then(Value::as_str)
+        .and_then(non_placeholder_str);
+    let registration_state = gpp
+        .and_then(|node| node.get("registration-state"))
+        .and_then(Value::as_str)
+        .and_then(non_placeholder_str);
     let voice_capable = modem.get("voice").is_some_and(|node| !node.is_null());
 
     Ok(ModemInfo {
@@ -1171,8 +1267,52 @@ pub fn parse_modem_detail_json(json: &str) -> Result<ModemInfo, DaemonError> {
         model,
         state,
         own_numbers,
+        emergency_numbers: Vec::new(),
         voice_capable,
+        sim_id,
+        sim_home_mcc: None,
+        network_operator_code,
+        registration_state,
     })
+}
+
+/// Parses `mmcli -J -i <sim_id>` output and returns the SIM's 3-digit home MCC
+/// from `sim.properties.operator-code` or `sim.properties.imsi`.
+pub fn parse_sim_home_mcc_json(json: &str) -> Option<String> {
+    let value = parse_json(json).ok()?;
+    let props = value.get("sim")?.get("properties")?;
+    for key in ["operator-code", "imsi"] {
+        if let Some(mcc) = props
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(non_placeholder_str)
+            .and_then(|raw| super::dial_country::extract_mcc(&raw).map(str::to_owned))
+        {
+            return Some(mcc);
+        }
+    }
+    None
+}
+
+/// Parses SIM-listed emergency numbers (`sim.properties.emergency-numbers`) from `mmcli -J -i <id>`.
+pub fn parse_sim_emergency_numbers_json(json: &str) -> Vec<String> {
+    let Ok(value) = parse_json(json) else {
+        return Vec::new();
+    };
+    value
+        .get("sim")
+        .and_then(|node| node.get("properties"))
+        .and_then(|node| node.get("emergency-numbers"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(non_placeholder_str)
+                .filter_map(|raw| normalize_dial_number(&raw).ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_qrtr_port_node(raw: &str) -> Option<u32> {
@@ -1429,6 +1569,12 @@ struct MockModemState {
     hangup_error_remaining: BTreeMap<(String, String), usize>,
     accept_log: Vec<String>,
     accept_refusals: std::collections::VecDeque<AcceptRefusal>,
+    #[cfg(test)]
+    next_hangup_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    accept_delay: Duration,
 }
 
 /// How the simulated modem refuses the next answer.
@@ -1461,8 +1607,30 @@ impl MockModemBackend {
             model: Some("Simulated SDM845".to_string()),
             state: "registered".to_string(),
             own_numbers: vec!["+14155550100".to_string()],
+            emergency_numbers: Vec::new(),
             voice_capable: true,
+            sim_id: None,
+            sim_home_mcc: None,
+            network_operator_code: None,
+            registration_state: None,
         }])
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_network_context(
+        &self,
+        own_numbers: Vec<String>,
+        sim_home_mcc: Option<&str>,
+        network_operator_code: Option<&str>,
+        registration_state: Option<&str>,
+    ) {
+        let mut state = self.lock();
+        if let Some(modem) = state.modems.first_mut() {
+            modem.own_numbers = own_numbers;
+            modem.sim_home_mcc = sim_home_mcc.map(str::to_owned);
+            modem.network_operator_code = network_operator_code.map(str::to_owned);
+            modem.registration_state = registration_state.map(str::to_owned);
+        }
     }
 
     pub fn with_modems(modems: Vec<ModemInfo>) -> Self {
@@ -1478,6 +1646,9 @@ impl MockModemBackend {
                 hangup_error_remaining: BTreeMap::new(),
                 accept_log: Vec::new(),
                 accept_refusals: std::collections::VecDeque::new(),
+                #[cfg(test)]
+                next_hangup_pause: None,
+                accept_delay: Duration::ZERO,
             }),
         }
     }
@@ -1532,6 +1703,13 @@ impl MockModemBackend {
     /// Refuses the next answers, one per entry.
     pub fn refuse_accepts(&self, refusals: impl IntoIterator<Item = AcceptRefusal>) {
         self.lock().accept_refusals.extend(refusals);
+    }
+
+    /// Delays returning from a successful `accept_call` so tests can exercise a caller hang-up
+    /// while the answer action is still in flight (`tracked.acting == true`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn delay_accepts(&self, delay: Duration) {
+        self.lock().accept_delay = delay;
     }
 
     /// ModemManager learns the number of a call it already listed.
@@ -1699,6 +1877,21 @@ impl MockModemBackend {
     pub fn hangup_history(&self) -> Vec<(String, String)> {
         self.lock().hangup_log.clone()
     }
+
+    /// Pauses the next `hangup_call` before it completes on the simulated modem until the returned
+    /// sender fires; the receiver fires once `hangup_call` has entered.
+    #[cfg(test)]
+    pub fn pause_next_hangup(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.lock().next_hangup_pause = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
 }
 
 impl ModemBackend for MockModemBackend {
@@ -1840,53 +2033,59 @@ impl ModemBackend for MockModemBackend {
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
-            let mut state = self.lock();
-            Self::ensure_modem_exists(&state, &modem_id)?;
-            state.accept_log.push(call_id.clone());
-            let refusal = state.accept_refusals.pop_front();
-            let record = state
-                .calls
-                .get_mut(&(modem_id.clone(), call_id.clone()))
-                .ok_or_else(|| {
-                    super::refuse(
-                        "calls_not_found",
-                        format!("Call `{call_id}` on modem `{modem_id}` was not found."),
-                        false,
+            let (accepted, delay) = {
+                let mut state = self.lock();
+                Self::ensure_modem_exists(&state, &modem_id)?;
+                state.accept_log.push(call_id.clone());
+                let refusal = state.accept_refusals.pop_front();
+                let record = state
+                    .calls
+                    .get_mut(&(modem_id.clone(), call_id.clone()))
+                    .ok_or_else(|| {
+                        super::refuse(
+                            "calls_not_found",
+                            format!("Call `{call_id}` on modem `{modem_id}` was not found."),
+                            false,
+                        )
+                    })?;
+                if record.direction != ModemCallDirection::Incoming
+                    || !matches!(
+                        record.state,
+                        ModemCallState::RingingIn | ModemCallState::Waiting
                     )
-                })?;
-            if record.direction != ModemCallDirection::Incoming
-                || !matches!(
-                    record.state,
-                    ModemCallState::RingingIn | ModemCallState::Waiting
-                )
-            {
-                return Err(super::refuse(
-                    "calls_invalid_state",
-                    format!(
-                        "Call `{call_id}` cannot be accepted from state {:?}.",
-                        record.state
-                    ),
-                    false,
-                ));
-            }
-            if let Some(refusal) = refusal {
-                if refusal.ends_entry {
-                    record.state = ModemCallState::Terminated;
-                    record.state_reason = Some("error".to_string());
+                {
+                    return Err(super::refuse(
+                        "calls_invalid_state",
+                        format!(
+                            "Call `{call_id}` cannot be accepted from state {:?}.",
+                            record.state
+                        ),
+                        false,
+                    ));
                 }
-                for number in &refusal.lists {
-                    Self::list_incoming(&mut state, &modem_id, number);
+                if let Some(refusal) = refusal {
+                    if refusal.ends_entry {
+                        record.state = ModemCallState::Terminated;
+                        record.state_reason = Some("error".to_string());
+                    }
+                    for number in &refusal.lists {
+                        Self::list_incoming(&mut state, &modem_id, number);
+                    }
+                    return Err(super::refuse(
+                        "calls_modem_command_failed",
+                        "The phone couldn’t do that. Check your SIM and mobile service, then try again.",
+                        true,
+                    ));
                 }
-                return Err(super::refuse(
-                    "calls_modem_command_failed",
-                    "The phone couldn’t do that. Check your SIM and mobile service, then try again.",
-                    true,
-                ));
+                record.state = ModemCallState::Active;
+                record.state_reason = Some("accepted".to_string());
+                record.started_at_ms = Some(crate::session::unix_epoch_ms());
+                (record.clone(), state.accept_delay)
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-            record.state = ModemCallState::Active;
-            record.state_reason = Some("accepted".to_string());
-            record.started_at_ms = Some(crate::session::unix_epoch_ms());
-            Ok(record.clone())
+            Ok(accepted)
         })
     }
 
@@ -1896,6 +2095,13 @@ impl ModemBackend for MockModemBackend {
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
+            #[cfg(test)]
+            let pause = self.lock().next_hangup_pause.take();
+            #[cfg(test)]
+            if let Some((entered_tx, release_rx)) = pause {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            }
             let mut state = self.lock();
             Self::ensure_modem_exists(&state, &modem_id)?;
             let key = (modem_id.clone(), call_id.clone());

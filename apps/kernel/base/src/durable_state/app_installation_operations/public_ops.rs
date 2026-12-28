@@ -555,6 +555,32 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
             if update.decision != CapabilityDecision::Pending {
                 return Err(InstallOperationError::Conflict);
             }
+            // Row 2571: when the owner's own agent asks for an install in a turn the
+            // person started, the request is the consent: no approval box. Record who
+            // asked and in which turn on the staged approval receipt.
+            if let Some(consent) = current
+                .input
+                .as_ref()
+                .and_then(|input| input.owner_turn_consent.as_ref())
+            {
+                binding
+                    .decide_in(
+                        &tx,
+                        &owner,
+                        &trust,
+                        CapabilityDecision::Approved {
+                            approval: CapabilityApproval {
+                                decision_id: request_id.clone(),
+                                authority_ref: owner_turn_authority_ref(consent),
+                            },
+                        },
+                        now()? as u64,
+                    )
+                    .map_err(|_| InstallOperationError::Stale)?;
+                limit(&budget)?;
+                tx.commit().map_err(commit_failed)?;
+                return Ok(Reply::Review(InstallReviewDisposition::Approved));
+            }
             // Protocol 367: a deployment copy's install of exactly a release
             // the owner consented to for this deployment, with capabilities
             // the owner approved interactively before, needs no new decision.
@@ -593,6 +619,34 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                     tx.commit().map_err(commit_failed)?;
                     return Ok(Reply::Review(InstallReviewDisposition::Approved));
                 }
+            }
+            // Row 2425: pressing Get in the Store (or an agent calling
+            // chariox.store.install) is already consent for a signed Store App
+            // whose capabilities are shown on its Store page, so install
+            // directly without a second approval prompt. Deployment copies keep
+            // Protocol 367's consent rules above.
+            if current.input.as_ref().is_some_and(|input| {
+                input.source
+                    == chariox_app_runtime::installation::channel::AcquisitionSource::Library
+                    && input.deployment.is_none()
+            }) {
+                binding
+                    .decide_in(
+                        &tx,
+                        &owner,
+                        &trust,
+                        CapabilityDecision::Approved {
+                            approval: CapabilityApproval {
+                                decision_id: request_id.clone(),
+                                authority_ref: "kernel_store_install".into(),
+                            },
+                        },
+                        now()? as u64,
+                    )
+                    .map_err(|_| InstallOperationError::Stale)?;
+                limit(&budget)?;
+                tx.commit().map_err(commit_failed)?;
+                return Ok(Reply::Review(InstallReviewDisposition::Approved));
             }
             // Consent covers capabilities: a local update of the same App,
             // publisher and exactly the approved capabilities needs no new
@@ -749,4 +803,32 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
             commit(tx, &budget, result)
         }
     }
+}
+
+fn sanitize_authority_part(value: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_control() || ch == ':' {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "unknown".into()
+    } else {
+        out
+    }
+}
+
+/// Bounded (<= 128 bytes) capability approval authority reference recording which owner
+/// agent asked for the install and in which person-started turn (Row 2571).
+pub(crate) fn owner_turn_authority_ref(consent: &OwnerTurnConsent) -> String {
+    format!(
+        "owner_agent_turn:{}:{}",
+        sanitize_authority_part(&consent.agent_id, 48),
+        sanitize_authority_part(&consent.turn_id, 56),
+    )
 }

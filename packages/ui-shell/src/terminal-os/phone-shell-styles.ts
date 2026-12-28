@@ -136,11 +136,11 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   /* While a finger rests on the switcher trigger (touchstart -> touchend), pre-rasterize the switcher in place at opacity 0.001 so Chromium does not occlusion-cull its tiles before lift (Row 1394). */
   .terminal-os .phone-switcher-layer[data-phone-prewarm="true"] { opacity: 0.001; pointer-events: none; transition: none; }
   .terminal-os .phone-switcher-layer[data-phone-prewarm="true"] .phone-cards { transform: scale(1.08); transition: none; }
-  .terminal-os .phone-switcher { width: 100%; height: 100%; min-width: 0; overflow: clip; text-align: center; }
+  .terminal-os .phone-switcher { width: 100%; height: 100%; min-width: 0; overflow: clip; }
   .terminal-os .phone-switcher-surface { position: relative; display: flex; flex-direction: column; justify-content: center; align-items: center; width: 100%; height: 100%; padding-bottom: calc(var(--density-gap) * 2 + env(safe-area-inset-bottom)); box-sizing: border-box; }
   .terminal-os .phone-cards { position: relative; display: flex; gap: 4vw; width: 100%; box-sizing: border-box; overflow: auto hidden; padding: 5vh 14vw; scroll-snap-type: x mandatory; scrollbar-width: none; touch-action: pan-x; }
   .terminal-os .phone-cards:empty { display: none; }
-  .terminal-os .phone-switcher-empty { margin: calc(var(--density-gap) * 2) 0; color: var(--muted); }
+  .terminal-os .phone-switcher-empty { margin: calc(var(--density-gap) * 2) 0; color: var(--muted); text-align: center; }
   .terminal-os .phone-cards[data-dragging] { scroll-snap-type: none; }
   .terminal-os .phone-card { position: relative; display: flex; flex-direction: column; gap: var(--density-gap); flex: 0 0 72vw; height: 68dvh; scroll-snap-align: center; contain: layout style; will-change: transform, translate, opacity; transition: translate var(--move-duration) ease-out, opacity var(--move-duration) ease-out; }
   .terminal-os .phone-card[data-swiping-up="true"] { transition: none; }
@@ -151,7 +151,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-card-title strong { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .terminal-os .phone-card-title small { color: var(--muted); white-space: nowrap; }
   .terminal-os .phone-card-screen { position: relative; flex: 1; min-height: 0; border: var(--rule); border-radius: calc(var(--density-gap) * 2 + var(--density-pad-block)); overflow: hidden; contain: layout style paint; background: var(--paper); }
-  .terminal-os .phone-card-preview { position: absolute; inset: 0; display: grid; place-items: center; overflow: hidden; contain: strict; background: var(--desktop); }
+  .terminal-os .phone-card-preview { position: absolute; inset: 0; display: grid; place-items: center; overflow: hidden; contain: strict; background: var(--desktop); text-align: start; }
   .terminal-os .phone-card-preview[data-has-preview="true"] > .icon { display: none; }
   .terminal-os .phone-card-preview > div { position: absolute; inset: 0 auto auto 0; width: 100vw; height: 90dvh; transform-origin: top left; transform: scale(.72); pointer-events: none; }
   .terminal-os .phone-card-open { position: absolute; inset: 0; display: grid; place-items: center; width: 100%; padding: 0; border: 0; background: transparent; color: var(--muted); }
@@ -165,7 +165,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell .files-transfer-spinner,
   .terminal-os .shell .store-progress-ring[data-indeterminate="true"],
   .terminal-os .workspace-panel-button-spinner,
-  .terminal-os .extension-row[aria-busy="true"] .extension-row-main strong::after,
+  .terminal-os .extension-row[aria-busy="true"] .extension-row-main .extension-row-name::after,
   .terminal-os .kernel-browser-tab-loading-bar,
   .terminal-os .kernel-browser-tab-loading-spinner,
   .terminal-os .shell .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar { will-change: transform; }
@@ -177,6 +177,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agents-panel[data-phone-start-panel] .agents-filters-compact { width: 100%; }
   /* Row 1577: keep each agent row's options trigger visible and tappable on touch phones where there is no hover. */
   .terminal-os .agents-panel[data-phone-start-panel] .agents-row ~ .room-agent-menu-trigger { left: auto; right: var(--density-pad-block); top: 50%; transform: translateY(-50%); width: var(--touch-target); height: var(--touch-target); opacity: 1; pointer-events: auto; }
+  .terminal-os .agents-panel[data-phone-start-panel] .room-agent-item.has-agent-menu > .assistant-menu-row { padding-inline-end: calc(var(--touch-target) + var(--density-pad-block)); }
+  .terminal-os .agents-panel[data-phone-start-panel] .assistant-menu-row ~ .room-agent-menu-trigger { left: auto; right: var(--density-pad-block); top: 50%; transform: translateY(-50%); width: var(--touch-target); height: var(--touch-target); opacity: 1; pointer-events: auto; }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: visible; }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-primary[data-idle-dot="true"] { --room-agent-state-width: var(--density-row-compact); }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-state .agent-dot.idle,
@@ -212,7 +214,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell[data-shell-locked="true"] { content-visibility: hidden; }
   .terminal-os .shell[data-phone-window="true"] > .dock:not([data-home-dragging="true"]) { content-visibility: hidden; }
   .terminal-os .dock-edge, .terminal-os .shell .window-resize-handle, .terminal-os .shell .inner-panel-width-splitter, .terminal-os .shell .desktop-tile-separator, .terminal-os .shell .window-header, .terminal-os .agents-panel :is([data-action="pin-panel"],[data-action="panel-width"]) { display: none; }
-  .terminal-os .ui-textarea { resize: none; }
+  /* Beat desktop textarea resize rules (.ui-textarea.ui-textarea, .room-setup-row textarea, and lazy program styles) regardless of stylesheet order. */
+  .terminal-os textarea:is(textarea, .ui-textarea.ui-textarea) { resize: none; }
   /* Preserve minimized phone windows' cached layout tree via content-visibility:hidden so switching back skips full layout reconstruction. */
   .terminal-os .shell .window-frame[hidden]:not([data-has-app-view]) { display: flex; content-visibility: hidden; visibility: hidden; pointer-events: none; }
   /* While a finger rests on a Desk app tile (touchstart -> touchend), pre-rasterize its hidden window behind Desk at 0.001 opacity so frame 1 is GPU-warm on lift (Row 1394). */

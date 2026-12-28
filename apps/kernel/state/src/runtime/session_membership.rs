@@ -228,11 +228,30 @@ async fn scope_sessions(
         SessionMembershipScope::DeleteSessionRef {
             session_ref,
             workspace_id,
-        } => vec![
-            runtime_state
+        } => {
+            let session_id = runtime_state
                 .resolve_session_ref_id_for_delete(&session_ref, workspace_id.as_deref())
-                .await?,
-        ],
+                .await?;
+            let session = match session_by_id(runtime_state, session_projection, &session_id).await
+            {
+                Ok(session) => session,
+                Err(DaemonError::SessionNotFound { .. }) => {
+                    // Row 2594: allow deleting an already-deleted conversation again by ID ONLY
+                    // when durable state holds a positive `session.deleted` mark for it.
+                    if let Some((tombstone, _)) = runtime_state
+                        .owned
+                        .durable_state_store
+                        .deleted_session_tombstone(&session_id)?
+                    {
+                        tombstone
+                    } else {
+                        return Err(DaemonError::SessionNotFound { session_id });
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            return Ok(vec![session]);
+        }
         SessionMembershipScope::AttachmentId(attachment_id) => {
             vec![runtime_state.attachment_session_id(&attachment_id).await?]
         }

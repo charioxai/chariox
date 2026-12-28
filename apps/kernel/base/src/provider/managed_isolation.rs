@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 #[cfg(target_os = "linux")]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use std::collections::BTreeMap;
@@ -1142,11 +1144,14 @@ pub fn apply_managed_provider_isolation(
     }
     if !managed_provider_isolation_required() {
         if let Some(working_directory) = request.working_directory.as_deref() {
+            let reexposed: Vec<_> = super::visitor_place::authorized_working_directory(request)?
+                .into_iter()
+                .collect();
             crate::git_worktree_placement::preflight_working_directory(
                 working_directory,
                 "provider launch",
                 false,
-                &[],
+                &reexposed,
             )?;
         }
         let mut environment_remove = managed_provider_control_env_remove();

@@ -132,6 +132,13 @@ impl AppHarnessBroker {
                 crate::durable_state::app_active_release::ActiveReleaseError::NotActive => {
                     error("NOT_FOUND", "App release is not active", false)
                 }
+                crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract => {
+                    error(
+                        "APP_UPDATE_REQUIRED",
+                        "This App needs an update to run on this version of Chariox",
+                        false,
+                    )
+                }
                 crate::durable_state::app_active_release::ActiveReleaseError::Untrusted
                 | crate::durable_state::app_active_release::ActiveReleaseError::Invalid => error(
                     "CAPABILITY_REQUIRED",

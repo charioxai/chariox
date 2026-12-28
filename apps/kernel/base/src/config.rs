@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
@@ -172,8 +173,13 @@ pub struct DaemonConfig {
     pub daemon_id: String,
     pub host_machine_id: String,
     pub os_name: String,
+    pub chosen_machine_name: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
     pub machine_name_for_tests: Option<String>,
+    /// Per-kernel stand-in duplex voice endpoints for tests (avoids process-global env races).
+    #[cfg(any(test, feature = "test-support"))]
+    pub duplex_voice_endpoint_overrides_for_tests:
+        std::collections::HashMap<crate::voice_capabilities::DuplexFront, String>,
     /// Owns the state `for_tests` places on disk; the last clone to drop removes it.
     pub test_state_root: Option<std::sync::Arc<crate::test_temp_dir::TestTempDir>>,
     pub relay_url: Option<String>,
@@ -243,10 +249,11 @@ impl DaemonConfig {
             .is_some_and(|profile| normalize_relay_url_for_match(&profile.relay_url) == relay_url)
     }
 
-    /// What this computer is called: the name the owner chose, else the OS's name. Both are
-    /// read live, so renaming the computer in the OS or in Chariox renames it on the next check-in.
+    /// What this kernel is called: the name the owner chose for this kernel, else the OS's name.
     pub fn machine_name(&self) -> Option<String> {
-        machine_name::chosen().or_else(|| self.os_machine_name())
+        self.chosen_machine_name
+            .clone()
+            .or_else(|| self.os_machine_name())
     }
 
     /// The OS's own name for this computer, kept apart from the chosen one so a client can
@@ -260,7 +267,7 @@ impl DaemonConfig {
     }
 
     pub fn machine_name_chosen(&self) -> bool {
-        machine_name::chosen().is_some()
+        self.chosen_machine_name.is_some()
     }
 
     pub fn apply_remote_relay_override(&mut self, relay_url: String, relay_token: String) {
@@ -324,8 +331,11 @@ impl DaemonConfig {
             daemon_id: daemon_id.clone(),
             host_machine_id: host_machine_id.into(),
             os_name: default_os_name(),
+            chosen_machine_name: None,
             #[cfg(any(test, feature = "test-support"))]
             machine_name_for_tests: None,
+            #[cfg(any(test, feature = "test-support"))]
+            duplex_voice_endpoint_overrides_for_tests: std::collections::HashMap::new(),
             test_state_root: None,
             relay_url: None,
             relay_token: None,
@@ -502,16 +512,6 @@ impl DaemonConfig {
             .max_queues
             .min(self.max_workflow_queues_per_workflow() as u32);
         limits
-    }
-
-    pub fn operational_history_max_size_bytes(&self) -> u64 {
-        self.user_config
-            .history
-            .operational
-            .max_size_mb
-            .map(|value| value as u64 * 1024 * 1024)
-            .unwrap_or(crate::history::OPERATIONAL_HISTORY_HARD_MAX_BYTES)
-            .clamp(1, crate::history::OPERATIONAL_HISTORY_HARD_MAX_BYTES)
     }
 
     pub fn set_user_config_value(
@@ -1007,7 +1007,6 @@ fn load_user_config_from_path(path: &PathBuf) -> CharioxUserConfig {
             "existing Chariox user configuration is invalid; refusing to default security policy"
         )
     });
-    clamp_operational_history_config(&mut config);
     if let Some(notice) = config.kernel_access.clamp_legacy() {
         eprintln!("warning: {notice} ({})", path.display());
         crate::logging::warn_with_fields(
@@ -1065,12 +1064,6 @@ fn user_config_payload(path: &PathBuf, config: &CharioxUserConfig) -> Result<Str
             message: error.to_string(),
         })?;
     Ok(payload)
-}
-
-fn clamp_operational_history_config(config: &mut CharioxUserConfig) {
-    if let Some(max_size_mb) = config.history.operational.max_size_mb.as_mut() {
-        *max_size_mb = (*max_size_mb).min(crate::history::OPERATIONAL_HISTORY_HARD_MAX_MB);
-    }
 }
 
 fn reject_test_persistence_paths_in_default_user_config(

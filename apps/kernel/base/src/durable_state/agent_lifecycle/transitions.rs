@@ -779,7 +779,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             {
                 return Err(error("stale failed-turn intent"));
             }
-            if t.state != ExecutionState::Working {
+            if t.state != ExecutionState::Working
+                || (t.goal.is_some() && !matched_pending && t.pending_prompt_id.is_some())
+            {
                 // The turn blocked its task, or the owner already answered its question, before
                 // it failed: the block or the owner's continuation stays, and the turn still
                 // ended. If the failed prompt itself was the queued continuation, clear its
@@ -893,6 +895,11 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             let mut correction = false;
             if cancelled
                 && (t.goal.as_ref().is_some_and(|g| g.paused)
+                    || (t.goal.is_some()
+                        && t.state == ExecutionState::Working
+                        && t.pending_prompt_id
+                            .as_deref()
+                            .is_some_and(|next| next != prompt))
                     || (super::goals::is_check(&t, &prompt) && t.state == ExecutionState::Blocked))
             {
                 super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &prompt)?;
@@ -1003,6 +1010,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         | Operation::ClaimTaskPublication { .. }
         | Operation::TaskPublished { .. }
         | Operation::SourceOutcome { .. }
+        | Operation::PeerTurnEnded { .. }
         | Operation::DelegateUnavailable { .. }
         | Operation::ReleaseSpawn { .. }
         | Operation::ReleaseMovedDelegate { .. }
@@ -1060,7 +1068,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndHeardBy {
     Waiter,
-    /// A follower of a peer, which gets what happened and the turn, none of the peer's text.
+    /// A follower gets the turn reference and the public answer excerpt.
     Follower,
     /// The agent that created the peer on another kernel: it hears the end as a parent hears its
     /// child's, with the peer's answer.
@@ -1068,7 +1076,7 @@ pub enum EndHeardBy {
 }
 
 /// The event that tells `task` its source ended. A peer is followed, not waited on: its event
-/// names what happened and the turn it ended, and only its creator gets the peer's own text.
+/// names what happened and includes the public answer when one was recorded.
 pub fn source_end(
     task: &AgentTaskExecution,
     source: &str,
@@ -1079,12 +1087,16 @@ pub fn source_end(
 ) -> InboxEvent {
     if heard_by != EndHeardBy::Waiter {
         let mut payload = serde_json::json!({"task_id":task.task_id,"source_id":source,"occurrence_id":occurrence_id,"success":success,"event":peer_event_name(occurrence_id, success)});
-        if heard_by == EndHeardBy::Creator {
-            if let Some(answer) = public_answer {
-                payload["public_answer"] = answer.clone();
-            }
+        let answer = if heard_by == EndHeardBy::Creator {
+            public_answer.clone()
+        } else {
+            public_answer
+                .as_ref()
+                .and_then(super::peer_follows::follower_answer)
+        };
+        if let Some(answer) = answer {
+            payload["public_answer"] = answer;
         }
-        // The answer text stays with the peer; the turn is named so its history is one read away.
         // A task keeps its id across corrections and continuations, so the turn is the prompt
         // that ended it.
         if let Some(turn) = public_answer
@@ -1155,7 +1167,7 @@ pub fn recover_source(
     // A followed task may end in another room of the owner; its outcome is recorded there.
     let any_room = registration.peer
         && super::peer_follows::followed_task(tx, &registration.source_id)?.is_some();
-    let source: Option<(i64,String,bool,Option<String>)> = tx.query_row("SELECT sequence,occurrence_id,success,public_answer FROM agent_source_occurrences WHERE (room_id=?1 OR ?4) AND source_id=?2 AND sequence>?3 ORDER BY sequence DESC LIMIT 1",params![task.room_id,registration.source_id,sql_integer(registration.source_cursor)?,any_room],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+    let source: Option<(i64,String,bool,Option<String>)> = tx.query_row("SELECT sequence,occurrence_id,success,public_answer FROM agent_source_occurrences WHERE (room_id=?1 OR ?4) AND source_id=?2 AND sequence>?3 AND (peer_only=0 OR ?5) ORDER BY sequence DESC LIMIT 1",params![task.room_id,registration.source_id,sql_integer(registration.source_cursor)?,any_room,registration.peer],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
     if let Some((seq, id, success, answer)) = source {
         if success && super::delegation::unbound(task, &registration) {
             return Ok(());

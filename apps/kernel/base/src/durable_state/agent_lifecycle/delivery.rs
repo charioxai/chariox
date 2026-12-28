@@ -19,6 +19,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         room,
         agent,
         sequence,
+        detail,
         now,
     } = op
     {
@@ -30,6 +31,32 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         // its prompt_id.
         let members = siblings(tx, &room, &agent, sequence)?;
         let settle_one = |row_sequence: u64, kind: &str| -> Result<Outcome, DaemonError> {
+            if kind == "message" && detail.is_some() {
+                let mut row = get_event(tx, &room, &agent, row_sequence)?;
+                let _ = super::unread_steers::take_ended_target(tx, row.sequence)?;
+                if row.state == "blocked" {
+                    let id = format!("delivery-{}", row.sequence);
+                    if let Some(mut task) = for_turn(tx, &row.room_id, &row.agent_id, &id)? {
+                        if task.task_id == id
+                            && task.state == ExecutionState::Blocked
+                            && task.obligations.is_empty()
+                        {
+                            task.state = ExecutionState::Done;
+                            task.reason = "Delivery receipt reconciled".into();
+                            task.revision += 1;
+                            save(tx, &task)?;
+                        }
+                    }
+                }
+                super::delivery_failure::fail_undelivered_with_detail(
+                    tx,
+                    &mut row,
+                    DelegateGoneReason::InterruptedByRestart,
+                    detail.as_deref(),
+                    now,
+                )?;
+                return Ok(Outcome::Event(row));
+            }
             let state = if kind == "message" {
                 "failed"
             } else {

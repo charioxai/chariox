@@ -3568,3 +3568,149 @@ async fn internal_turn_outline_rehydrates_replies_without_instruction_text() {
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 }
+
+#[tokio::test]
+async fn workflow_output_follow_up_settlement_closes_original_prompt_in_outline() {
+    let cases = [
+        (
+            "prompt-workflow-completed",
+            "completed",
+            SessionHistoryOutlineTurnLifecycle::Completed,
+        ),
+        (
+            "prompt-workflow-cancelled",
+            "cancelled",
+            SessionHistoryOutlineTurnLifecycle::Cancelled,
+        ),
+        (
+            "prompt-workflow-failed",
+            "failed",
+            SessionHistoryOutlineTurnLifecycle::Failed,
+        ),
+    ];
+
+    for (source_prompt_id, status, expected_lifecycle) in cases {
+        let directory = crate::test_support::TestTempDir::new("workflow-follow-up-outline");
+        let path = directory.join("history.db");
+        let follow_up_id = format!(
+            "{}{source_prompt_id}",
+            crate::session::WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX
+        );
+        let context = |prompt_id: &str| HistoryEventTurnContext {
+            session_id: Some("session-1".into()),
+            agent_id: Some("agent-1".into()),
+            turn_id: Some(prompt_id.into()),
+            prompt_id: Some(prompt_id.into()),
+            provider_run_id: Some("run-1".into()),
+            ..Default::default()
+        };
+        let store = OperationalHistoryStore::open(path).expect("operational history should open");
+        let original_prompt = SessionHistoryEntry::user_prompt(
+            "session-1",
+            "workflow-run:wf-1",
+            "agent-1",
+            "Produce workflow JSON output",
+        );
+        let first_reply = SessionHistoryEntry::provider_output(
+            "session-1",
+            "run-1",
+            Some("agent-1"),
+            TerminalOutputKind::ProviderOutput,
+            None,
+            "First reply without structured output",
+        );
+        let follow_up_prompt = SessionHistoryEntry::user_prompt(
+            "session-1",
+            "workflow-run:wf-1",
+            "agent-1",
+            "Continue the workflow turn.",
+        );
+        let follow_up_reply = SessionHistoryEntry::provider_output(
+            "session-1",
+            "run-1",
+            Some("agent-1"),
+            TerminalOutputKind::ProviderOutput,
+            None,
+            "Follow-up reply without structured output",
+        );
+        store
+            .append_transcripts(vec![
+                (&original_prompt, context(source_prompt_id)),
+                (&first_reply, context(source_prompt_id)),
+                (&follow_up_prompt, context(&follow_up_id)),
+                (&follow_up_reply, context(&follow_up_id)),
+            ])
+            .expect("workflow turn history should append");
+
+        let request = GetSessionHistoryOutlineRequest {
+            session_id: "session-1".into(),
+            agent_ids: Some(vec!["agent-1".into()]),
+            latest_prompt_count: Some(4),
+            after_sequence: None,
+            include_prefetched_content: false,
+            cursor: None,
+        };
+
+        let LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
+            execute_session_history_outline_request(store.clone(), request.clone())
+                .await
+                .expect("outline before settlement should succeed")
+        else {
+            panic!("expected session history outline");
+        };
+        assert_eq!(agents[0].turns.len(), 1);
+        assert_eq!(agents[0].turns[0].turn_id, source_prompt_id);
+        assert_eq!(
+            agents[0].turns[0].lifecycle,
+            SessionHistoryOutlineTurnLifecycle::Open,
+            "original prompt stays open while the workflow follow-up is still running"
+        );
+
+        store
+            .append_prompt_settlement(
+                false,
+                "session-1",
+                "agent-1",
+                &follow_up_id,
+                Some("run-1"),
+                9_000,
+                status,
+                None,
+            )
+            .expect("follow-up prompt settlement should append");
+
+        assert!(
+            store
+                .load_prompt_settlement_event("session-1", "agent-1", &follow_up_id)
+                .expect("follow-up settlement should load")
+                .is_some(),
+            "follow-up prompt settlement must still be stored under the follow-up id"
+        );
+        assert!(
+            store
+                .load_prompt_settlement_event("session-1", "agent-1", source_prompt_id)
+                .expect("source prompt settlement should load")
+                .is_some(),
+            "settling the workflow output follow-up must also settle the original workflow prompt"
+        );
+
+        let LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
+            execute_session_history_outline_request(store, request)
+                .await
+                .expect("outline after settlement should succeed")
+        else {
+            panic!("expected session history outline");
+        };
+        assert_eq!(agents[0].turns.len(), 1);
+        let turn = &agents[0].turns[0];
+        assert_eq!(turn.turn_id, source_prompt_id);
+        assert_eq!(
+            turn.lifecycle, expected_lifecycle,
+            "outline turn for {source_prompt_id} must close once {follow_up_id} settles as {status}"
+        );
+        assert!(
+            turn.completed_at_ms.is_some(),
+            "settled outline turn must carry completed_at_ms"
+        );
+    }
+}

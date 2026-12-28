@@ -4,7 +4,7 @@
 // reorder the columns; click a pane to zoom back into it.
 import { memo, useRef } from "react"
 
-import { stripPadding, type OverviewMetrics } from "@chariox/terminal-os-model"
+import { stripPadding, type OverviewMetrics } from "@chariox/terminal-os-model/dist/pane-strip.js"
 import { AgentDot } from "./agent-pane.js"
 import type { RoomStrip } from "./use-room-strip.js"
 

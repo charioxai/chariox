@@ -33,18 +33,34 @@ async fn compact_fixture_with_lease(
     RuntimeProviderRun,
     Option<crate::execution_lease::LeasedAgent>,
 ) {
+    compact_session_fixture(leased, false).await
+}
+
+async fn compact_session_fixture(
+    leased: bool,
+    assistant: bool,
+) -> (
+    crate::test_support::TestWorktree,
+    Arc<Mutex<DaemonApp>>,
+    KernelRuntimeState,
+    String,
+    String,
+    RuntimeProviderRun,
+    Option<crate::execution_lease::LeasedAgent>,
+) {
     let mut root = crate::test_support::TestWorktree::new("profile-compact");
     let mut config = crate::config::DaemonConfig::for_tests();
     config.accept_remote_leases = leased;
     if !leased {
         root.serve_runtime_mcp(&mut config);
     }
-    let (app, runtime, mut session, mut agent) = agent_config_runtime_in_worktree(
-        config,
-        crate::session::DEFAULT_LOCAL_USER_ID,
-        root.session_request(),
-    )
-    .await;
+    let mut request = root.session_request();
+    if assistant {
+        request.assistant = Some(crate::session::SessionAssistant::new("Assistant".into()));
+    }
+    let (app, runtime, mut session, mut agent) =
+        agent_config_runtime_in_worktree(config, crate::session::DEFAULT_LOCAL_USER_ID, request)
+            .await;
     super::seeded_catalog::seed_claude_aliases(&app, "claude").await;
     let lease = if leased {
         let mut app = app.lock().await;
@@ -701,6 +717,7 @@ async fn a_leased_turn_finishes_on_its_account_when_the_worker_holds_no_credenti
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         });
 
@@ -852,6 +869,7 @@ async fn profile_compaction_does_not_block_session_commands_or_interaction_respo
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         },
     );
     let command = crate::runtime::command::KernelCommand::from_local_request(
@@ -1809,3 +1827,6 @@ async fn explicit_account_pin_keeps_the_authority_bound_run_when_default_moves()
         account
     );
 }
+
+#[path = "profile_compaction/idle.rs"]
+mod idle;

@@ -365,7 +365,15 @@ impl KernelRuntimeState {
         let call_agent = self.owner_call_agent_ref();
         let mut projected: Vec<LockScreenCard> = cards
             .iter()
-            .filter(|card| is_banner_worthy(card))
+            .filter(|card| {
+                is_banner_worthy(card)
+                    && !matches!(
+                        &card.body,
+                        PersonInboxCardBody::NeedsYou { interaction }
+                            if interaction.card_type()
+                                == crate::runtime::state::call_tools::HAND_OVER_CARD_TYPE
+                    )
+            })
             .map(|card| {
                 let kind = lock_screen_kind(card);
                 let (title, body) = lock_screen_text(kind);

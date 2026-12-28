@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-09 / MP-10 / MP-11: the relay writer in front of a throttled link
 //! whose queue never refuses a frame (the bufferbloat case), in paused time.
 //! Small traffic must wait about a round trip behind any amount of bulk, and
@@ -278,13 +281,66 @@ async fn one_transfer_fills_a_fast_long_link() {
     assert!(rate >= 0.9 * RATE, "one transfer got {rate:.0} B/s");
 }
 
-// In-process, unthrottled, real time: the writer's own throughput with
-// immediate receipts. Printed for the head-to-head benchmark; the assertion
-// only catches a writer that stalls.
-#[tokio::test]
-async fn unthrottled_in_process_throughput() {
+/// Maximum scheduler turns the test may yield waiting for the next frame when
+/// no receipt is outstanding before declaring the writer stalled.
+const MAX_IDLE_POLLS: usize = 8;
+
+type TestSink = std::pin::Pin<Box<dyn Sink<Message, Error = std::convert::Infallible> + Send>>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum UnthrottledFailure {
+    Stalled {
+        frames: usize,
+        idle_polls: usize,
+        writer_finished: bool,
+    },
+    UnexpectedTimerAdvance {
+        expected: Duration,
+        actual: Duration,
+    },
+    WriterEndedEarly {
+        frames: usize,
+    },
+    UnexpectedFrame,
+    AckChannelFull {
+        frames: usize,
+    },
+    AckChannelClosed {
+        frames: usize,
+    },
+    CorruptPayload {
+        expected: usize,
+        actual: usize,
+    },
+}
+
+#[derive(Debug)]
+struct UnthrottledReport {
+    frames: usize,
+    max_idle_polls: usize,
+    wall_elapsed: Duration,
+}
+
+/// Drive an unthrottled in-process transfer where every frame is received and
+/// acknowledged immediately on a paused Tokio clock (`start_paused = true`).
+/// Fails if the writer ever stalls without a receipt outstanding (by parking,
+/// waiting on a timer, or spinning without emitting a frame), exits early,
+/// overflows the receipt channel, or corrupts the payload.
+async fn drive_unthrottled_transfer<W>(
+    message: Message,
+    spawn_writer: W,
+) -> Result<UnthrottledReport, UnthrottledFailure>
+where
+    W: FnOnce(
+        TestSink,
+        mpsc::Receiver<crate::outgoing::Outgoing>,
+        mpsc::Receiver<(u32, u32)>,
+        mpsc::Receiver<Message>,
+        Arc<crate::outgoing::OutgoingQueue>,
+    ) -> tokio::task::JoinHandle<&'static str>,
+{
     let (wire_tx, mut wire) = mpsc::unbounded_channel::<Message>();
-    let sink = Box::pin(futures_util::sink::unfold(
+    let sink: TestSink = Box::pin(futures_util::sink::unfold(
         wire_tx,
         |tx, message: Message| async move {
             let _ = tx.send(message);
@@ -295,25 +351,59 @@ async fn unthrottled_in_process_throughput() {
     let (sender, outgoing) = RelaySender::channel(1024);
     let (ack_tx, ack_rx) = mpsc::channel(crate::frame_transport::MAX_UNACKED_FRAMES);
     let queue = sender.queue();
-    tokio::spawn(run_writer(
-        sink,
-        outgoing,
-        true,
-        false,
-        false,
-        ack_rx,
-        controls,
-        WriterUsage::fixture_with_queue(true, queue),
-    ));
-    let total = 64 * MB;
-    let message = bulk("client_response", "bulk", total);
-    let started = std::time::Instant::now();
-    feed(&sender, vec![message]);
+    let writer = spawn_writer(sink, outgoing, ack_rx, controls, queue);
+
+    let expected_len = message.len();
+    let sim_start = Instant::now();
+    let wall_start = std::time::Instant::now();
+    sender
+        .try_send(message)
+        .expect("a single bulk message passes an empty queue");
+
     let mut receiver = crate::frame_transport::FrameReceiver::default();
-    loop {
-        let Some(Message::Text(text)) = wire.recv().await else {
-            panic!("text frames only")
+    let mut frames = 0usize;
+    let mut max_idle_polls = 0usize;
+
+    let completed = loop {
+        let mut idle_polls = 0usize;
+        let frame = loop {
+            match wire.try_recv() {
+                Ok(frame) => break frame,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    // Every frame already popped from `wire` has already had
+                    // its receipt sent on `ack_tx`, so zero receipts are
+                    // outstanding whenever `wire` is empty.
+                    if idle_polls >= MAX_IDLE_POLLS {
+                        writer.abort();
+                        return Err(UnthrottledFailure::Stalled {
+                            frames,
+                            idle_polls,
+                            writer_finished: writer.is_finished(),
+                        });
+                    }
+                    idle_polls += 1;
+                    tokio::task::yield_now().await;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    writer.abort();
+                    return Err(UnthrottledFailure::WriterEndedEarly { frames });
+                }
+            }
         };
+        max_idle_polls = max_idle_polls.max(idle_polls);
+        let sim_elapsed = sim_start.elapsed();
+        if !sim_elapsed.is_zero() {
+            writer.abort();
+            return Err(UnthrottledFailure::UnexpectedTimerAdvance {
+                expected: Duration::ZERO,
+                actual: sim_elapsed,
+            });
+        }
+        let Message::Text(text) = frame else {
+            writer.abort();
+            return Err(UnthrottledFailure::UnexpectedFrame);
+        };
+        frames += 1;
         let (complete, receipt) = receiver.receive(&text).unwrap();
         if let Some(receipt) = receipt {
             let TransportFrame::TransportAck {
@@ -321,15 +411,163 @@ async fn unthrottled_in_process_throughput() {
                 offset,
             } = serde_json::from_str(&receipt).unwrap()
             else {
-                panic!("receipt expected")
+                panic!("receipt expected");
             };
-            ack_tx.send((transfer_id, offset)).await.unwrap();
+            match ack_tx.try_send((transfer_id, offset)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    writer.abort();
+                    return Err(UnthrottledFailure::AckChannelFull { frames });
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    writer.abort();
+                    return Err(UnthrottledFailure::AckChannelClosed { frames });
+                }
+            }
         }
-        if complete.is_some() {
-            break;
+        if let Some(complete) = complete {
+            break complete;
         }
+    };
+    writer.abort();
+    if completed.len() != expected_len {
+        return Err(UnthrottledFailure::CorruptPayload {
+            expected: expected_len,
+            actual: completed.len(),
+        });
     }
-    let rate = total as f64 / started.elapsed().as_secs_f64() / MB as f64;
-    println!("unthrottled in-process: {rate:.1} MB/s");
-    assert!(rate > 10.0, "{rate:.1} MB/s");
+    Ok(UnthrottledReport {
+        frames,
+        max_idle_polls,
+        wall_elapsed: wall_start.elapsed(),
+    })
+}
+
+// In-process, unthrottled: with immediate receipts the writer must transfer the
+// whole 64 MB bulk message intact without ever stalling (no timer waits and no
+// idle waits when no receipt is outstanding). Real-time MB/s is still printed
+// for diagnostics, but correctness does not depend on host CPU speed.
+#[tokio::test(start_paused = true)]
+async fn unthrottled_in_process_throughput() {
+    let total = 64 * MB;
+    let message = bulk("client_response", "bulk", total);
+    let report = drive_unthrottled_transfer(message, |sink, outgoing, ack_rx, controls, queue| {
+        tokio::spawn(run_writer(
+            sink,
+            outgoing,
+            true,
+            false,
+            false,
+            ack_rx,
+            controls,
+            WriterUsage::fixture_with_queue(true, queue),
+        ))
+    })
+    .await
+    .expect("unthrottled writer must finish without stalling");
+    let wall_secs = report.wall_elapsed.as_secs_f64();
+    let rate = if wall_secs > 0.0 {
+        total as f64 / wall_secs / MB as f64
+    } else {
+        f64::INFINITY
+    };
+    println!(
+        "unthrottled in-process: {rate:.1} MB/s ({} frames, max {} idle polls)",
+        report.frames, report.max_idle_polls
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unthrottled_stall_check_catches_writers_that_wait_sleep_or_spin() {
+    // 1. Writer emits one frame, receives its receipt, and then stalls waiting
+    //    with no receipt outstanding.
+    let parked = drive_unthrottled_transfer(
+        bulk("client_response", "parked", MB),
+        |mut sink, mut outgoing, mut ack_rx, controls, _queue| {
+            tokio::spawn(async move {
+                let _keep_controls = controls;
+                let Some(crate::outgoing::Outgoing::Frame(Message::Text(text))) =
+                    outgoing.recv().await
+                else {
+                    return "no_message";
+                };
+                let (first, _) =
+                    crate::frame_transport::text_chunk(1, &text, 0, CHUNK_BYTES).unwrap();
+                let _ = sink.send(Message::Text(first.into())).await;
+                let _ = ack_rx.recv().await;
+                std::future::pending::<()>().await;
+                "unreachable"
+            })
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            parked,
+            Err(UnthrottledFailure::Stalled {
+                frames: 1,
+                writer_finished: false,
+                ..
+            })
+        ),
+        "expected stall after first frame, got {parked:?}"
+    );
+
+    // 2. Writer sleeps on a timer between chunks instead of making immediate
+    //    progress when receipts are already back.
+    let sleeping = drive_unthrottled_transfer(
+        bulk("client_response", "sleeping", MB),
+        |mut sink, mut outgoing, ack_rx, controls, _queue| {
+            tokio::spawn(async move {
+                let _keep_open = (ack_rx, controls);
+                let Some(crate::outgoing::Outgoing::Frame(Message::Text(text))) =
+                    outgoing.recv().await
+                else {
+                    return "no_message";
+                };
+                let (first, _) =
+                    crate::frame_transport::text_chunk(1, &text, 0, CHUNK_BYTES).unwrap();
+                let _ = sink.send(Message::Text(first.into())).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                "slept"
+            })
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            sleeping,
+            Err(UnthrottledFailure::Stalled {
+                frames: 1,
+                writer_finished: false,
+                ..
+            })
+        ),
+        "expected stall when writer sleeps on a timer, got {sleeping:?}"
+    );
+
+    // 3. Writer spins on yield_now without emitting frames.
+    let spinning = drive_unthrottled_transfer(
+        bulk("client_response", "spinning", MB),
+        |sink, outgoing, ack_rx, controls, _queue| {
+            tokio::spawn(async move {
+                let _keep_open = (sink, outgoing, ack_rx, controls);
+                loop {
+                    tokio::task::yield_now().await;
+                }
+            })
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            spinning,
+            Err(UnthrottledFailure::Stalled {
+                frames: 0,
+                writer_finished: false,
+                ..
+            })
+        ),
+        "expected stall when writer spins without emitting frames, got {spinning:?}"
+    );
 }

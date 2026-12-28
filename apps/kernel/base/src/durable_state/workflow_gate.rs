@@ -120,11 +120,31 @@ pub struct Stored {
     pub source_authority: Option<String>,
 }
 #[derive(Debug, Clone)]
+pub enum Module {
+    When,
+    Wasm(Vec<u8>),
+}
+
+fn load_module(db: &Connection, owner: &str, digest: &str) -> Result<Module> {
+    if gate::when::is_module(digest) {
+        return Ok(Module::When);
+    }
+    db.query_row(
+        "SELECT component FROM workflow_gate_modules WHERE owner_id=?1 AND digest=?2",
+        params![owner, digest],
+        |r| r.get(0).map(Module::Wasm),
+    )
+    .optional()
+    .map_err(sql)?
+    .ok_or_else(|| error("gate module not found"))
+}
+
+#[derive(Debug, Clone)]
 pub struct Claim {
     pub stored: Stored,
     pub token: String,
     pub evaluation: gate::Evaluation,
-    pub component: Vec<u8>,
+    pub module: Module,
 }
 pub struct Request {
     operation: Operation,
@@ -215,7 +235,7 @@ pub fn initialize(db: &Connection) -> Result<()> {
                     outcome: Err(gate::Failure::GateInterrupted),
                     fuel_consumed: 0,
                     execution_ms: 0,
-                    profile: gate::PROFILE.into(),
+                    profile: stored.admission.definition.profile().into(),
                 }),
                 compacted: None,
                 state_revision_before: stored.claimed_revision,
@@ -329,16 +349,9 @@ impl DurableKernelStateStore {
         let row:Option<String>=db.query_row("SELECT r.payload_json FROM workflow_gate_entries e JOIN durable_workflow_runs r ON r.owner_id=?1 AND r.session_id=e.session_id AND json_extract(r.payload_json,'$.queue_item_id')=json_extract(coalesce(e.summary_json,json_extract(nullif(e.body_json,''),'$.entry')),'$.queued_prompt_id') WHERE e.session_id=?2 AND e.entry_id=?3",params![kernel,session,id],|r|r.get(0)).optional().map_err(sql)?;
         row.map(|json| decode(&json)).transpose()
     }
-    pub fn gate_module(&self, owner: &str, digest: &str) -> Result<Vec<u8>> {
+    pub fn gate_module(&self, owner: &str, digest: &str) -> Result<Module> {
         let db = self.lock_connection("workflow.gate.module")?;
-        db.query_row(
-            "SELECT component FROM workflow_gate_modules WHERE owner_id=?1 AND digest=?2",
-            params![owner, digest],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql)?
-        .ok_or_else(|| error("gate module not found"))
+        load_module(&db, owner, digest)
     }
     pub fn gate(&self, operation: Operation) -> Result<Outcome> {
         let (response, rx) = mpsc::channel();

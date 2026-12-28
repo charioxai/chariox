@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1134: the person's assistants on this machine (`docs/ASSISTANTS.md`). An assistant's thread is
 //! a hidden Room of its own; this module keeps the records on those Rooms: who is the default, names,
 //! and what clients see. Creating the thread's Room goes through `CreateSession`
@@ -154,15 +157,17 @@ impl KernelRuntimeState {
 
     fn is_visible_assistant_room(room: &RuntimeSession) -> bool {
         room.agents()
-            .first()
+            .iter()
+            .find(|agent| room.is_assistant_agent(agent))
             .is_some_and(|agent| !agent.hidden() && !agent.archived())
     }
 
     /// This machine's assistants as `person` sees them. Each person has a default of their own, so
-    /// another person's default is listed without the mark. When `person` has visible assistants
-    /// here but none is marked default (e.g. their stored default is hidden or was deleted), their
-    /// first visible one stands in as default (`default_since_ms: Some(0)` so an explicit default
-    /// on another machine still wins) without clobbering a hidden default's stored flag.
+    /// another person's default is listed without the mark. When `person` has a stored default
+    /// here that is currently hidden, their first visible assistant stands in as default
+    /// (`default_since_ms: Some(0)` so an explicit default on another machine still wins) without
+    /// clobbering the hidden default's stored flag. If `person` has never set a default on this
+    /// machine, none is marked default until they set one or prompt via `ensure_default`.
     pub fn list_assistants(&self, person: &str) -> Vec<AssistantView> {
         let mut views = Vec::new();
         let mut first_own = None;
@@ -189,7 +194,7 @@ impl KernelRuntimeState {
             }
             views.push(view);
         }
-        if !has_visible_default {
+        if !has_visible_default && self.default_assistant(person).is_some() {
             if let Some(index) = first_own {
                 views[index].is_default = true;
                 views[index].default_since_ms = Some(0);
@@ -213,6 +218,25 @@ impl KernelRuntimeState {
             .iter()
             .filter_map(|room| self.assistant_view(room))
             .find(|assistant| assistant.is_default)
+    }
+
+    /// The default assistant of `person` here for callers that must resolve an assistant without
+    /// storing a default (e.g. double-press and Hey phone): their visible default first, else
+    /// their first visible assistant, else a hidden stored default if no visible assistant exists.
+    pub fn default_or_first_assistant_readonly(&self, person: &str) -> Option<AssistantView> {
+        let own = self.own_assistant_rooms(person);
+        let visible: Vec<_> = own
+            .iter()
+            .filter(|room| Self::is_visible_assistant_room(room))
+            .filter_map(|room| self.assistant_view(room))
+            .collect();
+        if let Some(assistant) = visible.iter().find(|assistant| assistant.is_default) {
+            return Some(assistant.clone());
+        }
+        if let Some(first) = visible.into_iter().next() {
+            return Some(first);
+        }
+        self.default_assistant(person)
     }
 
     /// The default of `person` for a home prompt: their visible default first; else their first
@@ -305,11 +329,17 @@ impl KernelRuntimeState {
     }
 
     /// After its Room is deleted, the assistant's folder goes too.
-    pub fn remove_assistant_folder(&self, assistant_id: &str) {
+    pub fn remove_assistant_folder(&self, assistant_id: &str) -> Result<(), DaemonError> {
         let folder = self.assistant_folder(assistant_id);
-        if let Err(error) = std::fs::remove_dir_all(&folder) {
-            if error.kind() != std::io::ErrorKind::NotFound {
+        match std::fs::remove_dir_all(&folder) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
                 tracing::warn!(%error, folder = %folder.display(), "could not remove a deleted assistant's folder");
+                Err(refused(format!(
+                    "assistant deleted from active state, but its folder {} remains on disk; delete it again once the issue clears: {error}",
+                    folder.display()
+                )))
             }
         }
     }
@@ -376,7 +406,7 @@ impl KernelRuntimeState {
         let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
             return;
         };
-        if agent.session_id() != session_id
+        if !session.is_assistant_agent(&agent)
             || agent.hidden()
             || agent.archived()
             || agent.remote_execution().is_some()
@@ -555,6 +585,7 @@ impl KernelRuntimeState {
             execution_mode: effective_config.mode,
             permission_level: effective_config.permission_level,
             working_directory: directory,
+            resume_state: agent.provider_resume_state().for_launch(),
         }
     }
 
@@ -572,7 +603,7 @@ impl KernelRuntimeState {
             return None;
         }
         let agent = self.owned.agent_store.get_agent(agent_id).ok()?;
-        if agent.session_id() != session_id
+        if !session.is_assistant_agent(&agent)
             || agent.hidden()
             || agent.archived()
             || agent.remote_execution().is_some()
@@ -609,7 +640,8 @@ impl KernelRuntimeState {
                 Some(&session),
             ),
         )
-        .with_working_directory(PathBuf::from(&profile.working_directory));
+        .with_working_directory(PathBuf::from(&profile.working_directory))
+        .with_resume_state(profile.resume_state.clone());
         Some((request, profile))
     }
 
@@ -631,7 +663,7 @@ impl KernelRuntimeState {
         let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
             return Ok(StartAssistantPrewarmOutcome::Skipped);
         };
-        if agent.session_id() != session_id
+        if !session.is_assistant_agent(&agent)
             || agent.hidden()
             || agent.archived()
             || agent.remote_execution().is_some()
@@ -843,6 +875,7 @@ struct AssistantPrewarmProfile {
     execution_mode: crate::provider::AgentExecutionMode,
     permission_level: crate::provider::AgentPermissionLevel,
     working_directory: String,
+    resume_state: crate::provider::ProviderResumeState,
 }
 
 #[allow(clippy::large_enum_variant)]

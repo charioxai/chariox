@@ -1203,6 +1203,16 @@ Compaction sequence:
 
 This flow is daemon-orchestrated and separate from ordinary user prompt traffic.
 
+The kernel also asks Claude to shorten an assistant or the phone's designated call agent
+in its existing session. The provider process sweep checks for more than 100,000 context
+tokens after an hour of inactivity, including parked sessions. It uses the same native
+`/compact` command as a change to a smaller context window. The kernel keeps the full history.
+
+A turn, queued work, a tool, a ringing or active call, or a voice conversation takes
+priority. The provider actor checks again before sending the command and interrupts
+it if work arrives. A sweep tries once per last provider output, since the command
+can finish without reporting a new context size.
+
 ## 8. Failure and Degradation
 
 Mandatory behavior:

@@ -81,11 +81,20 @@ export function bootstrap() {
     'mist', 'glass', 'lens', 'body-glass', 'card-glass',
     'frost', 'edge', 'panel-edge', 'shine', 'lift',
     'frame-curve', 'pane-curve', 'button-curve', 'cut',
+    'ui-font', 'serif-font', 'mono-font',
   ];
   const THEME_TOKENS = new Set(THEME_TOKEN_ORDER);
+  const THEME_FONT_TOKENS = new Set(['ui-font', 'serif-font', 'mono-font']);
   const SAFE_THEME_LOOK_RE = /^[a-z0-9-]{1,48}$/;
   const SAFE_THEME_VALUE_RE = /^[A-Za-z0-9#(),.%/ +-]{1,256}$/;
+  const SAFE_THEME_FONT_VALUE_RE = /^[A-Za-z0-9"', -]{1,256}$/;
   const UNSAFE_THEME_KEYWORD_RE = /\b(?:url|import|expression|behavior|var|attr|env)\b/i;
+  const MAX_THEME_FONT_FACES = 8;
+  const MAX_THEME_FONT_DATA_URL_CHARS = 256 * 1024;
+  const SAFE_FONT_FAMILY_RE = /^[A-Za-z0-9 -]{1,64}$/;
+  const SAFE_FONT_DATA_URL_RE = /^data:font\/(?:woff2|ttf|otf);base64,[A-Za-z0-9+/]+=*$/;
+  const SAFE_FONT_FORMATS = new Set(['woff2', 'truetype', 'opentype']);
+  const SAFE_FONT_UNICODE_RANGE_RE = /^[U+0-9A-Fa-f, -]{1,512}$/;
 
   const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
@@ -578,22 +587,29 @@ export function bootstrap() {
     void (async () => {
       await nextFrame();
       await nextFrame();
-      if (bootCallsInFlight > 0) {
-        await new Promise(resolve => {
-          const done = () => {
-            if (typeof clearTimeout === 'function') clearTimeout(timer);
-            bootCallWaiters.delete(done);
-            resolve();
-          };
-          const timer = setTimeout(done, 4000);
-          bootCallWaiters.add(done);
-          if (bootCallsInFlight === 0) done();
-        });
-      }
-      await nextFrame();
-      await nextFrame();
-      const visualDeadline = Date.now() + 1200;
-      while (!contentReadyPosted && !isVisualSettled() && Date.now() < visualDeadline) {
+      // Keep the host loading view over both late-starting boot RPCs (e.g. large ES modules
+      // that parse past the first two frames before calling chariox.call) and in-App skeleton
+      // placeholders (aria-busy / skeleton / animate-pulse) up to a bounded safety deadline.
+      const settleDeadline = Date.now() + 5500;
+      const waitBootCalls = () => new Promise(resolve => {
+        const remaining = settleDeadline - Date.now();
+        if (bootCallsInFlight === 0 || remaining <= 0) { resolve(); return; }
+        const done = () => {
+          if (typeof clearTimeout === 'function') clearTimeout(timer);
+          bootCallWaiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, remaining);
+        bootCallWaiters.add(done);
+        if (bootCallsInFlight === 0) done();
+      });
+      while (!contentReadyPosted && Date.now() < settleDeadline) {
+        if (bootCallsInFlight > 0) {
+          await waitBootCalls();
+          await nextFrame();
+          continue;
+        }
+        if (isVisualSettled()) break;
         await nextFrame();
       }
       if (!contentReadyPosted) {
@@ -1390,6 +1406,37 @@ export function bootstrap() {
     }
     return depth === 0;
   };
+  const isSafeFontThemeValue = value => {
+    if (typeof value !== 'string') return false;
+    const trimmed = value.trim();
+    if (!SAFE_THEME_FONT_VALUE_RE.test(trimmed) || UNSAFE_THEME_KEYWORD_RE.test(trimmed)) return false;
+    let inDouble = false;
+    let inSingle = false;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (ch === '"' && !inSingle) inDouble = !inDouble;
+      else if (ch === "'" && !inDouble) inSingle = !inSingle;
+    }
+    return !inDouble && !inSingle;
+  };
+  const readThemeFontFaces = raw => {
+    if (!Array.isArray(raw) || raw.length > MAX_THEME_FONT_FACES) return null;
+    const out = [];
+    for (const face of raw) {
+      if (!plain(face)) return null;
+      if (typeof face.family !== 'string' || !SAFE_FONT_FAMILY_RE.test(face.family.trim())) return null;
+      if (typeof face.dataUrl !== 'string' || face.dataUrl.length > MAX_THEME_FONT_DATA_URL_CHARS || !SAFE_FONT_DATA_URL_RE.test(face.dataUrl)) return null;
+      if (typeof face.format !== 'string' || !SAFE_FONT_FORMATS.has(face.format)) return null;
+      if (!Number.isInteger(face.weight) || face.weight < 100 || face.weight > 900) return null;
+      let unicodeRange;
+      if (face.unicodeRange !== undefined) {
+        if (typeof face.unicodeRange !== 'string' || !SAFE_FONT_UNICODE_RANGE_RE.test(face.unicodeRange.trim())) return null;
+        unicodeRange = face.unicodeRange.trim();
+      }
+      out.push({ family: face.family.trim(), dataUrl: face.dataUrl, format: face.format, weight: face.weight, unicodeRange });
+    }
+    return out;
+  };
   const applyThemePayload = data => {
     if (!plain(data) || (data.base !== 'light' && data.base !== 'dark')) return;
     let look;
@@ -1401,9 +1448,16 @@ export function bootstrap() {
     if (data.tokens !== undefined) {
       if (!plain(data.tokens)) return;
       for (const [name, value] of Object.entries(data.tokens)) {
-        if (!THEME_TOKENS.has(name) || !isSafeThemeValue(value)) return;
+        if (!THEME_TOKENS.has(name)) return;
+        const safe = THEME_FONT_TOKENS.has(name) ? isSafeFontThemeValue(value) : isSafeThemeValue(value);
+        if (!safe) return;
         cleanTokens[name] = value.trim();
       }
+    }
+    let cleanFontFaces = null;
+    if (data.fontFaces !== undefined) {
+      cleanFontFaces = readThemeFontFaces(data.fontFaces);
+      if (!cleanFontFaces) return;
     }
     const declarations = [`--chariox-theme:${data.base}`];
     for (const name of THEME_TOKEN_ORDER) {
@@ -1413,6 +1467,20 @@ export function bootstrap() {
       document.documentElement.dataset.charioxTheme = data.base;
       if (look !== undefined) document.documentElement.dataset.charioxLook = look;
       else delete document.documentElement.dataset.charioxLook;
+      if (cleanFontFaces && cleanFontFaces.length > 0) {
+        const fontRules = cleanFontFaces.map(face =>
+          `@font-face{font-family:"${face.family}";src:url("${face.dataUrl}") format("${face.format}");font-style:normal;font-weight:${face.weight};font-display:swap;${face.unicodeRange ? `unicode-range:${face.unicodeRange};` : ''}}`,
+        );
+        const fontHref = 'data:text/css;base64,' + toBase64(utf8Encode(fontRules.join('\n')));
+        let fontSheet = document.getElementById('chariox-font-sheet');
+        if (!fontSheet) {
+          fontSheet = document.createElement('link');
+          fontSheet.id = 'chariox-font-sheet';
+          fontSheet.rel = 'stylesheet';
+          if (document.head) document.head.prepend(fontSheet);
+        }
+        fontSheet.href = fontHref;
+      }
       const href = 'data:text/css;base64,' + toBase64(utf8Encode(`:root{${declarations.join(';')}}`));
       let sheet = document.getElementById('chariox-theme-sheet');
       if (!sheet) {
@@ -1434,6 +1502,21 @@ export function bootstrap() {
       }
     }
   };
+
+  // Row 2501: signal genuine user input inside the opaque App iframe so host chrome
+  // (such as an unlocked "Nothing heard." panel) clears without seeing any event detail.
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && typeof parent?.postMessage === 'function') {
+    let lastUserActivityAt = 0;
+    const reportUserActivity = event => {
+      if (!event?.isTrusted) return;
+      const now = Date.now();
+      if (now - lastUserActivityAt < 100) return;
+      lastUserActivityAt = now;
+      try { parent.postMessage({ type: 'chariox.app-view.user-activity' }, '*'); } catch {}
+    };
+    document.addEventListener('pointerdown', reportUserActivity, { capture: true, passive: true });
+    document.addEventListener('keydown', reportUserActivity, true);
+  }
 
   const chariox = Object.freeze({ call, changes, ui, view, onNavigate });
   Object.defineProperty(globalThis, 'chariox', { value: chariox, writable: false, configurable: false });

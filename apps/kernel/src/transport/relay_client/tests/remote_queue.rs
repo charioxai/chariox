@@ -224,10 +224,11 @@ impl RemoteQueueFixture {
     }
 
     async fn worker_active_home_prompt_id(&self) -> Option<String> {
+        // A restart can replace the lease created by the fixture.
+        let binding = self.binding().await;
         let mut worker = self.app_worker.lock().await;
         RemoteLeaseRuntime::new(&mut worker)
-            .leased_agent_snapshot_for_test(&self.leased_agent_id)
-            .expect("worker leased agent should exist")
+            .leased_agent_snapshot_for_test(&binding.leased_agent_id)?
             .active_home_prompt_id
     }
 
@@ -592,6 +593,179 @@ fn a_turn_is_read_to_its_end_after_its_worker_put_the_reader_away_for_an_update(
         fixture.complete_worker_turn().await;
         fixture.wait_for_delivered_prompt("QUEUED_A\n").await;
         assert!(fixture.queued_prompt_texts().await.is_empty());
+
+        fixture.shutdown().await;
+    });
+}
+
+/// Row 2087: the earlier projection drain can exit during promotion after
+/// the worker loses a lease. The successor's dispatch must start its own
+/// drain so completion settles on home without a further user prompt.
+#[test]
+fn inline_promoted_successor_after_stale_lease_starts_projection_drain_and_settles() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("remote-queue-inline-drain", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let fixture = RemoteQueueFixture::start("remote-queue-inline-drain").await;
+
+        assert!(matches!(
+            fixture
+                .submit(&fixture.attachment_id, "FIRST_BEFORE_UPDATE\n")
+                .await,
+            PromptSubmissionOutcome::Started { .. }
+        ));
+        fixture
+            .wait_for_delivered_prompt("FIRST_BEFORE_UPDATE\n")
+            .await;
+        assert!(matches!(
+            fixture
+                .submit(&fixture.attachment_id, "QUEUED_INLINE_AFTER_UPDATE\n")
+                .await,
+            PromptSubmissionOutcome::Queued { .. }
+        ));
+
+        // Hold the projection serial lock so the prior projection drain cannot race into a
+        // worker RPC while we forget the worker lease, then hold the worker app lock across
+        // inline promotion so the worker lease refresh pauses while the promoted successor
+        // is Accepted/Dispatching. Once the successor is promoted, releasing the serial lock
+        // lets the prior drain tick, observe Accepted/Dispatching, and exit cleanly.
+        let stale_binding = fixture.binding().await;
+        let stale_run = stale_binding
+            .active_worker_provider_run_id
+            .clone()
+            .expect("active worker run");
+        let runtime_state = fixture.router.runtime_state().clone();
+        let drain_key = (fixture.session_id.clone(), fixture.agent_id.clone());
+        let serial_guard = runtime_state
+            .owned
+            .remote_prompt_projection_serial
+            .lock(&fixture.session_id, &fixture.agent_id)
+            .await;
+        let mut worker_guard = fixture.app_worker.lock().await;
+        RemoteLeaseRuntime::new(&mut worker_guard).forget_live_leases_for_test();
+
+        let recovery_state = runtime_state.clone();
+        let recovery_session_id = fixture.session_id.clone();
+        let recovery_agent_id = fixture.agent_id.clone();
+        let recovery_binding = stale_binding.clone();
+        let recovery_run = stale_run.clone();
+        let recovery = tokio::spawn(async move {
+            recovery_state
+                .end_accepted_remote_prompt_run(
+                    &recovery_session_id,
+                    &recovery_agent_id,
+                    &recovery_binding,
+                    &recovery_run,
+                    "worker restarted during update",
+                    "leased_agent_not_found",
+                )
+                .await
+        });
+
+        let promoted_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if fixture
+                .home_active_prompt()
+                .await
+                .is_some_and(|prompt| prompt.prompt() == "QUEUED_INLINE_AFTER_UPDATE\n")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < promoted_deadline,
+                "timed out waiting for inline successor promotion: {:?}",
+                fixture.home_active_prompt().await
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        drop(serial_guard);
+
+        let drain_exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let drain_active = runtime_state
+                .owned
+                .remote_prompt_projection_drains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&drain_key);
+            if !drain_active {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < drain_exit_deadline,
+                "prior projection drain did not exit while inline successor was Accepted/Dispatching"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !runtime_state
+                .owned
+                .remote_prompt_projection_drains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&drain_key),
+            "no projection drain may be active before the worker acknowledges delivery"
+        );
+        drop(worker_guard);
+
+        recovery
+            .await
+            .expect("stale-lease recovery task should join")
+            .expect("stale turn ends and promotes queued successor inline");
+
+        // Settlement starts ordinary dispatch. It returns before the worker
+        // acknowledges the new prompt and the new binding reaches home.
+        let promoted = fixture
+            .wait_for_delivered_prompt("QUEUED_INLINE_AFTER_UPDATE\n")
+            .await;
+        let refreshed_binding = fixture.binding().await;
+        assert_ne!(
+            refreshed_binding.leased_agent_id, stale_binding.leased_agent_id,
+            "stale lease must be replaced after worker restart"
+        );
+        assert_eq!(promoted.prompt(), "QUEUED_INLINE_AFTER_UPDATE\n");
+        assert_eq!(promoted.status(), PromptStatus::Running);
+        assert_eq!(
+            promoted.durable_delivery_phase(),
+            Some(DurablePromptDeliveryPhase::Delivered)
+        );
+        assert!(fixture.queued_prompt_texts().await.is_empty());
+
+        // Complete the worker turn on the refreshed lease WITHOUT submitting any follow-up
+        // prompt on home: dispatch must have armed the projection drain
+        // so home settles the turn cleanly.
+        {
+            let mut worker = fixture.app_worker.lock().await;
+            let leased = RemoteLeaseRuntime::new(&mut worker)
+                .leased_agent_snapshot_for_test(&refreshed_binding.leased_agent_id)
+                .expect("refreshed worker leased agent should exist");
+            let run_id = worker
+                .providers()
+                .get_run_for_agent(&leased.backing_session_id, &leased.backing_agent_id)
+                .expect("refreshed worker run should exist")
+                .id()
+                .to_string();
+            worker
+                .complete_active_prompt(
+                    &leased.backing_session_id,
+                    &leased.backing_agent_id,
+                    Some(&run_id),
+                )
+                .expect("refreshed worker turn should settle");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if fixture.home_active_prompt().await.is_none() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "inline-promoted turn stayed Running on home without draining: {:?}",
+                fixture.home_active_prompt().await
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
 
         fixture.shutdown().await;
     });

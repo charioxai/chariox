@@ -64,6 +64,65 @@ fn local_request_api_commits_workspace_changes_inner() {
 }
 
 #[test]
+fn local_request_api_commits_workspace_changes_in_local_only_repo() {
+    crate::test_support::isolated_env_test!();
+    run_workspace_capability_test(
+        "local_request_api_commits_workspace_changes_in_local_only_repo",
+        local_request_api_commits_workspace_changes_in_local_only_repo_inner,
+    );
+}
+
+fn local_request_api_commits_workspace_changes_in_local_only_repo_inner() {
+    let fixture = crate::test_temp_dir::TestTempDir::new("workspace-commit-local-only");
+    let worktree_root = fixture.path().join("worktree");
+    std::fs::create_dir_all(&worktree_root).expect("worktree should exist");
+    std::fs::write(worktree_root.join("README.md"), "hello\n").expect("file should exist");
+    run_test_git(&worktree_root, &["init", "-b", "main"]);
+    run_test_git(
+        &worktree_root,
+        &["config", "user.email", "agent@example.com"],
+    );
+    run_test_git(&worktree_root, &["config", "user.name", "Agent"]);
+    run_test_git(&worktree_root, &["add", "."]);
+    run_test_git(&worktree_root, &["commit", "-m", "seed"]);
+    let seed_sha = git_test_output(&worktree_root, &["rev-parse", "main"]);
+    std::fs::write(worktree_root.join("README.md"), "hello\nlocal-only\n")
+        .expect("file should update");
+
+    let harness = LocalRouterTestHarness::new();
+    let response = harness
+        .dispatch(LocalDaemonRequest::CommitWorkspaceChanges(
+            CommitWorkspaceChangesRequest {
+                workspace_id: worktree_root.display().to_string(),
+                worktree_id: worktree_root.display().to_string(),
+                message: "Local commit on explicit branch".to_string(),
+                files: vec!["README.md".to_string()],
+                branch: Some("asst-test-branch".to_string()),
+            },
+        ))
+        .expect("workspace commit in local-only repo should succeed");
+
+    match response {
+        LocalDaemonResponse::WorkspaceGitActionCompleted { result } => {
+            assert_eq!(result.action, "commit");
+            assert_eq!(result.branch.as_deref(), Some("asst-test-branch"));
+            assert!(result.commit_sha.is_some());
+        }
+        _ => panic!("unexpected local response"),
+    }
+    let subject = git_test_output(&worktree_root, &["log", "-1", "--pretty=%s"]);
+    assert_eq!(subject.trim(), "Local commit on explicit branch");
+    assert_eq!(
+        git_test_output(&worktree_root, &["status", "--porcelain"]).trim(),
+        ""
+    );
+    assert_eq!(
+        git_test_output(&worktree_root, &["rev-parse", "main"]).trim(),
+        seed_sha.trim()
+    );
+}
+
+#[test]
 fn local_request_api_deletes_unused_workspace_worktree() {
     crate::test_support::isolated_env_test!();
     run_workspace_capability_test(

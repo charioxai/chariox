@@ -12,7 +12,7 @@
 // own: their first prompt's answer turns that very `initialAssistant` request into the assistant it made.
 // On a desk with nothing in front, before the person first touches the composer, the recipient is only proposed and
 // follows the live lists; the first touch (focus, typing, dictation, a file, Send) fixes it.
-import { assistantKey, type KernelId, type PersonAssistantRow, type PromptTarget } from "@chariox/terminal-domain"
+import { assistantKey, kernelIsListed, roomsOf, type KernelId, type KernelsState, type PersonAssistantRow, type PromptTarget, type RoomsState } from "@chariox/terminal-domain"
 
 export type Recipient =
   | { readonly kind: "shell"; readonly pin: PromptTarget | null }
@@ -93,15 +93,56 @@ export type RecipientView =
   | { readonly kind: "removed"; readonly key: string; readonly row: PersonAssistantRow | null }
   /** The chosen assistant has not been listed yet and no row is known (a reload): Send waits for the list. */
   | { readonly kind: "pending"; readonly key: string; readonly row: PersonAssistantRow | null }
+  /** The chosen assistant was not listed before and its machine is offline or failed to answer: Send waits without staying on Loading. */
+  | { readonly kind: "unavailable"; readonly key: string; readonly row: PersonAssistantRow | null }
   | { readonly kind: "initialAssistant"; readonly request: number; readonly kernelId: KernelId | null }
+
+export type PendingAssistantState = "loading" | "gone" | "offline"
+
+/** Extracts the machine id from an assistant key (`<kernelId>/<assistantId>`). */
+export function assistantKeyKernelId(key: string): KernelId | null {
+  const slash = key.indexOf("/")
+  return slash > 0 ? key.slice(0, slash) as KernelId : null
+}
+
+/** Shared state machine for a restored assistant key that has not been seen listed in this page load. */
+export function pendingAssistantStateFromParts(
+  directoryState: string,
+  kernelState: "listed" | "unlisted" | "missing",
+  roomsPhase: string,
+): PendingAssistantState {
+  if (directoryState === "loading") return "loading"
+  if (kernelState === "missing") return directoryState === "ready" ? "gone" : "offline"
+  if (kernelState === "unlisted") return "offline"
+  if (roomsPhase === "loading") return "loading"
+  return roomsPhase === "ready" ? "gone" : "offline"
+}
+
+/** Whether a restored assistant key not yet seen in this page load is still loading, confirmed gone, or on an offline machine. */
+export function pendingAssistantState(
+  key: string,
+  directoryState: string,
+  kernels: KernelsState,
+  rooms: RoomsState,
+): PendingAssistantState {
+  if (directoryState === "loading") return "loading"
+  const kernelId = assistantKeyKernelId(key)
+  if (!kernelId) return "gone"
+  const kernel = kernels.byId[kernelId]
+  const kernelState = !kernel ? "missing" : kernelIsListed(kernel) ? "listed" : "unlisted"
+  const roomsPhase = kernelState === "listed" ? roomsOf(rooms, kernelId).phase.state : ""
+  return pendingAssistantStateFromParts(directoryState, kernelState, roomsPhase)
+}
 
 /**
  * `listedBefore`: every row this composer has seen listed, by key (a key in it that goes missing was removed);
- * `roomGone(pin)`: whether a pinned Room agent is gone from its machine; `shellTarget`: the live shell target.
+ * `roomGone(pin)`: whether a pinned Room agent is gone from its machine; `shellTarget`: the live shell target;
+ * `pendingState(key)`: whether an unseen restored key is still loading, confirmed gone, or on an offline machine.
  */
 export function recipientView(
   recipient: Recipient, rows: readonly PersonAssistantRow[], listedBefore: ReadonlyMap<string, PersonAssistantRow>,
   roomGone: (pin: PromptTarget) => boolean, shellTarget: PromptTarget,
+  pendingState?: (key: string) => PendingAssistantState,
 ): RecipientView {
   if (recipient.kind === "shell") {
     const pin = recipient.pin
@@ -115,15 +156,20 @@ export function recipientView(
   const row = rows.find(candidate => assistantKey(candidate) === recipient.key)
   if (row) return { kind: "assistant", key: recipient.key, row }
   // Not listed now. Listed before, it was removed: no row saved anywhere revives it. Never listed, a row the machine just
-  // answered with (a new assistant) stands until the list catches up; with none (a reload), it waits for the list.
+  // answered with (a new assistant) stands until the list catches up; with none (a reload), it waits only while loading.
   const before = listedBefore.get(recipient.key)
   if (before) return { kind: "removed", key: recipient.key, row: before }
-  return recipient.row ? { kind: "assistant", key: recipient.key, row: recipient.row } : { kind: "pending", key: recipient.key, row: null }
+  if (recipient.row) return { kind: "assistant", key: recipient.key, row: recipient.row }
+  const state = pendingState?.(recipient.key) ?? "loading"
+  if (state === "gone") return { kind: "removed", key: recipient.key, row: null }
+  if (state === "offline") return { kind: "unavailable", key: recipient.key, row: null }
+  return { kind: "pending", key: recipient.key, row: null }
 }
 
-/** What tests and drills read off the Prompt bar: `room`, `room-removed`, `initial:<machine>`, `assistant:<key>`, `removed:<key>`, `pending:<key>`. */
+/** What tests and drills read off the Prompt bar: `room`, `room-removed`, `initial:<machine>`, `assistant:<key>`, `removed:<key>`, `pending:<key>`, `unavailable:<key>`. */
 export const recipientLabel = (view: RecipientView): string =>
   view.kind === "shell" ? (view.gone ? "room-removed" : "room") : view.kind === "initialAssistant" ? `initial:${view.kernelId}` : `${view.kind}:${view.key}`
 
 export const REMOVED_ASSISTANT_LINE = "This assistant was removed"
+export const UNAVAILABLE_ASSISTANT_LINE = "This assistant is not loaded. Its machine may be offline."
 const REMOVED_ROOM_LINE = "This Room was removed"

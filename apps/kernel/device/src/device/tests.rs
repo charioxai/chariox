@@ -34,7 +34,9 @@ async fn areas_report_the_services_this_phone_runs() {
     let _network = system.serve("org.freedesktop.NetworkManager").await;
     let _bluetooth = system.serve("org.bluez").await;
     let _modem = system.serve("org.freedesktop.ModemManager1").await;
-    let _power = system.serve("org.freedesktop.UPower").await;
+    let _power = super::test_services::UPowerWorld::charging_at(80.0)
+        .serve(&system)
+        .await;
     let _logind = system.serve("org.freedesktop.login1").await;
     let backlight = temp.path().join("backlight");
     std::fs::create_dir_all(backlight.join("ae94000.dsi.0")).unwrap();

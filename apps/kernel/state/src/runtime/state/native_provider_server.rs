@@ -33,6 +33,7 @@ impl KernelRuntimeState {
                 agent_id,
             });
         }
+        let form_reply_id = opencode_form_reply_id(&operation);
         let result = match agent.remote_execution() {
             Some(binding) => {
                 self.forward_native_provider_server(binding, operation)
@@ -46,6 +47,18 @@ impl KernelRuntimeState {
                 ask_opencode_server(&running(run)?, operation).await?
             }
         };
+        if let (Some(form_id), NativeServerResult::Response { status, .. }) =
+            (form_reply_id.as_deref(), &result)
+        {
+            if (200..300).contains(status) {
+                let prefix = format!("opencode-question-{form_id}-");
+                let _ = self.owned.withdraw_agent_interactions_with_prefix(
+                    &session_id,
+                    &agent_id,
+                    &prefix,
+                );
+            }
+        }
         Ok(LocalDaemonResponse::NativeProviderServer { result })
     }
 
@@ -97,6 +110,27 @@ impl KernelRuntimeState {
             .await?;
         ask_opencode_server(&running(run)?, operation).await
     }
+}
+
+/// Extracts `form_id` from `POST /api/session/<sid>/form/<form_id>/reply` (ignoring query string).
+fn opencode_form_reply_id(operation: &NativeServerOperation) -> Option<String> {
+    let NativeServerOperation::Request { method, path, .. } = operation else {
+        return None;
+    };
+    if method != "POST" {
+        return None;
+    }
+    let route = path.split('?').next().unwrap_or_default();
+    let mut parts = route.strip_prefix("/api/session/")?.split('/');
+    let _session_id = parts.next().filter(|segment| !segment.is_empty())?;
+    if parts.next() != Some("form") {
+        return None;
+    }
+    let form_id = parts.next().filter(|segment| !segment.is_empty())?;
+    if parts.next() != Some("reply") || parts.next().is_some() {
+        return None;
+    }
+    Some(form_id.to_string())
 }
 
 /// A restart ends the run of an idle agent, and its next message starts another one.

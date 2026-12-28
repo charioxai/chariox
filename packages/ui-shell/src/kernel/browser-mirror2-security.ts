@@ -8,8 +8,8 @@ const id = /^n[1-9][0-9]{0,15}$/
 const FORBIDDEN_HTML = new Set('script noscript template meta base link object embed applet frame frameset portal fencedframe param'.split(' '))
 export const mirror2SvgTags = new Set('svg g path circle ellipse rect line polyline polygon text tspan textPath use defs symbol clipPath mask marker pattern linearGradient radialGradient stop title desc a image switch view filter feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence style'.split(' '))
 export const mirror2MathTags = new Set('math mi mo mn ms mtext mrow mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd mspace mstyle mpadded mphantom menclose semantics annotation merror'.split(' '))
-const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined'.split(' '))
-const STATE_KEYS = new Set(['popover_open', 'modal', 'indeterminate', 'defined', 'custom_invalid'])
+const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-fullscreen'.split(' '))
+const STATE_KEYS = new Set(['popover_open', 'modal', 'indeterminate', 'defined', 'custom_invalid', 'fullscreen'])
 function validState(state: unknown): boolean {
   if (!state || typeof state !== 'object' || Array.isArray(state)) return false
   const record = state as Record<string, unknown>
@@ -18,6 +18,17 @@ function validState(state: unknown): boolean {
     if (!STATE_KEYS.has(name) || typeof record[name] !== 'boolean') return false
   }
   return true
+}
+function validStateForRecord(record: Pick<Mirror2Record, 'kind' | 'ns'>, state: unknown): boolean {
+  if (!validState(state)) return false
+  if (record.kind === 'element' && record.ns === undefined) return true
+  if (record.kind === 'element' || record.kind === 'tile' || record.kind === 'frame') {
+    for (const name in state as Record<string, unknown>) {
+      if (Object.hasOwn(state as Record<string, unknown>, name) && name !== 'fullscreen') return false
+    }
+    return true
+  }
+  return false
 }
 const INPUT_TYPES = new Set('text search email url number tel checkbox radio range button submit reset date time datetime-local month week color hidden file image'.split(' '))
 const MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/svg+xml', 'font/woff', 'font/woff2', 'font/ttf', 'font/otf'])
@@ -230,7 +241,7 @@ export function validateMirror2Record(record: Mirror2Record, visited = false): v
     }
   }
   if (record.kind === 'tile' && !record.size) fail('tile')
-  if (record.state !== undefined && (record.kind !== 'element' || record.ns !== undefined || !validState(record.state))) fail('state')
+  if (record.state !== undefined && !validStateForRecord(record, record.state)) fail('state')
   if (record.deferred !== undefined && (record.kind !== 'element' || record.ns !== undefined || !Array.isArray(record.deferred) || record.deferred.length !== 7 || !finite(record.deferred.filter((value, i) => i !== 4 || value !== null)) || record.deferred[4] !== null && record.deferred[4] < 0)) fail('deferred')
   if (record.document_mode !== undefined && (record.kind !== 'document' || record.document_mode !== 'quirks' && record.document_mode !== 'limited-quirks')) fail('document_mode')
   if (record.fragment !== undefined && (record.kind !== 'document' || !validFragment(record.fragment) || record.fragment === null)) fail('fragment')
@@ -268,7 +279,7 @@ function validateOp(op: Mirror2Op, known: (id: string) => Mirror2Record | undefi
     }
     case 'scroll': case 'size': { const value = op.op === 'scroll' ? op.scroll : op.size; if (!Array.isArray(value) || value.length !== 2 || !finite(value)) fail('op'); break }
     case 'res': if (op.res !== null && !/^r[0-9]{1,9}$/.test(op.res)) fail('op'); break
-    case 'state': if (!validState(op.state) || known(op.id) && known(op.id)!.kind !== 'element') fail('op'); break
+    case 'state': { const target = known(op.id); if (!validState(op.state) || target && !validStateForRecord(target, op.state)) fail('op'); break }
     case 'fragment': if (!validFragment(op.fragment) || known(op.id) && known(op.id)!.kind !== 'document') fail('op'); break
     case 'fonts': if (Object.keys(op).some(key => !['op', 'id', 'required', 'absent'].includes(key)) || op.absent !== undefined && (!Array.isArray(op.absent) || op.absent.length > 64 || new Set(op.absent).size !== op.absent.length || op.absent.some(value => typeof value !== 'string' || !/^[^\x00-\x1f"'\\{}<>;`]{1,128}$/.test(value))) || known(op.id)?.kind !== 'document' || op.required !== null && (!Array.isArray(op.required) || op.required.length > 128 || new Set(op.required).size !== op.required.length || op.required.some(value => typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)))) fail('fonts'); break
     case 'gutter': if (!Number.isFinite(op.width) || op.width < 0 || op.width > 256 || !Array.isArray(op.hidden) || op.hidden.length !== 2 || op.hidden.some(axis => typeof axis !== 'boolean') || known(op.id)?.kind !== 'document') fail('op'); break

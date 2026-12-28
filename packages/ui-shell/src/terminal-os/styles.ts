@@ -255,7 +255,11 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .sub-agent-footer[data-sub-agent-reason] { margin: 0; color: var(--danger); line-height: 1.35; overflow-wrap: anywhere; }
 .terminal-os .sub-agent-footer :is(.prompt-settings, .prompt-settings-full) { flex-wrap: wrap; row-gap: var(--size-2); height: auto; max-width: 100%; }
 .terminal-os .sub-agent-footer .prompt-setting:disabled { opacity: 1; cursor: var(--cursor-default); }
+.terminal-os .prompt-icon-button.prompt-stop-button,
+.terminal-os .prompt-icon-button.prompt-stop-button:hover,
+.terminal-os .prompt-icon-button.prompt-stop-button:focus-visible,
 .terminal-os .send-button[data-action="stop-turn"] { background: var(--ink); color: var(--paper); }
+.terminal-os .prompt-icon-button.prompt-stop-button .icon-stop rect,
 .terminal-os .send-button[data-action="stop-turn"] .icon-stop rect { fill: currentColor; }
 .terminal-os .agent-head .command-search.pane-find { flex: 0 1 calc(var(--px) * 220); min-width: calc(var(--px) * 120); height: calc(var(--density-row) - 2 * var(--density-pad-block) - var(--size-2)); margin: 0; padding: 0 var(--density-pad-inline); gap: var(--density-pad-block); border-radius: var(--density-radius); cursor: text; user-select: text; }
 .terminal-os .pane-find input { min-width: 0; width: 0; flex: 1 1 0; }
@@ -325,6 +329,7 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .device-secret-field-row .ui-input { flex: 1 1 auto; min-width: 0; }
 .terminal-os [data-menu-anchor] { display: inline-flex; align-items: center; color: var(--muted); }
 .terminal-os :is([data-dictation-settings], [data-call-agent-settings]) .nav-row-compact { min-height: var(--density-row); padding-inline: 0; border-radius: 0; border-bottom: var(--rule); }
+.terminal-os :is([data-dictation-settings], [data-call-agent-settings]) .device-switch-row { padding-inline: 0; }
 .terminal-os :is([data-dictation-settings], [data-call-agent-settings]) .nav-row-compact > .nav-row-count, .terminal-os [data-empty-apps] { color: var(--muted); }
 .terminal-os .inner-list-row > .nav-row-count { margin-left: auto; color: var(--muted); }
 .terminal-os .app-tile-badge.inline, .terminal-os .agent-option-choice > .app-tile-badge.inline { position: static; display: grid; margin-left: auto; outline: none; flex: none; }
@@ -341,7 +346,6 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .settings-kernels { display: grid; gap: var(--size-2); }
 .terminal-os :is(.settings-kernel-inventory, .settings-terminal-inventory) { display: grid; gap: var(--density-gap); }
 .terminal-os :is(.settings-kernel-management-row, .settings-terminal-management-row) { display: flex; align-items: center; gap: var(--density-gap); padding: var(--density-pad-block) 0; border-bottom: var(--rule); }
-.terminal-os .settings-kernel-management-row .kernel-status-dot { align-self: flex-start; margin-top: var(--density-pad-inline); }
 .terminal-os :is(.settings-kernel-management-row, .settings-terminal-management-row) > button { flex: 0 0 auto; }
 .terminal-os .settings-terminal-management-row > span { display: grid; min-width: 0; flex: 1; }
 .terminal-os .settings-kernel-offline > summary { cursor: var(--cursor-pointer); }
@@ -432,10 +436,10 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .kernel-status-dot.connecting, .terminal-os .kernel-status-dot.reconnecting { position: relative; background: transparent; color: var(--muted); }
 .terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { width: calc(var(--px) * 11); height: calc(var(--px) * 11); flex: 0 0 calc(var(--px) * 11); border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 24%, transparent); border-top-color: currentColor; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) linear infinite; }
 @keyframes kernel-dot-spin { to { transform: rotate(360deg); } }
-.terminal-os .kernel-status-dot svg { position: absolute; width: calc(var(--px) * 12); height: calc(var(--px) * 12); left: calc(var(--px) * -2.5); top: calc(var(--px) * -2.5); overflow: visible; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) linear infinite; }
+.terminal-os .kernel-status-dot .kernel-status-spin { position: absolute; width: calc(var(--px) * 12); height: calc(var(--px) * 12); left: calc(var(--px) * -2.5); top: calc(var(--px) * -2.5); overflow: visible; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) linear infinite; }
 .terminal-os .kernel-status-dot line { stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; opacity: .25; }
 .terminal-os .kernel-status-dot line:first-child { opacity: 1; }
-@media (prefers-reduced-motion: reduce) { .terminal-os .kernel-status-dot svg, .terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { animation: none; will-change: auto; } }
+@media (prefers-reduced-motion: reduce) { .terminal-os .kernel-status-dot .kernel-status-spin, .terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { animation: none; will-change: auto; } }
 .terminal-os .desk-card-preview { display: block; padding: 0; border: 0; cursor: var(--cursor-pointer); }
 .terminal-os .desk-preview-window[data-focused="true"] { border-color: color-mix(in srgb, var(--accent) 38%, var(--line)); }
 .terminal-os .shell.self-hosted { grid-template: "system" var(--system-row-h) "desktop" minmax(0, 1fr) / minmax(0, 1fr); }
@@ -445,6 +449,14 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .agent-option-choices hr { margin: var(--size-4) 0; border: 0; border-top: var(--rule); }
 .terminal-os .kernel-choice-name > span, .terminal-os .kernel-choice-name > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .kernel-choice-name > small { color: var(--muted); }
+.terminal-os span.machine-name-split { display: inline-flex; align-items: baseline; gap: 0; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: clip; white-space: nowrap; }
+.terminal-os span.machine-name-split > .machine-name-base { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os span.machine-name-split > .machine-name-suffix { flex: 0 0 auto; overflow: visible; text-overflow: clip; white-space: pre; }
+.terminal-os .agent-option-choice > span.agent-option-choice-label { display: flex; align-items: center; gap: 0; min-width: 0; overflow: hidden; text-overflow: clip; }
+.terminal-os .agent-option-choice > span.agent-option-choice-label > .machine-name-split { flex: 0 1 auto; }
+.terminal-os [data-settings-kernel].settings-kernel-management-row:not(.settings-app-row) { flex-wrap: wrap; row-gap: var(--density-pad-block); }
+.terminal-os [data-settings-kernel].settings-kernel-management-row:not(.settings-app-row) > .kernel-choice-name { flex: 1 1 14ch; }
+.terminal-os [data-settings-kernel].settings-kernel-management-row:not(.settings-app-row) > .status-row-actions { margin-left: auto; }
 .terminal-os [data-kernel-needs-update] .kernel-choice-name > small { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .terminal-os .agent-option-choices .settings-kernel { display: flex; align-items: center; width: 100%; min-width: 0; }
 .terminal-os .settings-kernel > .agent-option-choice { width: 100%; flex: 1; min-width: 0; }

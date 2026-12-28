@@ -154,6 +154,9 @@ impl Display for GenericDisplay {
 /// `{"screen_blanked": bool, "pid": u32, "in_use": bool, "uses": u64}`. It counts only while the process `pid` that
 /// wrote it lives.
 pub const KIOSK_SCREEN_STATE_FILE: &str = "chariox-kiosk-screen.json";
+/// Runtime signal file written by the kernel when "Hey phone" accepts the owner's voice so
+/// `kiosk_screen.py` wakes the locked display immediately.
+pub const KIOSK_WAKE_TALK_FILE: &str = "chariox-kiosk-wake-talk";
 
 #[derive(serde::Deserialize)]
 struct KioskScreenState {
@@ -170,6 +173,9 @@ struct KioskScreenState {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     #[serde(default)]
     talk_pressed_ms: Option<u64>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[serde(default)]
+    talk_stop_ms: Option<u64>,
 }
 
 impl KioskScreenState {
@@ -239,16 +245,54 @@ impl KioskScreenFile {
     }
 
     /// The moment (`CLOCK_BOOTTIME` in milliseconds) of the double press the phone listens after, or `None` once it is
-    /// over, and whether the screen is dark.
+    /// over, whether the screen is dark, and the latest monotonic Power-key talk-stop timestamp.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub fn read_talk_press(runtime_dir: &Path) -> (Option<u64>, bool) {
+    pub fn read_talk_state(runtime_dir: &Path) -> (Option<u64>, bool, Option<u64>) {
         let state = std::fs::read(runtime_dir.join(KIOSK_SCREEN_STATE_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<KioskScreenState>(&bytes).ok())
             .filter(KioskScreenState::writer_lives);
-        state.map_or((None, false), |state| {
-            (state.talk_pressed_ms, state.screen_blanked)
+        state.map_or((None, false, None), |state| {
+            (
+                state.talk_pressed_ms,
+                state.screen_blanked,
+                state.talk_stop_ms,
+            )
         })
+    }
+
+    /// The moment (`CLOCK_BOOTTIME` in milliseconds) of the double press the phone listens after, or `None` once it is
+    /// over, and whether the screen is dark.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn read_talk_press(runtime_dir: &Path) -> (Option<u64>, bool) {
+        let (pressed, blanked, _) = Self::read_talk_state(runtime_dir);
+        (pressed, blanked)
+    }
+
+    /// Atomically signals `kiosk_screen.py` to light the locked display for an accepted "Hey phone" turn.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn request_wake_talk(runtime_dir: Option<&Path>) -> bool {
+        let Some(dir) = runtime_dir.filter(|path| path.is_dir()) else {
+            return false;
+        };
+        let Some(now_ms) = since_boot_ms() else {
+            return false;
+        };
+        let target = dir.join(KIOSK_WAKE_TALK_FILE);
+        let tmp = dir.join(format!(
+            ".{KIOSK_WAKE_TALK_FILE}.tmp.{}",
+            std::process::id()
+        ));
+        let payload = format!("{{\"wake_talk_ms\":{now_ms}}}\n");
+        if std::fs::write(&tmp, payload.as_bytes()).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &target).is_ok()
     }
 
     /// Whether a person uses the screen. Only a live writer that says so counts as use.

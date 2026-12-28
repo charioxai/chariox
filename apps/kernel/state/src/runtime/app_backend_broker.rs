@@ -243,6 +243,7 @@ fn build(
             admission.clone(),
             data.clone(),
             package,
+            routing_host.clone(),
         ),
         folder_grants: super::app_file_grant_broker::AppFolderGrantBroker::new(
             store.clone(),
@@ -344,6 +345,15 @@ impl Broker for BackendBroker {
     fn handle(&self, request: BrokerRequest) -> BrokerFuture {
         let delegate = self.clone();
         Box::pin(async move {
+            if matches!(
+                request.method.as_str(),
+                "files.export" | "host.clipboard_write" | "host.open_link"
+            ) {
+                if let Some(host) = delegate.routing_host.get() {
+                    super::app_host_broker::refuse_for_a_guest(&host.state, &request.callers)
+                        .await?;
+                }
+            }
             match request.method.as_str() {
                 "events.publish" => {
                     publish_outgoing_event(

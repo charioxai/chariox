@@ -1,34 +1,69 @@
-//! The name the owner gives this computer. It names the computer, not a kernel, so it lives in one
-//! file per OS user outside every `CHARIOX_HOME`: the kernels of the computer, in any home, read
-//! the same name live, and a reset by one clears it for all.
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 
+//! The name the owner gives a kernel. It belongs to that kernel alone, stored inside its own
+//! `CHARIOX_HOME` keyed by `daemon_id`, so another kernel on the same computer keeps its own name
+//! and a reset clears only the kernel that was reset.
+
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use super::paths::machine_wide_config_dir;
+#[cfg(any(test, feature = "test-support"))]
+use super::paths::chariox_home_dir;
+use super::paths::default_config_dir;
 use super::private_file::write_private_file;
 use super::DaemonConfig;
 use crate::error::DaemonError;
 
 const MAX_MACHINE_NAME_CHARS: usize = 64;
 
-/// Tests name their own file, so none of them reads or writes the real user's.
+/// Tests may name a temporary folder or path prefix, so none of them reads or writes the real user's.
 #[cfg(any(test, feature = "test-support"))]
 pub const TEST_FILE_ENV: &str = "CHARIOX_TEST_MACHINE_NAME_FILE";
 
-fn file() -> Option<PathBuf> {
-    #[cfg(any(test, feature = "test-support"))]
-    if crate::is_test_harness() {
-        return std::env::var_os(TEST_FILE_ENV)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from);
+fn file_key(daemon_id: &str) -> String {
+    let mut out = String::with_capacity(daemon_id.len());
+    for byte in daemon_id.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            out.push(byte as char);
+        } else {
+            let _ = write!(&mut out, "_{byte:02x}");
+        }
     }
-    Some(machine_wide_config_dir().join("machine-name"))
+    if out.is_empty() {
+        "_empty".to_string()
+    } else {
+        out
+    }
 }
 
-pub fn chosen() -> Option<String> {
-    let name = fs::read_to_string(file()?).ok()?;
+fn file_for(daemon_id: &str) -> Option<PathBuf> {
+    let key = file_key(daemon_id);
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::is_test_harness() {
+        if let Some(home) = chariox_home_dir() {
+            return Some(home.join("kernel-names").join(key));
+        }
+        if let Some(base) = std::env::var_os(TEST_FILE_ENV)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+        {
+            let prefix = base
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("machine-name");
+            return Some(base.with_file_name(format!("{prefix}-{key}")));
+        }
+        return None;
+    }
+    Some(default_config_dir().join("kernel-names").join(key))
+}
+
+pub fn load(daemon_id: &str) -> Option<String> {
+    let name = fs::read_to_string(file_for(daemon_id)?).ok()?;
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -58,25 +93,33 @@ pub fn validate(raw: &str) -> Result<String, DaemonError> {
     Ok(name.to_string())
 }
 
+pub fn save(daemon_id: &str, name: Option<&str>) -> Result<Option<String>, DaemonError> {
+    let name = name.map(validate).transpose()?;
+    let Some(path) = file_for(daemon_id) else {
+        return Ok(name);
+    };
+    let saved = match name.as_deref() {
+        Some(value) => write_private_file(&path, value.as_bytes()),
+        None => match fs::remove_file(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    saved.map_err(|error| DaemonError::LocalTransport {
+        operation: "persist machine name",
+        message: format!(
+            "{}: {error}; check that this folder is writable",
+            path.display()
+        ),
+    })?;
+    Ok(name)
+}
+
 impl DaemonConfig {
-    /// `None` goes back to the computer's own name.
-    pub fn set_chosen_machine_name(name: Option<&str>) -> Result<(), DaemonError> {
-        let name = name.map(validate).transpose()?;
-        let path =
-            file().expect("a test that renames the computer sets CHARIOX_TEST_MACHINE_NAME_FILE");
-        let saved = match name {
-            Some(name) => write_private_file(&path, name.as_bytes()),
-            None => match fs::remove_file(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            },
-        };
-        saved.map_err(|error| DaemonError::LocalTransport {
-            operation: "persist machine name",
-            message: format!(
-                "{}: {error}; check that this folder is writable",
-                path.display()
-            ),
-        })
+    /// `None` goes back to the computer's own name for this kernel only.
+    pub fn set_chosen_machine_name(&mut self, name: Option<&str>) -> Result<(), DaemonError> {
+        let validated = save(&self.daemon_id, name)?;
+        self.chosen_machine_name = validated;
+        Ok(())
     }
 }

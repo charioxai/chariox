@@ -30,13 +30,18 @@ function dateInputs() {
   el('zone').parentElement.hidden = all;
   durationMs = all ? 86400000 : 3600000;
 }
+let activeCalendars = [];
+function calendarSupportsOptions(calendarId) {
+  if (!calendarId || calendarId === 'local') return true;
+  return Boolean(activeCalendars.find((c) => c.id === calendarId)?.supportsOptions);
+}
 function options() {
-  const remote = el('calendar').value !== 'local';
+  const unsupported = !calendarSupportsOptions(el('calendar').value);
   for (const name of ['travel', 'repeat', 'second', 'url']) {
     const input = el(name);
-    (input.closest('label') || input).hidden = remote;
+    (input.closest('label') || input).hidden = unsupported;
   }
-  el('untilRow').hidden = remote || !el('repeat').value;
+  el('untilRow').hidden = unsupported || !el('repeat').value;
   el('until').required = !el('untilRow').hidden;
 }
 el('allDay').onchange = dateInputs;
@@ -103,6 +108,7 @@ export function eventSheet(invoke, refresh) {
   }
   function editor(start, calendars, event) {
     editing = event;
+    activeCalendars = calendars;
     const locked = Boolean(event);
     const zone = event?.timeZone || systemZone;
     el('zone').value = zone;
@@ -132,7 +138,10 @@ export function eventSheet(invoke, refresh) {
     if (![...el('reminder').options].some((o) => o.value === reminder))
       el('reminder').add(new Option(reminder + ' minutes before', reminder));
     el('reminder').value = reminder;
-    el('second').value = event?.secondReminderMinutes ?? -1;
+    const second = String(event?.secondReminderMinutes ?? -1);
+    if (![...el('second').options].some((o) => o.value === second))
+      el('second').add(new Option(second + ' minutes before', second));
+    el('second').value = second;
     el('save').textContent = locked ? 'Done' : 'Add';
     el('remove').hidden = !locked;
     el('remove').textContent = 'Delete Event';
@@ -217,7 +226,7 @@ export function eventSheet(invoke, refresh) {
           .map((g) => g.trim())
           .filter(Boolean),
         reminderMinutes: Number(el('reminder').value),
-        ...(calendarId === 'local'
+        ...(calendarSupportsOptions(calendarId)
           ? {
               url: el('url').value,
               repeat: el('repeat').value,

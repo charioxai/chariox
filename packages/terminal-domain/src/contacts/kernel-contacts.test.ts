@@ -116,6 +116,14 @@ test("filterContacts also finds a contact by another name it goes by", () => {
   assert.deepEqual(filterContacts(known, "mo").map(contact => contact.id), ["c-morgan"])
 })
 
+test("filterContacts folds accents and client.search sends PersonContacts list with query", async () => {
+  assert.deepEqual(filterContacts(sampleContacts, "alvaro").map(c => c.id), ["c-alvaro"])
+  const searched = clientOf(shapes.list)
+  const page = await searched.client.search!("Hoakin")
+  assert.deepEqual(searched.sent, [{ PersonContacts: { command: { action: "list", query: "Hoakin", limit: contactsListPageLimit } } }])
+  assert.equal(page.total, 3)
+})
+
 test("every request of the client is the one the kernel pins, and every pinned answer is read", async () => {
   const listed = clientOf(shapes.list)
   const page = await listed.client.list(100)

@@ -141,12 +141,7 @@ export async function verifyViewControls(bundle, trust) {
   return { manifest, inventory, entry, expected };
 }
 
-export async function verifyView(bundle, trust) {
-  const { entry, expected } = await verifyViewControls(bundle, trust);
-  if (!Array.isArray(bundle.files) || bundle.files.length !== 1 || bundle.files[0]?.path !== entry) {
-    throw new Error('Expected exactly the signed self-contained App entry');
-  }
-  const bytes = unbase64(bundle.files[0].body_base64);
+async function verifyEntryBytes(expected, bytes) {
   if (!expected || bytes.length !== expected.size || await digest(bytes) !== expected.digest) throw new Error('App entry hash or size mismatch');
   const document = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   if (!document.startsWith(SOURCE_PREFIX) || !document.endsWith(SOURCE_SUFFIX)) throw new Error('App entry was not built by the self-contained packer');
@@ -157,6 +152,22 @@ export async function verifyView(bundle, trust) {
   const frozen = Object.freeze({ ...source });
   verifiedSourcePayloads.set(frozen, innerBase64);
   return frozen;
+}
+
+export async function verifyViewBytes(controls, entry, bytes, trust) {
+  const { entry: manifestEntry, expected } = await verifyViewControls(controls, trust);
+  if (entry !== manifestEntry || !(bytes instanceof Uint8Array)) {
+    throw new Error('Expected exactly the signed self-contained App entry');
+  }
+  return verifyEntryBytes(expected, bytes);
+}
+
+export async function verifyView(bundle, trust) {
+  const { entry, expected } = await verifyViewControls(bundle, trust);
+  if (!Array.isArray(bundle.files) || bundle.files.length !== 1 || bundle.files[0]?.path !== entry) {
+    throw new Error('Expected exactly the signed self-contained App entry');
+  }
+  return verifyEntryBytes(expected, unbase64(bundle.files[0].body_base64));
 }
 
 const ORIGIN = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::[1-9][0-9]{0,4})?$/;

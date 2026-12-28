@@ -4,6 +4,7 @@
 //! finished utterance is transcribed from a script, and the agent's voice is recorded.
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,6 +65,7 @@ pub struct ScriptedVoiceKit {
     held: Arc<Mutex<Option<Held>>>,
     pub voice_check: Mutex<Option<Arc<dyn CallerVoiceCheck>>>,
     next_open: Mutex<Option<OpenScript>>,
+    cascade_ready: AtomicBool,
 }
 
 impl Default for ScriptedVoiceKit {
@@ -79,14 +81,22 @@ impl Default for ScriptedVoiceKit {
             held: Arc::default(),
             voice_check: Mutex::new(None),
             next_open: Mutex::new(None),
+            cascade_ready: AtomicBool::new(true),
         }
     }
 }
 
 pub fn speech_frame() -> Vec<u8> {
+    // Voiced harmonic speech-like tone (160 Hz F0 + 320 Hz + 480 Hz harmonics) at ~-12.2 dBFS RMS
+    // so both energy VAD and voiced-speech periodicity detectors recognise it as human speech.
     let mut pcm = Vec::with_capacity(VAD_FRAME_BYTES);
+    let sr = 16_000.0f32;
+    let f0 = 160.0f32;
     for idx in 0..(VAD_FRAME_BYTES / 2) {
-        let sample: i16 = if idx % 2 == 0 { 8_000 } else { -8_000 };
+        let t = idx as f32 / sr;
+        let w = 2.0 * std::f32::consts::PI * f0 * t;
+        let v = 0.55 * w.sin() + 0.30 * (2.0 * w).sin() + 0.15 * (3.0 * w).sin();
+        let sample = (v * 17_560.0).round().clamp(-32767.0, 32767.0) as i16;
         pcm.extend_from_slice(&sample.to_le_bytes());
     }
     pcm
@@ -173,6 +183,11 @@ impl ScriptedVoiceKit {
         self.send(speech_lines(frames));
     }
 
+    /// Raw 16 kHz mono s16le caller frames, as fast as the loop reads them.
+    pub fn pcm_frames(&self, frames: Vec<Vec<u8>>) {
+        self.send(frames.into_iter().map(Line::Frame));
+    }
+
     /// `frames` of caller silence, as fast as the loop reads them.
     pub fn silence(&self, frames: usize) {
         self.send(silent_lines(frames));
@@ -207,9 +222,17 @@ impl ScriptedVoiceKit {
         });
         (entered_rx, release_tx)
     }
+    /// Controls whether the test kit reports the phone's local cascade voice as downloaded and ready.
+    pub fn set_cascade_ready(&self, ready: bool) {
+        self.cascade_ready.store(ready, Ordering::Release);
+    }
 }
 
 impl CallVoiceKit for ScriptedVoiceKit {
+    fn cascade_ready(&self) -> bool {
+        self.cascade_ready.load(Ordering::Acquire)
+    }
+
     fn open(&self, _handle: &BridgeHandle, _owner: &str) -> Result<CallVoiceParts, DaemonError> {
         if let Some(script) = self.next_open.lock().unwrap().take() {
             let _ = script.entered.send(());
@@ -304,10 +327,14 @@ impl CallTranscriber for ScriptedTranscriber {
 #[derive(Default)]
 pub struct RecordingTts {
     pub calls: Mutex<Vec<String>>,
+    /// Clips attempted while [`Self::broken`] was set.
+    pub failed_calls: Mutex<Vec<String>>,
     /// What the call has loaded, in order.
     pub loads: Mutex<Vec<&'static str>>,
-    /// Synthesis fails from now on (a broken voice).
+    /// Synthesis fails transiently (retryable outage) while set.
     pub broken: std::sync::atomic::AtomicBool,
+    /// Synthesis fails permanently (non-retryable, no voice can come back) while set.
+    pub permanent_broken: std::sync::atomic::AtomicBool,
     held: Mutex<Option<(String, Receiver<()>)>>,
 }
 
@@ -334,10 +361,22 @@ impl TtsEngine for RecordingTts {
         _voice: &VoiceSpec,
         text: &str,
     ) -> Result<SynthesizedAudio, DaemonError> {
+        if self
+            .permanent_broken
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.failed_calls.lock().unwrap().push(text.to_string());
+            return Err(super::refuse(
+                "voice_model_missing",
+                "The local voice model is not downloaded. Download it, then try again.",
+                false,
+            ));
+        }
         if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            self.failed_calls.lock().unwrap().push(text.to_string());
             return Err(super::refuse(
                 "calls_tts_failed",
-                "the voice is broken",
+                "the voice is temporarily unavailable",
                 true,
             ));
         }

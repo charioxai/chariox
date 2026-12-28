@@ -1275,3 +1275,232 @@ async fn install_and_dev_push_refuse_unwired_voice_capabilities_without_approval
     assert!(awaiting.interaction_id.is_some());
     f.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2571_owner_agent_turn_consent_skips_prompt_and_posts_conversation_notice() {
+    use chariox_app_runtime::installation::channel::AcquisitionSource;
+    use chariox_app_runtime::installation::CapabilityDecision;
+
+    let f = Fixture::new();
+    let (handle, digest) = f.uploaded().await;
+    let begin = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::Library,
+        session_id: f.session.clone(),
+        request_id: "install-owner-turn".into(),
+        upload_handle: handle,
+        expected_package_digest: digest,
+    });
+    let mut command = KernelCommand::from_local_request("install-test", None, None, &begin);
+    command.caller.user_id = Some("alice".into());
+    let consent = crate::durable_state::app_installation_operations::OwnerTurnConsent {
+        agent_id: "agent-assistant".into(),
+        agent_name: "Assistant".into(),
+        session_id: f.session.clone(),
+        turn_id: "prompt-owner-42".into(),
+    };
+    let ack = status(
+        f.control()
+            .execute_with_consent(&f.state, &command, &begin, Some(consent))
+            .await
+            .expect("install accepted"),
+    );
+    assert_eq!(ack.phase, AppInstallOperationPhase::Preparing);
+
+    // Must advance straight past Preparing into Starting/Committed WITHOUT ever waiting
+    // for a human approval card.
+    f.until(|| {
+        f.control()
+            .0
+            .shared
+            .store
+            .first_app_install_status("alice", "install-owner-turn")
+            .is_ok_and(|op| matches!(op.phase, InstallPhase::Starting | InstallPhase::Committed))
+    })
+    .await;
+    let op = f
+        .control()
+        .0
+        .shared
+        .store
+        .first_app_install_status("alice", "install-owner-turn")
+        .unwrap();
+    assert!(
+        op.interaction_id.is_none(),
+        "owner-asked install must never create an approval card"
+    );
+    let journal = f
+        .control()
+        .0
+        .shared
+        .store
+        .app_installation_journal("alice", &op.token.installation_id)
+        .unwrap();
+    let record = journal
+        .into_iter()
+        .find(|u| u.token.generation == op.token.generation)
+        .expect("staged journal record");
+    assert!(
+        matches!(
+            record.decision,
+            CapabilityDecision::Approved { ref approval }
+                if approval.authority_ref == "owner_agent_turn:agent-assistant:prompt-owner-42"
+        ),
+        "expected owner_agent_turn approval receipt, got {:?}",
+        record.decision
+    );
+
+    // Verify record_owner_agent_install_notice persists the plain-language conversation notice.
+    let notice = super::pump::format_owner_agent_install_notice(
+        op.review.as_ref(),
+        op.input
+            .as_ref()
+            .and_then(|input| input.owner_turn_consent.as_ref())
+            .expect("stored owner turn consent"),
+    );
+    assert!(
+        notice.contains("requested by Assistant in this turn"),
+        "notice={notice}"
+    );
+    f.state.record_owner_agent_install_notice(
+        op.input
+            .as_ref()
+            .and_then(|input| input.owner_turn_consent.as_ref())
+            .unwrap(),
+        notice.clone(),
+    );
+    let conn = rusqlite::Connection::open(f.path.join("operational.sqlite")).unwrap();
+    let notices: Vec<String> = conn
+        .prepare("SELECT content FROM history_events WHERE session_id = ?1 AND kind = 'notice'")
+        .unwrap()
+        .query_map([&f.session], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        notices.iter().any(|entry| entry.contains(&notice)),
+        "expected conversation notice in operational.sqlite, got {notices:?}"
+    );
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2425_library_install_skips_approval_interaction_for_store_and_agent() {
+    use chariox_app_runtime::installation::channel::AcquisitionSource;
+
+    let f = Fixture::new();
+    let (handle_store, digest_store) = f.uploaded().await;
+
+    // 1. Person pressing Get in the Store (roomless Library install) raises no prompt.
+    let begin_store = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::Library,
+        session_id: String::new(),
+        request_id: "store-get".into(),
+        upload_handle: handle_store,
+        expected_package_digest: digest_store,
+    });
+    assert_eq!(
+        status(f.request("alice", begin_store).await).phase,
+        AppInstallOperationPhase::Preparing
+    );
+    f.until(|| {
+        f.control()
+            .0
+            .shared
+            .store
+            .first_app_install_status("alice", "store-get")
+            .is_ok_and(|op| {
+                op.approved
+                    || matches!(
+                        op.phase,
+                        InstallPhase::Starting | InstallPhase::Committed | InstallPhase::Failed
+                    )
+            })
+    })
+    .await;
+    assert!(
+        f.state.passkey_prompts_for("alice").is_empty(),
+        "Store Get must not raise an Install App card, banner, or notification"
+    );
+    let store_op = f
+        .control()
+        .0
+        .shared
+        .store
+        .first_app_install_status("alice", "store-get")
+        .unwrap();
+    assert!(store_op.approved, "Store Get must be approved immediately");
+    assert!(store_op.interaction_id.is_none());
+
+    // 2. Agent installing from the Store (Room-scoped Library install) also raises no prompt.
+    let agent_archive = crate::runtime::app_package_preparation::test_package::archive_as(
+        27,
+        "com.example.agent-store",
+        "1.0.0",
+        "developer-1",
+    );
+    let (handle_agent, digest_agent) = f.upload_bytes("upload-agent", &agent_archive).await;
+    let begin_agent = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::Library,
+        session_id: f.session.clone(),
+        request_id: "agent-store-install".into(),
+        upload_handle: handle_agent,
+        expected_package_digest: digest_agent,
+    });
+    assert_eq!(
+        status(f.request("alice", begin_agent).await).phase,
+        AppInstallOperationPhase::Preparing
+    );
+    f.until(|| {
+        f.control()
+            .0
+            .shared
+            .store
+            .first_app_install_status("alice", "agent-store-install")
+            .is_ok_and(|op| {
+                op.approved
+                    || matches!(
+                        op.phase,
+                        InstallPhase::Starting | InstallPhase::Committed | InstallPhase::Failed
+                    )
+            })
+    })
+    .await;
+    assert!(
+        f.state.passkey_prompts_for("alice").is_empty(),
+        "agent Store install must not raise an Install App prompt"
+    );
+    let agent_op = f
+        .control()
+        .0
+        .shared
+        .store
+        .first_app_install_status("alice", "agent-store-install")
+        .unwrap();
+    assert!(
+        agent_op.approved,
+        "agent Store install must be approved immediately"
+    );
+    assert!(agent_op.interaction_id.is_none());
+
+    // 3. LocalFile install still prompts the owner.
+    let local_archive = crate::runtime::app_package_preparation::test_package::archive_as(
+        27,
+        "com.example.local-file",
+        "1.0.0",
+        "developer-1",
+    );
+    let (handle_local, digest_local) = f.upload_bytes("upload-local", &local_archive).await;
+    let begin_local = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::LocalFile,
+        session_id: f.session.clone(),
+        request_id: "local-install".into(),
+        upload_handle: handle_local,
+        expected_package_digest: digest_local,
+    });
+    status(f.request("alice", begin_local).await);
+    f.until(|| !f.state.passkey_prompts_for("alice").is_empty())
+        .await;
+    assert_eq!(f.state.passkey_prompts_for("alice").len(), 1);
+
+    f.shutdown().await;
+}

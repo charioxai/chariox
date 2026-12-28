@@ -72,7 +72,10 @@ rules = createStandingRulesEngine({
     mail_move: (input) => actions.mailMove(input),
     mail_archive: (input) => actions.mailArchive(input),
     mail_flag: (input) => actions.mailFlag(input),
-    mail_draft: (input) => actions.mailDraft(input),
+    mail_draft: async (input) => {
+      await actions.refreshOwnerSenderNames(input?.accountId ?? null);
+      return actions.mailDraft(input);
+    },
     mail_undo: (input) => actions.mailUndo(input),
   },
 });
@@ -91,7 +94,10 @@ export default {
     mail_preferences_preview: (input) => actions.mailPreferencesPreview(input),
     mail_connect_caldav_preview: (input) => actions.mailConnectCalDavPreview(input),
     mail_connect_caldav: (input) => actions.mailConnectCalDav(input),
-    mail_accounts: () => actions.mailAccounts(),
+    mail_accounts: async () => {
+      await actions.refreshOwnerSenderNames();
+      return actions.mailAccounts();
+    },
     mail_account_register: (input) => actions.mailAccountRegister(input),
     mail_sign_in: (input) => actions.mailSignIn(input),
     mail_sign_in_status: () => actions.mailSignInStatus(),
@@ -111,7 +117,10 @@ export default {
     mail_attachment_stage: (input) => actions.mailAttachmentStage(input),
     mail_attachment_fetch: (input) => files.fetch(input),
     mail_attachment_read: (input) => files.read(input),
-    mail_draft: (input) => actions.mailDraft(input),
+    mail_draft: async (input) => {
+      await actions.refreshOwnerSenderNames(input?.accountId ?? null);
+      return actions.mailDraft(input);
+    },
     mail_open_compose: (input) => actions.mailOpenCompose(input),
     mail_draft_get: (input) => actions.mailDraftGet(input),
     mail_send: (input) => actions.mailSend(input),

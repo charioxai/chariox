@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 pub mod events;
 #[cfg(unix)]
 mod handover;
@@ -12,7 +14,7 @@ pub use handover::{hand_over_antigravity_runtime, AntigravityHandover};
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle::initialize_antigravity_runtime;
 pub use lifecycle::{
-    abort_antigravity_turn, drain_antigravity_events,
+    abort_antigravity_turn, antigravity_run_exited_while_idle, drain_antigravity_events,
     initialize_antigravity_runtime_with_credentials, run_antigravity_utility_prompt,
     submit_antigravity_prompt,
 };
@@ -693,6 +695,7 @@ for line in sys.stdin:
                     choice_id: Some("other".to_string()),
                     reply: Some("eu-west-1".to_string()),
                     withdrawn: false,
+                    files: Vec::new(),
                 })
             }
         }
@@ -787,6 +790,7 @@ for line in sys.stdin:
                     choice_id: Some(self.reply_choice.to_string()),
                     reply: None,
                     withdrawn: false,
+                    files: Vec::new(),
                 })
             }
         }
@@ -1246,6 +1250,86 @@ for line in sys.stdin:
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn stale_antigravity_run_with_exited_child_never_restarts_frozen_child() {
+        let script = write_mock_acp_script("stale_no_restart");
+        let count_file = std::env::temp_dir().join(format!(
+            "chariox-ag-stale-count-{}-{}.txt",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        let wrapper = std::env::temp_dir().join(format!(
+            "chariox-ag-stale-wrapper-{}-{}.sh",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        let wrapper_body = format!(
+            "#!/bin/sh\necho spawn >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            count_file.display(),
+            script.display()
+        );
+        fs::write(&wrapper, wrapper_body).expect("write wrapper");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+                .expect("chmod wrapper");
+        }
+        let req = LaunchProviderRequest::new(
+            "session-stale",
+            "antigravity",
+            "antigravity",
+            "old-account",
+            "gemini-4-neon",
+        )
+        .with_working_directory(std::env::temp_dir())
+        .with_execution_mode(AgentExecutionMode::Build);
+        let launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(wrapper.display().to_string()),
+            pty_args: vec!["acp".to_string()],
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(std::env::temp_dir()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut stale_run = RuntimeProviderRun::new("run-ag-stale-dead", &req, launch);
+        let mut binding = initialize_antigravity_runtime(&stale_run).expect("init #1");
+        let spawns_before = fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(spawns_before, 1);
+
+        // Simulate settings change marking the run stale while its idle child exits.
+        stale_run.mark_settings_stale();
+        let _ = binding.state.child.kill();
+        let _ = binding.state.child.wait();
+
+        let env = PromptEnvelope::new("hello", "", Vec::new(), Default::default());
+        let err = submit_antigravity_prompt(&stale_run, &mut binding.state, &env)
+            .expect_err("stale run with exited child must not respawn frozen old child");
+        assert!(
+            err.to_string().contains("stale"),
+            "expected stale-run error, got: {err}"
+        );
+        let spawns_after = fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            spawns_after, 1,
+            "stale run must never spawn a second child with frozen old args/env"
+        );
+
+        drop(binding);
+        let _ = fs::remove_file(&wrapper);
+        let _ = fs::remove_file(&count_file);
+        let _ = fs::remove_file(&script);
     }
 
     #[test]
@@ -3387,6 +3471,9 @@ for line in sys.stdin:
     #[test]
     fn antigravity_mid_turn_handover_adopts_live_child_and_continues_turn_without_resending_prompt()
     {
+        // Handover keeps the old process monitor alive until exec. This test
+        // adopts in place, so exiting the test process must release it.
+        crate::test_support::isolated_env_test!();
         let tag = format!("{}-{:08x}", std::process::id(), rand::random::<u32>());
         let gate_path = std::env::temp_dir().join(format!("chariox-ag-handover-gate-{tag}"));
         let count_path = std::env::temp_dir().join(format!("chariox-ag-handover-count-{tag}"));
@@ -4142,7 +4229,11 @@ for line in sys.stdin:
             binding.state.active_tool_ids.is_empty(),
             "continuation-paused must reconcile open tools even without model text"
         );
-        assert_eq!(activity.running_tool(), None);
+        assert_eq!(
+            activity.running_tool().map(|(tool, _)| tool),
+            Some("run_command".to_string()),
+            "continuation-paused must keep the background command visible in running_tool until resumed"
+        );
 
         // Release gate: provider finishes cleanly.
         fs::write(&gate_file, "go").expect("release gate");
@@ -4152,8 +4243,15 @@ for line in sys.stdin:
         while Instant::now() < deadline && !done {
             let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
             for chunk in batch.chunks {
-                if chunk.kind == TerminalOutputKind::ProviderOutput {
-                    out_text.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                match chunk.kind {
+                    TerminalOutputKind::ProviderTool => {
+                        activity.observe_provider_tool(chunk.merge_key.as_deref(), &chunk.bytes);
+                    }
+                    TerminalOutputKind::ProviderOutput => {
+                        activity.clear_ephemeral_background_tools();
+                        out_text.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                    }
+                    _ => {}
                 }
             }
             assert!(batch.terminal_failure.is_none());
@@ -4162,10 +4260,202 @@ for line in sys.stdin:
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(
+            activity.running_tool(),
+            None,
+            "resuming output must clear the ephemeral continuation-paused background tool"
+        );
         assert!(
             done && out_text.contains("RSYNC_DONE_OK"),
             "got {out_text:?}"
         );
+        drop(binding);
+    }
+
+    #[test]
+    fn row2252_continuation_paused_background_command_keeps_running_tool_until_resumed() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r2252-cont-paused");
+        let script = dir.path().join("mock-acp-r2252.py");
+        let gate_file = dir.path().join("build-done.gate");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+session_id = "ag-r2252-sess-1"
+gate_path = {gate_path:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_build_2252", "name": "run_command", "status": "in_progress", "args": {{"CommandLine": "./build.sh", "WaitMsBeforeAsync": 5000}}}}}}}})
+        time.sleep(0.05)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "WAITING_FOR_BUILD"}}}}}}}})
+        deadline = time.time() + 10.0
+        while not os.path.exists(gate_path) and time.time() < deadline:
+            time.sleep(0.02)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": " BUILD_DONE"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            gate_path = gate_file.display().to_string()
+        );
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let request = LaunchProviderRequest::new(
+            "session-r2252",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        )
+        .with_working_directory(dir.path().to_path_buf())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+
+        let run = RuntimeProviderRun::new("run-r2252", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let turn1 = PromptEnvelope::new("RUN_BUILD_2252", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
+
+        let mut activity = crate::app::ActivePromptState::default();
+        let mut saw_waiting_text = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_waiting_text {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            for chunk in &batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderTool {
+                    activity.observe_provider_tool(chunk.merge_key.as_deref(), &chunk.bytes);
+                } else if chunk.kind == TerminalOutputKind::ProviderOutput
+                    && String::from_utf8_lossy(&chunk.bytes).contains("WAITING_FOR_BUILD")
+                {
+                    activity.clear_ephemeral_background_tools();
+                    saw_waiting_text = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_waiting_text);
+        assert_eq!(
+            activity.running_tool(),
+            None,
+            "before continuation-paused, reconciled tool stays closed so real LLM hangs stall"
+        );
+
+        let run_hook = |payload: &[u8]| {
+            let mut hook_child = Command::new("node")
+                .arg("./chariox-steer-hook.mjs")
+                .current_dir(hook_root.join(".agents"))
+                .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn steer hook");
+            hook_child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload)
+                .unwrap();
+            let out = hook_child.wait_with_output().expect("hook output");
+            assert!(out.status.success(), "hook failed: {:?}", out.stderr);
+        };
+        run_hook(
+            br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
+        );
+        assert!(hook_root.join("continuation-paused").exists());
+
+        let paused_batch =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("drain paused");
+        assert!(!paused_batch.prompt_completed && paused_batch.terminal_failure.is_none());
+        for chunk in &paused_batch.chunks {
+            if chunk.kind == TerminalOutputKind::ProviderTool {
+                activity.observe_provider_tool(chunk.merge_key.as_deref(), &chunk.bytes);
+            }
+        }
+        let running = activity
+            .running_tool()
+            .expect("continuation-paused after run_command must keep running_tool active");
+        assert_eq!(running.0, "run_command");
+        let tool_started = binding
+            .state
+            .tool_calls
+            .get("call_build_2252")
+            .expect("recorded tool")
+            .started_at_ms;
+        assert_eq!(running.1, tool_started);
+
+        // A second poll while still paused emits no duplicate tool chunk.
+        let second_poll =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("second paused poll");
+        assert!(
+            second_poll.chunks.is_empty(),
+            "continuation-paused must not re-emit tool chunks on every poll"
+        );
+
+        // Once PreInvocation fires (background command finished and model resumes), the pause ends
+        // and the ephemeral background tool closes so a subsequent LLM stall is not masked.
+        run_hook(br#"{"hookEventName":"PreInvocation"}"#);
+        assert!(!hook_root.join("continuation-paused").exists());
+        let resumed_batch =
+            drain_antigravity_events(&run, &mut binding.state, None).expect("drain resumed");
+        for chunk in &resumed_batch.chunks {
+            if chunk.kind == TerminalOutputKind::ProviderTool {
+                activity.observe_provider_tool(chunk.merge_key.as_deref(), &chunk.bytes);
+            }
+        }
+        assert_eq!(
+            activity.running_tool(),
+            None,
+            "leaving continuation-paused must close the background tool wait"
+        );
+
+        fs::write(&gate_file, "go").expect("release gate");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut done = false;
+        while Instant::now() < deadline && !done {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch.prompt_completed {
+                done = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done);
         drop(binding);
     }
 

@@ -10,12 +10,19 @@ use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 struct ScriptedVoice {
-    answers: Mutex<VecDeque<VoiceMatch>>,
+    answers: Mutex<VecDeque<VoiceCheckDetailed>>,
     seen_lengths: Mutex<Vec<usize>>,
 }
 
 impl ScriptedVoice {
     fn new(answers: impl IntoIterator<Item = VoiceMatch>) -> Arc<Self> {
+        Self::with_detailed(answers.into_iter().map(|verdict| VoiceCheckDetailed {
+            verdict,
+            metrics: None,
+        }))
+    }
+
+    fn with_detailed(answers: impl IntoIterator<Item = VoiceCheckDetailed>) -> Arc<Self> {
         Arc::new(Self {
             answers: Mutex::new(answers.into_iter().collect()),
             seen_lengths: Mutex::new(Vec::new()),
@@ -29,13 +36,21 @@ impl ScriptedVoice {
 
 impl CallerVoiceCheck for ScriptedVoice {
     fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+        let fut = self.compare_detailed(speech);
+        Box::pin(async move { Ok(fut.await?.verdict) })
+    }
+
+    fn compare_detailed(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceCheckDetailed> {
         self.seen_lengths.lock().unwrap().push(speech.len());
         let answer = self
             .answers
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or(VoiceMatch::AnotherVoice);
+            .unwrap_or(VoiceCheckDetailed {
+                verdict: VoiceMatch::AnotherVoice,
+                metrics: None,
+            });
         Box::pin(async move { Ok(answer) })
     }
 }
@@ -55,6 +70,19 @@ impl KwsPipe for DuplexKwsPipe {
 
     fn stdout_reader(&mut self) -> &mut (dyn AsyncRead + Send + Unpin) {
         &mut self.stdout
+    }
+
+    fn split(
+        &mut self,
+    ) -> (
+        Option<&mut (dyn AsyncWrite + Send + Unpin)>,
+        &mut (dyn AsyncRead + Send + Unpin),
+    ) {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .map(|writer| writer as &mut (dyn AsyncWrite + Send + Unpin));
+        (stdin, &mut self.stdout)
     }
 
     fn close_stdin(&mut self) {
@@ -165,15 +193,50 @@ fn fast_timings() -> WakeTimings {
         source_retry_interval: Duration::from_millis(25),
         extra_voice_bytes: 1_280,
         extra_voice_timeout: Duration::from_millis(500),
+        ..WakeTimings::default()
     }
 }
 
-fn make_heard_frame(pcm: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(8 + pcm.len());
+fn voice_tone_pcm(bytes: usize, freq_hz: f32, amp: f32) -> Vec<u8> {
+    let samples = bytes / 2;
+    let mut out = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        let phase = 2.0 * std::f32::consts::PI * freq_hz * (i as f32) / (SAMPLE_RATE as f32);
+        let sample = (phase.sin() * amp).round().clamp(-32767.0, 32767.0) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+fn make_heard_frame_with_meta_at(
+    end_offset: u64,
+    variant_id: u16,
+    token_count: u16,
+    word_ms: u32,
+    pcm: &[u8],
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(HEARD_HEADER_BYTES + pcm.len());
     frame.extend_from_slice(&HEARD_FRAME);
+    frame.extend_from_slice(&end_offset.to_le_bytes());
+    frame.extend_from_slice(&variant_id.to_le_bytes());
+    frame.extend_from_slice(&token_count.to_le_bytes());
+    frame.extend_from_slice(&word_ms.to_le_bytes());
     frame.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
     frame.extend_from_slice(pcm);
     frame
+}
+
+fn make_heard_frame_with_meta(
+    variant_id: u16,
+    token_count: u16,
+    word_ms: u32,
+    pcm: &[u8],
+) -> Vec<u8> {
+    make_heard_frame_with_meta_at(pcm.len() as u64, variant_id, token_count, word_ms, pcm)
+}
+
+fn make_heard_frame(pcm: &[u8]) -> Vec<u8> {
+    make_heard_frame_with_meta(1, 5, 420, pcm)
 }
 
 #[tokio::test]
@@ -183,12 +246,28 @@ async fn row_1409_kws_framing_accepts_ready_and_heard_and_rejects_oversized() {
     read_ready_frame(&mut reader).await.unwrap();
 
     let payload = vec![0x11, 0x22, 0x33, 0x44];
-    writer.write_all(&make_heard_frame(&payload)).await.unwrap();
-    assert_eq!(read_heard_frame(&mut reader).await.unwrap(), Some(payload));
+    writer
+        .write_all(&make_heard_frame_with_meta_at(56_960, 4, 5, 380, &payload))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_heard_frame(&mut reader).await.unwrap(),
+        Some(HeardTrigger {
+            end_offset: 56_960,
+            variant_id: 4,
+            token_count: 5,
+            word_ms: 380,
+            pcm: payload,
+        })
+    );
 
     // Reject oversized frame (> MAX_TRIGGER_PCM_BYTES).
     let mut bad = Vec::new();
     bad.extend_from_slice(&HEARD_FRAME);
+    bad.extend_from_slice(&0u64.to_le_bytes());
+    bad.extend_from_slice(&1u16.to_le_bytes());
+    bad.extend_from_slice(&5u16.to_le_bytes());
+    bad.extend_from_slice(&400u32.to_le_bytes());
     bad.extend_from_slice(&((MAX_TRIGGER_PCM_BYTES as u32) + 2).to_le_bytes());
     writer.write_all(&bad).await.unwrap();
     let err = read_heard_frame(&mut reader).await.unwrap_err();
@@ -245,6 +324,7 @@ async fn row_1409_pinned_mic_disappearing_never_falls_back_to_builtin_mic() {
             factory_task.as_ref(),
             voice_task,
             fast_timings(),
+            || true,
             move |status| {
                 statuses_clone.lock().unwrap().push(status);
             },
@@ -324,21 +404,24 @@ async fn row_1409_impostor_rejected_and_not_sure_verifies_follow_up_in_memory_pr
     let voice_ref: Arc<dyn CallerVoiceCheck> = impostor.clone();
     let outcome = verify_wake_owner_voice(
         vec![1u8; 640],
+        Zeroizing::new(Vec::new()),
         &mut rx1,
         &voice_ref,
+        None,
         1_280,
         Duration::from_millis(200),
+        Duration::from_secs(2),
     )
     .await;
-    assert_eq!(outcome, VoiceGateOutcome::Rejected);
+    assert!(matches!(outcome, VoiceGateOutcome::Rejected { .. }));
     assert_eq!(impostor.seen_lengths(), vec![640]);
 
-    // 2. Short wake word (`NotSure`) gathers follow-up speech strictly in memory, passes on
-    // combined `[trigger, follow_up]`, and hands `follow_up` back as pre-roll ahead of live audio!
+    // 2. Short wake word (`NotSure`) gathers active voice-band follow-up speech strictly in memory,
+    // passes on combined `[trigger, follow_up]`, and hands `follow_up` back as pre-roll ahead of live audio!
     let owner = ScriptedVoice::new([VoiceMatch::NotSure, VoiceMatch::Fits]);
     let (mut tx2, mut rx2) = tokio::io::duplex(4096);
-    let follow_up_bytes = vec![0x42u8; 1_280];
-    let live_tail_bytes = vec![0x99u8; 320];
+    let follow_up_bytes = voice_tone_pcm(1_280, 700.0, 6_000.0);
+    let live_tail_bytes = voice_tone_pcm(320, 440.0, 5_000.0);
     tx2.write_all(&follow_up_bytes).await.unwrap();
     tx2.write_all(&live_tail_bytes).await.unwrap();
     drop(tx2);
@@ -346,16 +429,20 @@ async fn row_1409_impostor_rejected_and_not_sure_verifies_follow_up_in_memory_pr
     let owner_ref: Arc<dyn CallerVoiceCheck> = owner.clone();
     let outcome = verify_wake_owner_voice(
         vec![0x10u8; 640],
+        Zeroizing::new(Vec::new()),
         &mut rx2,
         &owner_ref,
+        None,
         1_280,
         Duration::from_millis(500),
+        Duration::from_secs(2),
     )
     .await;
     let VoiceGateOutcome::Accepted {
         trigger_pcm,
         pre_roll,
         used_follow_up,
+        ..
     } = outcome
     else {
         panic!("expected Accepted after follow-up check");
@@ -681,6 +768,7 @@ async fn row_1409_partial_heard_frame_survives_select_cancellation_by_recorder()
             factory_task.as_ref(),
             voice_task,
             fast_timings(),
+            || true,
             |_| {},
         )
         .await
@@ -876,5 +964,704 @@ fn row_1409_cumulative_progress_and_concurrent_download_serialization() {
         shared_hits.load(Ordering::SeqCst),
         1,
         "concurrent callers must serialize and reuse the verified file instead of racing on .part"
+    );
+}
+
+#[tokio::test]
+async fn row_2593_wait_for_wake_logs_numeric_scores_for_rejected_and_accepted_wakes() {
+    let capture = crate::logging::capture::start();
+    let monitor = Arc::new(ScriptedSourceMonitor::new("virtual-mic", &["virtual-mic"]));
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let voice = ScriptedVoice::with_detailed([
+        VoiceCheckDetailed {
+            verdict: VoiceMatch::AnotherVoice,
+            metrics: Some(VoiceCheckMetrics {
+                cosine: Some(0.1123),
+                score: Some(-0.43),
+                fits_from: 2.8,
+                another_below: 1.0,
+                spoken_ms: 820,
+            }),
+        },
+        VoiceCheckDetailed {
+            verdict: VoiceMatch::Fits,
+            metrics: Some(VoiceCheckMetrics {
+                cosine: Some(0.6412),
+                score: Some(4.03),
+                fits_from: 2.8,
+                another_below: 1.0,
+                spoken_ms: 960,
+            }),
+        },
+    ]);
+
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(8192);
+    let (_w_in_tx, w_in_rx) = tokio::io::duplex(4096);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(8192);
+    let _w_in_rx = w_in_rx;
+    let w_closed = Arc::new(AtomicBool::new(false));
+    monitor.push_recorder(rec_rx);
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(_w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    let mut pinned = None;
+    let monitor_for_task = Arc::clone(&monitor);
+    let factory_for_task = Arc::clone(&factory);
+    let voice_for_task: Arc<dyn CallerVoiceCheck> = voice.clone();
+    let wake_task = tokio::spawn(async move {
+        wait_for_wake(
+            &mut pinned,
+            monitor_for_task.as_ref(),
+            factory_for_task.as_ref(),
+            voice_for_task,
+            fast_timings(),
+            || true,
+            |_| {},
+        )
+        .await
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+    // 1. Rejected wake trigger (AnotherVoice)
+    let rej_pcm: Vec<u8> = (0..640)
+        .flat_map(|i| (if i % 2 == 0 { 1200i16 } else { -1200i16 }).to_le_bytes())
+        .collect();
+    w_out_tx
+        .write_all(&make_heard_frame_with_meta(3, 5, 360, &rej_pcm))
+        .await
+        .unwrap();
+    // 2. Accepted wake trigger (Fits)
+    let acc_pcm: Vec<u8> = (0..640)
+        .flat_map(|i| (if i % 2 == 0 { 2400i16 } else { -2400i16 }).to_le_bytes())
+        .collect();
+    w_out_tx
+        .write_all(&make_heard_frame_with_meta(1, 5, 440, &acc_pcm))
+        .await
+        .unwrap();
+    rec_tx.write_all(&[0u8; 320]).await.unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), wake_task)
+        .await
+        .expect("wake_task completes")
+        .unwrap();
+    assert!(matches!(outcome, WakeOutcome::Woke { .. }));
+
+    let records = capture.records();
+    let rejected_line = records
+        .iter()
+        .find(|line| {
+            line.contains("voice.wake_word owner voice rejected after wake word")
+                && line.contains("\"kws_variant\":3")
+        })
+        .expect("expected a voice.wake_word log line on rejected wake");
+    let accepted_line = records
+        .iter()
+        .find(|line| {
+            line.contains("voice.wake_word owner voice verified after wake word")
+                && line.contains("\"kws_variant\":1")
+        })
+        .expect("expected a voice.wake_word log line on accepted wake");
+
+    for (label, line, expected_outcome, expected_variant, expected_word_ms, expected_score) in [
+        (
+            "rejected",
+            rejected_line,
+            "\"outcome\":\"rejected\"",
+            "\"kws_variant\":3",
+            "\"word_ms\":360",
+            "\"voice_score\":-0.43",
+        ),
+        (
+            "accepted",
+            accepted_line,
+            "\"outcome\":\"accepted\"",
+            "\"kws_variant\":1",
+            "\"word_ms\":440",
+            "\"voice_score\":4.03",
+        ),
+    ] {
+        for needle in [
+            expected_outcome,
+            expected_variant,
+            expected_word_ms,
+            expected_score,
+            "\"kws_score\":1.5",
+            "\"kws_threshold\":0.15",
+            "\"voice_fits_from\":2.8",
+            "\"voice_another_below\":1.0",
+            "\"trigger_dbfs\":",
+            "\"trigger_ms\":40",
+            "\"locked\":true",
+        ] {
+            assert!(
+                line.contains(needle),
+                "{label} wake log missing {needle}: {line}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn row_2593_follow_up_and_unlocked_state_logged_accurately() {
+    let capture = crate::logging::capture::start();
+    let monitor = Arc::new(ScriptedSourceMonitor::new("virtual-mic", &["virtual-mic"]));
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let voice = ScriptedVoice::with_detailed([
+        VoiceCheckDetailed {
+            verdict: VoiceMatch::NotSure,
+            metrics: Some(VoiceCheckMetrics {
+                cosine: Some(0.3911),
+                score: Some(1.92),
+                fits_from: 2.8,
+                another_below: 1.0,
+                spoken_ms: 520,
+            }),
+        },
+        VoiceCheckDetailed {
+            verdict: VoiceMatch::Fits,
+            metrics: Some(VoiceCheckMetrics {
+                cosine: Some(0.5812),
+                score: Some(3.52),
+                fits_from: 2.8,
+                another_below: 1.0,
+                spoken_ms: 1_040,
+            }),
+        },
+    ]);
+
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(8192);
+    let (w_in_tx, _w_in_rx) = tokio::io::duplex(4096);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(8192);
+    let w_closed = Arc::new(AtomicBool::new(false));
+    monitor.push_recorder(rec_rx);
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    let mut pinned = None;
+    let monitor_for_task = Arc::clone(&monitor);
+    let factory_for_task = Arc::clone(&factory);
+    let voice_for_task: Arc<dyn CallerVoiceCheck> = voice.clone();
+    let wake_task = tokio::spawn(async move {
+        wait_for_wake(
+            &mut pinned,
+            monitor_for_task.as_ref(),
+            factory_for_task.as_ref(),
+            voice_for_task,
+            fast_timings(),
+            || false,
+            |_| {},
+        )
+        .await
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+    let pcm = voice_tone_pcm(640, 600.0, 5_000.0);
+    w_out_tx
+        .write_all(&make_heard_frame_with_meta(2, 5, 410, &pcm))
+        .await
+        .unwrap();
+    rec_tx
+        .write_all(&voice_tone_pcm(1_280, 700.0, 6_000.0))
+        .await
+        .unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), wake_task)
+        .await
+        .expect("wake_task completes")
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        WakeOutcome::Woke {
+            used_follow_up: true,
+            ..
+        }
+    ));
+
+    let records = capture.records();
+    let line = records
+        .iter()
+        .find(|l| l.contains("voice.wake_word") && l.contains("\"kws_variant\":2"))
+        .expect("expected pass-2 follow-up wake log line");
+    for needle in [
+        "\"outcome\":\"accepted\"",
+        "\"locked\":false",
+        "\"used_follow_up\":true",
+        "\"voice_score\":1.92",
+        "\"voice_pass2_score\":3.52",
+        "\"spoken_ms\":520",
+        "\"pass2_spoken_ms\":1040",
+        "\"word_ms\":410",
+    ] {
+        assert!(
+            line.contains(needle),
+            "follow-up log missing {needle}: {line}"
+        );
+    }
+}
+
+#[test]
+fn row_2593_keywords_file_contains_only_five_tight_english_hey_phone_variants() {
+    let lines: Vec<&str> = WAKE_WORD_KEYWORDS_TXT
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "HH EY1 F OW1 N @V01",
+            "HH EY1 F OW0 N @V02",
+            "HH EY0 F OW1 N @V03",
+            "HH EH1 F OW1 N @V04",
+            "HH EY1 F AO1 N @V05",
+        ],
+        "wake_word_keywords.txt must keep only the 5 tight ARPAbet spellings without loose HH IY1 / F AA1 N / Mandarin Pinyin entries"
+    );
+    assert_eq!(KWS_KEYWORDS_SCORE, "1.5");
+    assert_eq!(KWS_KEYWORDS_THRESHOLD, "0.15");
+}
+
+#[tokio::test]
+async fn row_2536_listed_source_stall_recovers_instead_of_going_deaf() {
+    let monitor = ScriptedSourceMonitor::new("alsa_input.mic1", &["alsa_input.mic1"]);
+    // First recorder delivers one frame then stalls silently forever while source stays listed.
+    let (mut rec1_tx, rec1_rx) = tokio::io::duplex(4096);
+    rec1_tx
+        .write_all(&vec![1u8; VAD_FRAME_BYTES])
+        .await
+        .unwrap();
+    monitor.push_recorder(rec1_rx);
+
+    // Second recorder delivers audio cleanly and allows wake to succeed.
+    let (mut rec2_tx, rec2_rx) = tokio::io::duplex(8192);
+    rec2_tx
+        .write_all(&vec![2u8; VAD_FRAME_BYTES * 2])
+        .await
+        .unwrap();
+    monitor.push_recorder(rec2_rx);
+
+    let factory = ScriptedWorkerFactory::new();
+    let (mut w1_stdin_r, w1_stdin_w) = tokio::io::duplex(4096);
+    let (w1_stdout_r, mut w1_stdout_w) = tokio::io::duplex(4096);
+    w1_stdout_w.write_all(&READY_FRAME).await.unwrap();
+    tokio::spawn(async move {
+        let mut sink = [0u8; 1024];
+        while matches!(w1_stdin_r.read(&mut sink).await, Ok(n) if n > 0) {}
+    });
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w1_stdin_w),
+        stdout: w1_stdout_r,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    let (mut w2_stdin_r, w2_stdin_w) = tokio::io::duplex(4096);
+    let (w2_stdout_r, mut w2_stdout_w) = tokio::io::duplex(4096);
+    w2_stdout_w.write_all(&READY_FRAME).await.unwrap();
+    let trigger = vec![3u8; 640];
+    let frame = make_heard_frame(&trigger);
+    tokio::spawn(async move {
+        let mut sink = [0u8; 640];
+        let _ = w2_stdin_r.read(&mut sink).await;
+        let _ = w2_stdout_w.write_all(&frame).await;
+        let mut drain = [0u8; 1024];
+        while matches!(w2_stdin_r.read(&mut drain).await, Ok(n) if n > 0) {}
+    });
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w2_stdin_w),
+        stdout: w2_stdout_r,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+    let mut pinned = None;
+    let timings = WakeTimings {
+        ready_timeout: Duration::from_millis(200),
+        source_check_interval: Duration::from_millis(15),
+        source_retry_interval: Duration::from_millis(15),
+        audio_stall_timeout: Duration::from_millis(80),
+        worker_write_timeout: Duration::from_millis(80),
+        max_worker_retry_interval: Duration::from_millis(200),
+        worker_healthy_reset: Duration::from_secs(10),
+        extra_voice_bytes: 0,
+        extra_voice_timeout: Duration::from_millis(50),
+        ..WakeTimings::default()
+    };
+
+    let res = tokio::time::timeout(
+        Duration::from_millis(700),
+        wait_for_wake(
+            &mut pinned,
+            &monitor,
+            &factory,
+            voice,
+            timings,
+            || true,
+            |_| {},
+        ),
+    )
+    .await;
+    drop(rec1_tx);
+    drop(rec2_tx);
+    assert!(
+        matches!(res, Ok(WakeOutcome::Woke { .. })),
+        "stalled recorder on a still-listed source must recover and reopen, got: {:?}",
+        res.is_ok()
+    );
+    assert_eq!(monitor.opened_targets().len(), 2);
+}
+
+#[tokio::test]
+async fn row_2536_worker_write_stall_recovers_instead_of_deadlocking() {
+    let monitor = ScriptedSourceMonitor::new("alsa_input.mic1", &["alsa_input.mic1"]);
+    // First recorder keeps feeding audio into a worker whose stdin is never read (tiny 64B pipe).
+    let (mut rec1_tx, rec1_rx) = tokio::io::duplex(4096);
+    rec1_tx
+        .write_all(&vec![4u8; VAD_FRAME_BYTES * 2])
+        .await
+        .unwrap();
+    monitor.push_recorder(rec1_rx);
+
+    let (mut rec2_tx, rec2_rx) = tokio::io::duplex(8192);
+    rec2_tx
+        .write_all(&vec![5u8; VAD_FRAME_BYTES * 2])
+        .await
+        .unwrap();
+    monitor.push_recorder(rec2_rx);
+
+    let factory = ScriptedWorkerFactory::new();
+    // Stalled worker 1: emits RDY0, holds stdin read half open without ever reading.
+    let (_w1_stdin_r, w1_stdin_w) = tokio::io::duplex(64);
+    let (w1_stdout_r, mut w1_stdout_w) = tokio::io::duplex(4096);
+    w1_stdout_w.write_all(&READY_FRAME).await.unwrap();
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w1_stdin_w),
+        stdout: w1_stdout_r,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    // Healthy worker 2: emits RDY0, drains stdin, emits HRD0.
+    let (mut w2_stdin_r, w2_stdin_w) = tokio::io::duplex(4096);
+    let (w2_stdout_r, mut w2_stdout_w) = tokio::io::duplex(4096);
+    w2_stdout_w.write_all(&READY_FRAME).await.unwrap();
+    let trigger = vec![6u8; 640];
+    let frame = make_heard_frame(&trigger);
+    tokio::spawn(async move {
+        let mut sink = [0u8; 640];
+        let _ = w2_stdin_r.read(&mut sink).await;
+        let _ = w2_stdout_w.write_all(&frame).await;
+        let mut drain = [0u8; 1024];
+        while matches!(w2_stdin_r.read(&mut drain).await, Ok(n) if n > 0) {}
+    });
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w2_stdin_w),
+        stdout: w2_stdout_r,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+    let mut pinned = None;
+    let timings = WakeTimings {
+        ready_timeout: Duration::from_millis(200),
+        source_check_interval: Duration::from_millis(15),
+        source_retry_interval: Duration::from_millis(15),
+        audio_stall_timeout: Duration::from_millis(80),
+        worker_write_timeout: Duration::from_millis(80),
+        max_worker_retry_interval: Duration::from_millis(200),
+        worker_healthy_reset: Duration::from_secs(10),
+        extra_voice_bytes: 0,
+        extra_voice_timeout: Duration::from_millis(50),
+        ..WakeTimings::default()
+    };
+
+    let res = tokio::time::timeout(
+        Duration::from_millis(700),
+        wait_for_wake(
+            &mut pinned,
+            &monitor,
+            &factory,
+            voice,
+            timings,
+            || true,
+            |_| {},
+        ),
+    )
+    .await;
+    drop(rec1_tx);
+    drop(rec2_tx);
+    assert!(
+        matches!(res, Ok(WakeOutcome::Woke { .. })),
+        "stalled KWS worker stdin write must time out and recover on next worker, got: {:?}",
+        res.is_ok()
+    );
+    assert_eq!(factory.starts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn row_2536_repeated_worker_write_stalls_back_off_instead_of_tight_reloading() {
+    assert_eq!(
+        worker_retry_delay(Duration::from_millis(500), Duration::from_secs(30), 1),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        worker_retry_delay(Duration::from_millis(500), Duration::from_secs(30), 2),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        worker_retry_delay(Duration::from_millis(500), Duration::from_secs(30), 3),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        worker_retry_delay(Duration::from_millis(500), Duration::from_secs(30), 8),
+        Duration::from_secs(30)
+    );
+
+    let monitor = ScriptedSourceMonitor::new("alsa_input.mic1", &["alsa_input.mic1"]);
+    let factory = ScriptedWorkerFactory::new();
+    let mut rec_senders = Vec::new();
+    let mut stalled_readers = Vec::new();
+    let mut stalled_writers = Vec::new();
+    for _ in 0..3 {
+        let (mut r_tx, r_rx) = tokio::io::duplex(4096);
+        r_tx.write_all(&vec![7u8; VAD_FRAME_BYTES * 2])
+            .await
+            .unwrap();
+        monitor.push_recorder(r_rx);
+        rec_senders.push(r_tx);
+
+        let (stdin_r, stdin_w) = tokio::io::duplex(64);
+        let (stdout_r, mut stdout_w) = tokio::io::duplex(4096);
+        stdout_w.write_all(&READY_FRAME).await.unwrap();
+        stalled_readers.push(stdin_r);
+        stalled_writers.push(stdout_w);
+        factory.push_pipe(DuplexKwsPipe {
+            stdin: Some(stdin_w),
+            stdout: stdout_r,
+            stdin_closed: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    // 4th worker is healthy and wakes cleanly after 3 backed-off stall restarts.
+    let (mut r4_tx, r4_rx) = tokio::io::duplex(8192);
+    r4_tx
+        .write_all(&vec![8u8; VAD_FRAME_BYTES * 2])
+        .await
+        .unwrap();
+    monitor.push_recorder(r4_rx);
+    let (mut w4_stdin_r, w4_stdin_w) = tokio::io::duplex(4096);
+    let (w4_stdout_r, mut w4_stdout_w) = tokio::io::duplex(4096);
+    w4_stdout_w.write_all(&READY_FRAME).await.unwrap();
+    let trigger = vec![9u8; 640];
+    let frame = make_heard_frame(&trigger);
+    tokio::spawn(async move {
+        let mut sink = [0u8; 640];
+        let _ = w4_stdin_r.read(&mut sink).await;
+        let _ = w4_stdout_w.write_all(&frame).await;
+        let mut drain = [0u8; 1024];
+        while matches!(w4_stdin_r.read(&mut drain).await, Ok(n) if n > 0) {}
+    });
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w4_stdin_w),
+        stdout: w4_stdout_r,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+    let mut pinned = None;
+    let timings = WakeTimings {
+        ready_timeout: Duration::from_millis(200),
+        source_check_interval: Duration::from_millis(15),
+        source_retry_interval: Duration::from_millis(25),
+        audio_stall_timeout: Duration::from_secs(2),
+        worker_write_timeout: Duration::from_millis(30),
+        max_worker_retry_interval: Duration::from_millis(120),
+        worker_healthy_reset: Duration::from_secs(10),
+        extra_voice_bytes: 0,
+        extra_voice_timeout: Duration::from_millis(50),
+        ..WakeTimings::default()
+    };
+
+    let started = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_for_wake(
+            &mut pinned,
+            &monitor,
+            &factory,
+            voice,
+            timings,
+            || true,
+            |_| {},
+        ),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    drop(rec_senders);
+    drop(r4_tx);
+    drop(stalled_readers);
+    drop(stalled_writers);
+    assert!(matches!(res, Ok(WakeOutcome::Woke { .. })));
+    assert_eq!(factory.starts.load(Ordering::SeqCst), 4);
+    // Expected minimum: 3 * 30ms write stalls + backoff (25 + 50 + 100 = 175ms) = 265ms.
+    // Without backoff (3 * 25 = 75ms) total would be ~165ms.
+    assert!(
+        elapsed >= Duration::from_millis(220),
+        "repeated worker write stalls must back off exponentially instead of tight reloading (elapsed={elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn row_2513_kws_lag_tail_after_end_offset_is_recovered_into_pre_roll() {
+    let monitor = Arc::new(ScriptedSourceMonitor::new("virtual-mic", &["virtual-mic"]));
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(16_384);
+    monitor.push_recorder(rec_rx);
+    let (w_in_tx, mut w_in_rx) = tokio::io::duplex(16_384);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(16_384);
+    let w_closed = Arc::new(AtomicBool::new(false));
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    let wake_bytes = voice_tone_pcm(1_280, 500.0, 4_000.0);
+    let lag_post_wake = voice_tone_pcm(1_920, 750.0, 5_500.0);
+    let mut all_sent = Vec::with_capacity(wake_bytes.len() + lag_post_wake.len());
+    all_sent.extend_from_slice(&wake_bytes);
+    all_sent.extend_from_slice(&lag_post_wake);
+    rec_tx.write_all(&all_sent).await.unwrap();
+
+    let monitor_for_task = Arc::clone(&monitor);
+    let factory_for_task = Arc::clone(&factory);
+    let voice_for_task: Arc<dyn CallerVoiceCheck> = voice.clone();
+    let wake_task = tokio::spawn(async move {
+        let mut pinned = None;
+        wait_for_wake(
+            &mut pinned,
+            monitor_for_task.as_ref(),
+            factory_for_task.as_ref(),
+            voice_for_task,
+            fast_timings(),
+            || true,
+            |_| {},
+        )
+        .await
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+    let mut drained = vec![0u8; all_sent.len()];
+    w_in_rx.read_exact(&mut drained).await.unwrap();
+    assert_eq!(drained, all_sent);
+
+    // KWS reports end_offset strictly at the end of wake_bytes (1_280), even though lag_post_wake
+    // was already read from the mic and fed into worker.stdin.
+    w_out_tx
+        .write_all(&make_heard_frame_with_meta_at(
+            wake_bytes.len() as u64,
+            1,
+            5,
+            400,
+            &wake_bytes,
+        ))
+        .await
+        .unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), wake_task)
+        .await
+        .expect("wake_task completes")
+        .unwrap();
+    drop(rec_tx);
+    let WakeOutcome::Woke {
+        trigger_pcm,
+        pre_roll,
+        ..
+    } = outcome
+    else {
+        panic!("expected WakeOutcome::Woke");
+    };
+    assert_eq!(trigger_pcm, wake_bytes);
+    assert_eq!(
+        pre_roll, lag_post_wake,
+        "bytes already fed to KWS past exact end_offset must be recovered into pre_roll"
+    );
+}
+
+#[tokio::test]
+async fn row_2513_not_sure_waits_across_pause_and_rejects_pure_silence() {
+    // Pure silence after NotSure must be rejected (zero active voice-band frames).
+    let voice_silent = ScriptedVoice::new([VoiceMatch::NotSure, VoiceMatch::Fits]);
+    let (mut tx_s, mut rx_s) = tokio::io::duplex(8_192);
+    tx_s.write_all(&vec![0u8; VAD_FRAME_BYTES * 8])
+        .await
+        .unwrap();
+    drop(tx_s);
+    let v_ref: Arc<dyn CallerVoiceCheck> = voice_silent.clone();
+    let outcome = verify_wake_owner_voice(
+        vec![0x10u8; 640],
+        Zeroizing::new(Vec::new()),
+        &mut rx_s,
+        &v_ref,
+        Some(-65.0),
+        1_280,
+        Duration::from_millis(200),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        VoiceGateOutcome::Rejected {
+            used_follow_up: true,
+            ..
+        }
+    ));
+    assert_eq!(voice_silent.seen_lengths(), vec![640]);
+
+    // Pause silence followed by active voice-band speech passes Pass 2 and trims long dead silence.
+    let voice_paused = ScriptedVoice::new([VoiceMatch::NotSure, VoiceMatch::Fits]);
+    let (mut tx_p, mut rx_p) = tokio::io::duplex(65_536);
+    let pause_silence = vec![0u8; BYTES_PER_SECOND]; // 1.0 s pause
+    let active_speech = voice_tone_pcm(VAD_FRAME_BYTES * 10, 700.0, 5_000.0);
+    tx_p.write_all(&pause_silence).await.unwrap();
+    tx_p.write_all(&active_speech).await.unwrap();
+    drop(tx_p);
+    let vp_ref: Arc<dyn CallerVoiceCheck> = voice_paused.clone();
+    let outcome = verify_wake_owner_voice(
+        vec![0x10u8; 640],
+        Zeroizing::new(Vec::new()),
+        &mut rx_p,
+        &vp_ref,
+        Some(-65.0),
+        VAD_FRAME_BYTES * 8,
+        Duration::from_millis(500),
+        Duration::from_secs(2),
+    )
+    .await;
+    let VoiceGateOutcome::Accepted {
+        pre_roll,
+        used_follow_up,
+        ..
+    } = outcome
+    else {
+        panic!("expected Accepted after pause + active speech");
+    };
+    assert!(used_follow_up);
+    assert!(
+        pre_roll.len() <= FOLLOW_UP_PRE_ROLL_LEAD_BYTES + active_speech.len(),
+        "long dead pause before speech onset must be trimmed to lead margin"
+    );
+    let mut full_stream = PreRollAudio::new(pre_roll, rx_p);
+    let mut delivered = Vec::new();
+    full_stream.read_to_end(&mut delivered).await.unwrap();
+    assert!(
+        delivered.ends_with(&active_speech),
+        "trimmed pre_roll plus live stream must preserve all active speech bytes"
     );
 }

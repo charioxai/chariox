@@ -398,3 +398,14 @@ test("row 2162 target-not-connected failure or transport_closed immediately mark
   link.emit({ event: "heartbeat" } as never)
   assert.equal(lease.status().state, "ready", "first kernel heartbeat restores ready")
 })
+
+test("row 2368: watchRoomList on a closed lease returns a rejected Promise instead of throwing synchronously", async () => {
+  const link = new FakeLink(kernelId("k1"))
+  link.setStatus({ state: "ready", protocol: 1041 })
+  const shared = shareKernelLinks(() => link, { quietMs: 60_000, answerMs: 5_000, tickMs: 60_000, now: () => 0, every: () => () => {} })
+  const lease = shared(kernelId("k1"))
+  await lease.close()
+  const promise = lease.watchRoomList()
+  assert.ok(promise instanceof Promise, "closed lease watchRoomList returns a Promise")
+  await assert.rejects(promise, /closed/)
+})

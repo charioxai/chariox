@@ -194,7 +194,11 @@ function tcpAccessLine(tcp: unknown): string | null {
 /** The review's capabilities as the lines the owner reads before approving. */
 export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary {
   const { review } = install
-  const app = String(review["appId"])
+  const app = text(review["displayName"])
+    ? review["displayName"].trim()
+    : text(review["display_name"])
+      ? review["display_name"].trim()
+      : String(review["appId"])
   const publisher = text(review["publisherName"]) ? review["publisherName"] : text(review["publisherId"]) ? review["publisherId"] : null
   const capabilities = record(review["capabilities"]) ? review["capabilities"] : null
   const access: string[] = capabilities ? networkAccessLines(capabilities["network"]) : []

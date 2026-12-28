@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { CallTranscript } from "./call-transcript.js"
 import { memo, useEffect, useRef, useState } from "react"
-import { type CallAgentUnavailable, type CallSnapshot, type CallTranscriptLine, type KernelId } from "@chariox/terminal-domain"
+import { describeCallEndCause, type CallAgentUnavailable, type CallSnapshot, type CallTranscriptLine, type KernelId } from "@chariox/terminal-domain"
 import { formatCallDuration } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
@@ -17,7 +17,13 @@ function stateLine(call: CallSnapshot, nowMs: number): string {
   if (call.state === "ringing_in") return "Incoming call…"
   if (call.state === "dialing") return "Calling…"
   if (call.state === "ringing_out") return "Ringing…"
-  if (call.state === "ended") return "Call ended"
+  if (call.state === "ended") {
+    const described = describeCallEndCause(call)
+    if (described && call.end_cause !== "no_answer") {
+      return described.detail
+    }
+    return "Call ended"
+  }
   const elapsed = formatCallDuration(call.answered_at_ms ?? call.started_at_ms, nowMs)
   if (call.handler.kind === "agent") return `Agent on call · ${elapsed}`
   if (call.handler.kind === "message_taker") return `Taking a message · ${elapsed}`

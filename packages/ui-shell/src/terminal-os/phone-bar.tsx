@@ -72,7 +72,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   // More into one menu so the window's header keeps the width.
   const folded = navigation.actions.length > 0
   // The machine list and the audio list open outside the menu; the menu stays while one is open, so the control that owns it stays mounted.
-  useChoiceMenu(menu && !roomMenu ? trigger.current : null, panel, () => { if (!panel.current?.querySelector("[aria-haspopup][aria-expanded=true]")) setMenu(null) })
+  useChoiceMenu(menu && !roomMenu ? trigger.current : null, panel, () => { if (!panel.current?.querySelector("[aria-haspopup][aria-expanded=true]")) setMenu(null) }, null, "auto", true, false, null, () => setMenu(null))
   useFastTouchTap(panel, Boolean(menu && !roomMenu), "button.nav-row", ".phone-bar-menu")
   const toggle = (kind: NonNullable<typeof menu>, button: HTMLButtonElement) => {
     trigger.current = button
@@ -126,6 +126,13 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   const allWindows = <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="bar-button" disabled={!desk} data-action="window-switcher" aria-label="All windows and Desk" aria-haspopup="dialog" onClick={() => setSwitcher(true)}><Icon name="cascade" /></button></ActionControl>
   const statusGroupRef = useRef<HTMLDivElement>(null)
   const hasStatusGroup = Boolean(frame) && !folded
+  const barTitle = frame
+    ? tab && featureId(tab) === "notifications"
+      ? "Inbox"
+      : tab?.kind === "workflow" && !tab.workflowId
+        ? "Workflow"
+        : windowTitle(frame)
+    : ""
   useLayoutEffect(() => {
     if (!hasStatusGroup) return
     const group = statusGroupRef.current
@@ -152,8 +159,8 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu || earlyMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
       {(windowMenu || earlyMenu) && <PhoneLocalButton data-phone-local="window-menu" className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === (earlyMenu ? "window" : "tabs")} onClick={e => { if (earlyMenu) toggle("window", e.currentTarget); else if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></PhoneLocalButton>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
-      <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${windowTitle(frame)}, all windows and Desk`} onClick={() => setSwitcher(true)}>
-        <strong>{tab && featureId(tab) === "notifications" ? "Inbox" : windowTitle(frame) === "New workflow" ? "Workflow" : windowTitle(frame)}</strong>
+      <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${barTitle}, all windows and Desk`} onClick={() => setSwitcher(true)}>
+        <strong>{barTitle}</strong>
       </button></ActionControl>
       {!folded && <div ref={statusGroupRef} className="phone-status-group">
         {cameraIndicator}
@@ -205,8 +212,17 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
         <PhoneLocalButton data-phone-local="window-back" className="nav-row" role="menuitem" data-action="phone-back" disabled={!back} onClick={() => back && choose(back)}>Back</PhoneLocalButton>
         <PhoneLocalButton data-phone-local="window-forward" className="nav-row" role="menuitem" disabled={!navigation.forward} onClick={() => navigation.forward && choose(navigation.forward)}>Forward</PhoneLocalButton>
         <ActionControl action="window.focus"><button className="nav-row" role="menuitem" onClick={() => choose(() => setSwitcher(true))}>All windows and Desk</button></ActionControl>
-        {frame && tabsForFrame(frame).length > 1 && tab && <ActionControl action="tab.close"><button className="nav-row" role="menuitem" data-action="phone-close-tab" onClick={() => choose(() => onCloseTab(frame.id, tab.id))}>Close tab</button></ActionControl>}
-        {frame && <ActionControl action="window.close"><button className="nav-row" role="menuitem" data-action="phone-close-window" onClick={() => choose(() => onClose(frame.id))}>Close window</button></ActionControl>}
+        {frame && (() => {
+          const frameTabs = tabsForFrame(frame)
+          const label = tab && featureId(tab) === "notifications" ? "Inbox" : windowTitle(frame).trim()
+          if (frameTabs.length > 1 && tab) {
+            return <>
+              <ActionControl action="tab.close"><button className="nav-row" role="menuitem" data-action="phone-close-tab" onClick={() => choose(() => onCloseTab(frame.id, tab.id))}>{label ? `Close ${label}` : "Close tab"}</button></ActionControl>
+              <ActionControl action="window.close"><button className="nav-row" role="menuitem" data-action="phone-close-window" onClick={() => choose(() => onClose(frame.id))}>Close all {frameTabs.length} tabs</button></ActionControl>
+            </>
+          }
+          return <ActionControl action="window.close"><button className="nav-row" role="menuitem" data-action="phone-close-window" onClick={() => choose(() => onClose(frame.id))}>{label ? `Close ${label}` : "Close window"}</button></ActionControl>
+        })()}
       </> : <>
         <ActionControl action="shortcuts.open"><button className="nav-row" role="menuitem" onClick={() => choose(shortcuts)}>Shortcuts</button></ActionControl>
         {isFullscreenAvailable() && <ActionControl action="shell.fullscreen"><button className="nav-row" role="menuitem" onClick={() => choose(toggleFullscreen)}>{fullscreen ? "Exit full screen" : "Enter full screen"}</button></ActionControl>}

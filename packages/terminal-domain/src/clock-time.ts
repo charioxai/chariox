@@ -20,3 +20,8 @@ export const dayAndClockTime = format({ month: "short", day: "numeric", ...clock
 export const dateAndClockTime = format({ year: "numeric", month: "short", day: "numeric", ...clock })
 /** "12/23/2026, 08:41:07" */
 export const exactDateTime = format({ ...numericDate, ...clock, second: "2-digit" })
+
+/** Quiet hours mirror the native time input, which follows the browser locale. */
+export function formatQuietHoursClock(hour: number, minute: number, locale?: string): string {
+  return new Intl.DateTimeFormat(locale, clock).format(new Date(2000, 0, 1, hour, minute))
+}

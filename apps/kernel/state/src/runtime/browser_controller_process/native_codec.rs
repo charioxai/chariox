@@ -1,6 +1,13 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 497: whether this kernel's native video codec loads on its host. That belongs to the kernel build and the
 //! host, not to a controller: the kernel asks its own bounded probe once per process, in the background at start.
 //! Controller start never runs or waits for it; health names the missing codec once the probe has said so.
+//! Row 1572: when the probe shows bundled codecs loaded and only Cisco OpenH264 is missing (with `browser.h264` on
+//! and no explicit operator override), the same background thread installs OpenH264 once so the first Browser window
+//! and concurrent Vault fills do not wait on a cold download.
+#[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 #[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
 use std::{process::Stdio, time::Duration};
@@ -8,6 +15,15 @@ use std::{process::Stdio, time::Duration};
 /// Set once the kernel's probe found that its codec library does not load here; unset while the probe runs, when the
 /// codec loads, and when the probe could not tell (it timed out or did not run).
 static UNAVAILABLE: OnceLock<()> = OnceLock::new();
+/// Set when the startup probe saw bundled codecs load cleanly and only Cisco OpenH264 was missing.
+#[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
+static OPENH264_INSTALL_NEEDED: AtomicBool = AtomicBool::new(false);
+/// Prevents duplicate concurrent background OpenH264 installs inside this kernel process.
+#[cfg(all(feature = "native-display", target_os = "linux"))]
+static OPENH264_INSTALL_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Set once the background OpenH264 installer succeeds in this kernel process.
+#[cfg(all(feature = "native-display", target_os = "linux"))]
+static OPENH264_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// This kernel's native video codec does not load on its host: every region and page video is refused, so the Room
 /// Browser shows stills.
@@ -16,8 +32,10 @@ pub fn native_codec_unavailable() -> bool {
 }
 
 /// Kernel start: probe this kernel's codec in the background, with the environment its browser workers get.
+/// When `h264` is enabled and only Cisco OpenH264 is missing (no explicit override), pre-installs OpenH264 on that
+/// same background thread so the first Browser window does not wait on a cold download.
 #[cfg(all(feature = "native-display", target_os = "linux"))]
-pub fn start_native_codec_probe() {
+pub fn start_native_codec_probe(h264: bool) {
     // Production probes this exact kernel ELF. Test harnesses name the separately built production ELF because libtest
     // owns their entry.
     let executable = if chariox_kernel_base::is_test_harness() {
@@ -33,11 +51,35 @@ pub fn start_native_codec_probe() {
         );
         return;
     };
-    probe_in_background(move || {
-        let mut load = std::process::Command::new(executable);
-        load.arg("--display-native-codec-load");
-        run_native_codec_probe(load, std::env::vars_os(), NATIVE_CODEC_PROBE_DEADLINE)
-    });
+    let explicit_override = has_explicit_codec_override(std::env::vars_os());
+    let allow_background_install =
+        h264 && !explicit_override && !chariox_kernel_base::is_test_harness();
+    probe_and_warm_in_background(
+        move || {
+            let mut load = std::process::Command::new(executable);
+            load.arg("--display-native-codec-load");
+            run_native_codec_probe(load, std::env::vars_os(), NATIVE_CODEC_PROBE_DEADLINE)
+        },
+        allow_background_install,
+        run_openh264_background_install,
+    );
+}
+
+/// Called when the owner turns `browser.h264` back on at runtime: if the startup probe showed only OpenH264 was
+/// missing and it has not been installed yet, start the one-time background download off the request path.
+#[cfg(all(feature = "native-display", target_os = "linux"))]
+pub fn maybe_warm_openh264_in_background() {
+    if native_codec_unavailable()
+        || !OPENH264_INSTALL_NEEDED.load(Ordering::Acquire)
+        || OPENH264_INSTALLED.load(Ordering::Acquire)
+        || has_explicit_codec_override(std::env::vars_os())
+        || chariox_kernel_base::is_test_harness()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("native-codec-install".into())
+        .spawn(run_openh264_background_install);
 }
 
 /// Runs `probe` (exit status, stdout, stderr of the kernel's bounded probe) on its own thread and records its answer.
@@ -45,12 +87,27 @@ pub fn start_native_codec_probe() {
 pub fn probe_in_background(
     probe: impl FnOnce() -> (i32, Vec<u8>, Vec<u8>) + Send + 'static,
 ) -> Option<std::thread::JoinHandle<()>> {
+    probe_and_warm_in_background(probe, false, || {})
+}
+
+#[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
+fn probe_and_warm_in_background(
+    probe: impl FnOnce() -> (i32, Vec<u8>, Vec<u8>) + Send + 'static,
+    allow_background_install: bool,
+    install: impl FnOnce() + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
     let spawned = std::thread::Builder::new()
         .name("native-codec-probe".into())
         .spawn(move || {
             let (status, _, stderr) = probe();
-            if codec_does_not_load(status, &String::from_utf8_lossy(&stderr)) {
+            let stderr_text = String::from_utf8_lossy(&stderr);
+            if codec_does_not_load(status, &stderr_text) {
                 let _ = UNAVAILABLE.set(());
+            } else if needs_openh264_install(status, &stderr_text) {
+                OPENH264_INSTALL_NEEDED.store(true, Ordering::Release);
+                if allow_background_install {
+                    install();
+                }
             }
         });
     match spawned {
@@ -63,6 +120,97 @@ pub fn probe_in_background(
             );
             None
         }
+    }
+}
+
+/// True when the kernel probe confirmed bundled codec libraries loaded cleanly and only Cisco OpenH264 is missing.
+#[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
+fn needs_openh264_install(status: i32, stderr: &str) -> bool {
+    status != 0
+        && status != NATIVE_CODEC_PROBE_TIMED_OUT
+        && stderr
+            .lines()
+            .any(|line| line.trim() == "MD-DISPLAY: native stage native_codec_unavailable")
+}
+
+/// Explicit operator library or encoder overrides never trigger a Cisco OpenH264 download.
+#[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
+fn has_explicit_codec_override(
+    environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> bool {
+    environment.into_iter().any(|(key, value)| {
+        !value.is_empty()
+            && (key == "CHARIOX_BROWSER_DISPLAY_OPENH264"
+                || key == "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER")
+    })
+}
+
+#[cfg(all(feature = "native-display", target_os = "linux"))]
+const NATIVE_CODEC_INSTALL_DEADLINE: Duration = Duration::from_secs(45);
+
+#[cfg(all(feature = "native-display", target_os = "linux"))]
+fn run_openh264_background_install() {
+    if OPENH264_INSTALLED.load(Ordering::Acquire) {
+        return;
+    }
+    if OPENH264_INSTALL_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    struct ResetRunning;
+    impl Drop for ResetRunning {
+        fn drop(&mut self) {
+            OPENH264_INSTALL_RUNNING.store(false, Ordering::Release);
+        }
+    }
+    let _reset = ResetRunning;
+
+    let state_dir = crate::config::default_state_dir();
+    let host_script =
+        match crate::runtime::kernel_browser_assets::materialize(&state_dir.join("kernel-browser"))
+        {
+            Ok(script) => script,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.browser_controller",
+                    "background OpenH264 installer could not materialize assets",
+                    serde_json::json!({ "error": error }),
+                );
+                return;
+            }
+        };
+    let Some(assets_dir) = host_script.parent() else {
+        return;
+    };
+    let installer = assets_dir.join("install-display-codec.py");
+    let codec_root = state_dir.join("browser/display-codecs");
+    let python = std::env::var_os("CHARIOX_BROWSER_DISPLAY_PYTHON")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("python3"));
+    let mut command = std::process::Command::new(python);
+    command.arg(&installer).arg("--root").arg(&codec_root);
+    let (status, stdout, stderr) =
+        run_native_codec_probe(command, std::env::vars_os(), NATIVE_CODEC_INSTALL_DEADLINE);
+    let expected = codec_root.join("libopenh264.so.8");
+    let installed_path = String::from_utf8_lossy(&stdout).trim().to_string();
+    if status == 0 && installed_path == expected.to_string_lossy() {
+        OPENH264_INSTALLED.store(true, Ordering::Release);
+        crate::logging::info_with_fields(
+            "daemon.browser_controller",
+            "background OpenH264 display codec ready",
+            serde_json::json!({ "codec_root": codec_root.display().to_string() }),
+        );
+    } else {
+        crate::logging::warn_with_fields(
+            "daemon.browser_controller",
+            "background OpenH264 display codec install did not complete; Browser will retry on demand",
+            serde_json::json!({
+                "status": status,
+                "stderr": String::from_utf8_lossy(&stderr).trim().chars().take(256).collect::<String>(),
+            }),
+        );
     }
 }
 
@@ -150,11 +298,16 @@ pub fn run_native_codec_probe(
 #[cfg(test)]
 mod tests {
     use super::{
-        codec_does_not_load, native_codec_unavailable, probe_in_background, run_native_codec_probe,
-        NATIVE_CODEC_PROBE_TIMED_OUT,
+        codec_does_not_load, has_explicit_codec_override, native_codec_unavailable,
+        needs_openh264_install, probe_and_warm_in_background, probe_in_background,
+        run_native_codec_probe, NATIVE_CODEC_PROBE_TIMED_OUT,
     };
     use crate::runtime::browser_controller_process::{
         BrowserControllerProcessBackend as _, BrowserControllerProcessStdioBackend,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
     };
     use std::time::Duration;
 
@@ -315,5 +468,92 @@ done
             (status, String::from_utf8_lossy(&stdout).trim()),
             (0, "none libx264 /usr/lib/x86_64-linux-gnu/dri")
         );
+    }
+
+    // Row 1572: when the startup probe shows bundled codecs loaded and only Cisco OpenH264 is missing,
+    // the background thread installs OpenH264 iff `browser.h264` is enabled and no explicit override is set.
+    #[test]
+    fn row_1572_background_openh264_install_runs_only_for_missing_openh264_with_h264_enabled() {
+        let missing_openh264 = "MD-DISPLAY: native codec unavailable: missing OpenH264 ABI 8 library /opt/chariox/libopenh264.so.8 (not found)\nMD-DISPLAY: native stage native_codec_unavailable\n";
+        let incompatible = "MD-DISPLAY: native codec unavailable: missing bundled release library /opt/chariox/libavutil.so.59\nMD-DISPLAY: native stage native_codec_incompatible\n";
+        assert!(needs_openh264_install(1, missing_openh264));
+        assert!(!needs_openh264_install(0, ""));
+        assert!(!needs_openh264_install(1, incompatible));
+        assert!(!needs_openh264_install(
+            NATIVE_CODEC_PROBE_TIMED_OUT,
+            "MD-DISPLAY: native codec probe timed out\n"
+        ));
+
+        let env_from = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)))
+                .collect::<Vec<_>>()
+        };
+        assert!(!has_explicit_codec_override(env_from(&[(
+            "PATH", "/usr/bin"
+        )])));
+        assert!(!has_explicit_codec_override(env_from(&[(
+            "CHARIOX_BROWSER_DISPLAY_OPENH264",
+            "",
+        )])));
+        assert!(has_explicit_codec_override(env_from(&[(
+            "CHARIOX_BROWSER_DISPLAY_OPENH264",
+            "/custom/libopenh264.so.8",
+        )])));
+        assert!(has_explicit_codec_override(env_from(&[(
+            "CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER",
+            "libx264",
+        )])));
+
+        // 1. Missing OpenH264 + allow_background_install=true -> installs in background.
+        let installs = Arc::new(AtomicUsize::new(0));
+        let installs_clone = Arc::clone(&installs);
+        let thread = probe_and_warm_in_background(
+            move || (1, Vec::new(), missing_openh264.as_bytes().to_vec()),
+            true,
+            move || {
+                installs_clone.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .expect("probe thread starts");
+        thread.join().unwrap();
+        assert_eq!(installs.load(Ordering::SeqCst), 1);
+
+        // 2. Missing OpenH264 + allow_background_install=false (e.g. browser.h264=false or explicit override) -> no install.
+        let installs_disabled = Arc::new(AtomicUsize::new(0));
+        let installs_disabled_clone = Arc::clone(&installs_disabled);
+        let thread = probe_and_warm_in_background(
+            move || (1, Vec::new(), missing_openh264.as_bytes().to_vec()),
+            false,
+            move || {
+                installs_disabled_clone.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .expect("probe thread starts");
+        thread.join().unwrap();
+        assert_eq!(installs_disabled.load(Ordering::SeqCst), 0);
+
+        // 3. Already loaded (status 0) or timed out (status 75) -> no install even when allowed.
+        for (status, stderr) in [
+            (0, ""),
+            (
+                NATIVE_CODEC_PROBE_TIMED_OUT,
+                "MD-DISPLAY: native codec probe timed out\n",
+            ),
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let count_clone = Arc::clone(&count);
+            let thread = probe_and_warm_in_background(
+                move || (status, Vec::new(), stderr.as_bytes().to_vec()),
+                true,
+                move || {
+                    count_clone.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .expect("probe thread starts");
+            thread.join().unwrap();
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+        }
     }
 }

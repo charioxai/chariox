@@ -7,7 +7,6 @@ use super::camera_deleted;
 use super::camera_linux::LinuxCameraBackend;
 use super::camera_media;
 use super::camera_mock::VirtualCameraBackend;
-use super::camera_thermal::CAMERA_THERMAL_STOP_CODE;
 use super::panel::{Followed, Panels};
 use crate::error::DaemonError;
 use crate::local::{
@@ -52,10 +51,6 @@ pub trait CameraBackend: Send + Sync {
     fn service_name(&self) -> &'static str;
     /// Let go of the camera when the viewfinder closes (a backend that keeps a pipeline running closes it).
     fn stop_preview(&self) {}
-    /// Check whether thermal protection requires pausing or refusing the live viewfinder.
-    fn check_viewfinder_thermal_stop(&self) -> Result<(), DaemonError> {
-        Ok(())
-    }
     /// Fast in-memory cached camera list when fresh (or while an active viewfinder holds the sensor),
     /// allowing preview frames to skip a `spawn_blocking` dispatch.
     fn cached_cameras(&self) -> Option<Vec<CameraDevice>> {
@@ -496,15 +491,6 @@ impl CameraController {
                 Ok(CameraResult::State { state })
             }
             CameraCommand::StartViewfinder { camera_id, lens } => {
-                {
-                    let backend = self.backend.clone();
-                    tokio::task::spawn_blocking(move || backend.check_viewfinder_thermal_stop())
-                        .await
-                        .map_err(|_| DaemonError::MachineRequest {
-                            code: "camera_unavailable".into(),
-                            message: "Camera thermal check stopped unexpectedly.".into(),
-                        })??;
-                }
                 let cameras = self.discover_cameras().await?;
                 let (session_seq, selected, res, zoom) = {
                     let mut guard = self.lock_inner()?;
@@ -590,7 +576,7 @@ impl CameraController {
                 Ok(CameraResult::State { state })
             }
             CameraCommand::PreviewFrame {} => {
-                let mut frame = self.capture_preview_frame(panels).await?;
+                let mut frame = self.capture_preview_frame().await?;
                 let state = self.build_state_inner(DEFAULT_GALLERY_LIMIT, true).await?;
                 frame.revision = state.revision;
                 Ok(CameraResult::Preview { frame, state })
@@ -920,9 +906,9 @@ impl CameraController {
     /// `CameraPreviewFrame` with the current `revision` and skips `build_state` / gallery scanning.
     pub async fn preview_frame_only(
         self: &Arc<Self>,
-        panels: &Panels,
+        _panels: &Panels,
     ) -> Result<CameraPreviewFrame, DaemonError> {
-        self.capture_preview_frame(panels).await
+        self.capture_preview_frame().await
     }
 
     /// Size-bounded media preview/thumbnail for the built-in Camera App (`device.camera` broker).
@@ -1073,10 +1059,7 @@ impl CameraController {
         Some((warm_res, warm_zoom))
     }
 
-    async fn capture_preview_frame(
-        self: &Arc<Self>,
-        panels: &Panels,
-    ) -> Result<CameraPreviewFrame, DaemonError> {
+    async fn capture_preview_frame(self: &Arc<Self>) -> Result<CameraPreviewFrame, DaemonError> {
         let epoch = {
             let guard = self.lock_inner()?;
             if !guard.active.viewfinder_open {
@@ -1152,38 +1135,6 @@ impl CameraController {
                         }
                     }
                     output
-                }
-                Ok(Err(err))
-                    if matches!(
-                        &err,
-                        DaemonError::MachineRequest { code, .. }
-                            if code == CAMERA_THERMAL_STOP_CODE
-                    ) =>
-                {
-                    let mut disable_torch = false;
-                    if let Ok(mut guard) = self.inner.lock() {
-                        guard.active.viewfinder_open = false;
-                        guard.viewfinder_last_activity = None;
-                        guard.viewfinder_epoch = guard.viewfinder_epoch.wrapping_add(1);
-                        if guard.in_flight_captures == 0 {
-                            guard.active.in_use = false;
-                            guard.active.recording = false;
-                            guard.active.active_camera_id = None;
-                            guard.active.actor = None;
-                            guard.active.since_ms = None;
-                        }
-                        if guard.config.settings.flash == CameraFlashMode::Torch {
-                            guard.config.settings.flash = CameraFlashMode::Off;
-                            disable_torch = true;
-                            let _ = save_persisted_config(&self.settings_path, &guard.config);
-                        }
-                    }
-                    if disable_torch {
-                        let backend = self.backend.clone();
-                        let _ = tokio::task::spawn_blocking(move || backend.set_torch(false)).await;
-                    }
-                    self.bump_revision(panels);
-                    return Err(err);
                 }
                 Ok(Err(err)) => {
                     // Refresh activity before dropping capture_lock so a slow failing preview (e.g. a

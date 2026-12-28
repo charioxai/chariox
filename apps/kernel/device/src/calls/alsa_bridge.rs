@@ -210,16 +210,242 @@ impl AlsaCallBridge {
     pub fn open_sink(&self, handle: &BridgeHandle) -> Result<AlsaCallAudioSink, DaemonError> {
         Ok(AlsaCallAudioSink::new(self.streams(handle)?))
     }
+
+    pub(super) fn arecord_binary(&self) -> &str {
+        &self.arecord_binary
+    }
+
+    /// Opens a level-only reader on the cellular uplink tap (`MultiMedia5` / `VOICE_RECORD_TX`).
+    pub(super) fn open_uplink_level_tap(
+        &self,
+        device: &str,
+        sample_rate_hz: u32,
+        channels: u16,
+        audible_peak: u16,
+    ) -> Result<UplinkLevelTap, DaemonError> {
+        let config = AlsaCallConfig {
+            capture_device: device.to_string(),
+            playback_device: device.to_string(),
+            sample_rate_hz,
+            channels,
+            capture_period_us: self.capture_period_us,
+            capture_buffer_us: self.capture_buffer_us,
+            playback_period_us: self.playback_period_us,
+            playback_buffer_us: self.playback_buffer_us,
+            playback_start_delay_us: self.playback_start_delay_us,
+            arecord_binary: self.arecord_binary.clone(),
+            aplay_binary: self.aplay_binary.clone(),
+            sound_service_player: None,
+        };
+        config.validate()?;
+        UplinkLevelTap::spawn(&config, audible_peak)
+    }
+}
+
+/// Level-only background reader on `VOICE_RECORD_TX` (`MultiMedia5`); stores no PCM samples.
+pub(super) struct UplinkLevelTap {
+    config: AlsaCallConfig,
+    audible_peak: u16,
+    epoch: Instant,
+    frames: Arc<AtomicU64>,
+    recent_peak: Arc<std::sync::atomic::AtomicU16>,
+    last_frame_ms: Arc<AtomicU64>,
+    last_loud_ms: Arc<AtomicU64>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    logged_error: Arc<std::sync::atomic::AtomicBool>,
+    player: RunningPlayer,
+    reader: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl UplinkLevelTap {
+    fn spawn(config: &AlsaCallConfig, audible_peak: u16) -> Result<Self, DaemonError> {
+        let tap = Self {
+            config: config.clone(),
+            audible_peak,
+            epoch: Instant::now(),
+            frames: Arc::new(AtomicU64::new(0)),
+            recent_peak: Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            // 0 means no frame seen yet; timestamps are stored as `elapsed_ms + 1`.
+            last_frame_ms: Arc::new(AtomicU64::new(0)),
+            last_loud_ms: Arc::new(AtomicU64::new(0)),
+            alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            logged_error: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            player: Arc::new(Mutex::new(None)),
+            reader: Mutex::new(None),
+        };
+        let handle = tap.spawn_reader_thread()?;
+        *tap.reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        Ok(tap)
+    }
+
+    fn spawn_reader_thread(&self) -> Result<JoinHandle<()>, DaemonError> {
+        let mut capture = AlsaCallCapture::spawn_with_stderr(&self.config, true)?;
+        let pid = capture.child.as_ref().map(Child::id);
+        *lock_player(&self.player) = pid;
+        self.last_frame_ms.store(0, Ordering::Release);
+        self.last_loud_ms.store(0, Ordering::Release);
+        self.alive.store(true, Ordering::Release);
+
+        let epoch = self.epoch;
+        let audible_peak = self.audible_peak;
+        let device = self.config.capture_device.clone();
+        let t_frames = Arc::clone(&self.frames);
+        let t_peak = Arc::clone(&self.recent_peak);
+        let t_last_frame = Arc::clone(&self.last_frame_ms);
+        let t_loud = Arc::clone(&self.last_loud_ms);
+        let t_alive = Arc::clone(&self.alive);
+        let t_stopped = Arc::clone(&self.stopped);
+        let t_logged_error = Arc::clone(&self.logged_error);
+        let t_player = Arc::clone(&self.player);
+        let frame_bytes =
+            (self.config.sample_rate_hz as usize * self.config.channels as usize * 2 / 50).max(320);
+
+        std::thread::Builder::new()
+            .name("call-uplink-proof".to_string())
+            .spawn(move || {
+                let mut buf = vec![0u8; frame_bytes];
+                let mut read_error: Option<String> = None;
+                while !t_stopped.load(Ordering::Acquire) {
+                    match capture.read_16khz_frame(&mut buf) {
+                        Ok(0) => break,
+                        Err(error) => {
+                            read_error = Some(error.to_string());
+                            break;
+                        }
+                        Ok(n) => {
+                            let peak = super::uplink_proof::pcm16_peak(&buf[..n]);
+                            let ms = epoch.elapsed().as_millis().min(u128::from(u64::MAX - 1))
+                                as u64
+                                + 1;
+                            t_frames.fetch_add(1, Ordering::Relaxed);
+                            t_peak.store(peak, Ordering::Relaxed);
+                            t_last_frame.store(ms, Ordering::Release);
+                            if peak >= audible_peak {
+                                t_loud.store(ms, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+                t_alive.store(false, Ordering::Release);
+                lock_player(&t_player).take();
+                let (exit_code, stderr_text) = capture.finish_and_read_stderr();
+                if !t_stopped.load(Ordering::Acquire)
+                    && !t_logged_error.swap(true, Ordering::AcqRel)
+                {
+                    let detail = if !stderr_text.is_empty() {
+                        stderr_text
+                    } else if let Some(err) = read_error {
+                        err
+                    } else {
+                        "recorder exited".to_string()
+                    };
+                    crate::logging::warn_with_fields(
+                        "calls.audio",
+                        "uplink level recorder stopped",
+                        serde_json::json!({
+                            "device": device,
+                            "frames": t_frames.load(Ordering::Relaxed),
+                            "exit_code": exit_code,
+                            "error": detail,
+                        }),
+                    );
+                }
+            })
+            .map_err(|error| {
+                self.alive.store(false, Ordering::Release);
+                lock_player(&self.player).take();
+                super::refuse(
+                    "calls_audio_capture_failed",
+                    format!("Cannot start uplink level monitor thread: {error}."),
+                    true,
+                )
+            })
+    }
+
+    /// Restarts a stopped recorder once when the voice path is reopened later in the same call.
+    /// Does nothing if the recorder is still running or the call has ended; never loops.
+    pub(super) fn restart_if_stopped(&self) {
+        if self.alive.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.alive.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(finished) = guard.take() {
+            let _ = finished.join();
+        }
+        match self.spawn_reader_thread() {
+            Ok(handle) => *guard = Some(handle),
+            Err(error) => {
+                if !self.logged_error.swap(true, Ordering::AcqRel) {
+                    crate::logging::warn_with_fields(
+                        "calls.audio",
+                        "uplink level recorder could not restart",
+                        serde_json::json!({
+                            "device": self.config.capture_device,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn read_level(&self, freshness_ms: u64) -> (u64, u16, bool, bool) {
+        let frames = self.frames.load(Ordering::Relaxed);
+        let peak = self.recent_peak.load(Ordering::Relaxed);
+        let alive = self.alive.load(Ordering::Acquire);
+        let frame_mark = self.last_frame_ms.load(Ordering::Acquire);
+        let loud_mark = self.last_loud_ms.load(Ordering::Acquire);
+        let now_ms = self.epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let measured_within = alive
+            && frames > 0
+            && frame_mark != 0
+            && now_ms.saturating_sub(frame_mark - 1) <= freshness_ms;
+        let loud_within = loud_mark != 0 && now_ms.saturating_sub(loud_mark - 1) <= freshness_ms;
+        (frames, peak, loud_within, measured_within)
+    }
+}
+
+impl Drop for UplinkLevelTap {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        end_player(&self.player);
+        if let Some(reader) = self
+            .reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = reader.join();
+        }
+    }
 }
 
 /// Active `arecord` child streaming raw 16 kHz mono s16le downlink PCM from the modem DSP.
 pub struct AlsaCallCapture {
     child: Option<Child>,
     stdout: Option<ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
 }
 
 impl AlsaCallCapture {
     fn spawn(config: &AlsaCallConfig) -> Result<Self, DaemonError> {
+        Self::spawn_with_stderr(config, false)
+    }
+
+    fn spawn_with_stderr(
+        config: &AlsaCallConfig,
+        capture_stderr: bool,
+    ) -> Result<Self, DaemonError> {
         let mut command = crate::process_spawn::command(&config.arecord_binary);
         command
             .arg("-D")
@@ -238,7 +464,11 @@ impl AlsaCallCapture {
             .arg("-")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if capture_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         let mut child = command.spawn().map_err(|error| {
             super::refuse(
                 "calls_audio_capture_failed",
@@ -250,17 +480,59 @@ impl AlsaCallCapture {
             )
         })?;
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         Ok(Self {
             child: Some(child),
             stdout,
+            stderr,
         })
     }
 
     fn terminate(&mut self) {
         self.stdout.take();
+        self.stderr.take();
         if let Some(mut child) = self.child.take() {
             terminate_and_reap(&mut child);
         }
+    }
+
+    /// Reaps the child process (capturing its exit code if already exited) and reads up to 512
+    /// bytes of bounded error text from stderr once the pipe's write end is closed.
+    fn finish_and_read_stderr(&mut self) -> (Option<i32>, String) {
+        self.stdout.take();
+        let exit_code = if let Some(mut child) = self.child.take() {
+            let mut status = None;
+            for _ in 0..10 {
+                match child.try_wait() {
+                    Ok(Some(found)) => {
+                        status = Some(found);
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+            if let Some(found) = status {
+                found.code()
+            } else {
+                terminate_and_reap(&mut child);
+                None
+            }
+        } else {
+            None
+        };
+        let mut text = String::new();
+        if let Some(stderr) = self.stderr.take() {
+            let mut buf = Vec::new();
+            let _ = stderr.take(512).read_to_end(&mut buf);
+            text = String::from_utf8_lossy(&buf)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+        }
+        (exit_code, text)
     }
 }
 
@@ -357,9 +629,17 @@ impl PlaybackPauses {
     }
 }
 
+/// Player starts attributed to the reply (`turn`) whose write or warm caused them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct TurnSpawns {
+    pub turn: u64,
+    pub count: u64,
+}
+
 enum WriterCommand {
     Warm {
         generation: u64,
+        turn: u64,
         ack: std::sync::mpsc::SyncSender<Result<(), String>>,
     },
     ResetFinished {
@@ -368,6 +648,7 @@ enum WriterCommand {
     },
     Write {
         generation: u64,
+        turn: u64,
         pcm: Vec<u8>,
     },
     FinishTurn {
@@ -547,11 +828,12 @@ fn run_aplay_writer(
     pauses: Arc<PlaybackPauses>,
     epoch: Instant,
     spawns: Arc<AtomicU64>,
+    turn_spawns: Arc<Mutex<TurnSpawns>>,
     last_error: Arc<Mutex<Option<String>>>,
     player: RunningPlayer,
 ) {
     let mut active: Option<ActivePlayback> = None;
-    let ensure_ready = |active: &mut Option<ActivePlayback>| -> Result<(), String> {
+    let ensure_ready = |active: &mut Option<ActivePlayback>, turn: u64| -> Result<(), String> {
         if let Some(proc) = active.as_mut() {
             let ended = {
                 let mut running = lock_player(&player);
@@ -572,6 +854,14 @@ fn run_aplay_writer(
                     *lock_player(&player) = Some(proc.child.id());
                     *active = Some(proc);
                     spawns.fetch_add(1, Ordering::Relaxed);
+                    let mut recorded = turn_spawns
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if recorded.turn == turn {
+                        recorded.count += 1;
+                    } else {
+                        *recorded = TurnSpawns { turn, count: 1 };
+                    }
                 }
                 Err(error) => return Err(error.to_string()),
             }
@@ -582,12 +872,13 @@ fn run_aplay_writer(
         match cmd {
             WriterCommand::Warm {
                 generation: cmd_gen,
+                turn,
                 ack,
             } => {
                 let res = if cmd_gen != generation.load(Ordering::Acquire) {
                     Ok(())
                 } else {
-                    ensure_ready(&mut active)
+                    ensure_ready(&mut active, turn)
                 };
                 let _ = ack.send(res);
             }
@@ -604,13 +895,14 @@ fn run_aplay_writer(
             }
             WriterCommand::Write {
                 generation: cmd_gen,
+                turn,
                 pcm,
             } => {
                 queued_writes.fetch_sub(1, Ordering::AcqRel);
                 if cmd_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
-                if let Err(message) = ensure_ready(&mut active) {
+                if let Err(message) = ensure_ready(&mut active, turn) {
                     *last_error
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
@@ -670,6 +962,7 @@ pub struct AlsaCallAudioSink {
     queued_writes: Arc<AtomicUsize>,
     underruns: Arc<AtomicU64>,
     spawns: Arc<AtomicU64>,
+    turn_spawns: Arc<Mutex<TurnSpawns>>,
     last_error: Arc<Mutex<Option<String>>>,
     player: RunningPlayer,
 }
@@ -683,12 +976,14 @@ impl AlsaCallAudioSink {
         let pauses = Arc::new(PlaybackPauses::default());
         let epoch = Instant::now();
         let spawns = Arc::new(AtomicU64::new(0));
+        let turn_spawns = Arc::new(Mutex::new(TurnSpawns::default()));
         let last_error = Arc::new(Mutex::new(None));
         let thread_gen = Arc::clone(&generation);
         let thread_queued = Arc::clone(&queued_writes);
         let thread_underruns = Arc::clone(&underruns);
         let thread_pauses = Arc::clone(&pauses);
         let thread_spawns = Arc::clone(&spawns);
+        let thread_turn_spawns = Arc::clone(&turn_spawns);
         let thread_err = Arc::clone(&last_error);
         let player = RunningPlayer::default();
         let thread_player = Arc::clone(&player);
@@ -704,6 +999,7 @@ impl AlsaCallAudioSink {
                     thread_pauses,
                     epoch,
                     thread_spawns,
+                    thread_turn_spawns,
                     thread_err,
                     thread_player,
                 );
@@ -716,20 +1012,20 @@ impl AlsaCallAudioSink {
             queued_writes,
             underruns,
             spawns,
+            turn_spawns,
             last_error,
             player,
         }
     }
 
-    fn tx_lock(&self) -> MutexGuard<'_, Option<std::sync::mpsc::Sender<WriterCommand>>> {
-        self.tx
+    pub(super) fn turn_spawns(&self) -> TurnSpawns {
+        *self
+            .turn_spawns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-}
 
-impl CallAudioSink for AlsaCallAudioSink {
-    fn warm_playback(&self) -> Result<(), DaemonError> {
+    pub(super) fn warm_playback_for_turn(&self, turn: u64) -> Result<(), DaemonError> {
         let Some(sender) = self.tx_lock().clone() else {
             return Err(super::refuse(
                 "calls_audio_playback_failed",
@@ -742,6 +1038,7 @@ impl CallAudioSink for AlsaCallAudioSink {
         sender
             .send(WriterCommand::Warm {
                 generation,
+                turn,
                 ack: ack_tx,
             })
             .map_err(|_| {
@@ -758,25 +1055,11 @@ impl CallAudioSink for AlsaCallAudioSink {
         }
     }
 
-    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
-        let Some(sender) = self.tx_lock().clone() else {
-            return Ok(());
-        };
-        let generation = self.generation.load(Ordering::Acquire);
-        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-        if sender
-            .send(WriterCommand::ResetFinished {
-                generation,
-                ack: ack_tx,
-            })
-            .is_ok()
-        {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
-        }
-        Ok(())
-    }
-
-    fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+    pub(super) fn write_16khz_pcm_for_turn(
+        &self,
+        turn: u64,
+        pcm_16khz_s16le: &[u8],
+    ) -> Result<(), DaemonError> {
         if pcm_16khz_s16le.is_empty() {
             return Ok(());
         }
@@ -810,6 +1093,7 @@ impl CallAudioSink for AlsaCallAudioSink {
         if sender
             .send(WriterCommand::Write {
                 generation,
+                turn,
                 pcm: pcm_16khz_s16le.to_vec(),
             })
             .is_err()
@@ -822,6 +1106,40 @@ impl CallAudioSink for AlsaCallAudioSink {
             ));
         }
         Ok(())
+    }
+
+    fn tx_lock(&self) -> MutexGuard<'_, Option<std::sync::mpsc::Sender<WriterCommand>>> {
+        self.tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl CallAudioSink for AlsaCallAudioSink {
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        self.warm_playback_for_turn(0)
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        let Some(sender) = self.tx_lock().clone() else {
+            return Ok(());
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if sender
+            .send(WriterCommand::ResetFinished {
+                generation,
+                ack: ack_tx,
+            })
+            .is_ok()
+        {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        }
+        Ok(())
+    }
+
+    fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+        self.write_16khz_pcm_for_turn(0, pcm_16khz_s16le)
     }
 
     fn finish_turn_playback(&self) -> Result<(), DaemonError> {

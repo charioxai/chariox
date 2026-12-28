@@ -43,13 +43,17 @@ impl KernelRuntimeState {
 
     /// A prompt that is still active and waiting on provider delivery — or marked interrupted on
     /// a native decision at shutdown — is owned by live dispatch or restart recovery; the timeout
-    /// sweep must not prematurely classify it as accepted before the provider takes it.
+    /// sweep must not prematurely classify it as accepted before the provider takes it. The same
+    /// holds while the start it asked for is still being prepared.
     fn delivery_still_in_flight(&self, event: &InboxEvent) -> bool {
         let Some(prompt) = event.prompt_id.as_deref() else {
             return false;
         };
         if event.target_prompt_id.is_some() {
             return false;
+        }
+        if self.prompt_start_is_prepared(&event.room_id, &event.agent_id) {
+            return true;
         }
         self.owned
             .session_store

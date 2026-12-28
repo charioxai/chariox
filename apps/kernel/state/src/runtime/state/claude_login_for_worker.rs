@@ -119,8 +119,13 @@ impl KernelRuntimeState {
         if crate::provider::canonical_provider_family(&request.provider) != Some("claude") {
             return Ok(());
         }
+        // Cloud never lists the worker of a slice, so its next list cannot help, and the Room waits.
+        let slice = self
+            .owned
+            .slice_store
+            .resolve_by_worker_kernel_ref(worker_ref);
         // A refusal here is the existing spawn path's to report.
-        let Ok(Some(_)) = self.resolve_peer_kernel(worker_ref).await else {
+        let Ok(Some(_)) = self.look_for_peer(worker_ref, slice.is_none()).await else {
             return Ok(());
         };
         let config = self.config_snapshot().await;

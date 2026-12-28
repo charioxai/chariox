@@ -208,6 +208,14 @@ fn prefixed_token(
     let body = |prefix: &[u8], minimum: usize| {
         token.starts_with(prefix) && token.len() - prefix.len() >= minimum
     };
+    // A watched command can print its CLI credential without a variable name.
+    if body(b"chx_act_", 1) && bytes.get(end) == Some(&b'.') {
+        return Some(Hit {
+            start,
+            end: run_end(bytes, end + 1),
+            kind: "agent-cli",
+        });
+    }
     if body(b"sk-ant-", 20) {
         return hit("anthropic-key");
     }

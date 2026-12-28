@@ -1,6 +1,7 @@
 //! Runtime health and restart intent on the sole kernel writer. These rows do
 //! not approve installations or replace package, publisher or process proofs.
 mod store;
+pub use store::restart_allowed;
 #[cfg(test)]
 mod tests;
 

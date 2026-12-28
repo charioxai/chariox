@@ -1,5 +1,6 @@
 //! MP-08/MP-10/MP-11: owned confirmation on a connected, reauthenticated relay.
 use crate::runtime::router::CommandRouter;
+use crate::transport::relay_client::connection_state::ManagedSliceActivationSignal;
 use crate::transport::relay_client::RelayClientState;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,13 +21,18 @@ impl ManagedSliceActivationConfirmation {
         &mut self,
         router: &Arc<CommandRouter>,
         state: &Arc<RwLock<RelayClientState>>,
+        signal: &ManagedSliceActivationSignal,
     ) {
         if self.task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        if !signal.has_pending() {
             return;
         }
         self.task = Some(spawn_managed_slice_activation_confirmation(
             Arc::clone(router),
             Arc::clone(state),
+            signal.clone(),
         ));
     }
 }
@@ -58,6 +64,7 @@ pub(super) fn managed_slice_token_confirmation_matches(
 fn spawn_managed_slice_activation_confirmation(
     router: Arc<CommandRouter>,
     state: Arc<RwLock<RelayClientState>>,
+    signal: ManagedSliceActivationSignal,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -173,7 +180,13 @@ fn spawn_managed_slice_activation_confirmation(
                     true
                 }
             };
-            if !retryable || !state.read().await.connected() {
+            if !retryable {
+                if !signal.has_pending() || !state.read().await.connected() {
+                    return;
+                }
+                continue;
+            }
+            if !state.read().await.connected() {
                 return;
             }
             sleep(MANAGED_SLICE_ACTIVATION_CONFIRMATION_RETRY_DELAY).await;
@@ -189,9 +202,12 @@ pub(super) async fn spawn_pending_managed_slice_activation_confirmation_after_co
     router: Arc<CommandRouter>,
     state: Arc<RwLock<RelayClientState>>,
 ) -> Option<JoinHandle<()>> {
-    state
-        .read()
-        .await
-        .pending_managed_slice_activation_confirmation()?;
-    Some(spawn_managed_slice_activation_confirmation(router, state))
+    let signal = {
+        let guard = state.read().await;
+        guard.pending_managed_slice_activation_confirmation()?;
+        guard.managed_slice_activation_signal()
+    };
+    Some(spawn_managed_slice_activation_confirmation(
+        router, state, signal,
+    ))
 }

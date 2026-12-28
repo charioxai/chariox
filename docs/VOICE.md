@@ -310,7 +310,9 @@ microphone and speaker.
   tool so the agent catalog stays inside its committed budget. Until then an agent asks in words and the person
   presses Talk or ends the conversation.
 - **CLI.** `chariox voice conversations | end ID | speaker ID on|off`.
-- **No live voice.** When the person's live voice setting picks the step-by-step voices (no key saved, live voice
+- **No live voice.** Talk uses its own live-voice setting (`VoiceStatus.talk_live_voice`, set with
+  `VoiceCommand::SetTalkLiveVoice`, shown as **Voice in Talk** in Settings → Voice), separate from calls'
+  `live_voice`. When Talk's live-voice setting picks the step-by-step voices (no key saved, live voice
   off, or the Vault stays locked), the conversation still starts, with `engine: step_by_step { reason }`. It runs on
   the cascade call's parts: the energy endpointer (`BargeInDetector`), the call recognizer in the person's language
   (`LocalWhisperCallTranscriber`), the same person's prompt to the agent, and the person's speech output service for
@@ -348,7 +350,7 @@ microphone and speaker.
   `status | call {call, lines, next_seq} | history {calls} | emergency_number {number}`. An agent never calls an
   emergency number (112, 110, 911, 999, 000 and the SIM's list): `place` with an agent handler answers
   `emergency_number` and dials nothing; the person's own call is never blocked. Every change is stored in the
-  `durable_calls` history (one audit row per call, one year; no audio) and moves the `calls` kernel resource.
+  `durable_calls` history (one row per call until the owner deletes it, without audio) and moves the `calls` kernel resource.
   The person's call starts with the microphone live. Mute cuts the codec microphone and unmute restores the
   saved input. The bridge checks the mixer after each change, including speaker switches through callaudiod.
   An agent's call starts with the microphone cut.
@@ -403,17 +405,24 @@ microphone and speaker.
 - **Live voice under the designated call agent (row 1053)**: a live voice model talks with the caller and the
   call agent supervises it. Chariox is provider-agnostic: every live provider sits behind one adapter
   (`voice_capabilities::duplex::DuplexFrontTransport`, official WebSocket protocols, no SDKs): **OpenAI Realtime**
-  (GA, `gpt-realtime-2.1`) and **Gemini Live**. The live voice is the person's choice, not the call agent's: one
-  setting in Settings → Voice (`VoiceStatus.live_voice`, set with `VoiceCommand::SetLiveVoice { live_voice: {mode,
-  provider, voice} }`) serves calls and any other live conversation. Its key is in the Vault (the per-owner voice
-  entry; the voice `capabilities` reply names each provider's `vault_key` and whether it is `configured`).
-  On the page it is the row **Agent voice in calls** under Call agent: "Live" (`auto`) or "Standard" (`off`). It says when
-  Live cannot talk because the key is missing or the Vault is locked, and, after a call whose live voice failed, what the
-  machine said about it: whether an account has credit is only known from a call. A call that runs keeps its voice.
-  - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` before the call
-    is answered or placed, for the owner of the call agent's Room): `auto` (default) uses the chosen live provider,
-    or with none chosen the first one whose key is saved; without that key, or with the Vault locked, the call talks
-    through the cascade and the audit's `voice_fallback` says why. `off` always uses the cascade.
+  (GA, `gpt-realtime-2.1`) and **Gemini Live**. The live voice is the person's choice, not the call agent's, and
+  calls and Talk each keep their own choice in Settings → Voice: `VoiceStatus.live_voice` (`VoiceCommand::SetLiveVoice`)
+  for calls and `VoiceStatus.talk_live_voice` (`VoiceCommand::SetTalkLiveVoice`) for Talk. The owner's agents can
+  change either choice in the same way (`voice set_live_voice` / `voice set_talk_live_voice`) with no confirmation
+  card. Each provider's key is in the Vault (the per-owner voice entry; the voice `capabilities` reply names each
+  provider's `vault_key` and whether it is `configured`).
+  On the page, **Agent voice in calls** under Call agent and **Voice in Talk** under Voice each offer "Live" (`auto`)
+  or "Standard" (`off`). Each says when Live cannot talk because the key is missing or the Vault is locked, and the
+  call row also says, after a call whose live voice failed, what the machine said about it: whether an account has
+  credit is only known from a call. A call that runs keeps its voice.
+  - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` and
+    `CallService::check_call_voice_ready` before the call is answered, handed over, or placed, for the owner of the
+    call agent's Room): `auto` (default) uses the chosen live provider, or with none chosen the first one whose key is
+    saved; without that key, or with the Vault locked, the call talks through the cascade when the phone's own local
+    voice (Piper runtime + model) is downloaded, and the audit's `voice_fallback` says why. `off` uses the cascade.
+    When the phone's own local voice is not downloaded and live voice cannot be used (row 2224), the call agent is not
+    offered on the ringing card and the card explains why; no call is accepted, dialed, or handed over without a voice
+    that can speak.
   - **On the call** (`calls/live_voice.rs`): the voice gets the disclosure as its first words, the person's
     instruction and the call rules; the caller's number is not sent. Caller audio streams to the service; its
     replies are paced onto the line in 20 ms frames, and caller speech flushes them at once (barge-in). The call
@@ -434,9 +443,14 @@ microphone and speaker.
     nothing about the call. At the hand-over the phone plays it at once and the call's voice connects behind it; what
     the caller says meanwhile (10 s at most) goes to that voice first. Without a kept sound the call waits for the
     voice's own opening line as before. The phone's own voice keeps its first sentences in memory the same way.
-  - **Fallback**: a live voice that cannot connect at answer time starts the cascade (`audit.voice_fallback` says
-    why); one that fails mid-call hands the same streams to the cascade, which says a short apology, and the agent
-    gets `voice_changed` and talks itself from then on. The caller is never hung up on for a voice failure.
+  - **Fallback** (row 2224). If live voice cannot start, the kernel uses the phone's downloaded voice
+    and records why in `audit.voice_fallback`. Without a downloaded voice, it returns `call_no_voice_ready`
+    before answering, dialing or taking the microphone away from the person.
+    During a call, transient outages keep the call open. The kernel staggers reconnect attempts and plays
+    one local hold phrase after 2 seconds of mid-answer silence when available. If live voice cannot recover,
+    the downloaded voice takes over the same streams, says a short apology and notifies the agent with
+    `voice_changed`. During a temporary outage of that voice, queued sentences keep their order until it
+    recovers. If no voice can recover, the kernel ends the call and tells the person why.
   - **What the person is told** (row 1965, `runtime/state/call_voice_notice.rs`): one inbox notice per call when the
     live voice could not start, stopped during the call or was not used (Vault locked, key missing), with the true
     reason. A person who chose no live voice and never had one on a call is not told about a missing key or a locked

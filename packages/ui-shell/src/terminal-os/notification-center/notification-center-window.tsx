@@ -5,11 +5,12 @@
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
 import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
-import { grantAppFiles, navigatorOutline, personInboxResource, takeAppFile, takeAppHostAction, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
+import { navigatorOutline, personInboxResource, storeCatalogResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
+import { useOptionalResource } from "../data/use-resource.js"
 
 import { PersonNoticesContext } from "../data/person-notices.js"
-import { answerInboxCard, useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
+import { answerInboxCard, appOfferTransport, useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
 import { useTurnOnBatterySaving } from "../data/use-turn-on-battery-saving.js"
 import {
   inboxEntries,
@@ -50,6 +51,7 @@ import { renderCenterInteractionCard } from "./center-interaction-card.js"
 import { NoticeRow } from "./notice-row.js"
 import { openInboxTarget } from "./open-inbox-target.js"
 import { OriginBadge, originIconName } from "./origin-badge.js"
+import { MachineName } from "../machine-name.js"
 import { SourcesPane, type SourcesView } from "./sources-pane.js"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 
@@ -131,7 +133,23 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     ? <ActionControl key="open-assistant" action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action="open-assistant" onClick={() => { close(); actionsRef.current.openTargetAndMarkRead(entry) }}>Open Assistant</button></ActionControl>
     : <ActionControl key="open-in-room" action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action="open-in-room" onClick={() => { close(); actionsRef.current.openRoom(entry) }}>Open in Room</button></ActionControl>
   const rowMenu = (items: readonly ((close: () => void) => ReactNode)[]) => <MachineRowMenu label="More for this card">{close => items.map(render => render(close))}</MachineRowMenu>
-  const originBadge = <OriginBadge origin={entry.card.origin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={entry.appIcon} showMachine={!grouped} />
+  const installAppId = entry.card.kind === "needs_you"
+    && entry.card.interaction.appInstall
+    && typeof entry.card.interaction.appInstall.review["appId"] === "string"
+    ? entry.card.interaction.appInstall.review["appId"]
+    : null
+  const storeCatalogView = useOptionalResource(storeCatalogResource, installAppId ? entry.kernel.id : null, undefined)
+  const storeMatch = installAppId && storeCatalogView.state === "data"
+    ? storeCatalogView.data.apps.find(candidate => candidate.appId === installAppId) ?? null
+    : null
+  const resolvedOrigin = storeMatch?.displayName && entry.card.origin.kind === "app"
+    ? { ...entry.card.origin, label: storeMatch.displayName, appName: storeMatch.displayName }
+    : entry.card.origin
+  const originBadge = <OriginBadge origin={resolvedOrigin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={storeMatch?.iconDataUrl ?? entry.appIcon} showMachine={!grouped} />
+  // Row 2069: the opened notice detail covers/dims the group heading, so it always names its machine.
+  const detailOriginBadge = grouped
+    ? <OriginBadge origin={resolvedOrigin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={storeMatch?.iconDataUrl ?? entry.appIcon} showMachine />
+    : originBadge
   if (entry.card.kind === "notice") {
     const { notice } = entry.card
     if (isSavingStopped(entry)) return <NoticeRow
@@ -139,6 +157,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
       notice={notice}
       origin={null}
       originBadge={originBadge}
+      detailOriginBadge={detailOriginBadge}
       held={!entry.answerable}
       onOpenLink={() => {}}
       standingAction={runtimeCardCopy.notify_person_notice_origin_agent.kernel_saving_stopped_action}
@@ -170,6 +189,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
       notice={notice}
       origin={origin}
       originBadge={originBadge}
+      detailOriginBadge={detailOriginBadge}
       kindLabel={entry.card.origin.kind === "app" ? (entry.card.origin.appName ?? entry.card.origin.label) : undefined}
       held={!entry.answerable}
       onOpenLink={() => { if (!notice.read) void actionsRef.current.change.run([entry], { read: true }) }}
@@ -182,10 +202,10 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     />
   }
   const actions: InteractionActions = {
-    answer: async (interaction, choiceId, reply) => {
+    answer: async (interaction, choiceId, reply, files) => {
       // A path the machine does not take is corrected in its field, so this card waits for the answer instead of leaving at once.
       if (entry.card.roomId === "" && interaction.folderPick && reply !== undefined) return actionsRef.current.nameFolder(entry, choiceId, reply)
-      if (!(await actionsRef.current.answer.run(entry, choiceId, reply))) throw new Error("The machine did not take your answer. Try again.")
+      if (!(await actionsRef.current.answer.run(entry, choiceId, reply, files))) throw new Error("The machine did not take your answer. Try again.")
     },
     ...actionsRef.current.offers(entry),
     sudo: async () => undefined,
@@ -208,7 +228,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
   ])
   const roomName = grouped ? undefined : (entry.roomTitle ?? undefined)
   const machineName = grouped ? undefined : entry.kernel.name
-  return <InteractionCards roomId={entry.card.roomId} interactions={[interaction]} actions={actions} roomTitle={entry.roomTitle ?? undefined} machineName={entry.kernel.name} held={!entry.answerable} renderCard={ctx => renderCenterInteractionCard(ctx, { origin: originBadge, roomName, machineName, held: !entry.answerable, actions, menu })} />
+  return <InteractionCards roomId={entry.card.roomId} interactions={[interaction]} actions={actions} roomTitle={entry.roomTitle ?? undefined} machineName={entry.kernel.name} held={!entry.answerable} renderCard={ctx => renderCenterInteractionCard(ctx, { origin: originBadge, roomName, machineName, held: !entry.answerable, actions, menu, appDisplayName: storeMatch?.displayName })} />
 })
 
 const noopOutlineSubscribe = () => () => {}
@@ -566,16 +586,11 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     const opened = openInboxTarget(entry, targetHandlers)
     if (opened && !isSavingStopped(entry)) personNotices?.opened(entry)
   }
-  const offers = (entry: InboxEntry) => {
-    const send = (request: Record<string, unknown>) => navigator.requestKernel(entry.kernel.id, request as Parameters<typeof navigator.requestKernel>[1])
-    return offerActions({
-      kioskLink,
-      grant: (operationId, files) => grantAppFiles(send, entry.card.roomId, operationId, files),
-      take: operationId => takeAppHostAction(send, entry.card.roomId, operationId),
-      takeFile: operationId => takeAppFile(send, entry.card.roomId, operationId),
-      keep: notice => setOfferNotices(keepNotice(notice)),
-    })
-  }
+  const offers = (entry: InboxEntry) => offerActions({
+    kioskLink,
+    ...appOfferTransport(navigator, entry.kernel.id, entry.card.roomId),
+    keep: notice => setOfferNotices(keepNotice(notice)),
+  })
   const nameFolder = (entry: InboxEntry, choiceId: string, path: string) => answerInboxCard(navigator, entry, choiceId, path)
   const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, nameFolder, offers })
   cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, nameFolder, offers }
@@ -726,7 +741,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
             aria-expanded={openFilter === "machine"}
             onClick={() => setOpenFilter(current => current === "machine" ? null : "machine")}
           >
-            <span className="center-filter-menu-label">{selectedMachineLabel}</span>
+            <MachineName name={selectedMachineLabel} className="center-filter-menu-label" />
             <Icon name="chevron" className="center-filter-chevron" />
           </button>
           <button
@@ -769,7 +784,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
                     data-machine-filter={machine.id}
                     onClick={() => { setMachineFilter(machine.id); setOpenFilter(null); machineTriggerRef.current?.focus() }}
                   >
-                    <span>{machineDisplayName(machine)}</span>
+                    <MachineName name={machineDisplayName(machine)} />
                   </button>
                 )
               })}

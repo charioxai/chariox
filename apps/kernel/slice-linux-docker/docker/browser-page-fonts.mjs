@@ -3,6 +3,7 @@ import { installScriptFontRecorder } from './browser-page-font-recorder.mjs';
 // browserfidelity r19 F5: the faces a page made by script, per page target, as @font-face rules the mirror adds to its
 // document as one more adopted sheet (kernel-browser-mirror2.mjs), so their bytes travel the font path of any sheet.
 export const scriptFontsBinding = '__charioxScriptFonts';
+export const scriptFontsLossySlot = '__charioxScriptFontsLossy';
 const MAX_FACES = 256, MAX_PROPERTIES = 512, MAX_CSS = 24 * 1024 * 1024, MAX_SRC = 4 * 1024 * 1024; // MAX_SRC: a data: URL of a 3 MB font (the bytes limit)
 const propertyName = /^--[^\s{};<\\/*"'(),:[\]\x00-\x1f\x7f]+$/;
 const unsafePropertyValue = /[{};<\\]|\/\*|[\n\r\f]|@import|expression\s*\(|javascript:|-moz-binding|(?:^|[;{\s])behavior\s*:/i;
@@ -113,7 +114,7 @@ export class BrowserPageFonts {
   async install(connection, sessionId) {
     await Promise.all([
       connection.send('Runtime.addBinding', { name: scriptFontsBinding }, sessionId),
-      connection.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${installScriptFontRecorder})(${JSON.stringify(scriptFontsBinding)})`, runImmediately: true }, sessionId),
+      connection.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${installScriptFontRecorder})(${JSON.stringify(scriptFontsBinding)},${JSON.stringify(scriptFontsLossySlot)})`, runImmediately: true }, sessionId),
     ]);
   }
   observe(message) {
@@ -130,13 +131,16 @@ export class BrowserPageFonts {
       const faces = Array.isArray(payload) ? payload : Array.isArray(payload?.faces) ? payload.faces : null;
       const properties = Array.isArray(payload?.properties) ? payload.properties : [];
       if (!faces) return;
+      const lossyVersion = Number.isSafeInteger(payload?.lossyVersion) && payload.lossyVersion > 0 ? payload.lossyVersion : 0;
       const css = scriptFontsCss(faces, properties), current = this.byTarget.get(target);
-      if (current?.context !== key || current.css !== css) this.byTarget.set(target, { context: key, serial: ++this.serial, css });
+      if (current?.context !== key || current.css !== css || current.lossyVersion !== lossyVersion) {
+        this.byTarget.set(target, { context: key, serial: ++this.serial, css, lossyVersion });
+      }
     }
   }
   dropContext(key) {
     const target = this.contexts.get(key); this.contexts.delete(key);
-    if (target && this.byTarget.get(target)?.context === key) this.byTarget.set(target, { context: null, serial: ++this.serial, css: '' });
+    if (target && this.byTarget.get(target)?.context === key) this.byTarget.set(target, { context: null, serial: ++this.serial, css: '', lossyVersion: 0 });
   }
   dropTarget(target) { this.byTarget.delete(target); for (const [key, owner] of this.contexts) if (owner === target) this.contexts.delete(key); }
   /** The target's current script-made faces as CSS and the serial of that state, or null when its page made none. */

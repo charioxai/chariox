@@ -58,8 +58,6 @@ pub struct UserOperationalHistoryConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_size_mb: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_pinned_sessions: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_inactive_after_days: Option<u32>,
@@ -74,7 +72,6 @@ impl Default for UserOperationalHistoryConfig {
             backend: HistoryOperationalBackend::Sqlite,
             path: Some("~/.chariox/history/operational.db".to_string()),
             retention_days: Some(30),
-            max_size_mb: Some(crate::history::OPERATIONAL_HISTORY_HARD_MAX_MB),
             keep_pinned_sessions: Some(true),
             archive_inactive_after_days: Some(30),
             archive_deleted_agents: Some(true),
@@ -92,7 +89,6 @@ impl UserOperationalHistoryConfig {
             validate_non_empty("history.operational.path", path)?;
         }
         validate_optional_nonzero("history.operational.retention_days", self.retention_days)?;
-        validate_optional_nonzero("history.operational.max_size_mb", self.max_size_mb)?;
         validate_optional_nonzero(
             "history.operational.archive_inactive_after_days",
             self.archive_inactive_after_days,

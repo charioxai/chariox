@@ -285,7 +285,7 @@ impl KernelRuntimeState {
                 .is_some()
             {
                 if let Some(run) = owned.provider_store.get_run_for_agent(session_id, agent_id) {
-                    owned.record_notice(
+                    owned.record_internal_notice(
                         session_id,
                         Some(run.id()),
                         owned.attachment_store.list_session_attachment_ids(session_id),
@@ -354,7 +354,7 @@ impl KernelRuntimeState {
                 if !has_active_prompt {
                     return Ok(ProviderReloadOutcome::Deferred);
                 }
-                owned.record_notice(
+                owned.record_internal_notice(
                     session_id,
                     Some(run.id()),
                     owned
@@ -393,7 +393,7 @@ impl KernelRuntimeState {
                 owned.clear_active_provider_run_session_pointer(session_id, outcome.run().id())?;
                 owned.provider_run_projection.update(outcome.into_run());
             }
-            owned.record_notice(
+            owned.record_internal_notice(
                 session_id,
                 None,
                 owned

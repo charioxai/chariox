@@ -9,7 +9,7 @@ import type { AgentRef } from "../prompt-target.js"
 export const VOICE_CONVERSATION_INPUT_RATE_HZ = 16_000
 export const VOICE_CONVERSATION_RESOURCE = "voice_conversation"
 
-export type VoiceConversationState = "listening" | "thinking" | "speaking"
+export type VoiceConversationState = "listening" | "thinking" | "speaking" | "reconnecting"
 export type VoiceCaptionSpeaker = "person" | "voice"
 
 export type VoiceConversationEngine =
@@ -56,7 +56,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const whole = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0
 const words = (value: unknown): value is string => typeof value === "string"
 const oneOf = <T extends string>(...values: readonly T[]) => (value: unknown): value is T => values.includes(value as T)
-const conversationState = oneOf<VoiceConversationState>("listening", "thinking", "speaking")
+const conversationState = oneOf<VoiceConversationState>("listening", "thinking", "speaking", "reconnecting")
 const captionSpeaker = oneOf<VoiceCaptionSpeaker>("person", "voice")
 
 function engineOf(value: unknown): VoiceConversationEngine | undefined {

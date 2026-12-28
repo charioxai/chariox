@@ -134,3 +134,79 @@ test("row 1554: DeviceLockScreen clears blanking immediately when callActive tur
   await settle(80)
   assert.equal(container.getAttribute("data-lock-blanked"), "true", "idle blanking resumes after call ends")
 })
+
+test("lock screen swipe-to-unlock works cross-realm when globalThis.Element is undefined", async t => {
+  const container = document.createElement("div")
+  container.className = "terminal-os"
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const hadGlobalElement = "Element" in globalThis
+  const previousGlobalElement = (globalThis as { Element?: unknown }).Element
+  t.after(async () => {
+    if (hadGlobalElement) (globalThis as { Element?: unknown }).Element = previousGlobalElement
+    else delete (globalThis as { Element?: unknown }).Element
+    await act(async () => root.unmount())
+    container.remove()
+  })
+
+  const nav = {
+    requestKernel: async () => ({ Device: { result: lockedStatus } }),
+    watchKernelResource: () => () => {},
+    watchKernelFeed: () => () => {},
+  } as never
+  const store = createDataStore(nav)
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <DeviceLockScreen
+          navigator={nav}
+          kernelId={id("phone-1")}
+          machineName="Personal phone"
+          initialState={lockedStatus.lock}
+          idleBlankMs={60_000}
+        />
+      </DataProvider>,
+    )
+  })
+
+  delete (globalThis as { Element?: unknown }).Element
+  const screen = container.querySelector<HTMLElement>("[data-device-lock-screen]")!
+  const cover = container.querySelector<HTMLElement>("[data-lock-cover]")!
+  assert.equal(screen.getAttribute("data-lock-stage"), "cover")
+
+  const pointer = (type: string, x: number, y: number) => {
+    const event = new document.defaultView!.Event(type, { bubbles: true, cancelable: true })
+    Object.assign(event, { pointerId: 1, pointerType: "mouse", isPrimary: true, clientX: x, clientY: y })
+    return event
+  }
+  const touch = (type: string, x: number, y: number) => {
+    const event = new document.defaultView!.Event(type, { bubbles: true, cancelable: true })
+    const point = { identifier: 1, clientX: x, clientY: y }
+    Object.assign(event, {
+      touches: type === "touchstart" ? [point] : [],
+      changedTouches: [point],
+    })
+    return event
+  }
+
+  // Swiping starting on a lock-talk stop control is still blocked cross-realm (both touch and pointer).
+  const stopButton = document.createElement("button")
+  stopButton.setAttribute("data-action", "lock-talk-stop")
+  cover.appendChild(stopButton)
+  await act(async () => {
+    stopButton.dispatchEvent(touch("touchstart", 195, 640))
+    stopButton.dispatchEvent(touch("touchend", 195, 520))
+    stopButton.dispatchEvent(pointer("pointerdown", 195, 640))
+    stopButton.dispatchEvent(pointer("pointerup", 195, 520))
+  })
+  assert.equal(screen.getAttribute("data-lock-stage"), "cover", "swipe on lock-talk-stop must remain blocked cross-realm")
+  stopButton.remove()
+
+  // A normal upward touch swipe on the cover unlocks to the PIN stage without throwing ReferenceError: Element is not defined.
+  await act(async () => {
+    cover.dispatchEvent(touch("touchstart", 195, 640))
+    cover.dispatchEvent(touch("touchend", 195, 520))
+  })
+  assert.equal(screen.getAttribute("data-lock-stage"), "pin", "upward touch swipe opens PIN stage even when globalThis.Element is undefined")
+})

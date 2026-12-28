@@ -6,7 +6,7 @@ use super::*;
 use crate::local::{DestroyAgentRequest, EndSessionRequest, LocalDaemonRequest};
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::transport::relay_peer::{
-    PeerAgentRefusal, RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION,
+    PeerAgentRefusal, RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION,
 };
 
 /// Deletes `agent` of `room` the way the owner's `agent delete` does.
@@ -418,7 +418,7 @@ fn link_refusing_the_delete(kernel: &Kernel) {
                 Box::pin(async move {
                     if matches!(request, RelayPeerRequest::DeleteRoomPeer { .. }) {
                         return Ok(RelayPeerResponse::PeerAgentRefused {
-                            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+                            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                             refusal: PeerAgentRefusal::RoomUnavailable,
                         });
                     }

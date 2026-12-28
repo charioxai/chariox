@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { formatSentAt, formatTurnDuration, turnActivitySummary } from "./turn-line.js"
+import { formatSentAt, formatTurnDuration } from "./turn-line.js"
+import { turnActivitySummary } from "./turn-activity-summary.js"
 
 test("RW-C-04 a turn's duration reads as the classic transcript's", () => {
   assert.equal(formatTurnDuration(999), "<1s")

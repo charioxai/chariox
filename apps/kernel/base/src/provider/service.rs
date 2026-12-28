@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::BTreeMap;
 
 mod outcomes;
@@ -13,7 +15,7 @@ pub use outcomes::{
 pub use outcomes::{ProviderRunParkedOutcome, ProviderRunResumedOutcome};
 pub use runtime_io::ProviderRuntimeBinding;
 pub use store::ProviderProcessServiceStore;
-pub use store::ProviderStartCancellation;
+pub use store::{PreparingPromptStartGuard, ProviderStartCancellation};
 
 use super::{
     LaunchProviderRequest, ProviderNativeInteractionBridge, ProviderRegistry,
@@ -112,6 +114,11 @@ impl ProviderProcessService {
 
     pub fn claude_runs_exited_while_idle(&self, only: Option<&str>) -> Vec<(String, bool)> {
         self.run_actor_mailbox.claude_runs_exited_while_idle(only)
+    }
+
+    pub fn antigravity_runs_exited_while_idle(&self, only: Option<&str>) -> Vec<String> {
+        self.run_actor_mailbox
+            .antigravity_runs_exited_while_idle(only)
     }
 
     pub fn claude_run_has_live_unparked_process(&self, run_id: &str) -> bool {

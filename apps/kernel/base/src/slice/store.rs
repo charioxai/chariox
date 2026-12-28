@@ -894,13 +894,29 @@ impl SliceStore {
         self.begin_operation(slice_ref, operation, false)
     }
 
+    /// Like `try_begin_operation`, also while a restore is pending. The caller
+    /// first rolls that restore back, or stops.
+    pub fn try_begin_operation_after_restore_recovery(
+        &self,
+        slice_ref: &str,
+        operation: &'static str,
+    ) -> Result<SliceOperationGuard, DaemonError> {
+        self.begin_operation_with_route_admission(slice_ref, operation, false, false, true)
+    }
+
     pub fn begin_operation(
         &self,
         slice_ref: &str,
         operation: &'static str,
         environment_use: bool,
     ) -> Result<SliceOperationGuard, DaemonError> {
-        self.begin_operation_with_route_admission(slice_ref, operation, environment_use, false)
+        self.begin_operation_with_route_admission(
+            slice_ref,
+            operation,
+            environment_use,
+            false,
+            false,
+        )
     }
 
     fn begin_operation_with_route_admission(
@@ -909,6 +925,7 @@ impl SliceStore {
         operation: &'static str,
         environment_use: bool,
         require_route_idle: bool,
+        recovers_restore: bool,
     ) -> Result<SliceOperationGuard, DaemonError> {
         let slice_ref = slice_ref.trim();
         if slice_ref.is_empty() {
@@ -942,18 +959,6 @@ impl SliceStore {
                 });
             }
         };
-        if let Some(pending) = pending_backup_restore_for_slice(&state, &slice_id) {
-            let record_name = state
-                .records
-                .get(&slice_id)
-                .map(|record| record.name.as_str())
-                .unwrap_or(slice_ref);
-            return Err(unresolved_backup_restore_error(
-                operation,
-                record_name,
-                &pending.id,
-            ));
-        }
         let record_name = state
             .records
             .get(&slice_id)
@@ -974,6 +979,16 @@ impl SliceStore {
                 operation: "slice.operation",
                 message: format!("slice `{record_name}` already has {busy}"),
             });
+        }
+        // Check quarantine after busy: a restore that is still running is not a failed one.
+        if !recovers_restore {
+            if let Some(pending) = pending_backup_restore_for_slice(&state, &slice_id) {
+                return Err(unresolved_backup_restore_error(
+                    operation,
+                    &record_name,
+                    &pending.id,
+                ));
+            }
         }
         let controller_route = environment_use && operation == CONTROLLER_ROUTE_OPERATION;
         if environment_use {
@@ -1612,7 +1627,7 @@ fn unresolved_backup_restore_error(
     DaemonError::LocalTransport {
         operation,
         message: format!(
-            "slice `{slice_name}` is quarantined by unresolved backup restore `{transaction_id}`; restart the kernel to recover it before retrying"
+            "slice `{slice_name}` is quarantined by unresolved backup restore `{transaction_id}`; start the slice to roll it back before retrying"
         ),
     }
 }

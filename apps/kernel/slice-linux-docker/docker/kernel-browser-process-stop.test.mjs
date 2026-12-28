@@ -114,6 +114,7 @@ test('Row 1449: HostChromium.start() closes temporaryDirectory fd when pre-spawn
     },
   });
   host.desktop = null;
+  host.namespaceProbe = () => ({ status: 0 });
   try {
     await assert.rejects(host.start(), /cannot run the browser to read its version/);
     assert.equal(host.temporaryDirectory, null, 'temporaryDirectory fd must be closed and cleared on pre-spawn failure');

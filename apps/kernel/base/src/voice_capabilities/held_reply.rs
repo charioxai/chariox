@@ -84,10 +84,8 @@ impl HeldReply {
                 let over = reply.iter().filter_map(finished).collect();
                 let running = reply
                     .iter()
-                    .rfind(|event| {
-                        finished(event).is_some() || **event == DuplexEvent::ResponseStarted
-                    })
-                    .is_some_and(|last| *last == DuplexEvent::ResponseStarted);
+                    .rfind(|event| finished(event).is_some() || is_started(event))
+                    .is_some_and(is_started);
                 Some(DroppedReply {
                     running,
                     items,
@@ -95,6 +93,25 @@ impl HeldReply {
                 })
             }
             State::Open | State::Dropped => None,
+        }
+    }
+
+    /// The call rejects a held early reply (e.g. after a short mid-sentence backchannel like "Mm."
+    /// or "Yes."). Drops any waiting reply and returns to [`State::Open`] immediately whenever no
+    /// response is still running (including when no early reply ever started).
+    pub fn discard(&mut self) -> Option<DroppedReply> {
+        let dropped = self.caller_started()?;
+        if !dropped.running {
+            self.state = State::Open;
+        }
+        Some(dropped)
+    }
+
+    /// Reopens a stale [`State::Dropped`] before sending explicit `speak_now` guidance so the
+    /// requested guidance reply is never cancelled by an earlier discarded turn.
+    pub fn open_for_guidance(&mut self) {
+        if matches!(self.state, State::Dropped) {
+            self.state = State::Open;
         }
     }
 
@@ -123,7 +140,7 @@ impl HeldReply {
                 started,
                 after_dropped,
             } => {
-                if event == DuplexEvent::ResponseStarted {
+                if is_started(&event) {
                     *started = true;
                 }
                 if !*started {
@@ -139,14 +156,31 @@ impl HeldReply {
                 }
                 Admit::Nothing
             }
-            State::Dropped => drop_late(event),
+            State::Dropped => {
+                let admit = drop_late(event);
+                if matches!(admit, Admit::Over(_)) {
+                    self.state = State::Open;
+                }
+                admit
+            }
         }
     }
 }
 
+fn is_started(event: &DuplexEvent) -> bool {
+    matches!(
+        event,
+        DuplexEvent::ResponseStarted
+            | DuplexEvent::InBandResponseStarted
+            | DuplexEvent::OutOfBandResponseStarted
+    )
+}
+
 fn drop_late(event: DuplexEvent) -> Admit {
     match event {
-        DuplexEvent::ResponseStarted => Admit::Cancel,
+        DuplexEvent::ResponseStarted
+        | DuplexEvent::InBandResponseStarted
+        | DuplexEvent::OutOfBandResponseStarted => Admit::Cancel,
         DuplexEvent::ReplyItem { item_id } => Admit::Remove(item_id),
         DuplexEvent::ResponseFinished(usage) => Admit::Over(usage),
         _ => Admit::Nothing,
@@ -163,6 +197,8 @@ fn finished(event: &DuplexEvent) -> Option<ReplyUsage> {
 fn is_reply(event: &DuplexEvent) -> bool {
     match event {
         DuplexEvent::ResponseStarted
+        | DuplexEvent::InBandResponseStarted
+        | DuplexEvent::OutOfBandResponseStarted
         | DuplexEvent::ResponseFinished(_)
         | DuplexEvent::AudioDelta { .. }
         | DuplexEvent::ReplyItem { .. }
@@ -172,6 +208,7 @@ fn is_reply(event: &DuplexEvent) -> bool {
         }
         DuplexEvent::BargeIn
         | DuplexEvent::SpeechStopped
+        | DuplexEvent::UserTurnCommitted { .. }
         | DuplexEvent::RecoverableError { .. }
         | DuplexEvent::SessionClosed { .. } => false,
     }
@@ -232,6 +269,7 @@ mod tests {
         let words = DuplexEvent::TranscriptFinal {
             role: "user".to_owned(),
             text: "Hello.".to_owned(),
+            item_id: None,
         };
         assert_eq!(held.admit(words.clone()), Admit::Pass(words));
         assert_eq!(
@@ -312,5 +350,72 @@ mod tests {
             Admit::Pass(DuplexEvent::ResponseStarted)
         );
         assert_eq!(held.caller_started(), None);
+    }
+
+    #[test]
+    fn discard_drops_early_backchannel_reply_and_reopens_after_completion() {
+        let mut held = HeldReply::new(true);
+        held.caller_stopped();
+        for event in [DuplexEvent::ResponseStarted, item("item_bc1"), audio(1)] {
+            assert_eq!(held.admit(event), Admit::Nothing);
+        }
+        assert_eq!(
+            held.discard(),
+            Some(DroppedReply {
+                running: true,
+                items: vec!["item_bc1".to_owned()],
+                over: Vec::new(),
+            })
+        );
+        assert_eq!(held.admit(audio(2)), Admit::Nothing);
+        assert_eq!(held.admit(done(4)), Admit::Over(usage(4)));
+        assert_eq!(
+            held.admit(DuplexEvent::ResponseStarted),
+            Admit::Pass(DuplexEvent::ResponseStarted)
+        );
+
+        held.caller_stopped();
+        for event in [DuplexEvent::ResponseStarted, item("item_bc2"), done(6)] {
+            assert_eq!(held.admit(event), Admit::Nothing);
+        }
+        assert_eq!(
+            held.discard(),
+            Some(DroppedReply {
+                running: false,
+                items: vec!["item_bc2".to_owned()],
+                over: vec![usage(6)],
+            })
+        );
+        assert_eq!(
+            held.admit(DuplexEvent::ResponseStarted),
+            Admit::Pass(DuplexEvent::ResponseStarted)
+        );
+
+        // Case 3: discard when NO early reply ever started (empty waiting queue, e.g. wordless
+        // backchannel or active-response refusal) must reopen immediately so later speak_now
+        // guidance is never cancelled.
+        held.caller_stopped();
+        assert_eq!(
+            held.discard(),
+            Some(DroppedReply {
+                running: false,
+                items: Vec::new(),
+                over: Vec::new(),
+            })
+        );
+        assert_eq!(
+            held.admit(DuplexEvent::ResponseStarted),
+            Admit::Pass(DuplexEvent::ResponseStarted)
+        );
+
+        // Case 4: explicit open_for_guidance() clears a stale State::Dropped before speak_now.
+        held.caller_stopped();
+        assert_eq!(held.admit(DuplexEvent::ResponseStarted), Admit::Nothing);
+        assert!(held.discard().is_some());
+        held.open_for_guidance();
+        assert_eq!(
+            held.admit(DuplexEvent::ResponseStarted),
+            Admit::Pass(DuplexEvent::ResponseStarted)
+        );
     }
 }

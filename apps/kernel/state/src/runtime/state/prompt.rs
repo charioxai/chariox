@@ -683,6 +683,12 @@ impl KernelRuntimeOwnedState {
                 false,
                 self.delivered_hidden_context(agent_id, started_next.hidden_system_context())?,
             );
+            hidden_system_context = self.with_assistant_owner_profile_context(
+                agent_id,
+                started_next.prompt_origin(),
+                hidden_system_context,
+                None,
+            );
             if self.config_projection.snapshot().room_agent_tools
                 && !self
                     .provider_run_projection
@@ -864,13 +870,17 @@ impl KernelRuntimeOwnedState {
                 failure,
             );
         if settlement_status == crate::git_observer::CompletedTurnSettlementStatus::Completed {
-            self.voice
-                .replies()
-                .publish_turn_complete(session_id, agent_id);
+            self.voice.replies().publish_turn_complete_for_prompt(
+                session_id,
+                agent_id,
+                Some(completed_prompt.id()),
+            );
         } else {
-            self.voice
-                .replies()
-                .publish_turn_cancelled(session_id, agent_id);
+            self.voice.replies().publish_turn_cancelled_for_prompt(
+                session_id,
+                agent_id,
+                Some(completed_prompt.id()),
+            );
         }
     }
 }

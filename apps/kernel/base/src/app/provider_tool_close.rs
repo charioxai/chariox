@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A provider tool row still open when its run ends abnormally would show as
 //! running forever: the provider that owned it is gone and will not close it.
 use crate::app::prompt_activity::{
@@ -77,6 +79,20 @@ fn is_ephemeral_background_record(record: &serde_json::Map<String, serde_json::V
     record.get("ephemeral_background") == Some(&serde_json::Value::Bool(true))
 }
 
+/// The merge key prefix and tool name of the kernel's row for an agent wait (`chariox.events.yield`).
+/// A wait is kernel-owned and outlives any single provider run, so it is neither a provider
+/// background command nor closed when a provider run ends.
+pub const WAIT_ROW_KEY_PREFIX: &str = "wait:";
+pub const WAIT_TOOL_NAME: &str = "chariox.wait";
+
+fn is_kernel_wait_record(
+    merge_key: Option<&str>,
+    record: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    merge_key.is_some_and(|key| key.starts_with(WAIT_ROW_KEY_PREFIX))
+        || record.get("tool").and_then(serde_json::Value::as_str) == Some(WAIT_TOOL_NAME)
+}
+
 /// What a run's background commands are doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundCalls {
@@ -105,14 +121,17 @@ pub fn ended_background_call_ids(
         .iter()
         .filter(|chunk| chunk.kind == TerminalOutputKind::ProviderTool)
         .filter_map(|chunk| {
-            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&chunk.bytes).ok()
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&chunk.bytes)
+                .ok()
+                .map(|record| (chunk.merge_key.as_deref(), record))
         })
-        .filter(|record| {
+        .filter(|(merge_key, record)| {
             record.get("background") == Some(&serde_json::Value::Bool(true))
                 && !is_ephemeral_background_record(record)
+                && !is_kernel_wait_record(*merge_key, record)
                 && !is_running_background_record(record)
         })
-        .filter_map(|record| {
+        .filter_map(|(_, record)| {
             record
                 .get("id")
                 .and_then(serde_json::Value::as_str)
@@ -124,9 +143,10 @@ pub fn ended_background_call_ids(
 /// The state of every background command in `entries` (one run's tool rows, oldest first).
 pub fn background_calls(entries: Vec<SessionHistoryEntry>) -> BackgroundCalls {
     let mut calls = BackgroundCalls::None;
-    for (_, record) in latest_provider_tool_records(entries).into_values() {
+    for (merge_key, record) in latest_provider_tool_records(entries).into_values() {
         if record.get("background") != Some(&serde_json::Value::Bool(true))
             || is_ephemeral_background_record(&record)
+            || is_kernel_wait_record(merge_key.as_deref(), &record)
         {
             continue;
         }
@@ -172,11 +192,12 @@ pub fn ended_open_provider_tool_rows(
     let ended_at_ms = crate::session::unix_epoch_ms();
     latest_provider_tool_records(entries)
         .into_values()
-        // A job's row ends with its job, which outlives the turn that started it.
-        .filter(|(merge_key, _)| {
+        // A job's row and a kernel wait row outlive the provider run that started them.
+        .filter(|(merge_key, record)| {
             !merge_key
                 .as_deref()
                 .is_some_and(|key| key.starts_with(JOB_ROW_KEY_PREFIX))
+                && !is_kernel_wait_record(merge_key.as_deref(), record)
         })
         .filter(|(_, record)| {
             provider_tool_record_status(record)
@@ -237,7 +258,10 @@ pub fn ended_background_provider_tool_rows(
 ) -> Vec<EndedProviderToolRow> {
     latest_provider_tool_records(entries)
         .into_values()
-        .filter(|(_, record)| is_running_background_record(record))
+        .filter(|(merge_key, record)| {
+            is_running_background_record(record)
+                && !is_kernel_wait_record(merge_key.as_deref(), record)
+        })
         .map(|(merge_key, mut record)| {
             record.insert("finished_at_ms".to_string(), ended_at_ms.into());
             let open = provider_tool_record_status(&record)
@@ -564,5 +588,82 @@ mod tests {
         let mut turn = turn_with_a_running_tool();
         end_turn(&mut turn, CompletedTurnSettlementStatus::Completed);
         assert_eq!(tool_statuses(&turn).len(), 2);
+    }
+
+    #[test]
+    fn kernel_wait_rows_are_not_background_commands_and_survive_run_end() {
+        let wait_row = serde_json::json!({
+            "id": "wait:task-1:100",
+            "tool": "chariox.wait",
+            "work_id": "task-1",
+            "status": "running",
+            "background": true,
+            "input": {"reason": "waiting on wake"},
+            "started_at_ms": 100,
+            "finished_at_ms": null
+        });
+        let wait_without_prefix = serde_json::json!({
+            "id": "custom-wait-id",
+            "tool": "chariox.wait",
+            "status": "running",
+            "background": true,
+            "started_at_ms": 101,
+            "finished_at_ms": null
+        });
+        let real_running_bash = serde_json::json!({
+            "id": "bash-bg-1",
+            "tool": "Bash",
+            "status": "running",
+            "started_at_ms": 200,
+            "background": true,
+            "finished_at_ms": null
+        });
+        let real_ended_bash = serde_json::json!({
+            "id": "bash-bg-2",
+            "tool": "Bash",
+            "status": "completed",
+            "started_at_ms": 150,
+            "background": true,
+            "finished_at_ms": 250
+        });
+
+        assert_eq!(
+            background_calls(tool_rows(&[wait_row.clone(), wait_without_prefix.clone()])),
+            BackgroundCalls::None,
+            "kernel wait rows must not look like running provider background commands"
+        );
+        assert_eq!(
+            background_calls(tool_rows(&[wait_row.clone(), real_ended_bash.clone()])),
+            BackgroundCalls::Ended {
+                last_ended_at_ms: 250
+            },
+            "kernel wait rows must not mask ended provider background commands"
+        );
+        assert_eq!(
+            background_calls(tool_rows(&[wait_row.clone(), real_running_bash.clone()])),
+            BackgroundCalls::Running,
+            "real running provider background commands must still report Running"
+        );
+
+        let closed_open = ended(ended_open_provider_tool_rows(
+            tool_rows(&[
+                wait_row.clone(),
+                wait_without_prefix.clone(),
+                real_running_bash.clone(),
+            ]),
+            ProviderToolEnding::Cancelled,
+        ));
+        assert_eq!(closed_open.len(), 1, "{closed_open:?}");
+        assert_eq!(closed_open[0]["id"], "bash-bg-1");
+        assert_eq!(closed_open[0]["status"], "cancelled");
+
+        let closed_bg = ended(ended_background_provider_tool_rows(
+            tool_rows(&[wait_row, wait_without_prefix, real_running_bash]),
+            500,
+        ));
+        assert_eq!(closed_bg.len(), 1, "{closed_bg:?}");
+        assert_eq!(closed_bg[0]["id"], "bash-bg-1");
+        assert_eq!(closed_bg[0]["status"], "cancelled");
+        assert_eq!(closed_bg[0]["finished_at_ms"], 500);
     }
 }

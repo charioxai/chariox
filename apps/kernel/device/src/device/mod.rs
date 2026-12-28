@@ -100,6 +100,8 @@ pub fn modem_was_silent(error: &DaemonError) -> bool {
 }
 
 pub use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub use lock::TalkStopSource;
 pub use pairing::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT};
 pub use panel::{Followed, PanelWatch};
 use panel::{Panels, Tell};
@@ -780,6 +782,19 @@ impl DeviceServices {
         self.lock.subscribe_talk_stop()
     }
 
+    pub fn subscribe_talk_stop_event(
+        &self,
+    ) -> tokio::sync::watch::Receiver<(u64, lock::TalkStopSource)> {
+        self.lock.subscribe_talk_stop_event()
+    }
+
+    /// Signals `kiosk_screen.py` to wake the locked display for an accepted "Hey phone" turn.
+    pub fn wake_talk_screen(&self) -> bool {
+        crate::device_interface::KioskScreenFile::request_wake_talk(
+            self.environment.runtime_dir.as_deref(),
+        )
+    }
+
     pub fn cancel_pin_wait(&self) {
         self.lock.cancel_pin_wait();
     }
@@ -808,6 +823,14 @@ impl DeviceServices {
 
     pub fn subscribe_talk_press(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
         self.lock.subscribe_talk_press()
+    }
+
+    pub fn clear_talk_press_if(&self, pressed_ms: u64) -> bool {
+        self.lock.clear_talk_press_if(pressed_ms)
+    }
+
+    pub fn talk_active_or_just_ended(&self, grace: std::time::Duration) -> bool {
+        self.lock.talk_active_or_just_ended(grace)
     }
 
     pub fn talk(&self) -> Option<crate::local::LockTalk> {
@@ -1237,7 +1260,7 @@ impl DeviceServices {
                     absent(modem_guard::STOPPED)
                 }
                 DeviceArea::Modem => running(&system, MODEM).await,
-                DeviceArea::Power => running(&system, POWER).await,
+                DeviceArea::Power => power::availability(&system).await,
                 DeviceArea::Display => self.display(&system).await,
                 DeviceArea::Sound => match self.sound() {
                     Ok(_) => DeviceAvailability::Available {
@@ -1347,7 +1370,7 @@ static AREA_SERVICES: [signals::Watched; 5] = [
     signals::Watched::running(NETWORK),
     signals::Watched::running(BLUETOOTH),
     signals::Watched::running(MODEM),
-    signals::Watched::running(POWER),
+    power::PRESENCE,
     signals::Watched::running((LOGIND, "logind")),
 ];
 

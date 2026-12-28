@@ -232,3 +232,26 @@ test("row 559/553: each DOM document reports its scroll offset so a bound conver
   assert.deepEqual(snapshot.dom_documents[0].scroll, { x: 12, y: 500 });
   assert.deepEqual(snapshot.dom_nodes[0].bounds, { x: 100, y: 800, width: 600, height: 48 });
 });
+
+test("Row 2488: snapshot normalizes physical HiDPI DOMSnapshot bounds and scroll to CSS pixels", async () => {
+  const connection = {
+    async send(method) {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "root", loaderId: "page-1" } } };
+      if (method === "Page.getLayoutMetrics") return {
+        layoutViewport: { clientWidth: 2560, clientHeight: 1600 },
+        cssLayoutViewport: { clientWidth: 1280, clientHeight: 800 },
+      };
+      if (method === "DOMSnapshot.captureSnapshot") return {
+        strings: ["BUTTON", "#document"],
+        documents: [{ documentURL: -1, scrollOffsetX: 24, scrollOffsetY: 200,
+          nodes: { backendNodeId: [92], nodeType: [1], nodeName: [0], parentIndex: [-1], attributes: [[]] },
+          layout: { nodeIndex: [0], bounds: [[138, 410, 88, 64]] } }],
+      };
+      return { nodes: [] };
+    },
+  };
+  const snapshot = await captureBrowserSnapshot({ connection, sessionId: "page", targetId: "target", documentId: "page-1",
+    browserGeneration: 1, snapshotRevision: 1 });
+  assert.deepEqual(snapshot.dom_documents[0].scroll, { x: 12, y: 100 });
+  assert.deepEqual(snapshot.dom_nodes[0].bounds, { x: 69, y: 205, width: 44, height: 32 });
+});

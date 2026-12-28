@@ -370,6 +370,25 @@ impl FolderGrantStore {
         store::revoke(&conn, owner_id, grant_id)
     }
 
+    /// Atomically re-owns every folder grant of `old_owner` to `new_owner`
+    /// (used when a machine links to a Cloud account or joins accounts).
+    /// Idempotent: a second pass finds nothing owned by `old_owner`.
+    pub fn enroll_owner(&self, old_owner: &str, new_owner: &str) -> Result<usize> {
+        validate_id(old_owner, "old_owner")?;
+        validate_id(new_owner, "new_owner")?;
+        if old_owner == new_owner {
+            return Ok(0);
+        }
+        let _inst_guard = self
+            .fence
+            .installation_revoke_lock
+            .write()
+            .expect("installation revoke lock poisoned");
+        let _flock_guard = self.fence.lock_file_exclusive()?;
+        let mut conn = self.conn.lock().expect("folder grant mutex poisoned");
+        store::enroll_owner(&mut conn, old_owner, new_owner)
+    }
+
     /// Revokes all grants belonging to an installation (e.g. on uninstall or capability removal),
     /// serialized against all active publication boundaries (across handles and processes).
     pub fn revoke_for_installation(&self, owner_id: &str, installation_id: &str) -> Result<usize> {
@@ -1338,6 +1357,93 @@ mod tests {
         assert_eq!(
             std::fs::read(granted.join(&del_recovery)).unwrap(),
             updated_remove
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enroll_owner_moves_only_old_owner_grants_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "chariox-folder-enroll-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let granted = dir.join("music");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(granted.join("song.mp3"), b"track-bytes").unwrap();
+
+        let store = FolderGrantStore::open(&dir.join("grants.sqlite")).unwrap();
+        let active = store
+            .create_grant(CreateFolderGrant {
+                owner_id: "local".into(),
+                installation_id: "music-app".into(),
+                label: "Music".into(),
+                root_path: granted.clone(),
+                access_mode: FolderAccessMode::ReadOnly,
+            })
+            .unwrap();
+        let revoked = store
+            .create_grant(CreateFolderGrant {
+                owner_id: "local".into(),
+                installation_id: "music-app".into(),
+                label: "Old Music".into(),
+                root_path: granted.clone(),
+                access_mode: FolderAccessMode::ReadOnly,
+            })
+            .unwrap();
+        store.revoke("local", &revoked.grant_id).unwrap();
+        let untouched = store
+            .create_grant(CreateFolderGrant {
+                owner_id: "other-person".into(),
+                installation_id: "music-app".into(),
+                label: "Other".into(),
+                root_path: other.clone(),
+                access_mode: FolderAccessMode::ReadOnly,
+            })
+            .unwrap();
+
+        let moved = store.enroll_owner("local", "enrolled-person").unwrap();
+        assert_eq!(moved, 2);
+        assert!(store.list_records_for_owner("local").unwrap().is_empty());
+        assert_eq!(
+            store
+                .list_records_for_owner("enrolled-person")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .read_file("enrolled-person", "music-app", &active.grant_id, "song.mp3")
+                .unwrap(),
+            b"track-bytes"
+        );
+        assert_eq!(
+            store.get_record(&revoked.grant_id).unwrap().owner_id,
+            "enrolled-person"
+        );
+        assert_eq!(
+            store.get_record(&untouched.grant_id).unwrap().owner_id,
+            "other-person"
+        );
+
+        // Second pass changes nothing.
+        assert_eq!(store.enroll_owner("local", "enrolled-person").unwrap(), 0);
+        // Unrelated enrollment leaves enrolled-person untouched.
+        assert_eq!(
+            store.enroll_owner("another-local", "third-person").unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_records_for_owner("enrolled-person")
+                .unwrap()
+                .len(),
+            2
         );
 
         let _ = std::fs::remove_dir_all(&dir);

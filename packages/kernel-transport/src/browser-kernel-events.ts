@@ -92,6 +92,8 @@ export type KernelEvent =
     readonly message: string
     readonly lane?: KernelSocketLane
     readonly recoverable?: boolean
+    /** True when the kernel permanently rejected resuming this subscription on a live transport (e.g. reaped attachment), not a socket close or denied grant. */
+    readonly subscriptionDropped?: boolean
     readonly pendingRequestCount?: number
     readonly closeCode?: number
     readonly closeReason?: string

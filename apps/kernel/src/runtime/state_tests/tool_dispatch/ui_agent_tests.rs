@@ -2557,3 +2557,458 @@ fn a_room_agent_cannot_open_a_page_in_the_persons_browser() {
         assert!(screen.events.try_recv().is_err());
     });
 }
+
+#[test]
+fn row_2574_full_ui_catalog_stays_under_mcp_limit_and_supports_filtering_and_paging() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let client = owners_client("relay-client-full");
+        let surfaces = world.router.runtime_state().ui_surfaces().clone();
+        let _stream = surfaces
+            .open_stream("sub-full", &client, "key-sub-full")
+            .unwrap();
+        let all_actions = catalogue().to_vec();
+        assert!(
+            serde_json::to_vec(&json!({"actions": all_actions}))
+                .unwrap()
+                .len()
+                > 64 * 1024,
+            "regression precondition: full catalogue with schemas exceeds 64 KiB"
+        );
+        surfaces
+            .register(
+                &client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-full".into(),
+                    name: "Mac · Chrome".into(),
+                    kind: UiSurfaceKind::Desktop,
+                    registrations: all_actions.clone(),
+                    state: json!({"focused_at_ms": 1}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+        world.person_prompts("relay-client-full").await;
+
+        let call_mcp = |arguments: Value| async {
+            let (ok, payload) = world.tool("chariox.ui_catalog", arguments).await;
+            assert!(ok, "{payload}");
+            let (content, _) = crate::transport::mcp_server::runtime_tool_content_for_test(payload);
+            let text = content[0]["text"].as_str().unwrap().to_owned();
+            assert!(
+                text.len() < 64 * 1024
+                    && !text.contains("Result exceeded the 64 KiB MCP text limit"),
+                "MCP truncated ui_catalog response ({} bytes): {}",
+                text.len(),
+                &text[..text.len().min(300)]
+            );
+            (serde_json::from_str::<Value>(&text).unwrap(), text.len())
+        };
+
+        // 1. Default unfiltered call stays well under 64 KiB and returns compact signatures for every action.
+        let (default_page, default_bytes) = call_mcp(json!({})).await;
+        assert!(default_bytes < 52 * 1024, "default bytes={default_bytes}");
+        assert_eq!(default_page["total"], all_actions.len());
+        assert_eq!(default_page["returned"], all_actions.len());
+        assert!(default_page["next_cursor"].is_null());
+        assert_eq!(default_page["include_schemas"], false);
+        let compact_open = default_page["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "app.open_installed")
+            .expect("app.open_installed present in compact catalog");
+        assert_eq!(compact_open["params"]["app*"], "string");
+        assert_eq!(compact_open["params"]["machine"], "string");
+
+        // 2. Exact action filter returns full inputSchema.
+        let (by_action, _) = call_mcp(json!({"action": "app.open_installed"})).await;
+        assert_eq!(by_action["total"], 1);
+        assert_eq!(by_action["include_schemas"], true);
+        assert_eq!(by_action["actions"][0]["name"], "app.open_installed");
+        assert_eq!(
+            by_action["actions"][0]["inputSchema"]["required"],
+            json!(["app"])
+        );
+        assert_eq!(
+            by_action["actions"][0]["inputSchema"]["properties"]["app"]["type"],
+            "string"
+        );
+
+        // 3. Prefix filter (with or without trailing dot) returns matching family with full schemas.
+        for prefix in ["app", "app."] {
+            let (by_prefix, _) = call_mcp(json!({"prefix": prefix})).await;
+            let names: Vec<&str> = by_prefix["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|a| a["name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["app.open", "app.open_installed"]);
+            assert_eq!(by_prefix["include_schemas"], true);
+            assert!(by_prefix["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["inputSchema"].is_object()));
+        }
+
+        // 4. Case-insensitive query matches name and description with full schemas.
+        let (by_query, _) = call_mcp(json!({"query": "INSTALLED"})).await;
+        assert_eq!(by_query["include_schemas"], true);
+        assert!(by_query["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "app.open_installed"));
+
+        // 5. Requesting full schemas across the entire catalog paginates cleanly under 64 KiB.
+        let mut cursor = 0usize;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pages = 0usize;
+        loop {
+            let args = if cursor == 0 {
+                json!({"include_schemas": true})
+            } else {
+                json!({"include_schemas": true, "cursor": cursor})
+            };
+            let (page, bytes) = call_mcp(args).await;
+            pages += 1;
+            assert!(bytes < 52 * 1024, "schema page {pages} bytes={bytes}");
+            assert_eq!(page["include_schemas"], true);
+            let rows = page["actions"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert!(row["inputSchema"].is_object(), "{row}");
+                seen.insert(row["name"].as_str().unwrap().to_owned());
+            }
+            match page["next_cursor"].as_u64() {
+                Some(next) => cursor = next as usize,
+                None => break,
+            }
+        }
+        assert!(pages >= 2, "full schemas should span multiple pages");
+        assert_eq!(seen.len(), all_actions.len());
+
+        // 6. Limit + cursor pagination and invalid limit=0 refusal.
+        let (p1, _) = call_mcp(json!({"prefix": "room", "limit": 5})).await;
+        assert_eq!(p1["returned"], 5);
+        assert_eq!(p1["next_cursor"], 5);
+        let (p2, _) = call_mcp(json!({"prefix": "room", "limit": 5, "cursor": 5})).await;
+        assert_eq!(p2["returned"], 5);
+        assert_ne!(p1["actions"][0]["name"], p2["actions"][0]["name"]);
+
+        let (ok_zero, err_zero) = world.tool("chariox.ui_catalog", json!({"limit": 0})).await;
+        assert!(!ok_zero);
+        assert_eq!(err_zero["code"], "invalid_arguments");
+    });
+}
+
+#[test]
+fn row_2574_small_ui_catalog_includes_full_schemas_by_default() {
+    run_in_large_stack(async {
+        let world = world();
+        let (_screen, _) = world.surface("sub-small", "relay-client-small", "Mac · Chrome");
+        world.person_prompts("relay-client-small").await;
+
+        let (ok, payload) = world.tool("chariox.ui_catalog", json!({})).await;
+        assert!(ok, "{payload}");
+        assert_eq!(payload["total"], 2);
+        assert_eq!(payload["include_schemas"], true);
+        assert!(payload["next_cursor"].is_null());
+        assert!(payload["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["inputSchema"].is_object()));
+    });
+}
+
+#[test]
+fn row_2572_stale_page_mismatch_tells_agent_to_reload_instead_of_no_screen_open() {
+    run_in_large_stack(async {
+        let world = world();
+        let client = UiClient {
+            id: "relay-client-stale".into(),
+            person: OWNER.into(),
+        };
+        let surfaces = world.router.runtime_state().ui_surfaces().clone();
+        let _stream = surfaces
+            .open_stream("sub-stale", &client, "key-sub-stale")
+            .unwrap();
+        let mut stale_app_open = catalogue()
+            .iter()
+            .find(|action| action.name == "app.open")
+            .unwrap()
+            .clone();
+        stale_app_open.input_schema = json!({"type": "object"});
+        let reg_err = surfaces
+            .register(
+                &client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-stale".into(),
+                    name: "Mac · Chrome".into(),
+                    kind: UiSurfaceKind::Desktop,
+                    registrations: vec![stale_app_open],
+                    state: json!({"focused_at_ms": 1}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(reg_err.code, "ui_action_mismatch");
+        assert!(reg_err.message.to_ascii_lowercase().contains("reload"));
+
+        world.person_prompts("relay-client-stale").await;
+        let (ok, refused) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open", "input": {"app": "Sheets"}}),
+            )
+            .await;
+        assert!(!ok);
+        assert_eq!(refused["code"], "UI_CLIENT_VERSION_MISMATCH", "{refused}");
+        let msg = refused["message"].as_str().unwrap();
+        assert!(
+            !msg.contains("Open screens: none")
+                && msg.contains("Mac · Chrome")
+                && msg.to_ascii_lowercase().contains("reload"),
+            "{refused}"
+        );
+
+        let (ok, clients_val) = world.tool("chariox.ui_clients", json!({})).await;
+        assert!(ok, "{clients_val}");
+        let rows = clients_val.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["client"], json!("relay-client-stale"));
+        assert_eq!(rows[0]["action_required"], json!("reload_page"));
+    });
+}
+
+#[test]
+fn row_2493_locked_phone_shows_page_opened_for_person_once_and_keeps_own_work_in_background() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let state = world.router.runtime_state();
+        let root = person_browser(&world);
+        world.person_prompts("relay-client-7").await;
+
+        // 1. Phone is locked (no UI surface registered). Assistant opens a page for its OWN work
+        // via direct chariox.kernel_browser (not app.open with url): unlocking must keep it in the background.
+        state.device_services().set_shell_lock_for_test(true);
+        let (own_ok, own_payload) = world
+            .tool(
+                "chariox.kernel_browser",
+                json!({"command": {"op": "open", "url": "https://own-work.example/"}}),
+            )
+            .await;
+        assert!(
+            own_ok,
+            "direct kernel_browser open succeeds while locked: {own_payload}"
+        );
+        assert_eq!(own_payload["shown_on_screen"], false, "{own_payload}");
+
+        state.device_services().set_shell_lock_for_test(false);
+        let (mut unlocked_own, surface_own) = world.surface("sub-own", "relay-client-7", "Phone");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), unlocked_own.events.recv())
+                .await
+                .is_err(),
+            "pages the assistant opened for its own work while locked must stay in the background after unlock"
+        );
+        state
+            .ui_surfaces()
+            .unregister(&owners_client("relay-client-7"), &surface_own)
+            .unwrap();
+        drop(unlocked_own);
+
+        // 2. Phone locks again. Now assistant explicitly opens a page FOR THE PERSON via app.open {app:"browser", url}.
+        state.device_services().set_shell_lock_for_test(true);
+        let (ok, payload) = assistant_asks_for_a_page(&world).await;
+        assert!(
+            ok,
+            "opening a page for the person while locked must succeed and defer reveal until unlock: {payload}"
+        );
+        assert!(root.join("opened").exists());
+        assert_eq!(payload["value"]["will_show_on_unlock"], true, "{payload}");
+
+        // Person unlocks the phone -> UI surface registers (with browser.tab_show + app.open) -> exact opened tab is shown ONCE.
+        state.device_services().set_shell_lock_for_test(false);
+        let phone_client = owners_client("relay-client-7");
+        let phone_regs: Vec<_> = catalogue()
+            .iter()
+            .filter(|a| matches!(a.name.as_str(), "browser.tab_show" | "app.open"))
+            .cloned()
+            .collect();
+        let mut unlocked = state
+            .ui_surfaces()
+            .open_stream("sub-unlock-1", &phone_client, "key-unlock-1")
+            .unwrap();
+        let surface1 = state
+            .ui_surfaces()
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-unlock-1".into(),
+                    name: "Phone".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: phone_regs.clone(),
+                    state: json!({"focused_at_ms": 100}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), unlocked.events.recv())
+            .await
+            .expect("unlocking phone must show the page opened for the person")
+            .expect("unlocked stream receives ui action");
+        let (call_id, action, input) = match event {
+            KernelEvent::UiActionRequested {
+                call_id,
+                action,
+                input,
+                ..
+            } => (call_id, action, input),
+            other => panic!("expected UiActionRequested on unlock, got {other:?}"),
+        };
+        let daemon_id = state.owned.config_projection.snapshot().daemon_id;
+        assert_eq!(action, "browser.tab_show");
+        assert_eq!(
+            input,
+            json!({"tab_id": "host-tab-page", "machine": daemon_id}),
+            "must reveal the exact tab opened for the person"
+        );
+        state
+            .ui_surfaces()
+            .answer(
+                &phone_client,
+                AnswerUiActionRequest {
+                    call_id,
+                    ok: true,
+                    value: Some(json!({"opened": "browser", "tab_id": "host-tab-page"})),
+                    code: None,
+                    message: None,
+                },
+            )
+            .unwrap();
+
+        // Locking and unlocking again must NOT show the page a second time.
+        state
+            .ui_surfaces()
+            .unregister(&phone_client, &surface1)
+            .unwrap();
+        drop(unlocked);
+        let mut unlocked2 = state
+            .ui_surfaces()
+            .open_stream("sub-unlock-2", &phone_client, "key-unlock-2")
+            .unwrap();
+        let _surface2 = state
+            .ui_surfaces()
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-unlock-2".into(),
+                    name: "Phone".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: phone_regs,
+                    state: json!({"focused_at_ms": 200}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), unlocked2.events.recv())
+                .await
+                .is_err(),
+            "the page must be shown once, never again on a subsequent unlock"
+        );
+    });
+}
+
+#[test]
+fn row_2493_open_page_for_person_after_locked_own_work_in_same_turn_shows_once_unlocked() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let state = world.router.runtime_state();
+        let _root = person_browser(&world);
+        world.person_prompts("relay-client-7").await;
+
+        // 1. While locked in the active turn, assistant opens an own-work tab -> caches
+        // `browser_shown_in(&prompt) == Some(false)`.
+        state.device_services().set_shell_lock_for_test(true);
+        let (own_ok, own_payload) = world
+            .tool(
+                "chariox.kernel_browser",
+                json!({"command": {"op": "open", "url": "https://own-work.example/"}}),
+            )
+            .await;
+        assert!(own_ok, "{own_payload}");
+        assert_eq!(own_payload["shown_on_screen"], false, "{own_payload}");
+
+        // 2. Person unlocks and phone UI surface registers; in the SAME turn, assistant explicitly
+        // calls `app.open { app: "browser", url }` -> must still show the page (not fail with UI_CLIENT_NOT_OPEN).
+        state.device_services().set_shell_lock_for_test(false);
+        let phone_client = owners_client("relay-client-7");
+        let phone_regs: Vec<_> = catalogue()
+            .iter()
+            .filter(|a| matches!(a.name.as_str(), "browser.tab_show" | "app.open"))
+            .cloned()
+            .collect();
+        let mut unlocked = state
+            .ui_surfaces()
+            .open_stream("sub-same-turn", &phone_client, "key-same-turn")
+            .unwrap();
+        state
+            .ui_surfaces()
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-same-turn".into(),
+                    name: "Phone".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: phone_regs,
+                    state: json!({"focused_at_ms": 100}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+
+        let answer = async {
+            let event = tokio::time::timeout(Duration::from_secs(5), unlocked.events.recv())
+                .await
+                .expect(
+                    "unlocked phone must receive browser.tab_show even after earlier cached false",
+                )
+                .expect("stream event");
+            let (call_id, action, input) = match event {
+                KernelEvent::UiActionRequested {
+                    call_id,
+                    action,
+                    input,
+                    ..
+                } => (call_id, action, input),
+                other => panic!("expected UiActionRequested, got {other:?}"),
+            };
+            assert_eq!(action, "browser.tab_show");
+            assert_eq!(input["tab_id"], "host-tab-page");
+            state
+                .ui_surfaces()
+                .answer(
+                    &phone_client,
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"opened": "browser", "tab_id": "host-tab-page"})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        };
+        let ((ok, payload), ()) = tokio::join!(assistant_asks_for_a_page(&world), answer);
+        assert!(
+            ok,
+            "same-turn open_page_for_person after unlock must succeed: {payload}"
+        );
+        assert_eq!(payload["value"]["shown_on_screen"], true, "{payload}");
+    });
+}

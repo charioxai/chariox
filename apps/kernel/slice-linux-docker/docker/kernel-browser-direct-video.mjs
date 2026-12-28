@@ -463,6 +463,12 @@ export class DirectVideoCapture {
     return () => this.listeners.delete(fn);
   }
 
+  onFence(fn) {
+    if (this.closed || this.fenced) { fn(); return () => {}; }
+    (this.fenceListeners ??= new Set()).add(fn);
+    return () => this.fenceListeners.delete(fn);
+  }
+
   sample(after = -1) {
     return this.valid() && this.latest && this.latest.serial > after && this.admits(this.latest) ? this.latest : null;
   }
@@ -483,7 +489,11 @@ export class DirectVideoCapture {
     this.fenceAt = this.now();
     this.latest = null;
     this.awaitingKey = true;
-    if (permanent) this.fenced = true;
+    if (permanent) {
+      this.fenced = true;
+      for (const fn of [...this.fenceListeners ?? []]) fn();
+      this.fenceListeners?.clear();
+    }
     this.timing(`direct_video_fenced ${reason}`, performance.timeOrigin + performance.now());
     if (permanent && (this.started || this.installed || this.installPending)) void this.stopInPage();
   }

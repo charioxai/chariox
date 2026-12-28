@@ -528,6 +528,30 @@ impl KernelRuntimeState {
             RelayPeerResponse::ProviderAccountCopyInstalled { receipt }
                 if receipt == ProviderAccountCopyReceipt::installed(&binding) =>
             {
+                let authority_owner = self.provider_account_authority_owner_user_id(&owner);
+                let profiles = self.provider_account_profile_registry().clone();
+                let provider = receipt.provider.clone();
+                let profile_id = receipt.account_profile.clone();
+                let account_label = offer.label.clone();
+                let machine_label = offer.source_label.clone();
+                let relabeled = tokio::task::spawn_blocking(move || {
+                    profiles.apply_copied_account_labels(
+                        &authority_owner,
+                        &provider,
+                        &profile_id,
+                        Some(&account_label),
+                        Some(&machine_label),
+                    )
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
+                if relabeled {
+                    self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
+                        .await;
+                    self.record_room_list_change();
+                }
                 Ok(ProviderAccountCopyOutcome::Installed(receipt))
             }
             RelayPeerResponse::ProviderAccountCopyWaiting { wait } if wait.matches(&binding) => {
@@ -893,6 +917,12 @@ pub fn copy_peer_failure(code: &str) -> DaemonError {
             failure("provider_account_copy_target_credential_unreadable")
         }
         "provider_account_copy_cli_missing" => failure("provider_account_copy_cli_missing"),
+        "provider_account_copy_nested_confinement" => {
+            failure("provider_account_copy_nested_confinement")
+        }
+        "provider_account_copy_confinement_unavailable" => {
+            failure("provider_account_copy_confinement_unavailable")
+        }
         "provider_account_copy_replace_differs" => failure("provider_account_copy_replace_differs"),
         "provider_account_copy_credential_too_large" => {
             failure("provider_account_copy_credential_too_large")
@@ -1071,5 +1101,26 @@ mod tests {
         assert_eq!(colliding[0].source_label, "ns3042610 (1234)");
         assert_eq!(colliding[1].source_label, "ns3042610 (5678)");
         assert_eq!(colliding[2].source_label, "studio");
+    }
+
+    #[test]
+    fn row_2418_copy_peer_failure_preserves_confinement_refusal_codes() {
+        for code in [
+            "provider_account_copy_nested_confinement",
+            "provider_account_copy_confinement_unavailable",
+        ] {
+            let err = copy_peer_failure(code);
+            let DaemonError::ProviderAccountCopy {
+                code: got,
+                message,
+                retryable,
+            } = err
+            else {
+                panic!("expected ProviderAccountCopy for {code}, got {err:?}");
+            };
+            assert_eq!(got, code);
+            assert_eq!(message, crate::provider_account_copy::failure_message(code));
+            assert!(!retryable);
+        }
     }
 }

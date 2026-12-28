@@ -47,7 +47,8 @@ test("an answer of another kind never counts as approved", async () => {
 
 test("a request without an answer is told apart from one that did nothing", () => {
   const refused = (code: string, message: string) => Object.assign(new Error(message), { code })
-  assert.deepEqual(phoneSignInsRefusal(refused("sign_ins_unsure", "We don't know yet if it worked.")), { unsure: true, noAnswer: true, text: "We don't know yet if it worked." })
+  assert.deepEqual(phoneSignInsRefusal(refused("sign_ins_unsure", "We don't know yet if it worked.")), { notLinked: false, unsure: true, noAnswer: true, text: "We don't know yet if it worked." })
+  assert.deepEqual(phoneSignInsRefusal(refused("sign_ins_not_linked", "This phone is not linked to your account.")), { notLinked: true, unsure: false, noAnswer: false, text: "This phone is not linked to your account." })
   assert.equal(phoneSignInsRefusal(refused("sign_ins_offline", "No internet. Nothing was approved.")).noAnswer, true)
   assert.equal(phoneSignInsRefusal(refused("authorization_expired", "This code is too old.")).noAnswer, false)
   assert.equal(phoneSignInsRefusal(refused("pin_incorrect", "Incorrect PIN. Try again.")).unsure, false)

@@ -34,6 +34,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { relativeFile, sha256, stableJson } from './release-files.mjs';
+import { assertRoomInKernelUpdate } from './release-limits.mjs';
 import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs';
 import { SLICE_DOCKERFILE, SLICE_ROOTS, sliceContextRevision, sliceDockerfileInputs, sliceInputRoot, validateSliceBuildContext } from './slice-build-context.mjs';
 import { DESCRIPTOR, releaseArchive, validateSliceImage } from './slice-image-archive.mjs';
@@ -44,6 +45,9 @@ const MACOS_RECEIPT_SCHEMA = 'chariox.macos-release-signing.v1';
 export const SLICE_CONTEXT = 'share/chariox/slice-build-context';
 // Signed built-in v2 Apps (e.g. com.chariox.mail) scanned by apps/kernel/state/src/runtime/builtin_apps.rs.
 export const BUILTIN_APPS = 'share/chariox/apps';
+// Ready-built local HTTP trigger gateway run by apps/kernel/state/src/runtime/state/agent_trigger_gateway.rs.
+export const AGENT_TRIGGER_GATEWAY = 'share/chariox/agent-trigger-gateway';
+export const AGENT_TRIGGER_GATEWAY_ENTRY = 'agent-trigger-main.mjs';
 export const SLICE_PROVISIONER = 'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh';
 // Preserve the complete browser-import helper tree shipped by earlier releases.
 const SLICE_SUPPORT_ROOTS = ['apps/browser-session-import'];
@@ -181,7 +185,7 @@ function modeOf(path, sourceMode) {
   // to the kernel user before WasmRuntime::open / NodeRuntime::open will execute them.
   if (path === 'bin/chariox-app-wasm-worker' || path === 'bin/chariox-app-node-worker') return 0o555;
   if (path.startsWith('bin/') || path.startsWith('libexec/') || path === 'install.sh') return 0o755;
-  if (path.startsWith('lib/')) return 0o644;
+  if (path.startsWith('lib/') || path.startsWith(`${AGENT_TRIGGER_GATEWAY}/`)) return 0o644;
   return sourceMode & 0o111 ? 0o755 : 0o644;
 }
 
@@ -295,6 +299,11 @@ export async function assemble(options) {
   for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md']) installer.push([join(sourceRoot, name), name]);
   const sliceContext = resolve(options.sliceBuildContext ?? fail('--slice-build-context is required'));
   for (const path of [SLICE_ROOTS, SLICE_PROVISIONER]) await regularFile(join(sliceContext, path), `the slice build context's ${path}`);
+  const gatewayDir = resolve(options.agentTriggerGateway ?? fail('--agent-trigger-gateway is required'));
+  for (const path of [AGENT_TRIGGER_GATEWAY_ENTRY, 'agent-trigger-assets/viewer.js']) {
+    await regularFile(join(gatewayDir, path), `the agent trigger gateway's ${path}`);
+  }
+  const gatewayEntries = await files(gatewayDir);
 
   const sliceImage = await releasedSliceImage(options.sliceImage, sliceContext, platform.sliceArchitecture, options.version, options.releaseBase);
 
@@ -305,6 +314,7 @@ export async function assemble(options) {
       await regularFile(source, path);
       await place(source, output, path);
     }
+    for (const path of gatewayEntries) await place(join(gatewayDir, path), output, `${AGENT_TRIGGER_GATEWAY}/${path}`);
     for (const path of await files(sliceContext)) await place(join(sliceContext, path), output, `${SLICE_CONTEXT}/${path}`);
     await writeFile(join(output, SLICE_CONTEXT, DESCRIPTOR), `${JSON.stringify(sliceImage, null, 2)}\n`, { mode: 0o644 });
     await validateSliceBuildContext(join(output, SLICE_CONTEXT));
@@ -335,8 +345,11 @@ export async function assemble(options) {
       kernelProtocol: await kernelProtocolOf(sourceRoot),
       macosSigning,
     });
+    const manifestBytes = await readFile(join(output, 'manifest.json'));
+    await assertRoomInKernelUpdate({ manifestBytes: manifestBytes.length, files: manifest.files.length,
+      unpackedBytes: manifest.files.reduce((sum, file) => sum + file.size, manifestBytes.length) });
     return { output, version: manifest.version, platform: manifest.platform, files: manifest.files.length,
-      manifestSha256: sha256(await readFile(join(output, 'manifest.json'))), };
+      manifestSha256: sha256(manifestBytes), };
   } catch (error) {
     await rm(output, { recursive: true, force: true });
     throw error;
@@ -386,7 +399,7 @@ export async function signBundle(bundle, signingKey) {
 
 const COMMANDS = {
   'slice-context': ['source-root', 'source-commit', 'output'],
-  assemble: ['platform', 'version', 'source-commit', 'executables', 'slice-build-context', 'slice-image', 'release-base', 'builtin-apps-dir', 'macos-signing-receipt', 'glibc-floor', 'glibcxx-floor', 'source-root', 'output'],
+  assemble: ['platform', 'version', 'source-commit', 'executables', 'slice-build-context', 'slice-image', 'release-base', 'agent-trigger-gateway', 'builtin-apps-dir', 'macos-signing-receipt', 'glibc-floor', 'glibcxx-floor', 'source-root', 'output'],
   sign: ['bundle', 'signing-key'],
   verify: ['bundle', 'public-key'],
 };

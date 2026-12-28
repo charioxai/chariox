@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { basename, join } from "node:path"
 import test from "node:test"
 import { createBrowserLiveAudioDriver } from "./browser-live-audio.js"
 
@@ -153,12 +156,13 @@ test("Row 1248: browser live audio keeps Chrome AEC+NS on with AGC off, no downl
   }
 })
 
-test("Row 1248: browser live audio prefers AudioWorklet capture when available and cleans up port/nodes on stop", async () => {
+test("Row 1248: browser live audio prefers AudioWorklet capture from a static same-origin asset (never blob:) and cleans up port/nodes on stop", async () => {
   const prevNavigator = globalThis.navigator
   const prevAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext
   const prevWorkletNode = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode
+  const prevWorkletUrl = (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__
 
-  let workletModulesAdded = 0
+  const loadedWorkletUrls: string[] = []
   let scriptProcessorsCreated = 0
   let portOnMessage: ((ev: { data: unknown }) => void) | null = null
   let workletDisconnected = 0
@@ -177,7 +181,7 @@ test("Row 1248: browser live audio prefers AudioWorklet capture when available a
     state = "running"
     destination = {}
     audioWorklet = {
-      async addModule() { workletModulesAdded += 1 },
+      async addModule(url: string) { loadedWorkletUrls.push(url) },
     }
     resume() { return Promise.resolve() }
     close() { return Promise.resolve() }
@@ -201,13 +205,15 @@ test("Row 1248: browser live audio prefers AudioWorklet capture when available a
   })
   ;(globalThis as { AudioContext?: unknown }).AudioContext = FakeWorkletAudioContext
   ;(globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = FakeAudioWorkletNode
+  ;(globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__ = "/assets/live-audio-worklet.test.js"
 
   try {
     const driver = createBrowserLiveAudioDriver()
     const chunks: Float32Array[] = []
     const uplink = await driver.startUplink(frame => { chunks.push(frame) })
 
-    assert.equal(workletModulesAdded, 1, "AudioWorklet module must be loaded")
+    assert.deepEqual(loadedWorkletUrls, ["/assets/live-audio-worklet.test.js"], "AudioWorklet must load from static same-origin asset URL")
+    assert.equal(loadedWorkletUrls.some(url => url.startsWith("blob:")), false, "AudioWorklet must never use blob: URLs blocked by script-src 'self'")
     assert.equal(scriptProcessorsCreated, 0, "ScriptProcessorNode must not be created when AudioWorklet succeeds")
     assert.ok(portOnMessage, "worklet message handler must be registered")
 
@@ -222,6 +228,82 @@ test("Row 1248: browser live audio prefers AudioWorklet capture when available a
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNavigator })
     ;(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioContext
     ;(globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevWorkletNode
+    if (prevWorkletUrl === undefined) delete (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__
+    else (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__ = prevWorkletUrl
+  }
+})
+
+test("buildShellAssets emits live-audio-worklet as a static asset for standalone and hosted shells without blob URLs", async () => {
+  const source = await readFile(new URL("../../../src/terminal-os/data/browser-live-audio.ts", import.meta.url), "utf8")
+  assert.doesNotMatch(source, /URL\.createObjectURL|new Blob\(/, "browser-live-audio must not load AudioWorklet via blob: URL")
+
+  const { buildShellAssets } = await import(new URL("../../../build.mjs", import.meta.url).href)
+  for (const standalone of [false, true]) {
+    const dir = await mkdtemp(join(tmpdir(), "chariox-worklet-asset-"))
+    try {
+      const { define } = await buildShellAssets(dir, { standalone })
+      const definedUrl = JSON.parse(define.__CHARIOX_LIVE_AUDIO_WORKLET_URL__) as string
+      assert.match(definedUrl, standalone ? /^\.\/assets\/live-audio-worklet\.[0-9a-f]{16}\.js$/ : /^\/assets\/live-audio-worklet\.[0-9a-f]{16}\.js$/)
+      const emitted = await readFile(join(dir, basename(definedUrl)), "utf8")
+      assert.match(emitted, /registerProcessor\(["']chariox-live-capture["']/, "emitted worklet asset must register chariox-live-capture")
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test("browser live audio logs the failure reason before falling back to ScriptProcessorNode", async () => {
+  const prevNavigator = globalThis.navigator
+  const prevAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext
+  const prevWorkletNode = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode
+  const prevWorkletUrl = (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__
+  const prevConsoleError = console.error
+
+  const logged: unknown[][] = []
+  let scriptProcessorsCreated = 0
+  console.error = (...args: unknown[]) => { logged.push(args) }
+
+  class FailingWorkletAudioContext {
+    sampleRate = 48_000
+    state = "running"
+    destination = {}
+    audioWorklet = {
+      async addModule() { throw new Error("worklet fetch failed: 404") },
+    }
+    resume() { return Promise.resolve() }
+    close() { return Promise.resolve() }
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+    createScriptProcessor() {
+      scriptProcessorsCreated += 1
+      return { onaudioprocess: null, connect() {}, disconnect() {} }
+    }
+  }
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { mediaDevices: { async getUserMedia() { return { getTracks: () => [{ stop() {} }] } as unknown as MediaStream } } },
+  })
+  ;(globalThis as { AudioContext?: unknown }).AudioContext = FailingWorkletAudioContext
+  ;(globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = class {}
+  ;(globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__ = "/assets/live-audio-worklet.missing.js"
+
+  try {
+    const driver = createBrowserLiveAudioDriver()
+    const uplink = await driver.startUplink(() => {})
+    assert.equal(scriptProcessorsCreated, 1, "falls back to ScriptProcessorNode when addModule rejects")
+    assert.ok(
+      logged.some(args => String(args[0]).includes("voice.live-audio-worklet") && String(args[1]).includes("worklet fetch failed: 404")),
+      `fallback must log the worklet failure reason (logged: ${JSON.stringify(logged)})`,
+    )
+    uplink.stop()
+  } finally {
+    console.error = prevConsoleError
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNavigator })
+    ;(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioContext
+    ;(globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevWorkletNode
+    if (prevWorkletUrl === undefined) delete (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__
+    else (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__ = prevWorkletUrl
   }
 })
 
@@ -402,4 +484,135 @@ test("Remote call downlink bounds latency with maxQueueSecs by skipping excess f
   } finally {
     ;(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioContext
   }
+})
+
+test("row 2441: startUplink surfaces plain-English dictation messages instead of raw DictationRecorderError tokens", async t => {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  t.after(() => {
+    if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator)
+    else delete (globalThis as Record<string, unknown>).navigator
+  })
+
+  // Zero real microphones -> plain-English "No microphone found." message, never "microphoneUnavailable".
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        enumerateDevices: async () => [{ kind: "audiooutput", deviceId: "spk-1", label: "Speaker" }],
+        getUserMedia: async () => { throw new Error("must not be called") },
+      },
+    },
+  })
+  const driver = createBrowserLiveAudioDriver()
+  await assert.rejects(
+    driver.startUplink(() => {}),
+    (err: Error) => err.message === "No microphone found. Connect one and try again.",
+  )
+
+  // Permission denied -> plain-English settings hint, never raw "denied".
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        enumerateDevices: async () => [{ kind: "audioinput", deviceId: "hw-1", label: "Mic" }],
+        getUserMedia: async () => { throw Object.assign(new Error("denied"), { name: "NotAllowedError" }) },
+      },
+    },
+  })
+  await assert.rejects(
+    driver.startUplink(() => {}),
+    (err: Error) => /microphone is blocked/i.test(err.message) && err.message !== "denied",
+  )
+})
+
+test("row 2530: Talk startUplink hot-swaps from opaque Linux default Chrome AUDIO_FAKE beep to concrete[0] without sending beep frames", async t => {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  const prevAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext
+  t.after(() => {
+    if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator)
+    else delete (globalThis as Record<string, unknown>).navigator
+    ;(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioContext
+  })
+
+  const sr = 16_000
+  let defaultStopped = 0
+  let concreteStopped = 0
+  const gumRequests: unknown[] = []
+  const attachedStreams: string[] = []
+  const defaultStream = {
+    id: "talk-default-fake",
+    getTracks: () => [{ label: "Default", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 } }],
+    getAudioTracks: () => [{ label: "Default", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 } }],
+  } as unknown as MediaStream
+  const concreteStream = {
+    id: "talk-concrete-first",
+    getTracks: () => [{ label: "First Mic", getSettings: () => ({ deviceId: "hw-first" }), stop: () => { concreteStopped += 1 } }],
+    getAudioTracks: () => [{ label: "First Mic", getSettings: () => ({ deviceId: "hw-first" }), stop: () => { concreteStopped += 1 } }],
+  } as unknown as MediaStream
+
+  let proc: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+  class FakeCtx {
+    state = "running"
+    sampleRate = sr
+    destination = {}
+    resume() { return Promise.resolve() }
+    close() { return Promise.resolve() }
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+    createMediaStreamSource(stream: MediaStream) {
+      attachedStreams.push((stream as unknown as { id: string }).id)
+      return { connect() {}, disconnect() {} }
+    }
+    createScriptProcessor() {
+      proc = { onaudioprocess: null }
+      return Object.assign(proc, { connect() {}, disconnect() {} })
+    }
+  }
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        enumerateDevices: async () => [
+          { kind: "audioinput", deviceId: "default", groupId: "grp-default-hash", label: "Default" },
+          { kind: "audioinput", deviceId: "hw-first", groupId: "grp-first", label: "First Mic" },
+          { kind: "audioinput", deviceId: "hw-second", groupId: "grp-second", label: "Second Mic" },
+        ],
+        getUserMedia: async (constraints: MediaStreamConstraints) => {
+          const id = (constraints.audio as MediaTrackConstraints).deviceId ?? null
+          gumRequests.push(id)
+          return id === null ? defaultStream : concreteStream
+        },
+      },
+    },
+  })
+  ;(globalThis as { AudioContext?: unknown }).AudioContext = FakeCtx
+
+  const sent: Float32Array[] = []
+  const driver = createBrowserLiveAudioDriver()
+  const uplink = await driver.startUplink(chunk => sent.push(chunk))
+
+  // Feed 1300ms of Chrome AUDIO_FAKE 500ms 325Hz beep.
+  const fakeBuf = new Float32Array(Math.round((sr * 1300) / 1000))
+  for (const startMs of [480, 980]) {
+    const s0 = Math.round((sr * startMs) / 1000)
+    const s1 = Math.round((sr * (startMs + 100)) / 1000)
+    for (let i = s0; i < s1; i++) fakeBuf[i] = 0.55 * Math.sin((2 * Math.PI * 325 * (i - s0)) / sr)
+  }
+  for (let off = 0; off + 320 <= fakeBuf.length; off += 320) {
+    proc!.onaudioprocess!({ inputBuffer: { getChannelData: () => fakeBuf.subarray(off, off + 320) } })
+  }
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  assert.equal(defaultStopped, 1, "Talk must stop fake default stream on Chrome AUDIO_FAKE beep")
+  assert.deepEqual(gumRequests, [null, { exact: "hw-first" }], "Talk must fall back to concrete[0]")
+  assert.deepEqual(attachedStreams, ["talk-default-fake", "talk-concrete-first"])
+  assert.equal(sent.length, 0, "Talk must never transmit Chrome fake beep frames")
+
+  // Real audio from concrete[0] must flow after fallback.
+  const realTone = makeTone(320, 0.25, 880, sr)
+  proc!.onaudioprocess!({ inputBuffer: { getChannelData: () => realTone } })
+  assert.equal(sent.length, 1, "Talk must emit real mic audio after switching to concrete[0]")
+
+  uplink.stop()
+  assert.equal(concreteStopped, 1)
 })

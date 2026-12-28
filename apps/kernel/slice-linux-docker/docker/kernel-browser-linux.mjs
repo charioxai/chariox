@@ -89,15 +89,17 @@ export function policyNamespaceAvailable(run = spawnSync, launcher = namespaceLa
   const probe = run(launcher, ["--user", "--map-root-user", "--mount", "--", "/bin/true"], { stdio: "ignore", timeout: 5000 });
   return probe.status === 0;
 }
-// Row 2089: an ordinary user's Chariox asks before anything starts. The desktop goes through the same launcher and would only end without a reason.
-export function requireUserPolicyNamespace(run = spawnSync, launcher = namespaceLauncher()) {
+// Row 2089 / 2153: an ordinary user's Chariox asks before anything starts. The desktop goes through the same launcher and would only end without a reason.
+export function requireUserPolicyNamespace(run = spawnSync, launcher = namespaceLauncher(), confinement = browserConfinementFailure) {
   const probe = run(launcher, ["--user", "--map-root-user", "--mount", "--", "/bin/true"], { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", maxBuffer: 8192, timeout: 5000 });
   if (probe.status === 0) return;
   if (probe.error?.code === "ENOENT") throw browserUserFailure("launcher");
-  const nested = browserConfinementFailure();
+  const nested = confinement();
   if (nested.message === browserUserMessages.nested) throw nested;
-  // "No space left on device" is the kernel's answer when it permits no user namespaces at all.
-  throw browserUserFailure(/operation not permitted|permission denied|no space left on device/i.test(probe.stderr ?? "") ? "ordinary" : "probe");
+  const stderr = probe.stderr ?? "";
+  // "No space left on device" is the kernel's answer when user.max_user_namespaces is 0 (no user namespaces permitted at all).
+  if (/no space left on device/i.test(stderr)) throw browserUserFailure("userNamespacesDisabled");
+  throw browserUserFailure(/operation not permitted|permission denied/i.test(stderr) ? "ordinary" : "probe");
 }
 // The launch script needs it; without it the browser would end before it starts, with no reason given.
 export function requirePivotRoot(access = accessSync) {

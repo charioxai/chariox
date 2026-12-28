@@ -6,7 +6,7 @@ import {
   approveAccountRequest, checkAccountApprovalsRequest, joinAccountsRequest, lookAtAccountsRequest,
   type AccountJoinApp, type AccountJoinLine, type AccountJoinOutcome, type AccountJoinRequest, type AccountJoinView,
 } from "@chariox/kernel-client/account-join"
-import { createStore, type Store } from "@chariox/terminal-domain"
+import { createStore, RelayAccessEndedError, type Store } from "@chariox/terminal-domain"
 
 export interface LocalUiAccountJoinState {
   /** Null until the kernel has answered; a kernel older than Local 1085 never does. */
@@ -21,6 +21,8 @@ export interface LocalUiAccountJoinState {
   readonly choices: Readonly<Record<string, string>>
   /** Why nothing was changed. */
   readonly problem?: string
+  /** The page was not let back in after the restart, so the outcome must be checked by opening Chariox again. */
+  readonly disconnected?: string
   /** What the join ordered on this page came to. */
   readonly result?: AccountJoinOutcome
 }
@@ -89,29 +91,38 @@ export function localUiAccountJoin(deps: {
   }
   const without = (account: string) => Object.fromEntries(Object.entries(state.get().problems).filter(([key]) => key !== account))
 
+const defaultDisconnectedMessage = "Chariox was restarted and this page was not let back in. Open Chariox again from its icon to check your accounts."
+
   /** The restart ends the link; the kernel tells afterwards what became of the order. */
-  const outcome = async (before: AccountJoinOutcome | undefined, answered: boolean): Promise<AccountJoinOutcome | null> => {
+  const outcome = async (before: AccountJoinOutcome | undefined, answered: boolean): Promise<{ readonly outcome: AccountJoinOutcome | null } | { readonly disconnected: string }> => {
     for (;;) {
       await deps.wait(1000)
-      await deps.linkUp()
+      try { await deps.linkUp() } catch (error) {
+        return { disconnected: error instanceof Error && error.message ? error.message : defaultDisconnectedMessage }
+      }
       let last: AccountJoinOutcome | undefined
-      try { last = (await ask(lookAtAccountsRequest())).last } catch { continue }
+      try { last = (await ask(lookAtAccountsRequest())).last } catch (error) {
+        if (error instanceof RelayAccessEndedError) {
+          return { disconnected: error.message || defaultDisconnectedMessage }
+        }
+        continue
+      }
       if (last?.state === "ordered") continue
-      return last && (answered || JSON.stringify(last) !== JSON.stringify(before)) ? last : null
+      return { outcome: last && (answered || JSON.stringify(last) !== JSON.stringify(before)) ? last : null }
     }
   }
 
   return {
     state,
     async look() {
-      await deps.linkUp()
+      try { await deps.linkUp() } catch { return }
       let view: AccountJoinView
       try { view = await ask(lookAtAccountsRequest()) } catch { return }
       if (bringAlong && view.current && view.others.some(hasThings)) this.open()
       bringAlong = false
     },
     open() {
-      change({ open: true, result: undefined, problem: undefined })
+      change({ open: true, result: undefined, problem: undefined, disconnected: undefined })
       void follow()
     },
     close() { if (!state.get().joining) change({ open: false }) },
@@ -131,9 +142,8 @@ export function localUiAccountJoin(deps: {
       const accounts = view?.others.filter(isApproved).map(line => line.account) ?? []
       if (joining || !isApproved(view?.current) || accounts.length === 0 || !isDecided({ view, choices })) return
       const apps = Object.fromEntries(appsToChoose(view).map(({ app }) => [app, choices[app]!]))
-      change({ joining: true, problem: undefined, result: undefined })
+      change({ joining: true, problem: undefined, disconnected: undefined, result: undefined })
       let answered = false
-      let result: AccountJoinOutcome | null
       try {
         await ask(joinAccountsRequest(accounts, apps))
         answered = true
@@ -147,7 +157,9 @@ export function localUiAccountJoin(deps: {
         // The answer can get lost with the link: whether it was ordered shows after the restart.
         console.error("[account] the order was not answered", error)
       }
-      result = await outcome(view?.last, answered)
+      const waited = await outcome(view?.last, answered)
+      if ("disconnected" in waited) return change({ joining: false, disconnected: waited.disconnected })
+      const result = waited.outcome
       if (result?.state === "moved" || result?.state === "done") change({ joining: false, result })
       else change({ joining: false, problem: result?.reason?.replace(/^.*`accounts\.join` failed: /s, "") ?? "The device did not take the order. Try again." })
     },
