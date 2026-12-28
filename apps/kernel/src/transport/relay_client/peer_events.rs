@@ -336,7 +336,7 @@ pub(super) fn speech_link(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-group-surface"))]
 mod spoken_key_tests {
     use super::*;
 
