@@ -85,13 +85,22 @@ CLI in its shell, `--kernel` through the gateway):
 
 A prompt goes to the agent or assistant the person focused. Closing the window keeps that focus. Sending the
 next prompt opens the same conversation again. Focus also survives switching to another App or the Browser,
-minimizing, going Home, locking, reloading the page and restarting the kernel. On the same machine the prompt
-bar, Power and “Hey phone” use that focus. A person can switch by focusing another agent or assistant.
+minimizing, going Home, locking, reloading the page and restarting the kernel. The prompt bar, Power and “Hey phone”
+use that focus, even when the agent runs on another machine. A person can switch by focusing another agent
+or assistant. If its machine is offline or too old to accept spoken prompts, the phone keeps the name and
+explains why it cannot send. It never redirects the prompt to a local assistant.
 
 With no focus, including after the agent is deleted or its Room archived, the prompt goes to the default assistant.
 When none is marked, the first available assistant of that person becomes the default. If there are no assistants,
 `EnsureDefaultAssistant` creates one and makes it the default before sending the prompt. Concurrent first
-prompts share that choice. A person can create more assistants and change the default.
+prompts share that choice. A person can create more assistants and change the default. A remote default
+follows the same mark as the bar. Restoring it on a phone does not make it an explicit selection.
+
+For remote speech (local 1124, peer 486), the phone records, checks the speaker and reads the reply.
+The agent's machine asks the phone about each protected action. While the phone is open it answers
+automatically. When locked with a PIN, the phone asks for the PIN locally. Only the decision for that
+action crosses the link. Stop ends playback and cancels outstanding questions. A message already
+accepted stays in the conversation. If delivery is uncertain, check the conversation before sending again.
 
 ## Protocol (local protocol bump; relay peer unchanged)
 
