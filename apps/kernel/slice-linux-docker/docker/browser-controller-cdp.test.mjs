@@ -2370,3 +2370,60 @@ test("downloads before the first navigation commits belong to the seeded page fr
     await browser.close();
   }
 });
+
+test("row 2691: loadingTargets tracks cross-document loads until stop or loadEventFired and ignores same-document or stale events", async () => {
+  const connection = new FakeConnection();
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  const changes = [];
+  browser.onLoadingChanged = (targetId, loading) => changes.push([targetId, loading]);
+  try {
+    await browser.ensureConnection();
+    const sessionId = await browser.ensureTargetSession(connection, "target-a");
+    const event = (method, params = {}) => browser.recordConnectionEvent({ method, sessionId, params });
+
+    // Subframes and same-document navigations never mark the tab as loading.
+    event("Page.frameStartedNavigating", { frameId: "child-frame" });
+    event("Page.frameStartedNavigating", { frameId: "target-a", navigationType: "sameDocument" });
+    event("Page.frameStartedNavigating", { frameId: "target-a", navigationType: "historySameDocument" });
+    assert.equal(browser.loadingTargets.has("target-a"), false);
+    assert.deepEqual(changes, []);
+
+    // A cross-document navigation marks loading; a stale loadEventFired while still arriving does not clear it.
+    event("Page.frameStartedNavigating", { frameId: "target-a", navigationType: "differentDocument" });
+    assert.equal(browser.loadingTargets.has("target-a"), true);
+    assert.deepEqual(changes, [["target-a", true]]);
+    event("Page.loadEventFired");
+    assert.equal(browser.loadingTargets.has("target-a"), true, "old document loadEventFired cannot clear an arriving navigation");
+
+    // Committing keeps loading active until loadEventFired / frameStoppedLoading (e.g. hanging body stream).
+    event("Page.frameNavigated", { frame: { id: "target-a", loaderId: "doc-2", url: "https://slow.test/" } });
+    assert.equal(browser.arrivingTargets.has("target-a"), false);
+    assert.equal(browser.loadingTargets.has("target-a"), true);
+    event("Page.loadEventFired");
+    assert.equal(browser.loadingTargets.has("target-a"), false);
+    assert.deepEqual(changes, [["target-a", true], ["target-a", false]]);
+
+    // A load stopped without committing (stop/Escape/204/download) clears immediately on frameStoppedLoading.
+    event("Page.frameStartedNavigating", { frameId: "target-a", navigationType: "differentDocument" });
+    assert.equal(browser.loadingTargets.has("target-a"), true);
+    event("Page.frameStoppedLoading", { frameId: "target-a" });
+    assert.equal(browser.loadingTargets.has("target-a"), false);
+    assert.deepEqual(changes.slice(-2), [["target-a", true], ["target-a", false]]);
+
+    // Same-document history resolution clears loading too.
+    event("Page.frameStartedNavigating", { frameId: "target-a" });
+    assert.equal(browser.loadingTargets.has("target-a"), true);
+    event("Page.navigatedWithinDocument", { frameId: "target-a", url: "https://slow.test/#part" });
+    assert.equal(browser.loadingTargets.has("target-a"), false);
+    assert.equal(browser.arrivingTargets.has("target-a"), false);
+
+    // Renderer crash or detach clears loading so a dead tab never stays stuck spinning.
+    event("Page.frameStartedNavigating", { frameId: "target-a" });
+    assert.equal(browser.loadingTargets.has("target-a"), true);
+    browser.recordConnectionEvent({ method: "Inspector.targetCrashed", sessionId });
+    assert.equal(browser.loadingTargets.has("target-a"), false);
+    assert.equal(browser.arrivingTargets.has("target-a"), false);
+  } finally {
+    await browser.close();
+  }
+});
