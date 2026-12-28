@@ -502,6 +502,15 @@ impl Waiting {
             .unwrap()
     }
 
+    /// Whether the agent projection, which resolves who is working, has a turn for the agent.
+    fn projected_turn(&self, agent: &crate::agent::AgentInstance) -> bool {
+        self.runtime
+            .owned
+            .agent_runtime_projection
+            .get(agent.id())
+            .is_some_and(|projection| projection.active_prompt.is_some())
+    }
+
     /// The second half, run late.
     fn publish_late(&self, built: &RuntimeSession) {
         self.runtime.owned.publish_projected_session(built);
@@ -517,7 +526,9 @@ fn a_room_read_before_a_turn_began_and_published_after_it_does_not_hide_the_turn
     f.start_turn(f.first.id(), "wake-turn");
     f.runtime.owned.update_session_projection(f.stored());
     assert_eq!(f.row(&f.first), WORKING);
+    assert!(f.projected_turn(&f.first));
     f.publish_late(&before);
+    assert!(f.projected_turn(&f.first), "the older copy had no turn");
     assert_eq!(
         f.row(&f.first),
         WORKING,
@@ -536,7 +547,9 @@ fn a_room_read_before_a_turn_ended_and_published_after_it_does_not_bring_the_tur
         .unwrap();
     f.runtime.owned.update_session_projection(f.stored());
     assert!(!f.row(&f.other).0);
+    assert!(!f.projected_turn(&f.other));
     f.publish_late(&before);
+    assert!(!f.projected_turn(&f.other), "the older copy had the turn");
     assert!(!f.row(&f.other).0, "the older copy said it was working");
 }
 
