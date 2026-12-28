@@ -160,21 +160,23 @@ impl AgentMoveStore {
     fn clean_finished_archives(&self) -> Result<(), DaemonError> {
         let records = self.lock();
         // A crash can leave the archive after its terminal record was synced.
-        for source in records
+        let sources = records
             .sources
             .values()
             .filter(|source| source.retired || source.released)
-        {
-            self.remove_workspace_archive(&source.identity.operation_id)?;
-        }
-        for target in records
+            .map(|source| &source.identity.operation_id);
+        let targets = records
             .targets
             .values()
             .filter(|target| target.active || target.retired)
-        {
-            self.remove_workspace_archive(&target.capture.identity.operation_id)?;
+            .map(|target| &target.capture.identity.operation_id);
+        let mut failure = None;
+        for operation in sources.chain(targets) {
+            if let Err(cause) = self.remove_workspace_archive(operation) {
+                failure.get_or_insert(cause);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     pub fn lock(&self) -> MutexGuard<'_, MoveRecords> {
