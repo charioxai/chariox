@@ -17,6 +17,7 @@ impl KernelRuntimeState {
         if agent.session_id() != session_id {
             return Err(move_error("The agent does not belong to this Room"));
         }
+        self.owned.agent_moves.require_move_journal()?;
         // A Move that still waits for the turn holds no operation yet; ending its wait cancels it.
         if let Some(wait_generation) = self
             .owned
