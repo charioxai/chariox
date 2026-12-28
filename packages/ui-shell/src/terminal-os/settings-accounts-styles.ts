@@ -63,8 +63,8 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account-waiting-text { display: grid; gap: calc(var(--density-pad-block) / 2); }
 .terminal-os .settings-account-waiting p { margin: 0; }
 .terminal-os .settings-account-output { max-height: calc(var(--room-panel-w) + var(--ap-kind) * 2); margin: 0 0 var(--ap-kind); padding: var(--density-pad-inline); overflow: auto; border: var(--rule); border-radius: calc(var(--density-pad-block) * 1.5); background: var(--panel); color: var(--ink); white-space: pre-wrap; }
-.terminal-os .settings-account-input { display: flex; align-items: center; gap: calc(var(--density-pad-block) * 1.5); margin-bottom: var(--ap-kind); }
-.terminal-os .settings-account-input :is(.ui-input, .ui-select) { flex: 1 1 auto; }
+.terminal-os .settings-account-input { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--density-pad-block) * 1.5); margin-bottom: var(--ap-kind); }
+.terminal-os .settings-account-input :is(.ui-input, .ui-select, .secret-key-field) { flex: 1 1 auto; min-width: 0; }
 .terminal-os .account-alert-form { display: grid; gap: var(--density-pad-block); padding: var(--density-pad-block); }
 .terminal-os .account-alert-row { display: flex; align-items: center; gap: var(--density-pad-block); }
 .terminal-os .account-alert-input { width: 5.5em; min-width: 0; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); }

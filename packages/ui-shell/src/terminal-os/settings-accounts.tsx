@@ -25,6 +25,7 @@ import { Icon } from "./icon.js"
 import { useHalfMinuteNow } from "./minute-tick.js"
 import { Overlay } from "./overlay.js"
 import { ProviderIcon } from "./provider-icon.js"
+import { SecretKeyInput } from "./secret-key-input.js"
 import type { AccountMenuChoice } from "./settings-account-menu.js"
 import { ensureSettingsAccountsStyles } from "./settings-accounts-styles.js"
 import { sendUsageAlert, usageAlertLabel } from "./data/use-usage-alert.js"
@@ -472,6 +473,7 @@ const LoginBody = memo(function LoginBody({ session, entries, onSignedIn }: { re
   const state = useStore(session.state)
   const [sending, setSending] = useState(false)
   const [input, setInput] = useState("")
+  const inputField = useRef<HTMLInputElement | null>(null)
   const [feedback, setFeedback] = useState<string | null>(null)
   const [entryId, setEntryId] = useState("")
   const selectedEntry = entries.find(entry => entry.id === entryId)
@@ -480,8 +482,12 @@ const LoginBody = memo(function LoginBody({ session, entries, onSignedIn }: { re
   useEffect(() => { if (state.phase === "failed") reportUiError("accounts.login", state.error ?? "Sign-in did not finish") }, [state.phase, state.error])
   const send = (event: FormEvent) => {
     event.preventDefault()
+    const value = inputField.current?.value ?? input
     setSending(true); setFeedback(null)
-    session.sendInput(input).then(() => setInput("")).catch(() => undefined).finally(() => setSending(false))
+    session.sendInput(value).then(() => {
+      setInput("")
+      if (inputField.current) inputField.current.value = ""
+    }).catch(() => undefined).finally(() => setSending(false))
   }
   const useEntry = (event: FormEvent) => {
     event.preventDefault()
@@ -505,7 +511,7 @@ const LoginBody = memo(function LoginBody({ session, entries, onSignedIn }: { re
       {feedback ? <p className="settings-account-hint" role="status">{feedback}</p> : null}
       {state.userCode ? <p>Enter this code there: <code>{state.userCode}</code></p> : null}
       {session.login.provider === "opencode" && providerLoginMenuText(state.output) ? <pre className="settings-account-output" aria-label="Sign-in choices">{providerLoginMenuText(state.output)}</pre> : null}
-      {state.input ? <form className="settings-account-input" onSubmit={send}><input className="ui-input" type="password" autoComplete="off" aria-label={state.input.label ?? "Sign-in input"} placeholder={state.input.placeholder ?? undefined} disabled={checking} value={input} onChange={event => setInput(event.target.value)} /><button type="submit" className="button-inverted settings-account-send" disabled={checking} aria-busy={checking || undefined}>{checking ? <><span className="agent-dot working" aria-hidden="true" /><span>Checking…</span></> : "Send"}</button></form> : null}
+      {state.input ? <form className="settings-account-input" onSubmit={send}><SecretKeyInput inputRef={inputField} autoComplete="off" ariaLabel={state.input.label ?? "Sign-in input"} placeholder={state.input.placeholder ?? undefined} disabled={checking} stripLineBreaks onChange={event => setInput(event.target.value)} /><button type="submit" className="button-inverted settings-account-send" disabled={checking} aria-busy={checking || undefined}>{checking ? <><span className="agent-dot working" aria-hidden="true" /><span>Checking…</span></> : "Send"}</button></form> : null}
       {state.input && entries.length > 0 ? <form className="settings-account-input" onSubmit={useEntry}>
         <select className="ui-select" aria-label="Use a Vault entry" value={selectedEntry?.id ?? ""} disabled={checking} onChange={event => setEntryId(event.target.value)}>
           <option value="">Use a Vault entry</option>{entries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>
