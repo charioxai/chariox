@@ -433,18 +433,20 @@ const roomAgent = { session_id: "room-1", agent_id: "agent-1" }
 
 for (const compact of [true, false]) {
   for (const subject of ["Room", "Work"] as const) {
-    for (const scenario of ["Browser", "App", "minimize", "close", "close over Room", "Home", "lock", "reload", "restart kernel", "delete", "restart Home", "first prompt"] as const) {
+    for (const scenario of ["Browser", "App", "minimize", "close", "close over Room", "close and reload", "delete default of three", "archive Room", "Home", "lock", "reload", "restart kernel", "delete", "restart Home", "first prompt"] as const) {
       if (subject === "Room" && scenario === "close over Room") continue
-      if (subject === "Work" && (scenario === "restart Home" || scenario === "first prompt")) continue
+      if (subject === "Work" && (scenario === "delete default of three" || scenario === "archive Room" || scenario === "restart Home" || scenario === "first prompt")) continue
       test(`row 2942: ${compact ? "phone" : "desktop"} ${subject} ${scenario} uses the same recipient for the bar, Power and Send`, async t => {
         const { first, second, url } = phoneAssistants()
         const empty = scenario === "first prompt"
+        const retireDefault = scenario === "delete default of three"
+        const third = { ...second, assistant_id: "third", name: "Third", created_at_ms: 3000, thread: { session_id: "r3", agent_id: "a3" } }
         const start = (storage?: Awaited<ReturnType<typeof mount>>["storage"]) => mount(t, {
           storage,
           compact, localKernelId: id("k1"), url: compact ? url : "http://127.0.0.1:44123/terminal?local_ui=1",
           beforeStart: parts => {
             codexConfigured(parts)
-            parts.kernel.assistants = empty ? [] : [first, second]
+            parts.kernel.assistants = empty ? [] : retireDefault ? [first, second, third] : [first, second]
           },
         })
         let shell = await start()
@@ -493,6 +495,11 @@ for (const compact of [true, false]) {
           assert.ok(work)
           await act(async () => { work.click() })
           expected = second.thread
+        } else if (retireDefault) {
+          assert.equal(input().placeholder, "Ask Assistant…")
+          // The kernel has marked the first remaining assistant in its new snapshot.
+          kernel.assistants = [{ ...second, is_default: true, default_since_ms: 3001 }, third]
+          await act(async () => { kernel.emit({ event: "room_list_rows_changed" }) })
         } else if (!empty && scenario !== "restart Home") {
           await shell.openRoom()
           expected = roomAgent
@@ -504,8 +511,9 @@ for (const compact of [true, false]) {
             if (compact && subject === "Room") await click(".phone-more-trigger")
             await click(!compact ? "[data-focused='true'] [data-action='close-window']"
               : subject === "Room" ? "[data-action='phone-close-window']" : "[aria-label='Close assistant']")
-          } else if (scenario === "delete") {
-            if (subject === "Room") kernel.removedIds.add("agent-1")
+          } else if (scenario === "delete" || scenario === "archive Room") {
+            if (scenario === "archive Room") kernel.ended = true
+            else if (subject === "Room") kernel.removedIds.add("agent-1")
             else kernel.assistants = [first]
             await act(async () => { kernel.emit({ event: "room_list_rows_changed" }) })
             expected = undefined
@@ -524,7 +532,7 @@ for (const compact of [true, false]) {
           await refresh()
           if (scenario === "Browser") await click("[data-dock-item='browser']")
           if (scenario === "App" || scenario === "reload") await click("[data-dock-item='files']")
-          if (scenario === "reload") {
+          if (scenario === "reload" || scenario === "close and reload") {
             await refresh()
             await shell.dispose()
             shell = await start(shell.storage)
@@ -537,7 +545,7 @@ for (const compact of [true, false]) {
           await lockSnapshot(false)
         }
         await refresh()
-        assert.equal(input().placeholder, expected === roomAgent ? "Message reviewer…" : expected ? "Ask Work…" : empty ? "Ask an assistant…" : "Ask Assistant…")
+        assert.equal(input().placeholder, expected === roomAgent ? "Message reviewer…" : expected || retireDefault ? "Ask Work…" : empty ? "Ask an assistant…" : "Ask Assistant…")
         assert.deepEqual(focus, expected)
         if (!expected) assert.deepEqual(writes.at(-1), { op: "lock", action: "talk_to" })
         const forPower = focus
@@ -550,7 +558,7 @@ for (const compact of [true, false]) {
         await refresh()
         const assistants = kernel.assistants.filter(row => row.is_default)
         assert.equal(assistants.length, 1)
-        if (!empty) assert.deepEqual(assistants[0]!.thread, first.thread)
+        if (!empty) assert.deepEqual(assistants[0]!.thread, retireDefault ? second.thread : first.thread)
         const sends = kernel.requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string }] : [])
         assert.deepEqual(sends.map(req => ({ session_id: req.session_id, agent_id: req.target_agent_id })), [forPower ?? assistants[0]!.thread])
         if (scenario.startsWith("close")) {
