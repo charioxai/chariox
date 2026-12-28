@@ -37,11 +37,11 @@ function matchKey(agentKey: string): string {
 
 /**
  * Animates agents-panel rows, search-match lines, and headers when an agent moves between status groups
- * without ever covering another row, match line, or heading: staying rows (with their search-match lines)
- * slide into their new slots, and a row that changed group (with its match line) is at its new place, fully
- * drawn, from the first frame and settles there from the side: an agent changes group many times an hour, so
- * a fade from nothing would blink (Row 2993). Only what the list did not show before (a new row or group
- * header) fades in. All over 220 ms with the same easing. Skips all motion under prefers-reduced-motion and
+ * without ever covering another row, match line, or heading. A row that changed group (with its match line)
+ * stands at its new place, fully drawn, from the first frame and settles there from the side: an agent changes
+ * group many times an hour, so a fade from nothing would blink (Row 2993). The rows that stay give way: they
+ * slide into their new slots only as far as there is room, else they stand there at once. Only what the list did
+ * not show before (a new row or group header) fades in. All over 220 ms with the same easing. Skips all motion under prefers-reduced-motion and
  * resets its baseline on grouping, width, filter, search, or collapse changes.
  */
 export function useStatusRowFlip(
@@ -180,9 +180,11 @@ export function useStatusRowFlip(
     const dx = new Array<number>(entries.length).fill(0)
     const dy = new Array<number>(entries.length).fill(0)
     const entering = new Array<boolean>(entries.length).fill(false)
+    // A row that changed group, and its match line, never starts away from its new place.
+    const changed = new Array<boolean>(entries.length).fill(false)
     const sectionHeaderDy = new Map<string, number>()
     const currentHeaderTop = new Map<string, number>()
-    const rowMotion = new Map<string, { readonly dx: number; readonly dy: number; readonly entering: boolean }>()
+    const rowMotion = new Map<string, { readonly dx: number; readonly dy: number; readonly entering: boolean; readonly changed: boolean }>()
 
     for (let i = 0; i < entries.length; i += 1) {
       const entry = entries[i]!
@@ -202,6 +204,7 @@ export function useStatusRowFlip(
           desired = parent.dy
           dx[i] = parent.dx
           entering[i] = parent.entering
+          changed[i] = parent.changed
         } else if (before && before.section === entry.section) {
           desired = before.top - entry.top
         } else {
@@ -213,6 +216,7 @@ export function useStatusRowFlip(
       } else if (before.section !== entry.section) {
         // Row changed status groups: it cannot travel there without crossing rows or headings, so it is drawn at its new place at once.
         dx[i] = -STATUS_SETTLE_PX
+        changed[i] = true
       } else {
         // Row stayed in the same status group: preserve its intra-group slide relative to its section header.
         const beforeHdr = prev.positions.get(headerKey(entry.section))
@@ -227,7 +231,9 @@ export function useStatusRowFlip(
         }
       }
 
-      if (i === 0) {
+      if (changed[i]) {
+        desired = 0
+      } else if (i === 0) {
         desired = Math.max(0, desired)
       } else {
         const minTop = entries[i - 1]!.bottom + dy[i - 1]!
@@ -240,8 +246,15 @@ export function useStatusRowFlip(
       if (entry.kind === "header") {
         sectionHeaderDy.set(entry.section, dy[i]!)
       } else if (entry.kind === "row") {
-        rowMotion.set(entry.key, { dx: dx[i]!, dy: dy[i]!, entering: entering[i]! })
+        rowMotion.set(entry.key, { dx: dx[i]!, dy: dy[i]!, entering: entering[i]!, changed: changed[i]! })
       }
+    }
+
+    // From the bottom up: what stands above a row that may not move lower starts no lower than the room above it.
+    for (let i = entries.length - 2; i >= 0; i -= 1) {
+      if (changed[i]) continue
+      const room = entries[i + 1]!.top + dy[i + 1]! - entries[i]!.bottom
+      if (dy[i]! > room) dy[i] = Math.abs(room) < 1 ? 0 : room
     }
 
     const animated: { readonly element: HTMLElement; readonly hasTransform: boolean; readonly hasOpacity: boolean }[] = []
