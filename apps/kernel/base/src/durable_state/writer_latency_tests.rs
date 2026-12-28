@@ -771,7 +771,12 @@ fn row2841_a_fence_or_a_reply_timeout_keeps_ownership_until_a_late_commit() {
             false
         }
     }
-    for fence_first in [true, false] {
+    enum First {
+        Reply,
+        Fence,
+        Drop,
+    }
+    for first in [First::Reply, First::Fence, First::Drop] {
         let root = scratch("late-commit");
         let path = root.0.join("kernel.db");
         let store = DurableKernelStateStore::open_owned(path.clone()).unwrap();
@@ -792,14 +797,18 @@ fn row2841_a_fence_or_a_reply_timeout_keeps_ownership_until_a_late_commit() {
             }))
             .unwrap();
         entered.recv_timeout(Duration::from_secs(3)).unwrap();
-        if !fence_first {
+        if matches!(first, First::Reply) {
             assert!(store.writer.await_response(result).is_err());
         }
-        assert!(
-            store.fence_writer().is_err(),
-            "physical fence was never confirmed"
-        );
+        if !matches!(first, First::Drop) {
+            assert!(
+                store.fence_writer().is_err(),
+                "physical fence was never confirmed"
+            );
+        }
+        let health = store.writer.health.clone();
         drop(store);
+        assert!(health.reply_timed_out.load(Ordering::Acquire));
         assert!(
             DurableKernelStateStore::open_owned(path.clone()).is_err(),
             "a second owner raced the live commit"
@@ -820,4 +829,36 @@ fn row2841_a_fence_or_a_reply_timeout_keeps_ownership_until_a_late_commit() {
         assert_eq!(count, 1);
         drop(reopened);
     }
+}
+
+#[test]
+fn row2841_large_rewrite_spreads_one_slow_sync_over_the_copy() {
+    #[derive(Debug)]
+    struct SlowSync;
+    impl DurableWriterCustomOp for SlowSync {
+        fn execute(self: Box<Self>, db: &mut Connection, _: &DurableWriterHealth) -> bool {
+            db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE sync_test (b BLOB); INSERT INTO sync_test VALUES (zeroblob(1048576));").unwrap();
+            sync_timing::delay_wal_sync();
+            false
+        }
+    }
+    let root = scratch("slow-sync");
+    let store = DurableKernelStateStore::open(root.0.join("kernel.db")).unwrap();
+    store.enqueue_custom_write(Box::new(SlowSync)).unwrap();
+    store
+        .writer
+        .health
+        .test_reply_limit
+        .set(Duration::from_millis(400))
+        .unwrap();
+    let started = Instant::now();
+    assert!(store.rewrite_state_file(false).unwrap());
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "the WAL was not synced"
+    );
+    store
+        .append_event("after-slow-sync", None, serde_json::json!({}))
+        .unwrap();
+    store.require_writer_healthy().unwrap();
 }

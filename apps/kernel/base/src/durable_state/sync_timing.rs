@@ -104,6 +104,15 @@ pub(super) fn slow_wal_writes(count: usize) {
     SLOW_WRITES.with(|left| left.set(count));
 }
 
+// Scale the dirty data and the simulated disk together for a small test.
+#[cfg(test)]
+thread_local! { static SLOW_SYNC: Cell<Option<u64>> = const { Cell::new(None) }; }
+
+#[cfg(test)]
+pub(super) fn delay_wal_sync() {
+    SLOW_SYNC.with(|dirty| dirty.set(Some(0)));
+}
+
 // One connection per dedicated writer thread. Readers and other writers
 // must never extend this writer's wait. A single stuck call earns no credit.
 thread_local! {
@@ -147,6 +156,11 @@ unsafe extern "C" fn write_file(
     let result = unsafe { ((*wrapper.original).xWrite.unwrap())(file, buf, amount, offset) };
     #[cfg(test)]
     if result == ffi::SQLITE_OK && wrapper.wal {
+        let _ = SLOW_SYNC.try_with(|dirty| {
+            if let Some(bytes) = dirty.get() {
+                dirty.set(Some(bytes.saturating_add(amount as u64)));
+            }
+        });
         let _ = SLOW_WRITES.try_with(|left| {
             if left.get() > 0 {
                 left.set(left.get() - 1);
@@ -162,6 +176,15 @@ unsafe extern "C" fn sync_file(file: *mut ffi::sqlite3_file, flags: c_int) -> c_
     // on a connection. No callbacks borrow the wrapper across xClose.
     let original = unsafe { (*((*file).pMethods.cast::<TimedMethods>())).original };
     let started = Instant::now();
+    #[cfg(test)]
+    if unsafe { (*((*file).pMethods.cast::<TimedMethods>())).wal } {
+        let _ = SLOW_SYNC.try_with(|dirty| {
+            if let Some(bytes) = dirty.get() {
+                dirty.set(Some(0));
+                std::thread::sleep(std::time::Duration::from_millis((bytes / 1024).min(2000)));
+            }
+        });
+    }
     let result = unsafe { ((*original).xSync.unwrap())(file, flags) };
     let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     SYNC_US.with(|total| total.set(total.get().saturating_add(elapsed)));
