@@ -424,4 +424,83 @@ fn row2987_delayed_urgent_message_notifies_sender_when_delivered_or_read() {
         .collect();
     assert_eq!(read_notices.len(), 1, "{read_notices:?}");
     assert_eq!(read_notices[0].payload["delivery"], "read_in_inbox");
+
+    // 4. An unread steer receipt must not emit message_delivered early (it can still revert to
+    //    pending); the notice fires once MarkShown confirms the turn actually saw it.
+    let unread_steer = message(&f, "urgent-unread-steer", true, false);
+    f.apply(Operation::MarkDeliveryNotice {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: unread_steer.sequence,
+    });
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: unread_steer.sequence,
+        prompt: "p-steer".into(),
+        target: Some("active-turn".into()),
+        run: Some("run-1".into()),
+        now: 8,
+        work: None,
+        through: 0,
+    });
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: unread_steer.sequence,
+        state: "accepted".into(),
+        now: 9,
+    });
+    assert!(
+        f.store
+            .agent_inbox(ROOM, "parent", 0)
+            .unwrap()
+            .into_iter()
+            .all(|event| event.payload["message_sequence"] != unread_steer.sequence),
+        "unread steer must not emit premature message_delivered before MarkShown"
+    );
+    f.apply(Operation::MarkShown {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequences: vec![unread_steer.sequence],
+        reader: None,
+    });
+    let steer_notices: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == MESSAGE_DELIVERED
+                && event.payload["message_sequence"] == unread_steer.sequence
+        })
+        .collect();
+    assert_eq!(steer_notices.len(), 1, "{steer_notices:?}");
+    assert_eq!(steer_notices[0].payload["delivery"], "steered");
+
+    // 5. MarkDeliveryNotice arriving after MarkRead already accepted the row reports read_in_inbox.
+    let race_read = message(&f, "urgent-race-read", true, false);
+    f.apply(Operation::MarkRead {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequences: vec![race_read.sequence],
+        reader: None,
+    });
+    f.apply(Operation::MarkDeliveryNotice {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: race_read.sequence,
+    });
+    let race_notices: Vec<_> = f
+        .store
+        .agent_inbox(ROOM, "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == MESSAGE_DELIVERED
+                && event.payload["message_sequence"] == race_read.sequence
+        })
+        .collect();
+    assert_eq!(race_notices.len(), 1, "{race_notices:?}");
+    assert_eq!(race_notices[0].payload["delivery"], "read_in_inbox");
 }

@@ -496,6 +496,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     .filter(|event| event.state == "accepted")
                 {
                     super::wait_takeovers::end_got(tx, &event, None)?;
+                    notify_delayed_message_delivered(tx, &event, false)?;
                 }
             }
             Ok(Outcome::Saved)
@@ -577,7 +578,13 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 save_event(tx, &e)?;
             }
             if matches!(e.state.as_str(), "accepted" | "acknowledged" | "handled") {
-                notify_delayed_message_delivered(tx, &e, false)?;
+                let via_inbox_read = e.prompt_id.is_none() && e.target_prompt_id.is_none();
+                if via_inbox_read
+                    || e.target_prompt_id.is_none()
+                    || super::unread_steers::shown(tx, e.sequence)?
+                {
+                    notify_delayed_message_delivered(tx, &e, via_inbox_read)?;
+                }
             }
             Ok(Outcome::Event(e))
         }
@@ -756,7 +763,9 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
             }
             replies::reconcile_event(tx, &e)?;
-            if e.state == "accepted" {
+            if e.state == "accepted"
+                && (e.target_prompt_id.is_none() || super::unread_steers::shown(tx, e.sequence)?)
+            {
                 notify_delayed_message_delivered(tx, &e, false)?;
             }
             if e.state == "accepted" && settles_on_receipt(tx, &e)? {
