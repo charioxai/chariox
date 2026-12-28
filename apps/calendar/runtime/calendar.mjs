@@ -34,7 +34,15 @@ function addRecipients(rows, label, addresses) {
   }
 }
 
-export function createCalendar({ file, schedule, notifications, remote, now = Date.now, warn = () => {} }) {
+export function createCalendar({
+  file,
+  schedule,
+  notifications,
+  remote,
+  contacts = null,
+  now = Date.now,
+  warn = () => {},
+}) {
   const store = new Store(file);
   let tail = Promise.resolve();
   function serial(fn) {
@@ -95,6 +103,20 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
     calendar_inbox: () => ({
       events: pendingInbox().map(visible),
     }),
+    /** Each email address of the people a search in the person's contacts finds. Calendar works without contacts. */
+    calendar_people: async ({ query } = {}) => {
+      let people = [];
+      try {
+        people = (await contacts?.search(String(query ?? ''), 20)) ?? [];
+      } catch {
+        // Never leak contact queries or error details; degrade cleanly without contacts.
+      }
+      return {
+        people: people.flatMap((person) =>
+          (person.emails ?? []).map((email) => ({ name: person.name, address: email.address })),
+        ),
+      };
+    },
     calendar_events: (input) => readWithRange(input, () => ({ events: store.range(input).map(visible) })),
     calendar_search: (input = {}) => {
       const query = typeof input.query === 'string' ? input.query.trim() : '';

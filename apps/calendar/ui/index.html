@@ -87,7 +87,8 @@
       <label id="untilRow">End repeat<input id="until" type="date"></label>
       <label>Travel time<select id="travel"><option value="0">None</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option></select></label>
       <label>Calendar<select id="calendar"></select></label>
-      <label>Invitees<input id="guests" type="email" multiple placeholder="Email addresses"></label>
+      <label>Invitees<input id="guests" type="email" multiple list="guest-suggestions" placeholder="Email addresses"></label>
+      <datalist id="guest-suggestions"></datalist>
       <label>Alert<select id="reminder">
         <option value="-1">None</option><option value="0">At start</option><option value="5">5 minutes before</option>
         <option value="10">10 minutes before</option><option value="15">15 minutes before</option>

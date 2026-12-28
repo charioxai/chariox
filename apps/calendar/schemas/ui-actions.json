@@ -613,6 +613,20 @@
           "changeId"
         ]
       }
+    },
+    {
+      "name": "calendar_people",
+      "description": "Search the person's contacts for invitee names and email addresses",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 200
+          }
+        }
+      }
     }
   ]
 }

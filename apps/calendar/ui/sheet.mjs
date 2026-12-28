@@ -84,6 +84,36 @@ export function eventSheet(invoke, refresh) {
   el('start').addEventListener('input', shiftEnd);
   el('end').addEventListener('change', trackDuration);
   el('end').addEventListener('input', trackDuration);
+  const guestSuggestions = el('guest-suggestions');
+  let guestSuggestTimer = null;
+  let guestSuggestedFor = 0;
+  function showGuestSuggestions(people = [], prefix = '') {
+    if (!guestSuggestions) return;
+    guestSuggestions.replaceChildren(
+      ...people.slice(0, 20).map(({ name, address }) => {
+        const opt = document.createElement('option');
+        opt.value = prefix ? `${prefix}${address}` : address;
+        if (name) opt.label = name;
+        return opt;
+      }),
+    );
+  }
+  el('guests')?.addEventListener('input', (event) => {
+    const raw = event.target.value;
+    const comma = raw.lastIndexOf(',');
+    const prefix = comma >= 0 ? raw.slice(0, comma + 1) + ' ' : '';
+    const query = (comma >= 0 ? raw.slice(comma + 1) : raw).trim();
+    const asked = ++guestSuggestedFor;
+    clearTimeout(guestSuggestTimer);
+    if (!query) {
+      showGuestSuggestions();
+      return;
+    }
+    guestSuggestTimer = setTimeout(async () => {
+      const found = await Promise.resolve(invoke('people', { query })).catch(() => null);
+      if (asked === guestSuggestedFor) showGuestSuggestions(found?.people ?? [], prefix);
+    }, 150);
+  });
   async function submit(action, fields = {}) {
     if (saving) return;
     saving = true;
@@ -128,6 +158,9 @@ export function eventSheet(invoke, refresh) {
     el('travel').value = event?.travelMinutes ?? 0;
     el('free').value = event?.free ? 'free' : 'busy';
     el('guests').value = event?.guests.join(', ') ?? '';
+    clearTimeout(guestSuggestTimer);
+    guestSuggestedFor++;
+    showGuestSuggestions();
     const choices = calendars.filter((c) => !c.readOnly);
     el('calendar').replaceChildren(
       ...choices.map((c) => new Option([c.account, c.name].filter(Boolean).join(' · '), c.id)),
