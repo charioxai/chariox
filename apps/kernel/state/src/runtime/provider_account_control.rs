@@ -390,38 +390,51 @@ async fn execute_profile_removal(
                 false,
             )?;
         }
-        let removed = registry.remove_local_account(&config, &expected, || {
-            // The last step before the removal: a refused removal leaves every agent as it was.
-            let agents = agents_of_removed_profile(
-                &runtime_for_checks,
-                &registry,
-                &owner_user_id,
-                &profile,
-            )?;
-            runtime_for_checks.fallback_broken_provider_account_agents(
-                &agents,
-                &profile.provider,
-                &profile.label,
-                |account_profile| {
-                    account_profile_reference_matches(
+        let (removed, (agents, aliases)) =
+            registry.remove_local_account(&config, &expected, || {
+                // The one permitted binding is an idle, never-signed-in trial. Capture
+                // its references while the name and default still resolve to this ID.
+                let agents = agents_of_removed_profile(
+                    &runtime_for_checks,
+                    &registry,
+                    &owner_user_id,
+                    &profile,
+                )?;
+                let mut aliases = Vec::new();
+                if agents.is_empty() {
+                    ensure_profile_idle(
+                        &runtime_for_checks,
                         &registry,
                         &owner_user_id,
                         &profile.provider,
-                        account_profile,
-                        &profile.profile_id,
-                    )
-                },
-            )?;
-            ensure_profile_idle(
-                &runtime_for_checks,
-                &registry,
-                &owner_user_id,
-                &profile.provider,
-                target_profile,
-            )?;
-            invalidate_profile_endpoint(&owner_user_id, &profile.provider, &profile.profile_id);
-            Ok(())
-        })?;
+                        target_profile,
+                    )?;
+                } else {
+                    for name in [
+                        profile.profile_id.as_str(),
+                        profile.label.as_str(),
+                        "default",
+                    ] {
+                        if account_profile_reference_matches(
+                            &registry,
+                            &owner_user_id,
+                            &profile.provider,
+                            name,
+                            &profile.profile_id,
+                        ) {
+                            aliases.push(name);
+                        }
+                    }
+                }
+                invalidate_profile_endpoint(&owner_user_id, &profile.provider, &profile.profile_id);
+                Ok((agents, aliases))
+            })?;
+        runtime_for_checks.fallback_broken_provider_account_agents(
+            &agents,
+            &profile.provider,
+            &profile.label,
+            |account_profile| aliases.contains(&account_profile.trim()),
+        )?;
         let _ = runtime_for_checks
             .durable_state_store()
             .clear_usage_alert_rule(

@@ -104,6 +104,10 @@ impl ProviderAccountProfileRegistry {
         if !path_entry_exists(root)? {
             return Ok(None);
         }
+        let metadata = fs::symlink_metadata(root).map_err(registry_io(REMOVE))?;
+        if !metadata.is_dir() {
+            return Err(changed());
+        }
         let canonical = fs::canonicalize(root).map_err(registry_io(REMOVE))?;
         for (i, other) in document.profiles.iter().enumerate() {
             if Some(i) == index {
@@ -127,10 +131,6 @@ impl ProviderAccountProfileRegistry {
                 }
             }
         }
-        let metadata = fs::symlink_metadata(root).map_err(registry_io(REMOVE))?;
-        if !metadata.is_dir() {
-            return Err(changed());
-        }
         file_identity(&metadata).map(Some)
     }
 
@@ -147,9 +147,11 @@ impl ProviderAccountProfileRegistry {
         let id = validate_profile_id(&profile.profile_id)?;
         // A transfer can keep the source's "linked" origin, but the receiving
         // machine's locator must still be its own private managed directory.
-        let managed = profile.origin == ProviderAccountProfileOrigin::CharioxCreated
-            || stored.managed_context_replica.is_some()
-            || stored.materialized_replica;
+        let owns_login = stored.local_credential_source.is_none();
+        let managed = owns_login
+            && (profile.origin == ProviderAccountProfileOrigin::CharioxCreated
+                || stored.managed_context_replica.is_some()
+                || stored.materialized_replica);
         ensure_no_credential_dependents(document, index, managed)?;
         let folder = if managed {
             let root = self.managed_profile_root(owner, provider, id);
@@ -178,7 +180,11 @@ impl ProviderAccountProfileRegistry {
         } else {
             None
         };
-        let descriptor = descriptor_identity(owner, provider, id)?;
+        let descriptor = if owns_login {
+            descriptor_identity(owner, provider, id)?
+        } else {
+            None
+        };
         if descriptor.is_some() && !target_vault::target_vault_is_open(config)? {
             return Err(registry_error(
                 REMOVE,
@@ -225,12 +231,12 @@ impl ProviderAccountProfileRegistry {
         Ok(project_usage_freshness(removed.public))
     }
 
-    pub fn remove_local_account(
+    pub fn remove_local_account<T>(
         &self,
         config: &DaemonConfig,
         expected: &LocalAccountRemoval,
-        before_remove: impl FnOnce() -> Result<(), DaemonError>,
-    ) -> Result<ProviderAccountProfile, DaemonError> {
+        before_remove: impl FnOnce() -> Result<T, DaemonError>,
+    ) -> Result<(ProviderAccountProfile, T), DaemonError> {
         let _slot =
             self.reserve_login(&expected.owner, &expected.provider, &expected.profile_id)?;
         let current = self.prepare_local_removal(
@@ -244,7 +250,7 @@ impl ProviderAccountProfileRegistry {
         }
         // Checking live uses can itself read profiles. Keep the per-login reservation,
         // but do not take the registry write lock until that check is over.
-        before_remove()?;
+        let checked = before_remove()?;
         let mut document = self.write_document()?;
         let index = resolved_profile_index(
             &document,
@@ -254,7 +260,7 @@ impl ProviderAccountProfileRegistry {
         )?;
         let removed = self.stage_local_removal(config, &mut document, index, expected)?;
         self.finish_local_removal(config, &mut document, expected)?;
-        Ok(removed)
+        Ok((removed, checked))
     }
 
     fn finish_local_removal(
@@ -284,11 +290,13 @@ impl ProviderAccountProfileRegistry {
         }
         // The helper deletes the value first. If the descriptor is gone too, replay must
         // never look up and delete some new value under the old deterministic name.
-        if let Some(current) = descriptor_identity(owner, provider, id)? {
-            if Some(current) != pending.descriptor {
-                return Err(changed());
+        if pending.descriptor.is_some() {
+            if let Some(current) = descriptor_identity(owner, provider, id)? {
+                if Some(current) != pending.descriptor {
+                    return Err(changed());
+                }
+                remove_provider_account_credential(config, owner, provider, id)?;
             }
-            remove_provider_account_credential(config, owner, provider, id)?;
         }
         if let Some(identity) = folder {
             #[cfg(unix)]
