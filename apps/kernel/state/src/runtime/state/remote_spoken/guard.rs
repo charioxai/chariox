@@ -79,6 +79,11 @@ impl KernelRuntimeState {
         store::guard(&db, prompt).map_err(|_| refusal())
     }
 
+    fn spoken_installed(&self) -> Result<bool, DaemonError> {
+        let db = self.spoken_db()?;
+        store::installed(&db).map_err(|_| refusal())
+    }
+
     pub(in crate::runtime::state) fn phone_hand_on(
         &self,
         parents: &[&str],
@@ -87,7 +92,7 @@ impl KernelRuntimeState {
         if parents.is_empty() {
             return Ok(());
         }
-        if !store::installed(&self.spoken_db()?).map_err(|_| refusal())? {
+        if !self.spoken_installed()? {
             return Ok(());
         }
         let parents: Vec<String> = parents.iter().map(|id| (*id).to_owned()).collect();
@@ -108,7 +113,7 @@ impl KernelRuntimeState {
         prompt: &str,
         active: Option<&str>,
     ) -> Result<bool, DaemonError> {
-        if !store::installed(&self.spoken_db()?).map_err(|_| refusal())? {
+        if !self.spoken_installed()? {
             return Ok(true);
         }
         let sender = sender.to_owned();
@@ -132,7 +137,7 @@ impl KernelRuntimeState {
         active: Option<&str>,
         prompt: &str,
     ) -> Result<bool, DaemonError> {
-        if !store::installed(&self.spoken_db()?).map_err(|_| refusal())? {
+        if !self.spoken_installed()? {
             return Ok(true);
         }
         let mut parents: Vec<String> = inbox_parents(lead).into_iter().map(str::to_owned).collect();
