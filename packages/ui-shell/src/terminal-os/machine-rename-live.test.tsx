@@ -28,6 +28,7 @@ import { DataProvider } from "./data/data-context.js"
 import { usePersonAgents } from "./data/use-person-agents.js"
 import { AboutPanel } from "./device-settings/about-panel.js"
 import { KernelRows } from "./kernel-choices.js"
+import { PromptSettings } from "./prompt-settings.js"
 import { MachineChip } from "./machine-chip.js"
 import { machineTree, TreeOrder } from "./machines/process-tree.js"
 import { OriginBadge } from "./notification-center/origin-badge.js"
@@ -42,7 +43,7 @@ class FakeLink implements KernelLink {
   statusValue: KernelLinkStatus = { state: "connecting" }
   private readonly statusListeners = new Set<(status: KernelLinkStatus) => void>()
   private readonly eventListeners = new Set<(event: KernelEventRecord) => void>()
-  constructor(readonly kernelId: KernelId) {}
+  constructor(readonly kernelId: KernelId, private readonly machines: () => unknown[] = () => []) {}
   async send<TResponse>(request: KernelRequest): Promise<TResponse> {
     if ("GetRoomListSnapshot" in request) {
       return {
@@ -79,7 +80,7 @@ class FakeLink implements KernelLink {
         },
       } as TResponse
     }
-    if ("ListRemoteMachines" in request) return { RemoteMachinesListed: { machines: [], offline_machines: [] } } as TResponse
+    if ("ListRemoteMachines" in request) return { RemoteMachinesListed: { machines: this.machines(), offline_machines: [] } } as TResponse
     return {} as TResponse
   }
   onEvent(handler: (event: KernelEventRecord) => void) { this.eventListeners.add(handler); return () => { this.eventListeners.delete(handler) } }
@@ -343,7 +344,87 @@ test("row 2436: two kernels on the same computer keep independent names across r
   assert.equal(hostEl.querySelector('[data-surface="machine-list"] [data-kernel-label="kernel-bbbb2222"]')?.textContent, "ns3042610-2")
 })
 
-function DisambiguatedMachinesHarness({ navigator }: { readonly navigator: Navigator }) {
+function animationFrames(t: test.TestContext) {
+  const prevRaf = window.requestAnimationFrame
+  const prevCaf = window.cancelAnimationFrame
+  window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number
+  window.cancelAnimationFrame = (id: number) => clearTimeout(id)
+  t.after(() => {
+    window.requestAnimationFrame = prevRaf
+    window.cancelAnimationFrame = prevCaf
+  })
+}
+
+test("row 2436: the reporting kernel is absent from its own machine list, so its label cannot name the remaining sibling", async t => {
+  animationFrames(t)
+  const a = "kernel-aaaa1111" as KernelId, b = "kernel-bbbb2222" as KernelId
+  const names = new Map([[a, "desk"], [b, "round-m3"]])
+  let sharedName = "round-m3"
+  const machine = () => ({
+    machine_id: "same-host", presence: "online", machine_alias: sharedName, display_name: sharedName,
+    kernels: [{ kernel_id: b, local_protocol: 1117 }],
+  })
+  const directory: KernelDirectory = {
+    list: async () => [...names].map(([kernelId, name]) => ({
+      kernelId, machineId: "same-host", displayName: name, machineName: name, issuer: "cloud", presence: "online",
+    })),
+    onChanged: () => () => {},
+  }
+  async function open() {
+    const links = new Map<KernelId, FakeLink>()
+    const data = createDataStore({ principal: "owner", persistence: null })
+    const navigator = startNavigator({
+      directory, data,
+      openKernelLink(id) {
+        const link = new FakeLink(id, () => id === a ? [machine()] : [])
+        links.set(id, link)
+        return link
+      },
+    })
+    const host = document.body.appendChild(document.createElement("div"))
+    const root = createRoot(host)
+    const close = async () => {
+      await act(async () => root.unmount())
+      host.remove()
+      await navigator.close()
+    }
+    await settle()
+    for (const [id, name] of names) links.get(id)!.setStatus({ state: "ready", protocol: 1117, machineName: name })
+    await settle()
+    await act(async () => root.render(<DataProvider store={data}>
+      <DisambiguatedMachinesHarness navigator={navigator} prompts />
+    </DataProvider>))
+    const check = () => {
+      for (const [id, name] of names) {
+        assert.equal(host.querySelector(`[data-agent-machine="${id}"]`)?.textContent, name, `agent on ${id}`)
+        assert.equal(host.querySelector(`[data-settings-kernel="${id}"] .kernel-choice-name`)?.firstChild?.textContent, name, `picker for ${id}`)
+        assert.equal(host.querySelector(`[data-prompt-for="${id}"] .prompt-setting-kernel`)?.getAttribute("data-tooltip"), `Machine: ${name}`)
+        assert.ok(host.querySelector('[data-surface="assistants"]')?.textContent?.includes(name), `assistant on ${id}`)
+      }
+    }
+    return { check, close, source: links.get(a)! }
+  }
+  const first = await open()
+  try {
+    first.check()
+    sharedName = "round-m2"
+    names.set(a, sharedName)
+    await act(async () => {
+      first.source.emit({ event: "relay_status_changed", status: { daemon_id: a, machine_id: "same-host", machine_alias: names.get(a), machine_name_chosen: true } })
+      first.source.emit({ event: "remote_machines_changed", machines: [machine()], offline_machines: [] })
+    })
+    first.check()
+  } finally { await first.close() }
+  const reload = await open()
+  t.after(reload.close)
+  reload.check()
+  const second = await open()
+  t.after(second.close)
+  second.check()
+  reload.check()
+})
+
+function DisambiguatedMachinesHarness({ navigator, prompts }: { readonly navigator: Navigator; readonly prompts?: boolean }) {
   const kernels = useStore(navigator.kernels)
   const rooms = useStore(navigator.rooms)
   const agents = useStore(navigator.agents)
@@ -378,6 +459,11 @@ function DisambiguatedMachinesHarness({ navigator }: { readonly navigator: Navig
           <span key={`${row.kernel_id}:${row.agent_id}`} data-agent-machine={row.kernel_id}>{row.machine}</span>
         ))}
       </div>
+      {prompts && outline.map(kernel => <div key={kernel.id} data-prompt-for={kernel.id}>
+        <PromptSettings navigator={navigator} agent={{ kernelId: kernel.id, sessionId: `room-${kernel.id}`, agentId: `agent-${kernel.id}` }}
+          kernelName={kernel.name} working={false} assistantMode
+          reported={{ provider: "codex", model: "gpt-5", accountProfile: "", worktree: "", effort: "", mode: "build", permission: "required" }} />
+      </div>)}
       <div data-surface="assistants">
         <AssistantsWindow
           tab={{ id: "assistants", title: "Assistants", kind: "assistants" }}
@@ -409,14 +495,7 @@ function DisambiguatedMachinesHarness({ navigator }: { readonly navigator: Navig
 }
 
 test("row 2346: four same-named machines keep their short endings across machine menu, agents list, Assistants, and notices through live rename and offline/back", async t => {
-  const prevRaf = window.requestAnimationFrame
-  const prevCaf = window.cancelAnimationFrame
-  window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number
-  window.cancelAnimationFrame = (id: number) => clearTimeout(id)
-  t.after(() => {
-    window.requestAnimationFrame = prevRaf
-    window.cancelAnimationFrame = prevCaf
-  })
+  animationFrames(t)
   let entries: KernelEntry[] = [
     { kernelId: "k-20a7" as KernelId, displayName: "ns3042610 (20A7)", machineId: "machine-000020a7", machineName: "ns3042610 (20A7)", issuer: "cloud", presence: "online" },
     { kernelId: "k-9afb" as KernelId, displayName: "ns3042610 (9AFB)", machineId: "machine-00009afb", machineName: "ns3042610 (9AFB)", issuer: "cloud", presence: "online" },
