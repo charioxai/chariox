@@ -7,6 +7,7 @@ import type { DownloadAnnouncement } from "./download-announcement.js"
 import type { ShellNotice } from "./shell-notice.js"
 import { ActionControl } from "./action-control.js"
 import { FloatingUndoToast } from "./floating-undo-toast.js"
+import { Icon } from "./icon.js"
 import { useMessagePlace } from "./message-place.js"
 import { Toast } from "./toast.js"
 import { useStore } from "./use-store.js"
@@ -14,13 +15,21 @@ import { useStore } from "./use-store.js"
 const emptyAgentDeletes = createStore<ReturnType<Navigator["prompts"]["pendingDeletes"]["get"]>>([])
 
 export function ReloadNotice({ names, onReload, onDismiss }: ReloadNoticeProps) {
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const shell = ref.current?.parentElement
+    if (!shell || !shell.classList.contains("shell")) return
+    shell.dataset.reloadNotice = "true"
+    return () => { delete shell.dataset.reloadNotice }
+  }, [])
   return (
-    <Toast
-      message={`This page and ${names} are on different versions. Reload the page so agents can open Apps here.`}
-      persistent
-      action={{ label: "Reload", onClick: onReload, actionId: "shell.reload" }}
-      onDismiss={onDismiss}
-    />
+    <div ref={ref} className="reload-notice" role="status" data-reload-notice="true">
+      <span>{`This page and ${names} are on different versions. Reload the page so agents can open Apps here.`}</span>
+      <span className="reload-notice-actions">
+        <ActionControl action="shell.reload"><button type="button" className="window-tab-action" data-action="shell.reload" onClick={onReload}>Reload</button></ActionControl>
+        {onDismiss ? <ActionControl action="notice.dismiss"><button type="button" className="window-tab-action" aria-label="Dismiss notification" onClick={onDismiss}><Icon name="close" /></button></ActionControl> : null}
+      </span>
+    </div>
   )
 }
 

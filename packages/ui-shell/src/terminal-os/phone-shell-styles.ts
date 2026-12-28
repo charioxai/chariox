@@ -58,9 +58,16 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell.variant-a[data-local-restarted="true"] {
     grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
   }
+  .terminal-os .shell.variant-a[data-reload-notice="true"] {
+    grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
+  }
   .terminal-os .shell[data-phone-window="true"][data-local-restarted="true"] > .local-restarted-notice { margin-top: calc(60 * var(--px) + env(safe-area-inset-top)); }
   .terminal-os .shell:not([data-phone-window="true"])[data-local-restarted="true"] > .local-restarted-notice { margin-top: var(--system-row-h); }
   .terminal-os .shell[data-local-restarted="true"] .window-body { padding-top: var(--density-gap); }
+  .terminal-os .shell[data-phone-window="true"][data-reload-notice="true"] > .reload-notice { margin-top: calc(60 * var(--px) + env(safe-area-inset-top)); }
+  .terminal-os .shell:not([data-phone-window="true"])[data-reload-notice="true"] > .reload-notice { margin-top: var(--system-row-h); }
+  .terminal-os .shell[data-reload-notice="true"] .window-body { padding-top: var(--density-gap); }
+  .terminal-os .shell > .reload-notice .window-tab-action { min-width: var(--touch-target); height: var(--touch-target); }
   .terminal-os .shell.variant-a[data-phone-window="true"] { background: var(--panel); }
   .terminal-os .shell > .toast { align-items: center; padding-block: var(--density-pad-block); }
   .terminal-os .shell > .toast .window-tab-action { min-width: var(--touch-target); height: var(--touch-target); }
@@ -117,6 +124,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
     scroll-padding-bottom: var(--density-gap);
   }
   .terminal-os .shell[data-local-restarted="true"] > .desktop > .desktop-home { top: 0; }
+  .terminal-os .shell[data-reload-notice="true"] > .desktop > .desktop-home { top: 0; }
   .terminal-os .shell .window-frame :is(.room-shell[data-room-window],[data-window-id] .agent-terminal,.project-view,.settings-view,.skills-page,.files-list,.files-icons,.files-column,.vault-credentials-page,.vault-table-scroll,.room-section-items,.extensions-window,.workspace-extensions) {
     padding-bottom: var(--phone-prompt-reserve, 4rem); scroll-padding-bottom: var(--phone-prompt-reserve, 4rem);
   }
