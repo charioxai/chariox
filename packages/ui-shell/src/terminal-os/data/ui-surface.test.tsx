@@ -8,6 +8,8 @@ import { JSDOM } from "jsdom"
 import { createStore, type KernelId, type KernelLink, type OutlineKernel } from "@chariox/terminal-domain"
 import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 
+import { LOCAL_DAEMON_PROTOCOL_VERSION } from "@chariox/kernel-client/kernel-types"
+import { OpenSoftwareUpdateContext } from "../open-surface-contexts.js"
 import { ReloadNotice } from "../shell-toasts.js"
 import { UiSurface, uiSurfaceKernels } from "./ui-surface.js"
 import { noPresence, type UiPresence } from "../ui-actions/ui-presence.js"
@@ -177,11 +179,13 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
     Object.assign(globalThis, prev)
   })
 
+  const newerMachine = LOCAL_DAEMON_PROTOCOL_VERSION + 1
+  const updates: KernelId[] = []
   let rejectMismatch = true
   let reloads = 0
   const eventListeners = new Set<(event: import("@chariox/terminal-domain").KernelEventRecord) => void>()
   const statusListeners = new Set<(status: import("@chariox/terminal-domain").KernelLinkStatus) => void>()
-  let linkStatus: import("@chariox/terminal-domain").KernelLinkStatus = { state: "ready", protocol: uiSurfaceMinimumProtocolVersion }
+  let linkStatus: import("@chariox/terminal-domain").KernelLinkStatus = { state: "ready", protocol: newerMachine }
   const navigator = {
     roomNotice: createStore<string | null>(null),
     openViewLink(): KernelLink {
@@ -199,7 +203,7 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
         send: async (req: Record<string, unknown>) => {
           if ("RegisterUiSurface" in req) {
             if (rejectMismatch) {
-              throw Object.assign(new Error("app.open: input schema differs; reload the page"), { code: "ui_action_mismatch" })
+              throw Object.assign(new Error("settings.open: input schema differs; reload the page"), { code: "ui_action_mismatch" })
             }
             return { UiSurfaceRegistered: { surface_id: "uis-studio" } }
           }
@@ -211,27 +215,52 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   }
   const host = dom.window.document.getElementById("host")!
   const promptInput = dom.window.document.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
-  const guardKey = `chariox:ui-surface-mismatch-reload:studio:${uiSurfaceMinimumProtocolVersion}`
-  const renderOnce = async (protocol = uiSurfaceMinimumProtocolVersion) => {
+  const guardKey = `chariox:ui-surface-mismatch-reload:studio:${newerMachine}`
+  const renderOnce = async (protocol = newerMachine) => {
     await act(async () => {
       root.render(
-        <UiSurface
-          ReloadNotice={ReloadNotice}
-          panelShows={createStore(null)}
-          host={host}
-          navigator={navigator}
-          outline={[makeOutlineKernel("studio", "connected", protocol)]}
-          enabled={true}
-          context={null}
-          snapshot={null}
-          presence={createStore<UiPresence>(noPresence)}
-          onReloadPage={() => { reloads += 1 }}
-        />,
+        <OpenSoftwareUpdateContext.Provider value={id => updates.push(id)}>
+          <UiSurface
+            ReloadNotice={ReloadNotice}
+            panelShows={createStore(null)}
+            host={host}
+            navigator={navigator}
+            outline={[makeOutlineKernel("studio", "connected", protocol)]}
+            enabled={true}
+            context={null}
+            snapshot={null}
+            presence={createStore<UiPresence>(noPresence)}
+            onReloadPage={() => { reloads += 1 }}
+          />
+        </OpenSoftwareUpdateContext.Provider>,
       )
     })
     await settle()
   }
 
+  // The page just loaded. A preceding release of the kernel rejects settings.open.
+  linkStatus = { state: "ready", protocol: LOCAL_DAEMON_PROTOCOL_VERSION - 1 }
+  await renderOnce(linkStatus.protocol!)
+  const machineToast = dom.window.document.querySelector(".toast")!
+  assert.equal(reloads, 0, "an older machine cannot be fixed by reloading this page")
+  assert.doesNotMatch(machineToast.textContent ?? "", /reload/i)
+  assert.match(machineToast.textContent ?? "", /update.*studio/i)
+  assert.equal(machineToast.querySelector("[data-action='shell.reload']"), null)
+  const update = machineToast.querySelector<HTMLButtonElement>("[data-action='settings.open']")!
+  await act(async () => update.click())
+  assert.deepEqual(updates, ["studio"])
+
+  // Equal protocol numbers cannot explain a catalogue disagreement.
+  await act(async () => root.render(null))
+  linkStatus = { state: "ready", protocol: LOCAL_DAEMON_PROTOCOL_VERSION }
+  await renderOnce(LOCAL_DAEMON_PROTOCOL_VERSION)
+  const unknown = dom.window.document.querySelector(".toast")!
+  assert.match(unknown.textContent ?? "", /studio.*actions/i)
+  assert.doesNotMatch(unknown.textContent ?? "", /reload|update|older|newer/i)
+  assert.equal(reloads, 0)
+
+  await act(async () => root.render(null))
+  linkStatus = { state: "ready", protocol: newerMachine }
   // 1) Active draft in prompt bar: never yank the page with auto-reload, show the Reload notice right away.
   promptInput.value = "open sheets"
   await renderOnce()
@@ -239,7 +268,7 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   assert.equal(dom.window.sessionStorage.getItem(guardKey), null)
   const draftToast = dom.window.document.querySelector(".toast")
   assert.ok(draftToast, "mismatch notice must show while draft suppresses auto-reload")
-  assert.match(draftToast.textContent ?? "", /studio.*different versions.*Reload/i)
+  assert.match(draftToast.textContent ?? "", /page is older than studio.*Reload/i)
   const reloadBtn = draftToast.querySelector<HTMLButtonElement>("button[data-action='shell.reload']")
   assert.ok(reloadBtn, "notice must include a Reload button")
   await act(async () => { reloadBtn.click() })
@@ -289,7 +318,7 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   await act(async () => {
     linkStatus = { state: "reconnecting", reason: "relay blip" }
     for (const listener of [...statusListeners]) listener(linkStatus)
-    linkStatus = { state: "ready", protocol: uiSurfaceMinimumProtocolVersion }
+    linkStatus = { state: "ready", protocol: newerMachine }
     for (const listener of [...statusListeners]) listener(linkStatus)
     for (const listener of [...eventListeners]) listener({ event: "transport_reconnect_completed" } as never)
   })
@@ -299,7 +328,7 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
 
   // 6) After page/kernel match (protocol upgrade + successful RegisterUiSurface), notice and guard clear.
   rejectMismatch = false
-  await renderOnce(uiSurfaceMinimumProtocolVersion + 1)
+  await renderOnce(LOCAL_DAEMON_PROTOCOL_VERSION)
   assert.equal(dom.window.document.querySelector(".toast"), null, "notice clears once surface registers")
   assert.equal(dom.window.sessionStorage.getItem(guardKey), null, "reload guard clears once surface registers")
 })
