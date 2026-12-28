@@ -103,6 +103,7 @@ dialog.ds-modal[data-phone-kbd-open="true"] .secret-key-paste.button-secondary.b
 .terminal-os .pane-operation-status { display: flex; flex: none; max-height: 60%; overflow-y: auto; overflow-wrap: anywhere; flex-wrap: wrap; align-items: center; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) + var(--density-pad-block)); border-top: var(--rule); background: var(--pane-surface); }
 .terminal-os .pane-operation-status form { display: flex; align-items: center; gap: calc(var(--px) * 6); flex: 1 1 calc(var(--px) * 180); min-width: 0; }
 .terminal-os .apply-to-all-machines-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); justify-content: flex-end; padding: var(--density-pad-block) 0; }
+.terminal-os .device-setting-row > .apply-to-all-machines-row { padding: 0 var(--density-pad-inline) var(--density-gap); }
 .terminal-os .machine-settings-rows > .nav-row { padding-inline-start: calc(3 * var(--px)); }
 .terminal-os .machine-rename-row { position: relative; }
 .terminal-os .machine-rename-row > .room-name-form { position: absolute; inset: 0; display: flex; }

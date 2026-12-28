@@ -69,14 +69,16 @@ export function useAction<A extends readonly unknown[]>(
     readonly failureMessage?: string | ((...args: A) => string)
     readonly failureDetails?: (...args: A) => RollbackNoticeDetails | undefined
     readonly notify?: ActionFailureNotifier
+    /** Allow rapid consecutive triggers without blocking on an in-flight call (for optimistic mutations). */
+    readonly concurrent?: boolean
   },
 ) {
   const shellNotify = useActionFailureNotice()
-  const pending = useRef(false)
+  const pending = useRef(0)
   const [busy, setBusy] = useState(false)
   return { busy, run: async (...args: A): Promise<boolean> => {
-    if (pending.current) return false
-    pending.current = true; setBusy(true)
+    if (!options?.concurrent && pending.current > 0) return false
+    pending.current += 1; setBusy(true)
     try { await action(...args); return true }
     catch (error) {
       reportUiError(name, error)
@@ -84,7 +86,7 @@ export function useAction<A extends readonly unknown[]>(
       if (fallback) (options?.notify ?? shellNotify)?.(formatRollbackReason(fallback, error, options?.failureDetails?.(...args)))
       return false
     }
-    finally { pending.current = false; setBusy(false) }
+    finally { pending.current = Math.max(0, pending.current - 1); setBusy(pending.current > 0) }
   } }
 }
 
@@ -96,6 +98,16 @@ function controllerOf(store: DataStore, key: string): OptimisticResourceControll
   let controller = byRecord.get(key)
   if (!controller) byRecord.set(key, controller = createOptimisticResourceController())
   return controller
+}
+
+/** Shared optimistic controller for a `(store, kernel, resource, params)` record so sibling controls compose cleanly. */
+export function optimisticResourceControllerFor<T, P>(
+  store: DataStore,
+  kernel: KernelId | null,
+  resource: Resource<T, P>,
+  params: P,
+): OptimisticResourceController {
+  return controllerOf(store, recordKey(kernel, resource, params))
 }
 
 /**

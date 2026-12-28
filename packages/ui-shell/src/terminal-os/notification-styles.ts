@@ -26,6 +26,7 @@ export const notificationStyles = `
 .terminal-os .notification-list-row .nav-row-trailing-action { position: static; opacity: 1; pointer-events: auto; transform: none; width: var(--density-row-compact); height: var(--density-row-compact); padding: var(--density-pad-block); }
 .terminal-os .notification-list-row .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os .notification-exit-switch { display: flex; align-items: center; gap: var(--density-gap); min-height: var(--density-row); padding: 0 var(--density-pad-block) 0 var(--density-pad-inline); }
+.terminal-os .notification-exit-switch.device-switch-row { padding: 0 var(--density-pad-inline); }
 .terminal-os .notification-exit-switch label { display: flex; align-items: center; flex: 1; gap: var(--density-gap); }
 .terminal-os .notification-exit-switch .workflow-settings-button { padding: var(--density-pad-block); min-width: var(--density-row-compact); min-height: var(--density-row-compact); }
 .terminal-os .notification-exit-switch .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }

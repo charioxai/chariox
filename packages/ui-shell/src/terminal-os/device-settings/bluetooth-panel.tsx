@@ -9,6 +9,7 @@ import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
 import { useBluetoothArea, type DeviceSettingsHost } from "../data/use-device-settings.js"
 import { Overlay } from "../overlay.js"
+import { SettingsRow } from "../settings-row.js"
 import { useApplyDeviceSettingToAll } from "./use-apply-device-setting.js"
 
 function deviceKindLabel(kind: BluetoothDevice["kind"]): string {
@@ -63,12 +64,21 @@ export const BluetoothPanel = memo(function BluetoothPanel({
       ) : (
         <>
           <div className="device-setting-row">
-            <div className="notification-exit-switch device-switch-row">
-              <label htmlFor="device-bluetooth-enabled">
-                <span className="settings-kernel-name">Bluetooth</span>
+            <SettingsRow
+              label="Bluetooth"
+              className="settings-row-wraps"
+              detail={state.enabled ? (
+                <span data-bluetooth-discovery={state.discovering ? "on" : "off"}>
+                  {state.discovering ? "Searching for nearby devices…" : "Bluetooth is on."}
+                </span>
+              ) : (
+                <span data-bluetooth-off>Turn on Bluetooth to connect to nearby devices.</span>
+              )}
+              action={
                 <Switch
                   id="device-bluetooth-enabled"
                   className="device-switch"
+                  aria-label="Bluetooth"
                   checked={state.enabled}
                   disabled={bt.busy}
                   onChange={event => {
@@ -78,43 +88,36 @@ export const BluetoothPanel = memo(function BluetoothPanel({
                     void bt.setEnabled(next)
                   }}
                 />
-              </label>
-            </div>
+              }
+            />
             {applyAll.control}
           </div>
           {state.enabled ? (
-            <>
-              <small className="nav-row-count" data-bluetooth-discovery={state.discovering ? "on" : "off"}>
-                {state.discovering ? "Searching for nearby devices…" : "Bluetooth is on."}
-              </small>
-              <div className="settings-kernels" aria-label="Bluetooth devices">
-                {state.devices.length === 0 ? (
-                  <small className="nav-row-count" data-empty-bluetooth>No Bluetooth devices found.</small>
-                ) : state.devices.map(device => (
-                  <div key={device.address} className="status-row settings-kernel settings-kernel-management-row" data-bluetooth-device={device.address}>
-                    <span className="kernel-choice-name">
-                      <span>{device.name}</span>
-                      <small>{deviceCaption(device)}</small>
-                    </span>
-                    <div className="device-settings-row-actions">
-                      {!device.paired ? (
-                        <ActionButton kind="secondary" data-action="bluetooth-pair" disabled={bt.busy} onClick={() => { void bt.pair(device.address) }}>Pair</ActionButton>
-                      ) : device.connected ? (
-                        <ActionButton kind="secondary" data-action="bluetooth-disconnect" disabled={bt.busy} onClick={() => { void bt.disconnect(device.address) }}>Disconnect</ActionButton>
-                      ) : (
-                        <ActionButton kind="secondary" data-action="bluetooth-connect" disabled={bt.busy} onClick={() => { void bt.connect(device.address) }}>Connect</ActionButton>
-                      )}
-                      {device.paired ? (
-                        <ActionButton kind="secondary" data-action="bluetooth-forget" disabled={bt.busy} onClick={() => setForgetting(device)}>Forget</ActionButton>
-                      ) : null}
-                    </div>
+            <div className="settings-kernels" aria-label="Bluetooth devices">
+              {state.devices.length === 0 ? (
+                <small className="nav-row-count device-settings-note" data-empty-bluetooth>No Bluetooth devices found.</small>
+              ) : state.devices.map(device => (
+                <div key={device.address} className="status-row settings-kernel settings-kernel-management-row" data-bluetooth-device={device.address}>
+                  <span className="kernel-choice-name">
+                    <span>{device.name}</span>
+                    <small>{deviceCaption(device)}</small>
+                  </span>
+                  <div className="device-settings-row-actions">
+                    {!device.paired ? (
+                      <ActionButton kind="secondary" data-action="bluetooth-pair" disabled={bt.busy} onClick={() => { void bt.pair(device.address) }}>Pair</ActionButton>
+                    ) : device.connected ? (
+                      <ActionButton kind="secondary" data-action="bluetooth-disconnect" disabled={bt.busy} onClick={() => { void bt.disconnect(device.address) }}>Disconnect</ActionButton>
+                    ) : (
+                      <ActionButton kind="secondary" data-action="bluetooth-connect" disabled={bt.busy} onClick={() => { void bt.connect(device.address) }}>Connect</ActionButton>
+                    )}
+                    {device.paired ? (
+                      <ActionButton kind="secondary" data-action="bluetooth-forget" disabled={bt.busy} onClick={() => setForgetting(device)}>Forget</ActionButton>
+                    ) : null}
                   </div>
-                ))}
-              </div>
-            </>
-          ) : (
-            <small className="nav-row-count" data-bluetooth-off>Turn on Bluetooth to connect to nearby devices.</small>
-          )}
+                </div>
+              ))}
+            </div>
+          ) : null}
         </>
       )}
 
