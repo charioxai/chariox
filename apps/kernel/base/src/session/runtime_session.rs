@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -116,14 +117,31 @@ pub struct AgentSubscriptionError {
     pub health: crate::local::NotificationSubscriptionHealth,
 }
 
-/// Whether a copy of a Room read what its agents wait on. Only a snapshot reads the tasks, wakes
-/// and queued messages: the stored Room keeps none of them, and "read, and there are none" is not
-/// "not read".
+/// The order in which copies of Rooms read their live state: a later read has a higher number.
+/// Copies are published by many tasks, so an older read can arrive after a newer one.
+pub(crate) fn next_read_order() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The place of a snapshot in that order, taken before it reads the waits.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentWorkReadOrder(u64);
+
+impl AgentWorkReadOrder {
+    pub fn take() -> Self {
+        Self(next_read_order())
+    }
+}
+
+/// Whether a copy of a Room read what its agents wait on, and when. Only a snapshot reads the
+/// tasks, wakes and queued messages: the stored Room keeps none of them, and "read, and there are
+/// none" is not "not read".
 #[derive(Debug, Clone, Copy, Default)]
 enum AgentWork {
     #[default]
     NotRead,
-    Read,
+    Read(u64),
 }
 
 /// How a copy was made is not part of the Room's value.
@@ -134,6 +152,19 @@ impl PartialEq for AgentWork {
 }
 
 impl Eq for AgentWork {}
+
+/// When a copy's turn state (prompts and the run they project) was read from the prompt owner.
+/// `None`: the copy did not read it there, or changed it since.
+#[derive(Debug, Clone, Copy, Default)]
+struct TurnStateRead(Option<u64>);
+
+impl PartialEq for TurnStateRead {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TurnStateRead {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSession {
@@ -214,6 +245,8 @@ pub struct RuntimeSession {
     queued_agent_messages: Arc<Vec<super::QueuedAgentMessage>>,
     #[serde(skip)]
     agent_work_read: AgentWork,
+    #[serde(skip)]
+    turn_state_read: TurnStateRead,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     queued_metaagent_tasks: VecDeque<QueuedMetaagentTask>,
     #[serde(default, skip_serializing_if = "AgentTriggers::is_empty")]
@@ -265,7 +298,7 @@ impl RuntimeSession {
         &mut self,
         tasks: Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
     ) {
-        self.agent_work_read = AgentWork::Read;
+        self.agent_work_read = AgentWork::Read(next_read_order());
         self.agent_work = Arc::new(
             tasks
                 .into_iter()
@@ -292,8 +325,15 @@ impl RuntimeSession {
         &self.queued_agent_messages
     }
     pub fn set_queued_agent_messages(&mut self, messages: Vec<super::QueuedAgentMessage>) {
-        self.agent_work_read = AgentWork::Read;
+        self.agent_work_read = AgentWork::Read(next_read_order());
         self.queued_agent_messages = Arc::new(messages);
+    }
+    /// A snapshot reads its waits in several steps: they are as old as the first of them.
+    pub fn set_agent_work_read_order(&mut self, begun: AgentWorkReadOrder) {
+        self.agent_work_read = AgentWork::Read(begun.0);
+    }
+    pub(crate) fn set_turn_state_read(&mut self, order: u64) {
+        self.turn_state_read = TurnStateRead(Some(order));
     }
     pub fn agent_wakes(&self) -> &[crate::durable_state::agent_lifecycle::AgentWake] {
         &self.agent_wakes
@@ -302,19 +342,35 @@ impl RuntimeSession {
         &mut self,
         wakes: Vec<crate::durable_state::agent_lifecycle::AgentWake>,
     ) {
-        self.agent_work_read = AgentWork::Read;
+        self.agent_work_read = AgentWork::Read(next_read_order());
         self.agent_wakes = Arc::new(wakes);
     }
 
-    /// A copy that did not read what its agents wait on takes it from the copy published before
-    /// it: publishing the stored Room must not show a waiting agent as idle or done. Shares the
-    /// rows; reads nothing.
-    pub(crate) fn keep_agent_work_of(&mut self, published: &Self) {
-        if matches!(self.agent_work_read, AgentWork::NotRead)
+    /// What the copy published before this one knows better stays. A copy that did not read what
+    /// its agents wait on, or read it earlier, takes the published waits: publishing the stored
+    /// Room, or a snapshot that arrives late, must not show a waiting agent as idle or done, nor
+    /// bring an ended wait back. Turn state read earlier than the published one is not published
+    /// either: it would hide a turn that began since, or show one that ended. Reads nothing.
+    pub(crate) fn keep_newer_state_of(&mut self, published: &Self) {
+        match (self.turn_state_read.0, published.turn_state_read.0) {
+            (Some(mine), Some(theirs)) if mine < theirs => {
+                self.prompt_runtime = published.prompt_runtime.clone();
+                self.active_provider_run_id = published.active_provider_run_id.clone();
+                self.turn_state_read = published.turn_state_read;
+            }
+            // Its turn state is published as before; older reads still lose to the last one.
+            (None, _) => self.turn_state_read = published.turn_state_read,
+            _ => {}
+        }
+        let older = matches!(
+            (self.agent_work_read, published.agent_work_read),
+            (AgentWork::Read(mine), AgentWork::Read(theirs)) if mine < theirs
+        );
+        let not_read = matches!(self.agent_work_read, AgentWork::NotRead)
             && self.agent_work.is_empty()
             && self.agent_wakes.is_empty()
-            && self.queued_agent_messages.is_empty()
-        {
+            && self.queued_agent_messages.is_empty();
+        if older || not_read {
             self.agent_work = Arc::clone(&published.agent_work);
             self.agent_wakes = Arc::clone(&published.agent_wakes);
             self.queued_agent_messages = Arc::clone(&published.queued_agent_messages);
@@ -428,6 +484,7 @@ impl RuntimeSession {
             agent_wakes: Arc::default(),
             queued_agent_messages: Arc::default(),
             agent_work_read: AgentWork::default(),
+            turn_state_read: TurnStateRead::default(),
             queued_metaagent_tasks: VecDeque::new(),
             agent_triggers: AgentTriggers::default(),
             trigger_deliveries: Vec::new(),
@@ -982,6 +1039,7 @@ impl RuntimeSession {
         active_prompt: Option<PromptQueueItem>,
         queued_prompts: VecDeque<PromptQueueItem>,
     ) {
+        self.turn_state_read = TurnStateRead(None);
         self.prompt_runtime.mirror_agent_prompt_state(
             agent_id,
             active_prompt,

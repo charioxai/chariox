@@ -82,6 +82,7 @@ impl KernelRuntimeOwnedState {
         #[cfg(any(test, feature = "test-support"))]
         call_counts::SNAPSHOT_BUILDS.with(|count| count.set(count.get() + 1));
         let mut session = self.session_store.get_session(session_id)?;
+        let waits_read = crate::session::AgentWorkReadOrder::take();
         let mut agents = self.agent_store.get_session_agents(session_id);
         self.clear_focus_on_stopped_deadline_agents(session_id, &mut agents);
         session.set_agents(agents);
@@ -124,6 +125,7 @@ impl KernelRuntimeOwnedState {
             .filter(|wake| !crate::runtime::pane_feed_stripes::wake_has_active_card(&session, wake))
             .collect();
         session.set_agent_wakes(visible_wakes);
+        session.set_agent_work_read_order(waits_read);
         self.project_session_runtime_view(&mut session);
         Ok(session)
     }

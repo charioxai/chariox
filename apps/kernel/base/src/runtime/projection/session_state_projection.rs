@@ -144,7 +144,7 @@ impl SessionStateProjectionStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(current) = state.session_states.get(&session_id) {
                 session.preserve_newer_attachment_membership(current);
-                session.keep_agent_work_of(current);
+                session.keep_newer_state_of(current);
             }
             let session = Arc::new(session);
             let external_activity_changed =
@@ -154,9 +154,8 @@ impl SessionStateProjectionStore {
                 .session_states
                 .get(&session_id)
                 .is_none_or(|existing| existing.as_ref() != session.as_ref());
-            if session_changed {
-                state.session_states.insert(session_id.clone(), session);
-            }
+            // An equal copy still says when it was read, which later ones are compared with.
+            state.session_states.insert(session_id.clone(), session);
             let changed = list_changed || session_changed || external_activity_changed;
             if changed {
                 state.projection_revision = state.projection_revision.saturating_add(1);
@@ -256,23 +255,17 @@ impl SessionStateProjectionStore {
             for session in &mut sessions {
                 if let Some(current) = state.session_states.get(session.id()) {
                     session.preserve_newer_attachment_membership(current);
-                    session.keep_agent_work_of(current);
+                    session.keep_newer_state_of(current);
                 }
             }
             let sessions = sessions.into_iter().map(Arc::new).collect::<Vec<_>>();
             for session in &sessions {
                 external_activity_changed |=
                     prune_external_observed_activity(&mut state, session.as_ref());
-                if state
+                changed |= state
                     .session_states
-                    .get(session.id())
-                    .is_none_or(|existing| existing.as_ref() != session.as_ref())
-                {
-                    state
-                        .session_states
-                        .insert(session.id().to_string(), session.clone());
-                    changed = true;
-                }
+                    .insert(session.id().to_string(), session.clone())
+                    .is_none_or(|existing| existing != *session);
             }
             let session_list = Arc::<[Arc<RuntimeSession>]>::from(
                 sessions
