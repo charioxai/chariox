@@ -152,4 +152,15 @@ test("Row 1600: Contacts, Agents panel, Appearance customize, and MachineTree us
   assert.doesNotMatch(machineTree, /\.scrollIntoView\b/, "MachineTree focus reveal must scroll only its own scroll container")
   assert.match(machineTree, /scrollIntoContainer\(focused,\s*\{\s*block:\s*"nearest"\s*\}\)/)
   assert.match(machineTree, /!el\.ownerDocument\.hidden && !el\.closest\("\[hidden\]"\)/, "MachineTree must keep its hidden-table guard")
+
+  const callAgent = readSource("programs/phone/call-agent-settings.tsx")
+  assert.doesNotMatch(callAgent, /\.scrollIntoView\b/, "CallAgentSettings focus reveal must scroll only its own container")
+  assert.match(callAgent, /scrollIntoContainer\(host,\s*\{\s*block:\s*"start"\s*\}\)/)
+  assert.match(callAgent, /visibilityState === "hidden"/, "CallAgentSettings focus reveal must skip hidden pages")
+  assert.match(callAgent, /focus\(\{\s*preventScroll:\s*true\s*\}\)/)
+
+  const workflows = readSource("workflows/workflow-surfaces.tsx")
+  assert.doesNotMatch(workflows, /\.scrollIntoView\b/, "WorkflowSurface showMarked must scroll only its own container")
+  assert.match(workflows, /scrollIntoContainer\(card,\s*\{\s*block:\s*"nearest"\s*\}\)/)
+  assert.match(workflows, /visibilityState === "hidden"/, "WorkflowSurface showMarked must keep its hidden-page guard")
 })
