@@ -453,22 +453,86 @@ where
     ) -> io::Result<Self> {
         let event_counter_path = event_counter_path.into();
         let event_store_path = event_store_path.into();
-        truncate_torn_jsonl_tail(&event_store_path)?;
-        let (streams, compact_after_load) = load_retained_streams(&event_store_path, retention)?;
-        if compact_after_load {
-            rewrite_logged_events_jsonl(
-                &event_store_path,
-                &retained_events_jsonl_payload(&streams)?,
-            )?;
-        }
+        // Reserve monotonic event IDs first so a damaged counter still fails closed
+        // and no event ID can ever be reused.
+        let event_ids =
+            EventIdAllocator::persistent(event_counter_path, DEFAULT_EVENT_ID_RESERVATION_BLOCK)?;
+        let loaded = (|| -> io::Result<BTreeMap<String, EventStream<E>>> {
+            truncate_torn_jsonl_tail(&event_store_path)?;
+            let (streams, compact_after_load) =
+                load_retained_streams(&event_store_path, retention)?;
+            if compact_after_load {
+                rewrite_logged_events_jsonl(
+                    &event_store_path,
+                    &retained_events_jsonl_payload(&streams)?,
+                )?;
+            }
+            Ok(streams)
+        })();
+        let streams = match loaded {
+            Ok(streams) => streams,
+            Err(error) => {
+                let kept_beside = keep_damaged_event_file_beside(&event_store_path);
+                crate::logging::warn_with_fields(
+                    "daemon.event_log",
+                    "The saved event stream file could not be read; kept the old file beside it and started a fresh event stream so connected clients will resynchronize.",
+                    serde_json::json!({
+                        "path": event_store_path.display().to_string(),
+                        "kept_beside": kept_beside.as_ref().map(|p| p.display().to_string()),
+                        "error": error.to_string(),
+                    }),
+                );
+                BTreeMap::new()
+            }
+        };
+        let persistence = match PersistentEventStore::new(event_store_path.clone(), retention) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                let kept_beside = keep_damaged_event_file_beside(&event_store_path);
+                if kept_beside.is_some() {
+                    match PersistentEventStore::new(event_store_path.clone(), retention) {
+                        Ok(store) => {
+                            crate::logging::warn_with_fields(
+                                "daemon.event_log",
+                                "The saved event stream file could not be opened for writing; kept the old file beside it and started a fresh event stream.",
+                                serde_json::json!({
+                                    "path": event_store_path.display().to_string(),
+                                    "kept_beside": kept_beside.as_ref().map(|p| p.display().to_string()),
+                                    "error": error.to_string(),
+                                }),
+                            );
+                            Some(store)
+                        }
+                        Err(retry_error) => {
+                            crate::logging::warn_with_fields(
+                                "daemon.event_log",
+                                "Could not open the persistent event stream file; kept the existing file untouched and continued in memory.",
+                                serde_json::json!({
+                                    "path": event_store_path.display().to_string(),
+                                    "error": retry_error.to_string(),
+                                }),
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    crate::logging::warn_with_fields(
+                        "daemon.event_log",
+                        "Could not open the persistent event stream file; kept the existing file untouched and continued in memory.",
+                        serde_json::json!({
+                            "path": event_store_path.display().to_string(),
+                            "error": error.to_string(),
+                        }),
+                    );
+                    None
+                }
+            }
+        };
         Ok(Self {
-            event_ids: EventIdAllocator::persistent(
-                event_counter_path,
-                DEFAULT_EVENT_ID_RESERVATION_BLOCK,
-            )?,
+            event_ids,
             retention,
             streams: Mutex::new(streams),
-            persistence: Some(PersistentEventStore::new(event_store_path, retention)?),
+            persistence,
         })
     }
 }
@@ -1042,16 +1106,26 @@ fn load_retained_streams<E>(
 where
     E: Clone + DeserializeOwned + Serialize,
 {
-    let payload = match fs::read_to_string(path) {
-        Ok(payload) => payload,
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok((BTreeMap::new(), false));
         }
         Err(error) => return Err(error),
     };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("event stream path is not a regular file"));
+    }
+    let file_len = metadata.len();
+    let reader = io::BufReader::new(file);
     let mut streams = BTreeMap::<String, EventStream<E>>::new();
-    for line in payload.lines().filter(|line| !line.trim().is_empty()) {
-        let Ok(logged) = serde_json::from_str::<LoggedEvent<E>>(line) else {
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(logged) = serde_json::from_str::<LoggedEvent<E>>(&line) else {
             continue;
         };
         let stream = streams.entry(logged.stream_id.clone()).or_default();
@@ -1064,10 +1138,33 @@ where
     }
     let file_exceeded_budget = retention
         .max_total_bytes
-        .is_some_and(|max_bytes| payload.len() as u64 > max_bytes);
+        .is_some_and(|max_bytes| file_len > max_bytes);
     let compacted = !apply_retention(&mut streams, retention, unix_epoch_ms()).is_empty()
         || file_exceeded_budget;
     Ok((streams, compacted))
+}
+
+fn keep_damaged_event_file_beside(path: &Path) -> Option<PathBuf> {
+    if fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    let file_name = path.file_name()?.to_string_lossy();
+    let stamp = unix_epoch_ms();
+    for attempt in 0..1000_u32 {
+        let candidate_name = if attempt == 0 {
+            format!("{file_name}.damaged-{stamp}")
+        } else {
+            format!("{file_name}.damaged-{stamp}-{attempt}")
+        };
+        let candidate = path.with_file_name(candidate_name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            if fs::rename(path, &candidate).is_ok() {
+                return Some(candidate);
+            }
+            return None;
+        }
+    }
+    None
 }
 
 /// Returns the events retention dropped.
