@@ -348,3 +348,82 @@ test('calendar_search finds events by title, location, notes and guests with bou
   // Pending invitation count reported in calendar_list
   assert.equal(tools.calendar_list().pendingInvitations, 0);
 });
+
+test('calendar_people searches shared contacts and degrades cleanly without contacts', async (t) => {
+  const manifest = JSON.parse(
+    (await import('node:fs')).readFileSync(new URL('../app.json', import.meta.url), 'utf8'),
+  );
+  assert.equal(manifest.capabilities.contacts, 'read');
+  assert.equal(groupOf('calendar_people'), 'people');
+
+  const queries = [];
+  const withContacts = createCalendar({
+    file: ':memory:',
+    now: () => startMs - 3600000,
+    remote: { async sync() {} },
+    schedule: { set() {}, cancel() {} },
+    notifications: { raise() {}, clear() {} },
+    contacts: {
+      async search(query, limit) {
+        queries.push({ query, limit });
+        return [
+          {
+            id: 'c-1',
+            name: 'Person A',
+            emails: [{ address: 'person-a@example.test', label: 'work' }],
+          },
+          {
+            id: 'c-2',
+            name: 'Person Without Email',
+            emails: [],
+          },
+          {
+            id: 'c-3',
+            name: 'Person B',
+            emails: [
+              { address: 'person-b@example.test', label: 'home' },
+              { address: 'person-b-alt@example.test', label: 'work' },
+            ],
+          },
+        ];
+      },
+    },
+  });
+  t.after(() => withContacts.lifecycle.shutdown());
+
+  assert.ok(
+    withContacts.tools.view_actions().some((action) => action.name === 'calendar_people'),
+    'calendar_people must be exposed in ui-actions for invitee autocomplete',
+  );
+  const found = await withContacts.tools.calendar_people({ query: 'Person' });
+  assert.deepEqual(queries, [{ query: 'Person', limit: 20 }]);
+  assert.deepEqual(found, {
+    people: [
+      { name: 'Person A', address: 'person-a@example.test' },
+      { name: 'Person B', address: 'person-b@example.test' },
+      { name: 'Person B', address: 'person-b-alt@example.test' },
+    ],
+  });
+
+  // Calendar keeps working cleanly when contacts is absent or throws.
+  const withoutContacts = open(t);
+  assert.deepEqual(await withoutContacts.tools.calendar_people({ query: 'Person' }), {
+    people: [],
+  });
+  const failingContacts = createCalendar({
+    file: ':memory:',
+    now: () => startMs - 3600000,
+    remote: { async sync() {} },
+    schedule: { set() {}, cancel() {} },
+    notifications: { raise() {}, clear() {} },
+    contacts: {
+      async search() {
+        throw Object.assign(Error('address book unavailable'), { code: 'BOOK_MISSING' });
+      },
+    },
+  });
+  t.after(() => failingContacts.lifecycle.shutdown());
+  assert.deepEqual(await failingContacts.tools.calendar_people({ query: 'Person' }), {
+    people: [],
+  });
+});
