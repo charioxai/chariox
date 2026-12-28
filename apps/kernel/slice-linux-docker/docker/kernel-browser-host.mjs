@@ -1979,6 +1979,9 @@ export class KernelBrowserHost {
       if (this.pendingActive !== intent) return this.reconcile({ focusWindow });
       if (focusWindow || nativeActive !== restored.target_id) {
         await this.retireNativeForeground(restored.target_id);
+        if (this.frozenTargets.has(restored.target_id)) {
+          await this.wakeTarget(restored.target_id).catch(() => {});
+        }
         const connection = await this.browser.ensureConnection();
         if (this.pendingActive !== intent) return this.reconcile({ focusWindow });
         await this.tabGroups?.personSelection?.().catch(() => {});
@@ -2003,7 +2006,14 @@ export class KernelBrowserHost {
     this.activeTarget = restored?.target_id ?? nativeActive ?? fallbackActive;
     if (this.activeTarget !== previous) {
       await this.retireNativeForeground(this.activeTarget);
+      if (this.activeTarget && this.frozenTargets.has(this.activeTarget)) {
+        await this.wakeTarget(this.activeTarget).catch(() => {});
+      }
+      if (this.activeTarget) this.usedAt = Date.now();
       this.holdWatchedBackground(previous);
+    } else if (this.activeTarget && this.frozenTargets.has(this.activeTarget) && !readOnly && focusWindow) {
+      await this.wakeTarget(this.activeTarget).catch(() => {});
+      this.usedAt = Date.now();
     }
     const activeId = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget)?.tab_id ?? null;
     if (activeId && this.isDeferredUnloaded(activeId) && !this.restoring) {
@@ -4086,6 +4096,7 @@ export class KernelBrowserHost {
         const previousTarget = this.activeTarget;
         if (previousTarget && previousTarget !== tab.target_id) this.requestedPlaybackTargets.delete(previousTarget);
         this.activeTarget = tab.target_id; this.observed = ++this.observations;
+        this.usedAt = Date.now();
         this.holdWatchedBackground(previousTarget);
         await this.wakeForViewer(tab.target_id);
         this.browser?.rendererRecovery?.resumeDeferred?.(tab.target_id);
@@ -4113,6 +4124,7 @@ export class KernelBrowserHost {
           if (previousTarget && previousTarget !== tab.target_id) this.requestedPlaybackTargets.delete(previousTarget);
           this.activeTarget = tab.target_id;
           this.observed = ++this.observations;
+          this.usedAt = Date.now();
           this.pendingActive = null;
           this.holdWatchedBackground(previousTarget);
           await this.releaseBackground(tab.target_id).catch(() => {});
@@ -4489,6 +4501,7 @@ export class KernelBrowserHost {
     const isHousekeeping = ['host.protect', 'host.end_waits', 'host.revoke_subscriptions', 'host.video_codecs', 'host.downloads.cleanup'].includes(request.method)
       || (request.method === 'host.browser' && ['signed_in_sites', 'cancel_download'].includes(op));
     const touchesActive = !targetsOtherTab && !isBackgroundAgentOpen && !isHousekeeping;
+    const activeTargetBefore = this.activeTarget;
     if (touchesActive) this.running++;
     this.stalls.begin();
     if (tabId && this.tabRunning) this.tabRunning.set(tabId, (this.tabRunning.get(tabId) ?? 0) + 1);
@@ -4506,6 +4519,14 @@ export class KernelBrowserHost {
         this.running--;
         this.usedAt = Date.now();
         if (!this.watched() && this.activeTarget) this.scheduleUnwatchedCheck();
+      } else if (this.activeTarget && this.activeTarget !== activeTargetBefore) {
+        this.usedAt = Date.now();
+        if (!this.watched()) this.scheduleUnwatchedCheck();
+      } else if (tabId && targetsOtherTab && !this.tabRunning?.has(tabId)) {
+        const bgTab = this.tabs.get(tabId);
+        if (bgTab && bgTab.target_id !== this.activeTarget && !this.isTabWatched(tabId) && !this.frozenTargets.has(bgTab.target_id)) {
+          this.noteTabUnwatched(tabId);
+        }
       }
     }
   }

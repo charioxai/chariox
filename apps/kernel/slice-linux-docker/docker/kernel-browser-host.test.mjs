@@ -11730,3 +11730,60 @@ test("Row 1484: background film (<video> with sound, e.g. YouTube) keeps playing
   connection.send = origSend;
   host.mirror.streams.delete(fgStream.id);
 }, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 60, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 60 }));
+
+test("Row 1484: show_tab and _bring_to_front navigate on a background tab renew usedAt so the newly active tab is not immediately re-frozen", () => using(async ({ host }) => {
+  const tabA = await host.request({ op: "open", url: "https://example.com/a" });
+  const targetA = host.tabs.get(tabA.tab_id).target_id;
+  const tabB = await host.request({ op: "open", url: "https://example.com/b" });
+  const targetB = host.tabs.get(tabB.tab_id).target_id;
+  host.activeTarget = targetA;
+  await host.freezeTarget(targetA);
+  await host.freezeTarget(targetB);
+  host.usedAt = Date.now() - 200_000;
+
+  const shown = await host.handle({ id: 1, method: "host.browser", params: { op: "show_tab", tab_id: tabB.tab_id, generation: host.generation } });
+  assert.equal(shown.ok, true);
+  assert.equal(host.activeTarget, targetB);
+  assert.equal(host.frozenTargets.has(targetB), false, "show_tab wakes the newly active tab");
+  assert.ok(host.usedAt > Date.now() - 10_000, "show_tab refreshes usedAt for the newly active tab");
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(targetB), false, "newly shown tab keeps its shownIdleMs grace");
+
+  host.usedAt = Date.now() - 200_000;
+  await host.freezeTarget(targetA);
+  const nav = await host.handle({
+    id: 2,
+    method: "host.browser",
+    params: { op: "navigate", tab_id: tabA.tab_id, generation: host.generation, url: "https://example.com/a-next", _bring_to_front: true },
+  });
+  assert.equal(nav.ok, true);
+  assert.equal(host.activeTarget, targetA);
+  assert.ok(host.usedAt > Date.now() - 10_000, "_bring_to_front navigate refreshes usedAt");
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(targetA), false, "newly navigated foreground tab keeps its shownIdleMs grace");
+}, { shownIdleMs: 60_000 }));
+
+test("Row 1484: reconcile wakes a frozen tab when Chrome activates it natively", () => using(async ({ host, sent }) => {
+  const tabA = await host.request({ op: "open", url: "https://example.com/front" });
+  const targetA = host.tabs.get(tabA.tab_id).target_id;
+  const tabB = await host.request({ op: "open", url: "https://example.com/back" });
+  const targetB = host.tabs.get(tabB.tab_id).target_id;
+  host.activeTarget = targetA;
+  await host.freezeTarget(targetB);
+  assert.equal(host.frozenTargets.has(targetB), true);
+  host.usedAt = Date.now() - 200_000;
+
+  const origTabGroups = host.tabGroups;
+  host.tabGroups = { active: async () => targetB, sync: async () => true, close() {}, keepalive: async () => {}, viewport: () => null };
+  sent.length = 0;
+  await host.reconcile();
+
+  assert.equal(host.activeTarget, targetB, "reconcile adopts native active tab");
+  assert.equal(host.frozenTargets.has(targetB), false, "reconcile wakes frozen tab that became native foreground");
+  assert.ok(
+    sent.some(call => call.method === "Page.setWebLifecycleState" && call.params?.state === "active"),
+    "reconcile sends Page.setWebLifecycleState(active) for the woken tab",
+  );
+  assert.ok(host.usedAt > Date.now() - 10_000, "reconcile refreshes usedAt when native foreground changes");
+  host.tabGroups = origTabGroups;
+}, { shownIdleMs: 60_000 }));
