@@ -1207,3 +1207,55 @@ async fn unlocked_no_agent_dismiss_clears_talk_and_resumes_paused_read_aloud() {
         .unwrap();
     runner.abort();
 }
+
+#[tokio::test]
+async fn each_remote_action_needs_its_own_answer_even_when_the_destination_is_open() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let r = &f.runtime;
+    let root = "parent-turn";
+    assert!(!r.device_services().is_locked());
+    r.remote_turn_for_test(root, true);
+    let mut previous = None;
+    for opened in [true, true, false] {
+        let mut held = Box::pin(r.hold_until_unlocked(&f.room, &f.parent));
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut held)
+            .await
+            .is_err());
+        let id = r.phone_question_for_test(root).unwrap();
+        assert_ne!(previous.as_ref(), Some(&id));
+        assert!(!r.phone_finish_for_test("other", &id, true));
+        assert!(r.phone_finish_for_test(root, &id, opened));
+        assert_eq!(held.await.is_ok(), opened);
+        assert!(!r.phone_finish_for_test(root, &id, true));
+        previous = Some(id);
+    }
+    r.stop_remote_for_test(root);
+    assert!(r.hold_until_unlocked(&f.room, &f.parent).await.is_err());
+}
+
+#[tokio::test]
+async fn nonwaiting_remote_request_refuses_and_no_pin_phone_does_not_pause() {
+    for pin in [false, true] {
+        let f = Fixture::with_child_provider("dev-stub");
+        f.runtime.remote_turn_for_test("parent-turn", pin);
+        let lock = serde_json::from_value(
+            serde_json::json!({"Device":{"command":{"op":"lock","action":"status"}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            f.runtime
+                .refuse_request_while_locked(&f.parent, &lock)
+                .is_err(),
+            pin
+        );
+        if !pin {
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                f.runtime.hold_until_unlocked(&f.room, &f.parent),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+    }
+}

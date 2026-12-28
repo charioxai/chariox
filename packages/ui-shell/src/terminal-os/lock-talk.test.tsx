@@ -1068,3 +1068,69 @@ test("row 2562: unlocked Talk listening shows Done speaking and moves status to 
     "tapping Done speaking while listening moves status to Understanding…",
   )
 })
+
+test("row 2942: locked Power and Hey phone keep the agent name while offline, on an older machine and on retry", async t => {
+  const phone = await lockedPhone(t)
+  for (const [state, expected] of [
+    ["remote_unreachable", "I can’t reach this agent’s machine."],
+    ["remote_older", "Update this agent’s machine to talk to it from the phone."],
+    ["delivery_uncertain", "I can’t tell whether the message arrived."],
+    ["listening", "Listening"],
+    ["answered", "Answer"],
+  ] as const) {
+    await phone.hears(state, "", [], state === "answered" ? "Hello" : "")
+    assert.equal(phone.text(".device-lock-talk-agent"), "Sol")
+    assert.equal(phone.text(".device-lock-talk-status"), expected)
+  }
+})
+
+test("row 2942: a remote assistant stays the lock target on close and page reload, even with matching local IDs", async t => {
+  const { first, second, url } = phoneAssistants()
+  const phone = new FakeKernel(id("phone")), laptop = new FakeKernel(id("desk"))
+  phone.assistants = [first]
+  laptop.assistants = [{ ...second, thread: first.thread }]
+  const target = { ...first.thread, kernel_id: "desk", name: "Work" }
+  const writes: unknown[] = []
+  let focus: unknown
+  const send = phone.send.bind(phone)
+  const snapshot = () => ({ ...locked, locked: false, chariox_locked: false, talk_while_locked: true, talk_to: focus })
+  phone.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const cmd = (request as { Device?: { command?: { op: string; action: string; agent?: unknown } } }).Device?.command
+    if (cmd?.op !== "lock") return send<T>(request)
+    if (cmd.action === "talk_to") writes.push(focus = cmd.agent)
+    return { Device: { result: { op: "lock", lock: snapshot() } } } as T
+  }
+  for (const reload of [false, true]) {
+    const shell = await mount(t, {
+      compact: true, url, localKernelId: id("phone"), kernels: [phone, laptop],
+      entries: [
+        { kernelId: id("phone"), displayName: "phone", issuer: "cloud", presence: "online" },
+        { kernelId: id("desk"), displayName: "desk", issuer: "cloud", presence: "online" },
+      ],
+    })
+    await act(async () => laptop.setStatus({ state: "ready", protocol: 1124 }))
+    await act(async () => phone.setStatus({ state: "ready", protocol: 1124 }))
+    await act(async () => phone.emit({
+      event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: "remote-" + reload,
+      body: { snapshot: { data: { result: { op: "lock", lock: snapshot() } } } },
+    } as never))
+    const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 90)) })
+    await settle()
+    if (!reload) {
+      await shell.click("[data-dock-start]")
+      await settle()
+      const work = [...shell.doc.querySelectorAll("button")].find(b => b.textContent?.includes("Work"))
+      assert.ok(work)
+      await act(async () => { work.click() })
+      await settle()
+      assert.deepEqual(focus, target)
+      await shell.click("[aria-label='Close assistant']")
+      await settle()
+      writes.length = 0
+    }
+    assert.equal(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder, "Ask Work…")
+    assert.deepEqual(focus, target)
+    assert.deepEqual(writes, [])
+    await shell.dispose()
+  }
+})

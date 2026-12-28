@@ -2508,27 +2508,28 @@ async fn row_2942_first_spoken_prompt_makes_one_default_for_power_and_hey_phone(
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+async fn device_screen(
+    router: &CommandRouter,
+    value: serde_json::Value,
+    same_computer: bool,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let request: LocalDaemonRequest = serde_json::from_value(value).unwrap();
+    let mut command = KernelCommand::from_local_request(
+        format!("assistants-screen-{}", rand::random::<u64>()),
+        None,
+        None,
+        &request,
+    );
+    command.same_computer = same_computer;
+    command.caller = router
+        .local_terminal_caller(KernelCommandSource::LocalIpc, "assistants-screen")
+        .await;
+    router.dispatch(command, request).await
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and_talk() {
-    async fn device_screen(
-        router: &CommandRouter,
-        value: serde_json::Value,
-        same_computer: bool,
-    ) -> Result<LocalDaemonResponse, DaemonError> {
-        let request: LocalDaemonRequest = serde_json::from_value(value).unwrap();
-        let mut command = KernelCommand::from_local_request(
-            format!("assistants-screen-{}", rand::random::<u64>()),
-            None,
-            None,
-            &request,
-        );
-        command.same_computer = same_computer;
-        command.caller = router
-            .local_terminal_caller(KernelCommandSource::LocalIpc, "assistants-screen")
-            .await;
-        router.dispatch(command, request).await
-    }
-
     let home = crate::test_support::TestWorktree::new("assistants_row2507_restart");
     let mut config = DaemonConfig::for_tests();
     config.user_config_path = home.path().join("config.toml");
@@ -3081,5 +3082,45 @@ async fn row_2611_empty_resume_launch_sync_preserves_active_conversation_link() 
             Some("claude-conv-2611b"),
             "remembered claude conversation link must remain intact"
         );
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_focus_never_becomes_a_matching_local_assistant_on_restart_power_or_hey_phone() {
+    let home = crate::test_support::TestWorktree::new("remote_spoken");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(app, 4);
+    let (first, _) = ensured(&router).await;
+    let focus = serde_json::json!({"kernel_id":"desk","session_id":first.thread.session_id,"agent_id":first.thread.agent_id,"name":"Studio"});
+    let set =
+        serde_json::json!({"Device":{"command":{"op":"lock","action":"talk_to","agent":focus}}});
+    assert!(device_screen(&router, set.clone(), false).await.is_err());
+    device_screen(&router, set, true).await.unwrap();
+    drop(router);
+    let app = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config).await,
+    ));
+    let router = CommandRouter::with_interactive_capacity(app, 4);
+    let state = router.device_events_state();
+    let owner = state.kernel_owner_user_id();
+    for locked in [true, false, true] {
+        state.device_services().set_shell_lock_for_test(locked);
+        assert!(state.talk_agent(&owner).is_none());
+        assert_eq!(
+            serde_json::to_value(state.remote_talk_target_for_test(&owner)).unwrap(),
+            focus
+        );
+        if locked {
+            assert!(device_screen(
+                &router,
+                serde_json::json!({"Device":{"command":{"op":"lock","action":"talk_to"}}}),
+                true
+            )
+            .await
+            .is_err());
+        }
     }
 }

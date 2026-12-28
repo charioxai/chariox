@@ -1296,3 +1296,72 @@ async fn row_1775_confirmation_previews_leave_agent_mcp_catalog_and_control_requ
         "{owner_revoke}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_mail_waits_for_the_phone_even_on_an_unlocked_computer() {
+    let declared = vec![action("send_mail")];
+    let mut config = DaemonConfig::for_tests();
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        relay_url: "wss://cloud-relay".into(),
+        user_id: "alice".into(),
+        realm_id: "test".into(),
+        ..Default::default()
+    });
+    let mut rig = rig_from(false, false, config);
+    let custom_groups: Vec<AgentActionGroup> = serde_json::from_value(json!([
+        {"id": "send", "name": "Send mail", "does": "change", "labels": ["reaches_people"], "actions": ["send_mail"]}
+    ]))
+    .unwrap();
+    // The App signs its way out, as one that sends mail does.
+    let generation = rig.install_signed_v2_app_with_groups(
+        "com.example.state",
+        "1.0.0",
+        &declared,
+        custom_groups.clone(),
+        json!({"network": [{"origin": "https://mail.example.com", "methods": ["POST"]}]}),
+        false,
+    );
+    rig.grant().await;
+    test_backend::serve(&rig.session, "view_actions", json!(declared));
+    test_backend::serve(&rig.session, "send_mail", json!({"done": "send_mail"}));
+    let mut context = rig.context_at(generation, declared);
+    context.facts.groups = custom_groups;
+    context.facts.leaves_the_machine = true;
+
+    let prompt_id = rig
+        .runtime
+        .owned
+        .session_store
+        .get_session(&rig.session)
+        .unwrap()
+        .active_prompt_for_agent(rig.agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let device = rig.runtime.device_services();
+    assert!(!device.is_locked());
+    rig.runtime.remote_turn_for_test(&prompt_id, true);
+
+    let invoke =
+        rig.runtime
+            .invoke_declared(rig.run.id(), &rig.agent, &context, "send_mail", json!({}));
+    tokio::pin!(invoke);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut invoke)
+            .await
+            .is_err(),
+        "Send mail on a locked phone spoken turn must wait for unlock"
+    );
+    assert_eq!(test_backend::asked(&rig.session, "send_mail").len(), 0);
+
+    let question = rig.runtime.phone_question_for_test(&prompt_id).unwrap();
+    assert!(rig
+        .runtime
+        .phone_finish_for_test(&prompt_id, &question, true));
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), invoke)
+        .await
+        .expect("Send mail proceeds after unlock without a confirmation card");
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(test_backend::asked(&rig.session, "send_mail").len(), 1);
+    assert!(open_card(&rig).is_none());
+}
