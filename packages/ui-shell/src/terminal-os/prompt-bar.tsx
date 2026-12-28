@@ -419,19 +419,16 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const front = exposed ? { window: null, carried: null, explicit: null } : shellPromptContext(state)
   const frontRoom = front.window?.kind === "room" ? front.window : null
   const roomFocus = focus?.kind === "room" ? focus.agent : null
-  const assistantKeyInFocus = frontAssistant?.key ?? (!frontRoom && focus?.kind === "assistant" ? focus.key : null)
-  const focusedRow = assistantKeyInFocus ? assistants.find(row => assistantKey(row) === assistantKeyInFocus) : null
-  const shellContext = !pending && !frontRoom && front.window?.kind !== "workflow" && roomFocus && !frontAssistant
-    ? { window: null, carried: null, explicit: null, remembered: roomFocus }
-    : front
+  const assistantKeyToWatch = frontAssistant?.key ?? (focus?.kind === "assistant" ? focus.key : null)
+  const focusedRow = assistantKeyToWatch ? assistants.find(row => assistantKey(row) === assistantKeyToWatch) : null
   const carriedTarget = !phoneHome && carry?.carried?.focused ? carry.carried.target : null
   const watchedRooms: PromptWatchedRoom[] = []
   const addWatchedRoom = (kernelId: KernelId | null | undefined, sessionId: string | null | undefined) => {
     if (!kernelId || !sessionId) return
     if (!watchedRooms.some(item => item.kernelId === kernelId && item.sessionId === sessionId)) watchedRooms.push({ kernelId, sessionId })
   }
-  if (shellContext.window?.kind === "room" || shellContext.window?.kind === "workflow") addWatchedRoom(shellContext.window.room.kernelId, shellContext.window.room.sessionId)
-  if (shellContext.remembered) addWatchedRoom(shellContext.remembered.kernelId, shellContext.remembered.sessionId)
+  if (front.window?.kind === "room" || front.window?.kind === "workflow") addWatchedRoom(front.window.room.kernelId, front.window.room.sessionId)
+  if (roomFocus) addWatchedRoom(roomFocus.kernelId, roomFocus.sessionId)
   if (carriedTarget) addWatchedRoom(carriedTarget.kernelId, carriedTarget.sessionId)
   if (opening) addWatchedRoom(opening.kernelId, opening.sessionId)
   const priorRecipient = recipientState.current.recipient
@@ -446,8 +443,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   if (focusedRow) addWatchedRoom(focusedRow.kernel_id, focusedRow.session_id)
   const deskDefaultAssistant = recipientLive.defaultOn(deskMachine)
   if (deskDefaultAssistant) addWatchedRoom(deskDefaultAssistant.kernel_id, deskDefaultAssistant.session_id)
-  const unresolvedAssistantKey = assistantKeyInFocus && !focusedRow
-    ? assistantKeyInFocus
+  const unresolvedAssistantKey = assistantKeyToWatch && !focusedRow
+    ? assistantKeyToWatch
     : priorRecipient.kind === "assistant" && !assistants.some(candidate => assistantKey(candidate) === priorRecipient.key)
       ? priorRecipient.key
       : null
@@ -466,19 +463,33 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   )
   void deletesSig
   const removedNow = (agentRef: AgentRef) => Boolean(navigator.prompts?.removedNow?.(agentRef))
+  const visibleAgents = frontRoom && roomAgentsOf(frontRoom.room)
+  // An empty Room has no selection of its own. Loading and hidden agents still explain why Send must wait.
+  const emptyRoom = Array.isArray(visibleAgents) && visibleAgents.length === 0
+  const assistantKeyInFocus = !frontRoom || emptyRoom || frontAssistant ? assistantKeyToWatch : null
   const assistantGone = assistantKeyInFocus && !focusedRow && pendingAssistantState(assistantKeyInFocus, directory.state, kernels, rooms) === "gone"
   const assistantFocus = assistantKeyInFocus && !assistantGone ? { key: assistantKeyInFocus, row: focusedRow ?? null } : null
   const focusedAgents = roomFocus ? roomAgentsOf(roomFocus) : undefined
   const roomGoneNow = roomFocus && (removedNow(roomFocus) || focusedAgents === "gone" ||
     Array.isArray(focusedAgents) && !focusedAgents.includes(roomFocus.agentId))
-  const visibleAgents = frontRoom && roomAgentsOf(frontRoom.room)
-  const lostSelection = frontRoom && (Array.isArray(visibleAgents) && (visibleAgents.length === 0 ||
-    frontRoom.activeAgentId && !visibleAgents.includes(frontRoom.activeAgentId) && !opening)
-    || frontRoom.activeAgentId && removedNow({ ...frontRoom.room, agentId: frontRoom.activeAgentId })
-    || roomGoneNow && frontRoom.room.kernelId === roomFocus.kernelId && frontRoom.room.sessionId === roomFocus.sessionId)
-  const resolvedTarget = resolvePromptTarget({
-    ...shellContext, window: lostSelection ? null : shellContext.window, carried: carriedTarget,
-  }, roomAgentsOf)
+  // Stop addressing a pending deletion immediately, but allow Undo to restore focus even behind another window.
+  const canUndoFocus = roomGoneNow && navigator.prompts.pendingDeletes.get().some(({ agent, sent }) =>
+    !sent && agent.kernelId === roomFocus.kernelId && agent.sessionId === roomFocus.sessionId && agent.agentId === roomFocus.agentId)
+  const keptAgent = !pending && !frontAssistant && (!frontRoom || emptyRoom) && front.window?.kind !== "workflow" && !roomGoneNow ? roomFocus : null
+  let targetWindow = front.window
+  if (keptAgent) targetWindow = null
+  else if (frontRoom) {
+    const { room, activeAgentId } = frontRoom
+    if (emptyRoom) {
+      targetWindow = supportsInitialAssistant || deskDefaultAssistant ? null : { ...frontRoom, activeAgentId: null }
+    } else if (activeAgentId && removedNow({ ...room, agentId: activeAgentId })) {
+      targetWindow = { ...frontRoom, activeAgentId: null }
+    } else if ((activeAgentId && Array.isArray(visibleAgents) && !visibleAgents.includes(activeAgentId) && !opening)
+      || (roomGoneNow && room.kernelId === roomFocus.kernelId && room.sessionId === roomFocus.sessionId)) {
+      targetWindow = null
+    }
+  }
+  const resolvedTarget = resolvePromptTarget({ ...front, carried: carriedTarget, window: targetWindow, remembered: keptAgent }, roomAgentsOf)
   function roomAgentsOf(room: { readonly kernelId: KernelId; readonly sessionId: string }) {
       const present = agents[room.kernelId]?.[room.sessionId]
         ?.filter(agent => !removedNow({ kernelId: room.kernelId, sessionId: room.sessionId, agentId: agent.id }))
@@ -617,14 +628,14 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useLayoutEffect(() => {
     const next: PromptFocus | null = frontAssistant && !assistantGone ? { kind: "assistant", key: frontAssistant.key }
       : roomAgent ? { kind: "room", agent: roomAgent }
-      : roomGoneNow || assistantGone ? null : focus
+      : (roomGoneNow && !canUndoFocus) || assistantGone ? null : focus
     if (next === savedFocus || !next && !focus || next?.kind === "assistant" && savedFocus?.kind === "assistant" && next.key === savedFocus.key
       || next?.kind === "room" && savedFocus?.kind === "room" && next.agent.kernelId === savedFocus.agent.kernelId &&
       next.agent.sessionId === savedFocus.agent.sessionId && next.agent.agentId === savedFocus.agent.agentId) return
     setFocus(next)
     const result = storage.write(focusKey(principal), next)
     if (!result.saved) reportUiError("prompt.focus", result.reason)
-  }, [storage, principal, frontAssistant, assistantGone, roomAgent, roomGoneNow, focus, savedFocus])
+  }, [storage, principal, frontAssistant, assistantGone, roomAgent, roomGoneNow, canUndoFocus, focus, savedFocus])
   // A New Room starts on the selected machine in the top-bar chip; switching the chip retargets the prompt bar to it.
   const [savedRoomSelection, setNewRoomSelection] = useState<NewRoomPromptSelection>(() => ({ kernel: null, picks: readNewRoomPicks(storage, principal).picks ?? {} }))
   useEffect(() => {
