@@ -122,7 +122,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   }
   .terminal-os .shell .window-body > .extensions-window { flex: 1; min-height: 0; overflow: auto; box-sizing: border-box; }
   .terminal-os .shell .window-body { box-sizing: border-box; padding-top: calc(calc(60 * var(--px)) + env(safe-area-inset-top)); scroll-padding-block: calc(calc(60 * var(--px)) + env(safe-area-inset-top)) var(--phone-prompt-reserve, calc(64 * var(--px))); }
-  .terminal-os .shell .window-body::after { content: ""; position: absolute; inset: auto 0 0; height: calc(var(--density-gap) * 5); background: linear-gradient(transparent, var(--panel) 85%); pointer-events: none; }
+  .terminal-os .shell .window-frame:not([data-window-feature="browser"]) > .window-body::after { content: ""; position: absolute; inset: auto 0 0; height: calc(var(--density-gap) * 5); background: linear-gradient(transparent, var(--panel) 85%); pointer-events: none; }
   .terminal-os :is(.phone-controls, .phone-bar) [data-action="window-switcher"],
   .terminal-os :is(.phone-controls, .phone-bar) [data-machine-chip],
   .terminal-os .phone-controls :is([data-window-start], [data-phone-window-menu], .phone-more-trigger),
