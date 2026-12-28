@@ -80,21 +80,26 @@ for (const native of [true, false]) test(`the page keeps its place as in Chrome$
   })
 })
 
-async function scrolling(t) {
+async function scrolling(t, { dpr = 1, at = 1000, native = true } = {}) {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
   t.after(() => browser.close())
-  const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 }, deviceScaleFactor: dpr })
+  t.after(() => context.close())
+  const page = await context.newPage()
   await page.route('**/*', route => route.request().url() === 'https://viewer.invalid/'
     ? route.fulfill({ contentType: 'text/html', body: '<!doctype html><style>*{margin:0}#pane{--mirror-frame-width:800px;--mirror-frame-height:600px;width:800px;height:600px}</style><div id="pane"></div>' })
     : route.abort())
   await page.goto('https://viewer.invalid/')
+  if (!native) await page.evaluate(() => { CSS.supports = () => false })
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
-  await page.evaluate(async ({ blocks, css }) => {
+  await page.evaluate(async ({ blocks, css, dpr, at }) => {
     const sentActions = window.sentActions = []
     const view = window.view = new Mirror.BrowserMirror2Renderer(document.querySelector('#pane'), async action => { sentActions.push(action); return { accepted: true } })
     await view.ready()
-    const ids = new Map([['body', 'n5']]); blocks.forEach(([id], i) => ids.set(id, `n${10 + i}`))
-    await view.apply({ wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd', css_width: 800, css_height: 600, device_scale_factor: 1, scroll: [0, 1000], focused: null, selection: null, resources: [], tiles: [],
+    const ids = window.ids = new Map([['body', 'n5']]); blocks.forEach(([id], i) => ids.set(id, `n${10 + i}`))
+    window.packetBase = { wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd', css_width: 800, css_height: 600, device_scale_factor: dpr, scroll: [0, at], focused: null, selection: null, resources: [], tiles: [] }
+    window.packetSequence = 1
+    await view.apply({ ...window.packetBase,
       base_sequence: null, sequence: 1, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, nodes: [
         { id: 'n1', kind: 'document', parent: null }, { id: 'n2', kind: 'element', tag: 'html', parent: 'n1' }, { id: 'n3', kind: 'element', tag: 'head', parent: 'n2' },
         { id: 'n4', kind: 'element', tag: 'style', parent: 'n3', css }, { id: 'n5', kind: 'element', tag: 'body', parent: 'n2' },
@@ -102,7 +107,7 @@ async function scrolling(t) {
       ] })
     view.setInteractive?.(true)
     for (let i = 0; i < 40 && !view.painted; i++) await new Promise(resolve => setTimeout(resolve, 10))
-  }, { blocks: single, css })
+  }, { blocks: single, css, dpr, at })
   await page.mouse.move(400, 300)
   return page
 }
@@ -158,4 +163,56 @@ test('a page whose stylesheet comes beside its elements starts no transition', a
     return { transitions: input.getAnimations().length, border: getComputedStyle(input).borderTopWidth }
   })
   assert.deepEqual(running, { transitions: 0, border: '9px' })
+})
+// Row 2191: a fractional height change above that comes and goes across two spaced wheel notches
+// (or between notches while scroll anchoring stays active) must not leave 1 px over or short.
+for (const native of [true, false]) test(`row 2191: grow and shrink across two spaced wheel notches leaves no +1 px drift${native ? '' : ' (without native scroll anchoring)'}`, async t => {
+  const page = await scrolling(t, { dpr: 1, at: 1000, native })
+  const applyHeight = value => page.evaluate(async height => {
+    const seq = window.packetSequence
+    window.packetSequence = seq + 1
+    const y = view.frame.contentWindow.scrollY
+    await view.apply({ ...window.packetBase, base_sequence: seq, sequence: seq + 1, reset: false, scroll: [0, y], ops: [{ op: 'attr', id: window.ids.get('ad'), name: 'style', value: `height:${height}` }] })
+    return [y, view.frame.contentWindow.scrollY]
+  }, value)
+  await page.mouse.wheel(0, 120)
+  await page.waitForTimeout(30)
+  const grow = await applyHeight('2.25px')
+  await page.waitForTimeout(250) // first notch's glide finishes; scroll-anchoring window stays open
+  await page.mouse.wheel(0, 120)
+  await page.waitForTimeout(30)
+  const shrink = await applyHeight('0')
+  await page.waitForTimeout(450)
+  const result = await page.evaluate(() => {
+    const scrollTos = window.sentActions.filter(a => a.kind === 'scroll_to' && a.node_id === null)
+    return { y: view.frame.contentWindow.scrollY, lastSentY: scrollTos.at(-1)?.y }
+  })
+  assert.equal(grow[1] - grow[0], 3, `expected +3 px rounded grow, got ${JSON.stringify(grow)}`)
+  assert.equal(shrink[1] - shrink[0], -2, `expected -2 px rounded shrink, got ${JSON.stringify(shrink)}`)
+  assert.equal(result.y, 1240)
+  assert.equal(result.lastSentY, 1240)
+})
+test('row 2191: grow and shrink arriving between and after wheel notches at DPR 2 leaves no -1 px drift', async t => {
+  const page = await scrolling(t, { dpr: 2, at: 900, native: true })
+  const applyHeight = value => page.evaluate(async height => {
+    const seq = window.packetSequence
+    window.packetSequence = seq + 1
+    const y = view.frame.contentWindow.scrollY
+    await view.apply({ ...window.packetBase, base_sequence: seq, sequence: seq + 1, reset: false, scroll: [0, y], ops: [{ op: 'attr', id: window.ids.get('ad'), name: 'style', value: `height:${height}` }] })
+    return [y, view.frame.contentWindow.scrollY]
+  }, value)
+  await page.mouse.wheel(0, 120) // 60 CSS px at DPR 2
+  await page.waitForTimeout(220) // glide 1 finished, placeKept still true
+  const grow = await applyHeight('2.25px')
+  await page.mouse.wheel(0, 120) // another 60 CSS px at DPR 2
+  await page.waitForTimeout(220) // glide 2 finished, placeKept still true
+  await applyHeight('0')
+  await page.waitForTimeout(200)
+  const result = await page.evaluate(() => {
+    const scrollTos = window.sentActions.filter(a => a.kind === 'scroll_to' && a.node_id === null)
+    return { y: view.frame.contentWindow.scrollY, lastSentY: scrollTos.at(-1)?.y }
+  })
+  assert.equal(grow[1] - grow[0], 2, `expected +2 px rounded grow, got ${JSON.stringify(grow)}`)
+  assert.equal(result.y, 1020)
+  assert.equal(result.lastSentY, 1020)
 })

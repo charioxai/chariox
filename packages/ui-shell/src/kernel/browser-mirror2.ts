@@ -2149,9 +2149,10 @@ export class BrowserMirror2Renderer {
   // On while the viewer's root scroll leads, off by itself once it has come to rest.
   private keepPlaceWhileScrolling(): void {
     clearTimeout(this.placeTimer); this.placeTimer = undefined
-    const left = SCROLL_ANCHORING && this.doc && !this.disposed ? this.targetScrollRemainingMs(this.doc) : 0
-    this.keepPlace(left > 0)
+    const left = this.doc && !this.disposed ? this.targetScrollRemainingMs(this.doc) : 0
+    this.keepPlace(SCROLL_ANCHORING && left > 0)
     if (left > 0) this.placeTimer = setTimeout(() => this.keepPlaceWhileScrolling(), Math.ceil(left))
+    else if (this.doc) this.wheel.clearAnchorBalance(this.doc)
   }
   // A browser without scroll anchoring (Safari): the anchors Chrome would choose, before DOM/CSS deltas are applied.
   private pickScrollAnchors(doc: Document, packetOps?: readonly Mirror2Op[]): readonly ScrollAnchor[] {
@@ -4177,10 +4178,11 @@ export class BrowserMirror2Renderer {
           if (dy) scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
           const actualDy = held || view.scrollY - beforeY
           if (!actualDy) return false
-          this.wheel.shift(this.doc!, 0, actualDy)
+          const fix = this.wheel.shift(this.doc!, 0, actualDy, syncKernel)
+          if (fix) scrollInstantly(view, view.scrollX, Math.max(0, view.scrollY + fix))
           this.applied.set(this.doc!, [view.scrollX, view.scrollY])
           this.scrollSentByTarget.delete(this.doc!)
-          if (syncKernel && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)) {
+          if (syncKernel && (fix || Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)) {
             anchoredRoot = [view.scrollX, view.scrollY]
           }
           return true

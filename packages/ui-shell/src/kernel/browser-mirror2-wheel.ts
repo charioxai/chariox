@@ -19,7 +19,7 @@ const notch = (delta: number): boolean => delta !== 0 && (delta % 120 === 0 || M
 
 type Axis = 'x' | 'y'
 // `at`: where the scroller stood after the glide's last write, as Chrome rounded it.
-type Glide = { el: Element; at: [number, number]; x: number; y: number; rx: number; ry: number; tau: number; last: number; end?: number; start?: number; grown: number; shrunk: number }
+type Glide = { el: Element; at: [number, number]; x: number; y: number; rx: number; ry: number; tau: number; last: number; end?: number; start?: number }
 
 const root = (el: Element): boolean => el === el.ownerDocument.scrollingElement || el === el.ownerDocument.documentElement || el === el.ownerDocument.body
 const view = (el: Element): Window => el.ownerDocument.defaultView!
@@ -135,6 +135,7 @@ const hiddenOverflow = (overflow: string): boolean => overflow === 'hidden' || o
 
 export class Mirror2Wheel {
   private glides = new Map<Element, Glide>()
+  private anchorShifts = new WeakMap<Element, { grown: number; shrunk: number }>()
   private steps = new WeakMap<Element, number>() // the previous step's time per scroller
   private frame = 0
   private readonly onTick: FrameRequestCallback = () => this.tick()
@@ -155,8 +156,14 @@ export class Mirror2Wheel {
     if (x !== glide.at[0] || y !== glide.at[1]) this.displace(glide, x - glide.at[0], y - glide.at[1])
     return true
   }
+  private recordAnchorShift(el: Element, dy: number): { grown: number; shrunk: number } {
+    let balance = this.anchorShifts.get(el)
+    if (!balance) { balance = { grown: 0, shrunk: 0 }; this.anchorShifts.set(el, balance) }
+    if (dy > 0) balance.grown += dy; else if (dy < 0) balance.shrunk -= dy
+    return balance
+  }
   private displace(glide: Glide, dx: number, dy: number): void {
-    if (dy > 0) glide.grown += dy; else glide.shrunk -= dy
+    if (dy) this.recordAnchorShift(glide.el, dy)
     const [mx, my] = limit(glide.el)
     glide.x = Math.min(mx, Math.max(0, glide.x + dx))
     glide.y = Math.min(my, Math.max(0, glide.y + dy))
@@ -164,10 +171,16 @@ export class Mirror2Wheel {
     glide.ry = Math.min(my, Math.max(0, glide.y + glide.ry)) - glide.y
     glide.at = position(glide.el)
   }
-  // Chrome keeps the place in whole pixels, so something above that grows and shrinks again can leave one over: the glide ends without it.
+  // Chrome keeps the place in whole pixels, so something above that grows and shrinks again (within one
+  // notch or across notches of the same scroll) can leave one pixel over: cancel that remainder.
   private dropRemainder(glide: Glide): void {
-    const over = glide.grown - glide.shrunk
-    if (glide.grown && glide.shrunk && Math.abs(over) <= 1) glide.y = Math.min(limit(glide.el)[1], Math.max(0, glide.y - over))
+    const balance = this.anchorShifts.get(glide.el)
+    if (!balance) return
+    const over = balance.grown - balance.shrunk
+    if (balance.grown && balance.shrunk && Math.abs(over) <= 1) {
+      glide.y = Math.min(limit(glide.el)[1], Math.max(0, glide.y - over))
+      this.anchorShifts.delete(glide.el)
+    }
   }
   // 'scrolled': taken here (the caller prevents its default); 'native': the viewer's own wheel default
   // applies; 'page': nothing scrolls, so only the kernel's page can react (the caller forwards it).
@@ -187,7 +200,7 @@ export class Mirror2Wheel {
     let glide = this.glides.get(el)
     if (glide && !this.follows(glide)) { this.glides.delete(el); glide = undefined }
     const fresh = !glide
-    if (!glide) { const [x, y] = position(el); glide = { el, at: [x, y], x, y, rx: 0, ry: 0, tau: 0, last: now - 16, grown: 0, shrunk: 0 }; this.glides.set(el, glide) }
+    if (!glide) { const [x, y] = position(el); glide = { el, at: [x, y], x, y, rx: 0, ry: 0, tau: 0, last: now - 16 }; this.glides.set(el, glide) }
     // Spacing distinguishes a notch from a large frame-rate trackpad delta (classify raw delta before CSS zoom scaling).
     const interval = now - (this.steps.get(el) ?? -Infinity)
     const isNotch = interval > 32 && (notch(rawDx) || notch(rawDy))
@@ -257,18 +270,38 @@ export class Mirror2Wheel {
     return moved
   }
   // A position the kernel set (or a reset) ends that scroller's glide.
-  cancel(el?: Element): void { if (el) this.glides.delete(el); else this.glides.clear() }
+  cancel(el?: Element): void { if (el) { this.glides.delete(el); this.anchorShifts.delete(el) } else { this.glides.clear(); this.anchorShifts = new WeakMap() } }
+  // End the current scroll-anchoring remainder window once the viewer's scroll has come to rest.
+  clearAnchorBalance(doc?: Document): void {
+    if (!doc) { this.anchorShifts = new WeakMap(); return }
+    const top = doc.scrollingElement
+    if (top) this.anchorShifts.delete(top)
+  }
   // Shift active root glides along with a scroll-anchor adjustment without cancelling or altering remaining travel.
-  shift(doc: Document, dx: number, dy: number): void {
-    if (!dx && !dy) return
+  // While the viewer owns the scroll between glides (`keepBalance`), track adjustments across notches and return
+  // any ±1 px rounding correction once growth and shrinkage cancel out.
+  shift(doc: Document, dx: number, dy: number, keepBalance = false): number {
+    if (!dx && !dy) return 0
+    let shifted = false
     for (const glide of this.glides.values()) {
       if (glide.el.ownerDocument !== doc || !root(glide.el)) continue
       this.displace(glide, dx, dy)
+      shifted = true
     }
+    if (shifted || !keepBalance || !dy) return 0
+    const top = doc.scrollingElement
+    if (!top) return 0
+    const balance = this.recordAnchorShift(top, dy)
+    const over = balance.grown - balance.shrunk
+    if (balance.grown && balance.shrunk && Math.abs(over) <= 1) {
+      this.anchorShifts.delete(top)
+      return -over
+    }
+    return 0
   }
   // Stops active glides in place without jumping to their unelapsed target; returns the stopped scrollers.
   stop(): Element[] { const els = [...this.glides.keys()]; this.glides.clear(); if (this.frame) { this.cancelFrame(this.frame); this.frame = 0 } return els }
-  close(): void { this.glides.clear(); if (this.frame) this.cancelFrame(this.frame); this.frame = 0 }
+  close(): void { this.glides.clear(); this.anchorShifts = new WeakMap(); if (this.frame) this.cancelFrame(this.frame); this.frame = 0 }
   private tick(now = performance.now()): void {
     this.frame = 0
     for (const glide of this.glides.values()) this.step(glide, now)
