@@ -9,6 +9,7 @@ import { DataProvider } from "../data/data-context.js"
 import type { InboxEntry } from "../data/use-person-inbox.js"
 import { NoticeRow } from "./notice-row.js"
 import { NotificationCenterWindow } from "./notification-center-window.js"
+import { terminalOsStyles } from "../styles.js"
 
 test.afterEach(cleanup)
 
@@ -84,4 +85,32 @@ test("row 2069: in Notification Center grouped by machine, an opened notice stil
   assert.match(detailSource, /Watcher/, "the opened notice names the sender")
   assert.match(detailSource, /release/, "the opened notice names the Room")
   assert.match(detailSource, /builder-box/, "the opened notice names the machine even when grouped by machine")
+})
+
+test("row 2893: opened notice constrains popup grid width and spans origin context so a long machine name never clips the timestamp at 390 px", () => {
+  assert.match(
+    terminalOsStyles,
+    /\.terminal-os \[data-notice-detail\] > \.app-popup-body \{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/,
+    "notice detail popup body must constrain its grid track to minmax(0, 1fr) so long hostnames cannot push the timestamp or message box past 390 px",
+  )
+  assert.match(
+    terminalOsStyles,
+    /\.terminal-os \.notice-detail-head \{[^}]*min-width:\s*0;/,
+    "notice detail header must allow shrinking inside its container",
+  )
+  assert.match(
+    terminalOsStyles,
+    /\.terminal-os \.notice-detail-head:has\(\.center-origin-badge\) \{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto;/,
+    "origin-badge notice header must keep sender and timestamp on row 1 with a bounded first column",
+  )
+  assert.match(
+    terminalOsStyles,
+    /\.terminal-os \.notice-detail-head:has\(\.center-origin-badge\) \.center-origin-context \{[^}]*grid-column:\s*1 \/ -1;[^}]*grid-row:\s*2;[^}]*width:\s*100%;/,
+    "room and machine context must span full width on row 2 so long machine names never push the right-edge timestamp off screen",
+  )
+  assert.match(
+    terminalOsStyles,
+    /\.terminal-os \.notice-detail-time \{[^}]*white-space:\s*nowrap;/,
+    "notice detail timestamp must stay on one unbroken line",
+  )
 })
