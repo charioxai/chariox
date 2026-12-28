@@ -292,18 +292,19 @@ test("Row 1717: moving an agent across status groups animates without ever overl
     assert.ok(run.capturedAtFlush.length > 0, `${label}: FLIP layout flush must run so motion is present`)
     assertZeroOverlapEveryFrame(run.capturedAtFlush, label)
 
-    const movingRows = run.capturedAtFlush.filter(item => !item.isHeader && item.moving && !item.entering && Math.abs(item.dy) >= 1)
-    const enteringRows = run.capturedAtFlush.filter(item => !item.isHeader && item.entering && item.opacity === "0")
+    const movingRows = run.capturedAtFlush.filter(item => !item.isHeader && item.moving && item.dx === 0 && Math.abs(item.dy) >= 1)
+    const changedRows = run.capturedAtFlush.filter(item => !item.isHeader && item.moving && item.dx !== 0)
     assert.equal(movingRows.length, 1, `${label}: staying row below vacated slot (Worker2) must slide smoothly`)
-    assert.equal(enteringRows.length, 1, `${label}: changed-group row (Worker1) must fade in at its new group`)
+    assert.equal(changedRows.length, 1, `${label}: changed-group row (Worker1) must settle at its new group`)
+    assert.ok(!changedRows[0]!.entering && changedRows[0]!.opacity === "", `${label}: Worker1 is fully drawn from the first frame (row 2993)`)
     assert.match(movingRows[0]!.element.style.transition, /transform 220ms cubic-bezier\(0\.2, 0, 0, 1\)/)
-    assert.match(enteringRows[0]!.element.style.transition, /opacity 220ms cubic-bezier\(0\.2, 0, 0, 1\)/)
+    assert.match(changedRows[0]!.element.style.transition, /transform 220ms cubic-bezier\(0\.2, 0, 0, 1\)/)
   }
 
   // Same animated agent-row count at desktop 1440 and phone 390.
   assert.equal(
-    desktopDown.capturedAtFlush.filter(i => !i.isHeader && (i.moving || i.entering)).length,
-    phoneDown.capturedAtFlush.filter(i => !i.isHeader && (i.moving || i.entering)).length,
+    desktopDown.capturedAtFlush.filter(i => !i.isHeader && i.moving).length,
+    phoneDown.capturedAtFlush.filter(i => !i.isHeader && i.moving).length,
   )
 
   // Moving UP across groups (Idle -> Working above Idle): headings are never covered and staying rows still slide.
@@ -316,8 +317,8 @@ test("Row 1717: moving an agent across status groups animates without ever overl
   const desktopUp = await runScenario(t, { phone: false, reducedMotion: false, initial: initialDown, next: movedUp })
   assert.ok(desktopUp.capturedAtFlush.length > 0, "desktop-up: FLIP layout flush must run")
   assertZeroOverlapEveryFrame(desktopUp.capturedAtFlush, "desktop-up")
-  const upEntering = desktopUp.capturedAtFlush.find(i => !i.isHeader && i.label.includes("a-w1"))
-  assert.ok(upEntering?.entering && upEntering.opacity === "0" && upEntering.dy === 0, "desktop-up: moved row fades in at its new place without crossing rows")
+  const upChanged = desktopUp.capturedAtFlush.find(i => !i.isHeader && i.label.includes("a-w1"))
+  assert.ok(upChanged?.moving && upChanged.opacity === "" && upChanged.dx !== 0 && upChanged.dy === 0, "desktop-up: moved row is drawn at its new place without crossing rows")
   const upSliding = desktopUp.capturedAtFlush.find(i => !i.isHeader && i.label.includes("a-w2"))
   assert.ok(upSliding?.moving && upSliding.dy > 0, "desktop-up: staying row below vacated slot slides up smoothly")
 })
@@ -375,8 +376,9 @@ test("Row 1717: with conversation search active, each agent moves or fades toget
 
     const w1Row = run.capturedAtFlush.find(i => i.kind === "row" && i.label.includes("a-w1"))!
     const w1Match = run.capturedAtFlush.find(i => i.kind === "match" && i.label.includes("a-w1"))!
-    assert.ok(w1Row.entering && w1Row.opacity === "0", `${label}: moved row Worker1 must fade in`)
-    assert.ok(w1Match.entering && w1Match.opacity === "0", `${label}: Worker1 search-match line must fade in with Worker1`)
+    assert.ok(w1Row.moving && w1Row.opacity === "" && w1Row.dx !== 0, `${label}: moved row Worker1 must be drawn and settle`)
+    assert.ok(w1Match.moving && w1Match.opacity === "", `${label}: Worker1 search-match line must be drawn with Worker1`)
+    assert.equal(w1Match.dx, w1Row.dx, `${label}: Worker1 search-match line must settle with Worker1`)
     assert.equal(w1Match.dy, w1Row.dy, `${label}: Worker1 search-match line must share Worker1's vertical offset`)
   }
 })
