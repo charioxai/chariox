@@ -201,6 +201,50 @@ impl ManagedContextTransferStore {
         Ok(store)
     }
 
+    /// Startup variant: when `allow_isolated_recovery` is true (an ordinary kernel with no
+    /// managed launch recovery binding), keep damaged transfer index files beside and start
+    /// with an empty list without deleting existing staging or archive files.
+    pub fn open_for_startup(
+        root: PathBuf,
+        recovery: Option<&ManagedContextLaunchRecoveryBinding>,
+        allow_isolated_recovery: bool,
+    ) -> Result<Self, DaemonError> {
+        match Self::open_with_launch_recovery(root.clone(), recovery) {
+            Ok(store) => Ok(store),
+            Err(error) if allow_isolated_recovery => {
+                let mut kept_beside = Vec::new();
+                if fs::symlink_metadata(&root).is_ok_and(|meta| !meta.is_dir()) {
+                    if let Some(backup) = keep_damaged_transfer_entry_beside(&root) {
+                        kept_beside.push(backup.display().to_string());
+                    }
+                    let _ = ensure_private_directory(&root);
+                } else {
+                    for file_name in ["state.json", "owner-transfers.json"] {
+                        let candidate = root.join(file_name);
+                        if let Some(backup) = keep_damaged_transfer_entry_beside(&candidate) {
+                            kept_beside.push(backup.display().to_string());
+                        }
+                    }
+                }
+                crate::logging::warn_with_fields(
+                    "daemon.managed_context_transfer",
+                    "The saved list of incoming transfers could not be read; kept the old file beside it and started with an empty incoming-transfer list.",
+                    serde_json::json!({
+                        "root": root.display().to_string(),
+                        "kept_beside": kept_beside,
+                        "error": error.to_string(),
+                    }),
+                );
+                Ok(Self {
+                    root,
+                    state: Arc::new(Mutex::new(PersistedTransferState::default())),
+                    active_imports: Arc::new(Mutex::new(HashSet::new())),
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn arm(
         &self,
         request: ArmManagedContextTransfer,
@@ -1267,4 +1311,27 @@ fn ready_import(
         source_kernel_id: entry.source_kernel_id.clone(),
         source_key_thumbprint: entry.source_key_thumbprint.clone(),
     }
+}
+
+fn keep_damaged_transfer_entry_beside(path: &std::path::Path) -> Option<PathBuf> {
+    if fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    let file_name = path.file_name()?.to_string_lossy();
+    let stamp = current_time_ms();
+    for attempt in 0..1000_u32 {
+        let candidate_name = if attempt == 0 {
+            format!("{file_name}.damaged-{stamp}")
+        } else {
+            format!("{file_name}.damaged-{stamp}-{attempt}")
+        };
+        let candidate = path.with_file_name(candidate_name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            if fs::rename(path, &candidate).is_ok() {
+                return Some(candidate);
+            }
+            return None;
+        }
+    }
+    None
 }

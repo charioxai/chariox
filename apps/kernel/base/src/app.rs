@@ -401,10 +401,14 @@ impl DaemonApp {
                         }
                     })
                 });
+        let allow_isolated_transfer_recovery = config.kernel_runtime_role
+            != crate::config::KernelRuntimeRole::RemoteLeaseWorker
+            && managed_context_launch_recovery.is_none();
         let managed_context_transfers =
-            crate::managed_context::transfer::ManagedContextTransferStore::open_with_launch_recovery(
+            crate::managed_context::transfer::ManagedContextTransferStore::open_for_startup(
                 managed_context_root.join("managed-context-transfers"),
                 managed_context_launch_recovery.as_ref(),
+                allow_isolated_transfer_recovery,
             )?;
         if config.kernel_runtime_role == crate::config::KernelRuntimeRole::RemoteLeaseWorker
             && managed_context_transfers.has_incomplete_import()
