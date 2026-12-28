@@ -608,3 +608,64 @@ fn row780_scoped_timer_candidates_and_late_work_association_ordinals() {
         "count through newer sequence must be 2 after older sequence joined w2"
     );
 }
+
+#[test]
+fn row2841_an_unanswered_commit_stops_admission_without_claiming_success() {
+    use storage_full::DurableWriterCondition;
+
+    for lifecycle in [false, true] {
+        let root = scratch("stuck-writer");
+        let mut store = DurableKernelStateStore::open(root.0.join("kernel.db")).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let (release, stalled) = mpsc::channel::<()>();
+        let health = Arc::new(DurableWriterHealth::default());
+        health
+            .test_reply_limit
+            .set(Duration::from_millis(100))
+            .unwrap();
+        let observed = health.clone();
+        let path = store.path.clone();
+        let worker = std::thread::spawn(move || {
+            // Keep the receiver live. A disconnected channel is a different failure.
+            let _ = stalled.recv_timeout(Duration::from_secs(3));
+            run_durable_writer(Connection::open(path).unwrap(), receiver, observed);
+        });
+        store.writer = Arc::new(DurableStateWriter {
+            sender: Mutex::new(Some(sender)),
+            worker: Mutex::new(Some(worker)),
+            health,
+        });
+        let result = if lifecycle {
+            store
+                .agent_lifecycle(agent_lifecycle::Operation::Outside(
+                    agent_lifecycle::outside::Mutation::RunStates { states: Vec::new() },
+                ))
+                .map(|_| ())
+        } else {
+            store
+                .append_event("unanswered", None, serde_json::json!({}))
+                .map(|_| ())
+        };
+        let condition = store.take_writer_condition_change();
+        let admission = store.require_writer_healthy();
+        let _ = release.send(());
+        assert!(result.is_err(), "a silent writer must not report a commit");
+        assert_eq!(condition, Some(DurableWriterCondition::Stopped));
+        assert_eq!(store.take_writer_condition_change(), None);
+        assert!(admission.is_err());
+        assert!(store
+            .append_event("later", None, serde_json::json!({}))
+            .is_err());
+        let worker = store.writer.worker.lock().unwrap().take().unwrap();
+        worker.join().unwrap();
+        let count: i64 = Connection::open(store.path.clone())
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM durable_state_events WHERE kind IN ('unanswered','later')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "the stopped writer processed a queued request");
+    }
+}

@@ -260,6 +260,8 @@ pub struct DurableStateWriter {
 
 #[derive(Debug, Default)]
 pub struct DurableWriterHealth {
+    #[cfg(test)]
+    test_reply_limit: std::sync::OnceLock<Duration>,
     fatal: AtomicBool,
     /// Set with `fatal` only when a commit's outcome is unknown, not at an
     /// ordinary writer shutdown.
