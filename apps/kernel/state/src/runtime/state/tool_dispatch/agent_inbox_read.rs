@@ -157,6 +157,7 @@ impl KernelRuntimeState {
                 sequences: shown,
                 reader: turn,
             })?;
+            self.publish_messages_read(room, actor);
             if let Some(reader_task) = reader_task.as_deref() {
                 if !payment_approvals.is_empty() {
                     self.owned
@@ -176,6 +177,24 @@ impl KernelRuntimeState {
             "more": more,
             "events": events,
         }))
+    }
+
+    /// A message the agent read or acknowledged leaves the Room's queue, which only a snapshot
+    /// shows: built when the published Room still lists one for this agent.
+    fn publish_messages_read(&self, room: &str, agent: &str) {
+        let listed = self
+            .owned
+            .session_projection
+            .get_shared(room)
+            .is_some_and(|published| {
+                published
+                    .queued_agent_messages()
+                    .iter()
+                    .any(|message| message.agent_id == agent)
+            });
+        if listed {
+            self.publish_task_change(room);
+        }
     }
 
     /// One event read by its sequence, whatever its state: the way to read a payload that did
@@ -528,6 +547,9 @@ impl KernelRuntimeState {
                     return Err(ledger::error("inbox acknowledgement returned no result"));
                 };
                 acknowledged = acked;
+                if !acknowledged.is_empty() {
+                    self.publish_messages_read(room, actor);
+                }
                 skipped.extend(unsettled.into_iter().map(|sequence| {
                     serde_json::json!({"sequence": sequence, "reason": "delivery_unsettled"})
                 }));
@@ -596,6 +618,7 @@ impl KernelRuntimeState {
         else {
             return Err(ledger::error("inbox acknowledgement returned no result"));
         };
+        self.publish_messages_read(room, actor);
         let mut result = serde_json::json!({"acknowledged": seq});
         if !handled && is_timer && acked.state == "acknowledged" {
             result["reason"] = plain_acked_timer_reason(&[seq]).into();

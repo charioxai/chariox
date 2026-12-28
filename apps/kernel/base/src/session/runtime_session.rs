@@ -116,6 +116,25 @@ pub struct AgentSubscriptionError {
     pub health: crate::local::NotificationSubscriptionHealth,
 }
 
+/// Whether a copy of a Room read what its agents wait on. Only a snapshot reads the tasks, wakes
+/// and queued messages: the stored Room keeps none of them, and "read, and there are none" is not
+/// "not read".
+#[derive(Debug, Clone, Copy, Default)]
+enum AgentWork {
+    #[default]
+    NotRead,
+    Read,
+}
+
+/// How a copy was made is not part of the Room's value.
+impl PartialEq for AgentWork {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for AgentWork {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSession {
     id: String,
@@ -193,6 +212,8 @@ pub struct RuntimeSession {
     /// Messages from other agents waiting for their recipients' next turn, projected from the inbox; never stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     queued_agent_messages: Arc<Vec<super::QueuedAgentMessage>>,
+    #[serde(skip)]
+    agent_work_read: AgentWork,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     queued_metaagent_tasks: VecDeque<QueuedMetaagentTask>,
     #[serde(default, skip_serializing_if = "AgentTriggers::is_empty")]
@@ -244,6 +265,7 @@ impl RuntimeSession {
         &mut self,
         tasks: Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
     ) {
+        self.agent_work_read = AgentWork::Read;
         self.agent_work = Arc::new(
             tasks
                 .into_iter()
@@ -270,6 +292,7 @@ impl RuntimeSession {
         &self.queued_agent_messages
     }
     pub fn set_queued_agent_messages(&mut self, messages: Vec<super::QueuedAgentMessage>) {
+        self.agent_work_read = AgentWork::Read;
         self.queued_agent_messages = Arc::new(messages);
     }
     pub fn agent_wakes(&self) -> &[crate::durable_state::agent_lifecycle::AgentWake] {
@@ -279,7 +302,24 @@ impl RuntimeSession {
         &mut self,
         wakes: Vec<crate::durable_state::agent_lifecycle::AgentWake>,
     ) {
+        self.agent_work_read = AgentWork::Read;
         self.agent_wakes = Arc::new(wakes);
+    }
+
+    /// A copy that did not read what its agents wait on takes it from the copy published before
+    /// it: publishing the stored Room must not show a waiting agent as idle or done. Shares the
+    /// rows; reads nothing.
+    pub(crate) fn keep_agent_work_of(&mut self, published: &Self) {
+        if matches!(self.agent_work_read, AgentWork::NotRead)
+            && self.agent_work.is_empty()
+            && self.agent_wakes.is_empty()
+            && self.queued_agent_messages.is_empty()
+        {
+            self.agent_work = Arc::clone(&published.agent_work);
+            self.agent_wakes = Arc::clone(&published.agent_wakes);
+            self.queued_agent_messages = Arc::clone(&published.queued_agent_messages);
+            self.agent_work_read = published.agent_work_read;
+        }
     }
 
     pub fn durable_workflow_hot_state(&self) -> DurableWorkflowHotState {
@@ -387,6 +427,7 @@ impl RuntimeSession {
             sudo_windows: Vec::new(),
             agent_wakes: Arc::default(),
             queued_agent_messages: Arc::default(),
+            agent_work_read: AgentWork::default(),
             queued_metaagent_tasks: VecDeque::new(),
             agent_triggers: AgentTriggers::default(),
             trigger_deliveries: Vec::new(),

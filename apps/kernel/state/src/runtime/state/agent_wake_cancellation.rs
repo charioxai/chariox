@@ -109,6 +109,8 @@ impl KernelRuntimeOwnedState {
                 tracing::warn!(%error, "MP-09 A03: watched processes unavailable during teardown")
             }
         }
+        // The retired waits leave the published Room only with a snapshot.
+        let _ = self.session_snapshot(room);
         retire_error.map_or(Ok(()), Err)
     }
 }

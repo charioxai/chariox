@@ -144,6 +144,7 @@ impl SessionStateProjectionStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(current) = state.session_states.get(&session_id) {
                 session.preserve_newer_attachment_membership(current);
+                session.keep_agent_work_of(current);
             }
             let session = Arc::new(session);
             let external_activity_changed =
@@ -255,6 +256,7 @@ impl SessionStateProjectionStore {
             for session in &mut sessions {
                 if let Some(current) = state.session_states.get(session.id()) {
                     session.preserve_newer_attachment_membership(current);
+                    session.keep_agent_work_of(current);
                 }
             }
             let sessions = sessions.into_iter().map(Arc::new).collect::<Vec<_>>();

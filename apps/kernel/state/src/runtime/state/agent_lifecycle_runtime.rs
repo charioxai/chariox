@@ -2091,8 +2091,11 @@ impl KernelRuntimeState {
         &self,
         tasks: impl IntoIterator<Item = AgentTaskExecution>,
     ) {
+        // A task that changed state may have ended a wait: only a snapshot takes that out of the
+        // published Room.
         let mut refresh_rooms = BTreeSet::new();
         for task in tasks {
+            refresh_rooms.insert(task.room_id.clone());
             let notice = match task.state {
                 ExecutionState::Blocked => self
                     .owned
@@ -2119,15 +2122,9 @@ impl KernelRuntimeState {
                     } else if task.reason == ledger::EXPIRED_WAIT_WATCH_GONE_REASON {
                         self.owned.record_wait_ended(&task, "source_lost");
                     }
-                    refresh_rooms.insert(task.room_id);
                     continue;
                 }
-                _ => {
-                    self.owned
-                        .terminal_stream
-                        .notify_terminal_projection_change(&task.room_id);
-                    continue;
-                }
+                _ => continue,
             };
             self.owned.record_internal_notice_for_agent(
                 &task.room_id,

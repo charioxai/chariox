@@ -29,10 +29,15 @@ impl KernelRuntimeOwnedState {
         cancellation: Operation,
     ) -> Result<Outcome, DaemonError> {
         let session = self.session_store.get_session(room)?;
-        self.prompt_state_owner
+        let outcome = self
+            .prompt_state_owner
             .with_active_prompt(&session, agent, |_| {
                 self.durable_state_store.agent_lifecycle(cancellation)
-            })
+            })?;
+        // The cancelled task's wait is over: only a snapshot takes it out of the published Room.
+        // The cancellation is committed whether or not this can be published.
+        let _ = self.session_snapshot(room);
+        Ok(outcome)
     }
 
     /// A01-S01: removed queued prompts never reached a provider. A wake or
