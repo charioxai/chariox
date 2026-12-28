@@ -20,6 +20,7 @@ export const phoneAssistantStyles = `
   background: var(--panel);
   padding-inline: calc(10 * var(--px)); padding-bottom: var(--density-gap); scroll-padding-bottom: var(--density-gap);
 }
+.terminal-os .phone-assistant .assistant-thread .ap-wait-pinned { padding-inline: calc(10 * var(--px)); }
 .terminal-os .phone-assistant .assistant-thread .agent-head:not(.finding), .terminal-os .phone-assistant .carry-agent-action { display: none; }
 .terminal-os .phone-assistant-menu button {
   transition-property: color, background-color; appearance: none; color: inherit; background: transparent; border: 0; font: inherit;

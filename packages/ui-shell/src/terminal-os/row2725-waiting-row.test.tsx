@@ -5,7 +5,8 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
-import { readLiveness, liveActivityStep, type AgentRef, type KernelId, type Navigator, type RoomLiveness, type RoomSession, type RoomTranscript as Transcript, type RoomWaitEvent } from "@chariox/terminal-domain"
+import { readLiveness, liveActivityStep, type AgentRef, type KernelId, type Navigator, type RoomAgent, type RoomLiveness, type RoomSession, type RoomState, type RoomTranscript as Transcript, type RoomWaitEvent } from "@chariox/terminal-domain"
+import { AgentPane } from "./agent-pane.js"
 import { PinnedWaitRow, PaneWaitContext, WaitLine } from "./pane-activity.js"
 import { paneStyles } from "./pane-styles.js"
 import { phoneAssistantStyles } from "./phone-assistant-styles.js"
@@ -213,8 +214,8 @@ test("row 2725 (Wanted 6): Waiting row uses running tool-call classes, moving sh
   assert.doesNotMatch(paneStyles, /\.ap-wait-pinned\s*\{[^}]*background:\s*var\(--ap-surface\)/, "pinned Waiting row must not double-blend var(--ap-surface) over Opal glass")
   assert.match(paneStyles, /\.ap-wait-pinned\s*\{[^}]*background:\s*transparent/, "pinned Waiting row must use transparent background like a running tool call")
   assert.doesNotMatch(paneStyles, /\.ap-wait-pinned\s*\{[^}]*border-top:\s*var\(--rule\)/, "pinned Waiting row must not draw a stripe border-top line")
-  assert.match(paneStyles, /\.ap-wait-pinned\s*\{[^}]*position:\s*sticky/, "pinned Waiting row must stay sticky at bottom when scrolling history")
-  assert.match(paneStyles, /\.ap-wait-pinned\s*\{[^}]*bottom:\s*0/, "pinned Waiting row must anchor to bottom: 0")
+  assert.doesNotMatch(paneStyles, /\.ap-wait-pinned\s*\{[^}]*position:\s*sticky/, "pinned Waiting row sits below .agent-terminal and must not float with position: sticky")
+  assert.doesNotMatch(paneStyles, /\.ap-wait-pinned\s*\{[^}]*z-index:/, "pinned Waiting row sits below .agent-terminal and needs no z-index")
   assert.match(paneStyles, /\.ap-wait-pinned\s*\{[^}]*margin:\s*0 auto;/, "pinned Waiting row must stack with zero extra top margin below a running tool line")
   assert.match(paneStyles, /\.ap-step\.live\s*>\s*\.ap-step-row\s+\.ap-what\.ap-wait-summary,\s*\.ap-wait-summary\s*\{\s*display:\s*inline-flex;/, "live Waiting summary must keep inline-flex so 'and N more' never clips on narrow phone panes")
   assert.match(paneStyles, /@container\s*\(max-width:\s*440px\)/, "narrow-pane wait container query must use a valid CSS length (no var() inside @container)")
@@ -631,4 +632,100 @@ test("row 2725 video60 P1 (StoppableWait & PaneWaitContext): mixed work_id Remov
   await act(async () => { confirmBtn.click() })
   assert.deepEqual(cancelledWaits, [], "StoppableWait Remove All must NEVER call cancelWait on a work_id shared with a sub_agent")
   assert.deepEqual(cancelledWakes, ["wake-task-1"], "StoppableWait Remove All must cancel only the non-sub-agent task wake")
+})
+
+test("row 2725: AgentPane renders PinnedWaitRow outside scrolling .agent-terminal (sibling directly below it, above .agent-work-stack)", async t => {
+  const { doc, root } = setupDom(t)
+  const { session: baseSession } = makeSession()
+  const agent: RoomAgent = {
+    id: "orch21",
+    name: "orch21",
+    status: "waiting",
+    banners: [],
+    waitEvents: [makeTask(1), makeTask(2)],
+  } as unknown as RoomAgent
+  const roomState: RoomState = {
+    id: "r1",
+    title: "Test Room",
+    phase: "ready",
+    error: null,
+    connectionLost: false,
+    manualRetry: false,
+    agents: [agent],
+    interactions: [],
+    sudoWindows: [],
+    operationStatuses: [],
+    setup: [],
+    roomNotices: [],
+    collaborators: [],
+    plans: {},
+    transcripts: {},
+  } as unknown as RoomState
+  const session = Object.assign(baseSession, {
+    kernelId: "k1" as KernelId,
+    roomId: "r1",
+    state: store(roomState),
+    plans: store({}),
+    retrySetup: async () => {},
+    dismissSetup: async () => {},
+    revokeSudo: async () => {},
+  }) as unknown as RoomSession
+  const paneNavigator = {
+    kernels: store({ byId: {}, order: [] }),
+    launch: store({ byKernel: { k1: { catalog: null, defaults: null, projects: null, target: null, worktrees: null, refreshing: false } } }),
+    stops: {
+      turns: store([]),
+    },
+    prompts: {
+      creationIssues: store({}),
+      pending: store([]),
+      failures: store([]),
+      refusals: store([]),
+      settingRefusals: store([]),
+      queueChanges: store([]),
+      configurationChanges: store(null),
+      pendingSettings: store({}),
+      afterTurn: store({}),
+    },
+    providers: store({}),
+  } as unknown as Navigator
+  const subAgents = {
+    tree: {
+      root: "orch21",
+      totals: { running: 1, waiting: 0, needs_user: 0, idle: 0, done: 0 },
+      nodes: [{ agent_id: "sub-1", alias: "helper-1", state: "running", room_id: "r1", parent_agent_id: "orch21" }],
+      hidden: false,
+    },
+    open: () => {},
+  } as unknown as Parameters<typeof AgentPane>[0]["subAgents"]
+
+  await act(async () => root.render(
+    <AgentPane
+      navigator={paneNavigator}
+      kernelId={"k1" as KernelId}
+      roomId="r1"
+      agent={agent}
+      transcript={undefined}
+      session={session}
+      audit={[]}
+      active
+      focused
+      ready
+      subAgents={subAgents}
+      windowTab={() => ({ id: "tab-1", kind: "room", kernel: "k1" as KernelId, roomId: "r1", title: "Test Room" }) as unknown as ReturnType<Parameters<typeof AgentPane>[0]["windowTab"]>}
+    />,
+  ))
+
+  const pane = doc.querySelector<HTMLElement>(".agent-pane")
+  const terminal = doc.querySelector<HTMLElement>(".agent-terminal")
+  const waitRow = doc.querySelector<HTMLElement>("[data-wait-row]")
+  const workStack = doc.querySelector<HTMLElement>(".agent-work-stack")
+  assert.ok(pane, "AgentPane must render")
+  assert.ok(terminal, ".agent-terminal scrolling container must render")
+  assert.ok(waitRow, "PinnedWaitRow must render for active task waits")
+  assert.ok(workStack, ".agent-work-stack stripes container must render")
+  assert.equal(terminal.contains(waitRow), false, "PinnedWaitRow must NOT sit inside the scrolling .agent-terminal container")
+  assert.equal(waitRow.parentElement, pane, "PinnedWaitRow must be a direct child of .agent-pane")
+  assert.equal(terminal.nextElementSibling, waitRow, "PinnedWaitRow must sit immediately below .agent-terminal")
+  assert.equal(waitRow.nextElementSibling, workStack, "PinnedWaitRow must sit directly above .agent-work-stack stripes")
 })

@@ -42,7 +42,7 @@ export const paneStyles = `
 .terminal-os {
 interpolate-size: allow-keywords;
 }
-.terminal-os .agent-terminal .ap-step-row, .terminal-os .agent-terminal .ap-ask-copy { font-size: var(--ap-small); }
+.terminal-os :is(.agent-terminal, .ap-wait-pinned) .ap-step-row, .terminal-os .agent-terminal .ap-ask-copy { font-size: var(--ap-small); }
 .terminal-os .agent-terminal .ap-btn, .terminal-os .agent-terminal .ap-code-more { font-size: var(--ap-meta); }
 .terminal-os .agent-terminal, .terminal-os .ap-image-preview { --danger: var(--pane-removed); }
 .terminal-os .agent-terminal.ap { font-size: var(--ap-text); line-height: 1.6; }
@@ -143,7 +143,7 @@ button.ap-step-row[aria-expanded="true"] > .icon-chevron { transform: rotate(90d
 .ap-step-row > .ap-wait-stop { flex: 0 0 auto; margin-left: auto; }
 button.ap-wait-what { min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: var(--cursor-pointer); }
 button.ap-wait-what:hover { color: var(--ink); }
-.ap-wait-pinned { position: sticky; bottom: 0; z-index: var(--z-raised); display: flex; flex-direction: column; width: 100%; max-width: calc(var(--px) * 760); max-height: var(--ap-wait-max-height, calc(100% / 3)); box-sizing: border-box; margin: 0 auto; padding: 0; background: transparent; }
+.ap-wait-pinned { flex: 0 0 auto; display: flex; flex-direction: column; width: 100%; max-width: calc(var(--px) * 760 + var(--density-gap) * 4); max-height: var(--ap-wait-max-height, calc(100% / 3)); box-sizing: border-box; margin: 0 auto; padding: var(--density-pad-block) calc(var(--density-gap) * 2); background: transparent; container-type: inline-size; }
 .ap-wait-pinned.ap-wait-stalled .ap-step-row { color: color-mix(in srgb, var(--status-waiting) 48%, var(--ink)); }
 .ap-wait-pinned > .ap-step-row { flex: 0 0 auto; width: 100%; max-width: 100%; box-sizing: border-box; overflow: hidden; }
 .ap-wait-toggle { display: flex; flex: 1 1 0; min-width: 0; align-items: center; gap: var(--size-5); padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: var(--cursor-pointer); }

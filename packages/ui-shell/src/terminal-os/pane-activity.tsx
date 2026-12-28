@@ -281,7 +281,7 @@ export const PinnedWaitRow = memo(function PinnedWaitRow({
     doc.addEventListener("visibilitychange", onVisibility)
     return () => doc.removeEventListener("visibilitychange", onVisibility)
   }, [open])
-  // Cap the expanded list at one third of the enclosing pane height even when a parent lacks a fixed CSS height.
+  // Cap the expanded list at one third of the enclosing pane height without floating over the scrolling transcript.
   useLayoutEffect(() => {
     const section = sectionRef.current
     if (!section) return
@@ -289,13 +289,10 @@ export const PinnedWaitRow = memo(function PinnedWaitRow({
       section.style.removeProperty("--ap-wait-max-height")
       return
     }
-    const terminal = section.closest<HTMLElement>(".agent-terminal")
-    const pane = section.closest<HTMLElement>(".agent-pane, .carry-panel-content") ?? terminal
+    const pane = section.closest<HTMLElement>(".agent-pane, .carry-panel-content") ?? section.closest<HTMLElement>(".agent-terminal")
     if (!pane) return
     const syncCap = () => {
-      const paneH = pane.clientHeight
-      const termH = terminal?.clientHeight ?? 0
-      const base = paneH > 0 && termH > 0 ? Math.min(paneH, termH) : (termH || paneH)
+      const base = pane.clientHeight
       if (base > 0) section.style.setProperty("--ap-wait-max-height", `${Math.floor(base / 3)}px`)
       else section.style.removeProperty("--ap-wait-max-height")
     }
@@ -304,7 +301,6 @@ export const PinnedWaitRow = memo(function PinnedWaitRow({
     if (typeof view?.ResizeObserver !== "function") return () => { section.style.removeProperty("--ap-wait-max-height") }
     const observer = new view.ResizeObserver(syncCap)
     observer.observe(pane)
-    if (terminal && terminal !== pane) observer.observe(terminal)
     return () => {
       observer.disconnect()
       section.style.removeProperty("--ap-wait-max-height")
