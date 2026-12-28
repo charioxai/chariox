@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
+import { takeAddressFocus, type AddressFocus } from "./address-typing.js"
 import { browserCanvasInputState } from "./canvas-text-input.js"
 import { browserKeyInput } from "./input.js"
 
@@ -10,11 +11,18 @@ import { browserKeyInput } from "./input.js"
 export function keepPageKeys(canvas: HTMLCanvasElement, container: HTMLElement, typed: (input: KernelBrowserInput) => boolean) {
   const doc = canvas.ownerDocument as Document | undefined
   let kept = false
+  let copy: { frame: Element; address: AddressFocus; destination?: string } | undefined
+  const cancelCopy = () => { copy = undefined }
   // A click on the video gives the focus to its text input, which stands beside the canvas.
   const inPage = (element: Element | null) => !!element && (element === canvas || container.contains?.(element) === true
     || element === doc?.activeElement && browserCanvasInputState(canvas).focused)
-  const movedOn = (event: Event) => { if (event.target !== doc?.body && !inPage(event.target as Element | null)) kept = false }
+  const movedOn = (event: Event) => {
+    const outside = event.target !== doc?.body && !inPage(event.target as Element | null)
+    if (outside) kept = false
+    if (outside || event.type === "pointerdown") cancelCopy()
+  }
   const onKey = (event: KeyboardEvent) => {
+    cancelCopy()
     if (!kept || event.target !== doc?.body || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return
     const input = browserKeyInput(event.key, event.shiftKey && event.key.length > 1 ? 8 : 0)
     if (input && typed(input)) event.preventDefault()
@@ -25,15 +33,26 @@ export function keepPageKeys(canvas: HTMLCanvasElement, container: HTMLElement, 
   // Before the chat's own listener, which takes every letter typed on nothing.
   doc?.addEventListener?.("keydown", onKey, true)
   return {
-    /** The page on screen is about to go. A touch screen keeps its keyboard closed: there the person taps the field they want. */
-    leaving(): void {
-      const active = doc?.activeElement
-      if (active?.localName === "iframe" && inPage(active) && doc?.defaultView?.matchMedia?.("(pointer: coarse)").matches !== true) kept = true
+    gaveAddressFocus(browser: Element, frame: Element): void {
+      const address = takeAddressFocus(browser)
+      if (address) copy = { frame, address }
     },
+    /** An inert frame drops focus to body. On touch, pass focus only to the next copy, never to the video keyboard. */
+    leaving(destination: string): void {
+      if (copy?.destination && copy.destination !== destination) cancelCopy()
+      const active = doc?.activeElement
+      if (active?.localName === "iframe" && inPage(active)) {
+        const touch = doc?.defaultView?.matchMedia?.("(pointer: coarse)").matches
+        if (!touch) kept = true
+        else if (copy?.frame === active) copy.destination = destination
+      }
+    },
+    holdsAddressFocus: () => Boolean(copy?.destination && doc?.activeElement === doc?.body && copy.address(copy.destination)),
     held,
-    done(): void { kept = false },
+    cancelCopy,
+    done(): void { kept = false; cancelCopy() },
     close(): void {
-      kept = false
+      kept = false; cancelCopy()
       doc?.removeEventListener?.("focusin", movedOn, true)
       doc?.removeEventListener?.("pointerdown", movedOn, true)
       doc?.removeEventListener?.("keydown", onKey, true)
