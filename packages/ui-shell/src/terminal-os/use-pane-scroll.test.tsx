@@ -634,3 +634,60 @@ test("Row 2476: resize() during rapid scroll burst never snaps scrollTop back, s
   })
   assert.equal(latestAwayStart, true, "DOM turn prepend must invalidate firstPromptRef so awayStart reflects the new first prompt")
 })
+
+test("row 2815: the rest of an answer drawn below the reader leaves the page where it is, drawn above them it keeps their line", async t => {
+  const prevHidden = Object.getOwnPropertyDescriptor(document, "hidden")
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => false })
+  t.after(() => {
+    if (prevHidden) Object.defineProperty(document, "hidden", prevHidden)
+    else delete (document as { hidden?: boolean }).hidden
+  })
+  const VIEW = 600, CODE = 3000, REST = 20_000
+  // The answer's beginning is one code block taller than the pane; its rest is still to come at the mark, and the next prompt follows.
+  for (const { name, at, moves } of [
+    { name: "inside a tall code block", at: 1500, moves: 0 },
+    { name: "at the end of the block, with the mark and the next prompt in view", at: CODE - 200, moves: 0 },
+    { name: "below the mark", at: CODE + 60, moves: REST },
+  ]) await t.test(name, async t => {
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    t.after(async () => { await act(async () => root.unmount()); container.remove() })
+    const frames = installFrameStub(t)
+    let scrollTop = at, rest = 0
+    const place = (top: () => number, height: () => number) => (el: HTMLElement | null) => { if (el) el.getBoundingClientRect = () => box(top() - scrollTop, 390, height()) }
+    function Harness({ whole }: { readonly whole: boolean }) {
+      const area = useRef<HTMLDivElement | null>(null)
+      const follow = usePaneScroll(area, whole ? "whole" : "cut", "t-1", false)
+      return <div className="agent-terminal ap" {...follow.events} ref={node => {
+        area.current = node
+        if (!node) return
+        Object.defineProperty(node, "clientWidth", { configurable: true, get: () => 390 })
+        Object.defineProperty(node, "clientHeight", { configurable: true, get: () => VIEW })
+        Object.defineProperty(node, "scrollHeight", { configurable: true, get: () => CODE + 20 + rest + 5000 })
+        Object.defineProperty(node, "scrollTop", { configurable: true, get: () => scrollTop, set: (value: number) => { scrollTop = value } })
+        node.getBoundingClientRect = () => box(0, 390, VIEW)
+      }}>
+        <article className="ap-turn" ref={place(() => 0, () => CODE + 20 + rest)}>
+          <div data-entry-key="answer" ref={place(() => 0, () => CODE + rest)}><div className="ap-md">
+            <pre ref={place(() => 0, () => CODE)}>code</pre>
+            {whole ? <p ref={place(() => CODE, () => REST)}>rest</p> : null}
+          </div></div>
+          {whole ? null : <span data-answer-rest ref={place(() => CODE, () => 20)}>Loading</span>}
+        </article>
+        <article className="ap-turn" ref={place(() => CODE + 20 + rest, () => 5000)}>
+          <div data-turn-prompt="" ref={place(() => CODE + 100 + rest, () => 40)}>Next prompt</div>
+        </article>
+      </div>
+    }
+    await act(async () => { root.render(<Harness whole={false} />); frames.flush() })
+    scrollTop = at
+    const pane = container.querySelector<HTMLDivElement>(".agent-terminal")!
+    const View = pane.ownerDocument.defaultView!
+    await act(async () => { pane.dispatchEvent(new View.WheelEvent("wheel", { bubbles: true, deltaY: -1 })) })
+    assert.equal(scrollTop, at)
+    rest = REST
+    await act(async () => { root.render(<Harness whole />); frames.flush() })
+    assert.equal(scrollTop, at + moves)
+  })
+})
