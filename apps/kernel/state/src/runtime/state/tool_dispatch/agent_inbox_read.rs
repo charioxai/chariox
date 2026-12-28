@@ -162,7 +162,7 @@ impl KernelRuntimeState {
                 room,
                 open.iter()
                     .take(shown_len)
-                    .filter(|event| event.state == "pending"),
+                    .filter(|event| event.state == "pending" || event.state == "accepted"),
             );
             if let Some(reader_task) = reader_task.as_deref() {
                 if !payment_approvals.is_empty() {
@@ -212,7 +212,7 @@ impl KernelRuntimeState {
                 sequences: vec![sequence],
                 reader: turn,
             })?;
-            if event.state == "pending" {
+            if event.state == "pending" || event.state == "accepted" {
                 self.wake_delayed_message_senders(room, std::iter::once(&event));
             }
             if let Some(reader_task) = reader_task.as_deref() {

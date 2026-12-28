@@ -172,6 +172,21 @@ impl KernelRuntimeState {
                 sequences: sequences.to_vec(),
                 reader: None,
             })?;
+        let accepted: Vec<ledger::InboxEvent> = sequences
+            .iter()
+            .filter_map(|sequence| {
+                self.owned
+                    .durable_state_store
+                    .agent_inbox_event(*sequence)
+                    .ok()
+                    .flatten()
+                    .map(|(event, _)| event)
+            })
+            .filter(|event| {
+                event.room_id == room && event.agent_id == agent && event.state == "accepted"
+            })
+            .collect();
+        self.wake_delayed_message_senders(room, accepted.iter());
         Ok(())
     }
 
