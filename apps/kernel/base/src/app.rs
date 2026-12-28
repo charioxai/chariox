@@ -427,9 +427,9 @@ impl DaemonApp {
             });
         }
         let managed_context_outbound =
-            crate::managed_context::outbound_service::ManagedContextOutboundOperationStore::open(
+            crate::managed_context::outbound_service::ManagedContextOutboundOperationStore::open_for_startup(
                 managed_context_root.join("managed-context-outbound"),
-            )?;
+            );
         crate::logging::info_with_fields(
             "daemon.startup",
             "durable state store opened",
