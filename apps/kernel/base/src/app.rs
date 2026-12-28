@@ -383,7 +383,7 @@ impl DaemonApp {
             )?;
         let managed_context_root = config.private_runtime_state_root();
         let agent_moves =
-            crate::agent_move::AgentMoveStore::open(managed_context_root.join("agent-moves"))?;
+            crate::agent_move::AgentMoveStore::open(managed_context_root.join("agent-moves"));
         // The same parent the transfer bridge publishes development copies under.
         if let Some(state_root) = config.durable_state_path().parent() {
             crate::managed_context::development::register_transfer_workspaces_parent(

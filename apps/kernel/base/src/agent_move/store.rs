@@ -19,6 +19,7 @@ pub struct MoveRecords {
 #[derive(Clone)]
 pub struct AgentMoveStore {
     root: PathBuf,
+    journal_unreadable: bool,
     records: Arc<Mutex<MoveRecords>>,
     operations: Arc<Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     status_generations: Arc<Mutex<BTreeMap<String, u64>>>,
@@ -37,13 +38,20 @@ struct ActivationPauseForTest {
 }
 
 impl AgentMoveStore {
-    pub fn open(root: PathBuf) -> Result<Self, DaemonError> {
-        fs::create_dir_all(&root).map_err(|_| {
-            error("Cannot open the move journal; check kernel state permissions and free space")
-        })?;
+    pub fn open(root: PathBuf) -> Self {
+        // Filenames identify operations by hash. A torn record cannot tell us which
+        // agent might already be running elsewhere. Never expose a partial scan.
+        let (records, journal_unreadable) = match Self::read_records(&root) {
+            Ok(records) => (records, false),
+            Err(cause) => {
+                Self::report_startup_problem(Self::REPAIR, &cause);
+                (MoveRecords::default(), true)
+            }
+        };
         let store = Self {
             root,
-            records: Default::default(),
+            journal_unreadable,
+            records: Arc::new(Mutex::new(records)),
             operations: Default::default(),
             status_generations: Default::default(),
             next_status_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -51,8 +59,45 @@ impl AgentMoveStore {
             #[cfg(any(test, feature = "test-support"))]
             activation_pause: Arc::new(ActivationPauseForTest::default()),
         };
-        let mut records = store.lock();
-        for entry in fs::read_dir(&store.root)
+        if let Err(cause) = store.clean_finished_archives() {
+            Self::report_startup_problem(
+                "A finished move archive could not be removed and will be checked again at the next start.",
+                &cause,
+            );
+        }
+        store
+    }
+
+    const REPAIR: &'static str =
+        "Agent work is paused until you restore the unreadable move record and restart the kernel.";
+
+    fn report_startup_problem(message: &str, cause: &DaemonError) {
+        crate::logging::warn_with_fields(
+            "agent_move.open",
+            message,
+            serde_json::json!({"reason": cause.to_string()}),
+        );
+        // A closed diagnostic stream must not turn a warning into a failed start.
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
+
+    pub fn require_move_journal(&self) -> Result<(), DaemonError> {
+        if self.journal_unreadable {
+            return Err(error(Self::REPAIR));
+        }
+        Ok(())
+    }
+
+    fn read_records(root: &Path) -> Result<MoveRecords, DaemonError> {
+        fs::create_dir_all(root).map_err(|_| error("Cannot open the move journal directory"))?;
+        if !root
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return Err(error("The move journal directory is not a local directory"));
+        }
+        let mut records = MoveRecords::default();
+        for entry in fs::read_dir(root)
             .map_err(|_| error("Cannot enumerate the move journal; repair kernel state"))?
         {
             let entry = entry
@@ -79,7 +124,7 @@ impl AgentMoveStore {
             match role {
                 "home" => {
                     let operation: HomeMoveOperation = decode(&bytes)?;
-                    if path != store.record_path(&operation.identity.operation_id, role) {
+                    if path != Self::journal_path(root, &operation.identity.operation_id, role) {
                         return Err(error(
                             "Move journal identity differs from its filename; repair kernel state",
                         ));
@@ -90,7 +135,7 @@ impl AgentMoveStore {
                 }
                 "source" => {
                     let source: MoveSource = decode(&bytes)?;
-                    if path != store.record_path(&source.identity.operation_id, role) {
+                    if path != Self::journal_path(root, &source.identity.operation_id, role) {
                         return Err(error("Move source journal identity differs from its filename; repair kernel state"));
                     }
                     records
@@ -99,7 +144,8 @@ impl AgentMoveStore {
                 }
                 _ => {
                     let target: MoveTarget = decode(&bytes)?;
-                    if path != store.record_path(&target.capture.identity.operation_id, role) {
+                    if path != Self::journal_path(root, &target.capture.identity.operation_id, role)
+                    {
                         return Err(error("Move target journal identity differs from its filename; repair kernel state"));
                     }
                     records
@@ -108,23 +154,27 @@ impl AgentMoveStore {
                 }
             }
         }
+        Ok(records)
+    }
+
+    fn clean_finished_archives(&self) -> Result<(), DaemonError> {
+        let records = self.lock();
         // A crash can leave the archive after its terminal record was synced.
         for source in records
             .sources
             .values()
             .filter(|source| source.retired || source.released)
         {
-            store.remove_workspace_archive(&source.identity.operation_id)?;
+            self.remove_workspace_archive(&source.identity.operation_id)?;
         }
         for target in records
             .targets
             .values()
             .filter(|target| target.active || target.retired)
         {
-            store.remove_workspace_archive(&target.capture.identity.operation_id)?;
+            self.remove_workspace_archive(&target.capture.identity.operation_id)?;
         }
-        drop(records);
-        Ok(store)
+        Ok(())
     }
 
     pub fn lock(&self) -> MutexGuard<'_, MoveRecords> {
@@ -134,7 +184,11 @@ impl AgentMoveStore {
     }
 
     fn record_path(&self, operation: &str, role: &str) -> PathBuf {
-        self.root.join(format!(
+        Self::journal_path(&self.root, operation, role)
+    }
+
+    fn journal_path(root: &Path, operation: &str, role: &str) -> PathBuf {
+        root.join(format!(
             "{:x}.{role}.json",
             Sha256::digest(operation.as_bytes())
         ))
@@ -205,6 +259,7 @@ impl AgentMoveStore {
         &self,
         mut operation: HomeMoveOperation,
     ) -> Result<HomeMoveOperation, DaemonError> {
+        self.require_move_journal()?;
         let mut records = self.lock();
         if let Some(previous) = records.homes.get(&operation.identity.operation_id) {
             if previous.identity != operation.identity || previous.revision != operation.revision {
@@ -239,6 +294,7 @@ impl AgentMoveStore {
     }
 
     pub fn save_source(&self, source: MoveSource) -> Result<(), DaemonError> {
+        self.require_move_journal()?;
         let mut records = self.lock();
         if records
             .sources
@@ -290,6 +346,7 @@ impl AgentMoveStore {
     }
 
     pub fn save_target(&self, target: MoveTarget) -> Result<(), DaemonError> {
+        self.require_move_journal()?;
         let mut records = self.lock();
         if records
             .targets
@@ -340,6 +397,9 @@ impl AgentMoveStore {
 
     /// A Move that waits for the agent's turn already reserves the queue behind that turn.
     pub fn dispatch_fenced(&self, session: &str, agent: &str) -> bool {
+        if self.journal_unreadable {
+            return true;
+        }
         if self
             .waiting
             .contains(&super::waiting::wait_key(session, agent))
@@ -519,6 +579,9 @@ impl AgentMoveStore {
         preparation: Option<&str>,
         action: impl FnOnce() -> Result<T, DaemonError>,
     ) -> Result<T, DaemonError> {
+        if agent.is_some() {
+            self.require_move_journal()?;
+        }
         let records = self.lock();
         if let Some(agent) = agent {
             let preparing_target = preparation.is_some_and(|operation| {
@@ -640,6 +703,7 @@ impl AgentMoveStore {
         readiness: &AgentMoveReadiness,
         committed_at_ms: u64,
     ) -> Result<AgentMoveCommitReceipt, DaemonError> {
+        self.require_move_journal()?;
         let operation_id = identity.operation_id.clone();
         let (commit, newly_activated) = {
             let mut records = self.lock();
@@ -706,6 +770,7 @@ impl AgentMoveStore {
     }
 
     pub fn retire_backing(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
+        self.require_move_journal()?;
         let mut cleanup = Vec::new();
         {
             let mut records = self.lock();
@@ -775,6 +840,7 @@ impl AgentMoveStore {
     }
 
     pub fn expire_backing(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
+        self.require_move_journal()?;
         let mut cleanup = Vec::new();
         {
             let mut records = self.lock();
@@ -820,6 +886,7 @@ impl AgentMoveStore {
         backing_session_id: &str,
         backing_agent_id: &str,
     ) -> Result<(), DaemonError> {
+        self.require_move_journal()?;
         let mut cleanup = Vec::new();
         {
             let mut records = self.lock();

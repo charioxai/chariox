@@ -11,6 +11,7 @@ impl KernelRuntimeState {
         request: Request,
         caller: Option<crate::app::LeaseCallerBinding>,
     ) -> Result<Response, DaemonError> {
+        self.owned.agent_moves.require_move_journal()?;
         let identity = request.identity().clone();
         let _operation = self
             .owned

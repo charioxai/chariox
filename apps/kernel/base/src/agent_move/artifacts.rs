@@ -52,6 +52,7 @@ impl AgentMoveStore {
         checkpoint: Option<&ProviderNativeCheckpoint>,
         config: &crate::config::DaemonConfig,
     ) -> Result<AgentMoveCapture, DaemonError> {
+        self.require_move_journal()?;
         if !source.stopped {
             return Err(error(
                 "Confirm source provider teardown before capturing the Project",
@@ -153,6 +154,7 @@ impl AgentMoveStore {
         capture: AgentMoveCapture,
         workspace_parent: &Path,
     ) -> Result<MoveTarget, DaemonError> {
+        self.require_move_journal()?;
         if let Some(target) = self.target(&capture.identity.operation_id) {
             if target.retired {
                 return Err(error(
@@ -239,6 +241,7 @@ impl AgentMoveStore {
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), DaemonError> {
+        self.require_move_journal()?;
         let target = self
             .target(operation)
             .ok_or_else(|| error("Prepare the move target before uploading artifacts"))?;
@@ -315,6 +318,7 @@ impl AgentMoveStore {
     }
 
     pub fn remove_workspace_archive(&self, operation: &str) -> Result<(), DaemonError> {
+        self.require_move_journal()?;
         // Native bytes remain bound to strict launch and Return after restart.
         match fs::remove_file(self.artifact_path(operation, AgentMoveArtifactKind::Workspace)) {
             Ok(()) => Ok(()),
@@ -359,6 +363,7 @@ impl AgentMoveStore {
         operation: &str,
         config: &crate::config::DaemonConfig,
     ) -> Result<AgentMoveMaterialization, DaemonError> {
+        self.require_move_journal()?;
         let mut target = self
             .target(operation)
             .ok_or_else(|| error("Move target is not prepared"))?;

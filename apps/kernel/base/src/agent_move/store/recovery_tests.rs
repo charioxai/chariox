@@ -31,7 +31,7 @@ fn source(operation: &str, released: bool) -> MoveSource {
 fn row2907_damaged_move_opens_the_kernel_without_releasing_or_overwriting_the_move() {
     let config = DaemonConfig::for_tests();
     let root = config.private_runtime_state_root().join("agent-moves");
-    let store = AgentMoveStore::open(root.clone()).unwrap();
+    let store = AgentMoveStore::open(root.clone());
     let path = store.record_path("move", "source");
     let damaged = b"{private-incomplete-record";
     fs::write(&path, damaged).unwrap();
@@ -63,12 +63,12 @@ fn row2907_all_roles_and_a_misnamed_record_stay_fenced_across_reopening() {
     for role in ["home", "source", "target"] {
         let config = DaemonConfig::for_tests();
         let root = config.private_runtime_state_root().join("agent-moves");
-        let store = AgentMoveStore::open(root.clone()).unwrap();
+        let store = AgentMoveStore::open(root.clone());
         let path = store.record_path("move", role);
         let bytes = serde_json::to_vec(&source("other", false)).unwrap();
         fs::write(&path, &bytes).unwrap();
         for _ in 0..2 {
-            let reopened = AgentMoveStore::open(root.clone()).unwrap();
+            let reopened = AgentMoveStore::open(root.clone());
             assert!(reopened.dispatch_fenced("room", "agent"));
             assert!(reopened.save_source(source("move", false)).is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -80,13 +80,13 @@ fn row2907_all_roles_and_a_misnamed_record_stay_fenced_across_reopening() {
 fn row2907_a_bad_journal_prevents_cleanup_of_a_neighbouring_archive() {
     let config = DaemonConfig::for_tests();
     let root = config.private_runtime_state_root().join("agent-moves");
-    let store = AgentMoveStore::open(root.clone()).unwrap();
+    let store = AgentMoveStore::open(root.clone());
     store.save_source(source("done", true)).unwrap();
     let archive = store.artifact_path("done", AgentMoveArtifactKind::Workspace);
     fs::create_dir_all(archive.parent().unwrap()).unwrap();
     fs::write(&archive, b"still here").unwrap();
     fs::write(store.record_path("move", "source"), b"{").unwrap();
-    let reopened = AgentMoveStore::open(root.clone()).unwrap();
+    let reopened = AgentMoveStore::open(root.clone());
     assert!(reopened.dispatch_fenced("room", "agent"));
     assert_eq!(fs::read(&archive).unwrap(), b"still here");
 
@@ -96,7 +96,7 @@ fn row2907_a_bad_journal_prevents_cleanup_of_a_neighbouring_archive() {
         serde_json::to_vec(&source("move", false)).unwrap(),
     )
     .unwrap();
-    let repaired = AgentMoveStore::open(root).unwrap();
+    let repaired = AgentMoveStore::open(root);
     assert!(repaired.dispatch_fenced("room", "agent"));
     assert!(!repaired.dispatch_fenced("another", "agent"));
     assert!(!archive.exists());
@@ -106,7 +106,7 @@ fn row2907_a_bad_journal_prevents_cleanup_of_a_neighbouring_archive() {
 fn row2907_a_completed_archive_that_cannot_be_removed_does_not_hold_agent_work() {
     let config = DaemonConfig::for_tests();
     let root = config.private_runtime_state_root().join("agent-moves");
-    let store = AgentMoveStore::open(root).unwrap();
+    let store = AgentMoveStore::open(root);
     store.save_source(source("done", true)).unwrap();
     let archive = store.artifact_path("done", AgentMoveArtifactKind::Workspace);
     // A nonempty directory makes remove_file fail even as root.
