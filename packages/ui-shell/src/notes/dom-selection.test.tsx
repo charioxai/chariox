@@ -3,8 +3,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { JSDOM } from "jsdom"
+import { NotesController } from "./controller.js"
 import { readDomNoteTarget } from "./dom-selection.js"
-import { isSelectionGesture } from "./selection-gesture.js"
+import { isNoteBlockedGesture, isSelectionGesture } from "./selection-gesture.js"
 import { NoteSelectionLayer } from "./selection-layer.js"
 
 function withDom(html: string, run: (doc: Document) => void | Promise<void>) {
@@ -336,5 +337,75 @@ test("row 2925: selection gestures in prompt area or outside windows are ignored
       }
       assert.equal(isSelectionGesture({ type: "pointerup", button: 0, clientX: 60, clientY: 10, target: winText }, { x: 10, y: 10, target: winText }), true)
       assert.equal(isSelectionGesture({ type: "keyup", shiftKey: true, key: "ArrowRight", target: winText }, null), true)
+
+      // Dragging text inside a window and releasing just past the window border must remain a valid selection gesture.
+      for (const outside of [sysText, panelText, promptTa]) {
+        assert.equal(isNoteBlockedGesture({ type: "pointerup", button: 0, clientX: 200, clientY: 10, target: outside }, { x: 10, y: 10, target: winText }), false)
+        assert.equal(isSelectionGesture({ type: "pointerup", button: 0, clientX: 200, clientY: 10, target: outside }, { x: 10, y: 10, target: winText }), true)
+      }
+      // Keyboard selection when focus sits on the window frame (tabIndex=-1) must remain active.
+      const frame = doc.querySelector(".window-frame")!
+      assert.equal(isSelectionGesture({ type: "keyup", shiftKey: true, key: "ArrowRight", target: frame }, null), true)
+      assert.equal(isSelectionGesture({ type: "keyup", ctrlKey: true, key: "a", target: frame }, null), true)
+    },
+  ))
+
+test("row 2925: clearing a window selection does not dismiss that anchor when the same text is marked again with the keyboard", () =>
+  withDom(
+    `<section class="window-frame" tabindex="-1"><div class="window-body"><p id="note-line">Repeatable line</p></div></section>`,
+    async doc => {
+      const client = {
+        localDaemonProtocolVersion: 1041,
+        send: async (request: { Notes?: { command?: { anchor?: unknown; box_css?: unknown } } }) => ({
+          Notes: {
+            result: {
+              event: "selection_changed",
+              selection: {
+                anchor: request.Notes?.command?.anchor,
+                box_css: request.Notes?.command?.box_css ?? null,
+              },
+            },
+          },
+        }),
+      }
+      let controller!: NotesController
+      const layer = new NoteSelectionLayer({
+        binding: () => "owner",
+        scope: () => "owner",
+        client: () => client,
+        sessionId: () => "room-1",
+        changed: invalidate => {
+          if (invalidate) controller.clearSelection()
+          else void controller.refresh()
+        },
+      })
+      controller = new NotesController({
+        client: () => client as never,
+        binding: () => "owner",
+        surface: () => layer.surface(),
+      })
+      const unmount = layer.mount(() => controller.composing)
+      try {
+        // 1) Mark text and open the bubble.
+        selectNode(doc, "#note-line")
+        doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
+        await new Promise(resolve => setTimeout(resolve, 10))
+        assert.equal(controller.selection?.anchor.quote.exact, "Repeatable line")
+
+        // 2) Clear the selection with the keyboard (no pointerdown) so selectionLayer invalidates.
+        doc.defaultView!.getSelection()!.removeAllRanges()
+        doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
+        await new Promise(resolve => setTimeout(resolve, 10))
+        assert.equal(controller.selection, null)
+
+        // 3) Mark the exact same text again with the keyboard: the bubble must return.
+        selectNode(doc, "#note-line")
+        doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
+        await new Promise(resolve => setTimeout(resolve, 10))
+        assert.equal(controller.selection?.anchor.quote.exact, "Repeatable line", "re-marking the same text with the keyboard must show Leave a note again")
+      } finally {
+        unmount()
+        controller.dispose()
+      }
     },
   ))

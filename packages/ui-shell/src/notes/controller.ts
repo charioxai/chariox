@@ -250,6 +250,12 @@ export class NotesController {
     } finally { if (id === this.refreshId) this.composePending = false }
   }
   forgetDismissal() { this.dismissed = null }
+  /** Retires an active selection when the DOM range clears or moves outside windows, without dismissing that anchor for future re-selection (row 2925). */
+  clearSelection() {
+    this.composePending = false; ++this.refreshId; this.composing = false
+    this.dismissed = null
+    if (this.selection) { this.selection = null; this.changed() }
+  }
   cancel() {
     this.composePending = false; ++this.refreshId; this.composing = false
     // A send closes the composer, which cancels once more with the selection already gone: keep the dismissal.

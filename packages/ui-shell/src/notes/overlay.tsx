@@ -3,7 +3,7 @@
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { overlayParent } from "./overlay-parent.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
-import { isNoteBlockedTarget, isNoteResizeGesture, isSelectionGesture, type GestureEvent } from "./selection-gesture.js"
+import { isNoteBlockedGesture, isNoteBlockedTarget, isNoteResizeGesture, isSelectionGesture, type GestureEvent } from "./selection-gesture.js"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
 import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
@@ -126,7 +126,7 @@ export function mountNotesOverlay(deps: {
   const element = document.createElement("div"); element.dataset.notesOverlay = "true"; element.className = "notes-overlay"; element.popover = "manual"
   excludeCaptureNode(element)
   let active = true, timer: ReturnType<typeof setTimeout> | undefined
-  const selectionLayer = new NoteSelectionLayer({ ...deps, changed: invalidate => { if (!active) return; if (invalidate) controller.cancel(); else void controller.refresh() } })
+  const selectionLayer = new NoteSelectionLayer({ ...deps, changed: invalidate => { if (!active) return; if (invalidate) controller.clearSelection(); else void controller.refresh() } })
   const surface = () => selectionLayer.surface()
   const controller = new NotesController({ ...deps, surface }), root = createRoot(element)
   const stopSelectionUpdates = subscribeNoteSelection(hasSelection => {
@@ -255,7 +255,7 @@ export function mountNotesOverlay(deps: {
     if (!event.isTrusted) return
     const press = pressedAt
     if (event.type === "pointerup" || event.type === "pointercancel") pressedAt = null
-    if (isNoteBlockedTarget(event.target) || (event.type === "pointerup" && isNoteBlockedTarget(press?.target))) {
+    if (isNoteBlockedGesture(event as unknown as GestureEvent, press)) {
       controller.setSelecting(false, false)
       return
     }
@@ -283,9 +283,11 @@ export function mountNotesOverlay(deps: {
     if (needsTracking() && !isNoteBlockedTarget(event.target)) controller.setSelecting(true)
   }
   const selectionKeyDown = (event: KeyboardEvent) => {
-    if (event.isTrusted && event.shiftKey && /^(?:Arrow|Home$|End$|Page)/.test(event.key)
-      && !(event.target as Element | null)?.closest?.(privateOverlaySelector)
-      && !isNoteBlockedTarget(event.target)) controller.setSelecting(true)
+    if (!event.isTrusted || (event.target as Element | null)?.closest?.(privateOverlaySelector) || isNoteBlockedTarget(event.target, true)) return
+    const extendsSelection = event.shiftKey && /^(?:Arrow|Home$|End$|Page)/.test(event.key)
+    const selectsAll = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && /^a$/i.test(event.key)
+    if (extendsSelection || selectsAll) controller.forgetDismissal()
+    if (extendsSelection) controller.setSelecting(true)
   }
   window.addEventListener("pointerdown", pressStart, { capture: true, passive: true })
   window.addEventListener("pointerup", settled, { capture: true, passive: true })

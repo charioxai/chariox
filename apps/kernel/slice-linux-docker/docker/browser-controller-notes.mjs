@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { withBrowserFrames } from "./browser-controller-frames.mjs";
 import { observationProtectedVariants } from "./browser-controller-snapshot.mjs";
 // MD-N2 / MP-08 / MP-11: runs ONLY in the #607 controller isolated world.

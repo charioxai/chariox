@@ -26,23 +26,33 @@ function hostElement(target: unknown): Element | null {
 }
 
 /** True when a host-document event targets an editable field, prompt bar, window chrome, or region outside window content (row 2925). */
-export function isNoteBlockedTarget(target: unknown): boolean {
+export function isNoteBlockedTarget(target: unknown, allowWindowFrame = false): boolean {
   const el = hostElement(target)
   if (!el) return false
   if (el.closest(blockedHostTargetSelector)) return true
   const frame = el.closest('.window-frame:not([hidden]):not([inert])')
   if (frame) {
+    if (allowWindowFrame && el === frame) return false
     if (frame.querySelector('.window-body') && !el.closest('.window-body:not([hidden]):not([inert])')) return true
     return false
   }
   return !el.closest(allowedHostContainerSelector)
 }
 
+/** True when a gesture originated in blocked chrome or outside window content.
+ * For pointer release, judges by where the press began so dragging text inside a window and releasing just past its border still succeeds (row 2925). */
+export function isNoteBlockedGesture(event: GestureEvent, pressedAt: { x: number; y: number; target?: unknown } | null): boolean {
+  if ((event.type === "pointerup" || event.type === "pointercancel") && pressedAt?.target !== undefined && pressedAt?.target !== null) {
+    return isNoteBlockedTarget(pressedAt.target)
+  }
+  return isNoteBlockedTarget(event.target, event.type === "keydown" || event.type === "keyup")
+}
+
 /** Whether an input event is a person selecting text, so a note that cannot open for it deserves a visible reason.
  * A screenshot click (on the capture overlay), non-primary clicks, and Shift+letter shortcuts such as Ctrl+Shift+S are not selections. */
 export function isSelectionGesture(event: GestureEvent, pressedAt: { x: number; y: number; target?: unknown } | null): boolean {
   if (isNoteResizeGesture(event, pressedAt)) return false
-  if (isNoteBlockedTarget(event.target) || (event.type === "pointerup" && isNoteBlockedTarget(pressedAt?.target))) return false
+  if (isNoteBlockedGesture(event, pressedAt)) return false
   if (matchesSelector(event.target, "[data-screenshot-overlay]")
     || (event.type === "pointerup" && matchesSelector(pressedAt?.target, "[data-screenshot-overlay]"))) return false
   if (event.type === "pointerup") {
