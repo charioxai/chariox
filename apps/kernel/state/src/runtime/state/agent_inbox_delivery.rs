@@ -574,6 +574,7 @@ impl KernelRuntimeState {
                     &shown,
                 )
                 .await?;
+                self.publish_messages_read(room, agent);
                 return Ok(InboxDeliveryOutcome::Settled);
             }
             let steer = if let Some((run, _lane)) = &steer_lane {
@@ -741,6 +742,8 @@ impl KernelRuntimeState {
                 }
                 result?;
                 payment_binding.commit();
+                // A turn that was started publishes its snapshot; a steered one does not.
+                self.publish_messages_read(room, agent);
             } else {
                 let result = Box::pin(self.submit_prepared_prompt_with_queue_policy(
                     crate::app::KernelPreparedPromptSubmission {
