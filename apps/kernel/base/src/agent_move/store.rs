@@ -934,3 +934,6 @@ impl AgentMoveStore {
         }
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

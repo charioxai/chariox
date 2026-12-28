@@ -1,0 +1,130 @@
+use super::*;
+use crate::{app::DaemonApp, config::DaemonConfig};
+
+fn source(operation: &str, released: bool) -> MoveSource {
+    MoveSource {
+        identity: AgentMoveIdentity {
+            operation_id: operation.into(),
+            generation: 1,
+            home_kernel_id: "home".into(),
+            home_session_id: "room".into(),
+            home_agent_id: "agent".into(),
+            owner_user_id: "owner".into(),
+            source_kernel_id: "source".into(),
+            target_kernel_id: "target".into(),
+            home_key_thumbprint: String::new(),
+            source_key_thumbprint: String::new(),
+            target_key_thumbprint: String::new(),
+            target_public_key: String::new(),
+        },
+        session_id: "room".into(),
+        agent_id: "agent".into(),
+        provider_run_id: None,
+        stopped: true,
+        released,
+        capture: None,
+        retired: false,
+    }
+}
+
+#[test]
+fn row2907_damaged_move_opens_the_kernel_without_releasing_or_overwriting_the_move() {
+    let config = DaemonConfig::for_tests();
+    let root = config.private_runtime_state_root().join("agent-moves");
+    let store = AgentMoveStore::open(root.clone()).unwrap();
+    let path = store.record_path("move", "source");
+    let damaged = b"{private-incomplete-record";
+    fs::write(&path, damaged).unwrap();
+    drop(store);
+
+    let logs = crate::logging::capture::start();
+    let app = DaemonApp::bootstrap(config.clone()).expect("a damaged move must not stop startup");
+    let moves = &app.agent_moves;
+    assert!(moves.dispatch_fenced("room", "agent"));
+    let refusal = moves
+        .with_admission("room", Some("agent"), None, || Ok(()))
+        .unwrap_err();
+    assert!(refusal.to_string().contains("move record"));
+    assert!(moves.save_source(source("move", true)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+    assert!(logs
+        .records()
+        .iter()
+        .any(|line| line.contains("move record") && line.contains("restart")));
+    assert!(!logs
+        .records()
+        .iter()
+        .any(|line| line.contains("private-incomplete-record")));
+    drop(app);
+}
+
+#[test]
+fn row2907_all_roles_and_a_misnamed_record_stay_fenced_across_reopening() {
+    for role in ["home", "source", "target"] {
+        let config = DaemonConfig::for_tests();
+        let root = config.private_runtime_state_root().join("agent-moves");
+        let store = AgentMoveStore::open(root.clone()).unwrap();
+        let path = store.record_path("move", role);
+        let bytes = serde_json::to_vec(&source("other", false)).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        for _ in 0..2 {
+            let reopened = AgentMoveStore::open(root.clone()).unwrap();
+            assert!(reopened.dispatch_fenced("room", "agent"));
+            assert!(reopened.save_source(source("move", false)).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn row2907_a_bad_journal_prevents_cleanup_of_a_neighbouring_archive() {
+    let config = DaemonConfig::for_tests();
+    let root = config.private_runtime_state_root().join("agent-moves");
+    let store = AgentMoveStore::open(root.clone()).unwrap();
+    store.save_source(source("done", true)).unwrap();
+    let archive = store.artifact_path("done", AgentMoveArtifactKind::Workspace);
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::write(&archive, b"still here").unwrap();
+    fs::write(store.record_path("move", "source"), b"{").unwrap();
+    let reopened = AgentMoveStore::open(root.clone()).unwrap();
+    assert!(reopened.dispatch_fenced("room", "agent"));
+    assert_eq!(fs::read(&archive).unwrap(), b"still here");
+
+    // Repair the fixture as the owner, then restart. No stale failure latch remains.
+    fs::write(
+        store.record_path("move", "source"),
+        serde_json::to_vec(&source("move", false)).unwrap(),
+    )
+    .unwrap();
+    let repaired = AgentMoveStore::open(root).unwrap();
+    assert!(repaired.dispatch_fenced("room", "agent"));
+    assert!(!repaired.dispatch_fenced("another", "agent"));
+    assert!(!archive.exists());
+}
+
+#[test]
+fn row2907_a_completed_archive_that_cannot_be_removed_does_not_hold_agent_work() {
+    let config = DaemonConfig::for_tests();
+    let root = config.private_runtime_state_root().join("agent-moves");
+    let store = AgentMoveStore::open(root).unwrap();
+    store.save_source(source("done", true)).unwrap();
+    let archive = store.artifact_path("done", AgentMoveArtifactKind::Workspace);
+    // A nonempty directory makes remove_file fail even as root.
+    fs::create_dir_all(&archive).unwrap();
+    fs::write(archive.join("keep"), b"keep").unwrap();
+    let native = store.artifact_path("done", AgentMoveArtifactKind::Native);
+    fs::write(&native, b"native").unwrap();
+    let logs = crate::logging::capture::start();
+    let app = DaemonApp::bootstrap(config.clone()).unwrap();
+    assert!(app.agent_moves.source("done").unwrap().released);
+    assert!(!app.agent_moves.dispatch_fenced("room", "agent"));
+    app.agent_moves
+        .with_admission("room", Some("agent"), None, || Ok(()))
+        .unwrap();
+    assert_eq!(fs::read(archive.join("keep")).unwrap(), b"keep");
+    assert_eq!(fs::read(native).unwrap(), b"native");
+    assert!(logs
+        .records()
+        .iter()
+        .any(|line| line.contains("move archive")));
+}
