@@ -104,3 +104,30 @@ async fn only_the_first_bound_reply_satisfies_a_waiter_and_disconnect_revokes_it
     drop(connection);
     assert!(next.await.is_none());
 }
+
+#[test]
+fn incompatible_phone_steer_preserves_the_new_prompt_without_rebinding_the_active_one() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    let who = Binding::new("person", "phone", "desk");
+    for id in ["sender", "active"] {
+        let start = Start {
+            request_id: id.into(),
+            room: "room".into(),
+            agent: "agent".into(),
+            words: "Read this aloud".into(),
+            locked: true,
+            requires_phone_pin: true,
+        };
+        store::reserve(&mut db, &who, &start, id).unwrap();
+    }
+    assert!(!store::bind_message(&mut db, "sender", "queued", Some("active")).unwrap());
+    assert_eq!(
+        store::guard(&db, "queued").unwrap().as_deref(),
+        Some("sender")
+    );
+    assert_eq!(
+        store::guard(&db, "active").unwrap().as_deref(),
+        Some("active")
+    );
+    assert!(store::bind_message(&mut db, "sender", "next", Some("queued")).unwrap());
+}

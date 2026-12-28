@@ -1178,3 +1178,47 @@ test("row 2942: a remote default follows a new mark after reload without becomin
     await shell.dispose()
   }
 })
+
+test("row 2942: an offline default yields to a newly marked local assistant", async t => {
+  const { first, second, url } = phoneAssistants()
+  const phone = new FakeKernel(id("phone")), desk = new FakeKernel(id("desk"))
+  phone.assistants = [second]
+  desk.assistants = [first]
+  const saved = { ...first.thread, kernel_id: "desk", name: "Assistant", follows_default: true }
+  let target: unknown = saved
+  const send = phone.send.bind(phone)
+  const snapshot = () => ({ ...locked, locked: false, chariox_locked: false, talk_while_locked: true, talk_to: target })
+  phone.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const cmd = (request as { Device?: { command?: { op: string; action: string; agent?: unknown } } }).Device?.command
+    if (cmd?.op !== "lock") return send<T>(request)
+    if (cmd.action === "talk_to") target = cmd.agent
+    return { Device: { result: { op: "lock", lock: snapshot() } } } as T
+  }
+  const shell = await mount(t, {
+    compact: true, url, localKernelId: id("phone"), kernels: [phone, desk],
+    entries: [
+      { kernelId: id("phone"), displayName: "phone", issuer: "cloud", presence: "online" },
+      { kernelId: id("desk"), displayName: "desk", issuer: "cloud", presence: "offline" },
+    ],
+  })
+  await act(async () => desk.setStatus({ state: "connecting" }))
+  await act(async () => phone.setStatus({ state: "ready", protocol: 1124 }))
+  await act(async () => phone.emit({
+    event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: "offline-default",
+    body: { snapshot: { data: { result: { op: "lock", lock: snapshot() } } } },
+  } as never))
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 90)) })
+  await settle()
+  const bar = () => shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder
+  assert.deepEqual(target, saved)
+  phone.assistants = [{ ...second, is_default: true, default_since_ms: 0 }]
+  await act(async () => { phone.emit({ event: "room_list_rows_changed" }) })
+  await settle()
+  assert.deepEqual(target, saved)
+  phone.assistants = [{ ...second, is_default: true, default_since_ms: 5000 }]
+  await act(async () => { phone.emit({ event: "room_list_rows_changed" }) })
+  await settle()
+  assert.equal(bar(), "Ask Work…")
+  assert.equal(target, undefined)
+  await shell.dispose()
+})

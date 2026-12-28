@@ -1307,3 +1307,52 @@ async fn phone_origins_follow_inbox_delivery_without_combining_distinct_turns() 
     assert!(r.phone_finish_for_test("parent-turn", &question, true));
     held.await.unwrap();
 }
+
+#[tokio::test]
+async fn a_remote_start_queued_on_a_locked_machine_keeps_its_id_and_uses_only_the_phones_pin() {
+    for pin in [false, true] {
+        let f = Fixture::with_child_provider("dev-stub");
+        let r = &f.runtime;
+        let device = r.device_services();
+        device
+            .handle(crate::local::DeviceCommand::Lock(
+                crate::local::LockCommand::SetPin {
+                    current_pin: None,
+                    new_pin: crate::local::DevicePin::new("1234"),
+                },
+            ))
+            .await
+            .unwrap();
+        device.set_shell_lock_for_test(true);
+        assert!(device.is_pin_configured() && device.is_locked());
+        let mut config = r.owned.config_projection.snapshot();
+        config.room_agent_tools = false;
+        r.owned.config_projection.update(config);
+        let root = r.remote_start_for_test(&f.room, &f.parent, pin).await;
+        let session = r.owned.session_store.get_session(&f.room).unwrap();
+        assert_eq!(
+            r.owned
+                .prompt_state_owner
+                .with_queued_prompt(&session, &f.parent, &root, || Ok(()))
+                .unwrap(),
+            Some(())
+        );
+        assert!(!device.spoken_turns().has(&root));
+        assert!(device.is_locked());
+    }
+}
+
+#[tokio::test]
+async fn a_conflicting_tail_does_not_prevent_admission_of_the_leading_phone_message() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let r = &f.runtime;
+    r.remote_turn_for_test("parent-turn", true);
+    r.remote_turn_for_test("other", true);
+    let mut lead = f.message("lead", false, false);
+    lead.payload = serde_json::json!({"sender_prompt_id": "parent-turn"});
+    let mut tail = f.message("tail", false, false);
+    tail.payload = serde_json::json!({"task_ids": ["parent-turn", "other"]});
+    let mut batch = vec![tail];
+    r.remote_batch_for_test(&lead, &mut batch);
+    assert!(batch.is_empty());
+}

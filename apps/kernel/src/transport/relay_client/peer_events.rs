@@ -307,3 +307,20 @@ pub(super) fn speech_link(
         writer,
     }
 }
+
+#[cfg(test)]
+mod spoken_key_tests {
+    use super::*;
+
+    #[test]
+    fn spoken_refresh_forgets_only_unpinned_discovery_keys() {
+        let mut state = RelayClientState::default();
+        state.remember_peer_public_key("desk".into(), "old".into());
+        assert!(refresh_spoken_key(&mut state, "desk", Some("new")).is_ok());
+        assert!(state.peer_public_key("desk").is_none());
+        state.pin_peer_public_key("desk", "fixed");
+        assert!(refresh_spoken_key(&mut state, "desk", Some("new")).is_err());
+        assert!(refresh_spoken_key(&mut state, "desk", None).is_ok());
+        assert_eq!(state.peer_public_key("desk").as_deref(), Some("fixed"));
+    }
+}

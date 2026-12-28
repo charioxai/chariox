@@ -149,6 +149,43 @@ impl KernelRuntimeState {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub async fn remote_start_for_test(&self, room: &str, agent: &str, pin: bool) -> String {
+        let who = Binding::new(&self.kernel_owner_user_id(), "phone", "desk");
+        let start = Start {
+            request_id: "queued-speech".into(),
+            room: room.into(),
+            agent: agent.into(),
+            words: "Read this aloud".into(),
+            locked: true,
+            requires_phone_pin: pin,
+        };
+        let (_connection, _rx) = self.remote_spoken.connect();
+        let link = self.remote_spoken.channel().unwrap();
+        let Outcome::Started { root } = self
+            .spoken_operation(&link, who, Operation::Start(start))
+            .await
+        else {
+            panic!("the busy agent did not accept the spoken prompt");
+        };
+        assert_eq!(
+            self.phone_guard(&root).unwrap().as_deref(),
+            pin.then_some(root.as_str())
+        );
+        root
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn remote_batch_for_test(&self, lead: &InboxEvent, batch: &mut Vec<InboxEvent>) {
+        assert!(self
+            .bind_phone_inbox(lead, batch, None, None, "batched")
+            .unwrap());
+        assert_eq!(
+            self.phone_guard("batched").unwrap().as_deref(),
+            Some("parent-turn")
+        );
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn remote_turn_for_test(&self, root: &str, pin: bool) {
         let who = Binding::new(&self.kernel_owner_user_id(), "phone", "desk");
         let start = Start {

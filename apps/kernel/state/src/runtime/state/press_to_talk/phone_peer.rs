@@ -252,3 +252,27 @@ impl Session<'_> {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancellation_belongs_only_to_the_displayed_question() {
+        let (tx, mut cancel) = tokio::sync::watch::channel(0_u64);
+        let q = Question {
+            id: "one".into(),
+            prompt: "turn".into(),
+        };
+        let next = Question {
+            id: "two".into(),
+            prompt: "turn".into(),
+        };
+        tx.send_replace(1);
+        assert!(pin_cancelled(&mut cancel, Some(&q), &q));
+        assert!(!pin_cancelled(&mut cancel, Some(&q), &next));
+        tx.send_replace(2);
+        assert!(!pin_cancelled(&mut cancel, None, &next));
+        drop(tx);
+        assert!(pin_cancelled(&mut cancel, Some(&next), &next));
+    }
+}
