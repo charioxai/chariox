@@ -199,7 +199,7 @@ impl DurableKernelStateStore {
             .enqueue(DurableWriterRequest::OwnerEnrollment(Box::new(request(
                 response,
             ))))?;
-        crate::durable_state::await_writer_response(receiver).map_err(failed)?
+        self.writer.await_response(receiver).map_err(failed)?
     }
 }
 

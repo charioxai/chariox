@@ -165,7 +165,7 @@ impl DurableKernelStateStore {
                 },
             )))
             .map_err(|_| STORAGE)?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| STORAGE)?
+        self.writer.await_response(receiver).map_err(|_| STORAGE)?
     }
 
     /// The person's rules for the active release, whose groups are `groups`. The first read

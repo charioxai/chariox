@@ -26,6 +26,13 @@ impl DurableKernelStateStore {
             .worker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An unknown commit can lead the caller here immediately. Do not join the
+        // very thread that failed to answer or claim the physical fence succeeded.
+        if self.writer.health.reply_timed_out.load(Ordering::Acquire)
+            && worker.as_ref().is_some_and(|thread| !thread.is_finished())
+        {
+            return Err(fenced_writer_error());
+        }
         if let Some(worker) = worker.take() {
             worker.join().map_err(|_| fenced_writer_error())?;
         }
@@ -33,7 +40,36 @@ impl DurableKernelStateStore {
     }
 }
 
+/// Allow the same two minutes as a prompt history write. This is the outer
+/// bound for shared state, independent of shorter cancellable inbox requests.
+const STATE_REPLY_LIMIT: Duration = Duration::from_secs(120);
+
+impl DurableStateWriter {
+    pub fn await_response<T>(&self, receiver: Receiver<T>) -> Result<T, &'static str> {
+        self.health.await_response(receiver)
+    }
+}
+
 impl DurableWriterHealth {
+    pub(super) fn await_response<T>(&self, receiver: Receiver<T>) -> Result<T, &'static str> {
+        let limit = STATE_REPLY_LIMIT;
+        #[cfg(test)]
+        let limit = self.test_reply_limit.get().copied().unwrap_or(limit);
+        match await_writer_response_timeout(receiver, limit) {
+            Ok(reply) => Ok(reply),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(
+                "The state writer stopped before replying. Check the saved state before retrying.",
+            ),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A late fsync may still commit. Reject new work and let the existing
+                // owner notice and restart recovery reconcile that one outcome.
+                self.reply_timed_out.store(true, Ordering::Release);
+                self.stop_uncertain("durable_state.reply_timeout");
+                Err("The disk did not answer in time. The write may have committed. Check the disk, restart the kernel and check the saved state before retrying.")
+            }
+        }
+    }
+
     /// A commit's outcome is unknown: take no more writes until a restart
     /// reloads authoritative state, and say so once, with where it happened.
     pub fn stop_uncertain(&self, source: &str) {

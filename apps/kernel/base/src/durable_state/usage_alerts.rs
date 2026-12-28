@@ -316,10 +316,12 @@ impl DurableKernelStateStore {
                     response,
                 },
             )))?;
-        super::await_writer_response(receiver).map_err(|error| DaemonError::LocalTransport {
-            operation: "durable_state.usage_alerts",
-            message: error.to_string(),
-        })?
+        self.writer
+            .await_response(receiver)
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.usage_alerts",
+                message: error.to_string(),
+            })?
     }
 
     pub fn set_usage_alert_rule(

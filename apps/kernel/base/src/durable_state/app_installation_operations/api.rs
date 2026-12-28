@@ -28,7 +28,8 @@ impl DurableKernelStateStore {
                 AppInstallationOperationRequest { command, response },
             )))
             .map_err(|_| InstallOperationError::Storage)?;
-        crate::durable_state::await_writer_response(receiver)
+        self.writer
+            .await_response(receiver)
             .map_err(|_| InstallOperationError::CommitUnknown)?
     }
     pub fn begin_first_app_install(

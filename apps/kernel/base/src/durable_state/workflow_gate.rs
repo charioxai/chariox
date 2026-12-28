@@ -363,7 +363,8 @@ impl DurableKernelStateStore {
                 operation,
                 response,
             })))?;
-        super::await_writer_response(rx)
+        self.writer
+            .await_response(rx)
             .map_err(|_| error("gate commit unknown; restart required"))?
     }
     pub fn gate_entries(

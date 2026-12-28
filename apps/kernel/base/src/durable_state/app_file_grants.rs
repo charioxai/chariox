@@ -292,7 +292,9 @@ impl DurableKernelStateStore {
                 FileGrantRequest { command, response },
             )))
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
-        let reply = crate::durable_state::await_writer_response(receiver)
+        let reply = self
+            .writer
+            .await_response(receiver)
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
         if shows_cards && reply.is_ok() {
             self.signal_app_request();

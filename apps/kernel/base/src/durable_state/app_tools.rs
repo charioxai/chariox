@@ -75,12 +75,12 @@ impl DurableKernelStateStore {
                 budget,
                 response,
             })))?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| {
-            DaemonError::LocalTransport {
+        self.writer
+            .await_response(receiver)
+            .map_err(|_| DaemonError::LocalTransport {
                 operation: "app.tools.enqueue",
                 message: "App tool admission did not complete".into(),
-            }
-        })?
+            })?
     }
 
     /// Result projection repeats current trust/output validation. This read does

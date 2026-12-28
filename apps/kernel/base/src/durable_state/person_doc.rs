@@ -140,7 +140,8 @@ impl DurableKernelStateStore {
                     response,
                 },
             )))?;
-        super::await_writer_response(receiver)
+        self.writer
+            .await_response(receiver)
             .map_err(|error| state_error(error.to_string()))?
             .map_err(state_error)
     }
@@ -154,7 +155,8 @@ impl DurableKernelStateStore {
                     response,
                 },
             )))?;
-        super::await_writer_response(receiver)
+        self.writer
+            .await_response(receiver)
             .map_err(|error| state_error(error.to_string()))?
             .map_err(state_error)
     }
@@ -168,7 +170,8 @@ impl DurableKernelStateStore {
             .enqueue(DurableWriterRequest::PersonDoc(Box::new(
                 PersonDocRequest::Referenced { response },
             )))?;
-        super::await_writer_response(receiver)
+        self.writer
+            .await_response(receiver)
             .map_err(|error| state_error(error.to_string()))?
             .map_err(state_error)
     }

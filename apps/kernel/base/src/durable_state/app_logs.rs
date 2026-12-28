@@ -147,7 +147,9 @@ impl DurableKernelStateStore {
                 response,
             })))
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
+        self.writer
+            .await_response(receiver)
+            .map_err(|_| "STORAGE_UNAVAILABLE")?
     }
 
     /// The kernel's own entries about the installation (each marked
@@ -172,7 +174,9 @@ impl DurableKernelStateStore {
                 },
             )))
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
+        self.writer
+            .await_response(receiver)
+            .map_err(|_| "STORAGE_UNAVAILABLE")?
     }
 
     /// Entries after `after` (oldest first), at most `limit`.

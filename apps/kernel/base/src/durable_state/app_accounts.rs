@@ -232,7 +232,9 @@ impl DurableKernelStateStore {
                 response,
             })))
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
+        self.writer
+            .await_response(receiver)
+            .map_err(|_| "STORAGE_UNAVAILABLE")?
     }
 
     pub fn app_accounts(

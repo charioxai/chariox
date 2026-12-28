@@ -262,6 +262,7 @@ pub struct DurableStateWriter {
 pub struct DurableWriterHealth {
     #[cfg(test)]
     test_reply_limit: std::sync::OnceLock<Duration>,
+    reply_timed_out: AtomicBool,
     fatal: AtomicBool,
     /// Set with `fatal` only when a commit's outcome is unknown, not at an
     /// ordinary writer shutdown.
@@ -2071,7 +2072,7 @@ impl DurableStateWriter {
         }))?;
         // The commit includes an fsync. Hand this Tokio worker's queue to another
         // thread while waiting so a slow disk cannot stall unrelated tasks.
-        let reply = await_writer_response(response_rx);
+        let reply = self.await_response(response_rx);
         reply
             .map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.await_write",
