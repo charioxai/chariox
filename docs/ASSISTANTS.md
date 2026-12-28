@@ -24,9 +24,8 @@ The person's default assistant is the one with the newest `default_since_ms` amo
 assistant the default stamps it on its own machine and clears the flag of the person's other assistants there; nothing is
 written to other machines, so no machine depends on another (AGENTS.md rule 8). When a machine's account changes, each
 person keeps a default of their own: one whose thread they can prompt. The list names every assistant of the machine and
-marks only the caller's default (falling back to the caller's first visible assistant only when their stored default is
-hidden, without clobbering a hidden default's stored flag; creating a new assistant without `make_default` never sets a
-default on its own).
+marks only the caller's default. If no default is visible, the caller's first visible assistant fills in immediately.
+Hiding the default preserves its mark so that showing it again restores that choice.
 
 ## Hosting: one machine, one hidden thread
 
@@ -83,11 +82,15 @@ CLI in its shell, `--kernel` through the gateway):
 
 ## Default selection
 
-A prompt sent with nothing focused goes to the default assistant. If the person has none, the client asks the machine
-chosen in the composer to make one: `EnsureDefaultAssistant` returns the person's default there, else makes their first
-assistant there the default, else creates one (with the
-composer's machine, provider, model and account) and makes it the default, atomically, so two clients never make two.
-The client then submits the prompt to its thread. The person can create more assistants and change the default.
+A prompt goes to the agent or assistant the person focused. Closing the window keeps that focus. Sending the
+next prompt opens the same conversation again. Focus also survives switching to another App or the Browser,
+minimizing, going Home, locking, reloading the page and restarting the kernel. On the same machine the prompt
+bar, Power and “Hey phone” use that focus. A person can switch by focusing another agent or assistant.
+
+With no focus, including after the agent is deleted or its Room archived, the prompt goes to the default assistant.
+When none is marked, the first available assistant of that person becomes the default. If there are no assistants,
+`EnsureDefaultAssistant` creates one and makes it the default before sending the prompt. Concurrent first
+prompts share that choice. A person can create more assistants and change the default.
 
 ## Protocol (local protocol bump; relay peer unchanged)
 
