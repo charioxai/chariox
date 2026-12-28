@@ -438,6 +438,14 @@ struct PersistentCommandResult {
     result: CachedCommandResult,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LostCommandResult {
+    command_id: String,
+    #[serde(default)]
+    completed_at_ms: u64,
+    result_lost: bool,
+}
+
 #[derive(Debug)]
 struct PersistentCommandResultWithBytes {
     entry: PersistentCommandResult,
@@ -447,7 +455,9 @@ struct PersistentCommandResultWithBytes {
 #[derive(Debug, Default)]
 struct LoadedPersistentCommandResults {
     entries: Vec<PersistentCommandResultWithBytes>,
+    lost_command_ids: BTreeMap<String, u64>,
     compact_after_load: bool,
+    damaged: bool,
 }
 
 #[derive(Debug)]
@@ -467,6 +477,7 @@ struct CommandResultMemoryAccounting {
 #[derive(Debug)]
 pub struct CommandResultCache {
     results: Mutex<BTreeMap<String, CommandResultEntry>>,
+    lost_results: Mutex<BTreeMap<String, u64>>,
     order: Mutex<VecDeque<String>>,
     memory_accounting: Mutex<CommandResultMemoryAccounting>,
     retention: CommandResultRetentionPolicy,
@@ -485,6 +496,7 @@ impl Default for CommandResultCache {
     fn default() -> Self {
         Self {
             results: Mutex::new(BTreeMap::new()),
+            lost_results: Mutex::new(BTreeMap::new()),
             order: Mutex::new(VecDeque::new()),
             memory_accounting: Mutex::new(CommandResultMemoryAccounting::default()),
             retention: CommandResultRetentionPolicy::memory(),
@@ -583,6 +595,7 @@ impl CommandResultCache {
         let path = path.into();
         let mut cache = Self {
             results: Mutex::new(BTreeMap::new()),
+            lost_results: Mutex::new(BTreeMap::new()),
             order: Mutex::new(VecDeque::new()),
             memory_accounting: Mutex::new(CommandResultMemoryAccounting::default()),
             retention,
@@ -607,8 +620,48 @@ impl CommandResultCache {
         } else {
             ReceiptRetention::default()
         };
-        let mut retained = read_persistent_results(&path, retention)?;
-        restrict_to_owner(&path)?;
+        let mut retained = match read_persistent_results(&path, retention) {
+            Ok(retained) => retained,
+            Err(error) if !retention.at_most_once => {
+                let kept_beside = keep_damaged_file_beside(&path);
+                crate::logging::warn_with_fields(
+                    "daemon.runtime_transport",
+                    "The saved command result cache could not be read; kept the old file beside it and started with an empty command result cache.",
+                    serde_json::json!({
+                        "path": path.display().to_string(),
+                        "kept_beside": kept_beside.as_ref().map(|p| p.display().to_string()),
+                        "error": error.to_string(),
+                    }),
+                );
+                return Ok(cache);
+            }
+            Err(error) => return Err(error),
+        };
+        if !retention.at_most_once && retained.damaged {
+            let kept_beside = keep_damaged_file_beside(&path);
+            crate::logging::warn_with_fields(
+                "daemon.runtime_transport",
+                "The saved command result cache was damaged; kept the old file beside it, restored the readable entries, and fenced damaged command IDs so earlier commands will not run twice.",
+                serde_json::json!({
+                    "path": path.display().to_string(),
+                    "kept_beside": kept_beside.as_ref().map(|p| p.display().to_string()),
+                    "restored_entries": retained.entries.len(),
+                    "fenced_command_ids": retained.lost_command_ids.len(),
+                }),
+            );
+        } else if let Err(error) = restrict_to_owner(&path) {
+            if retention.at_most_once {
+                return Err(error);
+            }
+            crate::logging::warn_with_fields(
+                "daemon.runtime_transport",
+                "Could not update permissions on the saved command result cache; kept the file and continued starting.",
+                serde_json::json!({
+                    "path": path.display().to_string(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
         let count = retained.entries.len();
         retained
             .entries
@@ -626,7 +679,21 @@ impl CommandResultCache {
                 .iter()
                 .map(|entry| entry.entry.clone())
                 .collect::<Vec<_>>();
-            rewrite_persistent_results(&path, &entries)?;
+            let rewrite =
+                rewrite_persistent_results_with_lost(&path, &entries, &retained.lost_command_ids);
+            if let Err(error) = rewrite {
+                if retention.at_most_once {
+                    return Err(error);
+                }
+                crate::logging::warn_with_fields(
+                    "daemon.runtime_transport",
+                    "Could not write the repaired command result cache; kept the existing file and continued with the restored entries in memory.",
+                    serde_json::json!({
+                        "path": path.display().to_string(),
+                        "error": error.to_string(),
+                    }),
+                );
+            }
         }
         let mut results = BTreeMap::new();
         let mut order = VecDeque::new();
@@ -647,6 +714,7 @@ impl CommandResultCache {
             );
         }
         cache.results = Mutex::new(results);
+        cache.lost_results = Mutex::new(retained.lost_command_ids);
         cache.order = Mutex::new(order);
         cache.memory_accounting = Mutex::new(memory_accounting);
         Ok(cache)
@@ -704,6 +772,20 @@ impl CommandResultCache {
                 }
             }
             None => {
+                if let Some(&lost_at_ms) = self.lost_results.lock().await.get(command_id) {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = tx.send(CachedCommandResult {
+                        response: None,
+                        error: Some(KernelTransportError {
+                            code: "command_result_lost".to_string(),
+                            message: "The saved result for this earlier command was lost when the command cache was damaged; check whether it already ran before sending a new command.".to_string(),
+                            retryable: false,
+                        }),
+                        completed_at_ms: lost_at_ms,
+                        fingerprint: fingerprint.clone(),
+                    });
+                    return CommandReservation::Wait(rx);
+                }
                 results.insert(
                     command_id.to_string(),
                     CommandResultEntry::Pending {
@@ -818,7 +900,10 @@ impl CommandResultCache {
         }
         let compact_snapshot =
             if !self.retention.at_most_once && persistence.should_compact_now(next_append_bytes)? {
-                Some(self.persistable_completed_results_snapshot().await)
+                Some((
+                    self.persistable_completed_results_snapshot().await,
+                    self.lost_results.lock().await.clone(),
+                ))
             } else {
                 None
             };
@@ -848,8 +933,8 @@ impl CommandResultCache {
                 .open(&persistence.path)?
                 .sync_all()?;
         }
-        if let Some(snapshot) = compact_snapshot {
-            rewrite_persistent_results(&persistence.path, &snapshot)?;
+        if let Some((snapshot, lost_snapshot)) = compact_snapshot {
+            rewrite_persistent_results_with_lost(&persistence.path, &snapshot, &lost_snapshot)?;
             persistence.skipped_compactions.store(0, Ordering::Release);
         }
         Ok(())
@@ -1128,6 +1213,11 @@ fn read_persistent_results_with_receipt_fence(
         }
         Err(error) => return Err(error),
     };
+    if !metadata.is_file() {
+        return Err(io::Error::other(
+            "command result cache is not a regular file",
+        ));
+    }
     if let Some(max_total_bytes) = retention.max_total_bytes {
         let max_load_bytes =
             max_total_bytes.saturating_mul(COMMAND_RESULT_COMPACTION_FILE_GROWTH_MULTIPLIER);
@@ -1139,21 +1229,64 @@ fn read_persistent_results_with_receipt_fence(
             }
             return Ok(LoadedPersistentCommandResults {
                 entries: Vec::new(),
+                lost_command_ids: BTreeMap::new(),
                 compact_after_load: true,
+                damaged: true,
             });
         }
     }
 
     let file = fs::File::open(path)?;
-    let reader = io::BufReader::new(file);
+    let mut reader = io::BufReader::new(file);
     let mut results = BTreeMap::<String, PersistentCommandResultWithBytes>::new();
+    let mut lost_command_ids = BTreeMap::<String, u64>::new();
     let mut order = VecDeque::<String>::new();
     let mut compact_after_load = false;
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    let mut damaged = false;
+    let now_ms = crate::session::unix_epoch_ms();
+    let mut raw_line = Vec::new();
+    loop {
+        let (bytes_read, exceeded_cap) = read_raw_line_bounded(
+            &mut reader,
+            &mut raw_line,
+            COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES,
+        )?;
+        if bytes_read == 0 {
+            break;
+        }
+        let trimmed_bytes = trim_ascii_line_end(&raw_line);
+        if trimmed_bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
+        if exceeded_cap {
+            if retention.at_most_once {
+                return Err(io::Error::other("oversized at-most-once receipt"));
+            }
+            damaged = true;
+            compact_after_load = true;
+            if let Some(command_id) = extract_damaged_command_id(trimmed_bytes) {
+                if !results.contains_key(&command_id) {
+                    lost_command_ids.entry(command_id).or_insert(now_ms);
+                }
+            }
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(trimmed_bytes) else {
+            if retention.at_most_once {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid UTF-8 in at-most-once receipt",
+                ));
+            }
+            damaged = true;
+            compact_after_load = true;
+            if let Some(command_id) = extract_damaged_command_id(trimmed_bytes) {
+                if !results.contains_key(&command_id) {
+                    lost_command_ids.entry(command_id).or_insert(now_ms);
+                }
+            }
+            continue;
+        };
         if retention.at_most_once && supports_expiry && line == RECEIPT_EXPIRY_FENCE {
             continue;
         }
@@ -1162,15 +1295,42 @@ fn read_persistent_results_with_receipt_fence(
             if retention.at_most_once {
                 return Err(io::Error::other("oversized at-most-once receipt"));
             }
+            damaged = true;
             compact_after_load = true;
+            if let Some(command_id) = extract_damaged_command_id(trimmed_bytes) {
+                if !results.contains_key(&command_id) {
+                    lost_command_ids.entry(command_id).or_insert(now_ms);
+                }
+            }
             continue;
         }
-        let Ok(mut entry) = serde_json::from_str::<PersistentCommandResult>(&line) else {
-            if retention.at_most_once {
-                return Err(io::Error::other("corrupt at-most-once receipt"));
+        let mut entry = match serde_json::from_str::<PersistentCommandResult>(line) {
+            Ok(entry) => entry,
+            Err(_) => {
+                if !retention.at_most_once {
+                    if let Ok(lost) = serde_json::from_str::<LostCommandResult>(line) {
+                        if lost.result_lost && !lost.command_id.is_empty() {
+                            if !results.contains_key(&lost.command_id) {
+                                lost_command_ids
+                                    .entry(lost.command_id)
+                                    .or_insert(lost.completed_at_ms);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if retention.at_most_once {
+                    return Err(io::Error::other("corrupt at-most-once receipt"));
+                }
+                damaged = true;
+                compact_after_load = true;
+                if let Some(command_id) = extract_damaged_command_id(trimmed_bytes) {
+                    if !results.contains_key(&command_id) {
+                        lost_command_ids.entry(command_id).or_insert(now_ms);
+                    }
+                }
+                continue;
             }
-            compact_after_load = true;
-            continue;
         };
         // An at-most-once journal keeps a receipt for every request it reserved
         // (the kernel gateway ledger also answers approvals); the exclusion
@@ -1194,6 +1354,7 @@ fn read_persistent_results_with_receipt_fence(
         }
         entry.completed_at_ms = completed_at_ms;
         entry.result.completed_at_ms = completed_at_ms;
+        lost_command_ids.remove(&entry.command_id);
         if let Some(existing_index) = order
             .iter()
             .position(|command_id| command_id == &entry.command_id)
@@ -1212,6 +1373,12 @@ fn read_persistent_results_with_receipt_fence(
             compact_after_load = true;
         }
     }
+    if let Some(max_age_ms) = retention.max_age_ms {
+        let before_lost = lost_command_ids.len();
+        lost_command_ids
+            .retain(|_, &mut lost_at| lost_at == 0 || now_ms.saturating_sub(lost_at) <= max_age_ms);
+        compact_after_load |= lost_command_ids.len() != before_lost;
+    }
     let mut entries = order
         .into_iter()
         .filter_map(|command_id| results.remove(&command_id))
@@ -1219,7 +1386,9 @@ fn read_persistent_results_with_receipt_fence(
     compact_after_load |= apply_persistent_retention(&mut entries, retention);
     Ok(LoadedPersistentCommandResults {
         entries,
+        lost_command_ids,
         compact_after_load,
+        damaged,
     })
 }
 
@@ -1352,6 +1521,14 @@ fn rewrite_persistent_results(
     path: &PathBuf,
     entries: &[PersistentCommandResult],
 ) -> io::Result<()> {
+    rewrite_persistent_results_with_lost(path, entries, &BTreeMap::new())
+}
+
+fn rewrite_persistent_results_with_lost(
+    path: &PathBuf,
+    entries: &[PersistentCommandResult],
+    lost_command_ids: &BTreeMap<String, u64>,
+) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1376,6 +1553,18 @@ fn rewrite_persistent_results(
     for entry in entries {
         write_receipt(&mut file, entry)?;
     }
+    for (command_id, &completed_at_ms) in lost_command_ids {
+        serde_json::to_writer(
+            &mut file,
+            &LostCommandResult {
+                command_id: command_id.clone(),
+                completed_at_ms,
+                result_lost: true,
+            },
+        )
+        .map_err(io::Error::other)?;
+        file.write_all(b"\n")?;
+    }
     file.flush()?;
     file.get_ref().sync_all()?;
     fs::rename(tmp_path, path)?;
@@ -1383,6 +1572,117 @@ fn rewrite_persistent_results(
         fs::File::open(parent)?.sync_all()?;
     }
     Ok(())
+}
+
+fn keep_damaged_file_beside(path: &std::path::Path) -> Option<PathBuf> {
+    if fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    let file_name = path.file_name()?.to_string_lossy();
+    let stamp = crate::session::unix_epoch_ms();
+    for attempt in 0..1000_u32 {
+        let candidate_name = if attempt == 0 {
+            format!("{file_name}.damaged-{stamp}")
+        } else {
+            format!("{file_name}.damaged-{stamp}-{attempt}")
+        };
+        let candidate = path.with_file_name(candidate_name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            if fs::rename(path, &candidate).is_ok() {
+                return Some(candidate);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn read_raw_line_bounded(
+    reader: &mut impl BufRead,
+    out: &mut Vec<u8>,
+    max_bytes: u64,
+) -> io::Result<(usize, bool)> {
+    out.clear();
+    let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut total = 0_usize;
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok((total, exceeded));
+        }
+        let (consume, found_newline) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if out.len() < cap {
+            let room = cap - out.len();
+            let take = consume.min(room);
+            out.extend_from_slice(&available[..take]);
+            if take < consume {
+                exceeded = true;
+            }
+        } else {
+            exceeded = true;
+        }
+        total = total.saturating_add(consume);
+        reader.consume(consume);
+        if found_newline {
+            return Ok((total, exceeded));
+        }
+    }
+}
+
+fn trim_ascii_line_end(mut bytes: &[u8]) -> &[u8] {
+    if let Some(stripped) = bytes.strip_suffix(b"\n") {
+        bytes = stripped;
+    }
+    if let Some(stripped) = bytes.strip_suffix(b"\r") {
+        bytes = stripped;
+    }
+    bytes
+}
+
+/// Best-effort extraction of `"command_id":"..."` from a damaged or non-UTF-8 JSONL line so
+/// replays of that earlier command are refused instead of running the command a second time.
+fn extract_damaged_command_id(raw: &[u8]) -> Option<String> {
+    const KEY: &[u8] = b"\"command_id\"";
+    let key_pos = raw.windows(KEY.len()).position(|window| window == KEY)?;
+    let mut rest = &raw[key_pos + KEY.len()..];
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte.is_ascii_whitespace() {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    rest = rest.strip_prefix(b":")?;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte.is_ascii_whitespace() {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    if !rest.starts_with(b"\"") {
+        return None;
+    }
+    let mut index = 1;
+    let mut escaped = false;
+    while index < rest.len() {
+        let byte = rest[index];
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            let literal = std::str::from_utf8(&rest[..=index]).ok()?;
+            let command_id = serde_json::from_str::<String>(literal).ok()?;
+            return (!command_id.is_empty()).then_some(command_id);
+        }
+        index += 1;
+    }
+    None
 }
 
 #[cfg(test)]
