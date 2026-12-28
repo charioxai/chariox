@@ -12,6 +12,13 @@ impl CommandRouter {
         self.runtime_state.clone()
     }
 
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+    pub(crate) fn device_events_state(&self) -> crate::runtime::state::KernelRuntimeState {
+        let mut state = self.runtime_state();
+        state.talk_sessions = Some(std::sync::Arc::new(self.session_runtime.clone()));
+        state
+    }
+
     /// Every durable state event appended from now on.
     pub(crate) fn subscribe_durable_state_events(
         &self,

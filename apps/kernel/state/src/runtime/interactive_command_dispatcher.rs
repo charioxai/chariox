@@ -280,7 +280,7 @@ async fn create_session(
 
 /// Row 1134 (`docs/ASSISTANTS.md`): an assistant's thread is made as a Room is; the rest keeps the
 /// records on those Rooms.
-async fn assistants(
+pub(crate) async fn assistants(
     session_runtime: &SessionRuntime,
     runtime_state: KernelRuntimeState,
     command: KernelCommand,

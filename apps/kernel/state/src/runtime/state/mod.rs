@@ -349,6 +349,8 @@ pub struct KernelRuntimeState {
     pub forwarded_peer_binding: Option<forwarded_peer_authority::ForwardedPeerBinding>,
     pub gateway_requester: Option<gateway_requester::GatewayRequester>,
     pub job_router: Option<Arc<dyn JobRouterPort>>,
+    /// The device event loop can create the first assistant through the existing session lanes.
+    pub talk_sessions: Option<Arc<crate::runtime::session_actor::SessionRuntime>>,
     #[cfg(any(test, feature = "test-support"))]
     pub app_lock_wait_probe: Option<Arc<tokio::sync::Notify>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1536,6 +1538,7 @@ impl KernelRuntimeState {
             forwarded_peer_binding: None,
             gateway_requester: None,
             job_router: None,
+            talk_sessions: None,
             #[cfg(any(test, feature = "test-support"))]
             app_lock_wait_probe: None,
             #[cfg(any(test, feature = "test-support"))]

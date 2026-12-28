@@ -556,7 +556,8 @@ impl KernelRuntimeState {
             return;
         }
         let owner = self.kernel_owner_user_id();
-        let Some(agent) = self.talk_agent(&owner) else {
+        let agent = self.talk_agent(&owner);
+        if agent.is_none() && self.talk_sessions.is_none() {
             device.show_talk(Some(LockTalk::new(LockTalkState::NoAgent)));
             tokio::select! {
                 biased;
@@ -566,7 +567,7 @@ impl KernelRuntimeState {
                 }
             }
             return;
-        };
+        }
         // Behind a PIN the phone answers its owner only. Without one, a swipe opens it for anybody.
         let voice = if device.is_pin_configured() {
             let calls = &self.owned.calls;
@@ -590,15 +591,14 @@ impl KernelRuntimeState {
         };
         // An Assistant's program starts while the person still talks, so that the first question does not wait for it. An
         // ordinary agent's starts with the question.
-        self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
+        let name = self.prepare_talk(agent.as_ref());
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
         let mut finish_tx = Some(finish_tx);
         let mut finished_by_button = false;
         let listen_started = Instant::now();
         let listen = async {
             let _mic_guard = mic_owner.lock().await;
-            self.listen_on_lock_screen(&agent.name, voice, finish_rx)
-                .await
+            self.listen_on_lock_screen(name, voice, finish_rx).await
         };
         tokio::pin!(listen);
         let heard = loop {
@@ -647,7 +647,7 @@ impl KernelRuntimeState {
         let answer = async {
             if heard.state == LockTalkState::Heard {
                 let reading_started = Instant::now();
-                let speak = self.answer_aloud(&owner, &agent, heard.words.clone());
+                let speak = self.answer_spoken(&owner, agent.as_ref(), heard.words.clone(), true);
                 tokio::pin!(speak);
                 tokio::select! {
                     biased;
@@ -719,7 +719,8 @@ impl KernelRuntimeState {
         };
         let mut locked_in_between = std::pin::pin!(locked_in_between);
         let owner = self.kernel_owner_user_id();
-        let Some(agent) = self.talk_agent(&owner) else {
+        let agent = self.talk_agent(&owner);
+        if agent.is_none() && self.talk_sessions.is_none() {
             device.show_talk(Some(LockTalk::new(LockTalkState::NoAgent)));
             tokio::select! {
                 biased;
@@ -728,8 +729,8 @@ impl KernelRuntimeState {
             }
             device.show_talk(None);
             return;
-        };
-        self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
+        }
+        let name = self.prepare_talk(agent.as_ref());
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
         let mut finish_tx = Some(finish_tx);
         let mut finished_by_button = false;
@@ -738,7 +739,7 @@ impl KernelRuntimeState {
         // speaking, stop listening immediately so unverified speech never runs under locked rules.
         let listen = async {
             let _mic_guard = mic_owner.lock().await;
-            self.listen_while_unlocked(&agent.name, finish_rx).await
+            self.listen_while_unlocked(name, finish_rx).await
         };
         tokio::pin!(listen);
         let heard = loop {
@@ -791,7 +792,7 @@ impl KernelRuntimeState {
         }
         let answered = async {
             if heard.state == LockTalkState::Heard {
-                self.answer_while_unlocked(&owner, &agent, heard.words.clone())
+                self.answer_spoken(&owner, agent.as_ref(), heard.words.clone(), false)
                     .await;
             } else {
                 device.show_talk(Some(heard));
@@ -920,6 +921,99 @@ impl KernelRuntimeState {
         let (answer, voice) = tokio::join!(write, self.say_sentences(owner, to_say, asked));
         show(LockTalkState::Answered, &answer);
         self.tell_own_voice(owner, agent, &voice);
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(super) fn prepare_talk<'a>(&self, agent: Option<&'a TalkAgent>) -> &'a str {
+        if let Some(agent) = agent {
+            self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
+            &agent.name
+        } else {
+            "Assistant"
+        }
+    }
+
+    /// Only accepted words may create a thread. Listening, silence and a refused voice never do.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(super) async fn answer_spoken(
+        &self,
+        owner: &str,
+        agent: Option<&TalkAgent>,
+        words: String,
+        locked: bool,
+    ) {
+        let first = if agent.is_none() {
+            self.ensure_talk_agent(owner).await
+        } else {
+            None
+        };
+        // Creation can take time. Never submit unverified words across a lock boundary.
+        if self.device_services().is_locked() != locked {
+            return;
+        }
+        let Some(agent) = agent.or(first.as_ref()) else {
+            self.device_services()
+                .show_talk(Some(LockTalk::new(LockTalkState::NoAgent)));
+            return;
+        };
+        if locked {
+            self.answer_aloud(owner, agent, words).await;
+        } else {
+            self.answer_while_unlocked(owner, agent, words).await;
+        }
+    }
+
+    /// Use the same serialized EnsureDefault as the bar, including a concurrent first prompt.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub async fn ensure_talk_agent(&self, owner: &str) -> Option<TalkAgent> {
+        use crate::local::{
+            AssistantChoices, AssistantsRequest, AssistantsResult, LocalDaemonRequest,
+            LocalDaemonResponse,
+        };
+        use crate::runtime::command::{KernelCommand, KernelCommandSource};
+        let sessions = self.talk_sessions.as_deref()?;
+        let defaults = self.seed_session_agent_defaults(None).unwrap_or_default();
+        let request = AssistantsRequest::EnsureDefault {
+            choices: AssistantChoices {
+                provider: defaults.provider,
+                model: defaults.model,
+                effort: defaults.effort,
+                account_profile: defaults.account_profile,
+            },
+        };
+        let mut command = KernelCommand::from_local_request_with_source(
+            format!("spoken-assistant-{:032x}", rand::random::<u128>()),
+            KernelCommandSource::DaemonBackground,
+            None,
+            None,
+            &LocalDaemonRequest::Assistants(request.clone()),
+        );
+        command.caller.user_id = Some(owner.to_owned());
+        match Box::pin(crate::runtime::interactive_command_dispatcher::assistants(
+            sessions,
+            self.clone(),
+            command,
+            request,
+        ))
+        .await
+        {
+            Ok(LocalDaemonResponse::Assistants {
+                result: AssistantsResult::Ensured { assistant, .. },
+            }) => Some(TalkAgent {
+                session_id: assistant.thread.session_id,
+                agent_id: assistant.thread.agent_id,
+                name: assistant.name,
+            }),
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "voice.press_to_talk",
+                    "could not start the first assistant",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                None
+            }
+            Ok(_) => unreachable!("EnsureDefault returns the ensured assistant"),
+        }
     }
 
     /// The agent on the phone's screen, and otherwise the default (or first visible) Assistant.
@@ -1051,7 +1145,7 @@ impl KernelRuntimeState {
     /// Gives the words to the agent as the person's own turn, shows the answer on the lock screen and says it, both
     /// sentence by sentence while the agent writes.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub(super) async fn answer_aloud(&self, owner: &str, agent: &TalkAgent, words: String) {
+    async fn answer_aloud(&self, owner: &str, agent: &TalkAgent, words: String) {
         let device = self.device_services();
         let show = |state, answer: &str| {
             // After the unlock the agent's own window shows it.
@@ -1233,7 +1327,7 @@ impl KernelRuntimeState {
     pub(super) async fn speak_locked_status_aloud(
         &self,
         owner: &str,
-        agent: &TalkAgent,
+        name: &str,
         words: &str,
         final_state: LockTalkState,
         line: &str,
@@ -1243,7 +1337,7 @@ impl KernelRuntimeState {
             if device.is_locked() {
                 device.show_talk(Some(LockTalk {
                     words: words.to_owned(),
-                    agent: agent.name.clone(),
+                    agent: name.to_owned(),
                     answer: line.to_owned(),
                     ..LockTalk::new(state)
                 }));

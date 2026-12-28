@@ -957,7 +957,7 @@ where
     let machine_notice_task =
         tokio::spawn(async move { machine_notice_state.run_cloud_machine_notices().await });
     #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
-    let device_events_state = router.runtime_state();
+    let device_events_state = router.device_events_state();
     #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     let device_events_task =
         tokio::spawn(async move { device_events_state.run_device_events().await });
