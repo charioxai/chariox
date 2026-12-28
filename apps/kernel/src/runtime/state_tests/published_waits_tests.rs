@@ -575,3 +575,33 @@ fn a_room_read_before_a_wait_ended_and_published_after_it_does_not_bring_the_wai
     f.publish_late(&before);
     assert_eq!(f.row(&f.first), row, "the older copy still waited");
 }
+
+#[test]
+fn a_room_read_before_a_card_was_asked_and_published_after_it_does_not_hide_the_card() {
+    let f = Waiting::new();
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    let before = f.built();
+    f.ask_a_card();
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    assert!(f.row(&f.first).1);
+    f.publish_late(&before);
+    assert!(f.row(&f.first).1, "the older copy had no card");
+}
+
+#[test]
+fn a_room_read_before_a_card_was_answered_and_published_after_it_does_not_bring_the_card_back() {
+    let f = Waiting::new();
+    f.ask_a_card();
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    let before = f.built();
+    {
+        let mut sessions = f.runtime.owned.session_store.write();
+        let mut session = sessions.get_session(&f.room).unwrap();
+        session.remove_active_interaction("card-published").unwrap();
+        sessions.restore_session(session);
+    }
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    assert!(!f.row(&f.first).1);
+    f.publish_late(&before);
+    assert!(!f.row(&f.first).1, "the older copy still had the card");
+}
