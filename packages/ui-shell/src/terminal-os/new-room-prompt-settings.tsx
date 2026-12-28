@@ -9,6 +9,7 @@ import { PhoneModelDetails } from "./phone-model-details.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { pickNewRoomOption, resolveFooterNewRoom } from "./new-room-selection.js"
 import { ProviderIcon } from "./provider-icon.js"
+import { useIconForStumps } from "./stump-names.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useStillLoading } from "./loading-patience.js"
 
@@ -46,6 +47,8 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   const [open, setOpen] = useState<{ readonly key: NewRoomPromptField; readonly anchor: HTMLElement } | null>(null)
   const [phoneSheetOpen, setPhoneSheetOpen] = useState(false)
   const phoneTrigger = useRef<HTMLButtonElement>(null)
+  const line = useRef<HTMLSpanElement>(null)
+  useIconForStumps(line, { absent: phone })
   const onPhoneSheetChangeRef = useRef(onPhoneSheetChange)
   onPhoneSheetChangeRef.current = onPhoneSheetChange
   const setSheetOpen = (next: boolean) => { setPhoneSheetOpen(next); onPhoneSheetChangeRef.current?.(next) }
@@ -162,7 +165,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
     </span>
   }
 
-  return <span className="prompt-settings prompt-settings-new-room" aria-label={assistantMode ? "Assistant prompt configuration" : "New Room prompt configuration"}><span className="prompt-settings-full">
+  return <span ref={line} className="prompt-settings prompt-settings-new-room" aria-label={assistantMode ? "Assistant prompt configuration" : "New Room prompt configuration"}><span className="prompt-settings-full">
     {(assistantMode ? assistantFields : fields).map(key => {
       if (key === "access") {
         const display = accessModeLabel(access)
@@ -192,7 +195,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
           <>
             {row.value ? <span>{row.value}</span> : null}
             <Icon name="bolt" className="prompt-speed-bolt" />
-            <span>{speedLabel}</span>
+            <span className="prompt-speed-word">{speedLabel}</span>
           </>
         ) : (
           <>

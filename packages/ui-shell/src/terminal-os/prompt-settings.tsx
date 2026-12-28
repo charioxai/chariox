@@ -13,6 +13,7 @@ import { PhoneModelDetails } from "./phone-model-details.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { ProviderIcon } from "./provider-icon.js"
+import { dropStumps, useIconForStumps } from "./stump-names.js"
 import { reportUiError } from "./ui-error.js"
 import { PromptWorkspace } from "./prompt-workspace.js"
 
@@ -127,6 +128,7 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
   const compact = !readOnly && (collapsed || menu)
   const root = useRef<HTMLSpanElement>(null)
   const full = useRef<HTMLSpanElement>(null)
+  useIconForStumps(root)
   useLayoutEffect(() => {
     const row = root.current, content = full.current, view = row?.ownerDocument.defaultView
     if (!row || !content || !view) return
@@ -143,6 +145,7 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
       rowWidth = row.clientWidth
       contentWidth = content.offsetWidth
       apply(rowWidth, contentWidth)
+      dropStumps(row)
     }
     if (typeof view.ResizeObserver !== "function") { sync(); return }
     const resize = new view.ResizeObserver(entries => {
@@ -156,6 +159,7 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
       rowWidth = nextRowWidth
       contentWidth = nextContentWidth
       apply(nextRowWidth, nextContentWidth)
+      dropStumps(row)
     })
     resize.observe(row); resize.observe(content)
     return () => resize.disconnect()
@@ -184,6 +188,10 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
     {workspace ? <PromptWorkspace navigator={navigator} agent={agent} workspace={workspace} disabled={working || !settings.config || readOnly} opened={() => { setKernelMenu(null); settings.close() }} /> : null}
     {branch ? <ActionControl action="agent.setting"><button type="button" className="prompt-setting prompt-setting-worktree" data-prompt-config-field="worktree" data-tooltip={`Worktree: ${branch}`} aria-label={`Worktree: ${branch}`} aria-haspopup="menu" aria-expanded={settings.open?.field === "worktree"} disabled={working || readOnly || !settings.config?.worktree} onClick={event => { setKernelMenu(null); settings.toggle("worktree", event.currentTarget) }}><Icon name="branch" /><span>{branch}</span></button></ActionControl> : null}
   </>
+
+  // The Assistant line offers no variant choice, but says the variant and fast mode its folded form says.
+  const assistantVariant = assistantMode && settings.config ? modelVariant(settings.launch, settings.config) : null
+  const assistantTier = assistantVariant && fastModeOn(settings.launch, settings.config!, settings.supportsServiceTier) ? settings.config!.serviceTier : null
 
   return <span ref={root} className={`prompt-settings${compact ? " collapsed" : ""}`} aria-label="Prompt configuration">
     <span ref={full} className="prompt-settings-full">
@@ -224,6 +232,7 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
           </button></ActionControl>
         )
       }) : null}
+      {assistantVariant ? <span className="prompt-setting prompt-setting-effort" data-prompt-config-field="effort" data-tooltip={`Variant: ${assistantVariant}`}><Icon name="sliders" /><span>{assistantVariant}</span>{assistantTier ? <><Icon name="bolt" className="prompt-speed-bolt" /><span>{formatServiceTierLabel([], assistantTier)}</span></> : null}</span> : null}
       {canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? <button type="button" className="prompt-setting prompt-setting-substitutes" data-action="open-substitutes" aria-haspopup="dialog" aria-expanded={substitutesOpen} data-tooltip="Fallback substitutes" onClick={() => { setKernelMenu(null); settings.close(); setSubstitutesOpen(true) }}><Icon name="return" /><span>{settings.config!.substitutes?.length ? `Substitutes (${settings.config!.substitutes.length})` : "Substitutes"}</span></button> : null}
     </span>
     {compact ? <span className="prompt-settings-collapsed">{kernel}{assistantMode ? null : place}{settings.config ? <span className="prompt-setting-slot prompt-compact-slot">

@@ -41,29 +41,28 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-setting > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .terminal-os .prompt-bar .prompt-settings-new-room .prompt-settings-full { width: 100%; max-width: 100%; min-width: 0; }
 .terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting { flex: 0 0 auto; min-width: var(--density-row-compact); overflow: hidden; }
-/* Names give way in turn (worktree, folder, account, model), then the Mode to its icon; the variant and fast mode never do. */
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-worktree { flex: 0 1e24 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-workspace { flex: 0 1e18 auto; }
+/* Names give way in turn (worktree, folder, account), then the words Fast and Full to their icons, then the model; the variant and fast mode never do. */
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-worktree { flex: 0 1e30 auto; }
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-workspace { flex: 0 1e24 auto; }
 .terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-machine { flex: 0 3 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-account { flex: 0 1e12 auto; }
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-account { flex: 0 1e18 auto; }
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-access { flex: 0 1e12 auto; }
 .terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-model { flex: 0 1e6 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-access { flex: 0 1 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room :is(.prompt-setting-worktree, .prompt-setting-workspace) { min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
-.terminal-os .prompt-bar .prompt-settings-new-room :is(.prompt-setting-account, .prompt-setting-model) { min-width: calc(var(--nav-compact-icon-size) + var(--density-gap) + var(--density-pad-inline) * 2 + 1.5em); }
-.terminal-os .prompt-bar .prompt-settings:not(.prompt-settings-new-room) .prompt-settings-full .prompt-setting-worktree { max-width: 18em; overflow: hidden; }
-.terminal-os .prompt-bar .prompt-settings:not(.prompt-settings-new-room) .prompt-settings-full .prompt-workspace-slot { min-width: 0; max-width: 14em; }
-.terminal-os .prompt-bar .prompt-settings:not(.prompt-settings-new-room) .prompt-settings-full .prompt-workspace-slot > .prompt-setting-workspace:not(.editing) { flex: 0 1 auto; max-width: 100%; overflow: hidden; }
+.terminal-os .prompt-bar .prompt-settings-new-room :is(.prompt-setting-worktree, .prompt-setting-workspace, .prompt-setting-account, .prompt-setting-access) { min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-model { min-width: calc(var(--nav-compact-icon-size) + var(--density-gap) + var(--density-pad-inline) * 2 + 1.5em); }
+/* The variant button gives up only the word after the lightning: a column that can close, beside ones that keep their width. */
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-variant:has(> .prompt-speed-word) { flex: 0 1e12 auto; display: grid; grid-auto-flow: column; grid-template-columns: auto auto minmax(0, max-content); min-width: min-content; overflow: visible; }
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-variant:has(> span ~ .prompt-speed-word) { grid-template-columns: auto auto auto minmax(0, max-content); }
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-variant > span:not(.prompt-speed-word) { min-width: max-content; overflow: visible; }
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-workspace-slot { min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-workspace-slot > .prompt-setting-workspace:not(.editing) { flex: 0 1 auto; max-width: 100%; overflow: hidden; }
 .terminal-os .prompt-bar .prompt-settings-collapsed > .prompt-compact-slot { flex: 0 1 auto; }
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-settings-compact > span.prompt-compact-variant { min-width: auto; overflow: visible; }
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-setting-kernel,
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-setting-worktree { overflow: hidden; }
-/* Narrower than a desktop window makes this row: the machine keeps its code, so the model, variant and fast mode stay. */
-@container (max-width: 308px) {
-.terminal-os .prompt-bar .prompt-settings-collapsed .machine-name-base { display: none; }
-.terminal-os .prompt-bar .prompt-settings-collapsed .prompt-setting-kernel:has(.machine-name-split) { min-width: max-content; }
-}
+/* A name too short to read is dropped (stump-names.ts): the button is its icon and what never shortens. */
+.terminal-os .prompt-bar .prompt-setting [data-stump] { display: none; }
+.terminal-os .prompt-bar .prompt-settings .prompt-setting.prompt-setting:has([data-stump]) { display: flex; flex: 0 0 auto; min-width: max-content; }
 .terminal-os .prompt-bar .prompt-icon-button.muted { color: var(--muted); opacity: 0.72; }
 .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"] { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); }
 .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"]:hover:not(:disabled), .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"]:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
@@ -132,9 +131,16 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .phone-model-summary { display: none; }
 .terminal-os .prompt-bar .prompt-recipient { display: none; }
 }
+/* No room for the model's name: the icon, the variant and the fast mode stay. */
 @container (max-width: 80px) {
-.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) { display: inline-flex; align-items: center; justify-content: center; width: var(--touch-target); gap: 0; padding: 0; }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) > :not(.provider-icon) { display: none; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) { display: grid; grid-template-columns: auto auto; justify-content: center; justify-items: center; align-content: center; align-items: center; column-gap: calc(var(--density-gap) / 2); row-gap: 0; width: 100%; min-width: var(--touch-target); min-height: var(--touch-target); padding: 0; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) > .provider-icon { grid-column: 1; grid-row: 1; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon):not(:has(.prompt-speed-bolt)) > .provider-icon { grid-column: 1 / -1; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) > .phone-model-trigger-name, .terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) .prompt-model-mode { display: none; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) :is(.phone-model-details, .phone-model-effort) { display: contents; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) .phone-model-variant { grid-column: 1 / -1; grid-row: 2; line-height: 1.1; }
+/* A long variant word reaches into the gaps beside the button rather than losing its ends. */
+.terminal-os .prompt-bar .prompt-settings-phone { overflow: visible; }
 }
 }
 `

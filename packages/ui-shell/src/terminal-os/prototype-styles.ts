@@ -462,6 +462,14 @@ export const prototypeStyles = `
 .terminal-os .new-room-popup .room-setup-row .new-room-check input { margin: 0; }
 .terminal-os .new-room-popup .room-setup-row strong > .provider-icon { width: var(--size-14); height: var(--size-14); margin-right: var(--size-6); vertical-align: middle; }
 .terminal-os .new-room-popup [data-row="machine"] { cursor: var(--cursor-default); }
+.terminal-os .new-room-popup :is([data-row="machine"], [data-row="model"]) strong { white-space: normal; overflow-wrap: anywhere; }
+/* On a phone the machine's and the model's names stand beside their labels when they fit, and on their own line under them when they do not. */
+@media (max-width: 680px) {
+.terminal-os .new-room-popup .room-setup-row:is([data-row="machine"], [data-row="model"]) { position: relative; display: flex; flex-wrap: wrap; align-content: center; column-gap: calc(var(--density-gap) * 1.5); padding-left: calc(var(--density-pad-inline) + var(--nav-compact-icon-size) + var(--density-pad-block) / 2 + var(--density-gap) * 1.5); padding-right: calc(var(--density-pad-inline) + var(--nav-compact-icon-size) + var(--density-gap) * 1.5); }
+.terminal-os .new-room-popup .room-setup-row:is([data-row="machine"], [data-row="model"]) > :first-child { position: absolute; left: calc(var(--density-pad-inline) + var(--nav-compact-icon-size) / 2); top: 50%; translate: -50% -50%; }
+.terminal-os .new-room-popup .room-setup-row:is([data-row="machine"], [data-row="model"]) > span:nth-child(2) { flex: 0 0 calc(var(--density-row) * 3.6); }
+.terminal-os .new-room-popup .room-setup-row:is([data-row="machine"], [data-row="model"]) > .icon:last-child:not(:first-child) { position: absolute; right: var(--density-pad-inline); top: 50%; translate: 0 -50%; }
+}
 .terminal-os .new-room-popup .room-setup-row:last-child { border-bottom: 0; }
 .terminal-os .shortcut-sheet { width: min(calc(var(--px) * 850), 100%); max-height: min(calc(var(--px) * 640), 84vh); overflow: auto; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); background: var(--paper); box-shadow: var(--window-shadow) !important; }
 .terminal-os .desks-button { flex: 0 0 auto; }
