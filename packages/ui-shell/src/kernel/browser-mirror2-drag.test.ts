@@ -85,3 +85,33 @@ test('forwardsDrag recognizes composed [role="slider"] ancestors across assigned
 
   assert.equal(forwardsDrag(doc, thumb as unknown as Element, 20, 20), true)
 })
+
+test('row 2925: forwardsDrag keeps local text selection when pressing beside a headline or in article padding/margins', () => {
+  const article = makeEl('article')
+  const heading = makeEl('h2')
+  heading.parentElement = article
+  const paragraph = makeEl('p')
+  paragraph.parentElement = article
+
+  const doc = {
+    documentElement: { clientWidth: 1440, clientHeight: 900 },
+    caretRangeFromPoint: () => null,
+    defaultView: {
+      getComputedStyle: () => ({ cursor: 'default', userSelect: 'auto', getPropertyValue: () => '' }),
+    },
+  } as unknown as Document
+
+  assert.equal(forwardsDrag(doc, heading as unknown as Element, 12, 40), false, 'pressing beside a headline must allow native text selection')
+  assert.equal(forwardsDrag(doc, paragraph as unknown as Element, 12, 80), false, 'pressing in article padding/gutter must allow native text selection')
+  assert.equal(forwardsDrag(doc, article as unknown as Element, 4, 40), false, 'pressing in article container whitespace must allow native text selection')
+
+  const draggable = makeEl('div', { draggable: 'true' })
+  assert.equal(forwardsDrag(doc, draggable as unknown as Element, 20, 20), true, 'explicit draggable elements still forward drag')
+  const unselectableDoc = {
+    documentElement: { clientWidth: 1440, clientHeight: 900 },
+    defaultView: {
+      getComputedStyle: () => ({ cursor: 'default', userSelect: 'none', getPropertyValue: () => 'none' }),
+    },
+  } as unknown as Document
+  assert.equal(forwardsDrag(unselectableDoc, article as unknown as Element, 20, 20), true, 'user-select:none widgets still forward drag')
+})

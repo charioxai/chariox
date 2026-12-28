@@ -193,3 +193,56 @@ test('Row 1449: installed note observer does not trigger full-DOM getSelection/T
   assert.equal(selectionReads, 0, 'background mutation/selectionchange listeners must not run discarded capture()');
   assert.equal(treeWalks, 0, 'background mutation/selectionchange listeners must not walk the DOM');
 });
+
+test('Row 2925: note observer recovers open ShadowRoot selection even when light-DOM selection.isCollapsed is true', async () => {
+  const vm = await import('node:vm');
+  class FakeShadowRoot {}
+  const shadow = new FakeShadowRoot();
+  const host = { shadowRoot: shadow, closest: () => null, getRootNode: () => ctx.document };
+  shadow.host = host;
+  const textNode = { data: 'Shadow article line', length: 19, parentElement: { closest: () => null, getRootNode: () => shadow }, getRootNode: () => shadow };
+  const makeRange = () => {
+    const r = {
+      startContainer: null, startOffset: 0, endContainer: null, endOffset: 0,
+      setStart(c, o) { r.startContainer = c; r.startOffset = o; },
+      setEnd(c, o) { r.endContainer = c; r.endOffset = o; },
+      selectNodeContents(n) { r.startContainer = n; r.startOffset = 0; r.endContainer = n; r.endOffset = n.length ?? 0; },
+      collapse() {},
+      compareBoundaryPoints: () => 0,
+      getClientRects: () => [{ x: 10, y: 20, width: 140, height: 18 }],
+      getBoundingClientRect: () => ({ x: 10, y: 20, width: 140, height: 18 }),
+    };
+    return r;
+  };
+  const ctx = {
+    globalThis: null,
+    TextEncoder,
+    Range: { START_TO_START: 0 },
+    ShadowRoot: FakeShadowRoot,
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
+    MutationObserver: class { observe() {} },
+    document: {
+      documentElement: {},
+      body: {},
+      addEventListener() {},
+      createRange: makeRange,
+      createTreeWalker(root, what) {
+        const list = what === 1 ? (root === ctx.document.body ? [host] : []) : (root === shadow ? [textNode] : []);
+        let i = 0;
+        return { nextNode: () => list[i++] ?? null };
+      },
+      getSelection: () => ({
+        isCollapsed: true,
+        rangeCount: 1,
+        getRangeAt: () => makeRange(),
+        getComposedRanges: ({ shadowRoots }) => shadowRoots.includes(shadow)
+          ? [{ startContainer: textNode, startOffset: 0, endContainer: textNode, endOffset: 14, collapsed: false }]
+          : [],
+      }),
+    },
+  };
+  ctx.globalThis = ctx;
+  assert.equal(vm.runInNewContext(NOTE_OBSERVER_EXPRESSION, ctx), true);
+  const captured = ctx.__charioxNotes.capture([]);
+  assert.equal(captured?.quote?.exact, 'Shadow article');
+});

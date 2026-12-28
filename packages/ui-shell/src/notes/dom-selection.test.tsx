@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { JSDOM } from "jsdom"
 import { readDomNoteTarget } from "./dom-selection.js"
+import { isSelectionGesture } from "./selection-gesture.js"
 import { NoteSelectionLayer } from "./selection-layer.js"
 
 function withDom(html: string, run: (doc: Document) => void | Promise<void>) {
@@ -199,5 +200,141 @@ test("row 1929: a note is offered on content, never on a field, a control or a w
       // One that runs over a button from text to text is still a quote of the text.
       mark(".reply", 0, ".more", 4)
       assert.ok(quote()?.startsWith("Agent reply text"))
+    },
+  ))
+
+test("row 2925: prompt area never produces a Leave a note target and clears stale native note state", () =>
+  withDom(
+    `<div class="shell">
+      <section class="window-frame" data-window-id="w-room">
+        <div class="window-body">
+          <article class="freeform-agent-pane" data-agent-id="a1"><p id="room-msg">Room answer text</p></article>
+        </div>
+      </section>
+      <div class="prompt-bar" data-prompt-bar>
+        <p class="prompt-bar-note" role="status">Draft saved</p>
+        <div class="prompt-box">
+          <span class="prompt-recipient">To agent-1</span>
+          <textarea data-prompt-input id="prompt-input">Draft prompt words</textarea>
+          <div class="prompt-files"><span class="prompt-file-name">notes.txt</span></div>
+        </div>
+      </div>
+    </div>`,
+    async doc => {
+      const layer = new NoteSelectionLayer({ binding: () => "owner", scope: () => "owner", changed: () => {} })
+      const unmount = layer.mount(() => false)
+      try {
+        // Select inside a real window first so NoteSelectionLayer holds a live native target.
+        selectNode(doc, "#room-msg")
+        assert.equal(readDomNoteTarget("room-1")?.native.anchor.quote.exact, "Room answer text")
+        doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
+        await new Promise(resolve => setTimeout(resolve, 0))
+        assert.ok(layer.surface(), "real window text opens a native note target")
+
+        // Selecting text inside the prompt textarea must not produce a target AND must clear the stale native surface.
+        const textarea = doc.querySelector<HTMLTextAreaElement>("#prompt-input")!
+        textarea.focus()
+        textarea.setSelectionRange(0, 12)
+        assert.equal(readDomNoteTarget("room-1"), null, "textarea selection in prompt area must not produce a note target")
+        doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
+        await new Promise(resolve => setTimeout(resolve, 0))
+        assert.equal(layer.surface(), null, "selecting in prompt textarea must clear stale native note surface")
+        textarea.blur()
+
+        // Selecting sibling/wrapper text anywhere inside [data-prompt-bar] must never produce a target.
+        for (const selector of [".prompt-recipient", ".prompt-bar-note", ".prompt-file-name", ".prompt-box"]) {
+          selectNode(doc, selector)
+          assert.equal(readDomNoteTarget("room-1"), null, `prompt area ${selector} must never show Leave a note`)
+        }
+      } finally {
+        unmount()
+      }
+    },
+  ))
+
+test("row 2925: Leave a note appears only inside window content, never on outside-window shell chrome", () =>
+  withDom(
+    `<div class="shell">
+      <header class="system-row"><span id="sys-clock">09:39</span></header>
+      <nav class="dock"><span class="dock-tile-label" id="dock-lbl">Browser</span></nav>
+      <aside class="agents-panel pinned"><div class="agents-panel-body"><span id="roster-name">Agent One</span></div></aside>
+      <main class="desktop">
+        <div class="desktop-room-tile"><span id="desk-tile">General</span></div>
+        <section class="window-frame" data-window-id="w-1">
+          <header class="window-header"><strong id="win-title">Workflow</strong></header>
+          <div class="window-body">
+            <div data-workflow-node-id="n1"><p id="wf-text">Workflow node detail</p></div>
+          </div>
+        </section>
+        <section class="window-frame" data-window-id="w-2">
+          <div class="window-body">
+            <div class="kernel-browser-toolbar"><span id="browser-badge">elpais.com</span></div>
+            <div data-extensions-panel><p id="ext-text">Extension summary</p></div>
+          </div>
+        </section>
+      </main>
+      <div class="local-restarted-notice"><p id="restart-msg">Kernel restarted</p></div>
+      <div data-notification-banner-layer><p id="banner-msg">Notification text</p></div>
+      <div class="shell-toasts"><p id="toast-msg">Copied</p></div>
+      <div class="device-lock-screen"><p id="lock-msg">Locked</p></div>
+    </div>`,
+    doc => {
+      for (const [selector, label] of [
+        ["#sys-clock", "top system bar"],
+        ["#dock-lbl", "dock"],
+        ["#roster-name", "pinned agents panel"],
+        ["#desk-tile", "desktop tile outside window"],
+        ["#win-title", "window header"],
+        ["#browser-badge", "browser toolbar chrome"],
+        ["#restart-msg", "local restarted notice"],
+        ["#banner-msg", "notification banner"],
+        ["#toast-msg", "shell toast"],
+        ["#lock-msg", "lock screen"],
+      ] as const) {
+        selectNode(doc, selector)
+        assert.equal(readDomNoteTarget("room-1"), null, `${label} must never show Leave a note`)
+      }
+
+      // Real window body content keeps Leave a note.
+      selectNode(doc, "#wf-text")
+      assert.equal(readDomNoteTarget("room-1")?.native.anchor.quote.exact, "Workflow node detail")
+      selectNode(doc, "#ext-text")
+      assert.equal(readDomNoteTarget("room-1")?.native.anchor.quote.exact, "Extension summary")
+
+      // A selection spanning across two separate windows must be rejected.
+      const range = doc.createRange(), selection = doc.defaultView!.getSelection()!
+      range.setStart(doc.querySelector("#wf-text")!.firstChild!, 0)
+      range.setEnd(doc.querySelector("#ext-text")!.firstChild!, 4)
+      selection.removeAllRanges()
+      selection.addRange(range)
+      assert.equal(readDomNoteTarget("room-1"), null, "selection spanning two windows must not produce a note target")
+    },
+  ))
+
+test("row 2925: selection gestures in prompt area or outside windows are ignored while window content and mirrored iframes remain active", () =>
+  withDom(
+    `<div class="shell">
+      <header class="system-row"><span id="sys-text">Status</span></header>
+      <aside class="agents-panel pinned"><span id="panel-text">Agent</span></aside>
+      <section class="window-frame">
+        <div class="window-body"><p id="win-text">Window text</p></div>
+      </section>
+      <div class="prompt-bar" data-prompt-bar>
+        <textarea data-prompt-input id="prompt-ta">Hello</textarea>
+      </div>
+    </div>`,
+    doc => {
+      const promptTa = doc.querySelector("#prompt-ta")!
+      const sysText = doc.querySelector("#sys-text")!
+      const panelText = doc.querySelector("#panel-text")!
+      const winText = doc.querySelector("#win-text")!
+      for (const target of [promptTa, sysText, panelText]) {
+        assert.equal(isSelectionGesture({ type: "pointerup", button: 0, clientX: 60, clientY: 10, target }, { x: 10, y: 10, target }), false)
+        assert.equal(isSelectionGesture({ type: "pointerup", button: 0, detail: 2, clientX: 10, clientY: 10, target }, { x: 10, y: 10, target }), false)
+        assert.equal(isSelectionGesture({ type: "keyup", shiftKey: true, key: "ArrowRight", target }, null), false)
+        assert.equal(isSelectionGesture({ type: "keyup", ctrlKey: true, key: "a", target }, null), false)
+      }
+      assert.equal(isSelectionGesture({ type: "pointerup", button: 0, clientX: 60, clientY: 10, target: winText }, { x: 10, y: 10, target: winText }), true)
+      assert.equal(isSelectionGesture({ type: "keyup", shiftKey: true, key: "ArrowRight", target: winText }, null), true)
     },
   ))
