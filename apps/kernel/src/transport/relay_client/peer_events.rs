@@ -343,7 +343,7 @@ mod spoken_key_tests {
     #[test]
     fn spoken_refresh_forgets_only_unpinned_discovery_keys() {
         let mut state = RelayClientState::default();
-        state.remember_peer_public_key("desk".into(), "old".into());
+        state.remember_peer_public_key("desk", "old");
         assert!(refresh_spoken_key(&mut state, "desk", Some("new")).is_ok());
         assert!(state.peer_public_key("desk").is_none());
         state.pin_peer_public_key("desk", "fixed");
