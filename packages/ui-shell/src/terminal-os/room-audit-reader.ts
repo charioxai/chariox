@@ -3,10 +3,10 @@
 // Reads the extension audit of a Room's agents from the kernel. One agent whose audit the
 // kernel will not give (for example an agent of another person's machine) does not hide the
 // others': it is reported on its own.
-import { getPublicSnapshotRequest, listHomeExtensionAuditRequest, type KernelLink } from "@chariox/terminal-domain"
+import { listHomeExtensionAuditRequest, readCompletePublicSnapshot, type KernelLink } from "@chariox/terminal-domain"
 
 import { auditEntries, type AuditEntry } from "./programs/extension-audit.js"
-import { roomScopesFromResponse } from "./programs/room-scope.js"
+import { roomScopesFromSnapshot } from "./programs/room-scope.js"
 
 export interface RoomAuditReading {
   readonly entries: Readonly<Record<string, readonly AuditEntry[]>>
@@ -21,7 +21,7 @@ export async function readRoomAudit(link: KernelLink, roomId: string, agentIds: 
   const entries: Record<string, readonly AuditEntry[]> = {}
   const problems: Record<string, string> = {}
   if (agentIds.some(id => !refs.has(id))) {
-    const reading = roomScopesFromResponse(await link.send(getPublicSnapshotRequest()))
+    const reading = roomScopesFromSnapshot(await readCompletePublicSnapshot(link))
     if (reading.kind === "unsupported") throw new Error(reading.reason)
     for (const agent of reading.scopes.find(scope => scope.roomId === roomId)?.agents ?? []) refs.set(agent.id, agent.agentRef)
   }

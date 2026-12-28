@@ -68,6 +68,7 @@ export interface PublicSnapshot {
   readonly inventory_version: string
   readonly structural_version?: string
   readonly activity_revision?: string
+  readonly generated_at_ms?: number
   readonly projects?: readonly ProjectSource[]
   readonly provider_accounts?: readonly ProviderAccountSource[]
   readonly sessions: readonly InventorySessionSource[]
@@ -118,8 +119,12 @@ export function readPublicSnapshotResponse(response: unknown): PublicSnapshotRea
 const pageInventoryVersion = (snapshot: PublicSnapshot) => snapshot.schema_version === publicSnapshotSchemaVersion ? { inventory_version: snapshot.inventory_version } : {}
 
 /** Publish a complete list once. A changing inventory is read again instead of flashing a partial tree. */
-export async function readCompletePublicSnapshot(link: Pick<KernelLink, "send">): Promise<PublicSnapshotReading> {
+export async function readCompletePublicSnapshot(
+  link: Pick<KernelLink, "send">,
+  options?: { readonly onAttemptStart?: () => void },
+): Promise<PublicSnapshotReading> {
   for (let attempt = 0; attempt < 3; attempt++) {
+    options?.onAttemptStart?.()
     const reading = readPublicSnapshotResponse(await link.send(getPublicSnapshotRequest()))
     if (reading.kind !== "snapshot") return reading
     if (!reading.snapshot.sessions_next_cursor) {

@@ -138,3 +138,35 @@ test("row 2114: choosing another agent while retry snapshot is in flight superse
   assert.deepEqual(now(), { phase: "ready", agentId: "b", rows: ["search", "mail"], applied: ["mcp:mail"], draft: ["mcp:mail"] })
   session.close()
 })
+
+test("row 2994: Extensions still open for a Room on a later Room-list page beyond the first 100", async () => {
+  const firstPageSessions = Array.from({ length: 100 }, (_, i) => ({ id: `r-${i}`, status: "Active", directory: "/work", agents: [] }))
+  const targetRoom = { id: "r-105", status: "Active", directory: "/work/older", agents: [{ id: "agent-older", alias: "older", extension_grants: [{ kind: "mcp", name: "search" }] }] }
+  const sent: string[] = []
+  const link = {
+    onStatus: () => () => {},
+    send: async (request: Record<string, unknown>) => {
+      const name = Object.keys(request)[0]!
+      sent.push(name)
+      if (name === "GetRoomListSnapshot") {
+        return { RoomListSnapshot: { snapshot: { schema_version: 14, inventory_version: "v1", structural_version: "s1", activity_revision: "a1", sessions: firstPageSessions, sessions_total: 101, sessions_next_cursor: "page-2" } } }
+      }
+      if (name === "ListRoomListSessions") {
+        return { RoomListSessionsListed: { page: { sessions: [targetRoom], total: 101, next_cursor: null } } }
+      }
+      if (name === "ListMcpServers") return { McpServersListed: { mcps: [{ name: "search" }, { name: "mail" }] } }
+      if (name === "ListScripts") return { ScriptsListed: { scripts: [] } }
+      if (name === "ListConnectors") return { ConnectorsListed: { connectors: [] } }
+      if (name === "ListEnvironments") return { EnvironmentsListed: { environments: [] } }
+      if (name === "ListCredentials") return { CredentialsListed: { credentials: [] } }
+      throw new Error(`unexpected ${name}`)
+    },
+  }
+  const opened = startRoomExtensions(link as never, "r-105", "agent-older", () => {}, false)
+  for (let i = 0; i < 20 && opened.state.get().phase === "loading"; i++) await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(opened.state.get().phase, "ready", opened.state.get().reason)
+  assert.equal(opened.state.get().agentId, "agent-older")
+  assert.deepEqual(opened.state.get().applied, ["mcp:search"])
+  assert.ok(sent.includes("ListRoomListSessions"), "must page beyond the first snapshot page")
+  opened.close()
+})

@@ -7,6 +7,7 @@ import {
   listableSessions,
   readPublicSnapshotResponse,
   type AgentExtensionGrant,
+  type PublicSnapshotReading,
   type RemoteExtensionManifestSyncStatus,
   grantsForKind,
   readAgentExtensionGrants,
@@ -57,8 +58,7 @@ export function agentFromRecord(record: Record<string, unknown>, roomDirectory: 
   }
 }
 
-export function roomScopesFromResponse(response: unknown): RoomScopesReading {
-  const reading = readPublicSnapshotResponse(response)
+export function roomScopesFromSnapshot(reading: PublicSnapshotReading): RoomScopesReading {
   if (reading.kind === "unsupported") return reading
   const scopes = listableSessions(reading.snapshot.sessions).map((session): RoomScope => {
     const record = session as unknown as Record<string, unknown>
@@ -68,4 +68,8 @@ export function roomScopesFromResponse(response: unknown): RoomScopesReading {
     return { roomId: session.id, label: text(record, "alias") ?? session.id, directory, agents }
   })
   return { kind: "scopes", scopes }
+}
+
+export function roomScopesFromResponse(response: unknown): RoomScopesReading {
+  return roomScopesFromSnapshot(readPublicSnapshotResponse(response))
 }

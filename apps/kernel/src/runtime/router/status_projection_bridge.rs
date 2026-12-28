@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::sync::Arc;
 
 use super::CommandRouter;
@@ -5,7 +7,9 @@ use crate::error::DaemonError;
 use crate::runtime::daemon_health_projection::DaemonHealthProjectionInput;
 #[cfg(test)]
 use crate::runtime::projection::DaemonHealthProjection;
-use crate::runtime::room_list_control::projected_room_list_snapshot;
+use crate::runtime::room_list_control::{
+    projected_room_list_full_snapshot, projected_room_list_snapshot,
+};
 
 impl CommandRouter {
     pub(crate) async fn room_list_snapshot(
@@ -14,6 +18,29 @@ impl CommandRouter {
         relay_caller: Option<&crate::runtime::command::KernelCaller>,
     ) -> Result<crate::local::RoomListSnapshot, DaemonError> {
         projected_room_list_snapshot(
+            &self.runtime_state,
+            &self.session_projection,
+            &self.room_list_session_summaries,
+            Arc::clone(&self.relay_state),
+            self.config_projection.clone(),
+            if relay_caller.is_none_or(|caller| self.relay_owner_directory_allowed(caller)) {
+                self.remote_relay_inventory_projection.clone()
+            } else {
+                Default::default()
+            },
+            caller_user_id,
+        )
+        .await
+    }
+
+    /// Full untruncated catalog for live subscription diffing (Row 2994): prevents Rooms displaced
+    /// out of the bounded recent snapshot from being announced in `removed_session_ids`.
+    pub(crate) async fn room_list_full_snapshot(
+        &self,
+        caller_user_id: &str,
+        relay_caller: Option<&crate::runtime::command::KernelCaller>,
+    ) -> Result<crate::local::RoomListSnapshot, DaemonError> {
+        projected_room_list_full_snapshot(
             &self.runtime_state,
             &self.session_projection,
             &self.room_list_session_summaries,

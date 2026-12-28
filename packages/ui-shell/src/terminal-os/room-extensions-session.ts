@@ -6,13 +6,13 @@
 // grants and revokes the choice implies.
 import {
   createStore,
-  getPublicSnapshotRequest,
   grantAgentExtensionRequest,
   listConnectorsRequest,
   listCredentialsRequest,
   listEnvironmentsRequest,
   listMcpServersRequest,
   listScriptsRequest,
+  readCompletePublicSnapshot,
   revokeAgentExtensionRequest,
   type KernelLink,
   type Store,
@@ -25,7 +25,7 @@ import {
 } from "@chariox/terminal-domain"
 
 import { defaultEnvironmentForScript, extensionAgentFromGrantResponse, extensionConnectorListFromResponse, extensionCredentialListFromResponse, extensionEnvironmentListFromResponse, extensionMcpListFromResponse, extensionScriptListFromResponse } from "../terminal/extensions-controller.js"
-import { roomScopesFromResponse, type ScopeAgent } from "./programs/room-scope.js"
+import { roomScopesFromSnapshot, type ScopeAgent } from "./programs/room-scope.js"
 import { plainFailureText } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
 
@@ -166,7 +166,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
     const announced = readyAnnouncements
     set({ phase: "loading", reason: "" })
     try {
-      const reading = roomScopesFromResponse(await link.send(getPublicSnapshotRequest()))
+      const reading = roomScopesFromSnapshot(await readCompletePublicSnapshot(link))
       if (closed || mine !== loadGeneration) return
       if (reading.kind === "unsupported") throw new Error(reading.reason)
       const scope = reading.scopes.find(candidate => candidate.roomId === roomId)

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Relay subscription task lifecycle and event polling loops.
 
 use std::future::Future;
@@ -1353,7 +1355,7 @@ async fn run_relay_room_list_subscription_loop(
             );
         if inventory_dirty || room_list_refresh_due {
             match router
-                .room_list_snapshot(&subscriber.user_id, Some(&subscriber.caller))
+                .room_list_full_snapshot(&subscriber.user_id, Some(&subscriber.caller))
                 .await
             {
                 Ok(snapshot) => {

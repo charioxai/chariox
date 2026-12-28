@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -125,7 +127,7 @@ pub(crate) async fn projected_room_list_snapshot(
     super::room_list_sessions::recent_snapshot(snapshot)
 }
 
-async fn projected_room_list_full_snapshot(
+pub(crate) async fn projected_room_list_full_snapshot(
     runtime_state: &KernelRuntimeState,
     session_projection: &SessionStateProjectionStore,
     room_list_session_summaries: &RoomListSessionSummaryProjectionStore,

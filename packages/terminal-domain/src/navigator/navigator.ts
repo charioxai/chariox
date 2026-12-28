@@ -944,7 +944,10 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     const inventory = startKernelInventoryStore({
       now, schedule, jitter, retryDelaysMs: retryDelays, visibility: deps.visibility ?? pageVisibility(), live,
       linkReady: () => link.status().state === "ready",
-      read: () => readCompletePublicSnapshot({ send: boundedSend(link, schedule) }),
+      read: () => readCompletePublicSnapshot(
+        { send: boundedSend(link, schedule) },
+        { onAttemptStart: () => { connection.pendingRowChanges = [] } },
+      ),
       apply: snapshot => {
         if (connection.readInvalidated && connection.staleSnapshot !== null) {
           connection.readInvalidated = false
@@ -953,7 +956,15 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
         }
         let merged = snapshot
         if (connection.pendingRowChanges.length > 0) {
-          for (const change of connection.pendingRowChanges) merged = applyRowsChanged(merged, change)
+          for (const change of connection.pendingRowChanges) {
+            if (
+              change.versions.inventory_version === snapshot.inventory_version
+              || (change.generatedAtMs !== null
+                && typeof snapshot.generated_at_ms === "number"
+                && change.generatedAtMs < snapshot.generated_at_ms)
+            ) continue
+            merged = applyRowsChanged(merged, change)
+          }
           connection.pendingRowChanges = []
         }
         connection.readInvalidated = false

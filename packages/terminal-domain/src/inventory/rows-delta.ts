@@ -15,6 +15,7 @@ export interface RowsChange {
   readonly assistants: readonly AssistantView[]
   readonly removedAssistantIds: readonly string[]
   readonly launchTarget: LaunchTarget | null
+  readonly generatedAtMs: number | null
   readonly versions: Pick<PublicSnapshot, "inventory_version" | "structural_version" | "activity_revision" | "schema_version">
 }
 
@@ -57,6 +58,7 @@ export function readRowsChanged(event: object): RowsChange | null {
   return {
     projects, sessions, removedProjectIds, removedSessionIds, assistants, removedAssistantIds,
     launchTarget: object(raw.launch_target) as LaunchTarget | null,
+    generatedAtMs: typeof raw.generated_at_ms === "number" ? raw.generated_at_ms : null,
     versions: { inventory_version: raw.inventory_version, structural_version: raw.structural_version as string, activity_revision: raw.activity_revision as string, schema_version: raw.schema_version as number },
   }
 }

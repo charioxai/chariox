@@ -20,6 +20,9 @@ use crate::terminal::{RuntimeNoticeRecord, TerminalOutputRecord};
 pub const ROOM_LIST_SUBSCRIPTION_SCOPE: &str = "room_list";
 pub const ROOM_LIST_SENTINEL_ID: &str = "__room_list__";
 pub const MAX_TERMINAL_OUTPUT_EVENT_JSON_BYTES: usize = 128 * 1024;
+/// Row 2994: keep every `RoomListRowsChanged` event inside `kernel.event_envelope_bytes` (16 KiB),
+/// leaving headroom for the outer IPC/relay event envelope.
+pub const ROOM_LIST_ROWS_EVENT_MAX_BYTES: usize = 16 * 1024 - 384;
 
 /// Import clients reuse a paired key. Authenticate the exact encrypted request
 /// nonce inside the reply, rather than trusting the relay's outer request ID.
@@ -752,6 +755,221 @@ pub fn room_list_rows_changed_event(
     })
 }
 
+struct RowsChunkBuilder {
+    template: KernelEvent,
+    base_bytes: usize,
+    current: KernelEvent,
+    current_bytes: usize,
+    current_items: usize,
+    out: Vec<KernelEvent>,
+}
+
+impl RowsChunkBuilder {
+    fn new(template: KernelEvent) -> Self {
+        // Reserve 64 bytes for optional vectors skipped when empty (`assistants`, `removed_assistant_ids`).
+        let base_bytes = serde_json::to_vec(&template)
+            .map(|bytes| bytes.len())
+            .unwrap_or(0)
+            .saturating_add(64);
+        let current = template.clone();
+        Self {
+            template,
+            base_bytes,
+            current,
+            current_bytes: base_bytes,
+            current_items: 0,
+            out: Vec::new(),
+        }
+    }
+
+    fn fits_alone(&self, item_bytes: usize) -> bool {
+        self.base_bytes.saturating_add(item_bytes) <= ROOM_LIST_ROWS_EVENT_MAX_BYTES
+    }
+
+    fn prepare(&mut self, item_bytes: usize) {
+        if self.current_items > 0
+            && self.current_bytes.saturating_add(item_bytes) > ROOM_LIST_ROWS_EVENT_MAX_BYTES
+        {
+            self.flush();
+        }
+        self.current_bytes = self.current_bytes.saturating_add(item_bytes);
+        self.current_items += 1;
+    }
+
+    fn flush(&mut self) {
+        if self.current_items > 0 {
+            let finished = std::mem::replace(&mut self.current, self.template.clone());
+            self.out.push(finished);
+            self.current_bytes = self.base_bytes;
+            self.current_items = 0;
+        }
+    }
+
+    fn finish(mut self) -> Vec<KernelEvent> {
+        self.flush();
+        if self.out.is_empty() {
+            self.out.push(self.current);
+        }
+        self.out
+    }
+}
+
+fn chunk_room_list_rows_changed(event: KernelEvent) -> Vec<KernelEvent> {
+    let KernelEvent::RoomListRowsChanged {
+        sessions_total,
+        sessions_next_cursor,
+        inventory_version,
+        structural_version,
+        activity_revision,
+        schema_version,
+        generated_at_ms,
+        launch_target,
+        projects,
+        removed_project_ids,
+        sessions,
+        removed_session_ids,
+        assistants,
+        removed_assistant_ids,
+    } = event
+    else {
+        return vec![event];
+    };
+
+    let template = KernelEvent::RoomListRowsChanged {
+        sessions_total,
+        sessions_next_cursor,
+        inventory_version,
+        structural_version,
+        activity_revision,
+        schema_version,
+        generated_at_ms,
+        launch_target,
+        projects: Vec::new(),
+        removed_project_ids: Vec::new(),
+        sessions: Vec::new(),
+        removed_session_ids: Vec::new(),
+        assistants: Vec::new(),
+        removed_assistant_ids: Vec::new(),
+    };
+    let mut builder = RowsChunkBuilder::new(template);
+    let fallback =
+        |inventory_version: String| vec![KernelEvent::RoomListChanged { inventory_version }];
+
+    for id in removed_session_ids {
+        let item_bytes = serde_json::to_vec(&id).map(|b| b.len() + 1).unwrap_or(0);
+        if !builder.fits_alone(item_bytes) {
+            return fallback(inventory_version_for_fallback(&builder.template));
+        }
+        builder.prepare(item_bytes);
+        if let KernelEvent::RoomListRowsChanged {
+            removed_session_ids,
+            ..
+        } = &mut builder.current
+        {
+            removed_session_ids.push(id);
+        }
+    }
+    for id in removed_project_ids {
+        let item_bytes = serde_json::to_vec(&id).map(|b| b.len() + 1).unwrap_or(0);
+        if !builder.fits_alone(item_bytes) {
+            return fallback(inventory_version_for_fallback(&builder.template));
+        }
+        builder.prepare(item_bytes);
+        if let KernelEvent::RoomListRowsChanged {
+            removed_project_ids,
+            ..
+        } = &mut builder.current
+        {
+            removed_project_ids.push(id);
+        }
+    }
+    for id in removed_assistant_ids {
+        let item_bytes = serde_json::to_vec(&id).map(|b| b.len() + 1).unwrap_or(0);
+        if !builder.fits_alone(item_bytes) {
+            return fallback(inventory_version_for_fallback(&builder.template));
+        }
+        builder.prepare(item_bytes);
+        if let KernelEvent::RoomListRowsChanged {
+            removed_assistant_ids,
+            ..
+        } = &mut builder.current
+        {
+            removed_assistant_ids.push(id);
+        }
+    }
+    for project in projects {
+        let item_bytes = serde_json::to_vec(&project)
+            .map(|b| b.len() + 1)
+            .unwrap_or(0);
+        if !builder.fits_alone(item_bytes) {
+            return fallback(inventory_version_for_fallback(&builder.template));
+        }
+        builder.prepare(item_bytes);
+        if let KernelEvent::RoomListRowsChanged { projects, .. } = &mut builder.current {
+            projects.push(project);
+        }
+    }
+    for assistant in assistants {
+        let item_bytes = serde_json::to_vec(&assistant)
+            .map(|b| b.len() + 1)
+            .unwrap_or(0);
+        if !builder.fits_alone(item_bytes) {
+            return fallback(inventory_version_for_fallback(&builder.template));
+        }
+        builder.prepare(item_bytes);
+        if let KernelEvent::RoomListRowsChanged { assistants, .. } = &mut builder.current {
+            assistants.push(assistant);
+        }
+    }
+    for session in sessions {
+        let item_bytes = serde_json::to_vec(&session)
+            .map(|b| b.len() + 1)
+            .unwrap_or(0);
+        if !builder.fits_alone(item_bytes) {
+            return fallback(inventory_version_for_fallback(&builder.template));
+        }
+        builder.prepare(item_bytes);
+        if let KernelEvent::RoomListRowsChanged { sessions, .. } = &mut builder.current {
+            sessions.push(session);
+        }
+    }
+
+    builder.finish()
+}
+
+fn inventory_version_for_fallback(event: &KernelEvent) -> String {
+    match event {
+        KernelEvent::RoomListRowsChanged {
+            inventory_version, ..
+        } => inventory_version.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Row 2994: project Room-list row updates within `ROOM_LIST_ROWS_EVENT_MAX_BYTES`.
+/// On an initial subscription whose full catalog exceeds one event, omit the oversized baseline
+/// rows event (`RoomListChanged` still fires and clients page via `GetRoomListSnapshot` +
+/// `ListRoomListSessions`), while retaining the full baseline for exact subsequent deltas.
+/// Large live deltas are split into bounded `RoomListRowsChanged` chunks.
+pub fn room_list_rows_changed_events(
+    snapshot: RoomListSnapshot,
+    previous_snapshot: Option<&RoomListSnapshot>,
+) -> Vec<KernelEvent> {
+    let Some(event) = room_list_rows_changed_event(snapshot, previous_snapshot) else {
+        return Vec::new();
+    };
+    let encoded_len = serde_json::to_vec(&event)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX);
+    if encoded_len <= ROOM_LIST_ROWS_EVENT_MAX_BYTES {
+        return vec![event];
+    }
+    if previous_snapshot.is_none() {
+        return Vec::new();
+    }
+    chunk_room_list_rows_changed(event)
+}
+
 pub fn room_list_changed_event(
     snapshot: &RoomListSnapshot,
     previous_snapshot: Option<&RoomListSnapshot>,
@@ -782,13 +1000,16 @@ pub struct RoomListEventProjection {
 impl RoomListEventProjection {
     pub fn project(&mut self, snapshot: RoomListSnapshot) -> Vec<KernelEvent> {
         let inventory_event = room_list_changed_event(&snapshot, self.previous_snapshot.as_ref());
-        let rows_event =
-            room_list_rows_changed_event(snapshot.clone(), self.previous_snapshot.as_ref());
+        let mut events =
+            room_list_rows_changed_events(snapshot.clone(), self.previous_snapshot.as_ref());
         self.previous_snapshot = Some(snapshot);
-        [rows_event, inventory_event]
-            .into_iter()
-            .flatten()
-            .collect()
+        if !events
+            .iter()
+            .any(|event| matches!(event, KernelEvent::RoomListChanged { .. }))
+        {
+            events.extend(inventory_event);
+        }
+        events
     }
 }
 
