@@ -5,9 +5,10 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { JSDOM } from "jsdom"
-import { createStore, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type OutlineKernel } from "@chariox/terminal-domain"
+import { createStore, type ComponentUpdateLine, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type OutlineKernel } from "@chariox/terminal-domain"
 import { LOCAL_DAEMON_PROTOCOL_VERSION } from "@chariox/kernel-client/kernel-types"
 
+import type { ComponentUpdates } from "./use-component-updates.js"
 import { OpenSoftwareUpdateContext } from "../open-surface-contexts.js"
 import { ReloadNotice } from "../shell-toasts.js"
 import { UiSurface } from "./ui-surface.js"
@@ -81,9 +82,13 @@ function makeNavigator(kernels: Map<KernelId, FakeKernel>) {
   }
 }
 
-function createDomEnv(t: test.TestContext, sharedLocalStorage?: Map<string, string>) {
+function createDomEnv(t: test.TestContext, sharedLocalStorage?: Map<string, string>, opts: { readonly compact?: boolean } = {}) {
   const dom = new JSDOM(`<!doctype html><html><body><div class="shell" id="host"><textarea data-prompt-input></textarea><div id="root"></div></div></body></html>`, { url: "https://chariox.test/" })
-  ;(dom.window as unknown as { matchMedia?: unknown }).matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
+  ;(dom.window as unknown as { matchMedia?: unknown }).matchMedia = (query: string) => ({
+    matches: Boolean(opts.compact && query.includes("700px")),
+    addEventListener() {},
+    removeEventListener() {},
+  })
   if (sharedLocalStorage) {
     const storage: Storage = {
       get length() { return sharedLocalStorage.size },
@@ -143,6 +148,7 @@ async function renderSurface(
     readonly onReloadPage?: () => void
     readonly snapshotRoomId?: string
     readonly principal?: string | null
+    readonly componentUpdates?: Pick<ComponentUpdates, "view" | "machineIdForKernel" | "reportedForMachine" | "check"> | null
   } = {},
 ) {
   const snapshot = opts.snapshotRoomId
@@ -163,6 +169,7 @@ async function renderSurface(
           outline={outline}
           enabled={true}
           principal={opts.principal}
+          {...(opts.componentUpdates !== undefined ? { componentUpdates: opts.componentUpdates } : {})}
           context={null}
           snapshot={snapshot}
           presence={createStore<UiPresence>(noPresence)}
@@ -172,6 +179,39 @@ async function renderSurface(
     )
   })
   await settle()
+}
+
+function makeFakeComponentUpdates(opts: {
+  readonly lines?: readonly ComponentUpdateLine[]
+  readonly reportedMachines?: ReadonlySet<string>
+  readonly onCheck?: () => void
+} = {}): Pick<ComponentUpdates, "view" | "machineIdForKernel" | "reportedForMachine" | "check"> {
+  const lines = opts.lines ?? []
+  return {
+    view: { machines: [], lines, count: lines.length },
+    machineIdForKernel: id => (id ? `machine-${id}` : null),
+    reportedForMachine: machineId => (opts.reportedMachines ? Boolean(machineId && opts.reportedMachines.has(machineId)) : true),
+    check: () => { opts.onCheck?.() },
+  }
+}
+
+function makeUpdateLine(kernelId: string, componentId: string, status: "available" | "manual" | "failed" | "applying" = "available"): ComponentUpdateLine {
+  return {
+    reportedBy: kernelId as KernelId,
+    machineName: kernelId,
+    entry: {
+      installId: `install-${kernelId}-${componentId}`,
+      machineId: `machine-${kernelId}`,
+      componentId,
+      servingKernelIds: [kernelId as KernelId],
+      installedVersion: "0.1.1-staging.1",
+      availableVersion: "0.1.3",
+      status,
+      manualInstruction: null,
+      failure: null,
+      revision: 1,
+    },
+  }
 }
 
 test("Row 2572 (Miguel): older machine notice never offers Reload, and after X stays gone across reload, another Room, and lost connection", async t => {
@@ -494,4 +534,175 @@ test("Row 2572: browser-stored dismissal is scoped per person", async t => {
   await settle()
   await renderSurface(root, host, navigator, [makeOutlineKernel(mac.id, mac.name, "connected", oldProtocol)], { principal: "person-b" })
   assert.ok(dom.window.document.querySelector("[data-reload-notice]"), "person B must still see the notice once in the same browser")
+})
+
+test("Row 2572 point 1: phone 390px uses compact one-row wording, Update button, and truncatable name span", async t => {
+  const { dom, root, host } = createDomEnv(t, undefined, { compact: true })
+  const oldProtocol = LOCAL_DAEMON_PROTOCOL_VERSION - 1
+  const m1 = createFakeKernel("mac-p1", "ns3042610", oldProtocol)
+  const m2 = createFakeKernel("mac-p2", "Studio Two", oldProtocol)
+  const m3 = createFakeKernel("mac-p3", "Studio Three", oldProtocol)
+  const kernels = new Map<KernelId, FakeKernel>([[m1.id, m1], [m2.id, m2], [m3.id, m3]])
+  const navigator = makeNavigator(kernels)
+
+  await renderSurface(root, host, navigator, [makeOutlineKernel(m1.id, m1.name, "connected", oldProtocol)])
+  const single = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(single, "phone notice appears for one older machine")
+  assert.equal(single.querySelector(".reload-notice-message")?.textContent, "ns3042610 needs an update")
+  assert.equal(single.querySelector(".reload-notice-name")?.textContent, "ns3042610")
+  assert.equal(single.querySelector("[data-action='settings.open']")?.textContent, "Update")
+
+  await renderSurface(root, host, navigator, [
+    makeOutlineKernel(m1.id, m1.name, "connected", oldProtocol),
+    makeOutlineKernel(m2.id, m2.name, "connected", oldProtocol),
+    makeOutlineKernel(m3.id, m3.name, "connected", oldProtocol),
+  ])
+  const multi = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(multi, "phone notice stays visible for three older machines")
+  assert.equal(multi.querySelector(".reload-notice-message")?.textContent, "3 machines need an update")
+  assert.equal(multi.querySelector("[data-action='settings.open']")?.textContent, "Update")
+})
+
+test("Row 2572 point 2: Software Update button is only shown when Chariox can be updated there, never a dead end, and never a typed command", async t => {
+  const { dom, root, host } = createDomEnv(t)
+  const oldProtocol = LOCAL_DAEMON_PROTOCOL_VERSION - 1
+  const unpacked = createFakeKernel("mac-unpacked", "Unpacked Box", oldProtocol)
+  const setupMac = createFakeKernel("mac-setup", "Setup Box", oldProtocol)
+  const kernels = new Map<KernelId, FakeKernel>([[unpacked.id, unpacked], [setupMac.id, setupMac]])
+  const navigator = makeNavigator(kernels)
+  const updates: KernelId[] = []
+
+  // 1) Machine reports ONLY providers (Claude/Codex/OpenCode), NO Chariox update line -> NO Software Update button, plain half-sentence, no typed command.
+  const providersOnly = makeFakeComponentUpdates({
+    lines: [
+      makeUpdateLine(unpacked.id, "claude", "available"),
+      makeUpdateLine(unpacked.id, "codex", "available"),
+      makeUpdateLine(unpacked.id, "opencode", "available"),
+    ],
+    reportedMachines: new Set([`machine-${unpacked.id}`]),
+  })
+  await renderSurface(root, host, navigator, [makeOutlineKernel(unpacked.id, unpacked.name, "connected", oldProtocol)], {
+    updates,
+    componentUpdates: providersOnly,
+  })
+  const noButtonNotice = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(noButtonNotice, "older machine still shows its notice even without in-app updater")
+  assert.equal(noButtonNotice.querySelectorAll("[data-action='settings.open']").length, 0, "must NOT offer Software Update button when Software Update has no Chariox update for this machine")
+  assert.match(noButtonNotice.textContent ?? "", /Unpacked Box.*can't be updated from here/i)
+  assert.doesNotMatch(noButtonNotice.textContent ?? "", /--upgrade|curl|npm|brew|install\.sh|chariox-setup/i, "notice must never show a typed command")
+
+  // 2) Mixed group: unpacked first, Setup-installed second (HAS Chariox update line) -> button appears and selects the Setup-installed machine!
+  const withSetup = makeFakeComponentUpdates({
+    lines: [
+      makeUpdateLine(unpacked.id, "claude", "available"),
+      makeUpdateLine(setupMac.id, "chariox", "available"),
+    ],
+    reportedMachines: new Set([`machine-${unpacked.id}`, `machine-${setupMac.id}`]),
+  })
+  await renderSurface(root, host, navigator, [
+    makeOutlineKernel(unpacked.id, unpacked.name, "connected", oldProtocol),
+    makeOutlineKernel(setupMac.id, setupMac.name, "connected", oldProtocol),
+  ], {
+    updates,
+    componentUpdates: withSetup,
+  })
+  const btn = dom.window.document.querySelector<HTMLButtonElement>("[data-reload-notice] [data-action='settings.open']")
+  assert.ok(btn, "button appears when at least one older machine can be updated in Software Update")
+  await act(async () => { btn.click() })
+  assert.deepEqual(updates, [setupMac.id], "clicking Software Update must open the machine that actually has a Chariox update line")
+
+  // 3) Pending report -> does not flash a dead-end button before componentUpdates reports; once Chariox arrives, shows the button.
+  await act(async () => { root.render(null) })
+  await settle()
+  let checks = 0
+  const pending = makeFakeComponentUpdates({
+    lines: [],
+    reportedMachines: new Set(),
+    onCheck: () => { checks += 1 },
+  })
+  await renderSurface(root, host, navigator, [makeOutlineKernel(setupMac.id, setupMac.name, "connected", oldProtocol)], {
+    updates,
+    componentUpdates: pending,
+  })
+  assert.equal(dom.window.document.querySelectorAll("[data-reload-notice]").length, 0, "waits briefly for Software Update status instead of flashing a dead-end button")
+  assert.ok(checks >= 1, "asks componentUpdates to check for Chariox updates on mismatch")
+  await renderSurface(root, host, navigator, [makeOutlineKernel(setupMac.id, setupMac.name, "connected", oldProtocol)], {
+    updates,
+    componentUpdates: withSetup,
+  })
+  assert.ok(dom.window.document.querySelector("[data-reload-notice] [data-action='settings.open']"), "shows Software Update button once Chariox update line is reported")
+})
+
+test("Row 2572 point 3: at most ONE older-machine line per loaded page; later machines stay quiet until next page open", async t => {
+  const { dom, root, host } = createDomEnv(t)
+  const oldProtocol = LOCAL_DAEMON_PROTOCOL_VERSION - 1
+  const m1 = createFakeKernel("mac-first", "First Mac", oldProtocol)
+  const m2 = createFakeKernel("mac-second", "Second Mac", oldProtocol)
+  const m3 = createFakeKernel("mac-third", "Third Mac", oldProtocol)
+  const kernels = new Map<KernelId, FakeKernel>([[m1.id, m1], [m2.id, m2], [m3.id, m3]])
+  const navigator = makeNavigator(kernels)
+
+  // First older machine shows and is dismissed.
+  await renderSurface(root, host, navigator, [makeOutlineKernel(m1.id, m1.name, "connected", oldProtocol)])
+  const firstNotice = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(firstNotice, "first older machine shows once")
+  await act(async () => {
+    firstNotice.querySelector<HTMLButtonElement>("button[aria-label='Dismiss notification']")!.click()
+  })
+  assert.equal(dom.window.document.querySelectorAll("[data-reload-notice]").length, 0)
+
+  // Second and third older machines connect later on the SAME loaded page -> NO second line!
+  await renderSurface(root, host, navigator, [
+    makeOutlineKernel(m1.id, m1.name, "connected", oldProtocol),
+    makeOutlineKernel(m2.id, m2.name, "connected", oldProtocol),
+  ])
+  assert.equal(dom.window.document.querySelectorAll("[data-reload-notice]").length, 0, "second older machine connecting later on the same loaded page must NOT bring up a second line")
+
+  await renderSurface(root, host, navigator, [
+    makeOutlineKernel(m1.id, m1.name, "connected", oldProtocol),
+    makeOutlineKernel(m2.id, m2.name, "connected", oldProtocol),
+    makeOutlineKernel(m3.id, m3.name, "connected", oldProtocol),
+  ])
+  assert.equal(dom.window.document.querySelectorAll("[data-reload-notice]").length, 0, "third older machine connecting later on the same loaded page must NOT bring up a third line")
+
+  // Next time the page is opened (fresh mount), m1 stays gone, and m2 + m3 appear ONCE together!
+  await act(async () => { root.render(null) })
+  await settle()
+  await renderSurface(root, host, navigator, [
+    makeOutlineKernel(m1.id, m1.name, "connected", oldProtocol),
+    makeOutlineKernel(m2.id, m2.name, "connected", oldProtocol),
+    makeOutlineKernel(m3.id, m3.name, "connected", oldProtocol),
+  ])
+  const nextPageNotice = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(nextPageNotice, "later older machines may appear once the next time the page is opened")
+  assert.match(nextPageNotice.textContent ?? "", /\b2\b/, "only the 2 unseen later machines are counted, not the already-dismissed first one")
+  await act(async () => {
+    nextPageNotice.querySelector<HTMLButtonElement>("button[aria-label='Dismiss notification']")!.click()
+  })
+
+  // Reload again -> all three stay gone.
+  await act(async () => { root.render(null) })
+  await settle()
+  await renderSurface(root, host, navigator, [
+    makeOutlineKernel(m1.id, m1.name, "connected", oldProtocol),
+    makeOutlineKernel(m2.id, m2.name, "connected", oldProtocol),
+    makeOutlineKernel(m3.id, m3.name, "connected", oldProtocol),
+  ])
+  assert.equal(dom.window.document.querySelectorAll("[data-reload-notice]").length, 0, "all three machines stay gone once dismissed")
+})
+
+test("Row 2572 point 4: unknown-version mismatch uses plain English without internal jargon", async t => {
+  const { dom, root, host } = createDomEnv(t)
+  const mac = createFakeKernel("mac-same", "Studio Mac", LOCAL_DAEMON_PROTOCOL_VERSION)
+  const kernels = new Map<KernelId, FakeKernel>([[mac.id, mac]])
+  const navigator = makeNavigator(kernels)
+
+  await renderSurface(root, host, navigator, [makeOutlineKernel(mac.id, mac.name, "connected", LOCAL_DAEMON_PROTOCOL_VERSION)])
+  const notice = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(notice)
+  assert.equal(
+    notice.querySelector(".reload-notice-message")?.textContent,
+    "This page and Studio Mac run different versions, so agents can't open Apps here.",
+  )
+  assert.doesNotMatch(notice.textContent ?? "", /disagree about the available actions/i)
 })

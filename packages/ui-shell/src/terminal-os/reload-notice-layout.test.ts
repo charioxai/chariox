@@ -48,3 +48,23 @@ test("row 2916: ReloadNotice claims its own in-flow grid-area: notice row at 144
     ".toast must still never claim grid-area: notice (Row 1671)",
   )
 })
+
+test("row 2572: phone 390px reload notice stays a single row no taller than desktop and truncates long names with ellipsis", () => {
+  // Phone 390px reload-notice must stay single-row (nowrap) and truncate message/name with ellipsis.
+  assert.match(
+    phoneShellStyles,
+    /\.reload-notice\s*\{[^}]*flex-wrap:\s*nowrap;/,
+    "phone 390px .reload-notice must enforce flex-wrap: nowrap so it never wraps onto a second row",
+  )
+  assert.match(
+    terminalOsStyles,
+    /\.reload-notice-name\s*\{[^}]*text-overflow:\s*ellipsis;/,
+    "long machine names in .reload-notice must truncate with ellipsis",
+  )
+  // Phone 390px .reload-notice buttons must NOT inflate row height to --touch-target (44px).
+  assert.doesNotMatch(
+    phoneShellStyles,
+    /\.reload-notice\s+\.window-tab-action\s*\{[^}]*height:\s*var\(--touch-target\)/,
+    "phone 390px .reload-notice buttons must not inflate the notice height to --touch-target (44px)",
+  )
+})
