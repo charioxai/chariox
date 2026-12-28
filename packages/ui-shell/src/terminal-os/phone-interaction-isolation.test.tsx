@@ -14300,14 +14300,17 @@ test("1394 Wave 151: KernelRestartButton memoizes and KernelRestartButton/KeepMa
     assert.ok(keepDialog, "KeepMachineQuestion Overlay must render")
     assert.equal(keepDialog.contains(document.activeElement), false, "KeepMachineQuestion must defer compact phone Overlay focus off Frame 1")
 
-    // 3) WaitLine phone detail Overlay defers focus off Frame 1.
+    // 3) WaitLine phone detail Overlay defers focus off Frame 1 (Row 2725: 1-task waits stay non-expandable; 2+ tasks open the Wait sheet).
     outside.focus()
     await act(async () => {
       root.render(
         <WaitLine
           title="Waiting on build"
           status="running"
-          events={[{ id: "e1", label: "build", sinceMs: Date.now() - 2000 } as unknown as Parameters<typeof WaitLine>[0]["events"][number]]}
+          events={[
+            { id: "e1", label: "build", sinceMs: Date.now() - 2000 } as unknown as Parameters<typeof WaitLine>[0]["events"][number],
+            { id: "e2", label: "deploy", sinceMs: Date.now() - 1000 } as unknown as Parameters<typeof WaitLine>[0]["events"][number],
+          ]}
           goalOwned={false}
         />,
       )
