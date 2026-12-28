@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{refusal, RegistrationMismatch, Stream, Surface, UiClient, UiSurfaceError, UiSurfaces};
+use super::{
+    refusal, RegistrationMismatch, Stream, Surface, UiClient, UiSurfaceError, UiSurfaces,
+    VersionAdvice,
+};
 use crate::local::UiSurfaceKind;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -122,6 +125,7 @@ fn open_clients<'a>(
 struct MismatchedClient<'a> {
     id: &'a str,
     mismatch: &'a RegistrationMismatch,
+    advice: VersionAdvice,
 }
 
 impl MismatchedClient<'_> {
@@ -155,7 +159,7 @@ fn mismatched_clients<'a>(
     live: &[OpenClient<'_>],
     audience: &UiAudience<'_>,
 ) -> Vec<MismatchedClient<'a>> {
-    let mut by_client: BTreeMap<&str, &RegistrationMismatch> = BTreeMap::new();
+    let mut by_client: BTreeMap<&str, MismatchedClient<'_>> = BTreeMap::new();
     for stream in streams {
         if stream.surface.is_some()
             || !(audience.person)(&stream.owner.person)
@@ -164,13 +168,18 @@ fn mismatched_clients<'a>(
             continue;
         }
         if let Some(mismatch) = stream.mismatch.as_ref() {
-            by_client.entry(&stream.owner.id).or_insert(mismatch);
+            let id = stream.owner.id.as_str();
+            let client = by_client.entry(id).or_insert(MismatchedClient {
+                id,
+                mismatch,
+                advice: mismatch.advice,
+            });
+            if client.advice != mismatch.advice {
+                client.advice = VersionAdvice::Unknown;
+            }
         }
     }
-    by_client
-        .into_iter()
-        .map(|(id, mismatch)| MismatchedClient { id, mismatch })
-        .collect()
+    by_client.into_values().collect()
 }
 
 fn version_mismatch(
@@ -183,9 +192,14 @@ fn version_mismatch(
         .map(|client| client.label())
         .collect::<Vec<_>>()
         .join(", ");
-    let reason = mismatched
-        .first()
-        .map_or("action catalogue mismatch", |c| c.mismatch.reason.as_str());
+    let advice = mismatched.first().map_or(VersionAdvice::Unknown, |first| {
+        let advice = first.advice;
+        if mismatched.iter().all(|client| client.advice == advice) {
+            advice
+        } else {
+            VersionAdvice::Unknown
+        }
+    });
     let others = if open.is_empty() {
         String::new()
     } else {
@@ -198,7 +212,8 @@ fn version_mismatch(
             "UI_CLIENT_VERSION_MISMATCH"
         },
         format!(
-            "{what} ({labels}) is open on an older web version whose UI actions do not match this machine ({reason}); nothing was queued. It reloads once idle, or the person can reload the page.{others}"
+            "{what} ({labels}) is open, but nothing was queued. {}{others}",
+            advice.reason()
         ),
     )
 }
@@ -249,8 +264,8 @@ impl UiSurfaces {
                 "focused": false,
                 "mismatch": client.mismatch.reason,
                 "outdated": true,
-                "reason": format!("open on an older web version whose UI actions do not match this machine ({}); waiting to reload", client.mismatch.reason),
-                "action_required": "reload_page",
+                "reason": client.advice.reason(),
+                "action_required": client.advice.action(),
             }));
         }
         if let Some(origin) = origin.filter(|origin| {
@@ -278,7 +293,7 @@ impl UiSurfaces {
                 .map(|client| client.label())
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("none (open screens needing page reload: {labels})")
+            format!("screens with incompatible actions: {labels}")
         } else {
             listed(&all)
         };

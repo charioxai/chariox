@@ -160,7 +160,51 @@ enum ReattachState {
     Ended,
 }
 
+// Screen metadata can explain a refusal. It never decides whether to accept a
+// registration or an action. Equal protocols do not order different catalogues.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VersionAdvice {
+    ReloadPage,
+    UpdateMachine,
+    Unknown,
+}
+
+impl VersionAdvice {
+    fn from_state(state: Option<&Value>) -> Self {
+        let Some(page) = state
+            .and_then(|state| state.get("page_protocol"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+        else {
+            return Self::Unknown;
+        };
+        match page.cmp(&crate::local::LOCAL_DAEMON_PROTOCOL_VERSION) {
+            std::cmp::Ordering::Less => Self::ReloadPage,
+            std::cmp::Ordering::Greater => Self::UpdateMachine,
+            std::cmp::Ordering::Equal => Self::Unknown,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::ReloadPage => "This screen uses an older web version. Ask the person to reload the page so agents can open Apps.",
+            Self::UpdateMachine => "This machine is older than the page. Update this machine so agents can open Apps.",
+            Self::Unknown => "The page and this machine are on different versions. Their actions do not match.",
+        }
+    }
+
+    fn action(self) -> Option<&'static str> {
+        match self {
+            Self::ReloadPage => Some("reload_page"),
+            Self::UpdateMachine => Some("update_machine"),
+            Self::Unknown => None,
+        }
+    }
+}
+
 struct RegistrationMismatch {
+    advice: VersionAdvice,
     name: Option<String>,
     kind: Option<UiSurfaceKind>,
     decode_failed: bool,
@@ -458,7 +502,7 @@ impl UiSurfaces {
     pub fn register(
         &self,
         client: &UiClient,
-        request: RegisterUiSurfaceRequest,
+        mut request: RegisterUiSurfaceRequest,
     ) -> Result<String, UiSurfaceError> {
         let name = request.name.trim();
         if client.id.is_empty()
@@ -474,6 +518,7 @@ impl UiSurfaces {
         let focused_at_ms = checked_state(&request.state)?;
         if let Err(mismatch) = checked_registrations(&request.registrations) {
             let reason = mismatch.to_string();
+            let advice = VersionAdvice::from_state(Some(&request.state));
             let mut registry = self.lock();
             if let Some(stream) = registry
                 .streams
@@ -484,13 +529,18 @@ impl UiSurfaces {
                     name: Some(name.to_owned()),
                     kind: Some(request.kind),
                     decode_failed: false,
+                    advice,
                     reason: reason.clone(),
                 });
             }
             return Err(refusal(
                 "ui_action_mismatch",
-                format!("{reason}; page and machine versions do not match — reload the page to register this screen"),
+                format!("{} ({reason})", advice.reason()),
             ));
+        }
+        // Keep the registration hint out of the state agents read and watch.
+        if let Some(state) = request.state.as_object_mut() {
+            state.remove("page_protocol");
         }
         let id = format!("uis-{:032x}", rand::random::<u128>());
         let mut registry = self.lock();
@@ -621,7 +671,9 @@ impl UiSurfaces {
         name: Option<String>,
         kind: Option<UiSurfaceKind>,
         reason: String,
+        state: Option<&Value>,
     ) {
+        let advice = VersionAdvice::from_state(state);
         let mut registry = self.lock();
         if let Some(sub_id) = subscription_id {
             if let Some(stream) = registry
@@ -631,6 +683,7 @@ impl UiSurfaces {
             {
                 stream.mismatch = Some(RegistrationMismatch {
                     decode_failed: true,
+                    advice,
                     name,
                     kind,
                     reason,
@@ -642,6 +695,7 @@ impl UiSurfaces {
             if stream.owner == *client && stream.surface.is_none() {
                 stream.mismatch = Some(RegistrationMismatch {
                     decode_failed: true,
+                    advice,
                     name: name.clone(),
                     kind,
                     reason: reason.clone(),

@@ -4,6 +4,7 @@
 // carries out the calls agents send it (UI plan part C, C0). A pop-out is part of its opener's screen and registers nothing.
 // The shell loads it as its own chunk at mount (ui-surface-chunk.tsx), not in its first paint.
 import { createElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from "react"
+import { LOCAL_DAEMON_PROTOCOL_VERSION } from "@chariox/kernel-client/kernel-types"
 import { pendingKernelRemovalsResource, type KernelId, type Navigator, type OutlineKernel, type Store } from "@chariox/terminal-domain"
 import { activeDesk, activeTabForFrame, type ShellState } from "@chariox/terminal-os-model"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
@@ -100,7 +101,9 @@ function tryAutoReloadOnce(view: Window, host: HTMLElement, reloadKey: string, r
 }
 
 export interface ReloadNoticeProps {
-  readonly names: string
+  readonly kernelId: KernelId
+  readonly name: string
+  readonly older: "machine" | "page" | null
   readonly onReload: () => void
   readonly onDismiss: () => void
 }
@@ -125,7 +128,7 @@ export interface UiSurfaceProps {
   readonly onReloadPage?: () => void
 }
 
-/** Draws nothing unless a kernel refused this page's version, in which case it offers a Reload toast. */
+/** Draws nothing unless a kernel refused this page's version, in which case it names the side that needs updating. */
 export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows, ReloadNotice, onReloadPage }: UiSurfaceProps): ReactElement | null {
   const view = host.ownerDocument.defaultView!
   const data = useOptionalDataStore()
@@ -151,14 +154,12 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
     } : null
   })
   const latestSurfaceOpened = useRef(onSurfaceOpened)
-  const latestOutline = useRef(outline)
   const latestReloadPage = useRef<() => void>(() => view.location.reload())
   useLayoutEffect(() => {
     latestSurfaceOpened.current = onSurfaceOpened
-    latestOutline.current = outline
     latestReloadPage.current = onReloadPage ?? (() => view.location.reload())
   })
-  const [mismatches, setMismatches] = useState<ReadonlyMap<KernelId, { readonly kernelName: string; readonly key: string }>>(() => new Map())
+  const [mismatches, setMismatches] = useState<ReadonlyMap<KernelId, { readonly older: ReloadNoticeProps["older"]; readonly key: string }>>(() => new Map())
   const [dismissedMismatchKeys, setDismissedMismatchKeys] = useState<ReadonlySet<string>>(() => new Set())
   const identity = useMemo(() => uiClientIdentity(view), [view])
   const uiHost = useMemo(() => createShellUiHost({
@@ -173,11 +174,13 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
     host: uiHost,
     log: (message, detail) => reportBackgroundReadError(`ui-surface.${message}`, new Error(JSON.stringify(detail))),
     onMismatch: (mismatch: UiSurfaceMismatch) => {
-      const kernelName = latestOutline.current.find(kernel => kernel.id === mismatch.kernelId)?.name ?? mismatch.kernelId
+      const { protocol } = mismatch
+      const older = protocol === null || !Number.isSafeInteger(protocol) || protocol <= 0 || protocol === LOCAL_DAEMON_PROTOCOL_VERSION
+        ? null : protocol < LOCAL_DAEMON_PROTOCOL_VERSION ? "machine" : "page"
       const key = mismatchReloadKey(mismatch.kernelId, mismatch.protocol)
       setMismatches(current => {
         const next = new Map(current)
-        next.set(mismatch.kernelId, { kernelName, key })
+        next.set(mismatch.kernelId, { older, key })
         return next
       })
       setDismissedMismatchKeys(current => {
@@ -186,7 +189,7 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
         next.delete(key)
         return next
       })
-      tryAutoReloadOnce(view, host, key, () => latestReloadPage.current())
+      if (older === "page") tryAutoReloadOnce(view, host, key, () => latestReloadPage.current())
     },
     onMismatchCleared: kernelId => {
       clearMismatchReloadKeys(view, kernelId)
@@ -325,20 +328,17 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
     lastPublishedRef.current = { hub, stateKey }
     hub.setState(uiState)
   }, [hub, snapshot, roomNotice, shows, browserChrome, links, identity, focusedAtMs, viewport, visibleRev, view])
-  const visibleMismatches = [...mismatches.values()].filter(entry => !dismissedMismatchKeys.has(entry.key))
-  if (!ReloadNotice || visibleMismatches.length === 0) return null
-  const names = visibleMismatches.map(entry => entry.kernelName).join(", ")
-  const mismatchKey = visibleMismatches.map(entry => entry.key).join("\n")
+  // Each notice has one remedy and one machine. Dismissal leaves other
+  // mismatches pending, including ones which need the opposite remedy.
+  const visible = [...mismatches].find(([, entry]) => !dismissedMismatchKeys.has(entry.key))
+  if (!ReloadNotice || !visible) return null
+  const [kernelId, { key, older }] = visible
   return createElement(ReloadNotice, {
-    key: mismatchKey,
-    names,
+    key,
+    kernelId,
+    name: outline.find(kernel => kernel.id === kernelId)?.name ?? kernelId,
+    older,
     onReload: () => latestReloadPage.current(),
-    onDismiss: () => {
-      setDismissedMismatchKeys(current => {
-        const next = new Set(current)
-        for (const entry of visibleMismatches) next.add(entry.key)
-        return next
-      })
-    },
+    onDismiss: () => setDismissedMismatchKeys(current => new Set(current).add(key)),
   })
 })

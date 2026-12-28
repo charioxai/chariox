@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shell-level toast and delete-Undo subscriptions isolated from the root shell component.
-import { memo, useLayoutEffect, useRef } from "react"
+import { memo, useContext, useLayoutEffect, useRef } from "react"
 import { agentsOfRoom, createStore, type Navigator } from "@chariox/terminal-domain"
 import type { ReloadNoticeProps } from "./data/ui-surface.js"
 import type { DownloadAnnouncement } from "./download-announcement.js"
 import type { ShellNotice } from "./shell-notice.js"
+import { OpenSoftwareUpdateContext } from "./open-surface-contexts.js"
 import { ActionControl } from "./action-control.js"
 import { FloatingUndoToast } from "./floating-undo-toast.js"
 import { useMessagePlace } from "./message-place.js"
@@ -13,15 +14,25 @@ import { useStore } from "./use-store.js"
 
 const emptyAgentDeletes = createStore<ReturnType<Navigator["prompts"]["pendingDeletes"]["get"]>>([])
 
-export function ReloadNotice({ names, onReload, onDismiss }: ReloadNoticeProps) {
-  return (
-    <Toast
-      message={`This page and ${names} are on different versions. Reload the page so agents can open Apps here.`}
-      persistent
-      action={{ label: "Reload", onClick: onReload, actionId: "shell.reload" }}
-      onDismiss={onDismiss}
-    />
-  )
+export function ReloadNotice({ kernelId, name, older, onReload, onDismiss }: ReloadNoticeProps) {
+  const openUpdate = useContext(OpenSoftwareUpdateContext)
+  if (older === "machine") return <Toast
+    message={`Update ${name} so agents can open Apps on this page.`}
+    persistent
+    action={openUpdate ? { label: "Software Update", onClick: () => openUpdate(kernelId), actionId: "settings.open" } : undefined}
+    onDismiss={onDismiss}
+  />
+  if (older === "page") return <Toast
+    message={`This page is older than ${name}. Reload it so agents can open Apps here.`}
+    persistent
+    action={{ label: "Reload", onClick: onReload, actionId: "shell.reload" }}
+    onDismiss={onDismiss}
+  />
+  return <Toast
+    message={`This page and ${name} disagree about the available actions. Agents cannot open Apps here.`}
+    persistent
+    onDismiss={onDismiss}
+  />
 }
 
 export interface ShellToastsProps {
