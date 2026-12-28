@@ -99,14 +99,21 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
         const turn = turns[i] as HTMLElement
         if (turn.getBoundingClientRect().bottom <= top + 32) continue
         const items = turn.querySelectorAll<HTMLElement>("[data-entry-key], [data-turn-prompt], .ap-md > *")
+        // The rest of a cut answer is drawn at its mark and carries down whatever stands below it. While a mark is below the reader, only
+        // what stands above it holds their place, if need be the block they are in the middle of.
+        const mark = [...turn.querySelectorAll<HTMLElement>("[data-answer-rest]")].find(rest => rest.getBoundingClientRect().top >= top)
+        let above: { readonly element: HTMLElement; readonly top: number } | null = null
         for (let j = 0; j < items.length; j += 1) {
           const item = items[j]!
+          if (mark && (mark.compareDocumentPosition(item) & 4) !== 0) break
           const rect = item.getBoundingClientRect()
           if (rect.bottom > top + 32 && rect.top >= top) {
             found = { element: item, top: rect.top, scrollTop, measuredScrollTop: scrollTop }
             break
           }
+          above = { element: item, top: rect.top }
         }
+        if (!found && mark && above) found = { ...above, scrollTop, measuredScrollTop: scrollTop }
       }
     }
     if (!found) {
