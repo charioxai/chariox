@@ -78,3 +78,29 @@ async fn read_retries_keep_sequence_and_stop_revokes_a_pending_child_question() 
     assert!(!live.finish(&question, true));
     assert!(!child.await);
 }
+
+#[tokio::test]
+async fn only_the_first_bound_reply_satisfies_a_waiter_and_disconnect_revokes_it() {
+    let service = Arc::new(Service::default());
+    let (connection, mut incoming) = service.connect();
+    let link = service.channel().unwrap();
+    let probe = || service.call(&link, "person", "desk", Operation::Probe);
+    let mut call = Box::pin(probe());
+    assert!(tokio::time::timeout(Duration::from_millis(10), &mut call)
+        .await
+        .is_err());
+    let id = incoming.try_recv().unwrap().spoken_op_id;
+    service.deliver(&id, "other", "desk", Kind::Probe, Outcome::Refused);
+    service.deliver(&id, "person", "other", Kind::Probe, Outcome::Refused);
+    service.deliver(&id, "person", "desk", Kind::Read, Outcome::Refused);
+    service.deliver(&id, "person", "desk", Kind::Probe, Outcome::Ready);
+    service.deliver(&id, "person", "desk", Kind::Probe, Outcome::Refused);
+    assert!(matches!(call.await, Some(Outcome::Ready)));
+    let mut next = Box::pin(probe());
+    assert!(tokio::time::timeout(Duration::from_millis(10), &mut next)
+        .await
+        .is_err());
+    service.deliver(&id, "person", "desk", Kind::Probe, Outcome::Ready);
+    drop(connection);
+    assert!(next.await.is_none());
+}

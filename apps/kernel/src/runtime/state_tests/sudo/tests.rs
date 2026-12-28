@@ -3100,3 +3100,63 @@ async fn row1161_owner_sudo_card_names_agent_and_omits_kernel_word() {
     assert!(pending.await.unwrap().is_err());
     f.state.owned.sweep_kernel_operation_interactions(true);
 }
+
+#[tokio::test]
+async fn phone_authorization_survives_the_reach_recheck_only_for_the_waiting_call() {
+    let f = fixture();
+    let reach = f.state.reach_caller_for_run(f.run.id()).unwrap();
+    let room = f
+        .state
+        .owned
+        .session_store
+        .get_session(&f.request.session_id)
+        .unwrap();
+    let id = "spoken-reach";
+    let prompt = PromptQueueItem::new(
+        id,
+        &f.request.attachment_id,
+        &reach.agent_id,
+        "Answer",
+        PromptStatus::Queued,
+    );
+    f.state.remote_turn_for_test(id, true);
+    f.state
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt_with_queue_policy(&room, prompt, false, false)
+        .unwrap();
+    let request = LocalDaemonRequest::RespondToInteraction(
+        serde_json::from_value(serde_json::json!({
+            "session_id": room.id(), "interaction_id": "routine-question", "choice_id": "yes"
+        }))
+        .unwrap(),
+    );
+    for gateway in [false, true] {
+        let mut call = Box::pin(
+            f.state
+                .wait_and_authorize_reach(&reach.id, &request, gateway),
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut call)
+            .await
+            .is_err());
+        let question = f.state.phone_question_for_test(id).unwrap();
+        assert!(f.state.phone_finish_for_test(id, &question, true));
+        call.await.unwrap();
+        assert!(f
+            .state
+            .authorize_gateway_request(&reach.id, &request)
+            .is_err());
+        assert!(f
+            .state
+            .authorize_reach_request(&reach.id, &request)
+            .is_err());
+    }
+    let mut call = Box::pin(f.state.wait_and_authorize_reach(&reach.id, &request, true));
+    assert!(tokio::time::timeout(Duration::from_millis(20), &mut call)
+        .await
+        .is_err());
+    let question = f.state.phone_question_for_test(id).unwrap();
+    assert!(f.state.phone_finish_for_test(id, &question, true));
+    f.state.stop_remote_for_test(id);
+    assert!(call.await.is_err());
+}
