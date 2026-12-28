@@ -752,10 +752,11 @@ impl DaemonApp {
             .map(|session| session.id().to_string())
             .collect::<Vec<_>>();
         let mut repaired_session_focus_count = 0usize;
-        let mut reconciled_runtime_state = false;
         for session_id in session_ids {
             // Live Working status is projected from active turns; clear any stale
-            // stored Working/processing flag restored from disk before focus repair.
+            // stored Working/processing flag restored from disk in memory before focus
+            // repair without forcing a full synchronous startup snapshot for this alone
+            // (row 2902). Any real recovery or subsequent snapshot persists the cleared flags.
             let focused_agent_id = self
                 .sessions
                 .get_session(&session_id)
@@ -780,7 +781,6 @@ impl DaemonApp {
                     session.set_agents(self.agents.get_session_agents(&session_id));
                     self.update_session_projection(session);
                 }
-                reconciled_runtime_state = true;
             }
             if self
                 .agents
@@ -796,6 +796,7 @@ impl DaemonApp {
         }
 
         let sessions = self.sessions.read().store().list();
+        let mut reconciled_runtime_state = false;
         let settling_runs = self
             .durable_state
             .pending_remote_prompt_settlements()?
