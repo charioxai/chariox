@@ -1591,4 +1591,95 @@ mod tests {
                 && subscription.kind == "workflow.output.final"
         }));
     }
+
+    #[test]
+    fn row2908_unreadable_incoming_transfer_list_is_kept_beside_and_ordinary_bootstrap_starts() {
+        let state_dir = TestTempDir::new("row2908-incoming-transfers");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        let transfers_root = config
+            .private_runtime_state_root()
+            .join("managed-context-transfers");
+        std::fs::create_dir_all(transfers_root.join("staging")).expect("create staging dir");
+        std::fs::create_dir_all(transfers_root.join("archives")).expect("create archives dir");
+        std::fs::write(transfers_root.join("state.json"), b"{corrupt-state")
+            .expect("seed corrupt state.json");
+        std::fs::write(
+            transfers_root.join("owner-transfers.json"),
+            b"{corrupt-owner",
+        )
+        .expect("seed corrupt owner-transfers.json");
+        std::fs::write(transfers_root.join("staging/keep-staging.bin"), b"staging")
+            .expect("seed staging sentinel");
+        std::fs::write(transfers_root.join("archives/keep-archive.bin"), b"archive")
+            .expect("seed archive sentinel");
+
+        let _app = DaemonApp::bootstrap(config)
+            .expect("unreadable incoming transfer list must not block ordinary kernel startup");
+
+        let find_backup = |prefix: &str| {
+            std::fs::read_dir(&transfers_root)
+                .expect("read transfers dir")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(prefix))
+                })
+                .collect::<Vec<_>>()
+        };
+        let state_backups = find_backup("state.json.damaged-");
+        assert_eq!(state_backups.len(), 1, "old state.json must be kept beside");
+        assert_eq!(
+            std::fs::read(&state_backups[0]).expect("preserved state.json"),
+            b"{corrupt-state"
+        );
+        let owner_backups = find_backup("owner-transfers.json.damaged-");
+        assert_eq!(
+            owner_backups.len(),
+            1,
+            "old owner-transfers.json must be kept beside"
+        );
+        assert_eq!(
+            std::fs::read(&owner_backups[0]).expect("preserved owner-transfers.json"),
+            b"{corrupt-owner"
+        );
+        assert_eq!(
+            std::fs::read(transfers_root.join("staging/keep-staging.bin"))
+                .expect("staging files must not be deleted"),
+            b"staging"
+        );
+        assert_eq!(
+            std::fs::read(transfers_root.join("archives/keep-archive.bin"))
+                .expect("archive files must not be deleted"),
+            b"archive"
+        );
+    }
+
+    #[test]
+    fn row2908_remote_lease_worker_still_refuses_corrupt_incoming_transfer_list() {
+        let state_dir = TestTempDir::new("row2908-lease-worker");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        config.remote_lease_capacity = Some(1);
+        let transfers_root = config
+            .private_runtime_state_root()
+            .join("managed-context-transfers");
+        std::fs::create_dir_all(&transfers_root).expect("create transfers dir");
+        std::fs::write(transfers_root.join("state.json"), b"{corrupt-state")
+            .expect("seed corrupt state.json");
+
+        let error = match DaemonApp::bootstrap(config) {
+            Ok(_) => {
+                panic!("remote lease worker must still refuse corrupt incoming transfer state")
+            }
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, DaemonError::ManagedContext { .. }),
+            "expected managed-context transfer error, got {error:?}"
+        );
+    }
 }
