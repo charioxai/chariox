@@ -2101,7 +2101,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }
     }
   }, [id, current.text, revision, phone.active])
-  useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight)
+  useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight, revision)
   const onResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.pointerType !== "touch") return
     const element = input.current

@@ -88,6 +88,9 @@ export function useComposerSize(
   hasSkillChips = false,
   hasStorageNote = false,
   manualHeight: number | null = null,
+  // The Prompt bar's redraw count. The text is read from a ref, so a redraw React drops can show newer text than the count:
+  // React notes that redraw's dependencies without running the effect, and the redraw that stays must still measure.
+  drawn = 0,
 ): void {
   const measureRef = useRef<{
     element: HTMLTextAreaElement | null
@@ -325,5 +328,5 @@ export function useComposerSize(
         view.removeEventListener("resize", scheduleResize)
       },
     }
-  }, [composer, text, attachments, phone, expanded, hasSkillChips, hasStorageNote, manualHeight])
+  }, [composer, text, attachments, phone, expanded, hasSkillChips, hasStorageNote, manualHeight, drawn])
 }
