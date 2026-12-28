@@ -878,7 +878,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     notice: shownNotice,
     desktopApps: machineApps,
   } : null, [readyState, uiSurfaceOutline, dock.preferences.kept, dock.preferences.hidden, dock.reveal.revealed, badges, agentsPanel.open, agentsPanel.controls.pinned, agentsPanel.controls.width, uiSurfaceTheme, compact, totals, topBarAutoHide, headersHidden, fullscreen.active, shownNotice, machineApps])
-  const uiSurface = <UiSurface ReloadNotice={ReloadNotice} host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} principal={session.status === "ready" ? session.principal : null} presence={uiPresence} panelShows={panelShows}
+  const uiSurface = <UiSurface ReloadNotice={ReloadNotice} host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} principal={session.status === "ready" ? session.principal : null} componentUpdates={componentUpdates} presence={uiPresence} panelShows={panelShows}
     onSurfaceOpened={floating ? parkPhoneAssistant : undefined}
     context={session.status === "ready" && change ? {
       state: session.state, change: edit => flushSync(() => change(edit)), outline, currentKernel: selectedMachine.kernel, openers: actions,

@@ -434,10 +434,13 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .signed-out-status .placeholder-view p:empty { display: none; }
 .terminal-os .local-restarted-notice { grid-area: notice; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 var(--density-pad-block); padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); background: var(--panel); color: var(--ink); line-height: 1.4; text-align: center; }
 .terminal-os .local-restarted-notice > span { color: var(--muted); }
-.terminal-os .reload-notice { grid-area: notice; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--density-pad-block) var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); background: var(--panel); color: var(--ink); line-height: 1.4; text-align: center; }
-.terminal-os .reload-notice > span { min-width: 0; overflow-wrap: anywhere; }
+.terminal-os .reload-notice { grid-area: notice; display: flex; flex-wrap: nowrap; align-items: center; justify-content: center; gap: var(--density-pad-block) var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); background: var(--panel); color: var(--ink); line-height: 1.4; text-align: center; min-width: 0; }
+.terminal-os .reload-notice > .reload-notice-message { display: block; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.terminal-os .reload-notice > .reload-notice-message.reload-notice-split { display: inline-flex; align-items: baseline; text-overflow: clip; }
+.terminal-os .reload-notice-name { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .reload-notice-tail { flex: 0 0 auto; white-space: pre; }
 .terminal-os .reload-notice-actions { display: inline-flex; align-items: center; gap: var(--density-pad-block); flex: 0 0 auto; }
-.terminal-os .reload-notice .window-tab-action { width: auto; min-width: var(--size-24); padding: 0 var(--size-6); flex: 0 0 auto; color: inherit; }
+.terminal-os .reload-notice .window-tab-action { width: auto; min-width: var(--size-24); height: var(--size-24); padding: 0 var(--size-6); flex: 0 0 auto; color: inherit; }
 .terminal-os .kernel-status-dot.connecting, .terminal-os .kernel-status-dot.reconnecting { position: relative; background: transparent; color: var(--muted); }
 .terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { width: calc(var(--px) * 11); height: calc(var(--px) * 11); flex: 0 0 calc(var(--px) * 11); border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 24%, transparent); border-top-color: currentColor; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) linear infinite; }
 @keyframes kernel-dot-spin { to { transform: rotate(360deg); } }

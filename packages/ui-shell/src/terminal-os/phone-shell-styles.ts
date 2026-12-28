@@ -67,7 +67,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell[data-phone-window="true"][data-reload-notice="true"] > .reload-notice { margin-top: calc(60 * var(--px) + env(safe-area-inset-top)); }
   .terminal-os .shell:not([data-phone-window="true"])[data-reload-notice="true"] > .reload-notice { margin-top: var(--system-row-h); }
   .terminal-os .shell[data-reload-notice="true"] .window-body { padding-top: var(--density-gap); }
-  .terminal-os .shell > .reload-notice .window-tab-action { min-width: var(--touch-target); height: var(--touch-target); }
+  .terminal-os .shell > .reload-notice { flex-wrap: nowrap; justify-content: space-between; text-align: left; }
+  .terminal-os .shell > .reload-notice .window-tab-action { min-width: var(--size-24); height: var(--size-24); }
   .terminal-os .shell.variant-a[data-phone-window="true"] { background: var(--panel); }
   .terminal-os .shell > .toast { align-items: center; padding-block: var(--density-pad-block); }
   .terminal-os .shell > .toast .window-tab-action { min-width: var(--touch-target); height: var(--touch-target); }

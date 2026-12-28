@@ -12,6 +12,7 @@ import { createUiSurfaceHub, type UiSurfaceMismatch } from "@chariox/terminal-do
 import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 
 import { useOptionalDataStore } from "./data-context.js"
+import type { ComponentUpdates } from "./use-component-updates.js"
 import { reportBackgroundReadError } from "../ui-error.js"
 import { sendMachineCommand } from "../machines/machine-commands.js"
 import { getBrowserChromeState, subscribeBrowserChrome } from "../ui-actions/browser-commands.js"
@@ -61,6 +62,23 @@ const mismatchReloadPrefix = "chariox:ui-surface-mismatch-reload:"
 const mismatchReloadPageKey = `chariox:ui-surface-mismatch-reload-page:${LOCAL_DAEMON_PROTOCOL_VERSION}`
 const mismatchSeenStoragePrefix = "chariox:ui-surface-mismatch-seen:v1:"
 const MAX_SEEN_MISMATCH_KEYS = 200
+const UPDATE_STATUS_FALLBACK_MS = 1500
+
+type CharioxUpdateAvailability = "updatable" | "unavailable" | "pending"
+
+function charioxUpdateAvailability(
+  componentUpdates: UiSurfaceProps["componentUpdates"],
+  kernelId: KernelId,
+): CharioxUpdateAvailability {
+  if (!componentUpdates) return "updatable"
+  const machineId = componentUpdates.machineIdForKernel(kernelId)
+  const charioxLine = machineId
+    ? componentUpdates.view.lines.find(line => line.entry.machineId === machineId && line.entry.componentId === "chariox") ?? null
+    : null
+  if (charioxLine && charioxLine.entry.status !== "manual") return "updatable"
+  if (!componentUpdates.reportedForMachine(machineId)) return "pending"
+  return "unavailable"
+}
 
 function mismatchReloadKey(kernelId: KernelId, protocol: number | null): string {
   return `${mismatchReloadPrefix}${kernelId}:${protocol ?? "unknown"}`
@@ -143,6 +161,8 @@ export interface ReloadNoticeProps {
   readonly name: string
   readonly count: number
   readonly older: "machine" | "page" | null
+  /** True when Settings > Software Update has a Chariox update for this machine; false omits the button. */
+  readonly canUpdateInSoftwareUpdate?: boolean
   readonly onReload: () => void
   readonly onDismiss: () => void
 }
@@ -155,6 +175,8 @@ export interface UiSurfaceProps {
   readonly enabled: boolean
   /** Signed-in person scope for browser-stored notice dismissal (Row 2572). */
   readonly principal?: string | null
+  /** Software Update state so older-machine notices only offer Software Update when Chariox can be updated there (Row 2572). */
+  readonly componentUpdates?: Pick<ComponentUpdates, "view" | "machineIdForKernel" | "reportedForMachine" | "check"> | null
   readonly context: ShellUiBaseContext | null
   readonly snapshot: ShellUiSnapshot | null
   /** Where the agents using this screen show; the shell draws its pill and pointer from it. */
@@ -170,7 +192,7 @@ export interface UiSurfaceProps {
 }
 
 /** Draws nothing unless a kernel refused this page's version, in which case it names the side that needs updating. */
-export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, principal, context, snapshot, presence, onSurfaceOpened, panelShows, ReloadNotice, onReloadPage }: UiSurfaceProps): ReactElement | null {
+export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, principal, componentUpdates, context, snapshot, presence, onSurfaceOpened, panelShows, ReloadNotice, onReloadPage }: UiSurfaceProps): ReactElement | null {
   const view = host.ownerDocument.defaultView!
   const data = useOptionalDataStore()
   const latest = useRef<ShellUiContext | null>(null)
@@ -207,11 +229,20 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
   const mismatchesRef = useRef(mismatches)
   mismatchesRef.current = mismatches
   const [seenMismatchKeys, setSeenMismatchKeys] = useState<ReadonlySet<string>>(() => readSeenMismatchKeys(view, seenStorageKey))
+  // While this page stays loaded, at most ONE older-machine notice line is shown: once dismissed,
+  // later older machines stay quiet in this tab and may appear once the next time the page opens.
+  const [machineNoticeSpentThisPage, setMachineNoticeSpentThisPage] = useState(false)
+  const visibleMachineKeysRef = useRef<readonly string[]>([])
+  const checkedMismatchKeysRef = useRef(new Set<string>())
+  const [updateStatusTimedOut, setUpdateStatusTimedOut] = useState(false)
   useEffect(() => {
     setSeenMismatchKeys(readSeenMismatchKeys(view, seenStorageKey))
     const onStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== seenStorageKey) return
       const stored = readSeenMismatchKeys(view, seenStorageKey)
+      if (visibleMachineKeysRef.current.length > 0 && visibleMachineKeysRef.current.every(key => stored.has(key))) {
+        setMachineNoticeSpentThisPage(true)
+      }
       setSeenMismatchKeys(current => {
         if (event.key === null) return stored
         const merged = new Set(current)
@@ -407,8 +438,39 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
   }, [hub, snapshot, roomNotice, shows, browserChrome, links, identity, focusedAtMs, viewport, visibleRev, view])
   // Group unseen mismatches with the same remedy into one line so multiple older machines join
   // the same notice in place rather than appearing one after another (Row 2572).
-  const unseen = [...mismatches.entries()].filter(([, entry]) => !seenMismatchKeys.has(entry.key))
-  if (!ReloadNotice || unseen.length === 0) return null
+  const unseen = [...mismatches.entries()].filter(([, entry]) =>
+    !seenMismatchKeys.has(entry.key) && !(entry.older === "machine" && machineNoticeSpentThisPage),
+  )
+  const unseenMachineGroup = unseen.filter(([, entry]) => entry.older === "machine")
+  const unseenMachineGroupRef = useRef(unseenMachineGroup)
+  unseenMachineGroupRef.current = unseenMachineGroup
+  const unseenMachineKey = unseenMachineGroup.map(([, entry]) => entry.key).join("\n")
+  const pendingMachineUpdateStatus = unseenMachineGroup.length > 0
+    && unseenMachineGroup.every(([id]) => charioxUpdateAvailability(componentUpdates, id) === "pending")
+  useEffect(() => {
+    if (!componentUpdates || !unseenMachineKey) return
+    let needsCheck = false
+    for (const [id, entry] of unseenMachineGroupRef.current) {
+      if (charioxUpdateAvailability(componentUpdates, id) === "updatable") continue
+      if (checkedMismatchKeysRef.current.has(entry.key)) continue
+      checkedMismatchKeysRef.current.add(entry.key)
+      needsCheck = true
+    }
+    if (needsCheck) componentUpdates.check()
+  }, [componentUpdates, unseenMachineKey])
+  useEffect(() => {
+    if (!pendingMachineUpdateStatus) {
+      if (updateStatusTimedOut) setUpdateStatusTimedOut(false)
+      return
+    }
+    if (updateStatusTimedOut) return
+    const timer = view.setTimeout(() => setUpdateStatusTimedOut(true), UPDATE_STATUS_FALLBACK_MS)
+    return () => view.clearTimeout(timer)
+  }, [pendingMachineUpdateStatus, updateStatusTimedOut, view])
+  if (!ReloadNotice || unseen.length === 0) {
+    visibleMachineKeysRef.current = []
+    return null
+  }
   const activeOlder: ReloadNoticeProps["older"] =
     unseen.some(([, entry]) => entry.older === "page")
       ? "page"
@@ -416,16 +478,26 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
         ? "machine"
         : null
   const group = unseen.filter(([, entry]) => entry.older === activeOlder)
-  const [firstKernelId] = group[0]!
+  if (activeOlder === "machine" && pendingMachineUpdateStatus && !updateStatusTimedOut) {
+    visibleMachineKeysRef.current = []
+    return null
+  }
+  const updatableEntry = activeOlder === "machine"
+    ? group.find(([id]) => charioxUpdateAvailability(componentUpdates, id) === "updatable") ?? null
+    : null
+  const [targetKernelId] = updatableEntry ?? group[0]!
   const groupKeys = group.map(([, entry]) => entry.key)
+  visibleMachineKeysRef.current = activeOlder === "machine" ? groupKeys : []
   return createElement(ReloadNotice, {
     key: activeOlder ?? "unknown",
-    kernelId: firstKernelId,
-    name: outline.find(kernel => kernel.id === firstKernelId)?.name ?? firstKernelId,
+    kernelId: targetKernelId,
+    name: outline.find(kernel => kernel.id === targetKernelId)?.name ?? targetKernelId,
     count: group.length,
     older: activeOlder,
+    canUpdateInSoftwareUpdate: activeOlder === "machine" ? updatableEntry !== null : false,
     onReload: () => latestReloadPage.current(),
     onDismiss: () => {
+      if (activeOlder === "machine") setMachineNoticeSpentThisPage(true)
       const stored = writeSeenMismatchKeys(view, seenStorageKey, groupKeys)
       setSeenMismatchKeys(current => {
         const next = new Set(current)

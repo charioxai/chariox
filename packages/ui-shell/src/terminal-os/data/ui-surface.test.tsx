@@ -259,7 +259,7 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   const unknown = dom.window.document.querySelector("[data-reload-notice]")!
   assert.ok(unknown, "catalogue disagreement notice must render in dedicated notice row")
   assert.equal(dom.window.document.querySelector(".toast"), null, "mismatch notice must not render as an overlaying .toast")
-  assert.match(unknown.textContent ?? "", /studio.*actions/i)
+  assert.match(unknown.textContent ?? "", /studio.*different versions/i)
   assert.doesNotMatch(unknown.textContent ?? "", /reload|update|older|newer/i)
   assert.equal(reloads, 0)
 

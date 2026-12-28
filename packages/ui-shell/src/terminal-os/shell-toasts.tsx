@@ -11,29 +11,85 @@ import { FloatingUndoToast } from "./floating-undo-toast.js"
 import { Icon } from "./icon.js"
 import { useMessagePlace } from "./message-place.js"
 import { NOTICE_TICK_MS, Toast, noticeInSight, noticeReadingTime } from "./toast.js"
+import { useCompact } from "./use-compact.js"
 import { useStore } from "./use-store.js"
 
 const emptyAgentDeletes = createStore<ReturnType<Navigator["prompts"]["pendingDeletes"]["get"]>>([])
 
-export function ReloadNotice({ kernelId, name, count, older, onReload, onDismiss }: ReloadNoticeProps) {
+export function ReloadNotice({ kernelId, name, count, older, canUpdateInSoftwareUpdate = true, onReload, onDismiss }: ReloadNoticeProps) {
   const openUpdate = useContext(OpenSoftwareUpdateContext)
+  const compact = useCompact()
   const ref = useRef<HTMLDivElement>(null)
   const [held, setHeld] = useState(false)
-  const message = older === "machine"
-    ? count > 1
-      ? `Update ${count} machines so agents can open Apps here.`
-      : `Update ${name} so agents can open Apps here.`
-    : older === "page"
-      ? count > 1
-        ? `This page is older than ${count} machines. Reload so agents can open Apps here.`
-        : `This page is older than ${name}. Reload so agents can open Apps here.`
-      : count > 1
-        ? `This page and ${count} machines disagree about the available actions. Agents cannot open Apps here.`
-        : `This page and ${name} disagree about the available actions. Agents cannot open Apps here.`
+  const showUpdateButton = older === "machine" && canUpdateInSoftwareUpdate && Boolean(openUpdate)
+  let messageText: string
+  let splitPrefix = ""
+  let splitName: string | null = null
+  let splitTail = ""
+  if (older === "machine") {
+    if (showUpdateButton) {
+      if (compact) {
+        if (count > 1) {
+          messageText = `${count} machines need an update`
+        } else {
+          messageText = `${name} needs an update`
+          splitName = name
+          splitTail = " needs an update"
+        }
+      } else if (count > 1) {
+        messageText = `Update ${count} machines so agents can open Apps here.`
+      } else {
+        messageText = `Update ${name} so agents can open Apps here.`
+        splitPrefix = "Update "
+        splitName = name
+        splitTail = " so agents can open Apps here."
+      }
+    } else if (compact) {
+      if (count > 1) {
+        messageText = `${count} machines — update on each`
+      } else {
+        messageText = `${name} — update on that machine`
+        splitName = name
+        splitTail = " — update on that machine"
+      }
+    } else if (count > 1) {
+      messageText = `${count} machines need an update, and can't be updated from here.`
+    } else {
+      messageText = `${name} needs an update, and can't be updated from here.`
+      splitName = name
+      splitTail = " needs an update, and can't be updated from here."
+    }
+  } else if (older === "page") {
+    if (compact) {
+      messageText = "This page needs a reload"
+    } else if (count > 1) {
+      messageText = `This page is older than ${count} machines. Reload so agents can open Apps here.`
+    } else {
+      messageText = `This page is older than ${name}. Reload so agents can open Apps here.`
+      splitPrefix = "This page is older than "
+      splitName = name
+      splitTail = ". Reload so agents can open Apps here."
+    }
+  } else if (compact) {
+    if (count > 1) {
+      messageText = `${count} machines run another version`
+    } else {
+      messageText = `${name} runs another version`
+      splitName = name
+      splitTail = " runs another version"
+    }
+  } else if (count > 1) {
+    messageText = `This page and ${count} machines run different versions, so agents can't open Apps here.`
+  } else {
+    messageText = `This page and ${name} run different versions, so agents can't open Apps here.`
+    splitPrefix = "This page and "
+    splitName = name
+    splitTail = " run different versions, so agents can't open Apps here."
+  }
   const dismissRef = useRef(onDismiss)
   dismissRef.current = onDismiss
   const remainingRef = useRef<number | null>(null)
-  if (remainingRef.current === null) remainingRef.current = noticeReadingTime(message)
+  if (remainingRef.current === null) remainingRef.current = noticeReadingTime(messageText)
   useLayoutEffect(() => {
     const shell = ref.current?.parentElement
     if (!shell || !shell.classList.contains("shell")) return
@@ -63,10 +119,18 @@ export function ReloadNotice({ kernelId, name, count, older, onReload, onDismiss
       onFocus={() => setHeld(true)}
       onBlur={() => setHeld(false)}
     >
-      <span>{message}</span>
+      {splitName !== null ? (
+        <span className="reload-notice-message reload-notice-split">
+          {splitPrefix ? <span className="reload-notice-tail">{splitPrefix}</span> : null}
+          <span className="reload-notice-name">{splitName}</span>
+          {splitTail ? <span className="reload-notice-tail">{splitTail}</span> : null}
+        </span>
+      ) : (
+        <span className="reload-notice-message">{messageText}</span>
+      )}
       <span className="reload-notice-actions">
-        {older === "machine" && openUpdate
-          ? <ActionControl action="settings.open"><button type="button" className="window-tab-action" data-action="settings.open" onClick={() => openUpdate(kernelId)}>Software Update</button></ActionControl>
+        {showUpdateButton && openUpdate
+          ? <ActionControl action="settings.open"><button type="button" className="window-tab-action" data-action="settings.open" onClick={() => openUpdate(kernelId)}>{compact ? "Update" : "Software Update"}</button></ActionControl>
           : null}
         {older === "page"
           ? <ActionControl action="shell.reload"><button type="button" className="window-tab-action" data-action="shell.reload" onClick={onReload}>Reload</button></ActionControl>
