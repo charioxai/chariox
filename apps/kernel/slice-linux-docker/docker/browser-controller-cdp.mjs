@@ -1031,7 +1031,7 @@ export class BrowserCdpClient {
         title: typeof target.title === "string" ? target.title : "", focused: false };
     }
     if (frozenTargetIds?.has(target.targetId) && this.documentIdsByTarget.has(target.targetId)) {
-      // Keep frozen renderers asleep during passive read-only state refreshes: never evaluate or reapply metrics in them.
+      // Keep frozen renderers asleep during state reconciles: never evaluate or reapply metrics in them.
       return { target_id: target.targetId,
         ...(typeof target.openerId === "string" ? { opener_target_id: target.openerId } : {}),
         document_id: this.documentIdsByTarget.get(target.targetId),

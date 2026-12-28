@@ -49,11 +49,12 @@ export function knownCrossDocumentHistoryUrl(browser, targetId, candidateEntry, 
 }
 
 export class BrowserHeaderState {
-  constructor(changed, { tabHistory = null, isDeferred = null, isLazyDeferred = null, deferredFavicon = null, onHistoryChanged = null, onFaviconChanged = null } = {}) {
+  constructor(changed, { tabHistory = null, isDeferred = null, isLazyDeferred = null, isFrozen = null, deferredFavicon = null, onHistoryChanged = null, onFaviconChanged = null } = {}) {
     this.changed = changed;
     this.tabHistory = tabHistory;
     this.isDeferred = isDeferred;
     this.isLazyDeferred = isLazyDeferred;
+    this.isFrozen = isFrozen;
     this.deferredFavicon = deferredFavicon;
     this.onHistoryChanged = onHistoryChanged;
     this.onFaviconChanged = onFaviconChanged;
@@ -113,6 +114,8 @@ export class BrowserHeaderState {
         });
         continue;
       }
+      // Row 1484: a frozen tab cannot navigate or change its icon; keep cached header metadata until it wakes.
+      if (this.isFrozen?.(tab.target_id) === true) continue;
       const interval = tab.tab_id === active ? 250 : 5000;
       const now = performance.now();
       // History is independent of a slow icon. Retired documents discard late
