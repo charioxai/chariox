@@ -263,8 +263,7 @@ pub struct DurableWriterHealth {
     #[cfg(test)]
     test_reply_limit: std::sync::OnceLock<Duration>,
     reply_timed_out: AtomicBool,
-    progress_epoch: std::sync::OnceLock<Instant>,
-    progress_ns: AtomicU64,
+    progress: AtomicU64,
     interrupt_rewrite_for_waiter: AtomicBool,
     fatal: AtomicBool,
     /// Set with `fatal` only when a commit's outcome is unknown, not at an
@@ -638,8 +637,7 @@ impl DurableKernelStateStore {
     pub fn open_owned(path: PathBuf) -> Result<Self, DaemonError> {
         let owner = owner::acquire(&path)?;
         messages::forget::clear_words_left_by_older_versions(&path);
-        let mut store = Self::open(path)?;
-        store._owner = Some(Arc::new(owner));
+        let store = Self::open_with_owner(path, Some(Arc::new(owner)))?;
         // A deadline counts uptime: the time this kernel was stopped is given back before anything reads it.
         store.resume_agent_deadlines_after_kernel_start()?;
         // Only this store's owning kernel may settle its own crashed workers.
@@ -653,6 +651,13 @@ impl DurableKernelStateStore {
     }
 
     pub fn open(path: PathBuf) -> Result<Self, DaemonError> {
+        Self::open_with_owner(path, None)
+    }
+
+    fn open_with_owner(
+        path: PathBuf,
+        owner: Option<Arc<owner::OwnerLease>>,
+    ) -> Result<Self, DaemonError> {
         let initialize_incremental_vacuum = fs::metadata(&path)
             .map(|metadata| metadata.len() == 0)
             .unwrap_or(true);
@@ -920,6 +925,7 @@ impl DurableKernelStateStore {
         let outside_followed = Arc::new(agent_lifecycle::outside::Followed::default());
         let writer = DurableStateWriter::start(
             &path,
+            owner.clone(),
             Arc::clone(&outside_followed),
             Arc::clone(&event_writes),
             Arc::clone(&deadline_clock),
@@ -946,7 +952,7 @@ impl DurableKernelStateStore {
             deadline_clock,
             wake_scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             appended_events: tokio::sync::broadcast::channel(APPENDED_EVENT_BACKLOG).0,
-            _owner: None,
+            _owner: owner,
             workflow_history_authority: Default::default(),
             outside_followed,
             skill_catalog_owner: false,
@@ -2014,6 +2020,7 @@ impl DurableStateWriter {
     }
     fn start(
         path: &Path,
+        owner: Option<Arc<owner::OwnerLease>>,
         outside_followed: Arc<agent_lifecycle::outside::Followed>,
         event_writes: Arc<DurableEventWriteTracker>,
         deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
@@ -2044,6 +2051,10 @@ impl DurableStateWriter {
             // Agent lifecycle operations nest their transition, wake and supervision steps here.
             .stack_size(crate::boundary_constants::KERNEL_RUNTIME_THREAD_STACK_SIZE)
             .spawn(move || {
+                // A late commit must finish and close its connection before
+                // another runtime can acquire this database, even after Drop.
+                let _owner = owner;
+                sync_timing::observe_writer(worker_health.clone());
                 run_durable_writer_with(
                     connection,
                     receiver,
@@ -2195,14 +2206,8 @@ impl Drop for DurableStateWriter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(worker) = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = worker.join();
-        }
+        // A silent writer keeps its owner lease for its whole lifetime.
+        let _ = self.join_while_progressing();
     }
 }
 

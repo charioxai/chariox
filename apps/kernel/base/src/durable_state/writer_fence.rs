@@ -7,7 +7,7 @@ impl DurableKernelStateStore {
     }
 
     /// Blocking fatal shutdown, not transient write cancellation. Previously
-    /// executing commits may finish; return waits for the writer to stop, and no
+    /// executing commits may finish. Only success proves the writer stopped and no
     /// queued or subsequent request can commit afterward. Restart reloads durable
     /// workflow/prompt intents before admitting new work. A full disk is not a
     /// reason to fence: its failed commits did not commit (see `storage_full`).
@@ -21,17 +21,67 @@ impl DurableKernelStateStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        self.writer.join_while_progressing()
+    }
+}
+
+/// Silence since the last dispatch or SQLite progress, independent of
+/// shorter cancellable inbox requests. Long rewrites have no total deadline.
+const STATE_SILENCE_LIMIT: Duration = Duration::from_secs(120);
+
+// Keep clock reads off the SQLite hot path. Only an observed advance
+// grants another interval. Enqueuing work or timing out never does.
+struct Silence<'a> {
+    health: &'a DurableWriterHealth,
+    observed: u64,
+    since: Instant,
+    limit: Duration,
+}
+
+impl<'a> Silence<'a> {
+    fn new(health: &'a DurableWriterHealth) -> Self {
+        let limit = STATE_SILENCE_LIMIT;
+        #[cfg(test)]
+        let limit = health.test_reply_limit.get().copied().unwrap_or(limit);
+        Self {
+            health,
+            observed: health.progress.load(Ordering::Acquire),
+            since: Instant::now(),
+            limit,
+        }
+    }
+
+    fn remaining(&mut self) -> Duration {
+        let progress = self.health.progress.load(Ordering::Acquire);
+        if progress != self.observed {
+            self.observed = progress;
+            self.since = Instant::now();
+        }
+        self.limit.saturating_sub(self.since.elapsed())
+    }
+}
+
+impl DurableStateWriter {
+    pub fn await_response<T>(&self, receiver: Receiver<T>) -> Result<T, &'static str> {
+        self.health.await_response(receiver)
+    }
+
+    pub(super) fn join_while_progressing(&self) -> Result<(), DaemonError> {
         let mut worker = self
-            .writer
             .worker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // An unknown commit can lead the caller here immediately. Do not join the
-        // very thread that failed to answer or claim the physical fence succeeded.
-        if self.writer.health.reply_timed_out.load(Ordering::Acquire)
-            && worker.as_ref().is_some_and(|thread| !thread.is_finished())
-        {
-            return Err(fenced_writer_error());
+        let mut silence = Silence::new(&self.health);
+        let mut pause = Duration::from_millis(1);
+        while worker.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            if self.health.reply_timed_out.load(Ordering::Acquire) || silence.remaining().is_zero()
+            {
+                self.health.reply_timed_out.store(true, Ordering::Release);
+                self.health.stop_uncertain("durable_state.shutdown_timeout");
+                return Err(fenced_writer_error());
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(50));
         }
         if let Some(worker) = worker.take() {
             worker.join().map_err(|_| fenced_writer_error())?;
@@ -40,52 +90,33 @@ impl DurableKernelStateStore {
     }
 }
 
-/// Silence since the last dispatch or SQLite progress, independent of
-/// shorter cancellable inbox requests. Long rewrites have no total deadline.
-const STATE_SILENCE_LIMIT: Duration = Duration::from_secs(120);
-
-impl DurableStateWriter {
-    pub fn await_response<T>(&self, receiver: Receiver<T>) -> Result<T, &'static str> {
-        self.health.await_response(receiver)
-    }
-}
-
 impl DurableWriterHealth {
     pub(super) fn note_progress(&self) {
-        let epoch = self.progress_epoch.get_or_init(Instant::now);
-        self.progress_ns
-            .store(epoch.elapsed().as_nanos() as u64, Ordering::Release);
+        self.progress.fetch_add(1, Ordering::Release);
     }
 
     fn wait_while_progressing<T>(
         &self,
         receiver: &Receiver<T>,
-        limit: Duration,
     ) -> Result<T, mpsc::RecvTimeoutError> {
-        let started = Instant::now();
-        let epoch = *self.progress_epoch.get_or_init(Instant::now);
-        let mut remaining = limit;
+        let mut silence = Silence::new(self);
+        let interval = (silence.limit / 4)
+            .min(Duration::from_secs(1))
+            .max(Duration::from_millis(1));
         loop {
-            match wait_for_writer_reply(receiver, remaining) {
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let last =
-                        epoch + Duration::from_nanos(self.progress_ns.load(Ordering::Acquire));
-                    remaining = limit.saturating_sub(started.max(last).elapsed());
-                    if remaining.is_zero() {
-                        // Include an answer which arrived while we inspected the clock.
-                        return receiver.recv_timeout(Duration::ZERO);
-                    }
-                }
+            let remaining = silence.remaining();
+            if remaining.is_zero() {
+                return receiver.recv_timeout(Duration::ZERO);
+            }
+            match wait_for_writer_reply(receiver, remaining.min(interval)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
                 result => return result,
             }
         }
     }
 
     pub(super) fn await_response<T>(&self, receiver: Receiver<T>) -> Result<T, &'static str> {
-        let limit = STATE_SILENCE_LIMIT;
-        #[cfg(test)]
-        let limit = self.test_reply_limit.get().copied().unwrap_or(limit);
-        match self.wait_while_progressing(&receiver, limit) {
+        match self.wait_while_progressing(&receiver) {
             Ok(reply) => Ok(reply),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(
                 "The state writer stopped before replying. Check the saved state before retrying.",

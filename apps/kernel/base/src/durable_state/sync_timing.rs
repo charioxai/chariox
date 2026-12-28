@@ -74,15 +74,13 @@ unsafe extern "C" fn open_file(
     let result = unsafe { ((*original).xOpen.unwrap())(original, name, file, flags, out_flags) };
     if result == ffi::SQLITE_OK {
         // The table stays alive until this exact file's xClose. Every callback
-        // besides xSync/xClose is copied unchanged, including optional v2/v3 I/O.
+        // besides read/write/sync/close is copied unchanged, including optional v2/v3 I/O.
         unsafe {
             let original = (*file).pMethods;
             if !original.is_null() {
                 let mut methods = std::ptr::read(original);
-                #[cfg(test)]
-                {
-                    methods.xWrite = Some(write_file);
-                }
+                methods.xRead = Some(read_file);
+                methods.xWrite = Some(write_file);
                 methods.xSync = Some(sync_file);
                 methods.xClose = Some(close_file);
                 let wrapper = Box::into_raw(Box::new(TimedMethods {
@@ -106,7 +104,38 @@ pub(super) fn slow_wal_writes(count: usize) {
     SLOW_WRITES.with(|left| left.set(count));
 }
 
-#[cfg(test)]
+// One connection per dedicated writer thread. Readers and other writers
+// must never extend this writer's wait. A single stuck call earns no credit.
+thread_local! {
+    static WRITER: std::cell::OnceCell<std::sync::Arc<super::DurableWriterHealth>> = const { std::cell::OnceCell::new() };
+}
+
+pub(super) fn observe_writer(health: std::sync::Arc<super::DurableWriterHealth>) {
+    WRITER.with(|writer| writer.set(health).expect("one writer per thread"));
+}
+
+fn record_io(result: c_int) -> c_int {
+    if result == ffi::SQLITE_OK {
+        let _ = WRITER.try_with(|writer| {
+            if let Some(health) = writer.get() {
+                health.note_progress();
+            }
+        });
+    }
+    result
+}
+
+unsafe extern "C" fn read_file(
+    file: *mut ffi::sqlite3_file,
+    buf: *mut std::ffi::c_void,
+    amount: c_int,
+    offset: ffi::sqlite3_int64,
+) -> c_int {
+    // SAFETY: open_file installed this table and preserved the native ABI.
+    let original = unsafe { (*((*file).pMethods.cast::<TimedMethods>())).original };
+    record_io(unsafe { ((*original).xRead.unwrap())(file, buf, amount, offset) })
+}
+
 unsafe extern "C" fn write_file(
     file: *mut ffi::sqlite3_file,
     buf: *const std::ffi::c_void,
@@ -125,7 +154,7 @@ unsafe extern "C" fn write_file(
             }
         });
     }
-    result
+    record_io(result)
 }
 
 unsafe extern "C" fn sync_file(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
@@ -136,7 +165,7 @@ unsafe extern "C" fn sync_file(file: *mut ffi::sqlite3_file, flags: c_int) -> c_
     let result = unsafe { ((*original).xSync.unwrap())(file, flags) };
     let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     SYNC_US.with(|total| total.set(total.get().saturating_add(elapsed)));
-    result
+    record_io(result)
 }
 
 unsafe extern "C" fn close_file(file: *mut ffi::sqlite3_file) -> c_int {
