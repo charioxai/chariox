@@ -30,6 +30,11 @@ export function kernelTalksWhileLocked(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1065
 }
 
+/** Local 1124: the lock screen can address an agent on another machine. */
+export function kernelTalksRemotelyWhileLocked(kernel: OutlineKernel): boolean {
+  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1124
+}
+
 /** Local 1103: opt-in "Hey phone" wake word while locked. */
 export function kernelSupportsHeyPhoneWhileLocked(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1103

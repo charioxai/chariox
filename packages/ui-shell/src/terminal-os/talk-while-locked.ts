@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useRef } from "react"
-import { deviceLockResource, kernelTalksWhileLocked, type AgentRef, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { deviceLockResource, kernelTalksRemotelyWhileLocked, kernelTalksWhileLocked, type AgentRef, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
 import { sendDeviceLockAction } from "./data/use-lock-enforcement.js"
 import { useOptionalResource } from "./data/use-resource.js"
@@ -21,7 +21,7 @@ export function usePhoneFocus(kernel: OutlineKernel | undefined) {
   const lock = useOptionalResource(deviceLockResource, phone, undefined)
   const unlocked = lock?.state === "data" && !lock.data.locked && lock.data.enforced_for_client
   const reported = lock?.state === "data" ? lock.data.talk_to : undefined
-  const remote = kernel?.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1124
+  const remote = !!kernel && kernelTalksRemotelyWhileLocked(kernel)
   return { phone, unlocked, reported, remote }
 }
 
