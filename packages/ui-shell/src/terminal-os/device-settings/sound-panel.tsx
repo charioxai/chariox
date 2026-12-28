@@ -109,7 +109,7 @@ const SoundGroup = memo(function SoundGroup({
       <h3 className="choice-section-label device-settings-section">{title}</h3>
       <div className="settings-kernels" data-sound-group={target}>
         {!active ? (
-          <small className="nav-row-count" data-sound-empty={target}>
+          <small className="nav-row-count device-settings-note" data-sound-empty={target}>
             No {target} device connected.
           </small>
         ) : (

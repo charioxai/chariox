@@ -6,6 +6,7 @@ import { IconMoon, IconPlane } from "@tabler/icons-react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { useAction } from "./data/use-action.js"
 import { usePhoneControls } from "./data/use-phone-status.js"
+import { SettingsRow } from "./settings-row.js"
 
 export const phoneModes = [
   { id: "airplane", label: "Airplane mode", Icon: IconPlane, description: "Turns off mobile service, Wi-Fi and Bluetooth." },
@@ -24,13 +25,19 @@ export const PhoneModePage = memo(function PhoneModePage({ mode, enabled, naviga
   return <div data-device-settings-root data-device-kernel={kernel}>
     <div className="settings-window" data-device-panel={mode.id}>
       <h2 className="settings-window-section" data-owner-view-row>{mode.label}</h2>
-      <div className="notification-exit-switch device-switch-row">
-        <label><span className="settings-kernel-name">{mode.label}</span>
-          <Switch className="device-switch" checked={enabled}
-            onChange={event => { void change.run(event.currentTarget.checked) }} />
-        </label>
-      </div>
-      <p className="settings-accounts-note">{mode.description}</p>
+      <SettingsRow
+        label={mode.label}
+        className="settings-row-wraps"
+        detail={mode.description}
+        action={
+          <Switch
+            className="device-switch"
+            aria-label={mode.label}
+            checked={enabled}
+            onChange={event => { void change.run(event.currentTarget.checked) }}
+          />
+        }
+      />
     </div>
   </div>
 })

@@ -41,6 +41,8 @@ import {
 import { startKernelCalls } from "@chariox/terminal-domain/voice/kernel-calls"
 
 import { ActionNoticeProvider, DataProvider } from "../data/data-context.js"
+import { buttonStyles } from "../button-styles.js"
+import { notificationStyles } from "../notification-styles.js"
 import { usePhoneStatus } from "../data/use-phone-status.js"
 import { QuickSettings } from "../phone-quick-settings.js"
 import { PhoneModePage, phoneModes } from "../phone-settings-modes.js"
@@ -431,4 +433,40 @@ test("VoiceCallsSettings Quiet hours switch flips immediately against a slow ker
   assert.equal(toggle.getAttribute("aria-checked"), "true", "resolving save A after save B failed must keep Quiet hours on")
   assert.ok(host.textContent?.includes("22:00–07:00"), "accepted Quiet hours schedule must stay displayed")
   assert.ok(host.textContent?.includes("10 min"), "Max call duration remains confirmed 10 min")
+})
+
+test("row 1600: Bluetooth, Battery, and PhoneMode share the canonical SettingsRow pattern and aligned switch/action insets", async t => {
+  const h = makeSlowHarness(t)
+  const host = await h.mount(
+    <>
+      <BluetoothPanel navigator={h.navigator} kernelId={kernelId} />
+      <PowerPanel navigator={h.navigator} kernelId={kernelId} />
+      <PhoneModePage mode={phoneModes[0]} enabled={false} navigator={h.navigator} kernel={kernelId} />
+    </>,
+  )
+
+  for (const [panel, label] of [
+    ["bluetooth", "Bluetooth"],
+    ["power", "Battery saving"],
+    ["airplane", "Airplane mode"],
+  ] as const) {
+    const row = host.querySelector(`[data-device-panel="${panel}"] [data-settings-row="${label}"]`)
+    assert.ok(row, `${panel} must render a canonical SettingsRow for ${label}`)
+    assert.ok(row.classList.contains("status-row") && row.classList.contains("settings-kernel"), `${panel} row must use .status-row.settings-kernel`)
+    const detail = row.querySelector(".kernel-choice-name > small")
+    assert.ok(detail && (detail.textContent?.trim().length ?? 0) > 0, `${panel} explanation must render inside .kernel-choice-name > small`)
+    const sw = row.querySelector<HTMLInputElement>('input.device-switch[role="switch"]')
+    assert.ok(sw, `${panel} switch must sit in the SettingsRow action slot`)
+  }
+
+  assert.match(
+    notificationStyles,
+    /\.terminal-os \.notification-exit-switch\.device-switch-row\s*\{\s*padding:\s*0 var\(--density-pad-inline\);\s*\}/,
+    "device-switch-row must win the right-padding cascade over notification-exit-switch so all switches share one right edge",
+  )
+  assert.match(
+    buttonStyles,
+    /\.terminal-os \.device-setting-row > \.apply-to-all-machines-row\s*\{\s*padding:\s*0 var\(--density-pad-inline\) var\(--density-gap\);\s*\}/,
+    "Apply-to-all under a switch row must align right with the switch and group visually with its own row",
+  )
 })
