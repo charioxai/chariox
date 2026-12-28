@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::history::{HistoryEventTurnContext, SessionHistoryEntry};
 use crate::terminal::TerminalOutputKind;
@@ -472,5 +474,105 @@ fn ten_long_unicode_and_escaped_titles_stay_under_four_kilobytes() {
         wire.len() < 4096,
         "ten Unicode title rows used {} bytes",
         wire.len()
+    );
+}
+
+#[test]
+fn row2985_interleaved_claude_queue_operation_never_splices_into_streamed_answer() {
+    let store = Store::new("row2985-queue-operation-splice");
+    store.prompt(10, 1, "check the account copy");
+    store.output(
+        11,
+        1,
+        TerminalOutputKind::ProviderOutput,
+        "claude:run:message:msg-1:text:0:assistant",
+        "copy-12e2".into(),
+    );
+    // Reproduces AEE8 history:3201:3467: an external-observed Claude queue-operation
+    // status row lands between two streamed chunks of the same assistant answer.
+    let queue_status = SessionHistoryEntry::external_provider_observed(
+        "room",
+        Some("run"),
+        "agent",
+        SessionHistoryEntryKind::ProviderStatus,
+        "claude queue-operation\n{\"operation\":\"enqueue\",\"sessionId\":\"s1\",\"type\":\"queue-operation\"}",
+        "claude",
+        "s1",
+        Some("queue-operation-s1".into()),
+        Some(1_012_000),
+    );
+    store.append(12, queue_status, 1);
+    store.output(
+        13,
+        1,
+        TerminalOutputKind::ProviderOutput,
+        "claude:run:message:msg-1:text:0:assistant",
+        "ddd90443".into(),
+    );
+    // Also verify a hidden non-external status row between chunks never leaks into the answer.
+    store.output(
+        14,
+        1,
+        TerminalOutputKind::ProviderStatus,
+        "__provider_status__",
+        "OpenCode is thinking...".into(),
+    );
+    store.output(
+        15,
+        1,
+        TerminalOutputKind::ProviderOutput,
+        "claude:run:message:msg-1:text:0:assistant",
+        " done".into(),
+    );
+
+    let peek = store.peek(10, None, 2_000_000);
+    let assistant = peek
+        .entries
+        .iter()
+        .find(|entry| entry.kind == Kind::Assistant)
+        .expect("assistant entry present");
+    assert_eq!(assistant.entry_id, "history:11:15");
+    let page = store.read(&assistant.entry_id, 0, 4000);
+    assert_eq!(
+        page.text, "copy-12e2ddd90443 done",
+        "interleaved provider status must never splice into assistant text: {:?}",
+        page.text
+    );
+    assert!(!page.text.contains("queue-operation"));
+    assert!(!page.text.contains("OpenCode is thinking"));
+
+    let blob_entries =
+        load_blob_content_entries(&store.store, "room", "agent", 11, 15, None).unwrap();
+    assert!(
+        blob_entries
+            .iter()
+            .all(|entry| entry.entry.kind == SessionHistoryEntryKind::ProviderOutput),
+        "blob content for a ProviderOutput range must only include ProviderOutput entries: {blob_entries:?}"
+    );
+}
+
+#[test]
+fn row2985_agent_own_answer_quoting_queue_operation_stays_word_for_word() {
+    let store = Store::new("row2985-quoted-queue-operation");
+    let quoted = "Saw claude queue-operation\n{\"type\":\"queue-operation\",\"operation\":\"enqueue\"} in logs.";
+    store.prompt(10, 1, "what was in the log?");
+    store.output(
+        11,
+        1,
+        TerminalOutputKind::ProviderOutput,
+        "claude:run:message:msg-2:text:0:assistant",
+        quoted.into(),
+    );
+
+    let peek = store.peek(10, None, 2_000_000);
+    let assistant = peek
+        .entries
+        .iter()
+        .find(|entry| entry.kind == Kind::Assistant)
+        .expect("assistant entry present");
+    let page = store.read(&assistant.entry_id, 0, 4000);
+    assert_eq!(
+        page.text, quoted,
+        "agent's own words quoting queue-operation must stay word for word"
     );
 }

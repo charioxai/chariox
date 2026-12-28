@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
@@ -492,4 +494,66 @@ fn a_person_quoting_the_summary_wording_is_still_a_user_turn() {
     let turns = read_claude_observed_turns(root, "session-quote");
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].role, ObservedExternalProviderTurnRole::User);
+}
+
+#[test]
+fn row2985_claude_queue_operation_is_ignored_as_internal_plumbing() {
+    let temp = temp_dir("claude-queue-operation-ignored");
+    let root = temp.path();
+    let session_dir = root.join("projects").join("-repo");
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::write(
+        session_dir.join("session-queue.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Check the profile.\"}]},\"sessionId\":\"session-queue\",\"timestamp\":\"2026-12-28T15:00:01.000Z\"}\n",
+            "{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"sessionId\":\"session-queue\",\"timestamp\":\"2026-12-28T15:00:02.000Z\",\"content\":\"internal\"}\n",
+            "{\"type\":\"queue-operation\",\"operation\":\"dequeue\",\"sessionId\":\"session-queue\",\"timestamp\":\"2026-12-28T15:00:02.500Z\"}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"copy-12e2ddd90443\"}]},\"sessionId\":\"session-queue\",\"timestamp\":\"2026-12-28T15:00:03.000Z\"}\n",
+        ),
+    )
+    .unwrap();
+
+    let turns = read_claude_observed_turns(root, "session-queue");
+    assert!(
+        turns
+            .iter()
+            .all(|turn| !turn.text.contains("queue-operation")),
+        "queue-operation records must not project into observed turns: {turns:?}"
+    );
+    assert_eq!(
+        turns
+            .iter()
+            .map(|turn| (turn.role, turn.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (ObservedExternalProviderTurnRole::User, "Check the profile."),
+            (
+                ObservedExternalProviderTurnRole::Assistant,
+                "copy-12e2ddd90443",
+            ),
+        ]
+    );
+}
+
+#[test]
+fn row2985_agent_own_words_quoting_queue_operation_stay_verbatim() {
+    let temp = temp_dir("claude-quote-queue-operation");
+    let root = temp.path();
+    let session_dir = root.join("projects").join("-repo");
+    fs::create_dir_all(&session_dir).unwrap();
+    let quoted = "The log showed {\"type\":\"queue-operation\",\"operation\":\"enqueue\"} and queue-operation in the trace.";
+    fs::write(
+        session_dir.join("session-quote-queue.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "queue-operation", "operation": "enqueue", "sessionId": "session-quote-queue", "timestamp": "2026-12-28T15:00:01.000Z"}),
+            serde_json::json!({"type": "assistant", "uuid": "a1", "sessionId": "session-quote-queue", "timestamp": "2026-12-28T15:00:02.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": quoted}]}}),
+        ),
+    )
+    .unwrap();
+
+    let turns = read_claude_observed_turns(root, "session-quote-queue");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].role, ObservedExternalProviderTurnRole::Assistant);
+    assert_eq!(turns[0].text, quoted);
 }

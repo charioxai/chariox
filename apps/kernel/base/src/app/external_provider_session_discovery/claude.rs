@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::provider::{ClaudeCompaction, ContextCompaction};
 
@@ -222,7 +224,7 @@ pub fn claude_observed_turns_from_value(value: &Value) -> Vec<ObservedExternalPr
                 observed_at_ms,
             }]
         }
-        Some("mode" | "permission-mode" | "queue-operation" | "ai-title" | "last-prompt") => {
+        Some("mode" | "permission-mode" | "ai-title" | "last-prompt") => {
             vec![ObservedExternalProviderTurn {
                 role: ObservedExternalProviderTurnRole::Status,
                 text: claude_metadata_text(&format!("claude {}", record_type.unwrap()), value),

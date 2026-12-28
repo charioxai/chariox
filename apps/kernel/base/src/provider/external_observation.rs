@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::history::SessionHistoryExternalObservation;
 use crate::provider::ProviderRunTokenUsage;
 use serde_json::Value;
@@ -222,7 +224,11 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         requires_explicit_completion: false,
         settling_status_prefixes: &["claude message completed"],
         settling_status_fragments: &[],
-        passive_status_prefixes: &["claude last-prompt", "claude ai-title"],
+        passive_status_prefixes: &[
+            "claude last-prompt",
+            "claude ai-title",
+            "claude queue-operation",
+        ],
         projects_token_usage: false,
         observed_user_turn_can_grow: false,
     },

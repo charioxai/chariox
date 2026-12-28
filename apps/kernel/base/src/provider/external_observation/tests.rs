@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
@@ -118,6 +120,10 @@ fn status_markers_need_boundaries_and_provider_policy_tolerates_casing() {
         assert!(!claude.status_settles("claude message completedness {}"));
         assert!(claude.status_is_passive_telemetry("claude ai-title {}"));
         assert!(!claude.status_is_passive_telemetry("claude ai-title-extra {}"));
+        assert!(claude.status_is_passive_telemetry(
+            "claude queue-operation\n{\"type\":\"queue-operation\",\"operation\":\"enqueue\"}"
+        ));
+        assert!(!claude.status_is_passive_telemetry("claude queue-operation-extra {}"));
         let opencode = ExternalProviderObservationPolicy::for_provider("opencode");
         assert!(opencode.status_settles("opencode message completed {}"));
         assert!(!opencode.status_settles("opencode message completedness {}"));
