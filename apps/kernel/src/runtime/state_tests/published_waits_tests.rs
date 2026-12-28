@@ -354,6 +354,10 @@ fn queued_agent_messages_stay_in_a_published_room() {
 impl Waiting {
     /// `other` sent `first` a message that waits for its next turn. The message's sequence.
     fn queue_a_message(&self) -> u64 {
+        self.queue(serde_json::json!({"message": "for later"}))
+    }
+
+    fn queue(&self, payload: serde_json::Value) -> u64 {
         let store = &self.runtime.owned.durable_state_store;
         let sender = self.other.id();
         store
@@ -381,7 +385,7 @@ impl Waiting {
                     source_id: sender.into(),
                     occurrence_id: "queued-work".into(),
                     kind: "message".into(),
-                    payload: serde_json::json!({"message": "for later"}),
+                    payload,
                     urgent: false,
                     reply_requested: false,
                     state: "pending".into(),
@@ -437,4 +441,51 @@ fn a_queued_message_read_by_its_sequence_leaves_the_published_room() {
     let f = Waiting::new();
     let sequence = f.queue_a_message();
     f.a_read_message_leaves_the_queue(serde_json::json!({ "sequence": sequence }));
+}
+
+/// A message whose attachments cannot be read: its delivery fails after the release.
+fn undeliverable() -> serde_json::Value {
+    serde_json::json!({"message": "for later", "attachments": "unreadable"})
+}
+
+/// The release takes the message out of the person's queue, whatever delivery then does.
+fn assert_released_message_left(f: &Waiting) {
+    let queued = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_queued_messages(&f.room, Some(f.first.id()))
+        .unwrap();
+    assert!(queued.is_empty(), "the message was released");
+    assert_eq!(f.queued_in_published_room(), 0);
+}
+
+#[test]
+fn a_queued_message_sent_now_leaves_the_published_room_when_delivery_fails() {
+    let f = Waiting::new();
+    let sequence = f.queue(undeliverable());
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    assert_eq!(f.queued_in_published_room(), 1, "the message is queued");
+    let sent =
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(
+                f.runtime
+                    .send_queued_agent_message(&f.room, f.first.id(), sequence),
+            );
+    assert!(sent.is_err(), "the delivery fails");
+    assert_released_message_left(&f);
+}
+
+#[test]
+fn a_message_released_to_an_idle_agent_leaves_the_published_room_when_delivery_fails() {
+    let f = Waiting::new();
+    f.queue(undeliverable());
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    assert_eq!(f.queued_in_published_room(), 1, "the message is queued");
+    let delivered = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(f.runtime.deliver_agent_inbox(&f.room, f.first.id()));
+    assert!(delivered.is_err(), "the delivery fails");
+    assert_released_message_left(&f);
 }
