@@ -46,6 +46,9 @@ struct PersistedLockRecord {
     /// Opt-in "Hey phone" while locked. `None` / `Some(false)` means off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hey_phone_while_locked: Option<bool>,
+    /// The screen's current conversation. A default proposal has no focus to persist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focused_agent: Option<crate::local::LockTalkAgent>,
     #[serde(default)]
     screen_thumbprints: BTreeSet<String>,
 }
@@ -58,8 +61,6 @@ impl PersistedLockRecord {
 
 #[derive(Debug)]
 struct LockRuntime {
-    /// Only a live screen can supply focus. An old lock file cannot restore it.
-    talk_to: Option<crate::local::LockTalkAgent>,
     persisted: PersistedLockRecord,
     shell_locked: bool,
     screen_blanked: bool,
@@ -174,7 +175,6 @@ impl LockController {
             state_path,
             runtime: Mutex::new(LockRuntime {
                 persisted,
-                talk_to: None,
                 shell_locked: false,
                 screen_blanked: false,
                 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -401,7 +401,7 @@ impl LockController {
 
     /// The agent focused on this device's own screen.
     pub fn talk_to(&self) -> Option<crate::local::LockTalkAgent> {
-        self.lock_runtime().talk_to.clone()
+        self.lock_runtime().persisted.focused_agent.clone()
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -717,13 +717,16 @@ impl LockController {
                 Ok(self.snapshot())
             }
             LockCommand::TalkTo { agent } => {
-                let mut guard = self.lock_runtime();
-                let changed = guard.talk_to != agent;
-                guard.talk_to = agent;
-                drop(guard);
-                if changed {
-                    self.notify_state_change();
+                {
+                    let mut guard = self.lock_runtime();
+                    if guard.persisted.focused_agent == agent {
+                        drop(guard);
+                        return Ok(self.snapshot());
+                    }
+                    guard.persisted.focused_agent = agent;
                 }
+                self.persist().await?;
+                self.notify_state_change();
                 Ok(self.snapshot())
             }
             LockCommand::SetTalkWhileLocked { on } => {
