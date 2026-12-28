@@ -387,6 +387,15 @@ pub async fn find_kernel_or_machine(
     }
 }
 
+/// `find_kernel_or_machine` for the look that settles which kernel an ordered start names, before
+/// its place is searched. The Room waits for this look.
+pub async fn find_kernel_or_machine_for_start(
+    config: &DaemonConfig,
+    named: &str,
+) -> Result<NamedPeer, DaemonError> {
+    find_kernel_or_machine(config, named, false).await
+}
+
 pub async fn get_live_kernel(
     config: &DaemonConfig,
     kernel_ref: &str,

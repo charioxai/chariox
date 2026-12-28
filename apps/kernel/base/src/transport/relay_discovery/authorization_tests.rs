@@ -1346,6 +1346,49 @@ async fn an_ordered_start_does_not_wait_because_others_kept_trying() {
     }
 }
 
+// Both the Room and the spawn resolve the target before placement. With a stale list each
+// lookup misses the returning kernel and spends 0.75 s retrying.
+#[tokio::test]
+async fn an_ordered_start_does_not_lose_time_before_its_place_is_searched() {
+    let home = home(&[("one", true), ("two", false)]).await;
+    let route = home.app.remote_worker_route();
+    just_after_a_return(&home, &["two"], "two").await;
+    // More than the second between two questions, less than the 5 s the list is kept.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let ordered = tokio::time::Instant::now();
+    let mut resolved = Vec::new();
+    for look in ["the Room's", "the spawn's"] {
+        let peer = find_kernel_or_machine_for_start(&home.config, "two").await;
+        let kernels = found(peer.unwrap());
+        resolved.push(kernels.first().map(|kernel| kernel.kernel_id.clone()));
+        println!(
+            "SETTLE {look} look: {} after {:?}",
+            kernels.len(),
+            ordered.elapsed()
+        );
+    }
+    let placed = route
+        .worker_for_ordered_start("two", "codex", home.config.clone())
+        .await
+        .unwrap();
+    let took = ordered.elapsed();
+    let asked = home.account.lock().unwrap().lists - 6;
+    println!("SETTLE placed after {took:?}, list asked {asked} times");
+    assert_eq!(placed.kernel_id, "two");
+    assert_eq!(asked, 1, "the looks and the search share one question");
+    for kernel in resolved {
+        assert_eq!(
+            kernel.as_deref(),
+            Some("two"),
+            "stale list before placement"
+        );
+    }
+    assert!(
+        took < Duration::from_millis(1_400),
+        "{took:?}: the two looks before the search used the old list"
+    );
+}
+
 #[tokio::test]
 async fn twenty_starts_ordered_at_once_share_one_list_question() {
     let home = home(&[("one", true), ("two", false)]).await;
