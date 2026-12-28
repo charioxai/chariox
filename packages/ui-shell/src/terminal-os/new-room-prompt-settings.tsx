@@ -3,13 +3,13 @@
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, backendExecutionModeLabel, catalogModelDisplayName, defaultKernel, formatServiceTierLabel, launchCatalogScopeKey, launchOf, listedKernelIds, modelIdForBackend, normalizeBackendProviderId, selectConfiguredModel, kernelEntrySupportsServiceTier, type AccessMode, type BackendProviderId, type KernelId, type LaunchState, type Navigator, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
 import { accessModeIcon, renderAccessChoice } from "./agent-settings.js"
+import { FitName } from "./fit-name.js"
 import { Icon } from "./icon.js"
 import { ModelChooser, OptionChooser, VariantChooser } from "./lazy-surfaces.js"
 import { PhoneModelDetails } from "./phone-model-details.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { pickNewRoomOption, resolveFooterNewRoom } from "./new-room-selection.js"
 import { ProviderIcon } from "./provider-icon.js"
-import { useIconForStumps } from "./stump-names.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useStillLoading } from "./loading-patience.js"
 
@@ -47,8 +47,6 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   const [open, setOpen] = useState<{ readonly key: NewRoomPromptField; readonly anchor: HTMLElement } | null>(null)
   const [phoneSheetOpen, setPhoneSheetOpen] = useState(false)
   const phoneTrigger = useRef<HTMLButtonElement>(null)
-  const line = useRef<HTMLSpanElement>(null)
-  useIconForStumps(line, { absent: phone })
   const onPhoneSheetChangeRef = useRef(onPhoneSheetChange)
   onPhoneSheetChangeRef.current = onPhoneSheetChange
   const setSheetOpen = (next: boolean) => { setPhoneSheetOpen(next); onPhoneSheetChangeRef.current?.(next) }
@@ -165,13 +163,13 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
     </span>
   }
 
-  return <span ref={line} className="prompt-settings prompt-settings-new-room" aria-label={assistantMode ? "Assistant prompt configuration" : "New Room prompt configuration"}><span className="prompt-settings-full">
+  return <span className="prompt-settings prompt-settings-new-room" aria-label={assistantMode ? "Assistant prompt configuration" : "New Room prompt configuration"}><span className="prompt-settings-full">
     {(assistantMode ? assistantFields : fields).map(key => {
       if (key === "access") {
         const display = accessModeLabel(access)
         return <button key={key} type="button" className="prompt-setting prompt-setting-access" data-new-room-config-field="access" aria-label={`Mode: ${display}`} aria-haspopup="menu" aria-expanded={open?.key === "access"} data-tooltip={`Mode: ${display}`} onClick={event => setOpen(open?.key === "access" ? null : { key: "access", anchor: event.currentTarget })}>
           <Icon name={accessModeIcon(access)} />
-          <span>{display}</span>
+          <FitName>{display}</FitName>
         </button>
       }
       const row = form.rows.find(item => item.key === key)!
@@ -195,11 +193,11 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
           <>
             {row.value ? <span>{row.value}</span> : null}
             <Icon name="bolt" className="prompt-speed-bolt" />
-            <span className="prompt-speed-word">{speedLabel}</span>
+            <FitName className="prompt-speed-word">{speedLabel}</FitName>
           </>
         ) : (
           <>
-            <span>{display}</span>
+            <FitName>{display}</FitName>
             {key === "model" && modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
           </>
         )}

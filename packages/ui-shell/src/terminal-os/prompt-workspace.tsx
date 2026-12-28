@@ -9,6 +9,7 @@ import { memo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { AgentRef, Navigator } from "@chariox/terminal-domain"
 
+import { FitName } from "./fit-name.js"
 import { Icon } from "./icon.js"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -38,8 +39,8 @@ export const PromptWorkspace = memo(function PromptWorkspace({ navigator, agent,
   const name = workspace.replace(/\/+$/, "").split("/").at(-1) || workspace
   // The chip keeps its place and width while the field is open: the field floats over it, so no other chip moves.
   const chip = (placeholder: boolean) => placeholder
-    ? <span className="prompt-setting prompt-setting-workspace" aria-hidden="true"><Icon name="folder" /><span>{name}</span></span>
-    : <SettingButton className="prompt-setting-workspace" data-prompt-config-field="workspace" data-tooltip={label} aria-label={label} disabled={disabled} onClick={() => { opened(); setTyped(workspace) }}><Icon name="folder" /><span>{name}</span></SettingButton>
+    ? <span className="prompt-setting prompt-setting-workspace" aria-hidden="true"><Icon name="folder" /><FitName>{name}</FitName></span>
+    : <SettingButton className="prompt-setting-workspace" data-prompt-config-field="workspace" data-tooltip={label} aria-label={label} disabled={disabled} onClick={() => { opened(); setTyped(workspace) }}><Icon name="folder" /><FitName>{name}</FitName></SettingButton>
   if (!editing) return <span className="prompt-setting-slot prompt-workspace-slot">{chip(false)}</span>
   return <span className="prompt-setting-slot prompt-workspace-slot">
   {chip(true)}

@@ -50,6 +50,9 @@ const isFastTier = (tier: string | null | undefined): boolean => tier === "fast"
 /** Fast mode is on for an agent: its machine takes speed choices, its model offers a fast one, and one is chosen. */
 export const fastModeOn = (launch: KernelLaunch, config: PromptAgentConfiguration, supportsServiceTier: boolean): boolean =>
   supportsServiceTier && isFastTier(config.serviceTier) && serviceTierChoices(launch, config).some(tier => isFastTier(tier.id))
+/** The tier a line names in words: fast mode when it is really on, and any other chosen tier by its own name. */
+export const namedTier = (serviceTier: string | null | undefined, fast: boolean): string | null =>
+  serviceTier && serviceTier !== "standard" && (fast || !isFastTier(serviceTier)) ? serviceTier : null
 /** The variant a model runs with, as its row writes it; null for a model that has none. */
 export const modelVariant = (launch: KernelLaunch, config: PromptAgentConfiguration): string | null =>
   config.effort || (profileChoices(launch, config, "effort").length > 0 ? "Default" : null)
