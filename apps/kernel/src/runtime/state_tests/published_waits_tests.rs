@@ -15,7 +15,9 @@ use crate::session::{
 /// A Room with two agents: `first` waits, `other` runs a turn.
 struct Waiting {
     _worktree: crate::test_support::TestWorktree,
+    app: Arc<tokio::sync::Mutex<DaemonApp>>,
     runtime: KernelRuntimeState,
+    attachment: String,
     room: String,
     owner: String,
     first: crate::agent::AgentInstance,
@@ -47,31 +49,39 @@ impl Waiting {
                 room.owner_user_id(),
             ))
             .unwrap();
-        app.prompt_owner_submit_prepared_prompt(
-            room.id(),
-            crate::session::PromptQueueItem::new(
-                "other-turn",
-                attachment.id(),
-                other.id(),
-                "work",
-                crate::session::PromptStatus::Queued,
-            ),
-            false,
-        )
-        .unwrap();
-        let runtime = crate::runtime::router::CommandRouter::with_interactive_capacity(
-            Arc::new(tokio::sync::Mutex::new(app)),
-            1,
-        )
-        .runtime_state();
-        Self {
+        let app = Arc::new(tokio::sync::Mutex::new(app));
+        let runtime =
+            crate::runtime::router::CommandRouter::with_interactive_capacity(app.clone(), 1)
+                .runtime_state();
+        let waiting = Self {
             _worktree: worktree,
+            app,
             runtime,
+            attachment: attachment.id().into(),
             room: room.id().into(),
             owner: room.owner_user_id().into(),
             first,
             other,
-        }
+        };
+        waiting.start_turn(waiting.other.id(), "other-turn");
+        waiting
+    }
+
+    fn start_turn(&self, agent: &str, prompt: &str) {
+        self.app
+            .blocking_lock()
+            .prompt_owner_submit_prepared_prompt(
+                &self.room,
+                crate::session::PromptQueueItem::new(
+                    prompt,
+                    &self.attachment,
+                    agent,
+                    "work",
+                    crate::session::PromptStatus::Queued,
+                ),
+                false,
+            )
+            .unwrap();
     }
 
     /// `first` armed a timer, yielded on it and ended its turn.
@@ -287,4 +297,56 @@ fn a_wait_that_ended_leaves_at_the_next_full_snapshot_and_stays_gone() {
     let published = f.runtime.owned.session_projection.get(&f.room).unwrap();
     assert_eq!(published.agent_wakes(), full.agent_wakes());
     assert_eq!(published.agent_tasks(), full.agent_tasks());
+}
+
+/// Read and found empty is not the same as not read: only the latter keeps what was published.
+#[test]
+fn a_copy_that_read_the_waits_and_found_none_clears_them() {
+    let f = Waiting::new();
+    f.yield_on_a_timer();
+    let mut read = f.runtime.owned.session_snapshot(&f.room).unwrap();
+    assert_eq!(f.row(&f.first), WAITING);
+    read.set_agent_tasks(Vec::new());
+    read.set_agent_wakes(Vec::new());
+    f.runtime.owned.session_projection.update(read);
+    assert_eq!(f.row(&f.first), (false, false, false));
+}
+
+#[test]
+fn a_waiting_agent_that_works_again_shows_working() {
+    let f = Waiting::new();
+    f.yield_on_a_timer();
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    f.start_turn(f.first.id(), "wake-turn");
+    f.runtime.owned.update_session_projection(f.stored());
+    assert_eq!(f.row(&f.first), (true, false, false));
+}
+
+/// A wait ended by removing or archiving the agent, or by its deadline, is retired here. The list
+/// must hear of it without another reader asking for a snapshot.
+#[test]
+fn a_retired_wait_leaves_the_published_room_at_once() {
+    let f = Waiting::new();
+    f.yield_on_a_timer();
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    assert_eq!(f.row(&f.first), WAITING);
+    f.runtime
+        .owned
+        .cancel_owned_agent_wakes(&f.room, Some(f.first.id()));
+    assert!(!f.row(&f.first).1, "the retired wait left the list");
+}
+
+#[test]
+fn queued_agent_messages_stay_in_a_published_room() {
+    let f = Waiting::new();
+    let mut read = f.runtime.owned.session_snapshot(&f.room).unwrap();
+    let message: crate::session::QueuedAgentMessage = serde_json::from_value(serde_json::json!({
+        "id": "queued-1", "agent_id": f.first.id(), "sender": "other"
+    }))
+    .unwrap();
+    read.set_queued_agent_messages(vec![message.clone()]);
+    f.runtime.owned.session_projection.update(read);
+    f.runtime.owned.update_session_projection(f.stored());
+    let published = f.runtime.owned.session_projection.get(&f.room).unwrap();
+    assert_eq!(published.queued_agent_messages(), [message]);
 }
