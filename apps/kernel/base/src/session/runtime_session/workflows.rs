@@ -851,6 +851,7 @@ impl RuntimeSession {
         // A saved presentation has no live responder. Domain state owns rearming.
         reconciliation.cleared_agent_interaction_count = self.active_interactions.len();
         self.active_interactions.clear();
+        self.note_cards_changed();
         let terminal_workflow_run_ids = self
             .workflow_runs
             .iter()

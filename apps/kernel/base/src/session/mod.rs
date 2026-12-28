@@ -101,8 +101,7 @@ pub use runtime_project::{
 };
 pub(crate) use runtime_session::next_read_order;
 pub use runtime_session::{
-    AgentWorkReadOrder, DurableWorkflowHotState, MachineApprovalReceipt,
-    MachineApprovalReceiptState,
+    DurableWorkflowHotState, MachineApprovalReceipt, MachineApprovalReceiptState,
 };
 pub use service::{
     classify_workflow_failure_kind, WorkflowCompletionUpdate, WorkflowDispatch,

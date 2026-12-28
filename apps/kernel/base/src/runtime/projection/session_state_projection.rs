@@ -144,8 +144,7 @@ impl SessionStateProjectionStore {
         agreed: impl FnOnce(&RuntimeSession),
     ) -> bool {
         if session.status() == SessionStatus::Ended {
-            agreed(&session);
-            return self.remove(session.id());
+            return self.remove_then(session.id(), || agreed(&session));
         }
         let session_id = session.id().to_string();
         let changed = {
@@ -321,11 +320,18 @@ impl SessionStateProjectionStore {
     }
 
     pub fn remove(&self, session_id: &str) -> bool {
+        self.remove_then(session_id, || {})
+    }
+
+    /// Removes the Room, running `agreed` while no reader can copy the published Room back into a
+    /// second projection.
+    pub fn remove_then(&self, session_id: &str, agreed: impl FnOnce()) -> bool {
         {
             let mut state = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            agreed();
             let existed = state.session_states.remove(session_id).is_some();
             if !existed {
                 return false;

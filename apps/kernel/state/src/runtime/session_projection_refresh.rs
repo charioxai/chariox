@@ -219,8 +219,9 @@ pub async fn apply_session_projection_refresh(
         );
     }
     for session_id in response_removed_session_ids(response) {
-        context.agent_runtime_projection.remove_session(session_id);
-        context.session_projection.remove(session_id);
+        context.session_projection.remove_then(session_id, || {
+            context.agent_runtime_projection.remove_session(session_id)
+        });
         refreshed_session_ids.push(session_id.to_string());
     }
 
