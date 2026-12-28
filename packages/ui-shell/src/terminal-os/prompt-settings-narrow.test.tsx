@@ -83,6 +83,8 @@ test("row 2992: from 320 to 375 px the phone button names the model above its va
           bolt: onScreen(".phone-model-trigger .prompt-speed-bolt"), boltAfter: rect(".phone-model-trigger .prompt-speed-bolt").left - variant.right,
           icon: icon.top < button.bottom - 1 && icon.width > 0, iconBeside: Math.abs((icon.top + icon.bottom) / 2 - (name.top + name.bottom) / 2) < 4,
           height: button.height, targets: others.map(other => other.width),
+          // The row's buttons from left to right.
+          row: [...document.querySelectorAll<HTMLElement>(".prompt-bar .prompt-controls button")].map(element => ({ label: element.getAttribute("aria-label"), left: element.getBoundingClientRect().left, right: element.getBoundingClientRect().right, width: element.getBoundingClientRect().width })).filter(item => item.width > 0).sort((a, b) => a.left - b.left),
         }
       })
       await tab.close()
@@ -94,6 +96,9 @@ test("row 2992: from 320 to 375 px the phone button names the model above its va
       if (seen.icon) assert.ok(seen.iconBeside && seen.name >= seen.natural - 1, `the icon stands only beside a whole name, ${where}`)
       if (model === "o3") assert.ok(seen.icon, `the icon stands where both fit, ${where}`)
       assert.ok(seen.height >= 44 && seen.targets.every(size => size >= 44), `every button keeps its touch size, ${where}`)
+      assert.ok(seen.row.length >= 6 && seen.row.every(item => item.width >= 44), `the six buttons of the row are each 44 px wide, ${where}`)
+      // A tap on a button's edge starts that button, never its neighbour.
+      seen.row.slice(1).forEach((next, index) => assert.ok(seen.row[index]!.right <= next.left + 0.5, `${seen.row[index]!.label} and ${next.label} do not overlap, ${where}`))
     }
   }
 })
