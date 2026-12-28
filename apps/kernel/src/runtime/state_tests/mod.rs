@@ -1788,6 +1788,9 @@ pub(crate) mod peer_gone_tests;
 pub(crate) mod provider_output_runtime_tests;
 #[cfg(feature = "test-group-state")]
 #[cfg(test)]
+pub(crate) mod published_waits_tests;
+#[cfg(feature = "test-group-state")]
+#[cfg(test)]
 pub(crate) mod pump_stall_tests;
 #[cfg(feature = "test-group-state")]
 #[cfg(test)]

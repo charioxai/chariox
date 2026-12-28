@@ -1,0 +1,290 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Row 2993: what an agent waits on stays in the published Room, whoever publishes it. The Room
+//! list and every client read that copy, so a publish made for another agent of the Room must not
+//! show a waiting agent as idle or done.
+use super::*;
+use crate::durable_state::agent_lifecycle::{AgentWake, Operation};
+use crate::runtime::room_list_activity::room_list_agent_activity_summary;
+use crate::session::{
+    RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind, RuntimeInteractionLevel,
+    RuntimeSession,
+};
+
+/// A Room with two agents: `first` waits, `other` runs a turn.
+struct Waiting {
+    _worktree: crate::test_support::TestWorktree,
+    runtime: KernelRuntimeState,
+    room: String,
+    owner: String,
+    first: crate::agent::AgentInstance,
+    other: crate::agent::AgentInstance,
+}
+
+/// What a row of the Room list says of an agent: working, waiting, done and unread.
+type Row = (bool, bool, bool);
+
+const WAITING: Row = (false, true, false);
+
+impl Waiting {
+    fn new() -> Self {
+        let worktree = crate::test_support::TestWorktree::new("published-waits");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (room, first) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let other = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(crate::agent::CreateAgentRequest::new(room.id(), "codex"))
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::for_user(
+                room.id(),
+                "client",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+                room.owner_user_id(),
+            ))
+            .unwrap();
+        app.prompt_owner_submit_prepared_prompt(
+            room.id(),
+            crate::session::PromptQueueItem::new(
+                "other-turn",
+                attachment.id(),
+                other.id(),
+                "work",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .unwrap();
+        let runtime = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            1,
+        )
+        .runtime_state();
+        Self {
+            _worktree: worktree,
+            runtime,
+            room: room.id().into(),
+            owner: room.owner_user_id().into(),
+            first,
+            other,
+        }
+    }
+
+    /// `first` armed a timer, yielded on it and ended its turn.
+    fn yield_on_a_timer(&self) {
+        let store = &self.runtime.owned.durable_state_store;
+        let agent = self.first.id();
+        let now = crate::session::unix_epoch_ms();
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: self.owner.clone(),
+                room: self.room.clone(),
+                agent: agent.into(),
+                prompt: "waiting-turn".into(),
+                run: None,
+                now,
+            })
+            .unwrap();
+        let task = store
+            .agent_turn_task(&self.room, agent, "waiting-turn")
+            .unwrap()
+            .expect("the turn's task is recorded");
+        let wake: AgentWake = serde_json::from_value(serde_json::json!({
+            "id": "wake-published", "task_id": task.task_id, "room_id": self.room,
+            "agent_id": agent, "registration_id": "completion-wake-published",
+            "kind": "timer", "label": "wait", "state": "scheduled",
+            "created_at_ms": now, "verified_at_ms": null, "next_due_ms": now + 3_600_000,
+            "interval_ms": null, "command": [], "match_text": null, "matched_at_ms": null,
+            "pid": null, "exit_code": null, "fire_count": 0, "missed_fires": 0,
+            "last_fired_at_ms": null, "last_sequence": null, "last_delivery": null,
+            "last_delivered_at_ms": null, "last_acknowledged_at_ms": null, "alerted_sequence": null
+        }))
+        .unwrap();
+        store
+            .agent_lifecycle(Operation::ArmWake {
+                task: task.task_id.clone(),
+                prompt: "waiting-turn".into(),
+                wake: Box::new(wake),
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::Yield {
+                task: task.task_id,
+                prompt: "waiting-turn".into(),
+                registrations: vec!["completion-wake-published".into()],
+                cursor: 0,
+                deadline: Some(now + 3_600_000),
+                reason: "Wait for the timer".into(),
+                now,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::Settle {
+                room: self.room.clone(),
+                agent: agent.into(),
+                prompt: "waiting-turn".into(),
+                run: "run-1".into(),
+                has_answer: true,
+                cancelled: false,
+                now,
+            })
+            .unwrap();
+    }
+
+    /// `first` asked a card that waits for its answer.
+    fn ask_a_card(&self) {
+        let card = RuntimeInteraction::new(
+            "card-published",
+            self.first.id(),
+            RuntimeInteractionKind::Permission,
+            RuntimeInteractionLevel::Warning,
+            None,
+            "Allow?",
+            vec![RuntimeInteractionChoice::new(
+                "allow", "Allow", "allow", None,
+            )],
+            None,
+            None,
+            None,
+        );
+        let mut sessions = self.runtime.owned.session_store.write();
+        let mut session = sessions.get_session(&self.room).unwrap();
+        session.add_interaction_fixture(card);
+        sessions.restore_session(session);
+    }
+
+    fn stored(&self) -> RuntimeSession {
+        self.runtime
+            .owned
+            .session_store
+            .get_session(&self.room)
+            .unwrap()
+    }
+
+    fn row(&self, agent: &crate::agent::AgentInstance) -> Row {
+        let published = self
+            .runtime
+            .owned
+            .session_projection
+            .get(&self.room)
+            .expect("the Room is published");
+        let activity = room_list_agent_activity_summary(&published, agent, &self.owner);
+        (
+            activity.working,
+            activity.waiting,
+            activity.unread_idle_output,
+        )
+    }
+
+    /// Every way the Room is published from its stored copy, each after a full snapshot: what the
+    /// Room list says of `first` after each.
+    fn rows_after_each_publisher(&self) -> Vec<(&'static str, Row)> {
+        let owned = &self.runtime.owned;
+        let publishers: [(&'static str, &dyn Fn()); 4] = [
+            ("the projection update", &|| {
+                owned.update_session_projection(self.stored());
+            }),
+            ("a publish after a durable change", &|| {
+                owned.publish_session_after_durable_mutation(self.stored());
+            }),
+            ("an actor's publish", &|| {
+                crate::runtime::projection::publish_session_runtime_projection(
+                    &owned.session_projection,
+                    &owned.agent_runtime_projection,
+                    &self.stored(),
+                );
+            }),
+            ("a list refresh", &|| {
+                owned.session_projection.update_list(vec![self.stored()]);
+            }),
+        ];
+        publishers
+            .into_iter()
+            .map(|(name, publish)| {
+                owned.session_snapshot(&self.room).unwrap();
+                assert_eq!(
+                    self.row(&self.first),
+                    WAITING,
+                    "full snapshot before {name}"
+                );
+                publish();
+                (name, self.row(&self.first))
+            })
+            .collect()
+    }
+}
+
+fn all_waiting() -> Vec<(&'static str, Row)> {
+    [
+        "the projection update",
+        "a publish after a durable change",
+        "an actor's publish",
+        "a list refresh",
+    ]
+    .into_iter()
+    .map(|name| (name, WAITING))
+    .collect()
+}
+
+#[test]
+fn a_timer_wait_stays_in_a_room_published_for_another_agent() {
+    let f = Waiting::new();
+    f.yield_on_a_timer();
+    assert_eq!(f.rows_after_each_publisher(), all_waiting());
+    f.runtime.owned.update_session_projection(f.stored());
+    assert!(f.row(&f.other).0, "the other agent's turn was published");
+}
+
+#[test]
+fn an_unread_answer_does_not_turn_a_waiting_agent_done_on_publish() {
+    let f = Waiting::new();
+    f.yield_on_a_timer();
+    f.runtime
+        .owned
+        .session_store
+        .note_agent_output_sequence(&f.room, f.first.id(), 1)
+        .unwrap();
+    assert_eq!(f.rows_after_each_publisher(), all_waiting());
+}
+
+/// A card is stored with the Room, so it was never dropped: this holds the other kind of wait.
+#[test]
+fn a_card_wait_stays_in_a_published_room() {
+    let f = Waiting::new();
+    f.ask_a_card();
+    assert_eq!(f.rows_after_each_publisher(), all_waiting());
+}
+
+/// The other side: a publish must not bring back a wait the last full snapshot no longer had.
+#[test]
+fn a_wait_that_ended_leaves_at_the_next_full_snapshot_and_stays_gone() {
+    let f = Waiting::new();
+    f.yield_on_a_timer();
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    f.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: "wake-published".into(),
+            room: f.room.clone(),
+            owner: f.owner.clone(),
+        })
+        .unwrap();
+    let full = f.runtime.owned.session_snapshot(&f.room).unwrap();
+    assert!(
+        full.agent_wakes()
+            .iter()
+            .all(|wake| wake.state == "cancelled"),
+        "the timer ended"
+    );
+    let row = f.row(&f.first);
+    f.runtime.owned.update_session_projection(f.stored());
+    assert_eq!(f.row(&f.first), row);
+    let published = f.runtime.owned.session_projection.get(&f.room).unwrap();
+    assert_eq!(published.agent_wakes(), full.agent_wakes());
+    assert_eq!(published.agent_tasks(), full.agent_tasks());
+}
