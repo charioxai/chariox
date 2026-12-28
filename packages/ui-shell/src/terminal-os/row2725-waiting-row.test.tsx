@@ -406,6 +406,7 @@ test("row 2725 audit (Leak 2 — ToolRun suppressed chariox.wait): suppressed ru
       lifecycle: "completed",
       started_at_ms: t0 - 10_000,
       completed_at_ms: t0 - 5_000,
+      user_prompt: null,
       entries: [
         {
           entry_index: 1,
@@ -580,6 +581,7 @@ test("row 2725 video60 P1 (StoppableWait & PaneWaitContext): mixed work_id Remov
       lifecycle: "completed",
       started_at_ms: t0 - 10_000,
       completed_at_ms: t0 - 5_000,
+      user_prompt: null,
       entries: [{
         entry_index: 1,
         entry: {

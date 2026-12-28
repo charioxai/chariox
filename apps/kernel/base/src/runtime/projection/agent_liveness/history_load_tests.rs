@@ -91,7 +91,9 @@ fn liveness_reads_only_the_wakes_of_waiting_tasks_under_retained_history_load() 
     );
     assert_eq!(yielded.wakes[0].id, "live");
     assert_eq!(
-        yielded_wait("agent", &yielded).unwrap().detail,
+        yielded_wait("agent", &yielded, &SourceLabels::default())
+            .unwrap()
+            .detail,
         "check build"
     );
 }
@@ -108,7 +110,9 @@ fn a_finished_wakes_old_payload_cannot_hide_the_current_wait() {
         "an unrelated finished wake must not discard the live source"
     );
     assert_eq!(
-        yielded_wait("agent", &yielded).unwrap().kind,
+        yielded_wait("agent", &yielded, &SourceLabels::default())
+            .unwrap()
+            .kind,
         AgentWaitKind::Timer
     );
 }
