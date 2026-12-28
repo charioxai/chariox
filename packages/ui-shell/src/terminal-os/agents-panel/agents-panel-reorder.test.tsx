@@ -140,14 +140,21 @@ async function runScenario(
     host.remove()
   })
 
-  // Assign deterministic non-overlapping vertical layout rects to every section header, agent row, and search-match line.
+  // Vertical layout rects in DOM order for every section header, agent row and search-match line. Headers and rows stack;
+  // a search-match line stands where the stylesheet's own margins put it, so a rule that lays it over its row shows here.
+  const matchMargins = /\.agents-row-match \{[^}]*?margin: (-?\d+)(?:px)? 0 var\(--size-(\d+)\);/.exec(agentsPanelMoreStyles)
+  assert.ok(matchMargins, "the search-match line's margins are read from the stylesheet")
+  const matchAbove = Number(matchMargins[1])
+  const matchBelow = Number(matchMargins[2])
   const layoutRect = (el: HTMLElement): { top: number; bottom: number; height: number } => {
     const nodes = [...host.querySelectorAll<HTMLElement>(".agents-section-header, .agents-item, .agents-row-match")]
     let cursor = 0
     for (const node of nodes) {
-      const h = node.classList.contains("agents-section-header") ? 28 : node.classList.contains("agents-row-match") ? 24 : 44
+      const match = node.classList.contains("agents-row-match")
+      const h = node.classList.contains("agents-section-header") ? 28 : match ? 24 : 44
+      if (match) cursor += matchAbove
       if (node === el) return { top: cursor, bottom: cursor + h, height: h }
-      cursor += h
+      cursor += match ? h + matchBelow : h
     }
     return { top: 0, bottom: 0, height: 0 }
   }
@@ -292,19 +299,21 @@ test("Row 1717: moving an agent across status groups animates without ever overl
     assert.ok(run.capturedAtFlush.length > 0, `${label}: FLIP layout flush must run so motion is present`)
     assertZeroOverlapEveryFrame(run.capturedAtFlush, label)
 
-    const movingRows = run.capturedAtFlush.filter(item => !item.isHeader && item.moving && item.dx === 0 && Math.abs(item.dy) >= 1)
+    const movingRows = run.capturedAtFlush.filter(item => !item.isHeader && item.moving && !item.entering && item.dx === 0 && Math.abs(item.dy) >= 1)
     const changedRows = run.capturedAtFlush.filter(item => !item.isHeader && item.moving && item.dx !== 0)
-    assert.equal(movingRows.length, 1, `${label}: staying row below vacated slot (Worker2) must slide smoothly`)
+    assert.equal(changedRows[0]?.dy, 0, `${label}: changed-group row (Worker1) stands at its final place from the first frame (row 2993)`)
+    // Worker2 has no room above the row that arrived below it: it stands at once instead of pushing that row down.
+    assert.equal(movingRows.length, 0, `${label}: a staying row without room must not slide`)
+    assert.equal(run.capturedAtFlush.filter(item => !item.isHeader && item.entering).length, 0, `${label}: no row only fades`)
     assert.equal(changedRows.length, 1, `${label}: changed-group row (Worker1) must settle at its new group`)
     assert.ok(!changedRows[0]!.entering && changedRows[0]!.opacity === "", `${label}: Worker1 is fully drawn from the first frame (row 2993)`)
-    assert.match(movingRows[0]!.element.style.transition, /transform 220ms cubic-bezier\(0\.2, 0, 0, 1\)/)
     assert.match(changedRows[0]!.element.style.transition, /transform 220ms cubic-bezier\(0\.2, 0, 0, 1\)/)
   }
 
   // Same animated agent-row count at desktop 1440 and phone 390.
   assert.equal(
-    desktopDown.capturedAtFlush.filter(i => !i.isHeader && i.moving).length,
-    phoneDown.capturedAtFlush.filter(i => !i.isHeader && i.moving).length,
+    desktopDown.capturedAtFlush.filter(i => !i.isHeader && (i.moving || i.entering)).length,
+    phoneDown.capturedAtFlush.filter(i => !i.isHeader && (i.moving || i.entering)).length,
   )
 
   // Moving UP across groups (Idle -> Working above Idle): headings are never covered and staying rows still slide.
@@ -320,7 +329,8 @@ test("Row 1717: moving an agent across status groups animates without ever overl
   const upChanged = desktopUp.capturedAtFlush.find(i => !i.isHeader && i.label.includes("a-w1"))
   assert.ok(upChanged?.moving && upChanged.opacity === "" && upChanged.dx !== 0 && upChanged.dy === 0, "desktop-up: moved row is drawn at its new place without crossing rows")
   const upSliding = desktopUp.capturedAtFlush.find(i => !i.isHeader && i.label.includes("a-w2"))
-  assert.ok(upSliding?.moving && upSliding.dy > 0, "desktop-up: staying row below vacated slot slides up smoothly")
+  assert.ok(upSliding?.moving && !upSliding.entering && upSliding.dy > 0, "desktop-up: staying row below vacated slot slides up smoothly")
+  assert.match(upSliding.element.style.transition, /transform 220ms cubic-bezier\(0\.2, 0, 0, 1\)/)
 })
 
 test("Row 1717: prefers-reduced-motion disables all status-group movement and fades", async t => {
@@ -361,8 +371,13 @@ test("Row 1717: with conversation search active, each agent moves or fades toget
     { room_id: "room-1", agent_id: "a-w2", sequence: 3, line: "quarterly report checked", timestamp_ms: 1000 },
   ]
 
-  for (const [label, phone] of [["desktop-search", false], ["phone-search", true]] as const) {
-    const run = await runScenario(t, { phone, reducedMotion: false, initial, next: moved, search: "report", searchHits })
+  const movedUp = makeAgents([
+    makeRow("a-w1", "Worker1", "working"),
+    makeRow("a-idle-1", "agent-1", "idle"),
+    makeRow("a-w2", "Worker2", "idle"),
+  ])
+  for (const [label, phone, next] of [["desktop-search", false, moved], ["phone-search", true, moved], ["desktop-search-up", false, movedUp], ["phone-search-up", true, movedUp]] as const) {
+    const run = await runScenario(t, { phone, reducedMotion: false, initial, next, search: "report", searchHits })
     assert.ok(run.capturedAtFlush.length > 0, `${label}: FLIP flush must run with search active`)
     const matches = run.capturedAtFlush.filter(i => i.kind === "match")
     assert.equal(matches.length, 3, `${label}: all three search-result lines must be rendered and measured`)
@@ -380,6 +395,7 @@ test("Row 1717: with conversation search active, each agent moves or fades toget
     assert.ok(w1Match.moving && w1Match.opacity === "", `${label}: Worker1 search-match line must be drawn with Worker1`)
     assert.equal(w1Match.dx, w1Row.dx, `${label}: Worker1 search-match line must settle with Worker1`)
     assert.equal(w1Match.dy, w1Row.dy, `${label}: Worker1 search-match line must share Worker1's vertical offset`)
+    assert.equal(w1Row.dy, 0, `${label}: Worker1 and its line stand at their final place from the first frame (row 2993)`)
   }
 })
 
@@ -405,6 +421,7 @@ test("row 2993: an agent's row is drawn in every frame while it goes Waiting, Wo
       assert.equal(frames.length, 15, `${label} ${step}: the row is in the list`)
       const faint = frames.filter(frame => frame.opacity < 1)
       assert.deepEqual(faint, [], `${label} ${step}: frames in which the row is not fully drawn: ${faint.map(f => `${f.ms}ms opacity ${f.opacity.toFixed(2)}`).join(", ")}`)
+      assert.deepEqual(frames.filter(frame => frame.top !== frames.at(-1)!.top), [], `${label} ${step}: the row stands at its final place in every frame`)
       assert.ok(shown.capturedAtFlush.some(item => item.moving), `${label} ${step}: the change still moves softly (row 1073)`)
       assertZeroOverlapEveryFrame(shown.capturedAtFlush, `${label} ${step}`)
     }
