@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { NavRowButton } from "../design-system/NavRowButton.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom"
 import { clockTime } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
@@ -26,6 +26,11 @@ type Props = {
 }
 
 const midnight = (date: Date, offset = 0) => new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset)
+function shiftMonthClamped(date: Date, by: number) {
+  const targetMonth = date.getMonth() + by
+  const lastDay = new Date(date.getFullYear(), targetMonth + 1, 0).getDate()
+  return new Date(date.getFullYear(), targetMonth, Math.min(date.getDate(), lastDay))
+}
 const wholeDate = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
 const shortDateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
 const monthYearFormat = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" })
@@ -115,8 +120,32 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
 
   const host = anchor?.closest(".shell") ?? anchor?.closest(".terminal-os")?.querySelector(".shell") ?? anchor?.parentElement
   useFastTouchTap(panel, compact && Boolean(host), "button:not(:disabled)", ".session-flyout-panel")
+  const gridRef = useRef<HTMLDivElement>(null)
+  const focusSelectedDay = useRef(false)
+  const selectedTime = date.getTime()
+  useLayoutEffect(() => {
+    if (!focusSelectedDay.current) return
+    focusSelectedDay.current = false
+    gridRef.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus()
+  }, [selectedTime])
+  const onGridKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    let next: Date | null | undefined
+    switch (event.key) {
+      case "ArrowLeft": next = midnight(date, -1); break
+      case "ArrowRight": next = midnight(date, 1); break
+      case "ArrowUp": next = midnight(date, -7); break
+      case "ArrowDown": next = midnight(date, 7); break
+      case "PageUp": next = shiftMonthClamped(date, -1); break
+      case "PageDown": next = shiftMonthClamped(date, 1); break
+      case "Home": next = null; break
+      default: return
+    }
+    event.preventDefault()
+    focusSelectedDay.current = true
+    setPicked(next)
+  }
   const changeMonth = (by: number) => setPicked(new Date(year, month + by, 1))
-  const isToday = date.getTime() === todayMs
+  const isToday = selectedTime === todayMs
   return <>
     <template ref={marker} />
     {host && createPortal(
@@ -132,7 +161,7 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
             <ToolbarButton className="bar-button" label="Close calendar" onClick={onDismiss}><Icon name="close" /></ToolbarButton>
           </div>
         </header>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", textAlign: "center" }}>
+        <div ref={gridRef} onKeyDown={onGridKeyDown} style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", textAlign: "center" }}>
           {WEEKDAYS.map(day => <small key={day}>{day}</small>)}
           {monthCells.map(cell => {
             const selected = date.getDate() === cell.index + 1
