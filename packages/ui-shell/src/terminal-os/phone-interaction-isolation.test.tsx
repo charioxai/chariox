@@ -8866,7 +8866,7 @@ test("1394 Wave 86: useAgentSettings narrows pendingSettings/afterTurn per agent
     refresh: async () => {},
     refreshHistory: async () => {},
     showing: () => {},
-    followAgents: () => ({ update: () => {}, release: () => {} }),
+    followAgents: () => ({ update: () => {}, release: () => {} }), holdPlace: () => () => {},
     attachment: () => null,
     markRead: () => {},
     close: () => {},

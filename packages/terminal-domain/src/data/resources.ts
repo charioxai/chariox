@@ -20,6 +20,7 @@ import { browserH264Resource } from "../browser-video/kernel-browser-h264.js"
 import { usageLimitResumeResource } from "../usage-limit/kernel-usage-limit-resume.js"
 import { assistantToolLoadingResource, roomAgentToolLoadingResource } from "../tool-loading/kernel-tool-loading.js"
 import { roomWorkflowsResource } from "../room/room-workflows.js"
+import { withoutGap } from "../room/transcript-gap.js"
 import { deviceLockResource } from "../device/kernel-lock.js"
 import { ownerViewResource } from "./owner-view.js"
 import { agentInstructionsResource } from "../agents/agent-instructions.js"
@@ -118,8 +119,9 @@ function validTranscript(id: string, value: unknown): boolean {
 type Transcript = RoomViewSnapshot["transcripts"][string]
 const blocksOf = (turn: Transcript["turns"][number]) => Math.max(1, (turn.entries?.length ?? 0) + (turn.blobs?.length ?? 0))
 
-/** The newest turns of one agent that fit `roomViewBlockLimit` blocks (always at least the newest), with only the blobs they name. */
-function newestBlocks(transcript: Transcript): Transcript {
+/** The newest turns of one agent that fit `roomViewBlockLimit` blocks (always at least the newest), with only the blobs they name. Turns before a gap are not remembered. */
+function newestBlocks(loaded: Transcript): Transcript {
+  const transcript = withoutGap(loaded)
   let blocks = 0, first = transcript.turns.length
   while (first > 0 && (blocks + blocksOf(transcript.turns[first - 1]!) <= roomViewBlockLimit || first === transcript.turns.length)) { blocks += blocksOf(transcript.turns[first - 1]!); first-- }
   const turns = transcript.turns.slice(first)

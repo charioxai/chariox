@@ -48,7 +48,7 @@ function growingKernel(count: number) {
 const settle = async () => { for (let i = 0; i < 400; i++) await Promise.resolve() }
 const ids = (room: RoomSession) => room.state.get().transcripts.a1!.turns.map(item => item.turn_id)
 /** The pane says that its reader has left the end. */
-const readsBack = (room: RoomSession) => (room as { readonly holdPlace?: (agentId: string) => () => void }).holdPlace?.("a1") ?? (() => {})
+const readsBack = (room: RoomSession) => room.holdPlace("a1")
 
 /** A Room with ten of twenty turns loaded, as a person who scrolled up has it. Pauses between tries run at once. */
 async function openScrolledUp(kernel: ReturnType<typeof growingKernel>) {

@@ -18,8 +18,10 @@ const SAVE_AFTER_MS = 200
 const HOLD_MS = 4000
 /** A saved place in turns older than the latest page is looked for through at most this many earlier pages; then the pane stays at the end. */
 const MOST_PAGES = 20
-/** The pane stays hidden while its place is restored for at most this long; then it shows where it is and the restoring stops. */
+/** The pane stays hidden while its place is restored for at most this long; then it shows where it is, and the search goes on. */
 export const RESTORE_MS = 2500
+/** The search for a saved place ends this long after the Room's turns are there: a place found later would pull the reader away from what they read since. */
+export const SEARCH_MS = 10_000
 
 function findTurnById(pane: HTMLElement, turnId: string): HTMLElement | undefined {
   const turns = pane.querySelectorAll<HTMLElement>("[data-turn-id]")
@@ -56,7 +58,8 @@ function firstVisibleTurnBox(turns: NodeListOf<HTMLElement>, paneTop: number): T
  * `address` is absent for a pane that is only a carried view of another.
  * A pane without a layout box (`laidOut` false) restores nothing and starts no clock: the hold and the hide bound run from the moment it first has one,
  * and a pane that never gets one leaves the saved place as it was.
- * Returns whether a restore is pending: the pane is then hidden (like one that is filling), so no frame shows it anywhere else.
+ * `restoring`: a restore is pending. `hidden`: the pane is hidden meanwhile (like one that is filling), so no frame shows it anywhere else;
+ * on a slow line it shows after `RESTORE_MS` and goes to the place once that is read, unless the reader has moved it.
  */
 export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where: () => number | null, holdMs: number) => boolean, moved: RefObject<(() => void) | null>, address: PaneAddress | undefined, laidOut: boolean, turns: string, history: PaneHistory, pageOlder: () => void, loaded: (turnId: string) => boolean) {
   const memory = useContext(PanePlaceContext)
@@ -67,10 +70,10 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
   // `pending` is the saved place still to restore; saving starts once the pane has decided what it opens at.
   // `target` is where the restore wants the pane, until `until`. `keeping`: while a saved place is pending the pane writes nothing of its own.
   // Only the reader navigating, or the restore completing (see `restored`), lets the pane save again; an abandoned restore keeps the saved place as it was.
-  const visit = useRef<{ identity: string | null; pending: PanePlace | undefined; settled: boolean; pages: number; keeping: boolean; target: (() => number | null) | null; until: number; seen: string | null }>({ identity: null, pending: undefined, settled: true, pages: 0, keeping: false, target: null, until: 0, seen: null })
+  const visit = useRef<{ identity: string | null; pending: PanePlace | undefined; settled: boolean; pages: number; keeping: boolean; shown: boolean; target: (() => number | null) | null; until: number; seen: string | null }>({ identity: null, pending: undefined, settled: true, pages: 0, keeping: false, shown: false, target: null, until: 0, seen: null })
   if (visit.current.identity !== identity) {
     const saved = memory && address ? readPanePlace(memory.storage, memory.principal, address) : undefined
-    visit.current = { identity, pending: saved, settled: saved === undefined || saved === "end", pages: 0, keeping: saved !== undefined && saved !== "end", target: null, until: 0, seen: null }
+    visit.current = { identity, pending: saved, settled: saved === undefined || saved === "end", pages: 0, keeping: saved !== undefined && saved !== "end", shown: false, target: null, until: 0, seen: null }
   }
   const turnLoaded = useRef(loaded)
   turnLoaded.current = loaded
@@ -101,12 +104,20 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
     } else if (history !== "paging") settle()
   }, [identity, turns, history, laidOut])
 
-  // A restore that cannot finish (a page that never arrives) never leaves the pane hidden.
+  // A restore that takes long (a slow line, a page that never arrives) never leaves the pane hidden.
   useLayoutEffect(() => {
+    if (!laidOut) visit.current.shown = false
     if (visit.current.settled || !area.current || !laidOut) return
-    hide.current = setTimeout(settle, RESTORE_MS)
+    hide.current = setTimeout(() => { if (!visit.current.settled) { visit.current.shown = true; shown() } }, RESTORE_MS)
     return () => clearTimeout(hide.current)
   }, [area, identity, laidOut])
+  // The search has its time from the moment the turns are there, not from the page's start.
+  const loading = history === "loading"
+  useLayoutEffect(() => {
+    if (visit.current.settled || !area.current || !laidOut || loading) return
+    const ends = setTimeout(settle, SEARCH_MS)
+    return () => clearTimeout(ends)
+  }, [area, identity, laidOut, loading])
 
   useLayoutEffect(() => {
     const pane = area.current, view = pane?.ownerDocument.defaultView
@@ -196,5 +207,5 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
       flush()
     }
   }, [area, identity])
-  return !visit.current.settled
+  return { restoring: !visit.current.settled, hidden: !visit.current.settled && !visit.current.shown }
 }

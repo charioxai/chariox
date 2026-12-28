@@ -19,6 +19,7 @@ import { isKernelAwayMessage } from "../failure/plain-kernel-failure.js"
 import { createStore, type Store } from "../store.js"
 import { getSessionHistoryOutlineRequest, type SessionHistoryOutline, type SessionHistoryOutlineAgent, type SessionHistoryOutlineCursor, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type SessionHistoryBlobContent } from "@chariox/kernel-transport/session-history-requests"
 import { parseSessionHistoryOutlineResponse } from "./history.js"
+import { closesGap, gapPausesMs, heldBeforeGap, mostGapPages, withoutGap, type TranscriptGap } from "./transcript-gap.js"
 import { historyBlobReader } from "./history-blob-reader.js"
 import { unfinishedLatestMessages } from "./long-message.js"
 import { readRoomSnapshot, record, records, text, type RoomAgent, type RoomSetupStep } from "./room-state.js"
@@ -49,7 +50,11 @@ export interface RoomTranscript {
   readonly error: string | null
   /** The turns are only the newest of a longer history, kept in a remembered view without the cursor that reached the older ones; the kernel's first latest page gives the cursor back. */
   readonly partial?: true
+  /** Turns are missing in the middle and are being read; see transcript-gap.ts. */
+  readonly gap?: TranscriptGap
 }
+/** Which part of the history an outline brings: its newest turns, the ones before the oldest loaded, or missing ones between. */
+type HistoryPart = "latest" | "older" | "gap"
 export interface RoomState {
   readonly refreshing: boolean
   readonly connectionLost?: boolean
@@ -111,6 +116,8 @@ export interface RoomSession {
   readVisual(agentId: string, reference: string): Promise<RoomVisual>
   /** An upward gesture at the top can ask for the page after the one still arriving. */
   pageOlder(agentId: string, trigger?: "boundary"): Promise<void>
+  /** A pane whose reader has left the end holds the loaded turns: however many new ones begin while the page is away, those read stay. Call the result when the reader is back at the end or the pane goes. */
+  holdPlace(agentId: string): () => void
   /** A window holds a lease for its visible sub-agent transcripts; all windows' requested agents stay followed until their last lease leaves. */
   /** `listed` names the sub-agents the window offers: ones it does not read now keep their loaded transcript until they leave the list or the last lease leaves. */
   followAgents(agentIds: readonly string[], listed?: readonly string[]): { readonly update: (agentIds: readonly string[], listed?: readonly string[]) => void; readonly release: () => void }
@@ -413,7 +420,8 @@ export function startRoomSession(deps: {
   }
   /** `asked` is who the read was for: an agent it asked for that is no longer a member or followed (a pane went away meanwhile) is dropped, not an error. */
   /** `pageBlobs`: the outline came without blob contents, so the page's blobs this view has not read are read now (W-O1). */
-  const merge = (outline: SessionHistoryOutline, asked: readonly string[] | null, older = false, pageBlobs = false) => {
+  const merge = (outline: SessionHistoryOutline, asked: readonly string[] | null, part: HistoryPart = "latest", pageBlobs = false) => {
+    const latest = part === "latest"
     const transcripts = { ...state.get().transcripts }
     const changed: (readonly [string, string])[] = []
     const changedKeys = new Set<string>()
@@ -430,8 +438,8 @@ export function startRoomSession(deps: {
         throw new Error("The machine returned history outside this Room.")
       }
       const previous = transcripts[agent.agent_id]
-      transcripts[agent.agent_id] = mergeTranscript(previous, agent, older)
-      if (!older) {
+      transcripts[agent.agent_id] = mergeTranscript(previous, agent, part, placesHeld.has(agent.agent_id))
+      if (latest) {
         if (agent.delta_cursor) latestOutlineBases.set(agent.agent_id, agent)
         else latestOutlineBases.delete(agent.agent_id)
       }
@@ -448,17 +456,51 @@ export function startRoomSession(deps: {
           }
         }
       }
-      if (!older) for (const blobId of runningOutsidePage(transcripts[agent.agent_id]!, agent)) {
+      if (latest) for (const blobId of runningOutsidePage(transcripts[agent.agent_id]!, agent)) {
         const key = blobKey(agent.agent_id, blobId)
         if (blobsRead.has(key)) blobsAgain.add(key); else queueChanged(agent.agent_id, blobId)
       }
     }
-    const roomNotices = !older && outline.notices !== undefined
+    const roomNotices = latest && outline.notices !== undefined
       ? mergeHistoryNotices(undefined, outline.notices)
       : state.get().roomNotices
     set({ transcripts, ...(roomNotices?.length ? { roomNotices } : { roomNotices: undefined }) })
     for (const agent of outline.agents ?? []) for (const blob of agent.prefetched_blobs ?? []) if (blob.blob_id) reviseBlob(agent.agent_id, blob.blob_id)
     for (const [agentId, blobId] of changed) void rereadBlob(agentId, blobId)
+    for (const agent of outline.agents ?? []) if (transcripts[agent.agent_id]?.gap) void fillGap(agent.agent_id)
+  }
+  /** How many panes hold the loaded turns of an agent for their reader. */
+  const placesHeld = new Map<string, number>()
+  const gapReads = new Map<string, object>()
+  /** Reads the missing turns, newest first, until they reach the ones held. One read per agent; a newer page meanwhile can move the gap, and the read goes on there. */
+  const fillGap = async (agentId: string) => {
+    if (gapReads.has(agentId)) return
+    const epoch = generation, read = {}
+    const gapOf = () => state.get().transcripts[agentId]?.gap
+    gapReads.set(agentId, read)
+    try {
+      let failed = 0
+      for (let pages = 0; ; pages += 1) {
+        const gap = gapOf()
+        if (!gap || !link) return
+        if (pages >= mostGapPages) break
+        try {
+          const response = await link.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [agentId], 4, gap.cursor, memberAgentIds.has(agentId)))
+          if (!current(epoch)) return
+          if (gapOf() === gap) merge(parseSessionHistoryOutlineResponse(response), [agentId], "gap")
+        } catch (error) {
+          if (!current(epoch)) return
+          const pause = refusedByKernel(error) ? undefined : gapPausesMs[failed]
+          if (pause === undefined) break
+          failed += 1
+          await new Promise<void>(resolve => { schedule(resolve, pause) })
+          if (!current(epoch)) return
+        }
+      }
+      // Turns that cannot be read are never left out unseen: the newest unbroken ones stay, and the reader pages back from there.
+      const transcript = state.get().transcripts[agentId]
+      if (transcript) set({ transcripts: { ...state.get().transcripts, [agentId]: withoutGap(transcript) } })
+    } finally { if (gapReads.get(agentId) === read) gapReads.delete(agentId) }
   }
   // Every copy of a blob that is installed or asked for takes a new revision, and a reply lands only on the revision it was asked
   // for: an older reply that arrives after a newer copy would bring back the rows that copy replaced, or drop it.
@@ -562,7 +604,7 @@ export function startRoomSession(deps: {
     latestOutlineBases.clear()
     clearFollowedReads()
     accessFeed = false
-    pending = null; stateRead = null; stateAgain = false; refreshAgain = false; queued = null; dropHeld(); queuedOlder.clear(); blobsAgain.clear(); announced.clear()
+    pending = null; stateRead = null; stateAgain = false; refreshAgain = false; queued = null; dropHeld(); queuedOlder.clear(); blobsAgain.clear(); announced.clear(); gapReads.clear()
     rawState = null; stateRevision = null; historyMarks.clear()
     set({ refreshing: false, transcripts: Object.fromEntries(Object.entries(state.get().transcripts).map(([id, transcript]) => [id, { ...transcript, paging: false, loadingBlobs: [] }])) })
   }
@@ -872,7 +914,7 @@ export function startRoomSession(deps: {
             }))
             const response = await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, asked, 2, null, false, afterSequence))
             if (!current(epoch)) return
-            merge(parseSessionHistoryOutlineResponse(response, latestOutlineBases), asked, false, true)
+            merge(parseSessionHistoryOutlineResponse(response, latestOutlineBases), asked, "latest", true)
             // Scoped to the agents asked (every agent when it asked for all): a history read that succeeds ends only a history failure for
             // those agents, never a state failure.
             readSucceeded({ state: false, history: true, agents: what.agents && produced.length > 0 ? new Set(asked) : null })
@@ -907,7 +949,7 @@ export function startRoomSession(deps: {
               }
             }
             if (!current(epoch)) return
-            merge(parseSessionHistoryOutlineResponse(history), ids, false, pageBlobs)
+            merge(parseSessionHistoryOutlineResponse(history), ids, "latest", pageBlobs)
           }
           readSucceeded({ state: true, history: what.history, agents: null })
           if (!failing) set({ phase: "ready", error: null })
@@ -1165,7 +1207,7 @@ export function startRoomSession(deps: {
     updateTranscript(agentId, { paging: true, error: null })
     try {
       const response = await link.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [agentId], 4, before.cursor, memberAgentIds.has(agentId)))
-      if (current(epoch)) merge(parseSessionHistoryOutlineResponse(response), [agentId], true)
+      if (current(epoch)) merge(parseSessionHistoryOutlineResponse(response), [agentId], "older")
     } catch (error) {
       if (current(epoch)) {
         queuedOlder.delete(agentId)
@@ -1500,6 +1542,17 @@ export function startRoomSession(deps: {
       return joined
     },
     pageOlder,
+    holdPlace(agentId) {
+      placesHeld.set(agentId, (placesHeld.get(agentId) ?? 0) + 1)
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        const others = placesHeld.get(agentId)! - 1
+        if (others > 0) placesHeld.set(agentId, others)
+        else placesHeld.delete(agentId)
+      }
+    },
     loadBlob,
     presentOutput,
     async close() {
@@ -1631,12 +1684,15 @@ function agentsWithFinishedJobs(transcripts: Readonly<Record<string, RoomTranscr
   return affected
 }
 
-function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHistoryOutlineAgent, older: boolean): RoomTranscript {
+/** `held`: a reader has left the end, so the turns loaded stay also when the newest page does not reach them. */
+function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHistoryOutlineAgent, part: HistoryPart, held: boolean): RoomTranscript {
   // An outline agent entry whose turns field is absent carries no turn replacement: keep previous turns rather than wiping them.
   if (agent.turns === undefined && previous !== undefined) return previous
   // A disjoint latest page may have skipped arbitrarily many turns while this
-  // client was away. Reset its baseline/cursor so those turns remain reachable.
-  let contiguous = older
+  // client was away. Reset its baseline/cursor so those turns remain reachable,
+  // unless a reader holds the turns loaded: then the missing ones are read next.
+  const older = part === "older"
+  let contiguous = part !== "latest"
   if (!contiguous && previous !== undefined && previous.turns.length > 0 && agent.turns?.length) {
     const previousTurnIds = new Set<string>()
     for (const before of previous.turns) previousTurnIds.add(before.turn_id)
@@ -1644,7 +1700,8 @@ function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHis
       if (previousTurnIds.has(turn.turn_id)) { contiguous = true; break }
     }
   }
-  const retained = contiguous ? previous : undefined
+  const beforeGap = !contiguous && held && previous !== undefined && previous.turns.length > 0 && agent.turns?.length ? heldBeforeGap(previous, agent) : null
+  const retained = contiguous ? previous : beforeGap ?? undefined
   const turns = new Map((retained?.turns ?? []).map(turn => [turn.turn_id, turn]))
   for (const turn of agent.turns ?? []) turns.set(turn.turn_id, turn)
   const sorted = [...turns.values()].sort((a, b) => a.started_at_ms - b.started_at_ms || a.turn_id.localeCompare(b.turn_id))
@@ -1654,12 +1711,17 @@ function mergeTranscript(previous: RoomTranscript | undefined, agent: SessionHis
   const latest = sorted.at(-1)
   const output = latest ? [latest.summary, ...(latest.entries ?? [])].some(row => { const entry = record(record(row)?.entry); return entry?.kind !== "user_prompt" && Boolean(text(entry?.text)) }) || Boolean(latest.blobs?.length) : false
   const revision = latest && output && latest.lifecycle !== "open" ? JSON.stringify([latest.turn_id, latest.lifecycle, latest.summary, latest.entries, latest.blobs]) : ""
-  const rebased = previous?.partial === true && !older
+  const rebased = previous?.partial === true && part === "latest"
   const notices = mergeHistoryNotices(
-    older || agent.next_cursor != null ? retained?.notices : undefined,
+    part !== "latest" || agent.next_cursor != null ? retained?.notices : undefined,
     agent.notices,
   )
-  return { turns: sorted, ...(notices.length ? { notices } : {}), cursor: older || rebased || !retained || retained.turns.length === 0 ? agent.next_cursor ?? null : retained.cursor, revision, blobs, loadingBlobs: previous?.loadingBlobs ?? [], blobErrors: previous?.blobErrors ?? {}, error: null, paging: previous?.paging ?? false }
+  const gap = beforeGap?.gap ?? (retained?.gap && !closesGap(retained, agent) ? retained.gap : undefined)
+  const merged: RoomTranscript = { turns: sorted, ...(notices.length ? { notices } : {}), ...(gap ? { gap } : {}), cursor: older || rebased || !retained || retained.turns.length === 0 ? agent.next_cursor ?? null : retained.cursor, revision, blobs, loadingBlobs: previous?.loadingBlobs ?? [], blobErrors: previous?.blobErrors ?? {}, error: null, paging: previous?.paging ?? false }
+  if (part !== "gap" || !gap) return merged
+  // The history begins without reaching the turns held: it was replaced, and only what was just read is still true.
+  if (!agent.next_cursor) return { ...withoutGap(merged), cursor: null }
+  return { ...merged, gap: { after: gap.after, cursor: agent.next_cursor } }
 }
 
 function mergeHistoryNotices(
