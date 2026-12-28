@@ -21,7 +21,7 @@ type CalendarEvent = {
 type Props = {
   readonly now: Date
   readonly loadEvents: (startMs: number, endMs: number) => Promise<readonly CalendarEvent[]>
-  readonly openCalendar: () => void
+  readonly openCalendar: (date: Date) => void
   readonly onDismiss: () => void
 }
 
@@ -186,7 +186,7 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
               <NavRowButton className="nav-row-compact" onClick={() => setRetry(value => value + 1)}>Try again</NavRowButton>
             </div>}
         </div>
-        <NavRowButton className="nav-row-primary" onClick={() => { onDismiss(); openCalendar() }}>
+        <NavRowButton className="nav-row-primary" onClick={() => { onDismiss(); openCalendar(date) }}>
           <Icon name="popout" />Open Calendar
         </NavRowButton>
       </section>, host)}
