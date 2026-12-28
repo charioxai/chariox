@@ -6001,12 +6001,17 @@ fn claude_credentials_are_portable(contents: &[u8]) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn claude_keychain_service_names(claude_config_dir: &Path, ambient_default: bool) -> Vec<String> {
+fn scoped_claude_keychain_service(claude_config_dir: &Path) -> String {
     let digest = format!(
         "{:x}",
         Sha256::digest(claude_config_dir.as_os_str().as_encoded_bytes())
     );
-    let scoped = format!("Claude Code-credentials-{}", &digest[..8]);
+    format!("Claude Code-credentials-{}", &digest[..8])
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn claude_keychain_service_names(claude_config_dir: &Path, ambient_default: bool) -> Vec<String> {
+    let scoped = scoped_claude_keychain_service(claude_config_dir);
     if ambient_default {
         vec![scoped, "Claude Code-credentials".to_string()]
     } else {

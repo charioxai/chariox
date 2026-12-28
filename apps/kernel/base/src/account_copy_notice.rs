@@ -255,19 +255,7 @@ impl ProviderAccountProfileRegistry {
                 for service in
                     claude_keychain_service_names(claude_config_dir, *ambient_default == Some(true))
                 {
-                    let status = crate::process_spawn::command("security")
-                        .args(["delete-generic-password", "-s", &service])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .bounded_status()
-                        .map_err(registry_io("discard copied Claude login"))?;
-                    // security returns 44 when the item is already absent.
-                    if !status.success() && status.code() != Some(44) {
-                        return Err(registry_error(
-                            "discard copied Claude login",
-                            format!("Keychain deletion failed ({status}). Unlock the Keychain and retry."),
-                        ));
-                    }
+                    delete_claude_keychain_login(&service)?;
                 }
                 #[cfg(not(target_os = "macos"))]
                 let _ = ambient_default;
@@ -324,6 +312,38 @@ impl ProviderAccountProfileRegistry {
             return Err(error);
         }
         Ok(Some(message))
+    }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn delete_claude_keychain_login(service: &str) -> Result<(), DaemonError> {
+    use crate::runtime::bounded_process::BoundedCommandExt as _;
+
+    let program = std::path::PathBuf::from("/usr/bin/security");
+    // A temporary HOME does not isolate the real Keychain in a base or relay test.
+    #[cfg(any(test, feature = "test-support"))]
+    let program = if crate::test_support::environment_test_isolated() {
+        let Some(fake) = std::env::var_os("CHARIOX_TEST_KEYCHAIN_REMOVER") else {
+            return Ok(());
+        };
+        std::path::PathBuf::from(fake)
+    } else {
+        program
+    };
+    let status = crate::process_spawn::command(program)
+        .args(["delete-generic-password", "-s", service])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .bounded_status()
+        .map_err(registry_io("remove local Claude login"))?;
+    // security returns 44 when the item is already absent, including after a crash.
+    if status.success() || status.code() == Some(44) {
+        Ok(())
+    } else {
+        Err(registry_error(
+            "remove local Claude login",
+            format!("Keychain deletion failed ({status}). Unlock the Keychain and retry."),
+        ))
     }
 }
 

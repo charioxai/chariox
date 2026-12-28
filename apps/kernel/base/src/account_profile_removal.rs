@@ -6,7 +6,7 @@ use crate::provider::{provider_account_credential_id, remove_provider_account_cr
 
 const REMOVE: &str = "remove provider account";
 
-/// Stored instead of the active registration until all three resources are gone.
+/// Stored instead of the active registration until local cleanup is complete.
 /// No provider value or path from a request is stored or replayed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalAccountRemoval {
@@ -15,6 +15,9 @@ pub struct LocalAccountRemoval {
     profile_id: String,
     folder: Option<(u64, u64)>,
     descriptor: Option<(u64, u64)>,
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_scope: Option<String>,
 }
 
 fn changed() -> DaemonError {
@@ -45,6 +48,39 @@ impl RegistryDocument {
         }
         Ok(())
     }
+}
+
+// A native Claude login can be present without a Vault descriptor or any files.
+// Never include the unscoped service, even for an imported account.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn owned_claude_scope(
+    document: &RegistryDocument,
+    index: Option<usize>,
+    root: &Path,
+) -> Result<String, DaemonError> {
+    let ProviderAccountLocator::Claude {
+        claude_config_dir, ..
+    } = ProviderAccountLocator::managed("claude", root)?
+    else {
+        return Err(changed());
+    };
+    let service = scoped_claude_keychain_service(&claude_config_dir);
+    // The provider only uses eight hex digits. Protect even a different registered
+    // path that happens to map to the same Keychain item.
+    for (i, other) in document.profiles.iter().enumerate() {
+        if Some(i) == index {
+            continue;
+        }
+        if let ProviderAccountLocator::Claude {
+            claude_config_dir, ..
+        } = &other.locator
+        {
+            if scoped_claude_keychain_service(claude_config_dir) == service {
+                return Err(changed());
+            }
+        }
+    }
+    Ok(service)
 }
 
 fn descriptor_identity(
@@ -197,6 +233,16 @@ impl ProviderAccountProfileRegistry {
             profile_id: id.to_string(),
             folder,
             descriptor,
+            #[cfg(any(target_os = "macos", all(test, unix)))]
+            claude_scope: if managed && provider == "claude" {
+                Some(owned_claude_scope(
+                    document,
+                    Some(index),
+                    &self.managed_profile_root(owner, provider, id),
+                )?)
+            } else {
+                None
+            },
         })
     }
 
@@ -297,6 +343,18 @@ impl ProviderAccountProfileRegistry {
                 }
                 remove_provider_account_credential(config, owner, provider, id)?;
             }
+        }
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        if let Some(scope) = &pending.claude_scope {
+            if provider != "claude"
+                || (pending.folder.is_none() && path_entry_exists(&root)?)
+                || &owned_claude_scope(document, None, &root)? != scope
+            {
+                return Err(changed());
+            }
+            // Keep the reservation and folder on error. Retry this local operation
+            // on replay without contacting the provider or revoking other copies.
+            copy_notice::delete_claude_keychain_login(scope)?;
         }
         if let Some(identity) = folder {
             #[cfg(unix)]
