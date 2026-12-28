@@ -3,7 +3,7 @@
 import { workflowNodeAgentName as humanTargetName, workflowNodeDisplayName } from "./workflows/workflow-node-name.js"
 import { AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptAttachmentTiles, PromptPlusMenu, PromptSound, PromptVoiceConversation } from "./lazy-surfaces.js"
 import { useKernelRestarted } from "./kernel-unreachable.js"
-import { assistantStatusDot, createWorktreeValue, promptStarting, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, localSessionRestarted, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
+import { assistantStatusDot, createWorktreeValue, plainFailureText, promptStarting, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, localSessionRestarted, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
 import { isUnlockedTalkRunning, UnlockedTalkGlassMark, unlockedTalkLabel, unlockedTalkLevels, unlockedTalkProblemText, useAutoClearNothingHeardTalk, type UnlockedTalk } from "./unlocked-talk-state.js"
 import { sendDeviceLockAction } from "./data/use-lock-enforcement.js"
 import { flushSync } from "react-dom"
@@ -2061,7 +2061,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     }, error => {
       reportUiError("prompt-bar.create-room", error)
       creation.drop(creating.id)
-      setRetries(previous => [...previous, { ...draft, draftId, creatingId: null, sendFirstPrompt: shouldSend, ...(error instanceof PreparedRoomCreationError ? { preparation: { requested: options, ready: error.prepared } } : {}) }])
+      const problem = plainFailureText(error, "Could not create the Room. Try again.")
+      setRetries(previous => [...previous, { ...draft, draftId, creatingId: null, sendFirstPrompt: shouldSend, problem, ...(error instanceof PreparedRoomCreationError ? { preparation: { requested: options, ready: error.prepared } } : {}) }])
       setPanel("newRoom")
     })
   }
