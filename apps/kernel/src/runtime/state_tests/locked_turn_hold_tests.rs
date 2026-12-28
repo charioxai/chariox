@@ -1259,3 +1259,51 @@ async fn nonwaiting_remote_request_refuses_and_no_pin_phone_does_not_pause() {
         }
     }
 }
+
+#[tokio::test]
+async fn phone_origins_follow_inbox_delivery_without_combining_distinct_turns() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let r = &f.runtime;
+    for (i, root) in ["parent-turn", "other-turn"].into_iter().enumerate() {
+        r.remote_turn_for_test(root, true);
+        let event = InboxEvent {
+            sequence: 0,
+            room_id: f.room.clone(),
+            agent_id: f.child.clone(),
+            source_id: f.parent.clone(),
+            occurrence_id: format!("from-phone-{i}"),
+            kind: "message".into(),
+            payload: serde_json::json!({"message":"Read the mail","sender_prompt_id": root}),
+            urgent: true,
+            reply_requested: false,
+            state: "pending".into(),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        };
+        let outcome = r
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Send {
+                task: "parent-turn".into(),
+                prompt: "parent-turn".into(),
+                event,
+            })
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Event(_)));
+    }
+    r.deliver_agent_inbox(&f.room, &f.child).await.unwrap();
+    let mut held = Box::pin(r.hold_until_unlocked(&f.room, &f.child));
+    assert!(tokio::time::timeout(Duration::from_millis(30), &mut held)
+        .await
+        .is_err());
+    let question = r.phone_question_for_test("parent-turn").unwrap();
+    assert!(r.phone_question_for_test("other-turn").is_none());
+    assert!(!r.phone_finish_for_test("other-turn", &question, true));
+    assert!(r.phone_finish_for_test("parent-turn", &question, true));
+    held.await.unwrap();
+}
