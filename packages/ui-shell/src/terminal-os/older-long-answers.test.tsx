@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Row 2815: every line of an answer is a row of the page, and each step of reading back costs time for all rows drawn so far.
+// An older answer longer than its outline row is therefore read and drawn whole only once the reader comes near its rest.
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test, { type TestContext } from "node:test"
+import { act } from "react"
+import { FakeKernel, id, mount } from "./shell-test-support.js"
+import { completePane } from "./use-pane-scroll.js"
+
+const INLINE = 16 * 1024
+const LONG = 64 * 1024
+const text = (start: string, end: string) => start.padEnd(LONG - end.length, " word") + end
+const answer = (turn: number) => text(`Answer ${turn} begins`, `Answer ${turn} ends`)
+const blobOf = (sequence: number) => `history:${sequence}:${sequence}`
+
+/** A row longer than the outline's inline limit, as the kernel sends it: its beginning, and the blob that holds all of it. */
+const longRow = (sequence: number, kind: string, whole: string) => ({
+  row: { entry_index: sequence, fragment_start: 0, fragment_end: INLINE, total_chars: whole.length, entry: { kind, agent_id: "agent-1", merge_key: `m${sequence}`, text: whole.slice(0, INLINE) } },
+  blob: { blob_id: blobOf(sequence), kind, title: "", summary: "", sequence_start: sequence, sequence_end: sequence, entry_count: 1, total_chars: whole.length, timestamp_ms: sequence },
+  content: { blob_id: blobOf(sequence), entries: [{ entry_index: sequence, fragment_start: 0, fragment_end: whole.length, total_chars: whole.length, entry: { kind, agent_id: "agent-1", merge_key: `m${sequence}`, text: whole } }] },
+})
+
+/** Five settled turns with long answers; the page brought the whole text of the fourth along, as the kernel's 1 MB of prefetched text does. */
+async function openConversation(t: TestContext, longPromptOf?: number, missing: ReadonlySet<string> = new Set(), pass = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))) {
+  const contents = new Map<string, unknown>()
+  const turns = [1, 2, 3, 4, 5].map(turn => {
+    const reply = longRow(turn * 10 + 1, "provider_output", answer(turn))
+    const prompt = longRow(turn * 10, "user_prompt", text(`Prompt ${turn} begins`, `Prompt ${turn} ends`))
+    contents.set(reply.blob.blob_id, reply.content)
+    contents.set(prompt.blob.blob_id, prompt.content)
+    const long = turn === longPromptOf
+    return {
+      turn_id: `turn-${turn}`, prompt_id: `turn-${turn}`, started_at_ms: turn * 10, completed_at_ms: turn * 10 + 1, lifecycle: "completed",
+      user_prompt: long ? prompt.row : { entry_index: turn * 10, entry: { kind: "user_prompt", agent_id: "agent-1", text: `Question ${turn}` } },
+      entries: [reply.row], blobs: long ? [prompt.blob, reply.blob] : [reply.blob],
+    }
+  })
+  const history = { SessionHistoryOutline: { agents: [{ agent_id: "agent-1", turns, next_cursor: undefined, prefetched_blobs: [contents.get(blobOf(41))] }] } }
+  const asked: string[] = []
+  const page = await mount(t, {
+    localKernelId: id("k1"),
+    beforeStart: ({ kernel }: { readonly kernel: FakeKernel }) => {
+      const send = kernel.send.bind(kernel)
+      kernel.send = async <R,>(request: Parameters<typeof send>[0]): Promise<R> => {
+        if ("GetSessionHistoryOutline" in request) return history as R
+        if ("GetSessionHistoryBlobContent" in request) {
+          const { blob_id } = request.GetSessionHistoryBlobContent as { blob_id: string }
+          asked.push(blob_id)
+          if (missing.has(blob_id)) throw new Error("This output is no longer stored.")
+          return { SessionHistoryBlobContent: contents.get(blob_id) } as R
+        }
+        if ("GetSessionHistoryBlobContents" in request) {
+          const { blob_ids } = request.GetSessionHistoryBlobContents as { blob_ids: string[] }
+          asked.push(...blob_ids)
+          return { SessionHistoryBlobContents: { blobs: blob_ids.map(blob => contents.get(blob)) } } as R
+        }
+        const reply = await send<Record<string, unknown>>(request)
+        const view = (reply as { SessionViewAttached?: Record<string, unknown> }).SessionViewAttached
+        return (view ? { SessionViewAttached: { ...view, history } } : reply) as R
+      }
+    },
+  })
+  // What the reader comes near is said by the test: jsdom has no layout.
+  const watched = new Set<{ readonly target: Element; readonly tell: (near: boolean) => void }>()
+  Object.assign(page.doc.defaultView!, { IntersectionObserver: class {
+    readonly mine = new Set<{ readonly target: Element; readonly tell: (near: boolean) => void }>()
+    constructor(readonly callback: (entries: { isIntersecting: boolean; intersectionRatio: number; target: Element }[]) => void) {}
+    observe(target: Element) {
+      const watch = { target, tell: (near: boolean) => this.callback([{ isIntersecting: near, intersectionRatio: near ? 1 : 0, target }]) }
+      this.mine.add(watch); watched.add(watch)
+    }
+    unobserve() {}
+    disconnect() { for (const watch of this.mine) watched.delete(watch); this.mine.clear() }
+  } })
+  const settle = () => act(() => pass(60))
+  await act(async () => { page.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await page.openRoom()
+  const turn = (number: number) => page.doc.querySelector<HTMLElement>(`[data-room-pane='agent-1'] [data-turn-id='turn-${number}']`)
+  for (let i = 0; i < 50 && !turn(5)?.textContent?.includes("Answer 5 ends"); i += 1) await settle()
+  // The reader's first gesture has the turns above drawn, too; a pane that opens begins with the newest.
+  await act(async () => { completePane(page.doc.querySelector("[data-room-pane='agent-1'] .agent-terminal")) })
+  await settle()
+  const said = (number: number) => turn(number)?.textContent ?? ""
+  const whole = () => [1, 2, 3, 4, 5].filter(number => said(number).includes(`Answer ${number} ends`))
+  const come = (number: number) => { for (const watch of [...watched]) if (turn(number)?.contains(watch.target)) watch.tell(true) }
+  const near = async (number: number) => {
+    await act(async () => { come(number) })
+    await settle()
+  }
+  const press = async (key: string) => {
+    const pane = page.doc.querySelector("[data-room-pane='agent-1'] .agent-terminal")!
+    await act(async () => { pane.dispatchEvent(new (page.doc.defaultView as unknown as { KeyboardEvent: typeof KeyboardEvent }).KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true, cancelable: true })) })
+    await settle()
+  }
+  return { page, asked, come, near, press, said, whole }
+}
+
+test("row 2815: an older long answer is neither read nor drawn whole before the reader comes near its rest", async t => {
+  const view = await openConversation(t)
+  for (const turn of [1, 2, 3, 4, 5]) assert.ok(view.said(turn).includes(`Answer ${turn} begins`), `turn ${turn} shows the beginning of its answer`)
+  assert.deepEqual(view.whole(), [5], "only the latest answer is drawn whole, also when the page brought an older one along")
+  assert.deepEqual(view.asked.filter(blob => blob !== blobOf(51)), [], "no older answer is asked for")
+  assert.match(view.said(1), /Loading the rest of this answer/, "a cut answer says that it is cut")
+
+  await view.near(2)
+  assert.deepEqual(view.whole(), [2, 5], "the answer the reader comes near is drawn whole")
+  assert.deepEqual(view.asked.filter(blob => blob !== blobOf(51)), [blobOf(21)], "and only that one is read, once")
+  assert.doesNotMatch(view.said(2), /Loading the rest of this answer/)
+
+  await view.near(4)
+  assert.deepEqual(view.whole(), [2, 4, 5], "text that is already here is drawn when the reader comes near; an answer drawn whole stays whole")
+  assert.ok(!view.asked.includes(blobOf(41)), "and is not read again")
+})
+
+test("row 2815: find searches every loaded answer to its end, and select all has them whole", async t => {
+  for (const key of ["f", "a"]) await t.test(`Ctrl+${key}`, async t => {
+    const view = await openConversation(t)
+    assert.deepEqual(view.whole(), [5])
+    await view.press(key)
+    assert.deepEqual(view.whole(), [1, 2, 3, 4, 5])
+  })
+})
+
+test("row 2815: the rest of an older long prompt is still read at once", async t => {
+  const view = await openConversation(t, 2)
+  assert.ok(view.asked.includes(blobOf(20)), "editing a prompt or taking it back needs all of it")
+  assert.ok(view.said(2).includes("Prompt 2 begins"))
+  assert.deepEqual(view.whole(), [5])
+})
+
+test("row 2815: the rest of an answer that is gone is asked for a few times, then the page says so and offers another try", async t => {
+  const missing = new Set([blobOf(21)])
+  // Every timer of the page is the test's from the start: one set before and cleared after a change of clocks would run on.
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve)) }
+  try {
+    const view = await openConversation(t, undefined, missing, pass)
+    const settle = () => act(() => pass(0))
+    const wait = async (times: number) => { for (let i = 0; i < times; i += 1) await act(() => pass(5000)) }
+    const asks = () => view.asked.filter(blob => blob === blobOf(21)).length
+    const button = () => view.page.doc.querySelector<HTMLButtonElement>("[data-turn-id='turn-2'] [data-action='load-message-rest']")
+    await act(async () => { view.come(2) })
+    await settle()
+    assert.equal(asks(), 1)
+    assert.match(view.said(2), /Loading the rest of this answer/, "the words stay while the rest is still being read")
+    assert.equal(button(), null)
+
+    // Nobody can answer while the connection is away, so that time does not count.
+    await act(async () => { view.page.kernel.setStatus({ state: "reconnecting", protocol: 1051 }) })
+    await settle()
+    const before = asks()
+    await wait(10)
+    assert.equal(asks(), before)
+    assert.match(view.said(2), /Loading the rest of this answer/)
+    await act(async () => { view.page.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+    await settle()
+
+    await wait(20)
+    const last = asks()
+    assert.ok(last >= 3 && last <= 6, `a few asks, not ${last}`)
+    assert.match(view.said(2), /The rest of this answer could not be loaded/)
+    assert.doesNotMatch(view.said(2), /Loading the rest/)
+    assert.ok(view.said(2).includes("Answer 2 begins"), "the beginning stays")
+    await wait(20)
+    assert.equal(asks(), last, "nothing is asked for without end")
+
+    missing.clear()
+    await act(async () => { button()!.click() })
+    await settle()
+    assert.equal(asks(), last + 1)
+    assert.ok(view.said(2).includes("Answer 2 ends"))
+    assert.equal(button(), null)
+    assert.doesNotMatch(view.said(2), /the rest of this answer/i)
+  } finally { t.mock.timers.reset() }
+})
