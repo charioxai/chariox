@@ -498,7 +498,7 @@ for (const compact of [true, false]) {
         } else if (retireDefault) {
           assert.equal(input().placeholder, "Ask Assistant…")
           // The kernel has marked the first remaining assistant in its new snapshot.
-          kernel.assistants = [{ ...second, is_default: true, default_since_ms: 3001 }, third]
+          kernel.assistants = [{ ...second, is_default: true, default_since_ms: 0 }, third]
           await act(async () => { kernel.emit({ event: "room_list_rows_changed" }) })
         } else if (!empty && scenario !== "restart Home") {
           await shell.openRoom()
@@ -548,6 +548,18 @@ for (const compact of [true, false]) {
         assert.equal(input().placeholder, expected === roomAgent ? "Message reviewer…" : expected || retireDefault ? "Ask Work…" : empty ? "Ask an assistant…" : "Ask Assistant…")
         assert.deepEqual(focus, expected)
         if (!expected) assert.deepEqual(writes.at(-1), { op: "lock", action: "talk_to" })
+        if (subject === "Work" && scenario === "close and reload") {
+          await act(async () => { input().focus() })
+          await refresh()
+          const button = doc.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")!
+          assert.match(button.getAttribute("aria-label") ?? "", /Work/)
+          await act(async () => { button.click() })
+          await refresh()
+          const start = kernel.voiceConversations.find(cmd => cmd.op === "start") as { target?: typeof roomAgent } | undefined
+          assert.deepEqual(start?.target, second.thread)
+          assert.equal(doc.querySelector("[data-action='toggle-voice-conversation']")?.getAttribute("data-voice-target-name"), "Work")
+          await click("[data-action='toggle-voice-conversation']")
+        }
         const forPower = focus
         kernel.startedPromptId = "row-2942"
         await act(async () => {
@@ -561,6 +573,9 @@ for (const compact of [true, false]) {
         if (!empty) assert.deepEqual(assistants[0]!.thread, retireDefault ? second.thread : first.thread)
         const sends = kernel.requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string }] : [])
         assert.deepEqual(sends.map(req => ({ session_id: req.session_id, agent_id: req.target_agent_id })), [forPower ?? assistants[0]!.thread])
+        if (subject === "Room" && expected && ["Home", "minimize"].includes(scenario)) {
+          assert.ok(doc.querySelector("[data-focused='true'] [data-room-view]"), "Send brings the minimized Room to the front")
+        }
         if (scenario.startsWith("close")) {
           assert.ok(doc.querySelector(subject === "Room" ? "[data-room-view]" : compact ? "[aria-label='Close assistant']" : "[data-window-feature='assistants']"), "Send reopens the conversation")
         }
@@ -569,7 +584,33 @@ for (const compact of [true, false]) {
   }
 }
 
-test("multi-machine reload does not clobber phone talk_to when another machine's assistants load first", async (t) => {
+test("row 2942: creating, deleting and undoing a hide on another machine keep the person's default", async t => {
+  const { first, second } = phoneAssistants()
+  const phone = new FakeKernel(id("phone"))
+  const desk = new FakeKernel(id("desk"))
+  phone.assistants = []
+  desk.assistants = [first]
+  const shell = await mount(t, {
+    compact: true, localKernelId: id("phone"),
+    entries: [
+      { kernelId: id("phone"), displayName: "phone", issuer: "cloud", presence: "online" },
+      { kernelId: id("desk"), displayName: "desk", issuer: "cloud", presence: "online" },
+    ],
+    kernels: [phone, desk],
+  })
+  await act(async () => desk.setStatus({ state: "ready", protocol: 1117 }))
+  await act(async () => phone.setStatus({ state: "ready", protocol: 1117 }))
+  const other = { ...second, name: "Other", assistant_id: "other", thread: { session_id: "r3", agent_id: "a3" } }
+  const fallback = { ...second, is_default: true, default_since_ms: 0 }
+  for (const list of [[second], [second, other], [fallback], [], [fallback]]) {
+    phone.assistants = list
+    await act(async () => { phone.emit({ event: "room_list_rows_changed" }) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    assert.equal(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder, "Ask Assistant…")
+  }
+})
+
+test("row 2942: a second page with empty storage takes the phone’s live focus after its own list arrives", async (t) => {
   const savedWork = {
     assistant_id: "asst-work",
     name: "Work",
@@ -650,10 +691,11 @@ test("multi-machine reload does not clobber phone talk_to when another machine's
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
   assert.equal(asked.some(cmd => !cmd.agent), false, "must not send talk_to: None before phone kernel's own assistants arrive")
 
-  // Once Home is ready, release the old focus without changing either machine's default.
+  // The phone already has focus. Loading another page is no reason to clear it.
   releasePhoneSnapshot()
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
-  assert.deepEqual(asked, [{ op: "lock", action: "talk_to" }])
+  assert.deepEqual(asked, [])
+  assert.equal(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder, "Ask Work…")
   assert.equal(remote.requests.some(request => "Device" in request && JSON.stringify(request).includes("talk_to")), false)
 })
 

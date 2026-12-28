@@ -398,6 +398,7 @@ async fn a_person_whose_default_is_gone_gets_their_first_assistant_back_as_defau
         listed_default(&router, 2).await.as_deref(),
         Some(second.assistant_id.as_str())
     );
+    assert_eq!(listed(&router).await[0].default_since_ms, Some(0));
     let (next, created) = ensured(&router).await;
     assert!(!created);
     assert!(next.is_default);
@@ -2271,12 +2272,58 @@ async fn row_2552_assistant_hidden_context_carries_owner_name_from_my_card_or_pr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn row_2942_first_created_assistant_is_default_until_another_is_selected() {
-    let home = crate::test_support::TestWorktree::new("assistants_row2942_first_default");
+async fn row_2942_create_delete_and_undo_hide_on_another_machine_keep_the_persons_choice() {
+    let phone_home = crate::test_support::TestWorktree::new("row2942_phone");
+    let desk_home = crate::test_support::TestWorktree::new("row2942_desk");
+    let phone = router_on(&phone_home);
+    let desk = router_on(&desk_home);
+    let (provider, model) = CHOICES;
+    let create = serde_json::json!({"action":"create","provider":provider,"model":model});
+    let (old, _) = ensured(&desk).await;
+    let (chosen, _) = ensured(&phone).await;
+    let AssistantsResult::Created { assistant: other } = assistants(&desk, create.clone()).await
+    else {
+        panic!("second on desk")
+    };
+    assistants(&desk, create).await;
+    let check = || async {
+        let local = listed(&desk).await;
+        assert!(local
+            .iter()
+            .all(|row| row.default_since_ms.unwrap_or(0) == 0));
+        let personal = listed(&phone).await;
+        let newest = local
+            .iter()
+            .chain(&personal)
+            .filter(|row| row.is_default)
+            .max_by_key(|row| row.default_since_ms)
+            .unwrap();
+        assert_eq!(newest.assistant_id, chosen.assistant_id);
+        assert_eq!(newest.default_since_ms, chosen.default_since_ms);
+    };
+    assistants(
+        &desk,
+        serde_json::json!({"action":"delete","assistant_id":old.assistant_id}),
+    )
+    .await;
+    check().await;
+    for hidden in [true, false] {
+        owner(&desk, serde_json::json!({"HideAgent":{"session_id":other.thread.session_id,"agent_id":other.thread.agent_id,"hidden":hidden}})).await.unwrap();
+        check().await;
+    }
+    assert_eq!(
+        listed_default(&desk, 2).await.as_deref(),
+        Some(other.assistant_id.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2392_first_created_assistant_never_becomes_default_by_itself() {
+    let home = crate::test_support::TestWorktree::new("assistants_row2392_no_auto_default");
     let router = router_on(&home);
     let (provider, model) = CHOICES;
 
-    // Creating the first assistant on a machine marks it even without make_default=true.
+    // Creating the first assistant on a machine without make_default=true must not mark it default.
     let AssistantsResult::Created { assistant: first } = assistants(
         &router,
         serde_json::json!({
@@ -2287,13 +2334,19 @@ async fn row_2942_first_created_assistant_is_default_until_another_is_selected()
     else {
         panic!("first assistant should create")
     };
-    assert!(first.is_default);
-    assert!(first.default_since_ms.is_some());
-    assert_eq!(
-        listed_default(&router, 1).await.as_deref(),
-        Some(first.assistant_id.as_str())
+    assert!(
+        !first.is_default,
+        "first created assistant must not become default by itself"
     );
+    assert_eq!(first.default_since_ms, None);
 
+    // Listing assistants must also keep it unmarked when no default has been set on this machine.
+    let listed_after_first = listed(&router).await;
+    assert_eq!(listed_after_first.len(), 1);
+    assert!(!listed_after_first[0].is_default);
+    assert_eq!(listed_after_first[0].default_since_ms, None);
+
+    // Creating a second assistant with omitted make_default also leaves no default set.
     let AssistantsResult::Created { assistant: second } = assistants(
         &router,
         serde_json::json!({
@@ -2306,9 +2359,12 @@ async fn row_2942_first_created_assistant_is_default_until_another_is_selected()
     };
     assert!(!second.is_default);
     assert_eq!(second.default_since_ms, None);
-    assert_eq!(
-        listed_default(&router, 2).await.as_deref(),
-        Some(first.assistant_id.as_str())
+    assert!(
+        listed(&router)
+            .await
+            .iter()
+            .all(|item| !item.is_default && item.default_since_ms.is_none()),
+        "no assistant on the machine becomes default until somebody sets one"
     );
 
     // Explicitly setting the default marks only the chosen assistant.
@@ -2350,7 +2406,7 @@ async fn row_2942_first_created_assistant_is_default_until_another_is_selected()
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn row_2942_press_to_talk_uses_the_same_first_default_as_the_bar() {
+async fn row_2392_press_to_talk_uses_first_visible_assistant_without_storing_default() {
     let home = crate::test_support::TestWorktree::new("assistants_row2392_press_to_talk");
     let router = router_on(&home);
     let (provider, model) = CHOICES;
@@ -2365,19 +2421,28 @@ async fn row_2942_press_to_talk_uses_the_same_first_default_as_the_bar() {
     else {
         panic!("first assistant should create")
     };
-    assert!(first.is_default);
+    assert!(!first.is_default);
+    assert_eq!(first.default_since_ms, None);
+
     let runtime_state = router.runtime_state();
     let owner_id = runtime_state.kernel_owner_user_id();
-    let agent = runtime_state
-        .talk_agent(&owner_id)
-        .expect("first assistant");
+
+    // Double-press and Hey phone resolve the first visible assistant even when no default is stored.
+    let agent = runtime_state.talk_agent(&owner_id).expect(
+        "double-press must fall back to the first visible assistant when no default is stored",
+    );
     assert_eq!(agent.session_id, first.thread.session_id);
     assert_eq!(agent.agent_id, first.thread.agent_id);
     assert_eq!(agent.name, first.name);
-    assert_eq!(
-        listed_default(&router, 1).await.as_deref(),
-        Some(first.assistant_id.as_str())
+
+    // Falling back for talk_agent must NOT persist a default on this machine.
+    let after = listed(&router).await;
+    assert_eq!(after.len(), 1);
+    assert!(
+        !after[0].is_default,
+        "talk_agent fallback must not store a default"
     );
+    assert_eq!(after[0].default_since_ms, None);
 
     // Once an explicit default exists, talk_agent prefers it; hiding it falls back to first visible.
     let AssistantsResult::Created { assistant: second } = assistants(
