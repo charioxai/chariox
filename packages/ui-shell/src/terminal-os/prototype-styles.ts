@@ -685,13 +685,13 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
 .terminal-os .agent-option-row:has(> .agent-option-after-turn) > .icon { grid-column: 3; grid-row: 1; }
 .terminal-os .agent-option-row > .agent-option-after-turn { grid-column: 1 / 3; grid-row: 2; justify-self: end; color: var(--muted); line-height: 1.2; white-space: nowrap; }
 .terminal-os .prompt-settings-collapsed { display: none; width: 100%; min-width: 0; align-items: center; gap: var(--size-1); }
-.terminal-os .prompt-settings-compact { display: none; width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) + var(--density-pad-inline)); height: var(--density-row-compact); padding: 0; place-items: center; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); cursor: var(--cursor-pointer); }
-.terminal-os .prompt-settings-compact .provider-icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
-.terminal-os .prompt-settings-compact:hover, .terminal-os .prompt-settings-compact:focus-visible, .terminal-os .prompt-settings-compact[aria-expanded="true"] { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .prompt-settings.collapsed .prompt-settings-collapsed { display: flex; }
-.terminal-os .prompt-settings-collapsed .prompt-setting-kernel { flex: 0 1 auto; max-width: calc(var(--px) * 130); }
-.terminal-os .prompt-settings-collapsed .prompt-setting-worktree { flex: 0 1 auto; max-width: calc(var(--px) * 190); }
-.terminal-os .prompt-settings-collapsed .prompt-settings-compact { display: grid; flex: 0 0 calc(var(--nav-compact-icon-size) + var(--density-pad-inline) + var(--density-pad-inline)); }
+/* Names give way only in a full row, one after another: the shrink weights are far enough apart that the next starts at the last one's floor. */
+.terminal-os .prompt-settings-collapsed .prompt-setting-worktree { flex: 0 1e18 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
+.terminal-os .prompt-settings-collapsed .prompt-setting-kernel { flex: 0 1e6 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-gap) + var(--density-pad-inline) * 2 + 1.5em); }
+.terminal-os .prompt-settings-collapsed .prompt-setting-kernel:has(.machine-name-split) { min-width: calc(var(--nav-compact-icon-size) + var(--density-gap) + var(--density-pad-inline) * 2 + 6em); }
+.terminal-os .prompt-settings-collapsed .prompt-settings-compact { display: grid; flex: 0 1 auto; grid-auto-flow: column; grid-template-columns: auto minmax(1.5em, max-content); }
+.terminal-os .prompt-settings-collapsed .prompt-compact-model { grid-column: 2; }
 .terminal-os .agent-inline-pending { background: var(--surface-hover); color: transparent; user-select: none; }
 .terminal-os .app-tooltip { position: fixed; z-index: 520; padding: var(--tooltip-pad-block) var(--tooltip-pad-inline); border-radius: var(--tooltip-radius); background: var(--ink); color: var(--paper); font-weight: 500; line-height: 1; opacity: 0; pointer-events: none; transform: scale(.98); transform-origin: center; transition: opacity var(--motion-100) ease, transform var(--motion-100) ease; white-space: nowrap; }
 .terminal-os .app-tooltip.multiline { white-space: pre-line; line-height: 1.4; }

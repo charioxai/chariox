@@ -5,10 +5,11 @@ import { KernelStatus, KernelStatusOf, useKernelRoster } from "./kernel-status.j
 import { MachineName } from "./machine-name.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import { accessModeLabel, accessModeOf, agentMoveChoices, backendExecutionModeLabel, cancelMoveChoice, formatBackendProviderLabel, formatServiceTierLabel, retryMoveChoice, executionRouteView, launchOf, type KernelId, type AgentUsageSnapshot, type AgentRef, type Navigator, type PromptAgentConfiguration } from "@chariox/terminal-domain"
-import { accessModeIcon, AgentChoices, applicablePromptFields, hasNamedProvider, substitutesApplicable, useAgentSettings } from "./agent-settings.js"
+import { accessModeIcon, AgentChoices, applicablePromptFields, fastModeOn, hasNamedProvider, modelVariant, substitutesApplicable, useAgentSettings } from "./agent-settings.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { OptionChooser, PromptOptionsMenu, SubstitutesDialog } from "./lazy-surfaces.js"
+import { PhoneModelDetails } from "./phone-model-details.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { ProviderIcon } from "./provider-icon.js"
@@ -53,11 +54,12 @@ const PhonePromptSettings = memo(function PhonePromptSettings({ navigator, agent
   const modelLabel = settings.label("model") ?? "Loading…"
   const accessLabel = config ? accessModeLabel(accessModeOf(config.mode, config.permission)) : null
   const effortSummary = config && hasNamedProvider(config.provider)
-    ? (config.effort || (config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : null))
+    ? (modelVariant(settings.launch, config) ?? (config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : null))
     : null
-  const summary = assistantMode ? "" : [accessLabel, effortSummary].filter(Boolean).join(" / ")
+  const fast = config ? fastModeOn(settings.launch, config, settings.supportsServiceTier) : false
+  const summary = [assistantMode ? null : accessLabel, effortSummary].filter(Boolean).join(" / ")
   const modeLabel = config && hasNamedProvider(config.provider) ? backendExecutionModeLabel(config.provider) : null
-  const ariaDetails = [modeLabel, summary].filter(Boolean).join(" · ")
+  const ariaDetails = [modeLabel, summary, fast ? "fast mode" : null].filter(Boolean).join(" · ")
 
   return <span className="prompt-settings prompt-settings-phone" aria-label="Prompt configuration">
     <button
@@ -73,8 +75,7 @@ const PhonePromptSettings = memo(function PhonePromptSettings({ navigator, agent
     >
       {config && hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null}
       <span className="phone-model-trigger-name">{modelLabel}</span>
-      {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
-      {summary ? <small className="phone-model-summary">{summary}</small> : null}
+      <PhoneModelDetails modeLabel={modeLabel} access={assistantMode ? null : accessLabel} variant={effortSummary} fast={fast} />
     </button>
     {phoneSheetOpen && config ? (
       <PhoneModelSheet
@@ -225,16 +226,23 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
       }) : null}
       {canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? <button type="button" className="prompt-setting prompt-setting-substitutes" data-action="open-substitutes" aria-haspopup="dialog" aria-expanded={substitutesOpen} data-tooltip="Fallback substitutes" onClick={() => { setKernelMenu(null); settings.close(); setSubstitutesOpen(true) }}><Icon name="return" /><span>{settings.config!.substitutes?.length ? `Substitutes (${settings.config!.substitutes.length})` : "Substitutes"}</span></button> : null}
     </span>
-    {compact ? <span className="prompt-settings-collapsed">{kernel}{assistantMode ? null : place}{settings.config ? <span className="prompt-setting-slot">
+    {compact ? <span className="prompt-settings-collapsed">{kernel}{assistantMode ? null : place}{settings.config ? <span className="prompt-setting-slot prompt-compact-slot">
       {(() => {
-        const compactMode = settings.config && hasNamedProvider(settings.config.provider) ? backendExecutionModeLabel(settings.config.provider) : null
-        const compactTip = settings.config && hasNamedProvider(settings.config.provider)
-          ? `${formatBackendProviderLabel(settings.config.provider)}${compactMode ? ` (${compactMode})` : ""} prompt configuration`
-          : "Prompt configuration"
+        const config = settings.config!
+        const named = hasNamedProvider(config.provider)
+        const compactMode = named ? backendExecutionModeLabel(config.provider) : null
+        const model = settings.label("model")
+        const variant = modelVariant(settings.launch, config)
+        const fast = fastModeOn(settings.launch, config, settings.supportsServiceTier)
+        const spoken = named ? [`${formatBackendProviderLabel(config.provider)}${compactMode ? ` (${compactMode})` : ""}`, model, variant, fast ? "Fast" : null].filter(Boolean).join(" · ") : ""
+        const compactTip = spoken ? `${spoken} prompt configuration` : "Prompt configuration"
         return (
-          <button type="button" ref={compactTrigger} className="prompt-settings-compact" data-prompt-configuration-menu data-tooltip={compactTip} aria-label={compactTip} aria-haspopup="menu" aria-expanded={menu} onClick={() => { settings.close(); setMenu(value => !value) }}>
-            <ProviderIcon provider={settings.config?.provider ?? ""} />
+          <button type="button" ref={compactTrigger} className="prompt-setting prompt-settings-compact" data-prompt-configuration-menu data-tooltip={compactTip} aria-label={compactTip} aria-haspopup="menu" aria-expanded={menu} onClick={() => { settings.close(); setMenu(value => !value) }}>
+            <ProviderIcon provider={config.provider} />
+            <span className="prompt-compact-model">{model}</span>
             {compactMode ? <small className="prompt-model-mode" data-execution-mode-badge>{compactMode}</small> : null}
+            {variant ? <span className="prompt-compact-variant">{variant}</span> : null}
+            {fast ? <Icon name="bolt" className="prompt-speed-bolt" /> : null}
           </button>
         )
       })()}

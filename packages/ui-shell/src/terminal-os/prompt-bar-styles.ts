@@ -41,28 +41,29 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-setting > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .terminal-os .prompt-bar .prompt-settings-new-room .prompt-settings-full { width: 100%; max-width: 100%; min-width: 0; }
 .terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting { flex: 0 0 auto; min-width: var(--density-row-compact); overflow: hidden; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-worktree { flex: 0 10 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-workspace { flex: 0 4 auto; }
+/* Names give way in turn (worktree, folder, account, model), then the Mode to its icon; the variant and fast mode never do. */
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-worktree { flex: 0 1e24 auto; }
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-workspace { flex: 0 1e18 auto; }
 .terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-machine { flex: 0 3 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-account { flex: 0 2 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-model { max-width: 16em; }
-@container (max-width: 44em) {
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting { flex: 0 0.2 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-worktree { flex: 0 10 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-workspace { flex: 0 6 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-machine { flex: 0 5 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-account { flex: 0 4 auto; }
-.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-model { flex: 0 1 auto; min-width: calc(var(--density-row-compact) * 2.5); }
-}
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-account { flex: 0 1e12 auto; }
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-model { flex: 0 1e6 auto; }
+.terminal-os .prompt-bar .prompt-settings-new-room .prompt-setting-access { flex: 0 1 auto; }
+.terminal-os .prompt-bar .prompt-settings-new-room :is(.prompt-setting-worktree, .prompt-setting-workspace) { min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
+.terminal-os .prompt-bar .prompt-settings-new-room :is(.prompt-setting-account, .prompt-setting-model) { min-width: calc(var(--nav-compact-icon-size) + var(--density-gap) + var(--density-pad-inline) * 2 + 1.5em); }
 .terminal-os .prompt-bar .prompt-settings:not(.prompt-settings-new-room) .prompt-settings-full .prompt-setting-worktree { max-width: 18em; overflow: hidden; }
 .terminal-os .prompt-bar .prompt-settings:not(.prompt-settings-new-room) .prompt-settings-full .prompt-workspace-slot { min-width: 0; max-width: 14em; }
 .terminal-os .prompt-bar .prompt-settings:not(.prompt-settings-new-room) .prompt-settings-full .prompt-workspace-slot > .prompt-setting-workspace:not(.editing) { flex: 0 1 auto; max-width: 100%; overflow: hidden; }
-.terminal-os .prompt-bar .prompt-settings:not(.prompt-settings-new-room) .prompt-settings-full .prompt-setting-kernel { max-width: 13em; overflow: hidden; }
-.terminal-os .prompt-bar .prompt-settings-collapsed .prompt-workspace-slot { min-width: 0; }
+.terminal-os .prompt-bar .prompt-settings-collapsed .prompt-workspace-slot { min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-workspace-slot > .prompt-setting-workspace:not(.editing) { flex: 0 1 auto; max-width: 100%; overflow: hidden; }
-.terminal-os .prompt-bar .prompt-settings-collapsed > .prompt-setting-slot:not(.prompt-workspace-slot) { flex: 0 0 auto; }
+.terminal-os .prompt-bar .prompt-settings-collapsed > .prompt-compact-slot { flex: 0 1 auto; }
+.terminal-os .prompt-bar .prompt-settings-collapsed .prompt-settings-compact > span.prompt-compact-variant { min-width: auto; overflow: visible; }
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-setting-kernel,
 .terminal-os .prompt-bar .prompt-settings-collapsed .prompt-setting-worktree { overflow: hidden; }
+/* Narrower than a desktop window makes this row: the machine keeps its code, so the model, variant and fast mode stay. */
+@container (max-width: 308px) {
+.terminal-os .prompt-bar .prompt-settings-collapsed .machine-name-base { display: none; }
+.terminal-os .prompt-bar .prompt-settings-collapsed .prompt-setting-kernel:has(.machine-name-split) { min-width: max-content; }
+}
 .terminal-os .prompt-bar .prompt-icon-button.muted { color: var(--muted); opacity: 0.72; }
 .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"] { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); }
 .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"]:hover:not(:disabled), .terminal-os .prompt-bar .prompt-icon-button[data-dictation-phase="listening"]:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
@@ -71,7 +72,10 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .send-button:disabled { border: var(--rule); background: color-mix(in srgb, var(--ink) 12%, var(--panel)); color: var(--muted); opacity: 1; }
 .terminal-os .prompt-bar .phone-model-trigger { max-width: 100%; min-width: 0; gap: var(--density-gap); height: var(--density-row); padding: 0 var(--density-pad-inline); border-radius: var(--radius-999); }
 .terminal-os .prompt-bar .phone-model-trigger-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .prompt-bar .phone-model-summary { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+.terminal-os .prompt-bar .phone-model-details { display: inline-flex; flex: 0 0 auto; align-items: center; gap: var(--density-gap); min-width: 0; max-width: 100%; }
+.terminal-os .prompt-bar .phone-model-effort { display: inline-flex; min-width: 0; }
+.terminal-os .prompt-bar .phone-model-summary { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: pre; flex: 0 1 auto; min-width: 0; }
+.terminal-os .prompt-bar .phone-model-variant { color: var(--muted); white-space: nowrap; flex: 0 0 auto; }
 .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"].active { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); border: var(--rule); border-color: color-mix(in srgb, var(--accent) 34%, transparent); }
 .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="connecting"], .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="reconnecting"] { animation: voice-talk-pulse calc(var(--desk-slide-duration) * 4) ease-in-out infinite; }
 .terminal-os .prompt-bar .prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="listening"] { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); border: var(--rule); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
@@ -109,13 +113,24 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar[data-unlocked-talk] .prompt-unlocked-talk-lead { min-height: var(--touch-target); }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-resize-handle { top: calc(-7 * var(--px)); height: calc(18 * var(--px)); }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-plus { margin-left: -2px; }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; align-content: center; column-gap: var(--density-gap); row-gap: 0; padding: 0 var(--density-pad-block); border-radius: var(--density-radius); text-align: left; }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .provider-icon { grid-column: 1; grid-row: 1 / -1; }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .phone-model-trigger-name { grid-column: 2; grid-row: 1; line-height: 1.15; }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .prompt-model-mode { grid-column: 2; grid-row: 2; justify-self: start; line-height: 1.1; }
-.terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .phone-model-summary { display: none; }
+.terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; align-content: center; column-gap: var(--density-gap); row-gap: 0; padding: 0 var(--density-pad-block); border-radius: var(--density-radius); text-align: left; min-height: var(--touch-target); }
+.terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) > .provider-icon { grid-column: 1; grid-row: 1 / -1; }
+.terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) > .phone-model-trigger-name { grid-column: 2; grid-row: 1; line-height: 1.15; }
+.terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) > .phone-model-details { grid-column: 2; grid-row: 2; justify-self: start; line-height: 1.1; }
+.terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) .phone-model-summary { display: none; }
+/* No room for one line: the model above, its variant and fast mode below. A named recipient gives way before the model. */
+@container (max-width: 220px) {
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; align-content: center; column-gap: var(--density-gap); row-gap: 0; padding: 0 var(--density-pad-block); border-radius: var(--density-radius); text-align: left; min-height: var(--touch-target); }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) > .provider-icon { grid-column: 1; grid-row: 1 / -1; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) > .phone-model-trigger-name { grid-column: 2; grid-row: 1; line-height: 1.15; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) > .phone-model-details { grid-column: 2; grid-row: 2; justify-self: start; line-height: 1.1; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-details) .prompt-model-mode { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.terminal-os .prompt-bar .prompt-recipient { flex: 0 1000 auto; min-width: 2.5em; }
+.terminal-os .prompt-bar .prompt-controls-settings > .prompt-settings-phone { flex: 1 1 auto; }
+}
 @container (max-width: 120px) {
 .terminal-os .prompt-bar .phone-model-summary { display: none; }
+.terminal-os .prompt-bar .prompt-recipient { display: none; }
 }
 @container (max-width: 80px) {
 .terminal-os .prompt-bar .phone-model-trigger:has(> .provider-icon) { display: inline-flex; align-items: center; justify-content: center; width: var(--touch-target); gap: 0; padding: 0; }

@@ -5,6 +5,7 @@ import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, bac
 import { accessModeIcon, renderAccessChoice } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { ModelChooser, OptionChooser, VariantChooser } from "./lazy-surfaces.js"
+import { PhoneModelDetails } from "./phone-model-details.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { pickNewRoomOption, resolveFooterNewRoom } from "./new-room-selection.js"
 import { ProviderIcon } from "./provider-icon.js"
@@ -124,9 +125,10 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
 
   if (phone) {
     const modelLabel = modelRow.display === null ? (loading ? "Loading…" : modelRow.label) : (modelRow.value ? catalogModelDisplayName(launch.catalog?.catalog, modelRow.value, provider) : modelRow.display)
-    const effortSummary = variantRow.value || (activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null)
+    const effortSummary = variantRow.value || (variantOptions.length ? variantRow.display : null) || (activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null)
     const summary = assistantMode ? "" : [accessModeLabel(access), effortSummary].filter(Boolean).join(" / ")
-    const ariaDetails = [modeLabel, summary].filter(Boolean).join(" · ")
+    const fast = !assistantMode && supportsServiceTier && ["fast", "priority", "ultrafast"].includes(activeServiceTier)
+    const ariaDetails = [modeLabel, summary, fast ? "fast mode" : null].filter(Boolean).join(" · ")
 
     return <span className="prompt-settings prompt-settings-new-room prompt-settings-phone" aria-label="New Room prompt configuration">
       <button
@@ -141,8 +143,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       >
         {provider ? <ProviderIcon provider={provider} /> : null}
         <span className="phone-model-trigger-name">{modelLabel}</span>
-        {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
-        {summary ? <small className="phone-model-summary">{summary}</small> : null}
+        <PhoneModelDetails modeLabel={modeLabel} access={assistantMode ? null : accessModeLabel(access)} variant={assistantMode ? null : effortSummary} fast={fast} />
       </button>
       {phoneSheetOpen ? (
         <PhoneModelSheet
