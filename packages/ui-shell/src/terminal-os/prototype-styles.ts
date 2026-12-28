@@ -57,7 +57,9 @@ export const prototypeStyles = `
 @keyframes loading-mark-shine { 0%, 100% { opacity: .42; transform: scale(.985); } 50% { opacity: .88; transform: scale(1); } }
 @media (prefers-reduced-motion: reduce) { .terminal-os .loading-mark-icon { animation: none; } }
 .shell { position: relative; display: grid; width: 100%; height: 100%; color: var(--ink); background: var(--desktop); isolation: isolate; }
-.variant-a { grid-template: "system system" var(--system-row-h) "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); }
+/* The Prompt box's growth, written on .shell at every new line. Not inherited: an inherited variable there restyles every element of the page. Unset, the theme's value applies. */
+@property --prompt-grown { syntax: "*"; inherits: false; }
+.variant-a { grid-template: "system system" var(--system-row-h) "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-grown, var(--prompt-overlay-extra))) / var(--dock-column) minmax(0, 1fr); }
 .terminal-os .system-bar { grid-area: system; z-index: 80; display: flex; align-items: center; gap: var(--size-2); min-width: 0; padding: 0 var(--size-5); border-bottom: var(--rule); background: var(--chrome); backdrop-filter: blur(var(--size-18)); }
 .terminal-os .bar-button { display: inline-flex; align-items: center; justify-content: center; gap: var(--size-4); height: var(--size-26); padding: 0 var(--size-5); border: var(--line-1) solid transparent; border-radius: var(--density-radius); background: transparent; cursor: var(--cursor-pointer); white-space: nowrap; }
 .terminal-os .bar-button { width: var(--size-26); padding: 0; color: color-mix(in srgb, var(--ink) 88%, var(--muted)); }
@@ -356,8 +358,8 @@ export const prototypeStyles = `
 /* A message lies over the windows (message-place.ts finds the free place): a row of its own would push every window down when it comes and up again when it goes. */
 .terminal-os .toast { position: relative; padding: var(--size-9) var(--size-12); border-bottom: var(--rule); background: var(--ink); color: var(--paper); }
 .terminal-os .shell > .toast { position: absolute; z-index: var(--z-toast); width: max-content; max-width: min(calc(var(--px) * 560), calc(100% - calc(var(--px) * 24))); border: var(--rule); border-radius: var(--density-radius); box-shadow: var(--window-shadow); }
-.terminal-os .variant-a[data-local-restarted="true"] { grid-template: "system system" var(--system-row-h) "dock notice" auto "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); }
-@media (max-width: 920px){ .variant-a { --prompt-h: calc(var(--px) * 76); grid-template: "system system" var(--top-h) "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); } }
+.terminal-os .variant-a[data-local-restarted="true"] { grid-template: "system system" var(--system-row-h) "dock notice" auto "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-grown, var(--prompt-overlay-extra))) / var(--dock-column) minmax(0, 1fr); }
+@media (max-width: 920px){ .variant-a { --prompt-h: calc(var(--px) * 76); grid-template: "system system" var(--top-h) "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-grown, var(--prompt-overlay-extra))) / var(--dock-column) minmax(0, 1fr); } }
 @media (max-width: 920px){ .terminal-os .desktop-home { padding: var(--size-22); } }
 .terminal-os .room-shell { position: relative; display: grid; width: 100%; height: 100%; min-width: 0; min-height: 0; }
 .terminal-os .room-shell { grid-template-columns: min(var(--inner-panel-width, var(--room-panel-w)), calc(100% - calc(var(--px) * 120))) minmax(0, 1fr); }

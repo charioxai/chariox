@@ -28,10 +28,10 @@ function fallbackBoxChrome(box: HTMLElement, attachments: boolean): number {
 function setOverlayExtra(box: HTMLElement, next: string): void {
   const shell = box.closest<HTMLElement>(".shell")
   if (!shell) return
-  const current = shell.style.getPropertyValue("--prompt-overlay-extra")
-  // The token defaults to 0px in CSS; skip mutating .shell inline style until extra height is actually needed or cleared back to 0px.
+  const current = shell.style.getPropertyValue("--prompt-grown")
+  // --prompt-grown reaches only what inherits it (prototype-styles.ts). The token defaults to 0px in CSS; skip mutating .shell inline style until extra height is actually needed or cleared back to 0px.
   if (current === next || (current === "" && next === "0px")) return
-  shell.style.setProperty("--prompt-overlay-extra", next)
+  shell.style.setProperty("--prompt-grown", next)
 }
 
 function syncResizeHandleAria(box: HTMLElement, visibleRows: number, maxRows: number): void {
