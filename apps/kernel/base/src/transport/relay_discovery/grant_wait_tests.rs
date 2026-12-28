@@ -36,6 +36,13 @@ type Asked = Arc<Mutex<Vec<Question>>>;
 
 /// A Cloud whose answers take their time on the test's paused clock.
 async fn cloud(answer: fn(&Question) -> (u64, Answer)) -> (DaemonConfig, Asked) {
+    cloud_with_online_targets(answer, 1).await
+}
+
+async fn cloud_with_online_targets(
+    answer: fn(&Question) -> (u64, Answer),
+    online_count: usize,
+) -> (DaemonConfig, Asked) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = hosted_config(
         format!("http://{}", listener.local_addr().unwrap()),
@@ -94,7 +101,22 @@ async fn cloud(answer: fn(&Question) -> (u64, Answer)) -> (DaemonConfig, Asked) 
             let (seconds, answer) = answer(&question);
             advance(Duration::from_secs(seconds)).await;
             let good = match &question.grant {
-                None => r#"{"targets":[{"daemonId":"one","status":"ONLINE"},{"daemonId":"two","status":"OFFLINE"}]}"#.to_string(),
+                None => {
+                    let mut entries: Vec<_> = if online_count == 1 {
+                        vec![serde_json::json!({"daemonId": "one", "status": "ONLINE"})]
+                    } else {
+                        (0..online_count)
+                            .map(|i| {
+                                serde_json::json!({
+                                    "daemonId": format!("online-{i:02}"),
+                                    "status": "ONLINE"
+                                })
+                            })
+                            .collect()
+                    };
+                    entries.push(serde_json::json!({"daemonId": "two", "status": "OFFLINE"}));
+                    serde_json::json!({"targets": entries}).to_string()
+                }
                 Some(targets) => serde_json::json!({
                     "token": targets.join("+"),
                     "expiresAt": "2099-01-01T00:00:00Z",
@@ -508,6 +530,34 @@ async fn a_look_for_a_machine_that_is_off_waits_for_a_silent_cloud_once() {
     advance(Duration::from_secs(6)).await;
     let from = Instant::now();
     // A start looks once more in each of its next steps, right after the first look.
+    for _ in 0..3 {
+        let looked = timeout(
+            Duration::from_secs(600),
+            find_kernel_or_machine(&config, "two", true),
+        )
+        .await
+        .expect("the caller hangs");
+        assert!(looked.is_err());
+        assert!(authorization::cloud_is_silent(&config));
+    }
+    assert!(
+        from.elapsed() <= Duration::from_secs(23),
+        "{:?}",
+        from.elapsed()
+    );
+    assert_eq!((lists(&asked), grants(&asked)), (2, 0));
+}
+
+// Above the 64-target grant batch limit, an offline target with zero cached batch grants must
+// still refuse after the silent list check instead of asking silent Cloud for per-batch grants.
+#[tokio::test]
+async fn a_look_for_a_machine_that_is_off_with_over_64_online_targets_waits_for_silent_cloud_once()
+{
+    let (config, asked) = cloud_with_online_targets(silent_after_the_first_list, 65).await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    authorization::routing_directory(profile).await.unwrap();
+    advance(Duration::from_secs(6)).await;
+    let from = Instant::now();
     for _ in 0..3 {
         let looked = timeout(
             Duration::from_secs(600),
