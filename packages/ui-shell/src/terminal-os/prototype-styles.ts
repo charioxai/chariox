@@ -455,13 +455,26 @@ export const prototypeStyles = `
 .terminal-os .app-popup-layer { background: color-mix(in srgb, var(--chrome) 52%, transparent); backdrop-filter: blur(var(--size-8)) saturate(.9); }
 .terminal-os .app-popup { width: min(calc(var(--px) * 530), calc(100vw - var(--size-32))); max-height: min(calc(var(--px) * 700), calc(100vh - var(--top-h) - var(--prompt-h) - var(--size-32))); overflow: auto; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); background: var(--paper); box-shadow: var(--window-shadow) !important; }
 .terminal-os .app-popup-body { display: grid; gap: var(--density-gap); padding: calc(var(--density-gap) + var(--density-pad-block)); }
+.terminal-os .new-room-popup { display: flex; flex-direction: column; overflow: hidden; }
+.terminal-os .new-room-popup > [data-new-room] { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; gap: 0; padding: 0; overflow: hidden; }
+.terminal-os .new-room-popup .new-room-scroll { display: grid; align-content: start; gap: var(--density-gap); flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: calc(var(--density-gap) + var(--density-pad-block)); }
+.terminal-os .new-room-popup .new-room-actions { display: grid; gap: var(--density-gap); flex: 0 0 auto; padding: var(--density-gap) calc(var(--density-gap) + var(--density-pad-block)) calc(var(--density-gap) + var(--density-pad-block)); border-top: var(--rule); }
 .terminal-os .new-room-popup .room-setup-list { border: var(--rule); border-radius: var(--radius-10); background: color-mix(in srgb, var(--panel) 72%, transparent); }
-.terminal-os .new-room-popup .room-setup-row { padding-inline: var(--density-pad-inline); border-bottom-color: color-mix(in srgb, var(--line) 55%, transparent); }
+.terminal-os .new-room-popup .room-setup-row { padding-inline: var(--density-pad-inline); padding-block: var(--density-pad-block); border-bottom-color: color-mix(in srgb, var(--line) 55%, transparent); }
 .terminal-os .new-room-popup .room-setup-row input:not([type="checkbox"]) { min-width: 0; width: 100%; height: var(--size-22); padding: 0; border: 0; background: transparent; color: var(--ink); font: inherit; }
 .terminal-os .new-room-popup .room-setup-row .new-room-check { grid-column: 3 / -1; display: inline-flex; align-items: center; cursor: var(--cursor-pointer); }
 .terminal-os .new-room-popup .room-setup-row .new-room-check input { margin: 0; }
 .terminal-os .new-room-popup .room-setup-row strong > .provider-icon { width: var(--size-14); height: var(--size-14); margin-right: var(--size-6); vertical-align: middle; }
 .terminal-os .new-room-popup [data-row="machine"] { cursor: var(--cursor-default); }
+.terminal-os .new-room-popup .room-setup-row strong { white-space: normal; overflow-wrap: anywhere; }
+/* On a phone every New Room value stands beside its label when it fits, and on its own line under it when it does not. */
+@media (max-width: 680px) {
+.terminal-os .new-room-popup .room-setup-row:not([data-row="publish"]):not(:has(> input)) { position: relative; display: flex; flex-wrap: wrap; align-content: center; column-gap: calc(var(--density-gap) * 1.5); padding-left: calc(var(--density-pad-inline) + var(--nav-compact-icon-size) + var(--density-pad-block) / 2 + var(--density-gap) * 1.5); padding-right: calc(var(--density-pad-inline) + var(--nav-compact-icon-size) + var(--density-gap) * 1.5); }
+.terminal-os .new-room-popup .room-setup-row:not([data-row="publish"]):not(:has(> input)) > :first-child { position: absolute; left: calc(var(--density-pad-inline) + var(--nav-compact-icon-size) / 2); top: 50%; translate: -50% -50%; }
+.terminal-os .new-room-popup .room-setup-row:not([data-row="publish"]):not(:has(> input)) > span:nth-child(2) { flex: 0 0 calc(var(--density-row) * 3.6); }
+.terminal-os .new-room-popup .room-setup-row:not([data-row="publish"]):not(:has(> input)) > strong { max-width: 100%; }
+.terminal-os .new-room-popup .room-setup-row:not([data-row="publish"]):not(:has(> input)) > .icon:last-child:not(:first-child) { position: absolute; right: var(--density-pad-inline); top: 50%; translate: 0 -50%; }
+}
 .terminal-os .new-room-popup .room-setup-row:last-child { border-bottom: 0; }
 .terminal-os .shortcut-sheet { width: min(calc(var(--px) * 850), 100%); max-height: min(calc(var(--px) * 640), 84vh); overflow: auto; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); background: var(--paper); box-shadow: var(--window-shadow) !important; }
 .terminal-os .desks-button { flex: 0 0 auto; }

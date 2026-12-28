@@ -76,6 +76,12 @@ export const phoneWorkSheetStyles = `
   .terminal-os .phone-sheet-controls button { display: flex; align-items: center; gap: var(--density-pad-inline); min-height: var(--touch-target); padding: 0 var(--density-pad-inline) 0 var(--density-pad-block); border: 0; color: var(--muted); background: transparent; font-weight: 500; }
   .terminal-os .phone-sheet-controls .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os [data-phone-sheet] :is(.agent-option-choices,.app-popup-body) { max-height: none; overflow: visible; }
+  /* New Room keeps its Create Room footer pinned in view while setup rows scroll above it (row 2997). */
+  .terminal-os .shell .shell-overlay > .new-room-popup[data-phone-sheet] { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
+  .terminal-os .new-room-popup[data-phone-sheet] > .phone-sheet-controls { flex: 0 0 auto; }
+  .terminal-os .new-room-popup[data-phone-sheet] > [data-new-room] { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; padding: 0; gap: 0; }
+  .terminal-os .new-room-popup[data-phone-sheet] .new-room-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: calc(var(--density-gap) * 1.25) calc(var(--density-gap) * 2); }
+  .terminal-os .new-room-popup[data-phone-sheet] .new-room-actions { flex: 0 0 auto; padding: var(--density-gap) calc(var(--density-gap) * 2) max(calc(var(--density-gap) * 2), env(safe-area-inset-bottom)); border-top: var(--rule); }
   .terminal-os [data-phone-sheet] :is(.nav-row,.agent-option-choice,.work-icon-action,.work-editor-actions button,.work-editor-delete,.work-editor-save,[data-work-detail] .work-actions button) { min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
   .terminal-os [data-phone-sheet] [data-work-detail] .work-icon-action { min-width: var(--touch-target); }
   .terminal-os [data-phone-sheet] [data-work-detail] [data-action="edit-queued-prompt"] { width: auto; justify-items: start; }
