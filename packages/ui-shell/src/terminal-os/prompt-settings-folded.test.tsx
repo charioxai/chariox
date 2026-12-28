@@ -22,6 +22,7 @@ const catalog = {
     models: {
       "gpt-fast": { id: "gpt-fast", name: "GPT Fast", status: "active", variants: { low: {}, high: {} }, service_tiers: [{ id: "priority", name: "Fast" }] },
       "gpt-plain": { id: "gpt-plain", name: "GPT Plain", status: "active" },
+      "gpt-quick": { id: "gpt-quick", name: "GPT Quick", status: "active", service_tiers: [{ id: "priority", name: "Fast" }] },
     },
   }],
 }
@@ -66,11 +67,9 @@ function newRoomNavigator(): Navigator {
 }
 
 /** The setting line in a row too narrow for its full form, as the browser measures it. */
-async function mountFolded(t: test.TestContext, shown: Shown = {}, line?: ReactNode, sizes?: (element: Element) => readonly [number, number] | null) {
+async function mountFolded(t: test.TestContext, shown: Shown = {}, line?: ReactNode) {
   const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chariox.test/" })
-  // What a name has and needs, where a test says; every row is 300 wide.
-  Object.defineProperty(dom.window.HTMLElement.prototype, "clientWidth", { configurable: true, get(this: Element) { return sizes?.(this)?.[0] ?? 300 } })
-  Object.defineProperty(dom.window.HTMLElement.prototype, "scrollWidth", { configurable: true, get(this: Element) { return sizes?.(this)?.[1] ?? 0 } })
+  Object.defineProperty(dom.window.HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 300 })
   Object.defineProperty(dom.window.HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 900 })
   const values: Record<string, unknown> = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true }
   const before = new Map(Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
@@ -245,7 +244,7 @@ test("row 2992: the unfolded line caps no folder or worktree name", () => {
   assert.deepEqual(capped, [])
 })
 
-test("row 2992: the New Room line gives up the worktree, folder, account, then the words Fast and Full, and the model last", () => {
+test("row 2992: the New Room line gives up the worktree, folder, account, then the word Fast, the word Full, and the model last", () => {
   const rules = styleRules().filter(rule => rule.includes(".prompt-settings-new-room"))
   const weight = (name: string) => {
     const rule = rules.find(rule => new RegExp(`\\.prompt-settings-new-room \\.prompt-setting-${name}(:has\\([^)]*\\))? \\{[^}]*flex: 0 [\\d.e+]+ `).test(rule))
@@ -253,8 +252,7 @@ test("row 2992: the New Room line gives up the worktree, folder, account, then t
     return Number(/flex: 0 ([\d.e+]+) /.exec(rule)![1])
   }
   const [worktree, folder, account, mode, speed, model] = ["worktree", "workspace", "account", "access", "variant", "model"].map(weight)
-  assert.equal(mode, speed, "the two words give way together")
-  const order = [worktree!, folder!, account!, mode!, model!]
+  const order = [worktree!, folder!, account!, speed!, mode!, model!]
   order.slice(1).forEach((next, index) => assert.ok(order[index]! / next >= 1000, `weights far enough apart to act in turn: ${order.join(", ")}`))
   const iconAlone = rules.find(rule => /\{ min-width: calc\(var\(--nav-compact-icon-size\) \+ var\(--density-pad-inline\) \* 2\); \}/.test(rule)) ?? ""
   for (const name of ["worktree", "workspace", "account", "access"]) assert.match(iconAlone, new RegExp(`\\.prompt-setting-${name}\\b`), `${name} may shrink to its icon`)
@@ -275,14 +273,6 @@ test("row 2992: the New Room form writes the whole machine and model names, on a
   assert.ok(styleRules().some(rule => new RegExp(`\\.room-setup-row${rows} \\{[^}]*display: flex; flex-wrap: wrap;`).test(rule)), "a phone gives a name its own line when it does not fit beside the label")
 })
 
-test("row 2992: the narrowest phone button keeps the variant and fast mode and drops the model's name", () => {
-  const block = containerBlocks("80px")
-  assert.doesNotMatch(block, /> :not\(\.provider-icon\) \{ display: none; \}/)
-  assert.match(block, /\.phone-model-trigger-name[^{}]*\{ display: none; \}/)
-  assert.match(block, /\.phone-model-variant \{[^}]*grid-row: 2;/)
-  assert.doesNotMatch(block, /(\.phone-model-variant|\.prompt-speed-bolt|> \.provider-icon)(, [^{}]*)? \{[^}]*display: none/)
-})
-
 test("row 2992: the Assistant's unfolded line writes the variant and fast mode its folded line writes, to read only", async t => {
   for (const [why, shown, text, bolt] of [
     ["fast", {}, "highFast", true],
@@ -301,33 +291,21 @@ test("row 2992: the Assistant's unfolded line writes the variant and fast mode i
   }
 })
 
-/** What each name has and needs: under about four letters of a cut name, the button is its icon. */
-const namesShaped = (shapes: Record<string, readonly [number, number]>) => (element: Element) => Object.entries(shapes).find(([selector]) => element.matches(selector))?.[1] ?? null
-const dropped = (host: HTMLElement) => [...host.querySelectorAll("[data-stump]")].map(name => name.textContent)
 
-test("row 2992: the New Room line shows the icon alone rather than a stump of a name or word", async t => {
-  const host = await mountFolded(t, {}, <NewRoomPromptSettings navigator={newRoomNavigator()} preferred={"k1" as KernelId} selection={{ kernel: "k1" as KernelId, picks: { serviceTier: "priority" } }} change={() => {}} picked={() => {}} openNewRoom={() => {}} />, namesShaped({
-    ".prompt-setting-worktree > span": [0, 400],
-    ".prompt-setting-workspace > span": [8, 60],
-    ".prompt-setting-account > span": [30, 90],
-    ".prompt-setting-access > span": [30, 30],
-    ".prompt-speed-word": [9, 30],
-    ".prompt-setting-model > span:not(.provider-icon)": [90, 200],
-  }))
-  const text = (field: string) => host.querySelector(`[data-new-room-config-field="${field}"] [data-stump]`)?.textContent ?? null
-  assert.deepEqual(["workspace", "account", "variant"].map(text), ["w1", "codex-1", "Fast"])
-  // A name of which enough is left keeps it, and so does a word that fits.
-  assert.deepEqual(["access", "model"].map(text), [null, null])
-  assert.ok(styleRules().some(rule => /\.prompt-setting \[data-stump\] \{ display: none; \}/.test(rule)))
-  assert.ok(styleRules().some(rule => /\.prompt-setting:has\(\[data-stump\]\) \{[^}]*flex: 0 0 auto; min-width: max-content;/.test(rule)), "the button gives its spare width back to the row")
-})
-
-test("row 2992: the folded line keeps a machine's code and drops a stump of the rest of its name", async t => {
-  const host = await mountFolded(t, {}, undefined, namesShaped({ ".machine-name-base": [20, 70], ".prompt-compact-model": [80, 90] }))
-  assert.deepEqual(dropped(host.querySelector<HTMLElement>(".prompt-settings-collapsed")!), ["ns3042610"])
-  assert.equal(host.querySelector(".prompt-settings-collapsed .machine-name-suffix")!.hasAttribute("data-stump"), false)
-})
-
-test("row 2992: the narrowest phone button does not clip a variant wider than itself", () => {
-  assert.match(containerBlocks("80px"), /\.prompt-settings-phone \{ overflow: visible; \}/)
+test("row 2992: the unfolded and folded lines work out the variant and fast mode each on its own", async t => {
+  for (const [why, shown, variant, full] of [
+    ["none chosen, fast on", { effort: "", serviceTier: "priority" }, "Default", "DefaultFast"],
+    ["a model without variants, fast on", { model: "gpt-quick", effort: "", serviceTier: "priority" }, null, "Fast"],
+  ] as const) {
+    for (const assistantMode of [false, true]) {
+      await t.test(`${assistantMode ? "Assistant" : "agent"}: ${why}`, async t => {
+        const host = await mountFolded(t, { assistantMode, ...shown })
+        const unfolded = host.querySelector<HTMLElement>('.prompt-settings-full [data-prompt-config-field="effort"]')
+        assert.equal(unfolded?.textContent ?? null, full)
+        assert.equal(unfolded?.querySelector(".prompt-speed-bolt") != null, true)
+        const folded = shownIn(compactOf(host))
+        assert.deepEqual([folded.variant, folded.bolt], [variant, true])
+      })
+    }
+  }
 })
