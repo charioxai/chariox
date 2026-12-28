@@ -86,6 +86,22 @@ test("Row 1671: deleting a focused agent renders one shell Undo toast, leaves .r
   assert.equal(promptInput().placeholder, "Message agent-2…", "Undo restores the deleted agent's focus")
 })
 
+test("Undo keeps a different agent the person chose after deleting the focused one", async t => {
+  const shell = await mount(t, {
+    beforeStart: ({ kernel }) => { kernel.moreAgents = ["agent-2", "agent-3"] },
+  })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+  await shell.click("[data-room-agent='agent-2']")
+  await act(async () => {
+    shell.navigator.prompts.deleteAgentWithUndo({ kernelId: id("k1"), sessionId: "room-1", agentId: "agent-2" })
+  })
+  await shell.click("[data-room-agent='agent-3']")
+  await shell.click("[data-action='undo-delete']")
+  assert.ok(shell.doc.querySelector("[data-room-agent='agent-2']"))
+  assert.equal(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder, "Message agent-3…")
+})
+
 test("Row 1671: deleting the last two agents keeps one Undo toast and sends the next prompt to the first assistant", async t => {
   const shell = await mount(t, {
     storage: memoryStorage({ freshPanel: true }),

@@ -259,6 +259,22 @@ test("with no focused agent, an empty Room offers the first assistant and a hidd
   assert.equal(await front("window-1"), hidden)
 })
 
+test("Undo returns focus to the last agent even when an empty Room is in front", async t => {
+  const kernel = new FakeKernel(id("k1"))
+  kernel.emptyRoom = { id: "room-empty", alias: "Empty", pinned: true }
+  const shell = await mount(t, { kernels: [kernel] })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  await shell.openRoom("room-empty")
+  assert.equal(input(shell).placeholder, "Message reviewer…")
+  await act(async () => {
+    shell.navigator.prompts.deleteAgentWithUndo({ kernelId: kernel.kernelId, sessionId: "room-1", agentId: "agent-1" })
+  })
+  assert.equal(input(shell).placeholder, "Ask an assistant…")
+  await shell.click("[data-action='undo-delete']")
+  assert.equal(input(shell).placeholder, "Message reviewer…")
+})
+
 test("an empty Room explains how to add an agent when the machine cannot create an assistant", async t => {
   const kernel = new FakeKernel(id("k1"))
   kernel.emptyRoom = { id: "room-empty", alias: "Empty", pinned: true }
