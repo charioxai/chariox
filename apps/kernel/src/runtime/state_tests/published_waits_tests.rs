@@ -5,7 +5,7 @@
 //! list and every client read that copy, so a publish made for another agent of the Room must not
 //! show a waiting agent as idle or done.
 use super::*;
-use crate::durable_state::agent_lifecycle::{AgentWake, Operation};
+use crate::durable_state::agent_lifecycle::{AgentWake, InboxEvent, Operation, Outcome};
 use crate::runtime::room_list_activity::room_list_agent_activity_summary;
 use crate::session::{
     RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind, RuntimeInteractionLevel,
@@ -349,4 +349,92 @@ fn queued_agent_messages_stay_in_a_published_room() {
     f.runtime.owned.update_session_projection(f.stored());
     let published = f.runtime.owned.session_projection.get(&f.room).unwrap();
     assert_eq!(published.queued_agent_messages(), [message]);
+}
+
+impl Waiting {
+    /// `other` sent `first` a message that waits for its next turn. The message's sequence.
+    fn queue_a_message(&self) -> u64 {
+        let store = &self.runtime.owned.durable_state_store;
+        let sender = self.other.id();
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: self.owner.clone(),
+                room: self.room.clone(),
+                agent: sender.into(),
+                prompt: "other-turn".into(),
+                run: None,
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+        let task = store
+            .agent_turn_task(&self.room, sender, "other-turn")
+            .unwrap()
+            .expect("the sender's task is recorded");
+        let Outcome::Event(sent) = store
+            .agent_lifecycle(Operation::Send {
+                task: task.task_id,
+                prompt: "other-turn".into(),
+                event: InboxEvent {
+                    sequence: 0,
+                    room_id: self.room.clone(),
+                    agent_id: self.first.id().into(),
+                    source_id: sender.into(),
+                    occurrence_id: "queued-work".into(),
+                    kind: "message".into(),
+                    payload: serde_json::json!({"message": "for later"}),
+                    urgent: false,
+                    reply_requested: false,
+                    state: "pending".into(),
+                    prompt_id: None,
+                    target_prompt_id: None,
+                    provider_run_id: None,
+                    arrived_at_ms: None,
+                    attempted_at_ms: None,
+                    submit_epoch: None,
+                    resumed_at_ms: None,
+                },
+            })
+            .unwrap()
+        else {
+            panic!("send returns the event")
+        };
+        sent.sequence
+    }
+
+    fn queued_in_published_room(&self) -> usize {
+        self.runtime
+            .owned
+            .session_projection
+            .get(&self.room)
+            .expect("the Room is published")
+            .queued_agent_messages()
+            .len()
+    }
+
+    /// `first` reads its inbox with `args`: the message is no longer queued for the person, at
+    /// once and after the stored Room is published again.
+    fn a_read_message_leaves_the_queue(&self, args: serde_json::Value) {
+        self.runtime.owned.session_snapshot(&self.room).unwrap();
+        assert_eq!(self.queued_in_published_room(), 1, "the message is queued");
+        self.runtime
+            .read_agent_inbox(&self.room, self.first.id(), None, &args)
+            .unwrap();
+        assert_eq!(self.queued_in_published_room(), 0, "read");
+        self.runtime.owned.update_session_projection(self.stored());
+        assert_eq!(self.queued_in_published_room(), 0, "still read");
+    }
+}
+
+#[test]
+fn a_queued_message_read_with_the_inbox_page_leaves_the_published_room() {
+    let f = Waiting::new();
+    f.queue_a_message();
+    f.a_read_message_leaves_the_queue(serde_json::json!({}));
+}
+
+#[test]
+fn a_queued_message_read_by_its_sequence_leaves_the_published_room() {
+    let f = Waiting::new();
+    let sequence = f.queue_a_message();
+    f.a_read_message_leaves_the_queue(serde_json::json!({ "sequence": sequence }));
 }
