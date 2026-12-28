@@ -70,6 +70,32 @@ const Agenda = memo(function Agenda({ events, date }: { events: readonly Calenda
   </>
 })
 
+const MAX_CACHED_MONTHS = 12
+const monthEventsCache = new WeakMap<Props["loadEvents"], Map<string, readonly CalendarEvent[]>>()
+
+function monthCacheKey(startMs: number, endMs: number) {
+  return `${startMs}:${endMs}`
+}
+
+function readCachedMonth(loadEvents: Props["loadEvents"], startMs: number, endMs: number): readonly CalendarEvent[] | undefined {
+  return monthEventsCache.get(loadEvents)?.get(monthCacheKey(startMs, endMs))
+}
+
+function writeCachedMonth(loadEvents: Props["loadEvents"], startMs: number, endMs: number, events: readonly CalendarEvent[]) {
+  let byMonth = monthEventsCache.get(loadEvents)
+  if (!byMonth) {
+    byMonth = new Map()
+    monthEventsCache.set(loadEvents, byMonth)
+  }
+  const key = monthCacheKey(startMs, endMs)
+  if (byMonth.has(key)) byMonth.delete(key)
+  else if (byMonth.size >= MAX_CACHED_MONTHS) {
+    const oldest = byMonth.keys().next().value
+    if (oldest !== undefined) byMonth.delete(oldest)
+  }
+  byMonth.set(key, events)
+}
+
 // Mount immediately after the clock button. The portal keeps the panel outside the status bar's clipped slots.
 export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, openCalendar, onDismiss }: Props) {
   const compact = useCompact()
@@ -102,13 +128,23 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
     }
   }, [year, month])
   const [retry, setRetry] = useState(0)
-  const [result, setResult] = useState<{ start: number; events: readonly CalendarEvent[] | null }>()
+  const [result, setResult] = useState<{ start: number; events: readonly CalendarEvent[] | null } | undefined>(() => {
+    const remembered = readCachedMonth(loadEvents, startMs, endMs)
+    return remembered ? { start: startMs, events: remembered } : undefined
+  })
   useEffect(() => {
     let active = true
-    setResult(undefined)
+    const remembered = readCachedMonth(loadEvents, startMs, endMs)
+    setResult(remembered ? { start: startMs, events: remembered } : undefined)
     loadEvents(startMs, endMs).then(
-      events => { if (active) setResult({ start: startMs, events }) },
-      () => { if (active) setResult({ start: startMs, events: null }) },
+      events => {
+        if (!active) return
+        writeCachedMonth(loadEvents, startMs, endMs, events)
+        setResult({ start: startMs, events })
+      },
+      () => {
+        if (active && !remembered) setResult({ start: startMs, events: null })
+      },
     )
     return () => { active = false }
   }, [startMs, endMs, loadEvents, retry])

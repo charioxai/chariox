@@ -317,6 +317,7 @@ export const AppFolderGrantsPanel = memo(function AppFolderGrantsPanel({
                   <AppButton className="variant-danger"
                     data-folder-action="revoke"
                     data-revoke-grant-id={grant.grantId}
+                    style={{ minWidth: "10ch" }}
                     disabled={busy || grant.status === "revoking"}
                     onClick={() => void revokeFolderGrant(grant.grantId)}
                   >

@@ -4,7 +4,7 @@
 // Reuses Overlay, room-setup-row pickers, and standard dialog action buttons; no dialog header/X (UI Rule 2).
 import { SelectField } from "../design-system/SelectField.js"
 import { ActionButton } from "../design-system/ActionButton.js"
-import { memo, useEffect, useMemo, useState, useSyncExternalStore } from "react"
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import {
   formatBackendProviderLabel,
   hasLoadedProfileCatalog,
@@ -42,6 +42,27 @@ function accountDisplayName(
   return match?.label ?? accountProfile
 }
 
+export function predictSubstituteList(
+  current: readonly PromptAgentSubstitute[],
+  action: PromptAgentSubstituteAction,
+): readonly PromptAgentSubstitute[] {
+  if ("Clear" in action) return []
+  if ("Add" in action) return [...current, action.Add]
+  if ("Remove" in action) {
+    const { index } = action.Remove
+    if (index < 0 || index >= current.length) return current
+    return current.filter((_, i) => i !== index)
+  }
+  const { from_index, to_index } = action.Move
+  if (from_index < 0 || from_index >= current.length || to_index < 0 || to_index >= current.length || from_index === to_index) {
+    return current
+  }
+  const next = [...current]
+  const [moved] = next.splice(from_index, 1)
+  if (moved) next.splice(to_index, 0, moved)
+  return next
+}
+
 export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
   navigator,
   agent,
@@ -60,7 +81,12 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
     () => launchOf(navigator.launch.get(), agent.kernelId),
   )
   const [list, setList] = useState<readonly PromptAgentSubstitute[]>(config.substitutes ?? [])
-  useEffect(() => { setList(config.substitutes ?? []) }, [config.substitutes])
+  const inFlightRef = useRef(false)
+  const latestConfigSubstitutesRef = useRef<readonly PromptAgentSubstitute[]>(config.substitutes ?? [])
+  latestConfigSubstitutesRef.current = config.substitutes ?? []
+  useEffect(() => {
+    if (!inFlightRef.current) setList(config.substitutes ?? [])
+  }, [config.substitutes])
 
   // The pickers and the kernel name a provider as the catalog does (a stored `claude` is `claude-p`).
   const [provider, setProvider] = useState<string>(recognizedBackendProviderId(config.provider) ?? "codex")
@@ -70,6 +96,11 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
   const [variant, setVariant] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const aliveRef = useRef(true)
+  useEffect(() => {
+    aliveRef.current = true
+    return () => { aliveRef.current = false }
+  }, [])
 
   const draftConfig = useMemo<PromptAgentConfiguration>(() => {
     const { workerKernelId: _ignoredWorkerKernelId, ...homeConfig } = config
@@ -140,16 +171,24 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
   const canAdd = Boolean(provider.trim() && model.trim() && modelChoices.some(choice => choice.value === model))
 
   const apply = async (action: PromptAgentSubstituteAction) => {
+    const previous = list
+    const configBefore = latestConfigSubstitutesRef.current
+    inFlightRef.current = true
     setBusy(true)
     setError(null)
+    setList(predictSubstituteList(previous, action))
     try {
       const updated = await navigator.prompts.updateSubstitutes(agent, action)
-      setList(updated)
+      if (aliveRef.current) setList(updated)
     } catch (err) {
       reportUiError("agent-substitutes.update", err)
-      setError(plainKernelFailure(err instanceof Error ? err.message : String(err)) || "Could not update substitutes. Try again.")
+      if (aliveRef.current) {
+        setList(latestConfigSubstitutesRef.current !== configBefore ? latestConfigSubstitutesRef.current : previous)
+        setError(plainKernelFailure(err instanceof Error ? err.message : String(err)) || "Could not update substitutes. Try again.")
+      }
     } finally {
-      setBusy(false)
+      inFlightRef.current = false
+      if (aliveRef.current) setBusy(false)
     }
   }
 
@@ -187,7 +226,7 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
                   style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--density-gap)", padding: "var(--density-pad-block) 0", borderBottom: "var(--rule)" }}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: "var(--density-gap)", minWidth: 0, flex: "1 1 auto" }}>
-                    <span>{index + 1}.</span>
+                    <span style={{ fontVariantNumeric: "tabular-nums" }}>{index + 1}.</span>
                     <ProviderIcon provider={entry.provider} />
                     <span className="settings-account-text">
                       <strong>{modelDisplayName(entry.model)}</strong>
