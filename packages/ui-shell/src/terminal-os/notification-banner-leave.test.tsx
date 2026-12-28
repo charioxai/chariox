@@ -15,6 +15,8 @@ import { NotificationBanners, type BannerTargets } from "./notification-banner.j
 import { notificationBannerStyles } from "./notification-banner-styles.js"
 import { outOfReach } from "./out-of-reach.js"
 import { CARD_OPENING_WAIT_MS, opensOwnCard, useCardOnScreen } from "./passkey-card-on-screen.js"
+import { PasskeyContext } from "./passkey-context.js"
+import type { PasskeyHub } from "./passkey-hub.js"
 import { ChunkedPasskeyPopup } from "./passkey-popup-chunk.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
 import PhoneSheetControls from "./phone-sheet-controls.js"
@@ -148,8 +150,9 @@ const request = (id: string, origin = "k1") => ({
 }) as unknown as PasskeyPopupEntry
 
 /** The approval card and the banner as the shell draws them, side by side; `seen` holds every banner that ever stood, `sounds` counts the chimes. */
-async function cardAndBanners(t: { after(run: () => unknown): void }, compact = true) {
+async function cardAndBanners(t: { after(run: () => unknown): void }, compact = true, withPasskeyHub = true) {
   const page = document.createElement("div"), root = createRoot(page), seen: string[] = [], globals = globalThis as { AudioContext?: unknown }, real = globals.AudioContext
+  const fakeHub = {} as PasskeyHub
   let sounds = 0
   const node = () => ({ connect() {}, start() {}, stop() {}, frequency: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} } })
   globals.AudioContext = class { state = "running"; currentTime = 0; destination = {}; constructor() { sounds += 1 } createOscillator = node; createGain = node; close = async () => {} }
@@ -159,7 +162,11 @@ async function cardAndBanners(t: { after(run: () => unknown): void }, compact = 
   const watch = new window.MutationObserver(changes => { for (const change of changes) for (const added of change.addedNodes) for (const title of (added as Element).querySelectorAll?.("[data-notification-banner] [data-banner-title]") ?? []) seen.push(title.textContent ?? "") })
   watch.observe(page, { childList: true, subtree: true })
   t.after(async () => { watch.disconnect(); await act(async () => root.unmount()); page.remove(); globals.AudioContext = real })
-  const draw = (card: React.ReactNode, entries: readonly InboxEntry[]) => act(async () => root.render(<div className="shell"><div className="shell-overlay" />{card}<NotificationBanners waiting={waiting} entries={entries} loadedKernels={loadedKernels} doNotDisturb={false} quietKernels={quietKernels} hidden={false} compact={compact} targets={targets} /></div>))
+  const draw = (card: React.ReactNode, entries: readonly InboxEntry[]) => act(async () => root.render(
+    <PasskeyContext.Provider value={withPasskeyHub ? fakeHub : null}>
+      <div className="shell"><div className="shell-overlay" />{card}<NotificationBanners waiting={waiting} entries={entries} loadedKernels={loadedKernels} doNotDisturb={false} quietKernels={quietKernels} hidden={false} compact={compact} targets={targets} /></div>
+    </PasskeyContext.Provider>,
+  ))
   return {
     draw, titles, seen,
     show: async (requests: readonly PasskeyPopupEntry[], entries: readonly InboxEntry[], focus: PasskeyPopupState["focus"] = null) => {
@@ -420,18 +427,77 @@ test("row 2891: opensOwnCard matches app_install and sibling PasskeyPopup reques
       },
     },
   } as unknown as InboxEntry
-  const secretEntry = {
-    ...entry("sec-1"),
+  const vaultSecretPromptEntry = {
+    ...entry("vault-sec-1"),
     card: {
-      ...entry("sec-1").card,
+      ...entry("vault-sec-1").card,
       interaction: {
-        ...(entry("sec-1").card as { interaction: Record<string, unknown> }).interaction,
+        ...(entry("vault-sec-1").card as { interaction: Record<string, unknown> }).interaction,
+        cardType: "vault_secret_request",
         customChoice: { id: "secret", label: "Secret", placeholder: "", minLength: 1, maxLength: null, secret: true },
       },
     },
   } as unknown as InboxEntry
+  const roomSecretEntry = {
+    ...entry("vault-unlock-1"),
+    card: {
+      ...entry("vault-unlock-1").card,
+      interaction: {
+        ...(entry("vault-unlock-1").card as { interaction: Record<string, unknown> }).interaction,
+        cardType: "card_action",
+        customChoice: { id: "secret", label: "Passphrase", placeholder: "", minLength: 1, maxLength: null, secret: true },
+      },
+    },
+  } as unknown as InboxEntry
+  const nonAnswerableInstall = { ...installInboxEntry("inst-readonly"), answerable: false } as unknown as InboxEntry
   assert.equal(opensOwnCard(passkeyEntry), true)
-  assert.equal(opensOwnCard(secretEntry), true)
+  assert.equal(opensOwnCard(vaultSecretPromptEntry), true)
+  assert.equal(opensOwnCard(roomSecretEntry), false, "Room-scoped secret cards never open PasskeyPopup")
+  assert.equal(opensOwnCard(nonAnswerableInstall), false, "non-answerable entries cannot open PasskeyPopup")
+})
+
+test("row 2891: Room-scoped secret cards (e.g. Vault unlock) show their banner immediately instead of waiting behind their sound", async t => {
+  const page = await cardAndBanners(t, false)
+  const roomSecret = {
+    ...entry("vault-unlock"),
+    card: {
+      ...entry("vault-unlock").card,
+      interaction: {
+        ...(entry("vault-unlock").card as { interaction: Record<string, unknown> }).interaction,
+        cardType: "card_action",
+        customChoice: { id: "passphrase", label: "Passphrase", placeholder: "", minLength: 1, maxLength: null, secret: true },
+      },
+    },
+  } as unknown as InboxEntry
+  await page.show([], [roomSecret])
+  assert.deepEqual([page.titles(), page.sounds()], [["Question vault-unlock"], 1], "banner appears at once with its chime")
+})
+
+test("row 2891: slow-machine PasskeyHub arrival and late-loading CardOpening share one combined CARD_OPENING_WAIT_MS budget", async t => {
+  const page = await cardAndBanners(t, false)
+  const item = installInboxEntry("inst-slow")
+  await page.show([], [item])
+  assert.deepEqual([page.titles(), page.seen], [[], []], "waits for PasskeyHub at t=0")
+  await act(async () => { await new Promise(done => setTimeout(done, 600)) })
+  assert.deepEqual(page.titles(), [], "still waiting at 600 ms")
+  // PasskeyHub arrives at 600 ms while the popup chunk is still loading (open: false).
+  const Opening = () => { useCardOnScreen(installPopupRequest("inst-slow"), [installPopupRequest("inst-slow")], false); return null }
+  await page.draw(<Opening />, [item])
+  assert.deepEqual(page.titles(), [], "still held while chunk loads within the remaining 400 ms")
+  // 550 ms later (1,150 ms total from arrival, well before a doubled 1,600 ms timer) the fallback banner must appear.
+  await act(async () => { await new Promise(done => setTimeout(done, 550)) })
+  assert.deepEqual(page.titles(), ["Install Sheets?"], "combined wait must not stretch past one CARD_OPENING_WAIT_MS budget")
+})
+
+test("row 2891: non-answerable install cards and views without PasskeyHub show their banner immediately", async t => {
+  const withHub = await cardAndBanners(t, false, true)
+  const nonAnswerable = { ...installInboxEntry("inst-guest"), answerable: false } as unknown as InboxEntry
+  await withHub.show([], [nonAnswerable])
+  assert.deepEqual(withHub.titles(), ["Install Sheets?"], "non-answerable card does not wait for a popup it cannot open")
+
+  const withoutHub = await cardAndBanners(t, false, false)
+  await withoutHub.show([], [installInboxEntry("inst-no-hub")])
+  assert.deepEqual(withoutHub.titles(), ["Install Sheets?"], "view without PasskeyHub does not delay banner")
 })
 
 test("row 2891: an App install card arriving in person_inbox ahead of PasskeyHub never flashes a banner before the install card opens, on desktop or phone", async t => {
