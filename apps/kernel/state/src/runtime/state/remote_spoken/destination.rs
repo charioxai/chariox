@@ -91,18 +91,11 @@ impl KernelRuntimeState {
         if room != start.room {
             return Outcome::Refused;
         }
-        let receipt = {
-            let Ok(mut db) = self
-                .owned
-                .durable_state_store
-                .lock_connection("reserve spoken prompt")
-            else {
-                return Outcome::Refused;
-            };
-            let Ok(receipt) = store::reserve(&mut db, &who, start, &id) else {
-                return Outcome::Refused;
-            };
-            receipt
+        let Ok(input) = store::ReserveInput::new(who.clone(), start, &id) else {
+            return Outcome::Refused;
+        };
+        let Ok(receipt) = self.spoken_write(move |db| store::reserve_owned(db, &input)) else {
+            return Outcome::Refused;
         };
         let root = receipt.root;
         if !receipt.fresh {
@@ -168,11 +161,10 @@ impl KernelRuntimeState {
         tokio::spawn(async move {
             runtime.stream_spoken_answer(&key, live, reply).await;
         });
-        if !self
-            .owned
-            .durable_state_store
-            .lock_connection("admit spoken prompt")
-            .is_ok_and(|db| store::accepted(&db, &root).is_ok())
+        let root_for_db = root.clone();
+        if self
+            .spoken_write(move |db| store::accepted(db, &root_for_db))
+            .is_err()
         {
             return Outcome::Uncertain;
         }

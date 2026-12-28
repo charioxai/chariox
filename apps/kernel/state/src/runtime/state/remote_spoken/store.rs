@@ -11,33 +11,55 @@ pub(super) struct Receipt {
     pub accepted: bool,
 }
 
-pub(super) fn reserve(
-    db: &mut Connection,
-    who: &Binding,
-    start: &Start,
-    root: &str,
-) -> Result<Receipt> {
-    let hash =
-        Sha256::digest(serde_json::to_vec(start).map_err(|_| rusqlite::Error::InvalidQuery)?);
+pub(super) struct ReserveInput {
+    who: Binding,
+    request_id: String,
+    hash: [u8; 32],
+    root: String,
+    requires_phone_pin: bool,
+}
+
+impl ReserveInput {
+    pub(super) fn new(who: Binding, start: &Start, root: &str) -> Result<Self> {
+        let hash: [u8; 32] =
+            Sha256::digest(serde_json::to_vec(start).map_err(|_| rusqlite::Error::InvalidQuery)?)
+                .into();
+        Ok(Self {
+            who,
+            request_id: start.request_id.clone(),
+            hash,
+            root: root.to_owned(),
+            requires_phone_pin: start.requires_phone_pin,
+        })
+    }
+}
+
+pub(super) fn reserve_owned(db: &mut Connection, input: &ReserveInput) -> Result<Receipt> {
     let tx = db.transaction()?;
     tx.execute_batch(SCHEMA)?;
     let fresh = tx.execute(
         "INSERT INTO spoken_requests(owner,phone,home,request,hash,root,guarded,accepted)
         VALUES(?1,?2,?3,?4,?5,?6,?7,0) ON CONFLICT(owner,phone,home,request) DO NOTHING",
         params![
-            who.owner,
-            who.phone,
-            who.home,
-            start.request_id,
-            &hash[..],
-            root,
-            start.requires_phone_pin
+            input.who.owner,
+            input.who.phone,
+            input.who.home,
+            input.request_id,
+            &input.hash[..],
+            input.root,
+            input.requires_phone_pin
         ],
     )? == 1;
     let receipt = tx.query_row(
         "SELECT root,accepted FROM spoken_requests
          WHERE owner=?1 AND phone=?2 AND home=?3 AND request=?4 AND hash=?5",
-        params![who.owner, who.phone, who.home, start.request_id, &hash[..]],
+        params![
+            input.who.owner,
+            input.who.phone,
+            input.who.home,
+            input.request_id,
+            &input.hash[..]
+        ],
         |r| {
             Ok(Receipt {
                 root: r.get(0)?,
@@ -46,14 +68,24 @@ pub(super) fn reserve(
             })
         },
     )?;
-    if fresh && start.requires_phone_pin {
+    if fresh && input.requires_phone_pin {
         tx.execute(
             "INSERT INTO spoken_origins(prompt,root) VALUES(?1,?1)",
-            [root],
+            [&input.root],
         )?;
     }
     tx.commit()?;
     Ok(receipt)
+}
+
+#[cfg(test)]
+pub(super) fn reserve(
+    db: &mut Connection,
+    who: &Binding,
+    start: &Start,
+    root: &str,
+) -> Result<Receipt> {
+    reserve_owned(db, &ReserveInput::new(who.clone(), start, root)?)
 }
 
 pub(super) fn accepted(db: &Connection, root: &str) -> Result<()> {

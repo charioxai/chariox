@@ -21,11 +21,51 @@ fn inbox_parents(row: &InboxEvent) -> Vec<&str> {
     ids
 }
 
+struct SpokenWriteOp<T, F> {
+    work: F,
+    response: std::sync::mpsc::Sender<rusqlite::Result<T>>,
+}
+
+impl<T, F> std::fmt::Debug for SpokenWriteOp<T, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpokenWriteOp")
+    }
+}
+
+impl<T, F> crate::durable_state::DurableWriterCustomOp for SpokenWriteOp<T, F>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+{
+    fn execute(
+        self: Box<Self>,
+        connection: &mut rusqlite::Connection,
+        _health: &crate::durable_state::DurableWriterHealth,
+    ) -> bool {
+        let _ = self.response.send((self.work)(connection));
+        false
+    }
+}
+
 impl KernelRuntimeState {
     fn spoken_db(&self) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, DaemonError> {
         self.owned
             .durable_state_store
             .lock_connection("spoken origin")
+    }
+
+    pub(super) fn spoken_write<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, DaemonError> {
+        let (response, receiver) = std::sync::mpsc::channel();
+        self.owned
+            .durable_state_store
+            .enqueue_custom_write(Box::new(SpokenWriteOp { work, response }))
+            .map_err(|_| refusal())?;
+        crate::durable_state::await_writer_response(receiver)
+            .map_err(|_| refusal())?
+            .map_err(|_| refusal())
     }
 
     pub(in crate::runtime::state) fn phone_guard(
@@ -47,11 +87,19 @@ impl KernelRuntimeState {
         if parents.is_empty() {
             return Ok(());
         }
-        let mut db = self.spoken_db()?;
-        if !store::installed(&db).map_err(|_| refusal())? {
+        if !store::installed(&self.spoken_db()?).map_err(|_| refusal())? {
             return Ok(());
         }
-        store::inherit(&mut db, parents, children).map_err(|_| refusal())
+        let parents: Vec<String> = parents.iter().map(|id| (*id).to_owned()).collect();
+        let children: Vec<String> = children.iter().map(|id| (*id).to_owned()).collect();
+        self.spoken_write(move |db| {
+            if !store::installed(db)? {
+                return Ok(());
+            }
+            let parent_refs: Vec<&str> = parents.iter().map(String::as_str).collect();
+            let child_refs: Vec<&str> = children.iter().map(String::as_str).collect();
+            store::inherit(db, &parent_refs, &child_refs)
+        })
     }
 
     pub(in crate::runtime::state) fn bind_phone_message(
@@ -60,11 +108,18 @@ impl KernelRuntimeState {
         prompt: &str,
         active: Option<&str>,
     ) -> Result<bool, DaemonError> {
-        let mut db = self.spoken_db()?;
-        if !store::installed(&db).map_err(|_| refusal())? {
+        if !store::installed(&self.spoken_db()?).map_err(|_| refusal())? {
             return Ok(true);
         }
-        store::bind_message(&mut db, sender, prompt, active).map_err(|_| refusal())
+        let sender = sender.to_owned();
+        let prompt = prompt.to_owned();
+        let active = active.map(str::to_owned);
+        self.spoken_write(move |db| {
+            if !store::installed(db)? {
+                return Ok(true);
+            }
+            store::bind_message(db, &sender, &prompt, active.as_deref())
+        })
     }
 
     /// Deliver only a contiguous batch from one phone turn. An incompatible
@@ -77,34 +132,49 @@ impl KernelRuntimeState {
         active: Option<&str>,
         prompt: &str,
     ) -> Result<bool, DaemonError> {
-        let mut db = self.spoken_db()?;
-        if !store::installed(&db).map_err(|_| refusal())? {
+        if !store::installed(&self.spoken_db()?).map_err(|_| refusal())? {
             return Ok(true);
         }
-        let mut parents = inbox_parents(lead);
-        parents.extend(work);
-        let origin = store::origin(&db, &parents).map_err(|_| refusal())?;
-        let mut children = vec![prompt];
-        if let Some(id) = active {
-            if let Some(current) = store::guard(&db, id).map_err(|_| refusal())? {
-                if origin.as_ref().is_some_and(|root| root != &current) {
-                    return Ok(false);
+        let mut parents: Vec<String> = inbox_parents(lead).into_iter().map(str::to_owned).collect();
+        parents.extend(work.map(str::to_owned));
+        let batch_parents: Vec<Vec<String>> = batch
+            .iter()
+            .map(|row| inbox_parents(row).into_iter().map(str::to_owned).collect())
+            .collect();
+        let active = active.map(str::to_owned);
+        let prompt = prompt.to_owned();
+        let keep = self.spoken_write(move |db| {
+            if !store::installed(db)? {
+                return Ok(Some(batch_parents.len()));
+            }
+            let parent_refs: Vec<&str> = parents.iter().map(String::as_str).collect();
+            let origin = store::origin(db, &parent_refs)?;
+            let mut children = vec![prompt.as_str()];
+            if let Some(id) = active.as_deref() {
+                if let Some(current) = store::guard(db, id)? {
+                    if origin.as_ref().is_some_and(|root| root != &current) {
+                        return Ok(None);
+                    }
+                }
+                children.push(id);
+            }
+            let mut keep = 0;
+            for ids in &batch_parents {
+                let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                match store::origin(db, &id_refs) {
+                    Ok(next) if next == origin => keep += 1,
+                    _ => break,
                 }
             }
-            children.push(id);
-        }
-        let mut keep = 0;
-        for row in batch.iter() {
-            let ids = inbox_parents(row);
-            match store::origin(&db, &ids) {
-                Ok(next) if next == origin => keep += 1,
-                _ => break,
+            if origin.is_some() {
+                store::inherit(db, &parent_refs, &children)?;
             }
-        }
+            Ok(Some(keep))
+        })?;
+        let Some(keep) = keep else {
+            return Ok(false);
+        };
         batch.truncate(keep);
-        if origin.is_some() {
-            store::inherit(&mut db, &parents, &children).map_err(|_| refusal())?;
-        }
         Ok(true)
     }
 
@@ -209,7 +279,9 @@ impl KernelRuntimeState {
             locked: true,
             requires_phone_pin: pin,
         };
-        store::reserve(&mut self.spoken_db().unwrap(), &who, &start, root).unwrap();
+        let input = store::ReserveInput::new(who.clone(), &start, root).unwrap();
+        self.spoken_write(move |db| store::reserve_owned(db, &input))
+            .unwrap();
         self.remote_spoken
             .state
             .lock()
