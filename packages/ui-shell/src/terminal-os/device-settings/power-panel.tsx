@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Battery (GNOME Mobile structure in Chariox patterns, row 1041).
-import { memo } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import type { PowerState } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
@@ -68,6 +68,27 @@ export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { re
   const state = power.data
   const warning = state ? warningText(state.warning) : null
   const reason = state ? notChargingReason(state) : null
+  const [predictedSaving, setPredictedSaving] = useState<{ readonly kernelId: KernelId; readonly value: boolean } | null>(null)
+  const toggleEpochRef = useRef(0)
+  const aliveRef = useRef(true)
+  useEffect(() => {
+    aliveRef.current = true
+    return () => { aliveRef.current = false }
+  }, [])
+  useEffect(() => {
+    toggleEpochRef.current += 1
+    setPredictedSaving(null)
+  }, [kernelId])
+  const effectiveBatterySaving = predictedSaving && predictedSaving.kernelId === kernelId
+    ? predictedSaving.value
+    : state?.battery_saving
+  const toggleBatterySaving = (next: boolean) => {
+    const epoch = ++toggleEpochRef.current
+    setPredictedSaving({ kernelId, value: next })
+    void power.setBatterySaving(next).finally(() => {
+      if (aliveRef.current && toggleEpochRef.current === epoch) setPredictedSaving(null)
+    })
+  }
 
   return (
     <div className="settings-window" data-device-panel="power">
@@ -84,10 +105,10 @@ export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { re
             label="Battery saving"
             className="settings-row-wraps"
             detail="Simpler movement on the screen, so the battery lasts longer. Goes off by itself at 80% while charging."
-            action={<input type="checkbox" className="device-switch" role="switch" aria-label="Battery saving" checked={state.battery_saving} disabled={power.busy}
-              onChange={event => { void power.setBatterySaving(event.target.checked) }} />}
+            action={<input type="checkbox" className="device-switch" role="switch" aria-label="Battery saving" checked={Boolean(effectiveBatterySaving)} disabled={power.busy}
+              onChange={event => { toggleBatterySaving(event.target.checked) }} />}
           />}
-          <SettingsRow data-readout label="Charge" value={`${state.battery_percent}%`} />
+          <SettingsRow data-readout label="Charge" value={<span style={{ fontVariantNumeric: "tabular-nums" }}>{`${state.battery_percent}%`}</span>} />
           <SettingsRow data-readout label="State" className="settings-row-wraps" value={batteryStateLabel(state)} />
           {reason ? <small className="nav-row-count device-settings-note" role="status" data-power-not-charging-reason={reason.code}>{reason.text}</small> : null}
           <SettingsRow data-readout label="Power source" value={state.on_external_power ? "External power" : "Battery"} />

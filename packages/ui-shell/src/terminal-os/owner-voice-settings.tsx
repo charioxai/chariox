@@ -99,14 +99,14 @@ export const OwnerVoiceSettings = memo(function OwnerVoiceSettings({ voice, micr
     <hr className="settings-window-rule" />
     <h3 className="settings-window-section">Recognize my voice</h3>
     <p className="settings-accounts-note">Anyone can fake a phone number. If a call comes from your number but the voice is not yours, your assistant treats the caller as a stranger. The locked phone answers only your voice, if you turned that on. Your voice never unlocks anything. It stays on this machine, and the recording is not kept.</p>
-    <div className="status-row" role="status"><Icon name="mic" /><span>{said}</span></div>
+    <div className="status-row" role="status" style={{ fontVariantNumeric: "tabular-nums" }}><Icon name="mic" /><span>{said}</span></div>
     <div className="dialog-actions">
       {phase === "recording" ? <>
         <button type="button" className="button-secondary" data-action="cancel-owner-voice" onClick={cancel}>Cancel</button>
         <button type="button" className="button-inverted" data-action="save-owner-voice" disabled={left > 0} onClick={save}>Save</button>
       </> : <>
         {recordedAtMs === null ? null : <button type="button" className="button-danger" data-action="delete-owner-voice" disabled={phase !== "idle"} onClick={() => { setFailure(null); void change(() => voice.deleteOwnerVoice(kernel.id)) }}>Delete my voice</button>}
-        <button type="button" className="button-inverted" data-action="record-owner-voice" disabled={phase !== "idle" || !microphone} onClick={() => { void start() }}>{recordedAtMs === null ? "Record my voice" : "Record again"}</button>
+        <button type="button" className="button-inverted" data-action="record-owner-voice" style={{ minWidth: "16ch" }} disabled={phase !== "idle" || !microphone} onClick={() => { void start() }}>{recordedAtMs === null ? "Record my voice" : "Record again"}</button>
       </>}
     </div>
   </div>
