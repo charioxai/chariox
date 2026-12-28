@@ -68,3 +68,20 @@ test("See archive is the expanded panel's last line: it opens Settings at Archiv
   assert.ok(shell.doc.querySelector("[data-agents-panel]") === null, "an unpinned panel closes")
   assert.equal(shell.doc.querySelector("[data-settings-section='archived']")?.getAttribute("aria-current"), "true")
 })
+
+test("row 1600: reopening Settings > Archived Rooms renders cached archived rooms immediately before the machine pushes again", async t => {
+  const shell = await openArchive(t)
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash"])
+
+  // Close Settings, hold future resource watches silent, and reopen Settings > Archived Rooms.
+  await shell.click(".window-frame:not([hidden]) [data-action='close-window']")
+  shell.kernel.watchResources = async () => []
+  await shell.click("[data-dock-item='settings']")
+  await shell.click("[data-settings-section='archived']")
+
+  assert.deepEqual(
+    rows(shell).map(row => row.split(" | ")[0]),
+    ["Old spike", "Bug bash"],
+    "remembered archived rooms render on frame 1 from DataStore without waiting for a fresh feed push",
+  )
+})

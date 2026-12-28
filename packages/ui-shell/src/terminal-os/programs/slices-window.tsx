@@ -5,12 +5,15 @@ import type { KernelId, Navigator, SliceRecord } from "@chariox/terminal-domain"
 
 import { useSlices, type SliceStart } from "../data/use-slices.js"
 import { sliceFailureReason } from "../data/slice-failure.js"
+import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { Icon } from "../icon.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 import { usePaneNow } from "../pane-tick.js"
 import { PlaceholderView } from "./program-window.js"
 import { sliceStartFailure, sliceStartSentence } from "./slice-start-progress.js"
 import { slicesStyles } from "./slices-styles.js"
+
+warmHeadStyle("slices-window", slicesStyles)
 
 const statusLabel: Readonly<Record<SliceRecord["status"], string>> = {
   running: "Running",
@@ -69,6 +72,7 @@ export function SlicesWindow({
   readonly roomId?: string
   readonly cachedKind?: "settings"
 }) {
+  useHeadStyle("slices-window", slicesStyles)
   const {
     slices,
     loaded,
@@ -104,7 +108,6 @@ export function SlicesWindow({
 
   return (
     <div className="slices-window" data-slices-window data-slices-ready={loaded ? "true" : "false"} {...(cachedKind ? cachedViewMarks(cachedKind, loaded || loadError !== null) : {})} aria-label={title}>
-      <style>{slicesStyles}</style>
       <div className="slices-toolbar">
         <span className="slices-summary slices-sub">
           {ordered.length === 0
