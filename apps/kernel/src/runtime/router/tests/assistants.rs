@@ -3066,4 +3066,29 @@ async fn row2739_clear_default_removes_default_mark_without_promoting_another_as
     };
     assert!(!again.is_default);
     assert_eq!(again.default_since_ms, None);
+
+    // Creating a new Assistant after clearing does not give it the default mark by itself.
+    let AssistantsResult::Created { assistant: third } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create",
+            "name": "Reviewer",
+            "provider": provider,
+            "model": model,
+        }),
+    )
+    .await
+    else {
+        panic!("expected created third assistant")
+    };
+    assert!(!third.is_default);
+    assert_eq!(third.default_since_ms, None);
+    let final_list = listed(&router).await;
+    assert_eq!(final_list.len(), 3);
+    assert!(
+        final_list
+            .iter()
+            .all(|item| !item.is_default && item.default_since_ms.is_none()),
+        "creating a new assistant after clear must not mark any assistant default: {final_list:?}"
+    );
 }
