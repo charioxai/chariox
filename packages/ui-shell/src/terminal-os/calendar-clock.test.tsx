@@ -3,8 +3,9 @@
 import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import type { ComponentProps } from "react"
+import type { AppNavigationRequest } from "./app-deep-links.js"
 import { Clock } from "./calendar-clock.js"
 
 const calendar = {
@@ -33,4 +34,40 @@ test("the month is loaded when the pointer reaches the clock, so the click opens
   assert.ok(screen.getByRole("dialog"), "open in the same frame as the click")
   fireEvent.click(clock)
   assert.ok(!screen.queryByRole("dialog"))
+})
+
+test("Open Calendar sends a day navigation request for the chosen date", async () => {
+  const opened: (AppNavigationRequest | undefined)[] = []
+  const tracked = {
+    ...calendar,
+    openCalendar: (navigation?: AppNavigationRequest) => { opened.push(navigation) },
+  }
+  const today = new Date()
+  const nextMonth = new Date(today.getFullYear(), today.getMonth() + 1, 1)
+  render(<Clock calendar={tracked} />)
+  const clock = screen.getByRole("button", { name: /Calendar/ })
+  await act(async () => { fireEvent.pointerEnter(clock); await import("./calendar-popover.js"); await new Promise(resolve => setTimeout(resolve, 0)) })
+  fireEvent.click(clock)
+  const panel = screen.getByRole("dialog")
+  fireEvent.click(screen.getByRole("button", { name: "Next month" }))
+  fireEvent.click(within(panel).getByText("15"))
+  fireEvent.click(screen.getByRole("button", { name: "Open Calendar" }))
+  assert.equal(opened.length, 1)
+  assert.equal(opened[0]?.route, "/calendar/day")
+  const parsed = new Date(opened[0]!.params.startMs)
+  assert.ok(!Number.isNaN(parsed.getTime()), "startMs must parse as a local date")
+  assert.equal(parsed.getFullYear(), nextMonth.getFullYear())
+  assert.equal(parsed.getMonth(), nextMonth.getMonth())
+  assert.equal(parsed.getDate(), 15)
+
+  fireEvent.click(clock)
+  const panel2 = screen.getByRole("dialog")
+  fireEvent.click(within(panel2).getByText("1"))
+  fireEvent.click(screen.getByRole("button", { name: "Open Calendar" }))
+  assert.equal(opened.length, 2)
+  assert.notEqual(opened[1]?.nonce, opened[0]?.nonce)
+  const parsed2 = new Date(opened[1]!.params.startMs)
+  assert.equal(parsed2.getFullYear(), today.getFullYear())
+  assert.equal(parsed2.getMonth(), today.getMonth())
+  assert.equal(parsed2.getDate(), 1)
 })

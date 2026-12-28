@@ -143,3 +143,32 @@ test("Omarchy keyboard navigation moves across days, weeks, months, and back to 
   assert.equal(selected().textContent, "29")
   assert.equal(document.activeElement, selected())
 })
+
+test("Open Calendar passes the chosen day instead of today", async () => {
+  const actions: string[] = []
+  const opened: (Date | undefined)[] = []
+  render(<div className="terminal-os"><div className="shell">
+    <button>Clock</button>
+    <CalendarPopover now={now} loadEvents={async () => []} onDismiss={() => actions.push("dismiss")} openCalendar={(picked?: Date) => { actions.push("open"); opened.push(picked) }} />
+  </div></div>)
+  await screen.findByText("No events")
+  const panel = screen.getByRole("dialog")
+
+  fireEvent.click(within(panel).getByText("28"))
+  fireEvent.click(screen.getByRole("button", { name: "Open Calendar" }))
+  assert.deepEqual(actions, ["dismiss", "open"])
+  assert.equal(opened.length, 1)
+  assert.ok(opened[0] instanceof Date)
+  assert.equal(opened[0].getFullYear(), 2028)
+  assert.equal(opened[0].getMonth(), 1)
+  assert.equal(opened[0].getDate(), 28)
+
+  fireEvent.click(screen.getByRole("button", { name: "Next month" }))
+  fireEvent.click(within(panel).getByText("5"))
+  fireEvent.click(screen.getByRole("button", { name: "Open Calendar" }))
+  assert.equal(opened.length, 2)
+  assert.ok(opened[1] instanceof Date)
+  assert.equal(opened[1].getFullYear(), 2028)
+  assert.equal(opened[1].getMonth(), 2)
+  assert.equal(opened[1].getDate(), 5)
+})
