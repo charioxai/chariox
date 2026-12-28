@@ -2417,7 +2417,34 @@ async fn row_2392_press_to_talk_uses_first_visible_assistant_without_storing_def
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_press_and_talk() {
+async fn row_2942_first_spoken_prompt_makes_one_default_for_power_and_hey_phone() {
+    let home = crate::test_support::TestWorktree::new("first_spoken_prompt");
+    let router = router_on(&home);
+    let state = router.device_events_state();
+    let owner = state.kernel_owner_user_id();
+    assert!(state.talk_agent(&owner).is_none());
+    assert!(
+        listed(&router).await.is_empty(),
+        "listening alone creates nothing"
+    );
+    let (power, wake) = tokio::join!(
+        state.ensure_talk_agent(&owner),
+        state.ensure_talk_agent(&owner)
+    );
+    let assistants = listed(&router).await;
+    assert_eq!(assistants.len(), 1);
+    let first = &assistants[0];
+    assert!(first.is_default);
+    for agent in [power.unwrap(), wake.unwrap()] {
+        assert_eq!(agent.session_id, first.thread.session_id);
+        assert_eq!(agent.agent_id, first.thread.agent_id);
+        assert_eq!(agent.name, first.name);
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2942_double_press_uses_live_focus_then_the_default_after_restart() {
     async fn device_screen(
         router: &CommandRouter,
         value: serde_json::Value,
@@ -2437,7 +2464,7 @@ async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_pre
         router.dispatch(command, request).await
     }
 
-    let home = crate::test_support::TestWorktree::new("assistants_row2507_restart");
+    let home = crate::test_support::TestWorktree::new("assistants_row2942_restart");
     let mut config = DaemonConfig::for_tests();
     config.user_config_path = home.path().join("config.toml");
     let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap()));
@@ -2511,6 +2538,17 @@ async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_pre
         })
     );
 
+    let owner_id = router.runtime_state.kernel_owner_user_id();
+    assert_eq!(
+        router
+            .runtime_state
+            .press_to_talk_target_for_test(&owner_id),
+        Some((
+            second.thread.session_id.clone(),
+            second.thread.agent_id.clone(),
+            second.name.clone()
+        ))
+    );
     drop(router);
     drop(app);
 
@@ -2522,7 +2560,6 @@ async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_pre
     let status_req = serde_json::json!({
         "Device": { "command": { "op": "lock", "action": "status" } }
     });
-    // Unlocked device screen receives the persisted talk_to; remote clients do not.
     let LocalDaemonResponse::Device {
         result: crate::local::DeviceResult::Lock { lock: local_lock },
     } = device_screen(&restarted, status_req.clone(), true)
@@ -2531,14 +2568,7 @@ async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_pre
     else {
         panic!("expected DeviceResult::Lock")
     };
-    assert_eq!(
-        local_lock.talk_to,
-        Some(crate::local::LockTalkAgent {
-            session_id: second.thread.session_id.clone(),
-            agent_id: second.thread.agent_id.clone(),
-        }),
-        "restarted kernel must return persisted talk_to to its own unlocked screen"
-    );
+    assert_eq!(local_lock.talk_to, None);
     let LocalDaemonResponse::Device {
         result: crate::local::DeviceResult::Lock { lock: remote_lock },
     } = device_screen(&restarted, status_req.clone(), false)
@@ -2552,21 +2582,20 @@ async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_pre
         "remote screens must not receive the device's local talk_to"
     );
 
-    // Double press (press_to_talk::talk_agent) must still route to Studio, not default Assistant.
     let owner_id = restarted.runtime_state.kernel_owner_user_id();
     assert_eq!(
         restarted
             .runtime_state
             .press_to_talk_target_for_test(&owner_id),
         Some((
-            second.thread.session_id.clone(),
-            second.thread.agent_id.clone(),
-            "Studio".to_owned(),
+            first.thread.session_id.clone(),
+            first.thread.agent_id.clone(),
+            first.name.clone(),
         )),
-        "after kernel restart, double press must still go to the chosen second assistant"
+        "after kernel restart, double press must go to the default assistant"
     );
 
-    // While locked, LockState.talk_to is omitted from status, yet double press still goes to Studio.
+    // While locked, LockState.talk_to is omitted from status, and double press still goes to the default.
     device_screen(
         &restarted,
         serde_json::json!({ "Device": { "command": { "op": "lock", "action": "lock" } } }),
@@ -2592,9 +2621,9 @@ async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_pre
             .runtime_state
             .press_to_talk_target_for_test(&owner_id),
         Some((
-            second.thread.session_id.clone(),
-            second.thread.agent_id.clone(),
-            "Studio".to_owned(),
+            first.thread.session_id.clone(),
+            first.thread.agent_id.clone(),
+            first.name.clone(),
         ))
     );
 

@@ -3117,7 +3117,7 @@ async fn row_2429_unlocked_talk_stays_unlocked_and_locking_in_between_restores_l
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test]
-async fn row_2507_chosen_talk_to_agent_survives_kernel_restart() {
+async fn row_2942_device_focus_is_never_saved_and_old_focus_is_ignored() {
     let temp = TestTempDir::new("device-lock-talk-to-restart");
     let path = temp.path().join("lock.json");
     let second = crate::local::LockTalkAgent {
@@ -3138,10 +3138,17 @@ async fn row_2507_chosen_talk_to_agent_survives_kernel_restart() {
     .unwrap();
     assert_eq!(lock.talk_to(), Some(second.clone()));
 
+    lock.run_command(LockCommand::SetTalkWhileLocked { on: true }, None, async {
+        false
+    })
+    .await
+    .unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(record.get("talk_to").is_none());
+    record["talk_to"] = serde_json::json!(second);
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     let restarted = LockController::new(path);
-    assert_eq!(
-        restarted.talk_to(),
-        Some(second),
-        "chosen assistant must survive LockController restart"
-    );
+    assert_eq!(restarted.talk_to(), None);
+    assert!(restarted.talks_while_locked());
 }
