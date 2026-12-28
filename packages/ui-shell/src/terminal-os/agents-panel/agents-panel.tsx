@@ -32,6 +32,7 @@ import { RoomAgentMenu } from "../room-agent-menu.js"
 import { RoomSettingsMenu } from "../room-settings.js"
 import { inventoryTableStyles } from "../table-styles.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
+import { scrollIntoContainer } from "../scroll-in-container.js"
 import { useHalfMinuteNow } from "../minute-tick.js"
 import { useStore } from "../use-store.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
@@ -233,7 +234,8 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     const revealSelected = () => {
       const list = listRef.current
       if (!list || list.ownerDocument.visibilityState === "hidden" || list.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
-      list.querySelector<HTMLElement>(".agents-row.active")?.scrollIntoView({ block: "nearest" })
+      const active = list.querySelector<HTMLElement>(".agents-row.active")
+      if (active) scrollIntoContainer(active, { container: list, block: "nearest" })
     }
     const view = listRef.current?.ownerDocument.defaultView
     if (place.phone && typeof view?.requestAnimationFrame === "function") {

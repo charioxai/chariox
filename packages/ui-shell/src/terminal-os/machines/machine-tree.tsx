@@ -25,6 +25,7 @@ import { renameMachineThrough } from "../data/rename-machine-through.js"
 import { findProcessPath, jobDestinations, queuedLaunches, type MachineNode } from "./process-tree.js"
 import { kernelIsConnected, kernelStatusSource, nodeNeedsUpdate } from "../data/machine-tree-connectivity.js"
 import { ActionControl } from "../action-control.js"
+import { scrollIntoContainer } from "../scroll-in-container.js"
 import { failMachineEnvelope, mergeMachineDetail, useMachineCommands } from "./machine-commands.js"
 
 const waitingCount = (node: MachineNode): number => node.rows !== null ? node.rows.filter(row => row.state.kind !== "running").length + queuedLaunches(node) : node.launch ? 1 : node.children.reduce((sum, child) => sum + waitingCount(child), 0)
@@ -115,7 +116,8 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
     if (!scrollToFocus) return
     const el = table.current
     if (el && !el.ownerDocument.hidden && !el.closest("[hidden]")) {
-      el.querySelector('[data-focused="true"]')?.scrollIntoView?.({block: "nearest"})
+      const focused = el.querySelector<HTMLElement>('[data-focused="true"]')
+      if (focused) scrollIntoContainer(focused, { block: "nearest" })
     }
     setScrollToFocus(false)
   }, [scrollToFocus])
