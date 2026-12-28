@@ -242,3 +242,49 @@ fn row2907_an_unrelated_source_cannot_identify_a_different_damaged_move() {
     assert!(reopened.dispatch_fenced("other", "other"));
     assert!(reopened.save_source(source("c", false)).is_err());
 }
+
+#[test]
+fn row2907_a_torn_source_cannot_revive_an_older_home_or_mask_an_unknown_move() {
+    let config = DaemonConfig::for_tests();
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let moving = room(&mut app, "moving");
+    let other = room(&mut app, "other");
+    let store = &app.agent_moves;
+    for (generation, operation) in [(1, "old"), (2, "current")] {
+        let mut identity = source(operation, false).identity;
+        identity.generation = generation;
+        identity.home_kernel_id = identity.source_kernel_id.clone();
+        identity.home_agent_id = moving.id().into();
+        identity.home_session_id = moving.session_id().into();
+        store
+            .save_home(HomeMoveOperation {
+                identity,
+                original_agent: moving.clone(),
+                phase: if generation == 1 {
+                    HomeMovePhase::RolledBack {
+                        reason: "cancelled".into(),
+                    }
+                } else {
+                    HomeMovePhase::Fenced
+                },
+                revision: 0,
+                source_remote: None,
+                target_ref: Some("away".into()),
+                composition: Default::default(),
+            })
+            .unwrap();
+    }
+    fs::write(store.record_path("current", "source"), b"{").unwrap();
+    let reopened = AgentMoveStore::open(store.root.clone());
+    assert!(reopened.pending().is_empty());
+    assert!(reopened.cancelled().is_empty());
+    assert!(reopened.settled().is_empty());
+    assert!(reopened.dispatch_fenced(moving.session_id(), moving.id()));
+    assert!(!reopened.dispatch_fenced(other.session_id(), other.id()));
+    assert!(reopened.save_source(source("current", true)).is_err());
+
+    fs::write(store.record_path("unknown", "target"), b"{").unwrap();
+    let reopened = AgentMoveStore::open(store.root.clone());
+    assert!(reopened.dispatch_fenced(other.session_id(), other.id()));
+    assert!(reopened.save_source(source("elsewhere", true)).is_err());
+}
