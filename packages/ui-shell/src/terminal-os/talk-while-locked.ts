@@ -21,15 +21,17 @@ export function useTalkWhileLocked(navigator: Navigator, kernel: OutlineKernel |
   const phone = kernel && kernelTalksWhileLocked(kernel) ? kernel.id : null
   const lock = useOptionalResource(deviceLockResource, phone, undefined)
   const unlocked = lock?.state === "data" && !lock.data.locked && lock.data.enforced_for_client
+  const reported = lock?.state === "data" ? lock.data.talk_to : undefined
   const pending = useRef(Promise.resolve())
   useEffect(() => {
     if (!phone || !unlocked || agent === undefined) return
+    if (agent?.kernelId === phone && agent.sessionId === reported?.session_id && agent.agentId === reported.agent_id) return
     const action = agent?.kernelId === phone
       ? { action: "talk_to" as const, agent: { session_id: agent.sessionId, agent_id: agent.agentId } }
       : { action: "talk_to" as const }
-    // A close must arrive after the focus it clears, even over a slow connection.
+    // Keep selections in order over a slow connection, including clearing a deleted agent.
     pending.current = pending.current.then(async () => {
       await sendDeviceLockAction(navigator, phone, action)
     }).catch(error => reportUiError("device.lock.talk_to", error))
-  }, [navigator, phone, unlocked, agent === undefined, agent?.kernelId, agent?.sessionId, agent?.agentId])
+  }, [navigator, phone, unlocked, reported?.session_id, reported?.agent_id, agent === undefined, agent?.kernelId, agent?.sessionId, agent?.agentId])
 }

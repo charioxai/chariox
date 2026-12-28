@@ -1,0 +1,22 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import type { AgentRef, ClientStorageKey, KernelId } from "@chariox/terminal-domain"
+
+/** The person's focus on this screen. Windows can close independently of their conversation. */
+export type PromptFocus = { kind: "room"; agent: AgentRef } | { kind: "assistant"; key: string }
+
+export const focusKey = (principal: string): ClientStorageKey<PromptFocus | null> => ({
+  name: `chariox.os.v1.conversation-focus.${principal}`,
+  serialize: JSON.stringify,
+  parse: stored => {
+    try {
+      const row = JSON.parse(stored)
+      if (row?.kind === "assistant" && typeof row.key === "string" && row.key) return { kind: "assistant", key: row.key }
+      const agent = row?.agent
+      if (row?.kind === "room" && [agent?.kernelId, agent?.sessionId, agent?.agentId].every(id => typeof id === "string" && id)) {
+        return { kind: "room", agent: { kernelId: agent.kernelId as KernelId, sessionId: agent.sessionId, agentId: agent.agentId } }
+      }
+    } catch { return undefined }
+    return undefined
+  },
+})

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { focusKey } from "./prompt-focus.js"
 import { KioskLinkContext, KioskWifiContext } from "./shell-link.js"
 import { mountLandscape } from "../landscape.js"
 import { DownloadAnnouncementContext, useDownloadQueue } from "./download-announcement.js"
@@ -1162,19 +1163,28 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const canEnsureDefaultAssistant = Boolean(providedAssistants)
     || Boolean(defaultAssistantTargetKernel && kernelEntryMaySupportAssistants(kernels.byId[defaultAssistantTargetKernel]))
   const phoneRow = phoneAssistant && assistantRows.find(row => assistantKey(row) === phoneAssistant.key)
-  // Row 1135: the assistant the person put in front of the composer, by key. A removed one stays (row null): the composer says so.
+  // A selected key can arrive before its machine lists the assistant.
   const assistantFocus = useMemo((): { readonly key: string; readonly row: PersonAssistantRow | null } | null => {
     const focus = (key: string | null) => key ? { key, row: assistantRows.find(row => assistantKey(row) === key) ?? null } : null
-    if (floating) {
-      if (phoneAssistant?.focused) return focus(phoneAssistant.key)
-      // When a floating phone Assistant opened or sits parked beside the standalone Browser, keep the Browser composer aimed at that Assistant.
-      if (phoneAssistant && navTab && featureId(navTab) === "browser") return focus(phoneAssistant.key)
-    }
+    if (floating && phoneAssistant?.focused) return focus(phoneAssistant.key)
     // The focused window's tab (as the navigation signature reads it). A window opened without a choice shows the person's own default;
     // it records that choice (assistants-window.tsx) at once, and never steals another person's assistant when none is marked default.
     const defaultRow = defaultAssistantOf(assistantRows)
     return navTab && featureId(navTab) === "assistants" ? focus(selectedAssistantKey(navTab) ?? (defaultRow ? assistantKey(defaultRow) : null)) : null
   }, [navTab, assistantRows, floating, phoneAssistant])
+  // Closing or minimizing a window can expose a different Room. Seeing it is not choosing it.
+  const previous = useRef<{ tab: string | undefined; floating: boolean; picks: number; exposed: boolean; principal: string } | null>(null)
+  const [, chooseExposed] = useState(0)
+  const prior = session.status === "ready" && previous.current?.principal === session.principal ? previous.current : null
+  const floatingFocus = !!phoneAssistant?.focused
+  const exposed = !!navTab && !floatingFocus && (!prior
+    ? session.status === "ready" && !!storage.read(focusKey(session.principal))
+    : prior.picks === shellPerson.current.picks && (
+    prior.floating || (prior.tab === navTab.id ? prior.exposed : !!prior.tab &&
+      !desk?.windows.some(frame => !frame.minimized && tabsForFrame(frame).some(tab => tab.id === prior.tab)))))
+  useLayoutEffect(() => {
+    previous.current = session.status === "ready" ? { tab: navTab?.id, floating: floatingFocus, picks: shellPerson.current.picks, exposed, principal: session.principal } : null
+  })
   const lockKernel = !popouts.child && localKernelId && localKernelId in assistantsByKernel
     ? kernelChoicesOutline.find(kernel => kernel.id === localKernelId)
     : undefined
@@ -1570,8 +1580,12 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       openApp={onDockOpenInstalled} height={topInset} locked={Boolean(enforcedLock)} onDesk={onPhoneStatusDesk} onSettings={onPhoneStatusSettings} onSimNotice={announce} cards={cards} /></Suspense> : null}
     <div onPointerDownCapture={event => {
       personActed(event)
-      if (!phoneAssistant) return
       const target = event.target as Element
+      if (exposed && target.closest("[data-window-id]") && !target.closest("[data-action=close-window],[data-action=minimize-window]")) {
+        shellPerson.current.picks += 1
+        chooseExposed(sequence => sequence + 1)
+      }
+      if (!phoneAssistant) return
       if (target.closest(".phone-assistant")) focusOverlay(true)
       else if (target.closest("[data-window-id]")) focusOverlay(false)
     }} onClickCapture={personActed} onKeyDownCapture={personActed} onInputCapture={personActed} data-phone-window={phoneFrame ? "true" : undefined} data-local-restarted={localRestarted ? "true" : undefined} data-shell-locked={screenLocked ? "true" : undefined} inert={screenLocked && !compact || undefined} aria-hidden={screenLocked || undefined} className={`shell variant-a${popouts.child ? " browser-popout-shell" : ""}${!compact && topBarAutoHide ? " topbar-auto-hide" : ""}${topBarMenuCount > 0 ? " top-bar-menu-open" : ""}${!compact && headersHidden ? " headers-hidden" : ""}${dock.preferences.hidden ? " dock-hidden" : ""}${agentsPanel.beside ? " agents-panel-beside" : ""}`}>
@@ -1618,7 +1632,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       ) : null}
       {needsEnvironmentBridge ? <Suspense fallback={null}><LazyEnvironmentPopoutsBridge navigator={navigator} kernels={outline} state={environmentState} onState={handleEnvironmentState} /></Suspense> : null}
       {shown ? <ReadyDesktop directoryReady={directoryState === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} withdraw={withdraw} dictationRecorder={dictation} openDictationSettings={openDictationSettings} openVault={onDeskOpenVault} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} onAppUninstalled={handleAppUninstalled} appUninstallRevision={appUninstallRevision} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={desktopNeedsFullOutline(shown) ? outline : kernelChoicesOutline} kernelChoices={kernelChoicesOutline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} providerUsageState={providerUsageState} files={filesRegistry} inbox={inbox} focusedInboxCardId={focusedInboxCardId} clearFocusedInboxCard={clearFocusedInboxCard} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
-      {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={assistantFocus} lockKernel={lockKernel} shellPerson={shellPerson}
+      {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={exposed ? null : assistantFocus} exposed={exposed} lockKernel={lockKernel} shellPerson={shellPerson}
         canEnsureDefaultAssistant={canEnsureDefaultAssistant}
         onEnsureDefaultAssistant={ensureDefaultAssistant}
         // The Prompt bar calls it only while that assistant is still the composer's recipient (a dismissed float is not).

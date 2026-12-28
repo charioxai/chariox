@@ -48,6 +48,7 @@ import {
   assistantKey, defaultAssistantOf, dictationSetupKey, isKernelAwayMessage, isCreationDraftId, newRoomDraftId, rememberCreationDraft, forgetCreationDraft, recoverCreationDrafts, agentsOfRoom, agentContextView, insertDictatedWords, promptTargetKernel, kernelConnectivity, roomsOf, noteFile, noteMime, readNote, promptHistoryKey, promptDraftId, readPromptDraft, resolvePromptTarget, savePromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, refuseUnsentPrompt, releaseUnsentPrompt, recoverUnsentPrompts, PreparedRoomCreationError,
   type KernelId, type OutlineKernel, type NewRoomOptions, type AgentRef, type ClientStorage, type ClientStorageKey, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptDraft, type PromptTarget,
 } from "@chariox/terminal-domain"
+import { focusKey, type PromptFocus } from "./prompt-focus.js"
 import { activeDesk, tabsForFrame, shouldFocusPromptForKey, shouldSelectPromptForKey, shellCreatingRoom, shellPromptContext, type CreatingRoom, type ShellState } from "@chariox/terminal-os-model"
 import type { PromptCaptureHost } from "../platform/prompt-capture.js"
 import { ScreenshotVersions, type ScreenshotVersion } from "../screenshot/editor/version.js"
@@ -201,6 +202,7 @@ type PromptBarProps = {
   readonly machineContributions?: MachineContributions | undefined
   readonly assistants?: readonly PersonAssistantRow[] | undefined
   readonly assistantFocus?: { readonly key: string; readonly row: PersonAssistantRow | null } | null | undefined
+  readonly exposed: boolean
   readonly lockKernel?: OutlineKernel | undefined
   readonly shellPerson: { readonly current: { readonly acting: boolean; readonly picks: number } }
   readonly canEnsureDefaultAssistant?: boolean | undefined
@@ -229,8 +231,6 @@ type PromptBarProps = {
 }
 
 type PromptBarInnerProps = PromptBarProps & {
-  readonly openRoomAgent: AgentRef | null
-  readonly setRoomAgent: Dispatch<SetStateAction<AgentRef | null>>
   readonly contextKey: string
   readonly creatingKey: string
   readonly carriedKey: string
@@ -254,8 +254,8 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.machineContributions === next.machineContributions
     && prev.assistants === next.assistants
     && prev.assistantFocus === next.assistantFocus
+    && prev.exposed === next.exposed
     && prev.lockKernel === next.lockKernel
-    && prev.openRoomAgent === next.openRoomAgent
     && prev.shellPerson === next.shellPerson
     && prev.canEnsureDefaultAssistant === next.canEnsureDefaultAssistant
     && prev.onEnsureDefaultAssistant === next.onEnsureDefaultAssistant
@@ -285,12 +285,6 @@ export function PromptBar(props: PromptBarProps) {
   const carry = useCarryAgent()
   const compact = useCompact()
   const desk = activeDesk(props.state)
-  // Browser notes can follow a Room only while its tab is still here on this page.
-  const [roomAgent, setRoomAgent] = useState<AgentRef | null>(null)
-  const openRoomAgent = roomAgent && desk.windows.some(frame => !frame.minimized && tabsForFrame(frame).some(tab =>
-    tab.kind === "room" && tab.kernel === roomAgent.kernelId && tab.roomId === roomAgent.sessionId
-  )) ? roomAgent : null
-  useEffect(() => { if (roomAgent && !openRoomAgent) setRoomAgent(null) }, [roomAgent, openRoomAgent])
   const phoneHome = compact && !desk.windows.some(frame => frame.id === desk.focusedWindowId && !frame.minimized)
   const carried = !phoneHome && carry?.carried?.focused ? carry.carried.target : null
   const carriedKey = carried ? `${carried.kernelId}\0${carried.sessionId}\0${carried.agentId}` : ""
@@ -303,8 +297,6 @@ export function PromptBar(props: PromptBarProps) {
   return (
     <PromptBarInner
       {...props}
-      openRoomAgent={openRoomAgent}
-      setRoomAgent={setRoomAgent}
       contextKey={contextKey}
       creatingKey={creatingKey}
       carriedKey={carriedKey}
@@ -379,7 +371,7 @@ export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["ge
   return parts.join("\x1e")
 }
 
-const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, lockKernel, openRoomAgent, setRoomAgent, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, unlockedTalk = null, unlockedTalkSurfaceKey, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus: frontAssistant, exposed, lockKernel, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, unlockedTalk = null, unlockedTalkSurfaceKey, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -411,8 +403,15 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     canEnsure: supportsInitialAssistant,
   }
   const phoneHome = compact && !desk.windows.some(frame => frame.id === desk.focusedWindowId && !frame.minimized)
-  const phoneBrowserUsesAssistant = compact && pending === null && (recipientLive.defaultOn(deskMachine) !== null || supportsInitialAssistant)
-  const shellContext = shellPromptContext(state, phoneBrowserUsesAssistant ? null : openRoomAgent)
+  const [focus, setFocus] = useState<PromptFocus | null>(() => storage.read(focusKey(principal)) ?? null)
+  const front = exposed ? { window: null, carried: null, explicit: null } : shellPromptContext(state)
+  const frontRoom = front.window?.kind === "room" ? front.window : null
+  const roomFocus = focus?.kind === "room" ? focus.agent : null
+  const assistantKeyInFocus = frontAssistant?.key ?? (!frontRoom && focus?.kind === "assistant" ? focus.key : null)
+  const focusedRow = assistantKeyInFocus ? assistants.find(row => assistantKey(row) === assistantKeyInFocus) : null
+  const shellContext = !pending && !frontRoom && front.window?.kind !== "workflow" && roomFocus && !frontAssistant
+    ? { window: null, carried: null, explicit: null, remembered: roomFocus }
+    : front
   const carriedTarget = !phoneHome && carry?.carried?.focused ? carry.carried.target : null
   const watchedRooms: PromptWatchedRoom[] = []
   const addWatchedRoom = (kernelId: KernelId | null | undefined, sessionId: string | null | undefined) => {
@@ -432,11 +431,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const priorRow = assistants.find(candidate => assistantKey(candidate) === priorRecipient.key)
     addWatchedRoom(priorRow?.kernel_id, priorRow?.session_id)
   }
-  if (assistantFocus?.row) addWatchedRoom(assistantFocus.row.kernel_id, assistantFocus.row.session_id)
+  if (focusedRow) addWatchedRoom(focusedRow.kernel_id, focusedRow.session_id)
   const deskDefaultAssistant = recipientLive.defaultOn(deskMachine)
   if (deskDefaultAssistant) addWatchedRoom(deskDefaultAssistant.kernel_id, deskDefaultAssistant.session_id)
-  const unresolvedAssistantKey = assistantFocus && !assistantFocus.row
-    ? assistantFocus.key
+  const unresolvedAssistantKey = assistantKeyInFocus && !focusedRow
+    ? assistantKeyInFocus
     : priorRecipient.kind === "assistant" && !assistants.some(candidate => assistantKey(candidate) === priorRecipient.key)
       ? priorRecipient.key
       : null
@@ -455,10 +454,19 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   )
   void deletesSig
   const removedNow = (agentRef: AgentRef) => Boolean(navigator.prompts?.removedNow?.(agentRef))
-  const liveShellContext = shellContext.window?.kind === "room" && shellContext.window.activeAgentId !== null && removedNow({ ...shellContext.window.room, agentId: shellContext.window.activeAgentId })
-    ? { ...shellContext, window: { ...shellContext.window, activeAgentId: null } }
-    : shellContext
-  const resolvedTarget = resolvePromptTarget({ ...liveShellContext, carried: carriedTarget }, roomAgentsOf)
+  const assistantGone = assistantKeyInFocus && !focusedRow && pendingAssistantState(assistantKeyInFocus, directory.state, kernels, rooms) === "gone"
+  const assistantFocus = assistantKeyInFocus && !assistantGone ? { key: assistantKeyInFocus, row: focusedRow ?? null } : null
+  const focusedAgents = roomFocus ? roomAgentsOf(roomFocus) : undefined
+  const roomGoneNow = roomFocus && (removedNow(roomFocus) || focusedAgents === "gone" ||
+    Array.isArray(focusedAgents) && !focusedAgents.includes(roomFocus.agentId))
+  const visibleAgents = frontRoom && roomAgentsOf(frontRoom.room)
+  const lostSelection = frontRoom && (Array.isArray(visibleAgents) && (visibleAgents.length === 0 ||
+    frontRoom.activeAgentId && !visibleAgents.includes(frontRoom.activeAgentId) && !opening)
+    || frontRoom.activeAgentId && removedNow({ ...frontRoom.room, agentId: frontRoom.activeAgentId })
+    || roomGoneNow && frontRoom.room.kernelId === roomFocus.kernelId && frontRoom.room.sessionId === roomFocus.sessionId)
+  const resolvedTarget = resolvePromptTarget({
+    ...shellContext, window: lostSelection ? null : shellContext.window, carried: carriedTarget,
+  }, roomAgentsOf)
   function roomAgentsOf(room: { readonly kernelId: KernelId; readonly sessionId: string }) {
       const present = agents[room.kernelId]?.[room.sessionId]
         ?.filter(agent => !removedNow({ kernelId: room.kernelId, sessionId: room.sessionId, agentId: agent.id }))
@@ -508,6 +516,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     seenPicks.current = person.picks
     if (pending) seenCreating.current.add(pending.id)
     // Only hold a removed Room when it has an unsent draft (Row 1135); an empty composer follows the closed window back to the desk (Row 1657).
+    if (changed && fixed && before.kind === "assistant" && before.row && assistantGone) {
+      const key = assistantDraftId(before.row)
+      const held = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
+      if (held.text.trim() || held.attachments.length || loading.current.has(key) || sends.current.has(key)) holding.current = true
+    }
     if (changed && fixed && before.kind === "shell" && before.pin && roomGone(before.pin) && hasPinnedRoomDraft(before.pin)) holding.current = true
     const keepTouchedDraft = fixed && last !== null && inFront.startsWith("desk:") && (last.startsWith("desk:") || before.kind === "shell" && before.pin?.kind === "agent" && before.pin.source === "remembered" && (!roomGone(before.pin) || hasPinnedRoomDraft(before.pin)))
     const moved = picked || changed && (person.acting || !holding.current && !keepTouchedDraft)
@@ -588,11 +601,18 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     assistants.find(row => matchesAssistantAgent(row, candidate))
     ?? [...listedRows.current.values()].find(row => matchesAssistantAgent(row, candidate))
     ?? null
-  const roomAgent = shellContext.window?.kind === "room" && (target.kind === "agent" || target.kind === "roomDefault") ? target.agent : null
-  useEffect(() => {
-    if (assistantFocus) setRoomAgent(null)
-    else if (roomAgent) setRoomAgent(roomAgent)
-  }, [setRoomAgent, assistantFocus, roomAgent?.kernelId, roomAgent?.sessionId, roomAgent?.agentId])
+  const roomAgent = !frontAssistant && frontRoom && (resolvedTarget.kind === "agent" || resolvedTarget.kind === "roomDefault") ? resolvedTarget.agent : null
+  useLayoutEffect(() => {
+    const next: PromptFocus | null = frontAssistant && !assistantGone ? { kind: "assistant", key: frontAssistant.key }
+      : roomAgent ? { kind: "room", agent: roomAgent }
+      : roomGoneNow || assistantGone ? null : focus
+    if (next === focus || next?.kind === "assistant" && focus?.kind === "assistant" && next.key === focus.key
+      || next?.kind === "room" && roomFocus && next.agent.kernelId === roomFocus.kernelId &&
+      next.agent.sessionId === roomFocus.sessionId && next.agent.agentId === roomFocus.agentId) return
+    setFocus(next)
+    const result = storage.write(focusKey(principal), next)
+    if (!result.saved) reportUiError("prompt.focus", result.reason)
+  }, [storage, principal, frontAssistant, assistantGone, roomAgent, roomGoneNow, focus, roomFocus])
   // A New Room starts on the selected machine in the top-bar chip; switching the chip retargets the prompt bar to it.
   const [savedRoomSelection, setNewRoomSelection] = useState<NewRoomPromptSelection>(() => ({ kernel: null, picks: readNewRoomPicks(storage, principal).picks ?? {} }))
   useEffect(() => {
@@ -678,10 +698,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   if (initialAssistantAlias.current && id !== INITIAL_ASSISTANT_DRAFT_ID && id !== initialAssistantAlias.current) initialAssistantAlias.current = null
   const dictationTarget = initialAssistantAlias.current && id === initialAssistantAlias.current ? INITIAL_ASSISTANT_DRAFT_ID : id
   const agent = target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null
-  // With an App in front, Power keeps the still-open Room (row 2429).
-  const program = shellContext.window?.kind === "program" || "remembered" in shellContext
-  const talkFocus = assistantFocus || roomAgent || carriedTarget ? agent ?? undefined
-    : program ? openRoomAgent : shellContext.window?.kind === "room" ? undefined : null
+  // The bar owns the recipient. A proposal leaves Power on the kernel default.
+  const talkFocus = pending || heldAssistant || target.kind === "none" ? undefined
+    : assistantFocus || recipient.kind === "shell" && recipient.pin ? agent ?? undefined : null
   useTalkWhileLocked(navigator, lockKernel, talkFocus)
   const targetKernelForRestart = agent?.kernelId ?? (target.kind === "workflowNode" ? target.node.kernelId : target.kind === "newRoom" ? target.kernelId ?? selectedMachine : selectedMachine)
   const targetKernelRestarted = useKernelRestarted(navigator, targetKernelForRestart)
@@ -1140,8 +1159,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     applyRecalls()
     return promptRecalls.subscribe(applyRecalls)
   }, [storage, principal])
-  const latest = useRef({ id, current, target, panel, pending: creating, activeAssistant, assistantFocus })
-  latest.current = { id, current, target, panel, pending: creating, activeAssistant, assistantFocus }
+  const latest = useRef({ id, current, target, panel, pending: creating, activeAssistant, frontAssistant })
+  latest.current = { id, current, target, panel, pending: creating, activeAssistant, frontAssistant }
   const dictationKernel = target.kind === "newRoom" ? newRoomSelection.kernel ?? promptTargetKernel(target) : promptTargetKernel(target)
   const voiceSpeaker = useRef<VoicePlaybackBridge | null>(null)
   const voiceConversationEndRef = useRef<(() => void) | null>(null)
@@ -1469,6 +1488,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         if (!released.saved) reportUiError("prompt-bar.admitted-save", released.reason)
       }
       if (submittedAssistant && shouldFocusSubmitted()) onAssistantPromptSubmitted?.(submittedAssistant)
+      if (!submittedAssistant && (target.kind === "agent" || target.kind === "roomDefault") && latest.current.id === key) {
+        const { kernelId, sessionId } = target.agent
+        const open = state.desks.some(desk => desk.windows.some(frame => tabsForFrame(frame).some(tab =>
+          tab.kind === "room" && tab.kernel === kernelId && tab.roomId === sessionId)))
+        const room = roomsOf(rooms, kernelId).rooms.find(row => row.id === sessionId)
+        if (!open && room) void openRoom({ ...target.agent, title: room.title }).catch(error => reportUiError("room.open", error))
+      }
       if (clearedSaved) recoverDraft(key)
       // Clear (or immediately replace) the machine-local continuity draft only once the machine accepted this send
       // and no newer unaccepted send for this target has already taken over the slot.
@@ -1581,10 +1607,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const send = async () => {
     if (targetRestarted || loading.current.has(id) || creating || flushingDictation.current) return
     touchRecipient()
-    const startedWithAssistantFocus = assistantFocus !== null
+    const startedWithAssistantFocus = !!frontAssistant
     // After the send, its assistant opens only while it is still the composer's recipient and was not closed in flight.
     const shouldFocusAssistant = (assistant: PersonAssistantRow) => {
-      if (startedWithAssistantFocus && latest.current.assistantFocus === null) return false
+      if (startedWithAssistantFocus && !latest.current.frontAssistant) return false
       const now = recipientState.current.recipient
       return latest.current.panel !== "newRoom" && !latest.current.pending && now.kind === "assistant" && now.key === assistantKey(assistant)
     }
