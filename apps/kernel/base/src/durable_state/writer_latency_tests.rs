@@ -713,3 +713,111 @@ fn row2841_a_busy_writer_keeps_the_write_waiting_behind_it() {
     store.require_writer_healthy().unwrap();
     assert_eq!(store.take_writer_condition_change(), None);
 }
+
+#[test]
+fn row2841_vacuum_copy_keeps_making_progress_during_wal_writes() {
+    #[derive(Debug)]
+    struct SlowCopy;
+    impl DurableWriterCustomOp for SlowCopy {
+        fn execute(self: Box<Self>, db: &mut Connection, _: &DurableWriterHealth) -> bool {
+            db.execute_batch(
+                "CREATE TABLE copy_test (b BLOB); INSERT INTO copy_test VALUES (zeroblob(524288));",
+            )
+            .unwrap();
+            sync_timing::slow_wal_writes(30);
+            false
+        }
+    }
+    let root = scratch("slow-copy");
+    let store = DurableKernelStateStore::open(root.0.join("kernel.db")).unwrap();
+    store.enqueue_custom_write(Box::new(SlowCopy)).unwrap();
+    store
+        .writer
+        .health
+        .test_reply_limit
+        .set(Duration::from_millis(350))
+        .unwrap();
+    let started = Instant::now();
+    assert!(store.rewrite_state_file(false).unwrap());
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "did not exercise a slow file copy"
+    );
+    store
+        .append_event("after-vacuum", None, serde_json::json!({}))
+        .unwrap();
+    store.require_writer_healthy().unwrap();
+}
+
+#[test]
+fn row2841_a_fence_or_a_reply_timeout_keeps_ownership_until_a_late_commit() {
+    #[derive(Debug)]
+    struct HeldCommit {
+        ready: mpsc::Sender<()>,
+        release: Receiver<()>,
+        reply: mpsc::Sender<()>,
+    }
+    impl DurableWriterCustomOp for HeldCommit {
+        fn execute(self: Box<Self>, db: &mut Connection, _: &DurableWriterHealth) -> bool {
+            let tx = db.transaction().unwrap();
+            tx.execute_batch(
+                "CREATE TABLE late_commit (n INTEGER); INSERT INTO late_commit VALUES (1);",
+            )
+            .unwrap();
+            self.ready.send(()).unwrap();
+            let _ = self.release.recv_timeout(Duration::from_secs(5));
+            tx.commit().unwrap();
+            let _ = self.reply.send(());
+            false
+        }
+    }
+    for fence_first in [true, false] {
+        let root = scratch("late-commit");
+        let path = root.0.join("kernel.db");
+        let store = DurableKernelStateStore::open_owned(path.clone()).unwrap();
+        let (ready, entered) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        store
+            .writer
+            .health
+            .test_reply_limit
+            .set(Duration::from_millis(200))
+            .unwrap();
+        store
+            .enqueue_custom_write(Box::new(HeldCommit {
+                ready,
+                release: held,
+                reply,
+            }))
+            .unwrap();
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        if !fence_first {
+            assert!(store.writer.await_response(result).is_err());
+        }
+        assert!(
+            store.fence_writer().is_err(),
+            "physical fence was never confirmed"
+        );
+        drop(store);
+        assert!(
+            DurableKernelStateStore::open_owned(path.clone()).is_err(),
+            "a second owner raced the live commit"
+        );
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let reopened = loop {
+            match DurableKernelStateStore::open_owned(path.clone()) {
+                Ok(store) => break store,
+                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                Err(error) => panic!("late writer did not release ownership: {error}"),
+            }
+        };
+        let count: i64 = Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM late_commit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(reopened);
+    }
+}

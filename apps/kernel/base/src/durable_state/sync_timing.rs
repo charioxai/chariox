@@ -23,6 +23,8 @@ struct TimedVfs {
 struct TimedMethods {
     methods: ffi::sqlite3_io_methods,
     original: *const ffi::sqlite3_io_methods,
+    #[cfg(test)]
+    wal: bool,
 }
 
 const NAME: &[u8] = b"chariox-durable-timing\0";
@@ -77,12 +79,51 @@ unsafe extern "C" fn open_file(
             let original = (*file).pMethods;
             if !original.is_null() {
                 let mut methods = std::ptr::read(original);
+                #[cfg(test)]
+                {
+                    methods.xWrite = Some(write_file);
+                }
                 methods.xSync = Some(sync_file);
                 methods.xClose = Some(close_file);
-                let wrapper = Box::into_raw(Box::new(TimedMethods { methods, original }));
+                let wrapper = Box::into_raw(Box::new(TimedMethods {
+                    methods,
+                    original,
+                    #[cfg(test)]
+                    wal: flags & ffi::SQLITE_OPEN_WAL != 0,
+                }));
                 (*file).pMethods = &(*wrapper).methods;
             }
         }
+    }
+    result
+}
+
+#[cfg(test)]
+thread_local! { static SLOW_WRITES: Cell<usize> = const { Cell::new(0) }; }
+
+#[cfg(test)]
+pub(super) fn slow_wal_writes(count: usize) {
+    SLOW_WRITES.with(|left| left.set(count));
+}
+
+#[cfg(test)]
+unsafe extern "C" fn write_file(
+    file: *mut ffi::sqlite3_file,
+    buf: *const std::ffi::c_void,
+    amount: c_int,
+    offset: ffi::sqlite3_int64,
+) -> c_int {
+    // SAFETY: the methods installed in open_file live until this file closes.
+    let wrapper = unsafe { &*((*file).pMethods.cast::<TimedMethods>()) };
+    let result = unsafe { ((*wrapper.original).xWrite.unwrap())(file, buf, amount, offset) };
+    #[cfg(test)]
+    if result == ffi::SQLITE_OK && wrapper.wal {
+        let _ = SLOW_WRITES.try_with(|left| {
+            if left.get() > 0 {
+                left.set(left.get() - 1);
+                std::thread::sleep(std::time::Duration::from_millis(35));
+            }
+        });
     }
     result
 }
