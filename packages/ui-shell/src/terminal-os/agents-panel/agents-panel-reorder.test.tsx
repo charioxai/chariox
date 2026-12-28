@@ -381,6 +381,8 @@ test("Row 1717: with conversation search active, each agent moves or fades toget
     assert.ok(run.capturedAtFlush.length > 0, `${label}: FLIP flush must run with search active`)
     const matches = run.capturedAtFlush.filter(i => i.kind === "match")
     assert.equal(matches.length, 3, `${label}: all three search-result lines must be rendered and measured`)
+    assert.deepEqual(matches.map(match => (match.element.previousElementSibling as HTMLElement).dataset.matchBelow), ["true", "true", "true"], `${label}: each row above a line gives it the 2px`)
+    assert.match(agentsPanelMoreStyles, /\.agents-item\[data-match-below="true"\] \.agents-row\.room-agent-row \{ padding-bottom: calc\(var\(--panel-row-gap\) \/ 2 - 2px\); \}/)
     assertZeroOverlapEveryFrame(run.capturedAtFlush, label)
 
     const w2Row = run.capturedAtFlush.find(i => i.kind === "row" && i.label.includes("a-w2"))!

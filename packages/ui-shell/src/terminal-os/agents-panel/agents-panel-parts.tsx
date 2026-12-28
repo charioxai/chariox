@@ -96,7 +96,7 @@ export const SectionTitle = memo(function SectionTitle({ label, count, hidden, c
  * here with the machine and the Room), then the expanded columns (`columns`: what it does now and where it lives), which only the
  * whole panel draws: compact hides them, and the first paint is compact or about to be the whole panel.
  */
-export const AgentRow = memo(function AgentRow({ row, where, chip, active, columns, menuOpen, onMenu, onOpen, now = Date.now() }: { readonly row: PersonAgentRow; readonly where: RowPlace; readonly chip: boolean; readonly active: boolean; readonly columns?: ReactNode; readonly menuOpen: boolean; readonly onMenu?: (anchor: HTMLElement) => void; readonly onOpen?: () => void; readonly now?: number }) {
+export const AgentRow = memo(function AgentRow({ row, where, chip, active, columns, menuOpen, matchBelow = false, onMenu, onOpen, now = Date.now() }: { readonly row: PersonAgentRow; readonly where: RowPlace; readonly chip: boolean; readonly active: boolean; readonly columns?: ReactNode; /** A search line stands below the row. */ readonly matchBelow?: boolean; readonly menuOpen: boolean; readonly onMenu?: (anchor: HTMLElement) => void; readonly onOpen?: () => void; readonly now?: number }) {
   const dot = dotOf(row)
   const settled = row.last_active_ms
   const elapsed = dot === "idle" && settled !== null && now - settled >= 60_000 ? formatElapsed(settled, now) : null
@@ -106,7 +106,7 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
     <MachineName name={where.machine ?? where.room ?? ""} />{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null
   const inlineRoute = !row.worktree && routeChip !== null
   return (
-    <div className={`room-agent-item has-agent-menu agents-item${menuOpen ? " menu-open" : ""}`}>
+    <div className={`room-agent-item has-agent-menu agents-item${menuOpen ? " menu-open" : ""}`} data-match-below={matchBelow ? "true" : undefined}>
       <ActionControl action="room.open"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={personAgentKey(row)} data-status={dot} data-waiting-line={waitText ? "true" : undefined} aria-pressed={active} onClick={onOpen}>
         <span className="room-agent-content agents-cell-agent">
           <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={elapsed !== null ? "true" : undefined}>{elapsed === null ? null : <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={dot} /></span></span>
