@@ -1408,21 +1408,12 @@ fn notify_delayed_message_delivered(
         || !e.urgent
         || e.payload[super::NOTIFY_SENDER_ON_DELIVERY] != true
         || !e.payload["sender_kernel_id"].is_null()
+        || e.source_id.trim().is_empty()
         || e.source_id == e.agent_id
     {
         return Ok(false);
     }
     let sender_room = e.payload["sender_room_id"].as_str().unwrap_or(&e.room_id);
-    let known: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE room_id=?1 AND agent_id=?2)",
-            params![sender_room, e.source_id],
-            |r| r.get(0),
-        )
-        .map_err(sql)?;
-    if !known {
-        return Ok(false);
-    }
     let occurrence_id = format!("message-delivered-{}", e.sequence);
     let told: bool = tx
         .query_row(
