@@ -94,3 +94,52 @@ test("the phone clock anchors the panel in its shell and tracks midnight until a
   assert.ok(panel.textContent!.includes("February 2028"))
   await screen.findByText("No events")
 })
+
+test("Omarchy keyboard navigation moves across days, weeks, months, and back to today", async () => {
+  show(async () => [])
+  await screen.findByText("No events")
+  const panel = screen.getByRole("dialog")
+  const selected = () => panel.querySelector<HTMLButtonElement>('[aria-pressed="true"]')!
+
+  selected().focus()
+  assert.equal(selected().textContent, "29")
+  assert.ok(panel.textContent!.includes("February 2028"))
+
+  // Cross month boundary forward and back by day.
+  fireEvent.keyDown(selected(), { key: "ArrowRight" })
+  assert.ok(panel.textContent!.includes("March 2028"))
+  assert.equal(selected().textContent, "1")
+  assert.equal(document.activeElement, selected())
+
+  fireEvent.keyDown(selected(), { key: "ArrowLeft" })
+  assert.ok(panel.textContent!.includes("February 2028"))
+  assert.equal(selected().textContent, "29")
+  assert.equal(document.activeElement, selected())
+
+  // Move by week up and down.
+  fireEvent.keyDown(selected(), { key: "ArrowUp" })
+  assert.equal(selected().textContent, "22")
+  fireEvent.keyDown(selected(), { key: "ArrowDown" })
+  assert.equal(selected().textContent, "29")
+
+  // PageDown / PageUp keep day-of-month and clamp when target month is shorter.
+  fireEvent.keyDown(selected(), { key: "PageDown" })
+  assert.ok(panel.textContent!.includes("March 2028"))
+  assert.equal(selected().textContent, "29")
+
+  fireEvent.keyDown(selected(), { key: "ArrowRight" })
+  fireEvent.keyDown(selected(), { key: "ArrowRight" })
+  assert.equal(selected().textContent, "31")
+  fireEvent.keyDown(selected(), { key: "PageUp" })
+  assert.ok(panel.textContent!.includes("February 2028"))
+  assert.equal(selected().textContent, "29")
+
+  // Jump another month back, then Home returns to today.
+  fireEvent.keyDown(selected(), { key: "PageUp" })
+  assert.ok(panel.textContent!.includes("January 2028"))
+  assert.equal(selected().textContent, "29")
+  fireEvent.keyDown(selected(), { key: "Home" })
+  assert.ok(panel.textContent!.includes("February 2028"))
+  assert.equal(selected().textContent, "29")
+  assert.equal(document.activeElement, selected())
+})
