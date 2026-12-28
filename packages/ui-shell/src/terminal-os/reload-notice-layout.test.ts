@@ -7,64 +7,67 @@ import { promptBarStyles } from "./prompt-bar-styles.js"
 import { prototypeStyles } from "./prototype-styles.js"
 import { terminalOsStyles } from "./styles.js"
 
-test("row 2916: ReloadNotice claims its own in-flow grid-area: notice row at 1440px and 390px instead of floating over conversation text", () => {
-  // Dedicated in-flow notice bar style (never position:absolute .toast over .desktop).
-  assert.match(
+test("row 2916 & row 2572: ReloadNotice sits inside the header bar (top bar on desktop, phone header on phone) so windows never move and conversation is never covered", () => {
+  // Windows must NEVER shift: [data-reload-notice="true"] must NOT add a grid-area: notice row to .shell!
+  assert.doesNotMatch(
+    prototypeStyles,
+    /\.variant-a\[data-reload-notice="true"\][^}]*"dock notice"/,
+    "desktop 1440px shell must NOT add a notice grid row that pushes windows down",
+  )
+  assert.doesNotMatch(
+    promptBarStyles,
+    /\.variant-a:not\(\.browser-popout-shell\)\[data-reload-notice="true"\]/,
+    "prompt-bar grid rows must NOT add a notice row for reload-notice",
+  )
+  assert.doesNotMatch(
+    phoneShellStyles,
+    /\.shell\.variant-a\[data-reload-notice="true"\][^}]*"notice"/,
+    "phone 390px shell must NOT add a notice grid row that pushes windows down",
+  )
+  assert.doesNotMatch(
     terminalOsStyles,
     /\.terminal-os\s+\.reload-notice\s*\{[^}]*grid-area:\s*notice;/,
-    ".reload-notice must sit in grid-area: notice",
+    ".reload-notice must sit inside the header bar instead of claiming grid-area: notice",
   )
-  // Desktop 1440px grid opens the notice row above desktop.
+  // Desktop top-bar slot sits in the free middle between open window tabs and the machine chip.
   assert.match(
-    prototypeStyles,
-    /\.variant-a\[data-reload-notice="true"\][^}]*grid-template:[^}]*"dock notice"\s+auto\s+"dock desktop"/,
-    "desktop 1440px shell must reserve a dedicated notice grid row above desktop for [data-reload-notice='true']",
+    terminalOsStyles,
+    /\.system-bar-notice-slot\s*\{[^}]*flex:\s*1\s+1\s+0;/,
+    "desktop .system-bar-notice-slot must take the free middle space without moving tabs",
   )
   assert.match(
-    promptBarStyles,
-    /\.variant-a:not\(\.browser-popout-shell\)\[data-reload-notice="true"\][^}]*grid-template-rows:\s*var\(--system-row-h\)\s+auto\s+minmax\(0,\s*1fr\)\s+auto/,
-    "prompt-bar grid rows must include the auto notice row for [data-reload-notice='true']",
+    terminalOsStyles,
+    /\.system-bar\[data-reload-notice="true"\]\s*>\s*\.system-window-area:not\(\.collapsed\)\s*\{[^}]*flex:\s*0\s+1\s+auto;/,
+    "desktop .system-window-area must keep tabs at their natural width when notice is shown",
   )
-  // Phone 390px grid opens the notice row below the floating phone controls and above desktop.
+  // Long machine names truncate first with ellipsis; notice never wraps.
+  assert.match(
+    terminalOsStyles,
+    /\.reload-notice\s*\{[^}]*flex-wrap:\s*nowrap;/,
+    ".reload-notice must stay on a single row",
+  )
+  assert.match(
+    terminalOsStyles,
+    /\.reload-notice-name\s*\{[^}]*flex:\s*0\s+100\s+auto;[^}]*text-overflow:\s*ellipsis;/,
+    "long machine names in .reload-notice must shorten first with ellipsis",
+  )
+  // Phone header overlay sits inside .phone-controls / .phone-bar over the middle only, keeping header height unchanged.
   assert.match(
     phoneShellStyles,
-    /\.shell\.variant-a\[data-reload-notice="true"\][^}]*grid-template:\s*"system"\s+0px\s+"notice"\s+auto\s+"desktop"\s+minmax\(0,\s*1fr\)\s+"prompt"\s+auto/,
-    "phone 390px shell must reserve a dedicated notice grid row above desktop for [data-reload-notice='true']",
+    /\.phone-controls\s*>\s*\.reload-notice\s*\{[^}]*position:\s*absolute;/,
+    "phone .reload-notice must sit inside .phone-controls over the middle part",
   )
   assert.match(
     phoneShellStyles,
-    /\.shell\[data-phone-window="true"\]\[data-reload-notice="true"\]\s*>\s*\.reload-notice\s*\{[^}]*margin-top:\s*calc\(60\s*\*\s*var\(--px\)\s*\+\s*env\(safe-area-inset-top\)\)/,
-    "phone 390px reload notice must clear the floating phone controls bar",
+    /\.phone-controls\[data-reload-notice="true"\]\s*>\s*\.phone-window-title\s*\{[^}]*visibility:\s*hidden;/,
+    "phone .phone-controls hides the title behind the notice without shifting layout",
   )
-  assert.match(
-    phoneShellStyles,
-    /\.shell\[data-reload-notice="true"\]\s+\.window-body\s*\{\s*padding-top:\s*var\(--density-gap\);/,
-    "phone 390px window-body must drop redundant top padding when reload notice sits above it",
-  )
+  // No :has() on .phone-controls (Row 1394).
+  assert.doesNotMatch(phoneShellStyles, /\.phone-controls:has\(/)
   // Row 1671 invariant preserved: .toast still never claims grid-area: notice.
   assert.doesNotMatch(
     prototypeStyles + terminalOsStyles,
     /\.toast[^{]*\{[^}]*grid-area:\s*notice/,
     ".toast must still never claim grid-area: notice (Row 1671)",
-  )
-})
-
-test("row 2572: phone 390px reload notice stays a single row no taller than desktop and truncates long names with ellipsis", () => {
-  // Phone 390px reload-notice must stay single-row (nowrap) and truncate message/name with ellipsis.
-  assert.match(
-    phoneShellStyles,
-    /\.reload-notice\s*\{[^}]*flex-wrap:\s*nowrap;/,
-    "phone 390px .reload-notice must enforce flex-wrap: nowrap so it never wraps onto a second row",
-  )
-  assert.match(
-    terminalOsStyles,
-    /\.reload-notice-name\s*\{[^}]*text-overflow:\s*ellipsis;/,
-    "long machine names in .reload-notice must truncate with ellipsis",
-  )
-  // Phone 390px .reload-notice buttons must NOT inflate row height to --touch-target (44px).
-  assert.doesNotMatch(
-    phoneShellStyles,
-    /\.reload-notice\s+\.window-tab-action\s*\{[^}]*height:\s*var\(--touch-target\)/,
-    "phone 390px .reload-notice buttons must not inflate the notice height to --touch-target (44px)",
   )
 })

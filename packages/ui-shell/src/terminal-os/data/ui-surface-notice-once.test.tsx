@@ -727,3 +727,49 @@ test("Row 2572 point 4: unknown-version mismatch uses plain English without inte
   )
   assert.doesNotMatch(notice.textContent ?? "", /disagree about the available actions/i)
 })
+
+test("Row 2572: ReloadNotice portals into .system-bar-notice-slot on desktop and .phone-controls on phone without marking .shell for a new grid row", async t => {
+  // Desktop: portals into .system-bar > .system-bar-notice-slot and sets data-reload-notice on .system-bar, NOT .shell.
+  const desktop = createDomEnv(t)
+  const header = desktop.dom.window.document.createElement("header")
+  header.className = "system-bar"
+  const slot = desktop.dom.window.document.createElement("div")
+  slot.className = "system-bar-notice-slot"
+  header.appendChild(slot)
+  desktop.host.prepend(header)
+
+  const oldProtocol = LOCAL_DAEMON_PROTOCOL_VERSION - 1
+  const mac = createFakeKernel("mac-portal", "Studio Mac", oldProtocol)
+  const kernels = new Map<KernelId, FakeKernel>([[mac.id, mac]])
+  const navigator = makeNavigator(kernels)
+
+  await renderSurface(desktop.root, desktop.host, navigator, [makeOutlineKernel(mac.id, mac.name, "connected", oldProtocol)])
+  assert.ok(slot.querySelector(".reload-notice[data-reload-notice='true']"), "desktop notice must portal into .system-bar-notice-slot")
+  assert.equal(header.getAttribute("data-reload-notice"), "true", "desktop .system-bar receives data-reload-notice='true'")
+  assert.equal(desktop.host.getAttribute("data-reload-notice"), null, ".shell must NOT receive data-reload-notice (windows must not move)")
+
+  // Phone: portals into .phone-controls and sets data-reload-notice on .phone-controls, keeping left menu & right more buttons free.
+  const phone = createDomEnv(t, undefined, { compact: true })
+  const controls = phone.dom.window.document.createElement("div")
+  controls.className = "phone-controls"
+  const menuBtn = phone.dom.window.document.createElement("button")
+  menuBtn.className = "bar-button phone-menu-trigger"
+  const statusGroup = phone.dom.window.document.createElement("div")
+  statusGroup.className = "phone-status-group"
+  const moreBtn = phone.dom.window.document.createElement("button")
+  moreBtn.className = "bar-button phone-more-trigger"
+  statusGroup.appendChild(moreBtn)
+  controls.append(menuBtn, statusGroup)
+  controls.getBoundingClientRect = () => ({ left: 8, right: 382, top: 8, bottom: 52, width: 374, height: 44, x: 8, y: 8, toJSON() { return {} } }) as DOMRect
+  menuBtn.getBoundingClientRect = () => ({ left: 8, right: 52, top: 8, bottom: 52, width: 44, height: 44, x: 8, y: 8, toJSON() { return {} } }) as DOMRect
+  moreBtn.getBoundingClientRect = () => ({ left: 344, right: 380, top: 8, bottom: 52, width: 36, height: 44, x: 344, y: 8, toJSON() { return {} } }) as DOMRect
+  phone.host.prepend(controls)
+
+  await renderSurface(phone.root, phone.host, navigator, [makeOutlineKernel(mac.id, mac.name, "connected", oldProtocol)])
+  const phoneNotice = controls.querySelector<HTMLElement>(".reload-notice[data-reload-notice='true']")
+  assert.ok(phoneNotice, "phone notice must portal into .phone-controls")
+  assert.equal(controls.getAttribute("data-reload-notice"), "true", "phone .phone-controls receives data-reload-notice='true'")
+  assert.equal(phone.host.getAttribute("data-reload-notice"), null, "phone .shell must NOT receive data-reload-notice (windows must not move)")
+  assert.ok(parseFloat(phoneNotice.style.getPropertyValue("--reload-notice-left")) >= 44, "phone notice left offset must clear the left menu button")
+  assert.ok(parseFloat(phoneNotice.style.getPropertyValue("--reload-notice-right")) >= 36, "phone notice right offset must clear the right ... button")
+})
