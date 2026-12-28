@@ -119,6 +119,10 @@ async function dispatchRegion(context: BrowserUiContext, command: Extract<Browse
 let showNonce = 0
 const nextShowNonce = () => Math.max(Date.now(), ++showNonce)
 
+function closeUnpinnedPanel(context: ShellUiContext): void {
+  if (context.panel?.open && !context.panel.pinned) context.panel.setOpen(false)
+}
+
 async function runTabShow(context: BrowserUiContext, input: Input): Promise<Value> {
   const windowArg = text(input, "window")
   const machineArg = text(input, "machine")
@@ -128,7 +132,7 @@ async function runTabShow(context: BrowserUiContext, input: Input): Promise<Valu
   // Explicit interaction card region, or no tab_id at all -> invoke the card's "Open full tab" control.
   if (region !== undefined || tabId === undefined) {
     const result = await dispatchRegion(context, { kind: "tabShow", ...(tabId ? { tabId } : {}), ...(region ? { region } : {}) })
-    if (result.ok) return { ...(result.detail ?? { opened_full_tab: true }) }
+    if (result.ok) { closeUnpinnedPanel(context); return { ...(result.detail ?? { opened_full_tab: true }) } }
     if (tabId === undefined && region === undefined && result.code === "browser_region_not_open") {
       fail("invalid_input", "Provide tab_id to show a Browser tab, or open an interaction card with a browser region.")
     }
@@ -138,12 +142,15 @@ async function runTabShow(context: BrowserUiContext, input: Input): Promise<Valu
   // Explicit window target -> dispatch directly to that Browser or Room window.
   if (windowArg !== undefined) {
     const { frame, tab, prepare } = targetBrowserWindow(context, input)
-    return dispatchBrowser(context, frame, tab, prepare, { kind: "tabShow", tabId })
+    const result = await dispatchBrowser(context, frame, tab, prepare, { kind: "tabShow", tabId })
+    closeUnpinnedPanel(context)
+    return result
   }
 
   // Explicit machine target -> open/reveal that machine's Browser window on tab_id.
   if (machineArg !== undefined) {
     const kernel = kernelNamed(context, machineArg)
+    closeUnpinnedPanel(context)
     context.change(current => openProgram(current, {
       programId: "browser",
       kernelId: kernel.id,
@@ -154,7 +161,7 @@ async function runTabShow(context: BrowserUiContext, input: Input): Promise<Valu
 
   // No window or machine named: if an interaction card browser region matches this tab, open full tab from it.
   const regionMatch = await dispatchRegion(context, { kind: "tabShow", tabId })
-  if (regionMatch.ok) return { ...(regionMatch.detail ?? { tab_id: tabId, opened_full_tab: true }) }
+  if (regionMatch.ok) { closeUnpinnedPanel(context); return { ...(regionMatch.detail ?? { tab_id: tabId, opened_full_tab: true }) } }
 
   // Otherwise, if a Browser or Room window is currently focused (or a sole Browser window is open) AND has a mounted Browser view, show the tab in it.
   const desk = activeDesk(context.state)
@@ -169,6 +176,7 @@ async function runTabShow(context: BrowserUiContext, input: Input): Promise<Valu
       ? await context.browserCommand(candidate.id, { kind: "tabShow", tabId }, tab.id)
       : await sendBrowserCommand(context.root?.() ?? null, candidate.id, { kind: "tabShow", tabId }, tab.id)
     if (mountedResult.ok) {
+      closeUnpinnedPanel(context)
       context.change(current => focusWindow(current, candidate.id))
       return { window: candidate.id, ...(mountedResult.detail ?? { tab_id: tabId }) }
     }
@@ -180,6 +188,7 @@ async function runTabShow(context: BrowserUiContext, input: Input): Promise<Valu
 
   // No mounted Browser view yet: open/reveal the current machine's Browser window on the agent's tab.
   const kernel = kernelNamed(context, undefined)
+  closeUnpinnedPanel(context)
   context.change(current => openProgram(current, {
     programId: "browser",
     kernelId: kernel.id,
