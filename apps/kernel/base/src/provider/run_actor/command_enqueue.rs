@@ -250,6 +250,16 @@ impl ProviderRunActorMailbox {
         run: RuntimeProviderRun,
         ending: super::RunEnding,
     ) {
+        let reply = self.begin_terminate(provider_run_id.clone(), run, ending);
+        self.finish_terminate(&provider_run_id, reply, std::time::Instant::now());
+    }
+
+    pub(in crate::provider) fn begin_terminate(
+        &self,
+        provider_run_id: String,
+        run: RuntimeProviderRun,
+        ending: super::RunEnding,
+    ) -> Option<mpsc::Receiver<()>> {
         self.operation_lanes.forget(&provider_run_id);
         let sender = {
             let mut workers = self
@@ -271,21 +281,7 @@ impl ProviderRunActorMailbox {
         }) {
             Ok(()) => {
                 self.operation_lanes.record_command_enqueued();
-                if let Err(error) = completion_rx.recv_timeout(self.terminate_completion_timeout())
-                {
-                    crate::logging::error_with_fields(
-                        "daemon.provider_run_actor",
-                        "provider run actor terminate command did not complete before cleanup",
-                        serde_json::json!({
-                            "provider_run_id": provider_run_id,
-                            "error": error.to_string(),
-                        }),
-                    );
-                    // The structured runtime owns persistent provider children. If its
-                    // worker cannot acknowledge termination, dropping the runtime slot
-                    // is the final teardown authority and prevents an orphan process.
-                    self.clear_runtime(&provider_run_id);
-                }
+                Some(completion_rx)
             }
             Err(error) => {
                 self.operation_lanes.record_enqueue_rejection();
@@ -299,7 +295,36 @@ impl ProviderRunActorMailbox {
                         "error": error.to_string(),
                     }),
                 );
+                None
             }
+        }
+    }
+
+    pub(in crate::provider) fn finish_terminate(
+        &self,
+        provider_run_id: &str,
+        reply: Option<mpsc::Receiver<()>>,
+        started: std::time::Instant,
+    ) {
+        let Some(completion_rx) = reply else {
+            return;
+        };
+        if let Err(error) = completion_rx.recv_timeout(
+            self.terminate_completion_timeout()
+                .saturating_sub(started.elapsed()),
+        ) {
+            crate::logging::error_with_fields(
+                "daemon.provider_run_actor",
+                "provider run actor terminate command did not complete before cleanup",
+                serde_json::json!({
+                    "provider_run_id": provider_run_id,
+                    "error": error.to_string(),
+                }),
+            );
+            // The structured runtime owns persistent provider children. If its
+            // worker cannot acknowledge termination, dropping the runtime slot
+            // is the final teardown authority and prevents an orphan process.
+            self.clear_runtime(provider_run_id);
         }
     }
 
