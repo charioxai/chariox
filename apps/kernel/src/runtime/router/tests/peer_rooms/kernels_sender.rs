@@ -265,6 +265,87 @@ fn a_room_agent_messages_steers_and_cancels_a_peer_on_another_kernel_by_its_name
 }
 
 #[test]
+fn a_cancel_command_to_another_kernel_interrupts_its_provider_and_fails_when_unreachable() {
+    run_peer_test("peer-kernel-cancel-e2e", || async {
+        let (a, b) = two_kernels(
+            "peer-kernel-cancel-e2e",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        let run_id = b
+            .app
+            .lock()
+            .await
+            .providers()
+            .get_run_for_agent(&b.room, b.agent.id())
+            .expect("peer has a running provider")
+            .id()
+            .to_string();
+        let interrupt_count = || {
+            b.router
+                .runtime_state
+                .owned
+                .terminal_stream
+                .input_records()
+                .iter()
+                .filter(|record| {
+                    record.provider_run_id == run_id && record.bytes.as_slice() == b"\x03"
+                })
+                .count()
+        };
+        let interrupts_before = interrupt_count();
+        assert_eq!(
+            interrupts_before, 0,
+            "no Ctrl-C interrupt should exist for the running turn before cancel"
+        );
+        let command = format!("agent cancel worker --room {} --kernel {}", b.room, b.name);
+        let cancelled = a
+            .command(command.clone())
+            .await
+            .expect("cancel reaches the other kernel");
+        assert_eq!(cancelled["response"]["cancelled"], true, "{cancelled}");
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let interrupted = interrupt_count() > interrupts_before;
+                let idle = b
+                    .app
+                    .lock()
+                    .await
+                    .sessions()
+                    .get_session(&b.room)
+                    .unwrap()
+                    .active_prompt_for_agent(b.agent.id())
+                    .is_none();
+                if interrupted && idle {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "agent cancel across kernels must send Ctrl-C to the remote provider and settle its turn"
+        );
+
+        crate::test_support::admit_room_test_turn(&mut *b.app.lock().await, &b.room, b.agent.id());
+        assert!(b.turn_running(b.agent.id()).await);
+        follow::offline::link_stopped(&b);
+        let unreachable = a.command(command).await.unwrap_err();
+        assert!(
+            unreachable.contains("kernel_unreachable")
+                && !unreachable.contains("\"cancelled\":true"),
+            "an unreachable kernel must fail plainly instead of answering cancelled: {unreachable}"
+        );
+        assert!(
+            b.turn_running(b.agent.id()).await,
+            "the unreachable kernel's turn was not stopped"
+        );
+        unlink(&[&a, &b]);
+    });
+}
+
+#[test]
 fn a_retried_message_to_a_peer_on_another_kernel_is_reported_duplicate_and_lands_once() {
     run_peer_test("peer-kernel-duplicate", || async {
         let (a, b) = two_kernels(
