@@ -4,6 +4,7 @@
 import { layerDeclarations, structureDeclarations, tokenByName } from "@chariox/terminal-os-model"
 
 const firstScreenTokenNames = [
+  "ui-font",
   "ui-text",
   "ui-text-small",
   "ap-text",
