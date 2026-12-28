@@ -591,12 +591,11 @@ impl FolderSyncService {
                     retry = FOLDER_SYNC_PEER_TIMEOUT;
                 }
                 tokio::select! {
-                    // A timed-out RPC need not cause a reconnect event. Back off while
-                    // the peer is away, but let a real link or file event wake us sooner.
-                    _ = tokio::time::sleep(retry), if offline => {
-                        retry = retry.saturating_mul(2).min(Duration::from_millis(
-                            crate::runtime::machine_presence::RECONNECTING_WINDOW_MS,
-                        ));
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
                     }
                     _ = worker_slot.creator_ready.notified(), if late_creator => {
                         late_creator = false;
@@ -610,13 +609,17 @@ impl FolderSyncService {
                             }
                         }
                     }
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
-                            break;
-                        }
+                    // A timed-out RPC need not cause a reconnect event. Back off while
+                    // the peer is away, but let a real link or file event wake us sooner.
+                    _ = tokio::time::sleep(retry), if offline => {
+                        retry = retry.saturating_mul(2).min(Duration::from_millis(
+                            crate::runtime::machine_presence::RECONNECTING_WINDOW_MS,
+                        ));
                     }
                     _ = worker_slot.notify.notified() => {
-                        tokio::time::sleep(watch_debounce()).await;
+                        if !worker_slot.record.lock().expect("sync record").paused {
+                            tokio::time::sleep(watch_debounce()).await;
+                        }
                     }
                 }
 
