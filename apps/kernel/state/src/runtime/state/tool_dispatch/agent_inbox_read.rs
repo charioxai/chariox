@@ -224,6 +224,7 @@ impl KernelRuntimeState {
                 sequences: vec![sequence],
                 reader: turn,
             })?;
+            self.publish_messages_read(room, actor);
             if let Some(reader_task) = reader_task.as_deref() {
                 if event.payload["after_turn"] == true
                     && super::super::vault_use::is_vault_payment_decision(&event.source_id)
