@@ -121,13 +121,13 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) > .phone-model-trigger-name { grid-column: 2; grid-row: 1; line-height: 1.15; }
 .terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) > .phone-model-details { grid-column: 2; grid-row: 2; justify-self: start; line-height: 1.1; }
 .terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) .phone-model-summary { display: none; }
-/* A narrow phone gives the model's button the spaces between the buttons, and at the narrowest lets sound, voice and microphone stand
- * closer; every button keeps its touch size. */
+/* A narrow phone gives the model's button the spaces between the buttons, and at the narrowest part of the box's side padding, which
+ * the line of text shares; every button keeps its touch size and none lies over another. */
 @media (max-width: 360px) {
 .terminal-os .prompt-bar .prompt-controls, .terminal-os .prompt-bar .prompt-controls > .prompt-toolbar { gap: 0; }
 }
 @media (max-width: 330px) {
-.terminal-os .prompt-bar .prompt-toolbar :is([data-action="toggle-voice-conversation"], [data-action="toggle-microphone"]) { margin-inline-start: calc(-1 * var(--size-4)); }
+.terminal-os .prompt-bar[data-phone-expanded="true"]:not([data-dictating="true"], [data-unlocked-talk]) .prompt-box { padding-inline: var(--size-8) var(--size-4); }
 }
 /* No room for one line: the model above, its variant and fast mode below. A named recipient gives way before the model. */
 @container (max-width: 220px) {
