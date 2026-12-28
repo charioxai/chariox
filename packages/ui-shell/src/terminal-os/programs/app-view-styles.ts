@@ -16,6 +16,7 @@ export const appViewStyles = `
 .terminal-os .workspace-app-view .app-view-drop-overlay { position: absolute; inset: 0; z-index: var(--z-dropdown); display: grid; place-items: center; background: color-mix(in srgb, var(--panel) 84%, transparent); border: calc(var(--density-pad-block) / 2) dashed var(--accent); color: var(--ink); font-weight: 500; }
 .terminal-os .workspace-app-view[data-state=failed] .app-view-frame,
 .terminal-os .workspace-app-view[data-state=blocked] .app-view-frame { display: none; }
+.terminal-os .workspace-app-view .app-view-failure-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--density-gap); }
 /* Keep alpha < 1 so Chromium never marks the opaque-origin App iframe occluded and throttles its rAF before first paint. */
 .terminal-os .workspace-app-view .app-view-loading-overlay { position: absolute; inset: 0; z-index: var(--z-raised); background: color-mix(in srgb, var(--panel) 99%, transparent); display: flex; flex-direction: column; }
 .terminal-os .workspace-app-view .app-view-progress { position: relative; width: min(calc(var(--density-row) * 5), 60%); height: calc(var(--density-pad-block) * 0.75); margin-top: var(--density-pad-block); border-radius: var(--tooltip-radius); background: var(--line); overflow: hidden; }

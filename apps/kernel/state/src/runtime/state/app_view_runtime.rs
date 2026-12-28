@@ -138,6 +138,20 @@ impl KernelRuntimeState {
             {
                 return Err(not_admitted(coded(app_call_errors::updating())));
             }
+            Err(DaemonError::RelayTransport {
+                operation: "app.tools",
+                code,
+                message,
+                ..
+            }) => {
+                if explicit_person && crate::runtime::app_on_demand::is_view_start_error_code(&code)
+                {
+                    return Err(not_admitted(view_error(&code, &message)));
+                }
+                let (view_code, page_sentence) =
+                    crate::runtime::app_on_demand::view_start_error(&code);
+                return Err(not_admitted(view_error(view_code, page_sentence)));
+            }
             Err(DaemonError::RelayTransport { code, message, .. })
                 if code == "app_update_required" =>
             {

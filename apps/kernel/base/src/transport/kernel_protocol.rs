@@ -1460,7 +1460,17 @@ pub fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             message,
             retryable,
             ..
-        } if code == "provider_capacity_reached" || code == "app_update_required" => {
+        } if matches!(
+            code.as_str(),
+            "provider_capacity_reached"
+                | "app_update_required"
+                | "APP_START_RETRY"
+                | "APP_START_STOPPED"
+                | "APP_START_UPDATE_MACHINE"
+                | "APP_UPDATE_REQUIRED"
+                | "APP_START_OPEN_SETTINGS"
+        ) =>
+        {
             KernelTransportError {
                 code: code.clone(),
                 message: message.clone(),

@@ -29,6 +29,8 @@ export interface ComponentUpdates {
   readonly reportedForMachine: (machineId: string | null) => boolean
   /** Waiting update count for one selected kernel's machine (0 when that kernel has no machine reporting; all machines only when no kernel is asked about). */
   readonly countForKernel: (kernelId: KernelId | null) => number
+  /** Whether a Chariox update is actually available to install on the given kernel's machine. */
+  readonly hasCharioxUpdateForKernel?: (kernelId: KernelId | null) => boolean
   readonly outcomes: ReadonlyMap<string, ApplyOutcome>
   /** Asks every connected kernel to look for new releases now (Software Update opened). */
   readonly check: () => void
@@ -166,6 +168,19 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
     ).length
   }, [machineIdForKernel, view, outcomes])
 
+  const hasCharioxUpdateForKernel = useCallback((kernelId: KernelId | null): boolean => {
+    if (!kernelId) return false
+    const machineId = machineIdForKernel(kernelId)
+    if (!machineId) return false
+    return view.lines.some(line =>
+      line.entry.machineId === machineId
+      && line.entry.componentId === "chariox"
+      && line.entry.availableVersion !== null
+      && line.entry.status !== "applying"
+      && outcomes.get(line.entry.installId) !== "sending",
+    )
+  }, [machineIdForKernel, view, outcomes])
+
   const send = useKeyedAction<[ComponentUpdateLine]>("software-update.apply", line => line.entry.installId, async line => {
     const kernelId = kernelForInstall(line, new Set(readers.current.keys()))
     const version = line.entry.availableVersion
@@ -202,7 +217,7 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
   }, [storage])
   const check = useCallback(() => { for (const { reader } of readers.current.values()) reader.check() }, [])
   return useMemo(
-    () => ({ view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, outcomes, check, apply, skip }),
-    [view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, outcomes, check, apply, skip],
+    () => ({ view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, hasCharioxUpdateForKernel, outcomes, check, apply, skip }),
+    [view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, hasCharioxUpdateForKernel, outcomes, check, apply, skip],
   )
 }
