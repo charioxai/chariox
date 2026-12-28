@@ -1725,3 +1725,34 @@ async fn an_agent_never_reaches_a_removed_kernel() {
     assert!(account.connected.contains("two"));
     assert_eq!(account.grants, ["one+two", "one"]);
 }
+
+// Every event to a machine that is off looks for it, for 2 s at most. With the extra questions of
+// the minute used up no new list comes for it, so the last attempt waits for none.
+#[tokio::test]
+async fn an_event_to_a_machine_that_stays_off_waits_for_no_question() {
+    let (config, account) = cloud_and_relay(&[("one", true)]).await;
+    let profile = config.cloud_relay.as_ref().unwrap();
+    let ask = || async {
+        assert!(!authorization::lists_online(profile, "off").await.unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < Duration::from_secs(8) {
+        ask().await;
+    }
+    // The list is read again when it is 5 s old. Right after that the next question is a second away.
+    let lists = account.lock().unwrap().lists;
+    while account.lock().unwrap().lists == lists {
+        ask().await;
+    }
+    let now = tokio::time::Instant::now();
+    let wait = |named: &'static str| authorization::until_last_attempt(&config, named, now);
+    assert_eq!(wait("off").await, Duration::ZERO);
+    assert!(wait("not-asked-for-yet").await > Duration::ZERO);
+    get_live_peer(&config, "off").await.unwrap_err();
+    assert!(
+        now.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        now.elapsed()
+    );
+}

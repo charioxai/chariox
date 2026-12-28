@@ -198,9 +198,17 @@ async fn a_claude_agent_for_a_slice_does_not_wait_for_clouds_next_list() {
 // not answer. The first one ends the start now, unless Cloud is not needed to find the kernel.
 #[tokio::test]
 async fn a_start_on_a_machine_that_is_off_ends_with_the_first_silent_question() {
+    use crate::app::DaemonAppUpperExt as _;
     let (api_url, _, answers) = cloud_without_the_kernels().await;
     let worker = "kernel-of-the-slice";
     let app = home_with_a_slice(api_url, worker).await;
+    let paired = "kernel-paired-directly";
+    app.relay_client_state().read().await.test_pair_directly(
+        serde_json::from_value(serde_json::json!({
+            "kernel_id": paired, "machine_id": "machine-paired", "public_key": "synthetic-key",
+        }))
+        .unwrap(),
+    );
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
         std::sync::Arc::new(tokio::sync::Mutex::new(app)),
         1,
@@ -220,9 +228,11 @@ async fn a_start_on_a_machine_that_is_off_ends_with_the_first_silent_question() 
         "{refused}"
     );
     assert!(took < std::time::Duration::from_secs(4), "{took:?}");
-    let slice = Some(worker.to_string());
-    assert_eq!(
-        runtime.settle_kernel_ref(slice.clone()).await.unwrap(),
-        slice
-    );
+    for found_without_cloud in [worker, paired] {
+        let named = Some(found_without_cloud.to_string());
+        assert_eq!(
+            runtime.settle_kernel_ref(named.clone()).await.unwrap(),
+            named
+        );
+    }
 }
