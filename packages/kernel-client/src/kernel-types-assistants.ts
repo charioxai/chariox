@@ -13,6 +13,7 @@ export type AssistantsRequest =
   | ({ readonly action: "create"; readonly name?: string; readonly make_default?: boolean } & AssistantChoices)
   | ({ readonly action: "ensure_default" } & AssistantChoices)
   | { readonly action: "set_default"; readonly assistant_id: string }
+  | { readonly action: "clear_default"; readonly assistant_id: string }
   | { readonly action: "rename"; readonly assistant_id: string; readonly name: string }
   | { readonly action: "delete"; readonly assistant_id: string }
 

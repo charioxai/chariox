@@ -236,3 +236,144 @@ test("row 1134/1135: kernel assistants controller executes ensure_default, creat
     await nav.close()
   }
 })
+
+test("row 2739: chosen default stays the default while its machine is away for a minute and does not jump to an older machine default", async () => {
+  const k1 = kernelId("k1")
+  const k2 = kernelId("k2")
+  const directory = new FakeDirectory()
+  directory.entries = [
+    { kernelId: k1, displayName: "Studio", issuer: "cloud", presence: "online" },
+    { kernelId: k2, displayName: "Buildbox", issuer: "cloud", presence: "online" },
+  ]
+  const links = new Map<string, FakeLink>()
+  const k1Chief = sampleView({ assistant_id: "a-chief", name: "Chief", default_since_ms: 100, thread: { session_id: "hidden-chief", agent_id: "ag-chief" } })
+  const k2Orch = sampleView({ assistant_id: "a-orch", name: "Orchestrator", machine_alias: "Buildbox", default_since_ms: 200, thread: { session_id: "hidden-orch", agent_id: "ag-orch" } })
+
+  const nav = startNavigator({
+    directory,
+    openKernelLink: kernelId => {
+      const link = new FakeLink(kernelId)
+      link.answer = request => {
+        if ("GetRoomListSnapshot" in request) {
+          return reply({
+            ...snapshot([{ id: `room-${kernelId}`, alias: "Visible Room" }]),
+            assistants: kernelId === k1 ? [k1Chief] : [k2Orch],
+          })
+        }
+        return {}
+      }
+      links.set(kernelId, link)
+      return link
+    },
+  })
+  const controller = createKernelAssistantsController(nav)
+  try {
+    await settle()
+    links.get(k1)!.setStatus({ state: "ready", protocol: 1041 })
+    links.get(k2)!.setStatus({ state: "ready", protocol: 1041 })
+    await settle()
+    assert.equal(defaultAssistantOf(controller.rows.get())?.id, "a-orch")
+
+    // k2 restarts and drops briefly from the directory.
+    directory.entries = [
+      { kernelId: k1, displayName: "Studio", issuer: "cloud", presence: "online" },
+    ]
+    directory.changed()
+    await settle()
+
+    const duringOutage = defaultAssistantOf(controller.rows.get())
+    assert.equal(duringOutage?.id, "a-orch", "default mark must stay on Orchestrator while Buildbox is away for a short time")
+    assert.equal(duringOutage?.unreachable, true, "away default must be marked unreachable during outage")
+
+    // k2 returns online.
+    directory.entries = [
+      { kernelId: k1, displayName: "Studio", issuer: "cloud", presence: "online" },
+      { kernelId: k2, displayName: "Buildbox", issuer: "cloud", presence: "online" },
+    ]
+    directory.changed()
+    await settle()
+    links.get(k2)!.setStatus({ state: "ready", protocol: 1041 })
+    await settle()
+    const restored = defaultAssistantOf(controller.rows.get())
+    assert.equal(restored?.id, "a-orch")
+    assert.equal(restored?.unreachable, false)
+
+    // Clearing the default clears Buildbox's default and Studio's stale default without promoting another assistant.
+    const k1Cleared: string[] = []
+    const k2Cleared: string[] = []
+    for (const [id, cleared, list] of [[k1, k1Cleared, [k1Chief]], [k2, k2Cleared, [k2Orch]]] as const) {
+      const link = links.get(id)!
+      const prevAnswer = link.answer
+      link.answer = request => {
+        if ("Assistants" in request) {
+          const req = (request as { Assistants: { action?: string; assistant_id?: string } }).Assistants
+          if (req.action === "clear_default") {
+            cleared.push(String(req.assistant_id))
+            const base = list.find(item => item.assistant_id === req.assistant_id)!
+            return { Assistants: { result: { kind: "updated", assistant: { ...base, is_default: false, default_since_ms: null } } } }
+          }
+        }
+        return prevAnswer(request)
+      }
+    }
+    await controller.clearDefault!(assistantKey(restored!))
+    assert.deepEqual(k2Cleared, ["a-orch"])
+    assert.deepEqual(k1Cleared, ["a-chief"])
+    assert.equal(defaultAssistantOf(controller.rows.get()), null, "clearing default leaves no assistant marked default")
+  } finally {
+    controller.dispose()
+    await nav.close()
+  }
+})
+
+test("row 2739: away default grace window expires if the machine stays gone past the grace period", async () => {
+  const k1 = kernelId("k1")
+  const k2 = kernelId("k2")
+  const directory = new FakeDirectory()
+  directory.entries = [
+    { kernelId: k1, displayName: "Studio", issuer: "cloud", presence: "online" },
+    { kernelId: k2, displayName: "Buildbox", issuer: "cloud", presence: "online" },
+  ]
+  const links = new Map<string, FakeLink>()
+  const k1Chief = sampleView({ assistant_id: "a-chief", name: "Chief", default_since_ms: 100 })
+  const k2Orch = sampleView({ assistant_id: "a-orch", name: "Orchestrator", machine_alias: "Buildbox", default_since_ms: 200 })
+
+  const nav = startNavigator({
+    directory,
+    openKernelLink: kernelId => {
+      const link = new FakeLink(kernelId)
+      link.answer = request => ("GetRoomListSnapshot" in request
+        ? reply({ ...snapshot([]), assistants: kernelId === k1 ? [k1Chief] : [k2Orch] })
+        : {})
+      links.set(kernelId, link)
+      return link
+    },
+  })
+  let fakeNow = 10_000
+  const timers: (() => void)[] = []
+  const controller = createKernelAssistantsController(nav, {
+    now: () => fakeNow,
+    awayGraceMs: 60_000,
+    schedule: run => { timers.push(run); return () => {} },
+  })
+  try {
+    await settle()
+    links.get(k1)!.setStatus({ state: "ready", protocol: 1041 })
+    links.get(k2)!.setStatus({ state: "ready", protocol: 1041 })
+    await settle()
+    assert.equal(defaultAssistantOf(controller.rows.get())?.id, "a-orch")
+
+    directory.entries = [{ kernelId: k1, displayName: "Studio", issuer: "cloud", presence: "online" }]
+    directory.changed()
+    await settle()
+    assert.equal(defaultAssistantOf(controller.rows.get())?.id, "a-orch", "held inside grace window")
+    assert.equal(timers.length, 1, "expiry timer scheduled")
+
+    fakeNow += 60_000
+    timers[0]!()
+    assert.equal(defaultAssistantOf(controller.rows.get())?.id, "a-chief", "released after grace window expires")
+  } finally {
+    controller.dispose()
+    await nav.close()
+  }
+})

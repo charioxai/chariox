@@ -98,6 +98,7 @@ export interface AgentsPanelProps {
   readonly onOpenAssistant?: (row: PersonAssistantRow) => void
   readonly onCreateAssistant?: (machineId: KernelId | null) => void
   readonly onSetDefaultAssistant?: (key: string) => void
+  readonly onClearDefaultAssistant?: (key: string) => void
   readonly onRenameAssistant?: (key: string, name: string) => void
   readonly onDeleteAssistant?: (key: string) => void
   readonly onNewRoom?: () => void
@@ -133,7 +134,7 @@ export interface AgentsPanelProps {
   readonly onBack?: () => void
 }
 
-export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
+export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onSetDefaultAssistant, onClearDefaultAssistant, onRenameAssistant, onDeleteAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
   const panel = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
@@ -329,7 +330,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   }
   const [assistantMachineId, setAssistantMachineId] = useState<string | null>(null)
   const [assistantMenu, setAssistantMenu] = useState<{ readonly key: string; readonly anchor: HTMLElement } | null>(null)
-  const hasAssistantActions = Boolean(onSetDefaultAssistant || onRenameAssistant || onDeleteAssistant)
+  const hasAssistantActions = Boolean(onSetDefaultAssistant || onClearDefaultAssistant || onRenameAssistant || onDeleteAssistant)
   const activeAssistantMenuRow = assistantMenu ? assistants.find(row => assistantKey(row) === assistantMenu.key) ?? null : null
   useEffect(() => {
     if (assistantMenu && !activeAssistantMenuRow) setAssistantMenu(null)
@@ -504,7 +505,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
       {menu?.kind === "project" ? <MultiChooser anchor={menu.anchor} beside={inPopover && !place.phone} label="Projects" all={filters.projects.length === 0} choices={view.offered.projects} chosen={filters.projects} choose={choose("projects")} close={() => setMenu(null)} /> : null}
       {menu?.kind === "room" ? <MultiChooser anchor={menu.anchor} beside={inPopover && !place.phone} label="Rooms" all={filters.rooms.length === 0} choices={view.offered.rooms} chosen={filters.rooms} choose={choose("rooms")} close={() => setMenu(null)} /> : null}
       {menu?.kind === "group" ? <MultiChooser anchor={menu.anchor} beside={inPopover && !place.phone} label="Group by" single choices={(["status", "room", "project", "machine"] as const).map(value => ({ value, label: groupLabel[value] }))} chosen={[group]} choose={value => { if (value) change(current => ({ ...current, group: value as AgentsPanelGroup })); setMenu(null) }} close={() => setMenu(null)} /> : null}
-      {assistantMenu && activeAssistantMenuRow ? <AssistantRowMenu key={assistantMenu.key} row={activeAssistantMenuRow} anchor={assistantMenu.anchor} onSetDefault={onSetDefaultAssistant} onRename={onRenameAssistant} onDelete={onDeleteAssistant} onClose={() => setAssistantMenu(null)} /> : null}
+      {assistantMenu && activeAssistantMenuRow ? <AssistantRowMenu key={assistantMenu.key} row={activeAssistantMenuRow} anchor={assistantMenu.anchor} isDefault={defaultAssistantKey !== null && assistantKey(activeAssistantMenuRow) === defaultAssistantKey} onSetDefault={onSetDefaultAssistant} onClearDefault={onClearDefaultAssistant} onRename={onRenameAssistant} onDelete={onDeleteAssistant} onClose={() => setAssistantMenu(null)} /> : null}
       {rowMenu ? <RoomAgentMenu key={personAgentKey(rowMenu.row)} navigator={navigator} target={{ kernelId: rowMenu.row.kernel_id, sessionId: rowMenu.row.room_id, agentId: rowMenu.row.agent_id }}
         agent={{ name: rowMenu.row.name }} anchor={rowMenu.anchor} hide={rowMenu.row.hidden ? undefined : () => { void navigator.prompts.hideAgent({ kernelId: rowMenu.row.kernel_id, sessionId: rowMenu.row.room_id, agentId: rowMenu.row.agent_id }, true) }} onClose={() => setRowMenu(null)} /> : null}
       {roomMenu ? <RoomSettingsMenu key={`${roomMenu.room.kernel_id}/${roomMenu.room.room_id}`} title={roomMenu.room.name} trigger={roomMenu.anchor} {...roomMenu.action ? { initialAction: roomMenu.action } : {}}

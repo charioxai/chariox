@@ -396,11 +396,12 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const kernels = useMemo(() => { void kernelsSig; return navigator.kernels.get() }, [navigator, kernelsSig])
   const supportsInitialAssistant = (canEnsureDefaultAssistant ?? (onEnsureDefaultAssistant !== undefined)) && onEnsureDefaultAssistant !== undefined
   const deskMachine = selectedMachine ?? listedKernelIds(kernels)[0] ?? null
-  // The desk proposes the person's chosen Home assistant on this machine, falling back to its default assistant.
+  // The desk proposes the person's chosen Home assistant on this machine, else the person's default assistant across machines
+  // (Row 2739: never filter to deskMachine, which would jump to an older machine's default when the default's machine goes offline).
   const recipientLive: RecipientLive = {
     defaultOn: kernelId => {
       if (homeAssistant && (!kernelId || homeAssistant.kernel_id === kernelId)) return homeAssistant
-      return defaultAssistantOf(kernelId ? assistants.filter(row => row.kernel_id === kernelId) : assistants)
+      return defaultAssistantOf(assistants)
     },
     canEnsure: supportsInitialAssistant,
   }

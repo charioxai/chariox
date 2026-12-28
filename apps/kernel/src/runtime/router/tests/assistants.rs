@@ -2991,3 +2991,79 @@ async fn row_2611_empty_resume_launch_sync_preserves_active_conversation_link() 
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2739_clear_default_removes_default_mark_without_promoting_another_assistant() {
+    let home = crate::test_support::TestWorktree::new("assistants_clear_default");
+    let router = router_on(&home);
+    let (provider, model) = CHOICES;
+
+    let AssistantsResult::Created { assistant: first } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create",
+            "name": "Orchestrator",
+            "provider": provider,
+            "model": model,
+            "make_default": true,
+        }),
+    )
+    .await
+    else {
+        panic!("expected created first assistant")
+    };
+    let AssistantsResult::Created { assistant: second } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create",
+            "name": "Helper",
+            "provider": provider,
+            "model": model,
+            "make_default": false,
+        }),
+    )
+    .await
+    else {
+        panic!("expected created second assistant")
+    };
+    assert!(first.is_default);
+    assert!(!second.is_default);
+
+    let AssistantsResult::Updated { assistant: cleared } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "clear_default",
+            "assistant_id": first.assistant_id,
+        }),
+    )
+    .await
+    else {
+        panic!("expected updated assistant after clear_default")
+    };
+    assert!(!cleared.is_default);
+    assert_eq!(cleared.default_since_ms, None);
+
+    let after = listed(&router).await;
+    assert_eq!(after.len(), 2);
+    assert!(
+        after
+            .iter()
+            .all(|item| !item.is_default && item.default_since_ms.is_none()),
+        "clearing the default mark must leave no assistant marked default: {after:?}"
+    );
+
+    // Calling clear_default again on an already-cleared assistant is idempotent.
+    let AssistantsResult::Updated { assistant: again } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "clear_default",
+            "assistant_id": first.assistant_id,
+        }),
+    )
+    .await
+    else {
+        panic!("expected idempotent clear_default")
+    };
+    assert!(!again.is_default);
+    assert_eq!(again.default_since_ms, None);
+}

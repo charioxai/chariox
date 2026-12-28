@@ -257,3 +257,73 @@ test("closing a phone floating assistant while its switched submit is in flight 
   await settle(2)
   assert.equal(shell.doc.querySelector(".phone-assistant [data-assistant-thread]")?.getAttribute("data-assistant-thread"), "k1/two")
 })
+
+test("Row 2739: unfocused desk keeps the person's newest default assistant when its machine goes offline instead of jumping to another machine's older default", async t => {
+  const k1 = id("k1")
+  const k2 = id("k2")
+  const olderChief: PersonAssistantRow = {
+    id: "asst-chief",
+    kernel_id: k1,
+    machine: "Studio",
+    unreachable: false,
+    name: "Chief",
+    is_default: true,
+    default_since_ms: 1_000,
+    status: "idle",
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    account_profile: null,
+    last_active_ms: 1_000,
+    session_id: "hidden-chief",
+    agent_id: "agent-chief",
+  }
+  const newerOrch: PersonAssistantRow = {
+    id: "asst-orch",
+    kernel_id: k2,
+    machine: "Buildbox",
+    unreachable: false,
+    name: "Orchestrator",
+    is_default: true,
+    default_since_ms: 2_000,
+    status: "idle",
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    account_profile: null,
+    last_active_ms: 2_000,
+    session_id: "hidden-orch",
+    agent_id: "agent-orch",
+  }
+  const listeners = new Set<() => void>()
+  let k2Presence: "online" | "offline" = "online"
+  const directory: KernelDirectory = {
+    list: async (): Promise<KernelEntry[]> => [
+      { kernelId: k1, displayName: "Studio", issuer: "cloud", presence: "online" },
+      { kernelId: k2, displayName: "Buildbox", issuer: "cloud", presence: k2Presence },
+    ],
+    onChanged: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+  }
+  const assistants = createMemoryAssistantsController([olderChief, newerOrch])
+  const shell = await mount(t, { directory, assistants })
+  await act(async () => {
+    shell.kernel.setStatus({ state: "ready", protocol: 1041 })
+  })
+  await settle()
+
+  // With nothing focused, the prompt bar aims at Orchestrator (newest default_since_ms), not Studio's older Chief.
+  assert.equal(
+    promptBar(shell.doc).dataset.composerRecipient,
+    "assistant:k2/asst-orch",
+    "unfocused desk must target the person's newest default assistant across machines",
+  )
+
+  // Buildbox goes offline for a minute while Studio stays online: unfocused desk must NOT jump to Chief.
+  k2Presence = "offline"
+  assistants.replace([olderChief, { ...newerOrch, unreachable: true }])
+  await act(async () => { for (const listener of listeners) listener() })
+  await settle()
+  assert.equal(
+    promptBar(shell.doc).dataset.composerRecipient,
+    "assistant:k2/asst-orch",
+    "unfocused desk must keep the chosen default while its machine is offline instead of jumping to Studio's older default",
+  )
+})

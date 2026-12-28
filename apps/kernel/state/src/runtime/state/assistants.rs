@@ -304,6 +304,37 @@ impl KernelRuntimeState {
         })
     }
 
+    /// Clears `assistant_id`'s default mark without promoting any other assistant on this machine.
+    pub async fn clear_default_assistant(
+        &self,
+        person: &str,
+        assistant_id: &str,
+    ) -> Result<AssistantsResult, DaemonError> {
+        let room = self.assistant_room(assistant_id)?;
+        if !self.acts_for_room_owner(&room, person) {
+            return Err(refused("a default assistant is one of your own"));
+        }
+        let room = if room
+            .assistant()
+            .and_then(|assistant| assistant.default_since_ms)
+            .is_some()
+        {
+            self.update_assistant(
+                room.id(),
+                |assistant| assistant.default_since_ms = None,
+                "assistant_default_cleared",
+            )
+            .await?
+        } else {
+            room
+        };
+        Ok(AssistantsResult::Updated {
+            assistant: self
+                .assistant_view(&room)
+                .ok_or_else(|| refused("the assistant has no thread"))?,
+        })
+    }
+
     pub async fn rename_assistant(
         &self,
         assistant_id: &str,

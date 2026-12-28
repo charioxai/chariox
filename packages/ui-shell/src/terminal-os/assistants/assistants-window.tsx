@@ -40,6 +40,7 @@ export interface AssistantsWindowProps {
   readonly onSelect: (key: string) => void
   readonly onCreate: (machineId: KernelId | null) => void
   readonly onSetDefault: (key: string) => void
+  readonly onClearDefault?: (key: string) => void
   readonly onRename?: (key: string, name: string) => void
   readonly onDelete?: (key: string) => void
   /** Optional session lookup for drills/tests before Row 1134 connects live assistant sessions. */
@@ -53,7 +54,7 @@ const minPanelWidth = 156
 
 export const AssistantsWindow = memo(function AssistantsWindow({
   tab, navigator, kernels, assistants, selectedKey, focused, deskActive = true, sidePanelOpen = false,
-  onSelect, onCreate, onSetDefault, onRename, onDelete, sessionFor, roomBrowser, onOpenBrowserTab,
+  onSelect, onCreate, onSetDefault, onClearDefault, onRename, onDelete, sessionFor, roomBrowser, onOpenBrowserTab,
 }: AssistantsWindowProps) {
   const shellRef = useRef<HTMLElement | null>(null)
   const filterTrigger = useRef<HTMLButtonElement | null>(null)
@@ -353,7 +354,18 @@ export const AssistantsWindow = memo(function AssistantsWindow({
             </div>
             <div className="assistants-footer-meta">
               {defaultKey !== null && assistantKey(selectedAssistant) === defaultKey ? (
-                <small className="assistants-footer-default-badge" data-assistant-default-badge>Default assistant</small>
+                <>
+                  <small className="assistants-footer-default-badge" data-assistant-default-badge>Default assistant</small>
+                  {onClearDefault ? (
+                    <ActionButton
+                      kind="secondary" compact
+                      data-action="clear-default-assistant"
+                      onClick={() => onClearDefault(assistantKey(selectedAssistant))}
+                    >
+                      Clear default
+                    </ActionButton>
+                  ) : null}
+                </>
               ) : (
                 <ActionButton
                   kind="secondary" compact

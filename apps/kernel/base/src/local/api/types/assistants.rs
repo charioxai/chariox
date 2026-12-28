@@ -22,6 +22,10 @@ pub enum AssistantsRequest {
     SetDefault {
         assistant_id: String,
     },
+    /// Clears this assistant's default mark without assigning another assistant as default.
+    ClearDefault {
+        assistant_id: String,
+    },
     Rename {
         assistant_id: String,
         name: String,

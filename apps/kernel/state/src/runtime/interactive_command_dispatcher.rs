@@ -363,6 +363,12 @@ async fn assistants(
                 .set_default_assistant(&owner, &assistant_id)
                 .await?
         }
+        Request::ClearDefault { assistant_id } => {
+            let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
+            runtime_state
+                .clear_default_assistant(&owner, &assistant_id)
+                .await?
+        }
         Request::Rename { assistant_id, name } => {
             let result = runtime_state.rename_assistant(&assistant_id, &name).await?;
             if let Result_::Updated { assistant } = &result {

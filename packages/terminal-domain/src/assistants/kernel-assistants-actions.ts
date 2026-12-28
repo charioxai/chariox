@@ -7,11 +7,13 @@ import type { KernelId } from "../platform/kernel-link.js"
 import { assistantsRequest, readAssistantsResult, type AssistantChoices } from "../requests/assistants.js"
 import { kernelEntrySupportsAssistants } from "../requests/assistants-support.js"
 import {
-  assistantRowFromView, defaultAssistantOf,
+  assistantKey, assistantRowFromView, defaultAssistantOf,
   type AssistantCreateOptions, type AssistantEnsureDefaultResult, type PersonAssistantRow,
 } from "./assistants.js"
 
-export type KernelAssistantsNavigator = Pick<Navigator, "assistants" | "kernels" | "requestKernel" | "applyAssistantResult" | "onClose">
+export type KernelAssistantsNavigator = Pick<Navigator, "assistants" | "kernels" | "requestKernel" | "applyAssistantResult" | "onClose"> & {
+  readonly rooms?: Navigator["rooms"]
+}
 
 function requireAssistantsSupport(navigator: KernelAssistantsNavigator, kernelId: KernelId): void {
   const kernel = navigator.kernels.get().byId[kernelId]
@@ -110,6 +112,46 @@ export async function setDefaultKernelAssistant(navigator: KernelAssistantsNavig
     throw new Error("The machine did not update the default assistant. Try again.")
   }
   navigator.applyAssistantResult(parsed.kernelId, result)
+}
+
+export async function clearDefaultKernelAssistant(
+  navigator: KernelAssistantsNavigator,
+  currentRows: readonly PersonAssistantRow[],
+  key: string,
+): Promise<void> {
+  const parsed = parseAssistantKey(key)
+  if (!parsed) return
+  const winner = defaultAssistantOf(currentRows)
+  const clearingWinner = winner !== null && assistantKey(winner) === key
+  requireAssistantsSupport(navigator, parsed.kernelId)
+  const reply = await navigator.requestKernel(parsed.kernelId, assistantsRequest({
+    action: "clear_default",
+    assistant_id: parsed.assistantId,
+  }))
+  const result = readAssistantsResult(reply)
+  if (result?.kind !== "updated") {
+    throw new Error("The machine did not clear the default assistant. Try again.")
+  }
+  navigator.applyAssistantResult(parsed.kernelId, result)
+  // Row 2739: when clearing the person's active default, also clear any stale per-machine defaults on other reachable
+  // machines so an older machine's mark does not resurface. Each call goes client -> kernel directly (no cross-kernel dependency).
+  if (clearingWinner) {
+    const staleOthers = currentRows.filter(row => row.is_default && assistantKey(row) !== key && !row.unreachable)
+    for (const stale of staleOthers) {
+      const entry = navigator.kernels.get().byId[stale.kernel_id]
+      if (!entry || entry.connectivity.state !== "connected" || !kernelEntrySupportsAssistants(entry)) continue
+      try {
+        const otherReply = await navigator.requestKernel(stale.kernel_id, assistantsRequest({
+          action: "clear_default",
+          assistant_id: stale.id,
+        }))
+        const otherResult = readAssistantsResult(otherReply)
+        if (otherResult?.kind === "updated") navigator.applyAssistantResult(stale.kernel_id, otherResult)
+      } catch {
+        // Best effort for older kernels; the requested default is already cleared.
+      }
+    }
+  }
 }
 
 export async function renameKernelAssistant(navigator: KernelAssistantsNavigator, key: string, name: string): Promise<void> {

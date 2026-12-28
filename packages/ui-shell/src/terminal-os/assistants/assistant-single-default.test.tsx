@@ -99,6 +99,7 @@ test("row 2393: AssistantsWindow shows Default on exactly one assistant across m
   })
 
   const setDefaultCalls: string[] = []
+  const clearDefaultCalls: string[] = []
   const renderWith = async (selectedKey: string) => {
     await act(async () => {
       root.render(
@@ -112,6 +113,7 @@ test("row 2393: AssistantsWindow shows Default on exactly one assistant across m
           onSelect={() => {}}
           onCreate={() => {}}
           onSetDefault={key => setDefaultCalls.push(key)}
+          onClearDefault={key => clearDefaultCalls.push(key)}
           sessionFor={() => null}
         />,
       )
@@ -130,6 +132,10 @@ test("row 2393: AssistantsWindow shows Default on exactly one assistant across m
   assert.doesNotMatch(macRow.getAttribute("aria-label") ?? "", /, default$/, "non-default row aria-label must not mark default")
   assert.ok(host.querySelector("[data-assistant-default-badge]"), "footer marks the winning person default")
   assert.equal(host.querySelector('[data-action="set-default-assistant"]'), null)
+  const clearBtn = host.querySelector<HTMLButtonElement>('[data-action="clear-default-assistant"]')
+  assert.ok(clearBtn, "footer offers Clear default on the winning person default")
+  await act(async () => clearBtn.click())
+  assert.deepEqual(clearDefaultCalls, [assistantKey(assistantsAcrossMachines[0]!)])
 
   // 2) Selecting the older machine's assistant (Mac Studio, whose own kernel still has is_default=true)
   await renderWith(assistantKey(assistantsAcrossMachines[1]!))

@@ -787,6 +787,17 @@ export class FakeKernel implements KernelLink {
         if (!updated) throw new KernelRefusal("assistant not found")
         return { Assistants: { result: { kind: "updated", assistant: updated } } }
       }
+      case "clear_default": {
+        const id = String(command.assistant_id)
+        let updated: AssistantView | null = null
+        this.assistants = this.assistants.map(item => {
+          if (item.assistant_id !== id) return item
+          updated = { ...item, is_default: false, default_since_ms: null }
+          return updated
+        })
+        if (!updated) throw new KernelRefusal("assistant not found")
+        return { Assistants: { result: { kind: "updated", assistant: updated } } }
+      }
       case "rename": {
         const id = String(command.assistant_id)
         const name = String(command.name ?? "").trim()

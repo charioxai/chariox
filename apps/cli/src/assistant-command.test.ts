@@ -21,6 +21,11 @@ function machine(assistants: readonly AssistantView[]) {
     const action = (body.Assistants as { action?: string } | undefined)?.action
     if (action === "list") return { Assistants: { result: { kind: "listed", assistants } } }
     if (action === "create") return { Assistants: { result: { kind: "created", assistant: { ...assistant("assistant-new", true), name: "Helper" } } } }
+    if (action === "clear_default") {
+      const targetId = String((body.Assistants as { assistant_id?: string }).assistant_id ?? "")
+      const found = assistants.find(entry => entry.assistant_id === targetId) ?? assistant(targetId, false)
+      return { Assistants: { result: { kind: "updated", assistant: { ...found, is_default: false, default_since_ms: null } } } }
+    }
     if ("AttachToSession" in body) return { SessionAttached: { attachment: { id: "attachment-1" } } }
     if ("SubmitPrompt" in body) return { PromptSubmitted: { session_id: "room-assistant-b", outcome: { Started: {} } } }
     if ("DetachFromSession" in body) return { SessionDetached: {} }
@@ -64,6 +69,28 @@ test("assistant prompt with no default says how to make one and sends nothing el
   await assert.rejects(run("prompt", [], send, ["hello"]),
     (error: CommandFailure) => error.code === "usage" && /no default assistant/.test(error.message) && /chariox assistant new .*--default/.test(error.message))
   assert.deepEqual(sent, [{ Assistants: { action: "list" } }])
+})
+
+test("row 2739: assistant default --clear clears the current default without assigning another assistant", async () => {
+  const { sent, send } = machine([assistant("assistant-a", false), assistant("assistant-b", true)])
+  const cleared = await run("default", ["--clear"], send) as AssistantView
+  assert.equal(cleared.assistant_id, "assistant-b")
+  assert.equal(cleared.is_default, false)
+  assert.equal(cleared.default_since_ms, null)
+  assert.deepEqual(sent, [
+    { Assistants: { action: "list" } },
+    { Assistants: { action: "clear_default", assistant_id: "assistant-b" } },
+  ])
+
+  const explicit = machine([assistant("assistant-a", true)])
+  await run("default", ["--clear", "assistant-a"], explicit.send)
+  assert.deepEqual(explicit.sent, [{ Assistants: { action: "clear_default", assistant_id: "assistant-a" } }])
+
+  const empty = machine([assistant("assistant-a", false)])
+  await assert.rejects(
+    run("default", ["--clear"], empty.send),
+    (error: CommandFailure) => error.code === "usage" && /no default assistant/.test(error.message),
+  )
 })
 
 test("a machine older than protocol 1040 is named as incompatible", async () => {
