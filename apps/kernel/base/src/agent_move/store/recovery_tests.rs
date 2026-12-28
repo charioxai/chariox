@@ -128,3 +128,40 @@ fn row2907_a_completed_archive_that_cannot_be_removed_does_not_hold_agent_work()
         .iter()
         .any(|line| line.contains("move archive")));
 }
+
+#[test]
+fn row2907_one_blocked_archive_does_not_prevent_other_finished_cleanup() {
+    let config = DaemonConfig::for_tests();
+    let root = config.private_runtime_state_root().join("agent-moves");
+    let store = AgentMoveStore::open(root.clone());
+    let archive = |id| store.artifact_path(id, AgentMoveArtifactKind::Workspace);
+    for id in ["a", "b", "c"] {
+        store.save_source(source(id, id != "c")).unwrap();
+        fs::create_dir_all(store.artifact_root(id)).unwrap();
+    }
+    fs::create_dir(archive("a")).unwrap();
+    fs::write(archive("b"), b"completed").unwrap();
+    fs::write(archive("c"), b"pending").unwrap();
+    let reopened = AgentMoveStore::open(root);
+    assert!(reopened.source("a").unwrap().released);
+    assert!(archive("a").is_dir());
+    assert!(!archive("b").exists());
+    assert_eq!(fs::read(archive("c")).unwrap(), b"pending");
+}
+
+#[cfg(unix)]
+#[test]
+fn row2907_cleanup_does_not_follow_a_link_in_place_of_the_artifact_directory() {
+    let config = DaemonConfig::for_tests();
+    let root = config.private_runtime_state_root().join("agent-moves");
+    let store = AgentMoveStore::open(root.clone());
+    store.save_source(source("done", true)).unwrap();
+    let other = config.private_runtime_state_root().join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    let file = other.join("workspace.archive");
+    fs::write(&file, b"unrelated").unwrap();
+    std::os::unix::fs::symlink(&other, store.artifact_root("done")).unwrap();
+    let reopened = AgentMoveStore::open(root);
+    assert!(reopened.source("done").unwrap().released);
+    assert_eq!(fs::read(file).unwrap(), b"unrelated");
+}
