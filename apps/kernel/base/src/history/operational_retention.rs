@@ -189,11 +189,17 @@ impl OperationalHistoryStore {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.checkpoint_in_progress.store(false, Ordering::Release);
-                Err(DaemonError::SessionHistoryFailed {
-                    session_id: None,
-                    operation: "spawn operational history checkpoint",
-                    message: error.to_string(),
-                })
+                // The required writer is already running. A failed launch
+                // leaves the WAL intact for the next size check or reopen.
+                crate::logging::warn_with_fields(
+                    "daemon.history",
+                    "History maintenance could not start and will retry at the next size check.",
+                    serde_json::json!({
+                        "path": self.path().display().to_string(),
+                        "error": error.to_string(),
+                    }),
+                );
+                Ok(())
             }
         }
     }
