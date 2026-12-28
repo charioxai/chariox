@@ -38,13 +38,20 @@ async fn a_slice_names_its_pinned_home_as_a_transfer_source_without_cloud_discov
         .is_err());
 }
 
-/// Cloud, whose kernel list has none of the kernels asked for, and how often it was asked.
-async fn cloud_without_the_kernels() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+/// Cloud, whose kernel list has none of the kernels asked for, how often it was asked and whether
+/// it still answers.
+async fn cloud_without_the_kernels() -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = lists.clone();
+    let answers = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let answering = answers.clone();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut request = Vec::new();
@@ -64,6 +71,11 @@ async fn cloud_without_the_kernels() -> (String, std::sync::Arc<std::sync::atomi
                     break;
                 }
             }
+            if !answering.load(std::sync::atomic::Ordering::SeqCst) {
+                // The caller's time limit.
+                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                continue;
+            }
             let body = if request.starts_with(b"GET /relay/targets?") {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 r#"{"targets":[{"daemonId":"one","machineId":"machine-one","status":"ONLINE"}]}"#
@@ -77,14 +89,11 @@ async fn cloud_without_the_kernels() -> (String, std::sync::Arc<std::sync::atomi
             let _ = stream.write_all(answer.as_bytes()).await;
         }
     });
-    (url, lists)
+    (url, lists, answers)
 }
 
-// The Room waits while the sign-in of a new Claude agent is checked. Cloud never lists the worker
-// of a slice, so waiting for its next kernel list cannot help. A machine that just returned is on it.
-#[tokio::test]
-async fn a_claude_agent_for_a_slice_does_not_wait_for_clouds_next_list() {
-    use std::time::Duration;
+/// A home with a relay, this Cloud, and a slice whose worker is the kernel `worker`.
+async fn home_with_a_slice(api_url: String, worker: &str) -> crate::DaemonApp {
     let relay = chariox_relay::RelayServer::new(chariox_relay::RelayConfig {
         host: "127.0.0.1".into(),
         port: 0,
@@ -98,7 +107,6 @@ async fn a_claude_agent_for_a_slice_does_not_wait_for_clouds_next_list() {
             .await
             .unwrap();
     });
-    let (api_url, lists) = cloud_without_the_kernels().await;
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_url = Some(relay_url.clone());
     config.relay_token = Some("secret".into());
@@ -113,10 +121,7 @@ async fn a_claude_agent_for_a_slice_does_not_wait_for_clouds_next_list() {
         kernel_public_key_thumbprint: Some("synthetic-pin".into()),
         ..Default::default()
     });
-    let profile = config.cloud_relay.clone().unwrap();
     let app = crate::DaemonApp::bootstrap(config.clone()).unwrap();
-    // A slice on a computer reached over SSH has a plain kernel id for its worker.
-    let worker = "kernel-of-the-slice";
     let mut slice = app
         .slices()
         .create(
@@ -143,6 +148,19 @@ async fn a_claude_agent_for_a_slice_does_not_wait_for_clouds_next_list() {
         .unwrap();
     slice.worker_kernel_ref = worker.into();
     app.slices().restore_records(vec![slice]);
+    app
+}
+
+// The Room waits while the sign-in of a new Claude agent is checked. Cloud never lists the worker
+// of a slice, so waiting for its next kernel list cannot help. A machine that just returned is on it.
+#[tokio::test]
+async fn a_claude_agent_for_a_slice_does_not_wait_for_clouds_next_list() {
+    use std::time::Duration;
+    let (api_url, lists, _) = cloud_without_the_kernels().await;
+    // A slice on a computer reached over SSH has a plain kernel id for its worker.
+    let worker = "kernel-of-the-slice";
+    let app = home_with_a_slice(api_url, worker).await;
+    let profile = app.config().cloud_relay.clone().unwrap();
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
         std::sync::Arc::new(tokio::sync::Mutex::new(app)),
         1,
@@ -174,4 +192,37 @@ async fn a_claude_agent_for_a_slice_does_not_wait_for_clouds_next_list() {
     // The pauses of one look take 750 ms.
     assert!(took[0] < Duration::from_secs(2), "slice: {:?}", took[0]);
     assert!(took[1] > Duration::from_secs(2), "machine: {:?}", took[1]);
+}
+
+// Each step of a start looked for the machine again, and each look waited out a Cloud that does
+// not answer. The first one ends the start now, unless Cloud is not needed to find the kernel.
+#[tokio::test]
+async fn a_start_on_a_machine_that_is_off_ends_with_the_first_silent_question() {
+    let (api_url, _, answers) = cloud_without_the_kernels().await;
+    let worker = "kernel-of-the-slice";
+    let app = home_with_a_slice(api_url, worker).await;
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+        std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+        1,
+    );
+    let runtime = router.runtime_state();
+    let off = || Some("machine-that-is-off".to_string());
+    // Cloud answers: the placement goes on looking, the machine may be coming back.
+    assert_eq!(runtime.settle_kernel_ref(off()).await.unwrap(), off());
+    answers.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(5_100)).await;
+    let started = std::time::Instant::now();
+    let refused = runtime.settle_kernel_ref(off()).await.unwrap_err();
+    let took = started.elapsed();
+    println!("START while Cloud is silent: {refused} after {took:?}");
+    assert!(
+        refused.to_string().contains("kernel_unreachable"),
+        "{refused}"
+    );
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    let slice = Some(worker.to_string());
+    assert_eq!(
+        runtime.settle_kernel_ref(slice.clone()).await.unwrap(),
+        slice
+    );
 }
