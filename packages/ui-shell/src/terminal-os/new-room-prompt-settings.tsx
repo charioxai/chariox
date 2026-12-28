@@ -18,6 +18,16 @@ type NewRoomPromptField = "workspace" | "worktree" | "model" | "account" | "vari
 const fields: readonly NewRoomPromptField[] = ["workspace", "worktree", "model", "account", "variant", "access"]
 const assistantFields: readonly NewRoomPromptField[] = ["model", "account"]
 
+/** At most one pending desktop prompt chip says "Loading…" at a time so cold open never shows repeated "Loading… Loading…" chips (Row 1600). */
+export function resolveLoadingPromptField(
+  shownFields: readonly NewRoomPromptField[],
+  rows: readonly { readonly key: string; readonly display: string | null }[],
+  loading: boolean,
+): NewRoomPromptField | null {
+  if (!loading) return null
+  return shownFields.find(field => field !== "access" && rows.find(item => item.key === field)?.display === null) ?? null
+}
+
 /** The prototype's Prompt settings line, using exactly the choices New Room will submit. The machine itself is chosen in the top-bar chip. */
 export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navigator, preferred, selection, change, picked, openNewRoom, phone = false, assistantMode = false, onPhoneSheetChange }: { /** The directory is chosen in New Room, which edits the path in place. */ readonly openNewRoom: () => void; /** The person picked a setting of the line, on this kernel: the next page starts with it. */ readonly picked: (kernel: KernelId, picks: NewRoomPicks, field?: NewRoomPromptField | "serviceTier") => void; readonly navigator: Navigator; readonly preferred: KernelId | null; readonly selection: NewRoomPromptSelection; readonly change: (selection: NewRoomPromptSelection) => void; readonly phone?: boolean; readonly assistantMode?: boolean; readonly onPhoneSheetChange?: (open: boolean) => void }) {
   const directoryReady = useSyncExternalStore(navigator.directoryPhase.subscribe, () => navigator.directoryPhase.get().state === "ready")
@@ -161,8 +171,11 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
     </span>
   }
 
+  const shownFields = assistantMode ? assistantFields : fields
+  const loadingField = resolveLoadingPromptField(shownFields, form.rows, loading)
+
   return <span className="prompt-settings prompt-settings-new-room" aria-label={assistantMode ? "Assistant prompt configuration" : "New Room prompt configuration"}><span className="prompt-settings-full">
-    {(assistantMode ? assistantFields : fields).map(key => {
+    {shownFields.map(key => {
       if (key === "access") {
         const display = accessModeLabel(access)
         return <button key={key} type="button" className="prompt-setting prompt-setting-access" data-new-room-config-field="access" aria-label={`Mode: ${display}`} aria-haspopup="menu" aria-expanded={open?.key === "access"} data-tooltip={`Mode: ${display}`} onClick={event => setOpen(open?.key === "access" ? null : { key: "access", anchor: event.currentTarget })}>
@@ -173,9 +186,10 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       const row = form.rows.find(item => item.key === key)!
       // Without Git there is no worktree to choose: the chip is not there and the rest moves left.
       if (key === "worktree" && row.display !== null && row.options.length === 0) return null
+      const fieldLoading = loading && key === loadingField
       const speedLabel = key === "variant" && activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null
-      const baseVariant = row.display === null ? (loading ? "Loading…" : row.label) : row.value || row.display
-      const display = row.display === null ? (loading ? "Loading…" : row.label)
+      const baseVariant = row.display === null ? (fieldLoading ? "Loading…" : row.label) : row.value || row.display
+      const display = row.display === null ? (fieldLoading ? "Loading…" : row.label)
         : key === "model" ? (row.value ? catalogModelDisplayName(launch.catalog?.catalog, row.value, provider) : row.display)
         : key === "workspace" ? baseName(row.display)
         : key === "variant" ? (speedLabel ? (row.value ? `${row.value} · ${speedLabel}` : speedLabel) : baseVariant)
