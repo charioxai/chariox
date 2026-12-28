@@ -5,6 +5,7 @@ import { formatLocaleDateTime } from "../locale-format.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
 import { ActionControl } from "../action-control.js"
+import { scrollIntoContainer } from "../scroll-in-container.js"
 import type { RuntimeSessionSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { formatWorkflowConsolePayload, invokeWorkflowEndpointRequest, rebuildWorkflowCodeSourceRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest, updateWorkflowCodeSourceFromWorkflowRequest } from "@chariox/terminal-domain"
 import { PublicationCard } from "./publication-controls.js"
@@ -63,7 +64,7 @@ const RoomEndedRun = memo(function RoomEndedRun({ stopped, runs, roomId, control
 const showMarked = (card: HTMLElement | null) => {
   if (!card) return
   if (card.ownerDocument.visibilityState === "hidden" || card.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
-  card.scrollIntoView?.({ block: "nearest" })
+  scrollIntoContainer(card, { block: "nearest" })
 }
 
 /** The Code surface's Download: the workflow's source as `<alias>.js`, handed to the browser through a Blob link. Returns the file's name. */
