@@ -271,3 +271,157 @@ test("row 2392: runCreateAssistant passes makeDefault=false even when no assista
   assert.equal(opened.length, 1)
   assert.deepEqual(announced, [])
 })
+
+test("row 2996: resolveAndEnsureDefaultAssistant passes the resolved effort and omits default/unsupported values", async () => {
+  const claudeOpusLaunch = {
+    defaults: { provider: "claude-p", model: "claude-opus-5-5", effort: "max" },
+    catalog: {
+      catalog: {
+        all: [
+          {
+            id: "claude-p",
+            name: "Claude",
+            models: {
+              "claude-opus-5-5": { id: "claude-opus-5-5", name: "Opus 5.5", variants: { low: {}, medium: {}, high: {}, xhigh: {}, max: {} } },
+              "claude-haiku-5-5": { id: "claude-haiku-5-5", name: "Haiku 5.5", variants: {} },
+            },
+          },
+        ],
+        default: { "claude-p": "claude-opus-5-5" },
+        connected: ["claude-p"],
+      },
+      accounts: [account("claude", "claude-1", "authenticated")],
+      revisions: null,
+    },
+  } as unknown as KernelLaunch
+
+  // 1) Explicit variant row from the prompt bar passes effort through.
+  const ensuredFromRows: EnsureDefaultAssistantInput[] = []
+  await resolveAndEnsureDefaultAssistant({
+    machineId: "k1" as KernelId,
+    launch: claudeOpusLaunch,
+    formRows: [
+      { key: "provider", value: "claude-p" },
+      { key: "account", value: "claude-1" },
+      { key: "model", value: "claude-opus-5-5" },
+      { key: "variant", value: "max" },
+    ],
+    picks: {},
+    ensure: async draft => { ensuredFromRows.push(draft); return { kernel_id: "k1" } as PersonAssistantRow },
+    refuse: reason => { assert.fail(`unexpected refusal: ${reason}`) },
+  })
+  assert.equal(ensuredFromRows[0]?.effort, "max")
+
+  // 2) Without formRows (unfocused Desk send), launch.defaults.effort is forwarded.
+  const ensuredFromDefaults: EnsureDefaultAssistantInput[] = []
+  await resolveAndEnsureDefaultAssistant({
+    machineId: "k1" as KernelId,
+    launch: claudeOpusLaunch,
+    formRows: undefined,
+    picks: {},
+    ensure: async draft => { ensuredFromDefaults.push(draft); return { kernel_id: "k1" } as PersonAssistantRow },
+    refuse: reason => { assert.fail(`unexpected refusal: ${reason}`) },
+  })
+  assert.equal(ensuredFromDefaults[0]?.effort, "max")
+
+  // 3) Variant row "default" or empty (model without variants) omits effort rather than sending "default" or a stale pick.
+  const ensuredDefault: EnsureDefaultAssistantInput[] = []
+  await resolveAndEnsureDefaultAssistant({
+    machineId: "k1" as KernelId,
+    launch: claudeOpusLaunch,
+    formRows: [
+      { key: "provider", value: "claude-p" },
+      { key: "account", value: "claude-1" },
+      { key: "model", value: "claude-opus-5-5" },
+      { key: "variant", value: "default" },
+    ],
+    picks: { variant: "max" },
+    ensure: async draft => { ensuredDefault.push(draft); return { kernel_id: "k1" } as PersonAssistantRow },
+    refuse: reason => { assert.fail(`unexpected refusal: ${reason}`) },
+  })
+  assert.equal(ensuredDefault[0]?.effort, undefined)
+
+  // 4) Explicit picks.variant without formRows overrides launch.defaults.effort when supported, and is dropped for a model without variants.
+  const ensuredPicked: EnsureDefaultAssistantInput[] = []
+  await resolveAndEnsureDefaultAssistant({
+    machineId: "k1" as KernelId,
+    launch: claudeOpusLaunch,
+    formRows: undefined,
+    picks: { variant: "low" },
+    ensure: async draft => { ensuredPicked.push(draft); return { kernel_id: "k1" } as PersonAssistantRow },
+    refuse: reason => { assert.fail(`unexpected refusal: ${reason}`) },
+  })
+  assert.equal(ensuredPicked[0]?.effort, "low")
+
+  const ensuredUnsupported: EnsureDefaultAssistantInput[] = []
+  await resolveAndEnsureDefaultAssistant({
+    machineId: "k1" as KernelId,
+    launch: claudeOpusLaunch,
+    formRows: undefined,
+    picks: { model: "claude-haiku-5-5", variant: "max" },
+    ensure: async draft => { ensuredUnsupported.push(draft); return { kernel_id: "k1" } as PersonAssistantRow },
+    refuse: reason => { assert.fail(`unexpected refusal: ${reason}`) },
+  })
+  assert.equal(ensuredUnsupported[0]?.effort, undefined)
+})
+
+test("row 2996: runCreateAssistant passes the machine's resolved default effort", async () => {
+  const calls: AssistantCreateOptions[] = []
+  const kernelId = "k-effort" as KernelId
+  const claudeOpusLaunch = {
+    defaults: { provider: "claude-p", model: "claude-opus-5-5", effort: "max" },
+    catalog: {
+      catalog: {
+        all: [
+          {
+            id: "claude-p",
+            name: "Claude",
+            models: {
+              "claude-opus-5-5": { id: "claude-opus-5-5", name: "Opus 5.5", variants: { low: {}, high: {}, max: {} } },
+            },
+          },
+        ],
+        default: { "claude-p": "claude-opus-5-5" },
+        connected: ["claude-p"],
+      },
+      accounts: [account("claude", "claude-1", "authenticated")],
+      revisions: null,
+    },
+  } as unknown as KernelLaunch
+  const outline: readonly OutlineKernel[] = [{ id: kernelId, name: "Effort Machine" } as OutlineKernel]
+  const navigator = { launch: createStore({ byKernel: { [kernelId]: claudeOpusLaunch } }) } as unknown as Navigator
+  const controller = {
+    rows: createStore<readonly PersonAssistantRow[]>([]),
+    create: async (opts: AssistantCreateOptions) => {
+      calls.push(opts)
+      return {
+        id: "assistant-2",
+        kernel_id: opts.kernelId,
+        machine: opts.machineName,
+        unreachable: false,
+        name: "Assistant",
+        is_default: false,
+        default_since_ms: null,
+        status: "idle",
+        provider: opts.provider ?? "claude-p",
+        model: opts.model ?? "claude-opus-5-5",
+        account_profile: opts.accountProfile ?? null,
+        effort: opts.effort ?? null,
+        last_active_ms: 1,
+      }
+    },
+  } as unknown as AssistantsController
+
+  await runCreateAssistant({
+    machineId: kernelId,
+    outline,
+    selectedKernel: outline[0],
+    navigator,
+    controller,
+    openAssistant: () => {},
+    announce: msg => { assert.fail(`unexpected announce: ${msg}`) },
+  })
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.effort, "max")
+})
