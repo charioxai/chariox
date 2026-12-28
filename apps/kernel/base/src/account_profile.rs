@@ -11200,6 +11200,121 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_account_removal_finishes_only_the_original_login_after_unlock() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("interrupted-local-account");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let mut config = crate::config::DaemonConfig::for_tests();
+        let vault = home.join("fixture-vault");
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        config.user_config.credential_vault.path = vault.display().to_string();
+        let unlock = || {
+            crate::secret::unlock_chariox_encrypted_vault(
+                &vault,
+                "fixture-pass",
+                crate::secret::VaultUnlockLease::KernelShutdown,
+            )
+            .unwrap();
+        };
+        unlock();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let original = registry
+            .create_managed("local", "claude", "Original")
+            .unwrap();
+        let id = original.profile_id.as_str();
+        let credential = crate::provider::store_provider_account_credential(
+            &config,
+            "local",
+            "claude",
+            id,
+            "sk-ant-oat01-SYNTHETIC-only-for-reopen",
+            false,
+        )
+        .unwrap();
+        let folder = home.join("provider-accounts/local/claude").join(id);
+        let service = crate::secret::RuntimeSecretService::with_vault_config(
+            Vec::new(),
+            &config.user_config.credential_vault,
+        )
+        .unwrap();
+        assert!(service
+            .vault_slot_holds_value(&credential.credential_id)
+            .unwrap());
+        // Crash after the durable decision, before any of the three resources is deleted.
+        {
+            let mut document = registry.write_document().unwrap();
+            registry
+                .stage_local_removal(&config, &mut document, 0)
+                .unwrap();
+        }
+        drop(registry);
+        crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+        let reopened = ProviderAccountProfileRegistry::open(&path).unwrap();
+        reopened.finish_pending_account_removals(&config).unwrap();
+        assert!(reopened.get("local", "claude", id).is_err());
+        assert!(
+            crate::provider::provider_account_credential_registered("local", "claude", id).unwrap()
+        );
+        unlock();
+        reopened.finish_pending_account_removals(&config).unwrap();
+        assert!(!service
+            .vault_slot_holds_value(&credential.credential_id)
+            .unwrap());
+        assert!(
+            !crate::provider::provider_account_credential_registered("local", "claude", id)
+                .unwrap()
+        );
+        assert!(!folder.exists());
+
+        // Reopening again cannot remove a new directory at the completed operation's path.
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("new"), b"replacement").unwrap();
+        let again = ProviderAccountProfileRegistry::open(&path).unwrap();
+        again.finish_pending_account_removals(&config).unwrap();
+        assert_eq!(fs::read(folder.join("new")).unwrap(), b"replacement");
+        crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_removal_never_deletes_a_replacement_at_the_same_path() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("replaced-local-account");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let config = crate::config::DaemonConfig::for_tests();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let original = registry
+            .create_managed("local", "codex", "Original")
+            .unwrap();
+        let folder = home
+            .join("provider-accounts/local/codex")
+            .join(&original.profile_id);
+        {
+            let mut document = registry.write_document().unwrap();
+            registry
+                .stage_local_removal(&config, &mut document, 0)
+                .unwrap();
+        }
+        drop(registry);
+        fs::rename(&folder, home.join("prior")).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("new"), b"replacement").unwrap();
+        let reopened = ProviderAccountProfileRegistry::open(&path).unwrap();
+        assert!(reopened.finish_pending_account_removals(&config).is_err());
+        assert_eq!(fs::read(folder.join("new")).unwrap(), b"replacement");
+    }
+
     #[test]
     fn deleting_managed_codex_profile_removes_its_root() {
         let (root, registry) = fixture();
