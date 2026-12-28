@@ -123,3 +123,125 @@ impl DaemonConfig {
         Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs::OpenOptions;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn create_fifo(path: &Path) {
+        let parent = path.parent().expect("fifo parent");
+        fs::create_dir_all(parent).expect("create kernel-names dir");
+        let c_path = CString::new(path.as_os_str().as_bytes()).expect("fifo path");
+        // SAFETY: `c_path` is a valid NUL-terminated path for the duration of `mkfifo`.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+    }
+
+    fn unblock_fifo_reader(path: &Path) {
+        let _ = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path);
+    }
+
+    #[test]
+    fn row2901_fifo_machine_name_does_not_block_startup_and_falls_back_to_os_name() {
+        crate::test_support::isolated_env_test!();
+        let home = crate::test_temp_dir::TestTempDir::new("row2901-fifo");
+        std::env::set_var("CHARIOX_HOME", home.path());
+        std::env::remove_var("CHARIOX_DAEMON_ID");
+
+        let fifo_path = home
+            .path()
+            .join("kernel-names")
+            .join(file_key("kernel-fifo"));
+        create_fifo(&fifo_path);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let loaded = DaemonConfig::load_from_env_with_identity_loader(|_, _| {
+                super::super::identity::RuntimeIdentity {
+                    daemon_id: "kernel-fifo".to_string(),
+                    machine_id: "machine-fifo".to_string(),
+                    relay_public_key: "synthetic-public".to_string(),
+                    relay_private_key: "synthetic-private".to_string(),
+                }
+            });
+            let _ = tx.send(loaded);
+        });
+
+        let loaded = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(result) => {
+                handle.join().expect("startup loader thread joined");
+                result
+            }
+            Err(_) => {
+                unblock_fifo_reader(&fifo_path);
+                let _ = handle.join();
+                panic!("DaemonConfig startup blocked on FIFO machine-name file");
+            }
+        };
+
+        let mut config = loaded.expect("startup config falls back cleanly");
+        config.machine_name_for_tests = Some("Host-OS".to_string());
+        assert_eq!(config.chosen_machine_name, None);
+        assert!(!config.machine_name_chosen());
+        assert_eq!(config.machine_name().as_deref(), Some("Host-OS"));
+    }
+
+    #[test]
+    fn row2901_oversized_and_invalid_machine_name_files_fall_back_to_os_name() {
+        crate::test_support::isolated_env_test!();
+        let home = crate::test_temp_dir::TestTempDir::new("row2901-invalid");
+        std::env::set_var("CHARIOX_HOME", home.path());
+
+        let names_dir = home.path().join("kernel-names");
+        write_private_file(
+            &names_dir.join(file_key("kernel-huge")),
+            "a".repeat(2048).as_bytes(),
+        )
+        .expect("write huge file");
+        write_private_file(
+            &names_dir.join(file_key("kernel-long")),
+            "x".repeat(65).as_bytes(),
+        )
+        .expect("write 65-char file");
+        write_private_file(&names_dir.join(file_key("kernel-ctrl")), b"two\nlines")
+            .expect("write control-char file");
+        save("kernel-ok", Some("Studio Mac")).expect("save valid name");
+
+        assert_eq!(load("kernel-huge"), None);
+        assert_eq!(load("kernel-long"), None);
+        assert_eq!(load("kernel-ctrl"), None);
+        assert_eq!(load("kernel-ok").as_deref(), Some("Studio Mac"));
+    }
+
+    #[test]
+    fn row2901_symlink_is_ignored_while_ordinary_mode_regular_file_still_loads() {
+        crate::test_support::isolated_env_test!();
+        let home = crate::test_temp_dir::TestTempDir::new("row2901-symlink-and-mode");
+        std::env::set_var("CHARIOX_HOME", home.path());
+
+        let names_dir = home.path().join("kernel-names");
+        fs::create_dir_all(&names_dir).expect("create kernel-names dir");
+
+        let target = home.path().join("elsewhere.txt");
+        write_private_file(&target, b"Symlinked").expect("write target");
+        symlink(&target, names_dir.join(file_key("kernel-link"))).expect("create symlink");
+
+        let ordinary = names_dir.join(file_key("kernel-ordinary"));
+        fs::write(&ordinary, b"Hand Made\n").expect("write ordinary-mode file");
+        fs::set_permissions(&ordinary, fs::Permissions::from_mode(0o644))
+            .expect("set ordinary mode");
+
+        assert_eq!(load("kernel-link"), None);
+        assert_eq!(load("kernel-ordinary").as_deref(), Some("Hand Made"));
+    }
+}
