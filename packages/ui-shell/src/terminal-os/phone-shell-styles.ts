@@ -58,17 +58,23 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell.variant-a[data-local-restarted="true"] {
     grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
   }
-  .terminal-os .shell.variant-a[data-reload-notice="true"] {
-    grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
-  }
   .terminal-os .shell[data-phone-window="true"][data-local-restarted="true"] > .local-restarted-notice { margin-top: calc(60 * var(--px) + env(safe-area-inset-top)); }
   .terminal-os .shell:not([data-phone-window="true"])[data-local-restarted="true"] > .local-restarted-notice { margin-top: var(--system-row-h); }
   .terminal-os .shell[data-local-restarted="true"] .window-body { padding-top: var(--density-gap); }
-  .terminal-os .shell[data-phone-window="true"][data-reload-notice="true"] > .reload-notice { margin-top: calc(60 * var(--px) + env(safe-area-inset-top)); }
-  .terminal-os .shell:not([data-phone-window="true"])[data-reload-notice="true"] > .reload-notice { margin-top: var(--system-row-h); }
-  .terminal-os .shell[data-reload-notice="true"] .window-body { padding-top: var(--density-gap); }
-  .terminal-os .shell > .reload-notice { flex-wrap: nowrap; justify-content: space-between; text-align: left; }
-  .terminal-os .shell > .reload-notice .window-tab-action { min-width: var(--size-24); height: var(--size-24); }
+  .terminal-os .phone-controls > .reload-notice { position: absolute; top: 0; bottom: 0; left: var(--reload-notice-left, 0px); right: var(--reload-notice-right, 0px); z-index: 3; height: var(--touch-target); gap: var(--size-2); padding: 0 var(--size-4) 0 var(--size-8); justify-content: space-between; text-align: left; background: var(--panel); }
+  .terminal-os[data-look] .shell .phone-controls > .reload-notice { background: var(--panel); }
+  .terminal-os .phone-controls > .reload-notice .reload-notice-tail { flex: 0 0 auto; }
+  .terminal-os .phone-controls > .reload-notice .reload-notice-actions { gap: var(--size-1); }
+  .terminal-os .phone-controls > .reload-notice .window-tab-action { padding: 0 var(--size-4); }
+  .terminal-os .phone-controls > .reload-notice .window-tab-action[aria-label="Dismiss notification"] { min-width: var(--size-20); width: var(--size-20); padding: 0; }
+  .terminal-os .phone-controls[data-reload-notice="true"] > .phone-window-title { visibility: hidden; }
+  .terminal-os .phone-controls[data-reload-notice="true"] .phone-status-group > :not(.phone-more-trigger) { visibility: hidden; }
+  .terminal-os[data-look] .shell .phone-controls[data-reload-notice="true"] > .phone-status-group,
+  .terminal-os .phone-controls[data-reload-notice="true"] > .phone-status-group { background: transparent !important; border-color: transparent !important; box-shadow: none !important; backdrop-filter: none !important; pointer-events: none; }
+  .terminal-os[data-look] .shell .phone-controls[data-reload-notice="true"] > .phone-status-group > .phone-more-trigger,
+  .terminal-os .phone-controls[data-reload-notice="true"] > .phone-status-group > .phone-more-trigger { pointer-events: auto; height: var(--touch-target); border: var(--rule); border-radius: calc(22 * var(--px)); background: var(--panel); box-shadow: var(--window-shadow) !important; }
+  .terminal-os .phone-bar > .reload-notice { position: absolute; top: env(safe-area-inset-top); bottom: 0; left: var(--reload-notice-left, var(--density-pad-block)); right: var(--reload-notice-right, calc(var(--touch-target) + var(--density-gap))); z-index: 3; gap: var(--size-2); padding: 0 var(--size-4) 0 var(--size-8); justify-content: space-between; text-align: left; background: var(--chrome); }
+  .terminal-os .phone-bar[data-reload-notice="true"] > :not(.reload-notice):not([data-phone-local="desk-more"]) { visibility: hidden; }
   .terminal-os .shell.variant-a[data-phone-window="true"] { background: var(--panel); }
   .terminal-os .shell > .toast { align-items: center; padding-block: var(--density-pad-block); }
   .terminal-os .shell > .toast .window-tab-action { min-width: var(--touch-target); height: var(--touch-target); }
@@ -125,7 +131,6 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
     scroll-padding-bottom: var(--density-gap);
   }
   .terminal-os .shell[data-local-restarted="true"] > .desktop > .desktop-home { top: 0; }
-  .terminal-os .shell[data-reload-notice="true"] > .desktop > .desktop-home { top: 0; }
   .terminal-os .shell .window-frame :is(.room-shell[data-room-window],[data-window-id] .agent-terminal,.project-view,.settings-view,.skills-page,.files-list,.files-icons,.files-column,.vault-credentials-page,.vault-table-scroll,.room-section-items,.extensions-window,.workspace-extensions) {
     padding-bottom: var(--phone-prompt-reserve, 4rem); scroll-padding-bottom: var(--phone-prompt-reserve, 4rem);
   }

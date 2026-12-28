@@ -357,7 +357,6 @@ export const prototypeStyles = `
 .terminal-os .toast { position: relative; padding: var(--size-9) var(--size-12); border-bottom: var(--rule); background: var(--ink); color: var(--paper); }
 .terminal-os .shell > .toast { position: absolute; z-index: var(--z-toast); width: max-content; max-width: min(calc(var(--px) * 560), calc(100% - calc(var(--px) * 24))); border: var(--rule); border-radius: var(--density-radius); box-shadow: var(--window-shadow); }
 .terminal-os .variant-a[data-local-restarted="true"] { grid-template: "system system" var(--system-row-h) "dock notice" auto "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); }
-.terminal-os .variant-a[data-reload-notice="true"] { grid-template: "system system" var(--system-row-h) "dock notice" auto "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); }
 @media (max-width: 920px){ .variant-a { --prompt-h: calc(var(--px) * 76); grid-template: "system system" var(--top-h) "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); } }
 @media (max-width: 920px){ .terminal-os .desktop-home { padding: var(--size-22); } }
 .terminal-os .room-shell { position: relative; display: grid; width: 100%; height: 100%; min-width: 0; min-height: 0; }

@@ -117,7 +117,6 @@ html[data-route-shell="terminal"] { line-height: normal; }
 :root[data-theme="dark"] .terminal-os .toast { background: color-mix(in srgb, var(--accent) 16%, var(--chrome)); color: var(--ink); border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
 .terminal-os .toast.toast-download { align-items: center; }
 .terminal-os .browser-popout-shell[data-local-restarted="true"] { grid-template: "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
-.terminal-os .browser-popout-shell[data-reload-notice="true"] { grid-template: "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
 .terminal-os .toast .window-tab-action { width: auto; min-width: var(--size-24); padding: 0 var(--size-6); flex: 0 0 auto; color: inherit; }
 .terminal-os .toast .toast-open { width: auto; padding: 0 var(--size-4); }
 .terminal-os .ds-toast[data-undo-delete] { align-items: center; }
@@ -434,11 +433,18 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .signed-out-status .placeholder-view p:empty { display: none; }
 .terminal-os .local-restarted-notice { grid-area: notice; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 var(--density-pad-block); padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); background: var(--panel); color: var(--ink); line-height: 1.4; text-align: center; }
 .terminal-os .local-restarted-notice > span { color: var(--muted); }
-.terminal-os .reload-notice { grid-area: notice; display: flex; flex-wrap: nowrap; align-items: center; justify-content: center; gap: var(--density-pad-block) var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); background: var(--panel); color: var(--ink); line-height: 1.4; text-align: center; min-width: 0; }
+.terminal-os .system-bar-notice-slot { flex: 1 1 0; min-width: min(calc(var(--px) * 240), 32%); height: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.terminal-os .system-bar-notice-slot:empty { display: none; }
+.terminal-os .system-bar[data-reload-notice="true"] > .system-window-area:not(.collapsed) { flex: 0 1 auto; }
+.terminal-os .system-bar[data-reload-notice="true"] > .system-window-area:not(.collapsed) > .system-window-strip { width: auto; }
+.terminal-os .system-bar[data-reload-notice="true"] > .system-window-area.collapsed { flex: 0 0 auto; }
+.terminal-os .topbar-auto-hide .system-bar[data-reload-notice="true"] { border-bottom-color: var(--line); background: var(--chrome); transform: translateY(0); transition-delay: 0ms; }
+.terminal-os .reload-notice { display: flex; flex-wrap: nowrap; align-items: center; justify-content: center; gap: var(--density-pad-block) var(--density-gap); max-width: 100%; min-width: 0; padding: 0 var(--density-pad-inline); color: var(--ink); line-height: 1.3; text-align: center; }
 .terminal-os .reload-notice > .reload-notice-message { display: block; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .terminal-os .reload-notice > .reload-notice-message.reload-notice-split { display: inline-flex; align-items: baseline; text-overflow: clip; }
-.terminal-os .reload-notice-name { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .reload-notice-tail { flex: 0 0 auto; white-space: pre; }
+.terminal-os .reload-notice-prefix { flex: 0 0 auto; white-space: pre; }
+.terminal-os .reload-notice-name { min-width: 2ch; flex: 0 100 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .reload-notice-tail { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 .terminal-os .reload-notice-actions { display: inline-flex; align-items: center; gap: var(--density-pad-block); flex: 0 0 auto; }
 .terminal-os .reload-notice .window-tab-action { width: auto; min-width: var(--size-24); height: var(--size-24); padding: 0 var(--size-6); flex: 0 0 auto; color: inherit; }
 .terminal-os .kernel-status-dot.connecting, .terminal-os .kernel-status-dot.reconnecting { position: relative; background: transparent; color: var(--muted); }
@@ -451,7 +457,6 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .desk-card-preview { display: block; padding: 0; border: 0; cursor: var(--cursor-pointer); }
 .terminal-os .desk-preview-window[data-focused="true"] { border-color: color-mix(in srgb, var(--accent) 38%, var(--line)); }
 .terminal-os .shell.self-hosted { grid-template: "system" var(--system-row-h) "desktop" minmax(0, 1fr) / minmax(0, 1fr); }
-.terminal-os .shell.self-hosted[data-reload-notice="true"] { grid-template: "system" var(--system-row-h) "notice" auto "desktop" minmax(0, 1fr) / minmax(0, 1fr); }
 .terminal-os .agent-pane .freeform-user-message { margin: 0 0 var(--density-gap); }
 
 .terminal-os :is(.settings-kernel, .agent-option-choice) .kernel-choice-name { display: grid; gap: var(--size-2); min-width: 0; flex: 1; text-align: left; }
