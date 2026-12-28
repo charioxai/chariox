@@ -352,3 +352,93 @@ test("row 1912: a card whose code takes long does not leave the person without a
   await act(async () => { await new Promise(done => setTimeout(done, CARD_OPENING_WAIT_MS + 100)) })
   assert.deepEqual([page.titles(), page.sounds()], [["Question one"], 1])
 })
+
+test("row 2602: no duplicate banner while the same question stands with its buttons in the open Inbox; banner appears when Inbox is closed, filtered, or on another tab", async t => {
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { NotificationCenterWindow } = await import("./notification-center/notification-center-window.js")
+  const question = (id: string, title = `Question ${id}`, originKind: "assistant" | "room_agent" = "assistant") => ({
+    key: `k1:${id}`,
+    kernel: { id: "k1", name: "studio", availability: { listed: true, reachable: true } },
+    answerable: true,
+    card: {
+      kind: "needs_you", id, cardId: id, snoozedUntilMs: null, roomId: "room-1",
+      origin: originKind === "assistant"
+        ? { kind: "assistant", label: "Assistant 14", appId: null, appName: null, agentId: "a1", agentName: "Assistant 14", roomTitle: null, itemTarget: null }
+        : { kind: "room_agent", label: "Room Agent", appId: null, appName: null, agentId: "a2", agentName: "Room Agent", roomTitle: "Work", itemTarget: null },
+      interaction: {
+        id, kind: "choice", cardType: "Question", title, message: "Pick a colour", askerName: originKind === "assistant" ? "Assistant 14" : "Room Agent",
+        requestedAtMs: 1_700_000_000_000,
+        choices: [{ id: "blue", label: "Blue", style: "primary", requiresPasskey: false, unlock: null }, { id: "green", label: "Green", style: null, requiresPasskey: false, unlock: null }],
+        customChoice: null,
+      },
+    },
+  }) as unknown as InboxEntry
+  const kernel = { id: "k1" as KernelId, name: "studio", availability: { listed: true, reachable: true }, connectivity: { state: "connected" }, projects: [] }
+  const nav = {
+    kernels: { get: () => ({ byId: {}, order: [] }), subscribe: () => () => {} },
+    watchKernelResource: () => () => {},
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["navigator"]
+
+  for (const compact of [false, true]) {
+    await t.test(compact ? "phone" : "desktop", async st => {
+      const store = createDataStore({ principal: "person-1", persistence: null })
+      const inboxWindow = (entries: readonly InboxEntry[], active: boolean) => (
+        <DataProvider store={store}>
+          <NotificationCenterWindow
+            navigator={nav}
+            kernels={[kernel as never]}
+            machines={undefined}
+            entries={entries}
+            openRoom={() => {}}
+            openPage={() => {}}
+            openTurn={() => {}}
+            roomBrowser={undefined}
+            notify={() => {}}
+            active={active}
+          />
+        </DataProvider>
+      )
+      const page = await cardAndBanners(st, compact)
+      const q1 = question("color-1", "Color")
+      // 1. Inbox open on screen showing Color with its answer buttons: 0 banners, 1 chime.
+      await page.draw(inboxWindow([q1], true), [q1])
+      assert.ok(document.querySelector('[data-notification-center] [data-choice-id="blue"]'), "buttons stand in Inbox")
+      assert.deepEqual([page.titles(), page.seen, page.sounds()], [[], [], 1], "no duplicate banner over open Inbox")
+
+      // 2. Unrelated notice still banners while Inbox is open.
+      await page.draw(inboxWindow([q1, notice("mail", 20)], true), [q1, notice("mail", 20)])
+      assert.deepEqual([page.titles(), page.sounds()], [["Notice mail"], 2], "unrelated notice still banners")
+      await page.close()
+      assert.deepEqual(page.titles(), [])
+
+      // 3. When Inbox is not active, a new question DOES raise its banner.
+      const q2 = question("color-2", "Second question")
+      await page.draw(inboxWindow([q1, q2], false), [q1, q2])
+      assert.deepEqual([page.titles(), page.sounds()], [["Second question"], 3], "banner appears when Inbox is closed")
+
+      // 4. Opening Inbox while that banner stands takes the duplicate banner away at once.
+      await page.draw(inboxWindow([q1, q2], true), [q1, q2])
+      assert.deepEqual(page.titles(), [], "standing banner leaves once Inbox shows the question")
+
+      // 5. Filtering Inbox to "Room agents" hides Assistant questions, so a new Assistant question banners.
+      await act(async () => { document.querySelector<HTMLButtonElement>('[data-filter-menu="origin"]')!.click() })
+      await act(async () => { document.querySelector<HTMLButtonElement>('[data-origin-filter="room_agent"]')!.click() })
+      const qFiltered = question("color-filtered", "Filtered question", "assistant")
+      await page.draw(inboxWindow([q1, q2, qFiltered], true), [q1, q2, qFiltered])
+      assert.deepEqual(page.titles(), ["Filtered question"], "banner appears when question is hidden by active filter")
+      await page.close()
+
+      // 6. Switching away from Inbox tab (to Subscriptions) lets a new question banner; switching back clears it.
+      const subsTab = document.querySelector<HTMLButtonElement>('[data-center-tab="subscriptions"]')!
+      await act(async () => { subsTab.click() })
+      const q3 = question("color-3", "Third question", "room_agent")
+      await page.draw(inboxWindow([q1, q2, qFiltered, q3], true), [q1, q2, qFiltered, q3])
+      assert.deepEqual(page.titles(), ["Third question"], "banner appears when Notifications is on Subscriptions tab")
+
+      const inboxTab = document.querySelector<HTMLButtonElement>('[data-center-tab="inbox"]')!
+      await act(async () => { inboxTab.click() })
+      assert.deepEqual(page.titles(), [], "switching back to Inbox clears standing duplicate banner")
+    })
+  }
+})

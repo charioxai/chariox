@@ -40,6 +40,7 @@ import { KioskLinkContext } from "../shell-link.js"
 import { machinesStyles } from "../machines/machines-styles.js"
 import { MachineRowMenu } from "../machines/row-menu.js"
 import { usePasskeyHub } from "../passkey-context.js"
+import { useInboxQuestionsOnScreen } from "../passkey-card-on-screen.js"
 import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenMessagesContext, OpenPhoneContext, OpenSoftwareUpdateContext } from "../pane-turn-info.js"
 import { PlaceholderView } from "../programs/program-window.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
@@ -93,6 +94,19 @@ function machineDisplayName(machine: OutlineKernel): string {
   const machineName = machine.machineName?.trim()
   if (machineName && !machineName.startsWith("kernel-")) return machineName
   return "Machine"
+}
+
+function inboxGroupKey(entry: InboxEntry): string {
+  const machineLabel = machineDisplayName(entry.kernel)
+  return entry.card.origin.kind === "app"
+    ? `${machineLabel} › ${entry.card.origin.appName ?? entry.card.origin.label}`
+    : entry.card.origin.kind === "assistant"
+      ? `${machineLabel} › ${entry.card.origin.agentName ?? entry.card.origin.label}`
+      : entry.card.roomId === "kernel-access"
+        ? `${machineLabel} › ${runtimeCardCopy.kernel_access_grant.group_label}`
+        : entry.card.roomId === ""
+          ? machineLabel
+          : `${machineLabel} › ${entry.roomTitle ?? "Room"}`
 }
 
 const INITIAL_PHONE_CARDS = 6
@@ -514,6 +528,18 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     }
   }, [effectiveRenderLimit, needsYou, appCards, information, reconnecting])
 
+  const visibleQuestionKeys = useMemo(() => {
+    if (!active || tab !== "inbox") return [] as readonly string[]
+    return shownNeedsYou
+      .filter(entry =>
+        entry.card.kind === "needs_you"
+        && entry.answerable
+        && (!phone || !grouped || !folded.has(inboxGroupKey(entry))),
+      )
+      .map(entry => entry.key)
+  }, [active, tab, shownNeedsYou, phone, grouped, folded])
+  useInboxQuestionsOnScreen(visibleQuestionKeys)
+
   // Row 1386: unlocking from a lock-screen notification card without an external app/room target
   // opens Notifications focused directly on that card rather than the top of Inbox.
   useEffect(() => {
@@ -614,16 +640,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     if (!grouped) return <div className="center-card-grid">{shown.map(card)}</div>
     const groups = new Map<string, InboxEntry[]>()
     for (const entry of shown) {
-      const machineLabel = machineDisplayName(entry.kernel)
-      const key = entry.card.origin.kind === "app"
-        ? `${machineLabel} › ${entry.card.origin.appName ?? entry.card.origin.label}`
-        : entry.card.origin.kind === "assistant"
-          ? `${machineLabel} › ${entry.card.origin.agentName ?? entry.card.origin.label}`
-          : entry.card.roomId === "kernel-access"
-            ? `${machineLabel} › ${runtimeCardCopy.kernel_access_grant.group_label}`
-          : entry.card.roomId === ""
-            ? machineLabel
-            : `${machineLabel} › ${entry.roomTitle ?? "Room"}`
+      const key = inboxGroupKey(entry)
       groups.set(key, [...(groups.get(key) ?? []), entry])
     }
     return [...groups].map(([key, group]) => {

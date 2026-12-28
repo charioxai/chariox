@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The approval card this page shows and the requests that wait in it, so that on a phone no banner lies over what the person has to read
 // before Approve (Row 1912). The card and the banner are two chunks that load on their own; this is all they share.
-import { useLayoutEffect } from "react"
+import { useLayoutEffect, useRef } from "react"
 import { createStore, type PasskeyPopupEntry } from "@chariox/terminal-domain"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 
@@ -35,4 +35,32 @@ export const isInCard = (card: CardOnScreen, entry: InboxEntry): boolean => {
   if (entry.card.kind !== "needs_you") return false
   const { interaction, roomId } = entry.card
   return card.requests.some(request => request.interactionId === interaction.id && request.sessionId === roomId && (request.origin === undefined || request.origin === entry.kernel.id))
+}
+
+const inboxQuestionSets = new Map<symbol, ReadonlySet<string>>()
+/** Entry keys of `needs_you` questions currently standing visible with their buttons in an open Inbox window (Row 2602). */
+export const inboxQuestionsOnScreen = createStore<ReadonlySet<string>>(new Set())
+
+function publishInboxQuestions(): void {
+  const combined = new Set<string>()
+  for (const keys of inboxQuestionSets.values()) for (const key of keys) combined.add(key)
+  inboxQuestionsOnScreen.update(previous =>
+    previous.size === combined.size && [...combined].every(key => previous.has(key)) ? previous : combined,
+  )
+}
+
+/** Reports which `needs_you` question cards currently stand visible with their buttons in this Inbox view (Row 2602). */
+export function useInboxQuestionsOnScreen(keys: readonly string[]): void {
+  const owner = useRef<symbol | null>(null)
+  const signature = keys.join("\n")
+  useLayoutEffect(() => {
+    const token = (owner.current ??= Symbol("inbox-questions"))
+    if (keys.length === 0) inboxQuestionSets.delete(token)
+    else inboxQuestionSets.set(token, new Set(keys))
+    publishInboxQuestions()
+    return () => {
+      inboxQuestionSets.delete(token)
+      publishInboxQuestions()
+    }
+  }, [signature])
 }

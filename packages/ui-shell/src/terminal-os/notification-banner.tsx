@@ -19,7 +19,7 @@ import { notificationBannerStyles } from "./notification-banner-styles.js"
 
 warmHeadStyle("notification-banner", notificationBannerStyles)
 import type { RoomLaunch } from "./prepared-rooms.js"
-import { CARD_OPENING_WAIT_MS, cardOnScreen, isInCard } from "./passkey-card-on-screen.js"
+import { CARD_OPENING_WAIT_MS, cardOnScreen, inboxQuestionsOnScreen, isInCard } from "./passkey-card-on-screen.js"
 import { reportUiError } from "./ui-error.js"
 import type { InboxSnapshot } from "./use-notification-banners.js"
 import { isAppOwnRequest } from "./app-requests.js"
@@ -243,16 +243,20 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences }))
   }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences])
   const dismiss = useCallback((key: string) => { setQueue(previous => dismissBannerKey(previous, key)) }, [])
-  // One question, one place (Row 2602): while an approval card stands on screen (or its chunk is still loading),
-  // never raise a duplicate banner for the same request on phone or desktop. On the phone the card fills the screen,
-  // so unrelated non-urgent banners also wait (Row 1912) and only the newest comes when the card closes. All stay in the Inbox.
+  // One question, one place (Row 2602): while an approval card or open Inbox already shows this question with its
+  // buttons on screen (or its chunk is still loading), never raise a duplicate banner for the same request on phone
+  // or desktop. On the phone an approval card fills the screen, so unrelated non-urgent banners also wait (Row 1912)
+  // and only the newest comes when the card closes. All stay in the Inbox.
   const card = useStore(cardOnScreen), [late, setLate] = useState<string | null>(null)
+  const inboxQuestions = useStore(inboxQuestionsOnScreen)
   const cardActive = !hidden && card !== null && (card.open || late !== card.key)
   const holding = compact && cardActive
   const queued = queue.queue.flatMap(key => entries.find(item => item.key === key) ?? [])
-  const held = cardActive
-    ? queued.filter(item => holding ? !isUrgentBanner(item) : isInCard(card, item))
-    : []
+  const shownInInbox = (item: InboxEntry) => !hidden && item.card.kind === "needs_you" && inboxQuestions.has(item.key)
+  const held = queued.filter(item =>
+    shownInInbox(item)
+    || (cardActive && (holding ? !isUrgentBanner(item) : isInCard(card, item))),
+  )
   const entry = queued.find(item => !held.includes(item))
   const subscribeTalkAudio = useCallback((listener: () => void) => subscribeActiveTalkAudio(listener, storage), [storage])
   const readTalkSilent = useCallback(() => isActiveTalkAudio(storage), [storage])
@@ -270,10 +274,10 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
       if (!talkSilent && shouldPlayNotificationSound(item, preferences, { doNotDisturb, quietKernels })) sounds = true
     }
     if (sounds) playNotificationChime()
-  }, [hidden, cardActive, holding, queue, entries, entry, doNotDisturb, quietKernels, preferences, talkSilent])
+  }, [hidden, cardActive, holding, inboxQuestions, queue, entries, entry, doNotDisturb, quietKernels, preferences, talkSilent])
   // After the sound above. A request leaves the queue only when its card stands: one whose card does not load still gets its banner.
-  const waits = held.filter(item => !card || !isInCard(card, item)), newest = newestBanner(waits)
-  const done = held.filter(item => waits.includes(item) ? item !== newest : card?.open)
+  const waits = held.filter(item => !shownInInbox(item) && (!card || !isInCard(card, item))), newest = newestBanner(waits)
+  const done = held.filter(item => waits.includes(item) ? item !== newest : (shownInInbox(item) || card?.open))
   useEffect(() => { for (const item of done) dismiss(item.key) }, [done.map(item => item.key).join("\n"), dismiss])
   const overCard = holding && entry ? entry.key : null
   useEffect(() => { if (overCard !== null) setQueue(previous => bannerToFront(previous, overCard)) }, [overCard])
