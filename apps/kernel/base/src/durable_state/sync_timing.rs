@@ -24,6 +24,7 @@ struct TimedMethods {
     methods: ffi::sqlite3_io_methods,
     original: *const ffi::sqlite3_io_methods,
     dirty_bytes: Cell<u64>,
+    persistent: bool,
     #[cfg(test)]
     wal: bool,
 }
@@ -88,6 +89,7 @@ unsafe extern "C" fn open_file(
                     methods,
                     original,
                     dirty_bytes: Cell::new(0),
+                    persistent: flags & (ffi::SQLITE_OPEN_MAIN_DB | ffi::SQLITE_OPEN_WAL) != 0,
                     #[cfg(test)]
                     wal: flags & ffi::SQLITE_OPEN_WAL != 0,
                 }));
@@ -174,6 +176,11 @@ unsafe extern "C" fn write_file(
         return result;
     }
     record_io(result);
+    // SQLite discards the temporary copy. Its writes are progress but
+    // forcing them to disk would add an entire extra rewrite.
+    if !wrapper.persistent {
+        return result;
+    }
     // Keep each file's backlog small during VACUUM and checkpoint. This
     // supplements SQLite's own syncs without skipping or changing any of them.
     let bytes = wrapper.dirty_bytes.get().saturating_add(amount as u64);
