@@ -448,6 +448,7 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .desk-card-preview { display: block; padding: 0; border: 0; cursor: var(--cursor-pointer); }
 .terminal-os .desk-preview-window[data-focused="true"] { border-color: color-mix(in srgb, var(--accent) 38%, var(--line)); }
 .terminal-os .shell.self-hosted { grid-template: "system" var(--system-row-h) "desktop" minmax(0, 1fr) / minmax(0, 1fr); }
+.terminal-os .shell.self-hosted[data-reload-notice="true"] { grid-template: "system" var(--system-row-h) "notice" auto "desktop" minmax(0, 1fr) / minmax(0, 1fr); }
 .terminal-os .agent-pane .freeform-user-message { margin: 0 0 var(--density-gap); }
 
 .terminal-os :is(.settings-kernel, .agent-option-choice) .kernel-choice-name { display: grid; gap: var(--size-2); min-width: 0; flex: 1; text-align: left; }

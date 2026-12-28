@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shell-level toast and delete-Undo subscriptions isolated from the root shell component.
-import { memo, useContext, useLayoutEffect, useRef } from "react"
+import { memo, useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { agentsOfRoom, createStore, type Navigator } from "@chariox/terminal-domain"
 import type { ReloadNoticeProps } from "./data/ui-surface.js"
 import type { DownloadAnnouncement } from "./download-announcement.js"
@@ -10,27 +10,59 @@ import { ActionControl } from "./action-control.js"
 import { FloatingUndoToast } from "./floating-undo-toast.js"
 import { Icon } from "./icon.js"
 import { useMessagePlace } from "./message-place.js"
-import { Toast } from "./toast.js"
+import { NOTICE_TICK_MS, Toast, noticeInSight, noticeReadingTime } from "./toast.js"
 import { useStore } from "./use-store.js"
 
 const emptyAgentDeletes = createStore<ReturnType<Navigator["prompts"]["pendingDeletes"]["get"]>>([])
 
-export function ReloadNotice({ kernelId, name, older, onReload, onDismiss }: ReloadNoticeProps) {
+export function ReloadNotice({ kernelId, name, count, older, onReload, onDismiss }: ReloadNoticeProps) {
   const openUpdate = useContext(OpenSoftwareUpdateContext)
   const ref = useRef<HTMLDivElement>(null)
+  const [held, setHeld] = useState(false)
+  const message = older === "machine"
+    ? count > 1
+      ? `Update ${count} machines so agents can open Apps here.`
+      : `Update ${name} so agents can open Apps here.`
+    : older === "page"
+      ? count > 1
+        ? `This page is older than ${count} machines. Reload so agents can open Apps here.`
+        : `This page is older than ${name}. Reload so agents can open Apps here.`
+      : count > 1
+        ? `This page and ${count} machines disagree about the available actions. Agents cannot open Apps here.`
+        : `This page and ${name} disagree about the available actions. Agents cannot open Apps here.`
+  const dismissRef = useRef(onDismiss)
+  dismissRef.current = onDismiss
+  const remainingRef = useRef<number | null>(null)
+  if (remainingRef.current === null) remainingRef.current = noticeReadingTime(message)
   useLayoutEffect(() => {
     const shell = ref.current?.parentElement
     if (!shell || !shell.classList.contains("shell")) return
     shell.dataset.reloadNotice = "true"
     return () => { delete shell.dataset.reloadNotice }
   }, [])
-  const message = older === "machine"
-    ? `Update ${name} so agents can open Apps on this page.`
-    : older === "page"
-      ? `This page is older than ${name}. Reload it so agents can open Apps here.`
-      : `This page and ${name} disagree about the available actions. Agents cannot open Apps here.`
+  useEffect(() => {
+    if (held) return
+    const timer = setInterval(() => {
+      if (!noticeInSight(ref.current)) return
+      const left = (remainingRef.current ?? 0) - NOTICE_TICK_MS
+      remainingRef.current = left
+      if (left > 0) return
+      clearInterval(timer)
+      dismissRef.current()
+    }, NOTICE_TICK_MS)
+    return () => clearInterval(timer)
+  }, [held])
   return (
-    <div ref={ref} className="reload-notice" role="status" data-reload-notice="true">
+    <div
+      ref={ref}
+      className="reload-notice"
+      role="status"
+      data-reload-notice="true"
+      onPointerEnter={() => setHeld(true)}
+      onPointerLeave={() => setHeld(false)}
+      onFocus={() => setHeld(true)}
+      onBlur={() => setHeld(false)}
+    >
       <span>{message}</span>
       <span className="reload-notice-actions">
         {older === "machine" && openUpdate

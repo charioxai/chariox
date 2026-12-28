@@ -58,12 +58,48 @@ function workflowScope(doc: Document, state: ShellState, windowId?: string): HTM
 }
 
 const mismatchReloadPrefix = "chariox:ui-surface-mismatch-reload:"
+const mismatchReloadPageKey = `chariox:ui-surface-mismatch-reload-page:${LOCAL_DAEMON_PROTOCOL_VERSION}`
+const mismatchSeenStoragePrefix = "chariox:ui-surface-mismatch-seen:v1:"
+const MAX_SEEN_MISMATCH_KEYS = 200
 
 function mismatchReloadKey(kernelId: KernelId, protocol: number | null): string {
   return `${mismatchReloadPrefix}${kernelId}:${protocol ?? "unknown"}`
 }
 
-function clearMismatchReloadKeys(view: Window, kernelId: KernelId): void {
+function mismatchVersionPairKey(kernelId: KernelId, protocol: number | null): string {
+  return `${kernelId}:${protocol ?? "unknown"}:${LOCAL_DAEMON_PROTOCOL_VERSION}`
+}
+
+function mismatchSeenStorageKey(principal: string | null | undefined): string {
+  const scope = principal && principal.trim().length > 0 ? principal.trim() : "local"
+  return `${mismatchSeenStoragePrefix}${scope}`
+}
+
+function readSeenMismatchKeys(view: Window, storageKey: string): Set<string> {
+  try {
+    const raw = view.localStorage.getItem(storageKey)
+    if (!raw) return new Set()
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(parsed.filter((item): item is string => typeof item === "string" && item.length > 0))
+  } catch {
+    return new Set()
+  }
+}
+
+function writeSeenMismatchKeys(view: Window, storageKey: string, keysToAdd: readonly string[]): Set<string> {
+  const merged = readSeenMismatchKeys(view, storageKey)
+  for (const key of keysToAdd) merged.add(key)
+  const bounded = [...merged].slice(-MAX_SEEN_MISMATCH_KEYS)
+  try {
+    view.localStorage.setItem(storageKey, JSON.stringify(bounded))
+  } catch {
+    // Restricted or full storage falls back to in-memory dismissal for this loaded page.
+  }
+  return new Set(bounded)
+}
+
+function clearMismatchReloadKeys(view: Window, kernelId: KernelId, clearPageGuard: boolean): void {
   try {
     const prefix = `${mismatchReloadPrefix}${kernelId}:`
     const keys: string[] = []
@@ -72,6 +108,7 @@ function clearMismatchReloadKeys(view: Window, kernelId: KernelId): void {
       if (key?.startsWith(prefix)) keys.push(key)
     }
     for (const key of keys) view.sessionStorage.removeItem(key)
+    if (clearPageGuard) view.sessionStorage.removeItem(mismatchReloadPageKey)
   } catch {
     // Restricted storage contexts cannot read sessionStorage.
   }
@@ -79,7 +116,7 @@ function clearMismatchReloadKeys(view: Window, kernelId: KernelId): void {
 
 const activeCallSelector = "dialog.call-layer, [data-phone-incall], [data-call-state], [data-person-call-banner], [data-person-call-dock-layer], [data-incoming-call-banners]"
 
-/** Reloads at most once per (kernel, protocol) when no call or typed draft would be interrupted. */
+/** Reloads at most once per page version and (kernel, protocol) when no call or typed draft would be interrupted. */
 function tryAutoReloadOnce(view: Window, host: HTMLElement, reloadKey: string, reloadPage: () => void): boolean {
   const doc = host.ownerDocument
   if (doc.querySelector(activeCallSelector)) return false
@@ -91,8 +128,9 @@ function tryAutoReloadOnce(view: Window, host: HTMLElement, reloadKey: string, r
   const promptInput = host.querySelector<HTMLTextAreaElement>("[data-prompt-input]")
   if (promptInput && promptInput.value.trim().length > 0) return false
   try {
-    if (view.sessionStorage.getItem(reloadKey) === "1") return false
+    if (view.sessionStorage.getItem(reloadKey) === "1" || view.sessionStorage.getItem(mismatchReloadPageKey) === "1") return false
     view.sessionStorage.setItem(reloadKey, "1")
+    view.sessionStorage.setItem(mismatchReloadPageKey, "1")
   } catch {
     return false
   }
@@ -103,6 +141,7 @@ function tryAutoReloadOnce(view: Window, host: HTMLElement, reloadKey: string, r
 export interface ReloadNoticeProps {
   readonly kernelId: KernelId
   readonly name: string
+  readonly count: number
   readonly older: "machine" | "page" | null
   readonly onReload: () => void
   readonly onDismiss: () => void
@@ -114,6 +153,8 @@ export interface UiSurfaceProps {
   readonly outline: readonly OutlineKernel[]
   /** False in a pop-out and before the shell knows its person. */
   readonly enabled: boolean
+  /** Signed-in person scope for browser-stored notice dismissal (Row 2572). */
+  readonly principal?: string | null
   readonly context: ShellUiBaseContext | null
   readonly snapshot: ShellUiSnapshot | null
   /** Where the agents using this screen show; the shell draws its pill and pointer from it. */
@@ -129,7 +170,7 @@ export interface UiSurfaceProps {
 }
 
 /** Draws nothing unless a kernel refused this page's version, in which case it names the side that needs updating. */
-export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows, ReloadNotice, onReloadPage }: UiSurfaceProps): ReactElement | null {
+export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, principal, context, snapshot, presence, onSurfaceOpened, panelShows, ReloadNotice, onReloadPage }: UiSurfaceProps): ReactElement | null {
   const view = host.ownerDocument.defaultView!
   const data = useOptionalDataStore()
   const latest = useRef<ShellUiContext | null>(null)
@@ -159,8 +200,28 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
     latestSurfaceOpened.current = onSurfaceOpened
     latestReloadPage.current = onReloadPage ?? (() => view.location.reload())
   })
+  const seenStorageKey = mismatchSeenStorageKey(principal)
+  const latestSeenStorageKey = useRef(seenStorageKey)
+  latestSeenStorageKey.current = seenStorageKey
   const [mismatches, setMismatches] = useState<ReadonlyMap<KernelId, { readonly older: ReloadNoticeProps["older"]; readonly key: string }>>(() => new Map())
-  const [dismissedMismatchKeys, setDismissedMismatchKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const mismatchesRef = useRef(mismatches)
+  mismatchesRef.current = mismatches
+  const [seenMismatchKeys, setSeenMismatchKeys] = useState<ReadonlySet<string>>(() => readSeenMismatchKeys(view, seenStorageKey))
+  useEffect(() => {
+    setSeenMismatchKeys(readSeenMismatchKeys(view, seenStorageKey))
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== seenStorageKey) return
+      const stored = readSeenMismatchKeys(view, seenStorageKey)
+      setSeenMismatchKeys(current => {
+        if (event.key === null) return stored
+        const merged = new Set(current)
+        for (const item of stored) merged.add(item)
+        return merged.size === current.size ? current : merged
+      })
+    }
+    view.addEventListener("storage", onStorage)
+    return () => { view.removeEventListener("storage", onStorage) }
+  }, [view, seenStorageKey])
   const identity = useMemo(() => uiClientIdentity(view), [view])
   const uiHost = useMemo(() => createShellUiHost({
     context: () => latest.current, root: () => host.ownerDocument, presence,
@@ -177,22 +238,38 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
       const { protocol } = mismatch
       const older = protocol === null || !Number.isSafeInteger(protocol) || protocol <= 0 || protocol === LOCAL_DAEMON_PROTOCOL_VERSION
         ? null : protocol < LOCAL_DAEMON_PROTOCOL_VERSION ? "machine" : "page"
-      const key = mismatchReloadKey(mismatch.kernelId, mismatch.protocol)
+      const pairKey = mismatchVersionPairKey(mismatch.kernelId, mismatch.protocol)
+      const reloadKey = mismatchReloadKey(mismatch.kernelId, mismatch.protocol)
+      const storedSeen = readSeenMismatchKeys(view, latestSeenStorageKey.current)
+      if (storedSeen.size > 0) {
+        setSeenMismatchKeys(current => {
+          let changed = false
+          for (const item of storedSeen) {
+            if (!current.has(item)) { changed = true; break }
+          }
+          if (!changed) return current
+          const next = new Set(current)
+          for (const item of storedSeen) next.add(item)
+          return next
+        })
+      }
       setMismatches(current => {
+        const prev = current.get(mismatch.kernelId)
+        if (prev && prev.older === older && prev.key === pairKey) return current
         const next = new Map(current)
-        next.set(mismatch.kernelId, { older, key })
+        next.set(mismatch.kernelId, { older, key: pairKey })
         return next
       })
-      setDismissedMismatchKeys(current => {
-        if (!current.has(key)) return current
-        const next = new Set(current)
-        next.delete(key)
-        return next
-      })
-      if (older === "page") tryAutoReloadOnce(view, host, key, () => latestReloadPage.current())
+      if (older === "page" && !storedSeen.has(pairKey)) {
+        tryAutoReloadOnce(view, host, reloadKey, () => latestReloadPage.current())
+      }
     },
     onMismatchCleared: kernelId => {
-      clearMismatchReloadKeys(view, kernelId)
+      let clearPageGuard = true
+      for (const [id, entry] of mismatchesRef.current) {
+        if (id !== kernelId && entry.older === "page") { clearPageGuard = false; break }
+      }
+      clearMismatchReloadKeys(view, kernelId, clearPageGuard)
       setMismatches(current => {
         if (!current.has(kernelId)) return current
         const next = new Map(current)
@@ -328,17 +405,34 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
     lastPublishedRef.current = { hub, stateKey }
     hub.setState(uiState)
   }, [hub, snapshot, roomNotice, shows, browserChrome, links, identity, focusedAtMs, viewport, visibleRev, view])
-  // Each notice has one remedy and one machine. Dismissal leaves other
-  // mismatches pending, including ones which need the opposite remedy.
-  const visible = [...mismatches].find(([, entry]) => !dismissedMismatchKeys.has(entry.key))
-  if (!ReloadNotice || !visible) return null
-  const [kernelId, { key, older }] = visible
+  // Group unseen mismatches with the same remedy into one line so multiple older machines join
+  // the same notice in place rather than appearing one after another (Row 2572).
+  const unseen = [...mismatches.entries()].filter(([, entry]) => !seenMismatchKeys.has(entry.key))
+  if (!ReloadNotice || unseen.length === 0) return null
+  const activeOlder: ReloadNoticeProps["older"] =
+    unseen.some(([, entry]) => entry.older === "page")
+      ? "page"
+      : unseen.some(([, entry]) => entry.older === "machine")
+        ? "machine"
+        : null
+  const group = unseen.filter(([, entry]) => entry.older === activeOlder)
+  const [firstKernelId] = group[0]!
+  const groupKeys = group.map(([, entry]) => entry.key)
   return createElement(ReloadNotice, {
-    key,
-    kernelId,
-    name: outline.find(kernel => kernel.id === kernelId)?.name ?? kernelId,
-    older,
+    key: activeOlder ?? "unknown",
+    kernelId: firstKernelId,
+    name: outline.find(kernel => kernel.id === firstKernelId)?.name ?? firstKernelId,
+    count: group.length,
+    older: activeOlder,
     onReload: () => latestReloadPage.current(),
-    onDismiss: () => setDismissedMismatchKeys(current => new Set(current).add(key)),
+    onDismiss: () => {
+      const stored = writeSeenMismatchKeys(view, seenStorageKey, groupKeys)
+      setSeenMismatchKeys(current => {
+        const next = new Set(current)
+        for (const item of stored) next.add(item)
+        for (const item of groupKeys) next.add(item)
+        return next
+      })
+    },
   })
 })

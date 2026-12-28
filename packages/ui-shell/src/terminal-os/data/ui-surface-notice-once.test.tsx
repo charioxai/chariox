@@ -117,6 +117,15 @@ function createDomEnv(t: test.TestContext, sharedLocalStorage?: Map<string, stri
   t.mock.method(console, "error", () => {})
   t.mock.method(console, "debug", () => {})
   t.after(async () => {
+    Object.assign(globalThis, {
+      window: dom.window,
+      document: dom.window.document,
+      HTMLElement: dom.window.HTMLElement,
+      Element: dom.window.Element,
+      Node: dom.window.Node,
+      StorageEvent: dom.window.StorageEvent,
+      IS_REACT_ACT_ENVIRONMENT: true,
+    })
     await act(async () => { root.unmount() })
     dom.window.close()
     Object.assign(globalThis, prev)
@@ -133,6 +142,7 @@ async function renderSurface(
     readonly updates?: KernelId[]
     readonly onReloadPage?: () => void
     readonly snapshotRoomId?: string
+    readonly principal?: string | null
   } = {},
 ) {
   const snapshot = opts.snapshotRoomId
@@ -152,6 +162,7 @@ async function renderSurface(
           navigator={navigator}
           outline={outline}
           enabled={true}
+          principal={opts.principal}
           context={null}
           snapshot={snapshot}
           presence={createStore<UiPresence>(noPresence)}
@@ -462,4 +473,25 @@ test("Row 2572: page older than machine auto-reloads once, then obeys the same d
     onReloadPage: () => { reloads += 1 },
   })
   assert.equal(dom.window.document.querySelectorAll("[data-reload-notice]").length, 0, "dismissed older-page Reload notice must not come back after reload")
+})
+
+test("Row 2572: browser-stored dismissal is scoped per person", async t => {
+  const { dom, root, host } = createDomEnv(t)
+  const oldProtocol = LOCAL_DAEMON_PROTOCOL_VERSION - 1
+  const mac = createFakeKernel("mac-shared-browser", "Studio Mac", oldProtocol)
+  const kernels = new Map<KernelId, FakeKernel>([[mac.id, mac]])
+  const navigator = makeNavigator(kernels)
+
+  // Person A sees and dismisses the notice.
+  await renderSurface(root, host, navigator, [makeOutlineKernel(mac.id, mac.name, "connected", oldProtocol)], { principal: "person-a" })
+  const noticeA = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(noticeA, "person A sees notice once")
+  await act(async () => { noticeA.querySelector<HTMLButtonElement>("button[aria-label='Dismiss notification']")!.click() })
+  assert.equal(dom.window.document.querySelectorAll("[data-reload-notice]").length, 0)
+
+  // Person B signing into the same browser still sees the notice once.
+  await act(async () => { root.render(null) })
+  await settle()
+  await renderSurface(root, host, navigator, [makeOutlineKernel(mac.id, mac.name, "connected", oldProtocol)], { principal: "person-b" })
+  assert.ok(dom.window.document.querySelector("[data-reload-notice]"), "person B must still see the notice once in the same browser")
 })
