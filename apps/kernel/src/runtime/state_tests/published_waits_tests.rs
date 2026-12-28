@@ -489,3 +489,76 @@ fn a_message_released_to_an_idle_agent_leaves_the_published_room_when_delivery_f
     assert!(delivered.is_err(), "the delivery fails");
     assert_released_message_left(&f);
 }
+
+const WORKING: Row = (true, false, false);
+
+impl Waiting {
+    /// The first half of a full snapshot: the Room as read now, not yet published. A full snapshot
+    /// publishes it afterwards, and on a busy kernel others publish in between.
+    fn built(&self) -> RuntimeSession {
+        self.runtime
+            .owned
+            .session_snapshot_without_projection_update(&self.room)
+            .unwrap()
+    }
+
+    /// The second half, run late.
+    fn publish_late(&self, built: &RuntimeSession) {
+        self.runtime.owned.publish_projected_session(built);
+    }
+}
+
+#[test]
+fn a_room_read_before_a_turn_began_and_published_after_it_does_not_hide_the_turn() {
+    let f = Waiting::new();
+    f.yield_on_a_timer();
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    let before = f.built();
+    f.start_turn(f.first.id(), "wake-turn");
+    f.runtime.owned.update_session_projection(f.stored());
+    assert_eq!(f.row(&f.first), WORKING);
+    f.publish_late(&before);
+    assert_eq!(
+        f.row(&f.first),
+        WORKING,
+        "the older copy said it was waiting"
+    );
+}
+
+#[test]
+fn a_room_read_before_a_turn_ended_and_published_after_it_does_not_bring_the_turn_back() {
+    let f = Waiting::new();
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    let before = f.built();
+    f.app
+        .blocking_lock()
+        .prompt_owner_complete_active_prompt_only(&f.room, f.other.id())
+        .unwrap();
+    f.runtime.owned.update_session_projection(f.stored());
+    assert!(!f.row(&f.other).0);
+    f.publish_late(&before);
+    assert!(!f.row(&f.other).0, "the older copy said it was working");
+}
+
+#[test]
+fn a_room_read_before_a_wait_ended_and_published_after_it_does_not_bring_the_wait_back() {
+    let f = Waiting::new();
+    f.yield_on_a_timer();
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    let before = f.built();
+    assert!(!before.agent_wakes().is_empty());
+    f.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: "wake-published".into(),
+            room: f.room.clone(),
+            owner: f.owner.clone(),
+        })
+        .unwrap();
+    f.runtime.owned.session_snapshot(&f.room).unwrap();
+    let row = f.row(&f.first);
+    assert!(!row.1, "the timer ended");
+    f.publish_late(&before);
+    assert_eq!(f.row(&f.first), row, "the older copy still waited");
+}
