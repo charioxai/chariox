@@ -237,7 +237,10 @@ impl KernelRuntimeState {
             let leased = target.remote_execution().is_some();
             // Row 554: a queued message waits for a next turn that nothing will start for an idle agent
             // with nothing armed, so it starts that turn.
-            self.owned.release_queued_for_stranded(room, agent)?;
+            if self.owned.release_queued_for_stranded(room, agent)? {
+                // Released messages left the queue, whatever this delivery does next.
+                self.publish_messages_read(room, agent);
+            }
             let tasks = self
                 .owned
                 .durable_state_store

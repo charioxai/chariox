@@ -167,6 +167,8 @@ impl KernelRuntimeState {
         else {
             unreachable!()
         };
+        // The release took it out of the queue; a delivery that fails must not leave it listed.
+        self.publish_messages_read(session_id, agent);
         Box::pin(self.deliver_agent_inbox(session_id, agent)).await?;
         Ok(crate::app::KernelQueuedPromptSteer {
             prompt: queued_item(&event, PromptStatus::Dispatching),

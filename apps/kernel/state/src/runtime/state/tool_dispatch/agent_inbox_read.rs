@@ -179,8 +179,8 @@ impl KernelRuntimeState {
         }))
     }
 
-    /// A message the agent read, acknowledged or was steered with leaves the Room's queue, which
-    /// only a snapshot shows: built when the published Room still lists one for this agent.
+    /// A message released, read, acknowledged or steered in leaves the Room's queue, which only a
+    /// snapshot shows: built when the published Room still lists one for this agent.
     pub(crate) fn publish_messages_read(&self, room: &str, agent: &str) {
         let listed = self
             .owned
