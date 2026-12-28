@@ -715,6 +715,32 @@ fn account_copy_same_kernel_links_share_the_source_credential() {
                 "provider_account_copy_profile",
                 "synthetic",
             );
+            source_request(
+                &router,
+                serde_json::json!({"RemoveProviderAccountProfile":{
+                    "provider":provider, "account_profile":id
+                }}),
+            )
+            .await
+            .unwrap();
+            assert!(profiles.get("local", provider, id).is_err());
+            assert_eq!(
+                profiles
+                    .resolve_environment("local", provider, &source.profile_id)
+                    .unwrap(),
+                environment
+            );
+            assert!(
+                config
+                    .account_profile_registry_path()
+                    .parent()
+                    .unwrap()
+                    .join("provider-accounts/local")
+                    .join(provider)
+                    .join(&source.profile_id)
+                    .is_dir(),
+                "unlinking must not delete the source folder"
+            );
         }
     });
 }

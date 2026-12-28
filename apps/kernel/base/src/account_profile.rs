@@ -11273,6 +11273,17 @@ mod tests {
         let reopened = ProviderAccountProfileRegistry::open(&path).unwrap();
         reopened.finish_pending_account_removals(&config).unwrap();
         assert!(reopened.get("local", "claude", id).is_err());
+        let mut wrote = false;
+        assert!(reopened
+            .with_registered_login("local", "claude", id, || {
+                wrote = true;
+                Ok(())
+            })
+            .is_err());
+        assert!(
+            !wrote,
+            "a verification that started before removal cannot revive the credential"
+        );
         assert!(
             crate::provider::provider_account_credential_registered("local", "claude", id).unwrap()
         );
