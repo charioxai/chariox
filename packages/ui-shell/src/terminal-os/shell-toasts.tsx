@@ -8,6 +8,7 @@ import type { ShellNotice } from "./shell-notice.js"
 import { OpenSoftwareUpdateContext } from "./open-surface-contexts.js"
 import { ActionControl } from "./action-control.js"
 import { FloatingUndoToast } from "./floating-undo-toast.js"
+import { Icon } from "./icon.js"
 import { useMessagePlace } from "./message-place.js"
 import { Toast } from "./toast.js"
 import { useStore } from "./use-store.js"
@@ -16,23 +17,32 @@ const emptyAgentDeletes = createStore<ReturnType<Navigator["prompts"]["pendingDe
 
 export function ReloadNotice({ kernelId, name, older, onReload, onDismiss }: ReloadNoticeProps) {
   const openUpdate = useContext(OpenSoftwareUpdateContext)
-  if (older === "machine") return <Toast
-    message={`Update ${name} so agents can open Apps on this page.`}
-    persistent
-    action={openUpdate ? { label: "Software Update", onClick: () => openUpdate(kernelId), actionId: "settings.open" } : undefined}
-    onDismiss={onDismiss}
-  />
-  if (older === "page") return <Toast
-    message={`This page is older than ${name}. Reload it so agents can open Apps here.`}
-    persistent
-    action={{ label: "Reload", onClick: onReload, actionId: "shell.reload" }}
-    onDismiss={onDismiss}
-  />
-  return <Toast
-    message={`This page and ${name} disagree about the available actions. Agents cannot open Apps here.`}
-    persistent
-    onDismiss={onDismiss}
-  />
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const shell = ref.current?.parentElement
+    if (!shell || !shell.classList.contains("shell")) return
+    shell.dataset.reloadNotice = "true"
+    return () => { delete shell.dataset.reloadNotice }
+  }, [])
+  const message = older === "machine"
+    ? `Update ${name} so agents can open Apps on this page.`
+    : older === "page"
+      ? `This page is older than ${name}. Reload it so agents can open Apps here.`
+      : `This page and ${name} disagree about the available actions. Agents cannot open Apps here.`
+  return (
+    <div ref={ref} className="reload-notice" role="status" data-reload-notice="true">
+      <span>{message}</span>
+      <span className="reload-notice-actions">
+        {older === "machine" && openUpdate
+          ? <ActionControl action="settings.open"><button type="button" className="window-tab-action" data-action="settings.open" onClick={() => openUpdate(kernelId)}>Software Update</button></ActionControl>
+          : null}
+        {older === "page"
+          ? <ActionControl action="shell.reload"><button type="button" className="window-tab-action" data-action="shell.reload" onClick={onReload}>Reload</button></ActionControl>
+          : null}
+        {onDismiss ? <ActionControl action="notice.dismiss"><button type="button" className="window-tab-action" aria-label="Dismiss notification" onClick={onDismiss}><Icon name="close" /></button></ActionControl> : null}
+      </span>
+    </div>
+  )
 }
 
 export interface ShellToastsProps {

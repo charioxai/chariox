@@ -241,12 +241,14 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   // The page just loaded. A preceding release of the kernel rejects settings.open.
   linkStatus = { state: "ready", protocol: LOCAL_DAEMON_PROTOCOL_VERSION - 1 }
   await renderOnce(linkStatus.protocol!)
-  const machineToast = dom.window.document.querySelector(".toast")!
+  const machineNotice = dom.window.document.querySelector("[data-reload-notice]")!
+  assert.ok(machineNotice, "mismatch notice must render in dedicated notice row")
+  assert.equal(dom.window.document.querySelector(".toast"), null, "mismatch notice must not render as an overlaying .toast")
   assert.equal(reloads, 0, "an older machine cannot be fixed by reloading this page")
-  assert.doesNotMatch(machineToast.textContent ?? "", /reload/i)
-  assert.match(machineToast.textContent ?? "", /update.*studio/i)
-  assert.equal(machineToast.querySelector("[data-action='shell.reload']"), null)
-  const update = machineToast.querySelector<HTMLButtonElement>("[data-action='settings.open']")!
+  assert.doesNotMatch(machineNotice.textContent ?? "", /reload/i)
+  assert.match(machineNotice.textContent ?? "", /update.*studio/i)
+  assert.equal(machineNotice.querySelector("[data-action='shell.reload']"), null)
+  const update = machineNotice.querySelector<HTMLButtonElement>("[data-action='settings.open']")!
   await act(async () => update.click())
   assert.deepEqual(updates, ["studio"])
 
@@ -254,7 +256,9 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   await act(async () => root.render(null))
   linkStatus = { state: "ready", protocol: LOCAL_DAEMON_PROTOCOL_VERSION }
   await renderOnce(LOCAL_DAEMON_PROTOCOL_VERSION)
-  const unknown = dom.window.document.querySelector(".toast")!
+  const unknown = dom.window.document.querySelector("[data-reload-notice]")!
+  assert.ok(unknown, "catalogue disagreement notice must render in dedicated notice row")
+  assert.equal(dom.window.document.querySelector(".toast"), null, "mismatch notice must not render as an overlaying .toast")
   assert.match(unknown.textContent ?? "", /studio.*actions/i)
   assert.doesNotMatch(unknown.textContent ?? "", /reload|update|older|newer/i)
   assert.equal(reloads, 0)
@@ -266,10 +270,11 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   await renderOnce()
   assert.equal(reloads, 0, "must not auto-reload while the person has an unsent prompt draft")
   assert.equal(dom.window.sessionStorage.getItem(guardKey), null)
-  const draftToast = dom.window.document.querySelector(".toast")
-  assert.ok(draftToast, "mismatch notice must show while draft suppresses auto-reload")
-  assert.match(draftToast.textContent ?? "", /page is older than studio.*Reload/i)
-  const reloadBtn = draftToast.querySelector<HTMLButtonElement>("button[data-action='shell.reload']")
+  const draftNotice = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(draftNotice, "mismatch notice must show while draft suppresses auto-reload")
+  assert.equal(dom.window.document.querySelector(".toast"), null, "Reload notice must not render as an overlaying .toast")
+  assert.match(draftNotice.textContent ?? "", /page is older than studio.*Reload/i)
+  const reloadBtn = draftNotice.querySelector<HTMLButtonElement>("button[data-action='shell.reload']")
   assert.ok(reloadBtn, "notice must include a Reload button")
   await act(async () => { reloadBtn.click() })
   assert.equal(reloads, 1, "clicking Reload triggers onReloadPage")
@@ -289,7 +294,7 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
     await renderOnce()
     assert.equal(reloads, 0, `${label} must suppress automatic reload`)
     assert.equal(dom.window.sessionStorage.getItem(guardKey), null, `${label} must not consume the idle reload guard`)
-    assert.ok(dom.window.document.querySelector(".toast button[data-action='shell.reload']"), `${label} must still show the Reload notice`)
+    assert.ok(dom.window.document.querySelector("[data-reload-notice] button[data-action='shell.reload']"), `${label} must still show the Reload notice`)
     callFixture.remove()
   }
 
@@ -309,10 +314,10 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   await settle()
   await renderOnce()
   assert.equal(reloads, 1, "second mount with guard set must not reload-loop")
-  const fallbackToast = dom.window.document.querySelector(".toast")
-  assert.ok(fallbackToast, "persistent Reload notice must show when mismatch remains after auto-reload")
-  assert.match(fallbackToast.textContent ?? "", /reload/i)
-  assert.ok(fallbackToast.querySelector("button[data-action='shell.reload']"))
+  const fallbackNotice = dom.window.document.querySelector("[data-reload-notice]")
+  assert.ok(fallbackNotice, "persistent Reload notice must show when mismatch remains after auto-reload")
+  assert.match(fallbackNotice.textContent ?? "", /reload/i)
+  assert.ok(fallbackNotice.querySelector("button[data-action='shell.reload']"))
 
   // 5) Relay disconnect/reconnect while the same mismatch persists must keep the reload guard and never reload again.
   await act(async () => {
@@ -329,6 +334,6 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   // 6) After page/kernel match (protocol upgrade + successful RegisterUiSurface), notice and guard clear.
   rejectMismatch = false
   await renderOnce(LOCAL_DAEMON_PROTOCOL_VERSION)
-  assert.equal(dom.window.document.querySelector(".toast"), null, "notice clears once surface registers")
+  assert.equal(dom.window.document.querySelector("[data-reload-notice]"), null, "notice clears once surface registers")
   assert.equal(dom.window.sessionStorage.getItem(guardKey), null, "reload guard clears once surface registers")
 })
