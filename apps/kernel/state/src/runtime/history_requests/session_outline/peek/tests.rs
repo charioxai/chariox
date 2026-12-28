@@ -474,3 +474,74 @@ fn ten_long_unicode_and_escaped_titles_stay_under_four_kilobytes() {
         wire.len()
     );
 }
+
+#[test]
+fn row2984_read_entry_accepts_prompt_entry_ids_from_peek_for_inbox_and_usage_resume_turns() {
+    let store = Store::new("row2984-prompt-read");
+    let append_prompt = |sequence: u64, prompt_id: &str, text: &str| {
+        let mut entry = SessionHistoryEntry::user_prompt("room", "attachment", "agent", text);
+        entry.timestamp_ms = 1_000_000 + sequence * 1_000;
+        let ctx = HistoryEventTurnContext {
+            session_id: Some("room".into()),
+            agent_id: Some("agent".into()),
+            turn_id: Some(format!("turn-{sequence}")),
+            prompt_id: Some(prompt_id.into()),
+            provider_run_id: Some("run".into()),
+            ..HistoryEventTurnContext::default()
+        };
+        store
+            .store
+            .append(&HistoryEvent::transcript(sequence, &entry, ctx))
+            .expect("prompt event should append");
+    };
+
+    // 1. Agent-inbox wake prompt (is_internal_prompt_echo() == true, visible in outline/peek).
+    append_prompt(10_877, "agent-event-agent-10877", "Check lane progress");
+    // 2. Usage-resume prompt (is_internal_prompt_echo() == true, visible in outline/peek).
+    append_prompt(11_630, "usage-resume-11630", "Usage is back, work goes on");
+    // 3. Hidden internal correction echo (must stay hidden from both peek and read_entry).
+    append_prompt(11_700, "task-correction-11700", "internal correction text");
+
+    let peek = store.peek(10, None, 2_000_000);
+    let prompt_rows: Vec<_> = peek
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == Kind::Prompt)
+        .collect();
+    assert_eq!(
+        prompt_rows
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["history:10877:10877", "history:11630:11630"],
+        "peek exposes inbox and usage-resume prompts but hides correction echoes: {peek:?}"
+    );
+
+    let inbox_page = store.read("history:10877:10877", 0, 4_000);
+    assert_eq!(inbox_page.kind, Kind::Prompt);
+    assert_eq!(inbox_page.text, "Check lane progress");
+
+    let resume_page = store.read("history:11630:11630", 0, 4_000);
+    assert_eq!(resume_page.kind, Kind::Prompt);
+    assert_eq!(resume_page.text, "Usage is back, work goes on");
+
+    let hidden_err = read_entry(
+        &store.store,
+        &ReadAgentTranscriptEntryRequest {
+            session_id: "room".into(),
+            agent_id: "agent".into(),
+            entry_id: "history:11700:11700".into(),
+            offset: 0,
+            limit: None,
+        },
+        None,
+        &str::to_owned,
+    )
+    .unwrap_err();
+    assert!(
+        hidden_err
+            .to_string()
+            .contains("pass an entry_id from its peek"),
+        "hidden internal prompt echoes must remain unreadable: {hidden_err}"
+    );
+}

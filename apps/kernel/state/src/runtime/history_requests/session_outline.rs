@@ -199,6 +199,18 @@ fn load_blob_content_page(
     Ok(SessionHistoryBlobContentPage { blob_id, entries })
 }
 
+fn is_visible_internal_prompt_echo(event: &HistoryEvent) -> bool {
+    event.kind == HistoryEventKind::UserPrompt
+        && (event
+            .prompt_id
+            .as_deref()
+            .is_some_and(crate::session::is_agent_inbox_prompt_id)
+            || event
+                .prompt_id
+                .as_deref()
+                .is_some_and(crate::session::is_usage_resume_prompt_id))
+}
+
 /// What a row covering these sequences holds, as the pane shows it opened.
 fn load_blob_content_entries(
     operational_history: &OperationalHistoryStore,
@@ -218,7 +230,7 @@ fn load_blob_content_entries(
         .into_iter()
         .filter(|event| {
             !event.is_completion_check_turn()
-                && !event.is_internal_prompt_echo()
+                && (!event.is_internal_prompt_echo() || is_visible_internal_prompt_echo(event))
                 && !event.is_internal_dispatch_diagnostic()
         })
         .collect();
@@ -487,15 +499,7 @@ fn load_visible_outline_prompt_events(
         let oldest_sequence = candidates.first().map(|event| event.sequence);
         candidates.retain(|prompt| {
             !prompt.is_completion_check_turn()
-                && (!prompt.is_internal_prompt_echo()
-                    || prompt
-                        .prompt_id
-                        .as_deref()
-                        .is_some_and(crate::session::is_agent_inbox_prompt_id)
-                    || prompt
-                        .prompt_id
-                        .as_deref()
-                        .is_some_and(crate::session::is_usage_resume_prompt_id))
+                && (!prompt.is_internal_prompt_echo() || is_visible_internal_prompt_echo(prompt))
                 && !external_observed_tool_call_prompt(prompt)
                 && !external_recovery_envelope_prompt(prompt)
         });
