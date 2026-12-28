@@ -131,7 +131,7 @@ test("1090 the bar and Quick settings show the same battery fill and charging bo
 })
 
 for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "Files draft"], ["browser", "Browser draft"]] as const) {
-  test(`1090 the Desk after ${source} reaches the default assistant ${draft ? "and preserves the original draft" : "with no draft"}`, async t => {
+  test(`1090 the Desk after ${source} keeps the open Room ${draft ? "and preserves the original draft" : "with no draft"}`, async t => {
     const shell = await mount(t, { ...kiosk, beforeStart: codexConfigured })
     const { doc, kernel } = shell
     await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
@@ -141,10 +141,10 @@ for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "
       field().value = value
       field().dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }))
     })
-    const home = async (expectedPlaceholder = "Ask an assistant…") => {
+    const home = async (expectedDraft = draft) => {
       await act(async () => { swipe(doc.querySelector(".phone-home-edge")!, 907, 680) })
-      assert.equal(field().placeholder, expectedPlaceholder)
-      assert.equal(field().value, "")
+      assert.equal(field().placeholder, "Message reviewer…")
+      assert.equal(field().value, expectedDraft)
     }
     await shell.openRoom()
     assert.equal(field().placeholder, "Message reviewer…")
@@ -159,16 +159,16 @@ for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "
     const text = `Desk check after ${source} ${draft ? "with draft" : "without draft"}`
     await type(text)
     await shell.click("[data-action=send-prompt]")
-    await appears(() => kernel.requests.slice(start).find(request => "SubmitPrompt" in request), "the prompt goes to the assistant")
+    await appears(() => kernel.requests.slice(start).find(request => "SubmitPrompt" in request), "the prompt goes to the Room")
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
     const requests = kernel.requests.slice(start)
-    assert.equal(requests.filter(request => "Assistants" in request).length, 1)
+    assert.equal(requests.filter(request => "Assistants" in request).length, 0)
     const sends = requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string; prompt: string }] : [])
-    assert.deepEqual(sends.map(send => [send.session_id, send.target_agent_id, send.prompt]), [["hidden-assistant-1", "assistant-agent-1", text]])
-    await home("Ask Assistant…")
+    assert.deepEqual(sends.map(send => [send.session_id, send.target_agent_id, send.prompt]), [["room-1", "agent-1", text]])
+    await home("")
     await shell.openRoom()
     assert.equal(field().placeholder, "Message reviewer…")
-    assert.equal(field().value, draft)
+    assert.equal(field().value, "")
   })
 }
 

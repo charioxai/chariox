@@ -339,11 +339,20 @@ test("row 2429: unlocked phone keeps focused agent over an open App, stays unloc
   })
   assert.equal(asked.some(c => c.action === "lock"), false, "kiosk Power keydown must not lock immediately")
 
-  // Switch away from the Room to an App (Settings/Files/Browser): talk_to must NOT be cleared to empty/default Assistant.
+  // Return to the free Desk first (the Dock is occluded while Room covers it), then open an App and confirm it is in front:
+  // talk_to must NOT be cleared to empty/default Assistant.
   const talkToCountBeforeApp = talkToCalls().length
+  await shell.click(".phone-window-title")
+  await shell.click(".phone-switcher-surface")
   const dockTarget = shell.doc.querySelector<HTMLElement>("[data-dock-item='browser'], [data-dock-item='files'], [data-dock-item='settings']")
-  assert.ok(dockTarget, "dock app button must exist to switch away from Room")
+  assert.ok(dockTarget, "dock app button must exist on the free Desk to switch away from Room")
+  const appFeature = dockTarget.dataset.dockItem
   await shell.click("[data-dock-item='browser'], [data-dock-item='files'], [data-dock-item='settings']")
+  assert.equal(
+    shell.doc.querySelector(".window-frame[data-window-id]:not([hidden])")?.getAttribute("data-window-feature"),
+    appFeature,
+    "the tapped App itself must be in the visible window (not the Room)",
+  )
   await emitLock(lock)
   assert.equal(
     talkToCalls().slice(talkToCountBeforeApp).some(c => !(c.agent as { agent_id?: string } | undefined)?.agent_id),
@@ -423,78 +432,126 @@ function phoneAssistants() {
 const roomAgent = { session_id: "room-1", agent_id: "agent-1" }
 
 for (const compact of [true, false]) {
-  for (const scenario of ["close Work", "close Room", "Browser after closing Room", "App after closing Room", "restart Home", "first prompt"] as const) {
-    test(`row 2942: ${compact ? "phone" : "desktop"} ${scenario} uses the same recipient for the bar, Power and Send`, async t => {
-      const { first, second, url } = phoneAssistants()
-      const empty = scenario === "first prompt"
-      const shell = await mount(t, {
-        compact, localKernelId: id("k1"), url: compact ? url : "http://127.0.0.1:44123/terminal?local_ui=1",
-        beforeStart: parts => {
-          codexConfigured(parts)
-          parts.kernel.assistants = empty ? [] : [first, second]
-        },
-      })
-      const { kernel, doc, click } = shell
-      let focus: typeof roomAgent | undefined = scenario === "restart Home" || empty ? second.thread : undefined
-      const send = kernel.send.bind(kernel)
-      const writes: unknown[] = []
-      kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
-        const command = (request as { Device?: { command?: { op: string; action: string; agent?: typeof roomAgent } } }).Device?.command
-        if (command?.op !== "lock") return send<T>(request)
-        if (command.action === "talk_to") {
-          writes.push(command)
-          focus = command.agent
+  for (const subject of ["Room", "Work"] as const) {
+    for (const scenario of ["Browser", "App", "minimize", "close", "Home", "lock", "reload", "restart kernel", "delete", "restart Home", "first prompt"] as const) {
+      if (subject === "Work" && (scenario === "restart Home" || scenario === "first prompt")) continue
+      test(`row 2942: ${compact ? "phone" : "desktop"} ${subject} ${scenario} uses the same recipient for the bar, Power and Send`, async t => {
+        const { first, second, url } = phoneAssistants()
+        const empty = scenario === "first prompt"
+        const start = (storage?: Awaited<ReturnType<typeof mount>>["storage"]) => mount(t, {
+          storage,
+          compact, localKernelId: id("k1"), url: compact ? url : "http://127.0.0.1:44123/terminal?local_ui=1",
+          beforeStart: parts => {
+            codexConfigured(parts)
+            parts.kernel.assistants = empty ? [] : [first, second]
+          },
+        })
+        let shell = await start()
+        let { kernel, doc, click } = shell
+        let focus: typeof roomAgent | undefined = scenario === "restart Home" || empty ? second.thread : undefined
+        const writes: unknown[] = []
+        const connect = async () => {
+          const send = kernel.send.bind(kernel)
+          kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+            const command = (request as { Device?: { command?: { op: string; action: string; agent?: typeof roomAgent } } }).Device?.command
+            if (command?.op !== "lock") return send<T>(request)
+            if (command.action === "talk_to") {
+              writes.push(command)
+              focus = command.agent
+            }
+            const lock = { ...locked, locked: false, chariox_locked: false, talk_while_locked: true, talk_to: focus }
+            return { Device: { result: { op: "lock", lock } } } as T
+          }
+          await act(async () => kernel.setStatus({ state: "ready", protocol: 1117 }))
+          await refresh()
         }
-        const lock = { ...locked, locked: false, chariox_locked: false, talk_while_locked: true, talk_to: focus }
-        return { Device: { result: { op: "lock", lock } } } as T
-      }
-      const refresh = async () => {
-        await act(async () => { await kernel.pushResources() })
-        await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
-      }
-      const input = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
-      assert.equal(writes.length, 0)
-      await act(async () => kernel.setStatus({ state: "ready", protocol: 1117 }))
-      await refresh()
-      if (scenario === "close Work") {
-        await click("[data-dock-start]")
+        const lockSnapshot = (closed: boolean) => act(async () => {
+          const lock = { ...locked, locked: closed, chariox_locked: closed, talk_while_locked: true, talk_to: focus }
+          kernel.emit({
+            event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: "lock-" + closed,
+            body: { snapshot: { data: { result: { op: "lock", lock } } } },
+          } as never)
+        })
+        const refresh = async () => {
+          await act(async () => { await kernel.pushResources() })
+          await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+        }
+        const input = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+        assert.equal(writes.length, 0)
+        await connect()
+        let expected: typeof roomAgent | undefined
+        if (subject === "Work") {
+          await click("[data-dock-start]")
+          await refresh()
+          const work = [...doc.querySelectorAll("button")].find(button => button.textContent?.includes("Work"))
+          assert.ok(work)
+          await act(async () => { work.click() })
+          expected = second.thread
+        } else if (!empty && scenario !== "restart Home") {
+          await shell.openRoom()
+          expected = roomAgent
+        }
+        if (expected) {
+          await refresh()
+          assert.deepEqual(focus, expected)
+          if (scenario === "close") {
+            if (compact && subject === "Room") await click(".phone-more-trigger")
+            await click(!compact ? "[data-focused='true'] [data-action='close-window']"
+              : subject === "Room" ? "[data-action='phone-close-window']" : "[aria-label='Close assistant']")
+          } else if (scenario === "delete") {
+            if (subject === "Room") kernel.removedIds.add("agent-1")
+            else kernel.assistants = [first]
+            await act(async () => { kernel.emit({ event: "room_list_rows_changed" }) })
+            expected = undefined
+          } else if (scenario === "lock") {
+            await lockSnapshot(true)
+            assert.deepEqual(focus, expected)
+            await lockSnapshot(false)
+          } else if (scenario !== "restart kernel") {
+            if (!compact) await click("[data-focused='true'] [data-action='minimize-window']")
+            else if (scenario === "Home" || subject === "Work") await act(async () => { doc.dispatchEvent(new doc.defaultView!.Event("chariox:phone-home")) })
+            else {
+              await click(".phone-window-title")
+              await click(".phone-switcher-surface")
+            }
+          }
+          await refresh()
+          if (scenario === "Browser") await click("[data-dock-item='browser']")
+          if (scenario === "App" || scenario === "reload") await click("[data-dock-item='files']")
+          if (scenario === "reload") {
+            await refresh()
+            await shell.dispose()
+            shell = await start(shell.storage)
+            ;({ kernel, doc, click } = shell)
+            await connect()
+          }
+        }
+        if (scenario.startsWith("restart kernel")) {
+          focus = undefined
+          await lockSnapshot(false)
+        }
         await refresh()
-        const work = [...doc.querySelectorAll("button")].find(button => button.textContent?.includes("Work"))
-        assert.ok(work)
-        await act(async () => { work.click() })
+        assert.equal(input().placeholder, expected === roomAgent ? "Message reviewer…" : expected ? "Ask Work…" : empty ? "Ask an assistant…" : "Ask Assistant…")
+        assert.deepEqual(focus, expected)
+        if (!expected) assert.deepEqual(writes.at(-1), { op: "lock", action: "talk_to" })
+        const forPower = focus
+        kernel.startedPromptId = "row-2942"
+        await act(async () => {
+          input().value = "Hello"
+          input().dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }))
+        })
+        await click("[data-action=send-prompt]")
         await refresh()
-        assert.equal(input().placeholder, "Ask Work…")
-        assert.deepEqual(focus, second.thread)
-        await click(compact ? "[aria-label='Close assistant']" : "[data-focused='true'] [data-action='close-window']")
-      } else if (scenario.endsWith("Room")) {
-        await shell.openRoom()
-        await refresh()
-        assert.match(input().placeholder, /reviewer/)
-        assert.ok(!shell.storage.values.has("chariox.os.v1.prompt-focus.person-1"), "Room focus is not saved")
-        assert.deepEqual(focus, roomAgent)
-        if (compact) await click(".phone-more-trigger")
-        await click(compact ? "[data-action='phone-close-window']" : "[data-focused='true'] [data-action='close-window']")
-        await refresh()
-        if (scenario.startsWith("Browser")) await click("[data-dock-item='browser']")
-        if (scenario.startsWith("App")) await click("[data-dock-item='files']")
-      }
-      await refresh()
-      assert.equal(input().placeholder, empty ? "Ask an assistant…" : "Ask Assistant…")
-      assert.deepEqual(writes.at(-1), { op: "lock", action: "talk_to" })
-      const forPower = focus
-      kernel.startedPromptId = "row-2942"
-      await act(async () => {
-        input().value = "Hello"
-        input().dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }))
+        const assistants = kernel.assistants.filter(row => row.is_default)
+        assert.equal(assistants.length, 1)
+        if (!empty) assert.deepEqual(assistants[0]!.thread, first.thread)
+        const sends = kernel.requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string }] : [])
+        assert.deepEqual(sends.map(req => ({ session_id: req.session_id, agent_id: req.target_agent_id })), [forPower ?? assistants[0]!.thread])
+        if (scenario === "close") {
+          assert.ok(doc.querySelector(subject === "Room" ? "[data-room-view]" : compact ? "[aria-label='Close assistant']" : "[data-window-feature='assistants']"), "Send reopens the conversation")
+        }
       })
-      await click("[data-action=send-prompt]")
-      await refresh()
-      const assistants = kernel.assistants.filter(row => row.is_default)
-      assert.equal(assistants.length, 1)
-      if (!empty) assert.deepEqual(assistants[0]!.thread, first.thread)
-      const sends = kernel.requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string }] : [])
-      assert.deepEqual(sends.map(req => ({ session_id: req.session_id, agent_id: req.target_agent_id })), [forPower ?? assistants[0]!.thread])
-    })
+    }
   }
 }
 

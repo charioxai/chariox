@@ -384,11 +384,20 @@ async fn a_person_whose_default_is_gone_gets_their_first_assistant_back_as_defau
     let (provider, model) = CHOICES;
     let (first, _) = ensured(&router).await;
     let create = serde_json::json!({ "action": "create", "provider": provider, "model": model });
-    let AssistantsResult::Created { assistant: second } = assistants(&router, create).await else {
+    let AssistantsResult::Created { assistant: second } = assistants(&router, create.clone()).await
+    else {
         panic!("a second assistant")
     };
+    let AssistantsResult::Created { assistant: third } = assistants(&router, create).await else {
+        panic!("a third assistant")
+    };
+    assert_ne!(third.assistant_id, second.assistant_id);
     let delete = serde_json::json!({ "action": "delete", "assistant_id": first.assistant_id });
     assistants(&router, delete).await;
+    assert_eq!(
+        listed_default(&router, 2).await.as_deref(),
+        Some(second.assistant_id.as_str())
+    );
     let (next, created) = ensured(&router).await;
     assert!(!created);
     assert!(next.is_default);
@@ -1291,7 +1300,15 @@ async fn hiding_default_assistant_routes_to_first_visible_and_unhide_restores_it
     };
     assert!(!second.is_default);
 
-    // Hide the default assistant while a second visible assistant exists.
+    let AssistantsResult::Created { assistant: third } = assistants(
+        &router,
+        serde_json::json!({"action":"create","provider":provider,"model":model}),
+    )
+    .await
+    else {
+        panic!("third assistant")
+    };
+    // Hide the default assistant while two others are visible.
     owner(
         &router,
         serde_json::json!({
@@ -1308,7 +1325,7 @@ async fn hiding_default_assistant_routes_to_first_visible_and_unhide_restores_it
     // The list marks the first visible assistant as default so the page routes home prompts to it
     // instead of offering a new assistant.
     let visible = listed(&router).await;
-    assert_eq!(visible.len(), 1);
+    assert_eq!(visible.len(), 2);
     assert_eq!(visible[0].assistant_id, second.assistant_id);
     assert!(visible[0].is_default);
     assert_eq!(visible[0].default_since_ms, Some(0));
@@ -1341,6 +1358,7 @@ async fn hiding_default_assistant_routes_to_first_visible_and_unhide_restores_it
         vec![
             (first.assistant_id.as_str(), true),
             (second.assistant_id.as_str(), false),
+            (third.assistant_id.as_str(), false),
         ]
     );
 }
@@ -2253,12 +2271,12 @@ async fn row_2552_assistant_hidden_context_carries_owner_name_from_my_card_or_pr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn row_2392_first_created_assistant_never_becomes_default_by_itself() {
-    let home = crate::test_support::TestWorktree::new("assistants_row2392_no_auto_default");
+async fn row_2942_first_created_assistant_is_default_until_another_is_selected() {
+    let home = crate::test_support::TestWorktree::new("assistants_row2942_first_default");
     let router = router_on(&home);
     let (provider, model) = CHOICES;
 
-    // Creating the first assistant on a machine without make_default=true must not mark it default.
+    // Creating the first assistant on a machine marks it even without make_default=true.
     let AssistantsResult::Created { assistant: first } = assistants(
         &router,
         serde_json::json!({
@@ -2269,19 +2287,13 @@ async fn row_2392_first_created_assistant_never_becomes_default_by_itself() {
     else {
         panic!("first assistant should create")
     };
-    assert!(
-        !first.is_default,
-        "first created assistant must not become default by itself"
+    assert!(first.is_default);
+    assert!(first.default_since_ms.is_some());
+    assert_eq!(
+        listed_default(&router, 1).await.as_deref(),
+        Some(first.assistant_id.as_str())
     );
-    assert_eq!(first.default_since_ms, None);
 
-    // Listing assistants must also keep it unmarked when no default has been set on this machine.
-    let listed_after_first = listed(&router).await;
-    assert_eq!(listed_after_first.len(), 1);
-    assert!(!listed_after_first[0].is_default);
-    assert_eq!(listed_after_first[0].default_since_ms, None);
-
-    // Creating a second assistant with omitted make_default also leaves no default set.
     let AssistantsResult::Created { assistant: second } = assistants(
         &router,
         serde_json::json!({
@@ -2294,12 +2306,9 @@ async fn row_2392_first_created_assistant_never_becomes_default_by_itself() {
     };
     assert!(!second.is_default);
     assert_eq!(second.default_since_ms, None);
-    assert!(
-        listed(&router)
-            .await
-            .iter()
-            .all(|item| !item.is_default && item.default_since_ms.is_none()),
-        "no assistant on the machine becomes default until somebody sets one"
+    assert_eq!(
+        listed_default(&router, 2).await.as_deref(),
+        Some(first.assistant_id.as_str())
     );
 
     // Explicitly setting the default marks only the chosen assistant.
@@ -2341,7 +2350,7 @@ async fn row_2392_first_created_assistant_never_becomes_default_by_itself() {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn row_2392_press_to_talk_uses_first_visible_assistant_without_storing_default() {
+async fn row_2942_press_to_talk_uses_the_same_first_default_as_the_bar() {
     let home = crate::test_support::TestWorktree::new("assistants_row2392_press_to_talk");
     let router = router_on(&home);
     let (provider, model) = CHOICES;
@@ -2356,28 +2365,19 @@ async fn row_2392_press_to_talk_uses_first_visible_assistant_without_storing_def
     else {
         panic!("first assistant should create")
     };
-    assert!(!first.is_default);
-    assert_eq!(first.default_since_ms, None);
-
+    assert!(first.is_default);
     let runtime_state = router.runtime_state();
     let owner_id = runtime_state.kernel_owner_user_id();
-
-    // Double-press and Hey phone resolve the first visible assistant even when no default is stored.
-    let agent = runtime_state.talk_agent(&owner_id).expect(
-        "double-press must fall back to the first visible assistant when no default is stored",
-    );
+    let agent = runtime_state
+        .talk_agent(&owner_id)
+        .expect("first assistant");
     assert_eq!(agent.session_id, first.thread.session_id);
     assert_eq!(agent.agent_id, first.thread.agent_id);
     assert_eq!(agent.name, first.name);
-
-    // Falling back for talk_agent must NOT persist a default on this machine.
-    let after = listed(&router).await;
-    assert_eq!(after.len(), 1);
-    assert!(
-        !after[0].is_default,
-        "talk_agent fallback must not store a default"
+    assert_eq!(
+        listed_default(&router, 1).await.as_deref(),
+        Some(first.assistant_id.as_str())
     );
-    assert_eq!(after[0].default_since_ms, None);
 
     // Once an explicit default exists, talk_agent prefers it; hiding it falls back to first visible.
     let AssistantsResult::Created { assistant: second } = assistants(
@@ -2444,7 +2444,7 @@ async fn row_2942_first_spoken_prompt_makes_one_default_for_power_and_hey_phone(
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn row_2942_double_press_uses_live_focus_then_the_default_after_restart() {
+async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and_talk() {
     async fn device_screen(
         router: &CommandRouter,
         value: serde_json::Value,
@@ -2464,7 +2464,7 @@ async fn row_2942_double_press_uses_live_focus_then_the_default_after_restart() 
         router.dispatch(command, request).await
     }
 
-    let home = crate::test_support::TestWorktree::new("assistants_row2942_restart");
+    let home = crate::test_support::TestWorktree::new("assistants_row2507_restart");
     let mut config = DaemonConfig::for_tests();
     config.user_config_path = home.path().join("config.toml");
     let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap()));
@@ -2538,17 +2538,6 @@ async fn row_2942_double_press_uses_live_focus_then_the_default_after_restart() 
         })
     );
 
-    let owner_id = router.runtime_state.kernel_owner_user_id();
-    assert_eq!(
-        router
-            .runtime_state
-            .press_to_talk_target_for_test(&owner_id),
-        Some((
-            second.thread.session_id.clone(),
-            second.thread.agent_id.clone(),
-            second.name.clone()
-        ))
-    );
     drop(router);
     drop(app);
 
@@ -2560,6 +2549,7 @@ async fn row_2942_double_press_uses_live_focus_then_the_default_after_restart() 
     let status_req = serde_json::json!({
         "Device": { "command": { "op": "lock", "action": "status" } }
     });
+    // Unlocked device screen receives the persisted talk_to; remote clients do not.
     let LocalDaemonResponse::Device {
         result: crate::local::DeviceResult::Lock { lock: local_lock },
     } = device_screen(&restarted, status_req.clone(), true)
@@ -2568,7 +2558,14 @@ async fn row_2942_double_press_uses_live_focus_then_the_default_after_restart() 
     else {
         panic!("expected DeviceResult::Lock")
     };
-    assert_eq!(local_lock.talk_to, None);
+    assert_eq!(
+        local_lock.talk_to,
+        Some(crate::local::LockTalkAgent {
+            session_id: second.thread.session_id.clone(),
+            agent_id: second.thread.agent_id.clone(),
+        }),
+        "restarted kernel must return persisted talk_to to its own unlocked screen"
+    );
     let LocalDaemonResponse::Device {
         result: crate::local::DeviceResult::Lock { lock: remote_lock },
     } = device_screen(&restarted, status_req.clone(), false)
@@ -2582,20 +2579,21 @@ async fn row_2942_double_press_uses_live_focus_then_the_default_after_restart() 
         "remote screens must not receive the device's local talk_to"
     );
 
+    // Double press (press_to_talk::talk_agent) must still route to Studio, not default Assistant.
     let owner_id = restarted.runtime_state.kernel_owner_user_id();
     assert_eq!(
         restarted
             .runtime_state
             .press_to_talk_target_for_test(&owner_id),
         Some((
-            first.thread.session_id.clone(),
-            first.thread.agent_id.clone(),
-            first.name.clone(),
+            second.thread.session_id.clone(),
+            second.thread.agent_id.clone(),
+            "Studio".to_owned(),
         )),
-        "after kernel restart, double press must go to the default assistant"
+        "after kernel restart, double press must still go to the chosen second assistant"
     );
 
-    // While locked, LockState.talk_to is omitted from status, and double press still goes to the default.
+    // While locked, LockState.talk_to is omitted from status, yet double press still goes to Studio.
     device_screen(
         &restarted,
         serde_json::json!({ "Device": { "command": { "op": "lock", "action": "lock" } } }),
@@ -2621,9 +2619,9 @@ async fn row_2942_double_press_uses_live_focus_then_the_default_after_restart() 
             .runtime_state
             .press_to_talk_target_for_test(&owner_id),
         Some((
-            first.thread.session_id.clone(),
-            first.thread.agent_id.clone(),
-            first.name.clone(),
+            second.thread.session_id.clone(),
+            second.thread.agent_id.clone(),
+            "Studio".to_owned(),
         ))
     );
 
