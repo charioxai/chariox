@@ -714,8 +714,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const explicitFocus = !!assistantFocus || (recipient.kind === "shell" && !!recipient.pin)
   const followsDefault = !explicitFocus && !!activeAssistant && !!phoneFocus.phone && activeAssistant.kernel_id !== phoneFocus.phone
   const reportedDefault = phoneFocus.reported?.follows_default ? phoneFocus.reported.kernel_id as KernelId | undefined : undefined
+  // A provisional first assistant has timestamp zero. It cannot displace an offline default.
+  const markedElsewhere = activeAssistant?.is_default && (activeAssistant.default_since_ms ?? 0) > 0 &&
+    activeAssistant.kernel_id !== reportedDefault && roomsOf(rooms, activeAssistant.kernel_id).phase.state === "ready"
   const awaitingDefault = !explicitFocus && reportedDefault &&
-    (directory.state === "loading" || roomsOf(rooms, reportedDefault).phase.state !== "ready")
+    (directory.state === "loading" || (!markedElsewhere && roomsOf(rooms, reportedDefault).phase.state !== "ready"))
   const talkFocus = pending || heldAssistant || target.kind === "none" || awaitingDefault ? undefined
     : explicitFocus || followsDefault ? agent ?? undefined : null
   const targetKernelForRestart = agent?.kernelId ?? (target.kind === "workflowNode" ? target.node.kernelId : target.kind === "newRoom" ? target.kernelId ?? selectedMachine : selectedMachine)

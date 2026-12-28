@@ -137,11 +137,7 @@ impl KernelRuntimeState {
             service: &self.remote_spoken,
             root: Some(&root),
         };
-        let device = self.device_services();
-        let local_guard = device.is_locked() && device.is_pin_configured();
-        if local_guard {
-            device.spoken_turns().add(&root);
-        }
+        // The phone owns the PIN question. The destination's own screen stays untouched.
         let prompt = crate::session::PromptQueueItem::new(
             &root,
             attachment,
@@ -149,7 +145,9 @@ impl KernelRuntimeState {
             &start.words,
             crate::session::PromptStatus::Queued,
         )
-        .with_hidden_system_context(if local_guard || start.requires_phone_pin {
+        // Keep the guarded root even when this queues with Room tools disabled.
+        .with_durable_operation(&root, format!("spoken:{}", start.request_id))
+        .with_hidden_system_context(if start.requires_phone_pin {
             SPOKEN_WHILE_LOCKED
         } else {
             SPOKEN_ANSWER_BRIEF

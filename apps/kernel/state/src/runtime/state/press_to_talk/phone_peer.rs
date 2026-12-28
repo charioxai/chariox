@@ -167,6 +167,7 @@ impl Phone<'_> {
         let mut answer = String::new();
         let mut waiting = None;
         let mut cancel = device.subscribe_pin_wait_cancelled();
+        cancel.borrow_and_update();
         let mut lock = device.subscribe_lock_changes();
         loop {
             let read = Operation::Read {
@@ -216,7 +217,7 @@ impl Phone<'_> {
                     }
                 } else {
                     // A PIN clears Chariox's lock. The shell can still be locked.
-                    !cancel.has_changed().unwrap_or(true) && !device.is_locked()
+                    !pin_cancelled(&mut cancel, waiting.as_ref(), &question) && !device.is_locked()
                 };
                 if !matches!(
                     session
@@ -239,6 +240,18 @@ impl Phone<'_> {
             }
         }
     }
+}
+
+fn pin_cancelled(
+    cancel: &mut tokio::sync::watch::Receiver<u64>,
+    waiting: Option<&Question>,
+    question: &Question,
+) -> bool {
+    if waiting != Some(question) {
+        // This question never displayed a pad. Ignore a dismissal from the previous one.
+        cancel.borrow_and_update();
+    }
+    cancel.has_changed().unwrap_or(true)
 }
 
 impl Session<'_> {

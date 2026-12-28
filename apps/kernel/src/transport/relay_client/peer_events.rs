@@ -142,11 +142,18 @@ pub(super) async fn receive_event(
             if runtime.same_owner_peer_user_id(identity).is_some()
                 && state.read().await.speech.is_some()
             {
+                let sender = decrypted.sender_public_key.as_str();
+                {
+                    let mut current = state.write().await;
+                    refresh_spoken_key(&mut current, from_daemon_id, Some(sender))?;
+                }
                 let key =
                     resolve_projection_target_public_key(router, state, from_daemon_id).await?;
-                if key == decrypted.sender_public_key {
-                    runtime.receive_spoken(identity, event).await;
+                if key != sender {
+                    return Err(peer_identity_changed(from_daemon_id));
                 }
+                claim_verified_sender(state, from_daemon_id, sender).await?;
+                runtime.receive_spoken(identity, event).await;
             }
         }
         return Ok(());
@@ -161,27 +168,7 @@ pub(super) async fn receive_event(
             .as_deref()
             == Some(sender_public_key.as_str());
     if authenticated_sender && !stable_sender_id.trim().is_empty() {
-        let already_pinned = state
-            .read()
-            .await
-            .pinned_peer_public_key(stable_sender_id)
-            .as_deref()
-            == Some(sender_public_key.as_str());
-        if !already_pinned
-            && !crate::config::DaemonConfig::claim_relay_peer_public_key(
-                stable_sender_id,
-                &sender_public_key,
-            )?
-        {
-            return Err(peer_identity_changed(stable_sender_id));
-        }
-        if !state
-            .write()
-            .await
-            .claim_peer_public_key(stable_sender_id, &sender_public_key)
-        {
-            return Err(peer_identity_changed(stable_sender_id));
-        }
+        claim_verified_sender(state, stable_sender_id, &sender_public_key).await?;
     }
     let event =
         serde_json::from_slice::<RelayPeerEvent>(&decrypted.plaintext).map_err(|error| {
@@ -220,6 +207,40 @@ fn peer_identity_changed(stable_sender_id: &str) -> DaemonError {
         operation: "bind relay peer event sender",
         message: format!("authenticated relay peer `{stable_sender_id}` changed its public key"),
     }
+}
+
+async fn claim_verified_sender(
+    state: &Arc<RwLock<RelayClientState>>,
+    peer: &str,
+    key: &str,
+) -> Result<(), DaemonError> {
+    let pinned = state.read().await.pinned_peer_public_key(peer);
+    if pinned.as_deref() != Some(key)
+        && !crate::config::DaemonConfig::claim_relay_peer_public_key(peer, key)?
+    {
+        return Err(peer_identity_changed(peer));
+    }
+    if !state.write().await.claim_peer_public_key(peer, key) {
+        return Err(peer_identity_changed(peer));
+    }
+    Ok(())
+}
+
+// The first outgoing probe refreshes discovery. A verified incoming sender may
+// invalidate an old discovery result, but never a key pinned by the owner.
+fn refresh_spoken_key(
+    state: &mut RelayClientState,
+    peer: &str,
+    sender: Option<&str>,
+) -> Result<(), DaemonError> {
+    if let Some(pin) = state.pinned_peer_public_key(peer) {
+        if sender.is_some_and(|key| key != pin) {
+            return Err(peer_identity_changed(peer));
+        }
+    } else if sender.is_none() || state.peer_public_key(peer).as_deref() != sender {
+        state.forget_peer_public_key(peer);
+    }
+    Ok(())
 }
 
 async fn resolve_projection_target_public_key(
@@ -280,6 +301,13 @@ pub(super) fn speech_link(
             let (Some(router), Some(state)) = (router.upgrade(), state.upgrade()) else {
                 break;
             };
+            use crate::transport::relay_peer::spoken::{Body, Operation};
+            if matches!(&event.body, Body::Request(Operation::Probe)) {
+                let mut current = state.write().await;
+                if refresh_spoken_key(&mut current, &event.destination, None).is_err() {
+                    continue;
+                }
+            }
             let Ok(key) =
                 resolve_projection_target_public_key(&router, &state, &event.destination).await
             else {

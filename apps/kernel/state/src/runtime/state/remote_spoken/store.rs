@@ -94,23 +94,51 @@ pub(super) fn origin(db: &Connection, parents: &[&str]) -> Result<Option<String>
     Ok(origin)
 }
 
+fn bind(db: &Connection, root: &str, id: &str) -> Result<()> {
+    match guard(db, id)? {
+        Some(other) if other != root => return Err(rusqlite::Error::InvalidQuery),
+        Some(_) => {}
+        None => {
+            db.execute(
+                "INSERT INTO spoken_origins(prompt,root) VALUES(?1,?2)",
+                params![id, root],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn inherit(db: &mut Connection, parents: &[&str], children: &[&str]) -> Result<()> {
     let tx = db.transaction()?;
     if let Some(root) = origin(&tx, parents)? {
         for id in children {
-            match guard(&tx, id)? {
-                Some(other) if other != root => return Err(rusqlite::Error::InvalidQuery),
-                Some(_) => {}
-                None => {
-                    tx.execute(
-                        "INSERT INTO spoken_origins(prompt,root) VALUES(?1,?2)",
-                        params![id, root],
-                    )?;
-                }
-            }
+            bind(&tx, &root, id)?;
         }
     }
     tx.commit()
+}
+
+/// Always bind the new prompt. Only steer an active turn if its origin is compatible.
+pub(super) fn bind_message(
+    db: &mut Connection,
+    sender: &str,
+    prompt: &str,
+    active: Option<&str>,
+) -> Result<bool> {
+    let tx = db.transaction()?;
+    let Some(root) = guard(&tx, sender)? else {
+        return Ok(true);
+    };
+    bind(&tx, &root, prompt)?;
+    let mut compatible = true;
+    if let Some(id) = active {
+        match guard(&tx, id)? {
+            Some(other) => compatible = other == root,
+            None => bind(&tx, &root, id)?,
+        }
+    }
+    tx.commit()?;
+    Ok(compatible)
 }
 
 const SCHEMA: &str = "

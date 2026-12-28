@@ -54,6 +54,19 @@ impl KernelRuntimeState {
         store::inherit(&mut db, parents, children).map_err(|_| refusal())
     }
 
+    pub(in crate::runtime::state) fn bind_phone_message(
+        &self,
+        sender: &str,
+        prompt: &str,
+        active: Option<&str>,
+    ) -> Result<bool, DaemonError> {
+        let mut db = self.spoken_db()?;
+        if !store::installed(&db).map_err(|_| refusal())? {
+            return Ok(true);
+        }
+        store::bind_message(&mut db, sender, prompt, active).map_err(|_| refusal())
+    }
+
     /// Deliver only a contiguous batch from one phone turn. An incompatible
     /// urgent message must wait for the active turn to finish instead of steering it.
     pub(in crate::runtime::state) fn bind_phone_inbox(
@@ -83,10 +96,10 @@ impl KernelRuntimeState {
         let mut keep = 0;
         for row in batch.iter() {
             let ids = inbox_parents(row);
-            if store::origin(&db, &ids).map_err(|_| refusal())? != origin {
-                break;
+            match store::origin(&db, &ids) {
+                Ok(next) if next == origin => keep += 1,
+                _ => break,
             }
-            keep += 1;
         }
         batch.truncate(keep);
         if origin.is_some() {
