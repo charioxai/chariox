@@ -1,4 +1,4 @@
-//! Measure SQLite's actual sync calls without changing its durability policy.
+//! Measure SQLite file progress and bound dirty data between writer syncs.
 use std::cell::Cell;
 use std::ffi::{c_char, c_int};
 use std::sync::OnceLock;
@@ -23,6 +23,7 @@ struct TimedVfs {
 struct TimedMethods {
     methods: ffi::sqlite3_io_methods,
     original: *const ffi::sqlite3_io_methods,
+    dirty_bytes: Cell<u64>,
     #[cfg(test)]
     wal: bool,
 }
@@ -86,6 +87,7 @@ unsafe extern "C" fn open_file(
                 let wrapper = Box::into_raw(Box::new(TimedMethods {
                     methods,
                     original,
+                    dirty_bytes: Cell::new(0),
                     #[cfg(test)]
                     wal: flags & ffi::SQLITE_OPEN_WAL != 0,
                 }));
@@ -168,16 +170,44 @@ unsafe extern "C" fn write_file(
             }
         });
     }
-    record_io(result)
+    if result != ffi::SQLITE_OK {
+        return result;
+    }
+    record_io(result);
+    // Keep each file's backlog small during VACUUM and checkpoint. This
+    // supplements SQLite's own syncs without skipping or changing any of them.
+    let bytes = wrapper.dirty_bytes.get().saturating_add(amount as u64);
+    wrapper.dirty_bytes.set(bytes);
+    let threshold = 64 * 1024 * 1024;
+    #[cfg(test)]
+    let threshold = if SLOW_SYNC
+        .try_with(|dirty| dirty.get().is_some())
+        .unwrap_or(false)
+    {
+        64 * 1024
+    } else {
+        threshold
+    };
+    if bytes >= threshold
+        && WRITER
+            .try_with(|writer| writer.get().is_some())
+            .unwrap_or(false)
+    {
+        // SAFETY: this is the same open file. sync_file calls the native
+        // method directly and returns failures to SQLite as write failures.
+        return unsafe { sync_file(file, ffi::SQLITE_SYNC_NORMAL) };
+    }
+    result
 }
 
 unsafe extern "C" fn sync_file(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     // SAFETY: xOpen installed TimedMethods on this file; SQLite serializes I/O
     // on a connection. No callbacks borrow the wrapper across xClose.
-    let original = unsafe { (*((*file).pMethods.cast::<TimedMethods>())).original };
+    let wrapper = unsafe { &*((*file).pMethods.cast::<TimedMethods>()) };
+    let original = wrapper.original;
     let started = Instant::now();
     #[cfg(test)]
-    if unsafe { (*((*file).pMethods.cast::<TimedMethods>())).wal } {
+    if wrapper.wal {
         let _ = SLOW_SYNC.try_with(|dirty| {
             if let Some(bytes) = dirty.get() {
                 dirty.set(Some(0));
@@ -186,6 +216,9 @@ unsafe extern "C" fn sync_file(file: *mut ffi::sqlite3_file, flags: c_int) -> c_
         });
     }
     let result = unsafe { ((*original).xSync.unwrap())(file, flags) };
+    if result == ffi::SQLITE_OK {
+        wrapper.dirty_bytes.set(0);
+    }
     let elapsed = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     SYNC_US.with(|total| total.set(total.get().saturating_add(elapsed)));
     record_io(result)
