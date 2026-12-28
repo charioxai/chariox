@@ -1,9 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Row 1409 & Row 2507: what the page of a phone's own screen does for talking to the phone while unlocked
-// and keeping the chosen assistant persisted in the kernel across kernel and page restarts.
-import { useEffect, useState } from "react"
-import { deviceLockResource, kernelTalksWhileLocked, type KernelId, type LockTalkAgent, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { useEffect, useRef } from "react"
+import { deviceLockResource, kernelTalksWhileLocked, type AgentRef, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
 import { sendDeviceLockAction } from "./data/use-lock-enforcement.js"
 import { useOptionalResource } from "./data/use-resource.js"
@@ -18,45 +16,20 @@ export const talkWhileLockedReadyUse = "Press the power button twice and speak. 
 /** How "Hey phone" works in Settings. */
 export const heyPhoneWhileLockedUse = "Say \"Hey phone\", then what you want. It listens only on this phone and answers only your voice. Pauses during calls."
 
-function sameTalkAgent(a: LockTalkAgent | null | undefined, b: LockTalkAgent | null | undefined): boolean {
-  if (!a && !b) return true
-  if (!a || !b) return false
-  return a.session_id === b.session_id && a.agent_id === b.agent_id
-}
-
-/**
- * Syncs which agent this phone talks to with its kernel (surviving kernel and page restarts)
- * and returns the persisted kernel target (`undefined` until the unlocked lock state loads).
- * Pass `agent === undefined` while the page is still restoring from the kernel so a reload never clobbers `talk_to`.
- */
-export function useTalkWhileLocked(
-  navigator: Navigator,
-  outline: readonly OutlineKernel[],
-  phone: KernelId | null,
-  agent: { readonly kernelId: KernelId; readonly sessionId: string; readonly agentId: string } | null | undefined,
-): LockTalkAgent | null | undefined {
-  const kernel = phone ? outline.find(entry => entry.id === phone) : undefined
-  const able = kernel !== undefined && kernelTalksWhileLocked(kernel)
-  const lock = useOptionalResource(deviceLockResource, able ? phone : null, undefined)
-  const state = lock?.state === "data" ? lock.data : null
-  const unlocked = state !== null && !state.locked && state.enforced_for_client
-  const savedTalkTo: LockTalkAgent | null | undefined = unlocked ? (state.talk_to ?? null) : undefined
-  // Without a local target, keep the last focused agent stored by this phone.
-  const desired = agent && agent.kernelId === phone
-    ? { session_id: agent.sessionId, agent_id: agent.agentId }
-    : undefined
-  const [told, setTold] = useState<string | null>(null)
-  const now = desired === undefined ? null : JSON.stringify([phone, desired?.session_id ?? null, desired?.agent_id ?? null])
+/** Only the local, unlocked screen owns focus. No focus lets the kernel use its default. */
+export function useTalkWhileLocked(navigator: Navigator, kernel: OutlineKernel | undefined, agent: AgentRef | null | undefined) {
+  const phone = kernel && kernelTalksWhileLocked(kernel) ? kernel.id : null
+  const lock = useOptionalResource(deviceLockResource, phone, undefined)
+  const unlocked = lock?.state === "data" && !lock.data.locked && lock.data.enforced_for_client
+  const pending = useRef(Promise.resolve())
   useEffect(() => {
-    if (!phone || !unlocked || desired === undefined || now === null || told === now) return
-    if (told === null && sameTalkAgent(desired, savedTalkTo)) {
-      setTold(now)
-      return
-    }
-    sendDeviceLockAction(navigator, phone, { action: "talk_to", agent: desired })
-      .then(() => setTold(now), error => reportUiError("device.lock.talk_to", error))
-  }, [navigator, phone, unlocked, told, now, desired?.session_id, desired?.agent_id, savedTalkTo?.session_id, savedTalkTo?.agent_id])
-  // A machine that started again no longer knows it.
-  useEffect(() => { if (!able) setTold(null) }, [able])
-  return savedTalkTo
+    if (!phone || !unlocked || agent === undefined) return
+    const action = agent?.kernelId === phone
+      ? { action: "talk_to" as const, agent: { session_id: agent.sessionId, agent_id: agent.agentId } }
+      : { action: "talk_to" as const }
+    // A close must arrive after the focus it clears, even over a slow connection.
+    pending.current = pending.current.then(async () => {
+      await sendDeviceLockAction(navigator, phone, action)
+    }).catch(error => reportUiError("device.lock.talk_to", error))
+  }, [navigator, phone, unlocked, agent === undefined, agent?.kernelId, agent?.sessionId, agent?.agentId])
 }
