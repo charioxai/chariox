@@ -559,7 +559,7 @@ test("Row 2572 point 1: phone 390px uses compact one-row wording, Update button,
   ])
   const multi = dom.window.document.querySelector("[data-reload-notice]")
   assert.ok(multi, "phone notice stays visible for three older machines")
-  assert.equal(multi.querySelector(".reload-notice-message")?.textContent, "3 machines need an update")
+  assert.equal(multi.querySelector(".reload-notice-message")?.textContent, "3 older machines")
   assert.equal(multi.querySelector("[data-action='settings.open']")?.textContent, "Update")
 
   // Phone without a Software Update button keeps only "X needs an update" / "3 machines need an update" (no dash or trailing note).

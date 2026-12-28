@@ -78,7 +78,7 @@ export function ReloadNotice({ kernelId, name, count, older, canUpdateInSoftware
     if (showUpdateButton) {
       if (compact) {
         if (count > 1) {
-          messageText = `${count} machines need an update`
+          messageText = `${count} older machines`
         } else {
           messageText = `${name} needs an update`
           splitName = name
