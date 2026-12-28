@@ -615,11 +615,13 @@ pub fn execute(
             let _ = response.send(reclaim_pages(connection, max_pages));
         }
         StorageMaintenanceRequest::RewriteFile { give_way, response } => {
-            let health = Arc::clone(health);
-            let write_waits = give_way.then_some(move || health.write_waits());
             let _ = response.send(
-                messages::forget::rewrite_file(connection, write_waits)
-                    .map_err(|error| sql_error("durable_state.maintenance.rewrite_file", error)),
+                messages::forget::rewrite_file(
+                    connection,
+                    &health.interrupt_rewrite_for_waiter,
+                    give_way,
+                )
+                .map_err(|error| sql_error("durable_state.maintenance.rewrite_file", error)),
             );
         }
     }

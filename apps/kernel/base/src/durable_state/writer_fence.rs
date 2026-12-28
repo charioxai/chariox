@@ -40,9 +40,9 @@ impl DurableKernelStateStore {
     }
 }
 
-/// Allow the same two minutes as a prompt history write. This is the outer
-/// bound for shared state, independent of shorter cancellable inbox requests.
-const STATE_REPLY_LIMIT: Duration = Duration::from_secs(120);
+/// Silence since the last dispatch or SQLite progress, independent of
+/// shorter cancellable inbox requests. Long rewrites have no total deadline.
+const STATE_SILENCE_LIMIT: Duration = Duration::from_secs(120);
 
 impl DurableStateWriter {
     pub fn await_response<T>(&self, receiver: Receiver<T>) -> Result<T, &'static str> {
@@ -51,11 +51,41 @@ impl DurableStateWriter {
 }
 
 impl DurableWriterHealth {
+    pub(super) fn note_progress(&self) {
+        let epoch = self.progress_epoch.get_or_init(Instant::now);
+        self.progress_ns
+            .store(epoch.elapsed().as_nanos() as u64, Ordering::Release);
+    }
+
+    fn wait_while_progressing<T>(
+        &self,
+        receiver: &Receiver<T>,
+        limit: Duration,
+    ) -> Result<T, mpsc::RecvTimeoutError> {
+        let started = Instant::now();
+        let epoch = *self.progress_epoch.get_or_init(Instant::now);
+        let mut remaining = limit;
+        loop {
+            match wait_for_writer_reply(receiver, remaining) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let last =
+                        epoch + Duration::from_nanos(self.progress_ns.load(Ordering::Acquire));
+                    remaining = limit.saturating_sub(started.max(last).elapsed());
+                    if remaining.is_zero() {
+                        // Include an answer which arrived while we inspected the clock.
+                        return receiver.recv_timeout(Duration::ZERO);
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub(super) fn await_response<T>(&self, receiver: Receiver<T>) -> Result<T, &'static str> {
-        let limit = STATE_REPLY_LIMIT;
+        let limit = STATE_SILENCE_LIMIT;
         #[cfg(test)]
         let limit = self.test_reply_limit.get().copied().unwrap_or(limit);
-        match await_writer_response_timeout(receiver, limit) {
+        match self.wait_while_progressing(&receiver, limit) {
             Ok(reply) => Ok(reply),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(
                 "The state writer stopped before replying. Check the saved state before retrying.",
@@ -65,7 +95,7 @@ impl DurableWriterHealth {
                 // owner notice and restart recovery reconcile that one outcome.
                 self.reply_timed_out.store(true, Ordering::Release);
                 self.stop_uncertain("durable_state.reply_timeout");
-                Err("The disk did not answer in time. The write may have committed. Check the disk, restart the kernel and check the saved state before retrying.")
+                Err("The state writer stopped making progress. The write may have committed. Check the disk, restart the kernel and check the saved state before retrying.")
             }
         }
     }

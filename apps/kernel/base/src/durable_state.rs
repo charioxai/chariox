@@ -263,6 +263,9 @@ pub struct DurableWriterHealth {
     #[cfg(test)]
     test_reply_limit: std::sync::OnceLock<Duration>,
     reply_timed_out: AtomicBool,
+    progress_epoch: std::sync::OnceLock<Instant>,
+    progress_ns: AtomicU64,
+    interrupt_rewrite_for_waiter: AtomicBool,
     fatal: AtomicBool,
     /// Set with `fatal` only when a commit's outcome is unknown, not at an
     /// ordinary writer shutdown.
@@ -2230,6 +2233,25 @@ fn run_durable_writer_with(
     deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
 ) {
     let _stopped = writer_fence::MarkStopped(health.clone());
+    // SQLite has one progress handler per connection. Share it with the
+    // interruptible rewrite, including its original 100-instruction cadence.
+    let observing = health.clone();
+    if connection
+        .progress_handler(
+            100,
+            Some(move || {
+                observing.note_progress();
+                observing
+                    .interrupt_rewrite_for_waiter
+                    .load(Ordering::Relaxed)
+                    && observing.write_waits()
+            }),
+        )
+        .is_err()
+    {
+        health.stop_uncertain("durable_state.install_progress_handler");
+        return;
+    }
     let mut storage = storage_full::StorageProbe::new(&connection);
     let mut pending = None;
     loop {
@@ -2246,6 +2268,9 @@ fn run_durable_writer_with(
         if health.fatal.load(Ordering::Acquire) {
             break;
         }
+        // A short statement may never reach the SQLite callback. Dispatch
+        // also proves the queue moved. Enqueue and timer ticks prove nothing.
+        health.note_progress();
         let _cpu = crate::runtime::cpu_attribution::CpuScope::enter(
             crate::runtime::cpu_attribution::CpuSubsystem::Durable,
         );
@@ -4288,6 +4313,13 @@ pub fn await_writer_response<T>(receiver: Receiver<T>) -> Result<T, mpsc::RecvEr
 /// the writer is congested rather than waiting indefinitely.
 pub fn await_writer_response_timeout<T>(
     receiver: Receiver<T>,
+    timeout: Duration,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    wait_for_writer_reply(&receiver, timeout)
+}
+
+fn wait_for_writer_reply<T>(
+    receiver: &Receiver<T>,
     timeout: Duration,
 ) -> Result<T, mpsc::RecvTimeoutError> {
     let observation = crate::runtime::request_metrics::RequestObservation::current();
