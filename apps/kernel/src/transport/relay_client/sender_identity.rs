@@ -101,6 +101,26 @@ pub(super) fn validate_optional_daemon_sender(
     Ok(())
 }
 
+/// Unlike leased projections, speech never trusts cached direct links or a Machine assertion.
+pub(super) fn spoken_sender<'a>(
+    relay: bool,
+    sender: &str,
+    identity: Option<&'a RelayCallerIdentity>,
+    wire: &EncryptedRelayPayload,
+) -> Option<&'a RelayCallerIdentity> {
+    let id = require_bound_kernel_sender(identity, wire).ok()?;
+    (relay
+        && !sender.trim().is_empty()
+        && id.subject == sender
+        && !sender.starts_with("slice:")
+        && !sender.contains(":peer-tmp:")
+        && id
+            .token_id
+            .as_deref()
+            .is_some_and(|token| !token.is_empty()))
+    .then_some(id)
+}
+
 /// Requires the sender-bound Kernel identity used by managed context transfer.
 pub(super) fn require_bound_kernel_sender<'a>(
     caller_identity: Option<&'a RelayCallerIdentity>,

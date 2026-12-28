@@ -1552,6 +1552,11 @@ async fn run_daemon_relay_connector_inner(
                             continue;
                         }
                     };
+                if static_relay.is_none() {
+                    let speech =
+                        super::peer_events::speech_link(&router, &state, outgoing_tx.clone());
+                    state.write().await.speech = Some(speech);
+                }
                 router
                     .transport_health_store()
                     .record_relay_connected(&relay_url);

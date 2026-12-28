@@ -494,7 +494,7 @@ impl KernelRuntimeState {
             } else {
                 None
             };
-            let batch = self.delivery_batch(
+            let mut batch = self.delivery_batch(
                 room,
                 agent,
                 &event,
@@ -503,6 +503,17 @@ impl KernelRuntimeState {
                 active.is_some(),
                 work.as_deref(),
             )?;
+            let prompt_id = event.transport_prompt_id(leased);
+            if !self.bind_phone_inbox(
+                &event,
+                &mut batch,
+                work.as_deref(),
+                active.as_ref().map(|p| p.id()),
+                &prompt_id,
+            )? {
+                self.defer_inbox_steer(room, agent, event.sequence)?;
+                return Ok(InboxDeliveryOutcome::Settled);
+            }
             let through = batch.last().map_or(event.sequence, |last| last.sequence);
             let attachment = self.ensure_agent_message_attachment(room, &target)?;
             let WakeBatch {
@@ -514,7 +525,6 @@ impl KernelRuntimeState {
             let workflow_attachment = workflow.as_ref().map(|(run, _)| {
                 crate::scheduler::runtime::workflow_prompt_source_attachment_id(run)
             });
-            let prompt_id = event.transport_prompt_id(leased);
             let spoken = self.owned.device.spoken_turns();
             if work.as_deref().is_some_and(|work| spoken.has(work))
                 || std::iter::once(&event)

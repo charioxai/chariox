@@ -2599,6 +2599,9 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
     assert_eq!(
         lock.talk_to,
         Some(crate::local::LockTalkAgent {
+            follows_default: None,
+            kernel_id: None,
+            name: None,
             session_id: second.thread.session_id.clone(),
             agent_id: second.thread.agent_id.clone(),
         })
@@ -2627,6 +2630,9 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
     assert_eq!(
         local_lock.talk_to,
         Some(crate::local::LockTalkAgent {
+            follows_default: None,
+            kernel_id: None,
+            name: None,
             session_id: second.thread.session_id.clone(),
             agent_id: second.thread.agent_id.clone(),
         }),

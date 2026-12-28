@@ -607,6 +607,9 @@ impl KernelRuntimeState {
                     }
                     return Ok(json!({"ok": true, "value": payload}));
                 }
+                if self.remote_phone_guarded(&turn.session_id, &turn.agent.id) {
+                    return Err(refusal("phone_locked", "Open the page on the phone."));
+                }
                 if self.device_services().is_locked() {
                     self.schedule_person_page_on_unlock(
                         owner,

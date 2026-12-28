@@ -585,6 +585,7 @@ impl KernelRuntimeState {
             .as_ref()
             .and_then(|dispatch| dispatch.target_active_prompt_id.as_deref())
             .unwrap_or(&prompt_id);
+        self.phone_hand_on(&[sender_prompt_id], &[&prompt_id, told])?;
         self.owned
             .device
             .spoken_turns()

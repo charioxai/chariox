@@ -76,6 +76,7 @@ pub struct RelayClientState {
     pub(super) connected_relay_url: Option<String>,
     pub(super) ice_servers: Vec<chariox_relay::protocol::RelayIceServer>,
     pub(super) outgoing_tx: Option<RelayOutgoingSender>,
+    pub(super) speech: Option<super::peer_events::SpeechLink>,
     pub(super) peer_direct: Arc<super::peer_direct::PeerDirectManager>,
     pub(super) router_weak: Option<std::sync::Weak<CommandRouter>>,
     pub(super) pending_peer_requests: BTreeMap<String, PeerReply>,
@@ -837,6 +838,7 @@ pub(super) async fn set_disconnected(state: &Arc<RwLock<RelayClientState>>) -> b
         let was_connected = guard.connected;
         guard.set_connection(false);
         guard.connected_relay_url = None;
+        guard.speech = None;
         guard.outgoing_tx = None;
         guard.peer_public_keys.clear();
         guard.managed_slice_activation_expectations.clear();

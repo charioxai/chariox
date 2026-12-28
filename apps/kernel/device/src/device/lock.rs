@@ -719,6 +719,12 @@ impl LockController {
             LockCommand::TalkTo { agent } => {
                 {
                     let mut guard = self.lock_runtime();
+                    if guard.persisted.chariox_locked || guard.shell_locked {
+                        return Err(DaemonError::MachineRequest {
+                            code: "device_locked".into(),
+                            message: "Unlock the phone to change focus.".into(),
+                        });
+                    }
                     if guard.persisted.focused_agent == agent {
                         drop(guard);
                         return Ok(self.snapshot());

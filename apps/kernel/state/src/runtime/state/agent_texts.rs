@@ -110,7 +110,19 @@ impl KernelRuntimeState {
         said: SaidBefore,
         unlocked_by_voice: bool,
     ) -> Result<Text, DaemonError> {
-        let locked = self.device_services().is_locked() && !unlocked_by_voice;
+        self.agent_text_with_lock(
+            target,
+            said,
+            self.device_services().is_locked() && !unlocked_by_voice,
+        )
+    }
+
+    pub(super) fn agent_text_with_lock(
+        &self,
+        target: &OutboundTarget,
+        said: SaidBefore,
+        locked: bool,
+    ) -> Result<Text, DaemonError> {
         decide(
             self.agent_texts_switch()?,
             said,

@@ -94,6 +94,25 @@ pub(super) async fn handle_daemon_peer_event(
     caller_identity: Option<chariox_relay::protocol::RelayCallerIdentity>,
     encrypted_event: EncryptedRelayPayload,
 ) -> Result<(), DaemonError> {
+    receive_event(
+        false,
+        router,
+        state,
+        from_daemon_id,
+        caller_identity,
+        encrypted_event,
+    )
+    .await
+}
+
+pub(super) async fn receive_event(
+    relay: bool,
+    router: &Arc<CommandRouter>,
+    state: &Arc<RwLock<RelayClientState>>,
+    from_daemon_id: &str,
+    caller_identity: Option<chariox_relay::protocol::RelayCallerIdentity>,
+    encrypted_event: EncryptedRelayPayload,
+) -> Result<(), DaemonError> {
     super::sender_identity::validate_optional_daemon_sender(
         caller_identity.as_ref(),
         &encrypted_event,
@@ -110,6 +129,28 @@ pub(super) async fn handle_daemon_peer_event(
     let daemon_private_key = router.relay_private_key();
     let decrypted =
         relay_crypto::decrypt_payload_for_private_key(&daemon_private_key, &encrypted_event)?;
+    if let Ok(event) = serde_json::from_slice::<crate::transport::relay_peer::spoken::SpokenEvent>(
+        &decrypted.plaintext,
+    ) {
+        if let Some(identity) = super::sender_identity::spoken_sender(
+            relay,
+            from_daemon_id,
+            caller_identity.as_ref(),
+            &encrypted_event,
+        ) {
+            let runtime = router.runtime_state();
+            if runtime.same_owner_peer_user_id(identity).is_some()
+                && state.read().await.speech.is_some()
+            {
+                let key =
+                    resolve_projection_target_public_key(router, state, from_daemon_id).await?;
+                if key == decrypted.sender_public_key {
+                    runtime.receive_spoken(identity, event).await;
+                }
+            }
+        }
+        return Ok(());
+    }
     let sender_public_key = decrypted.sender_public_key.clone();
     let stable_sender_id = stable_peer_daemon_id(from_daemon_id);
     let verified_sender = authenticated_sender
@@ -208,4 +249,61 @@ async fn resolve_projection_target_public_key(
         target_kernel.public_key.clone(),
     );
     Ok(target_kernel.public_key)
+}
+
+/// Dropping the relay connection invalidates all live speech, including PIN questions.
+pub(super) struct SpeechLink {
+    _connection: crate::runtime::state::remote_spoken::Connection,
+    writer: tokio::task::JoinHandle<()>,
+}
+impl std::fmt::Debug for SpeechLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpeechLink")
+    }
+}
+impl Drop for SpeechLink {
+    fn drop(&mut self) {
+        self.writer.abort();
+    }
+}
+
+pub(super) fn speech_link(
+    router: &Arc<CommandRouter>,
+    state: &Arc<RwLock<RelayClientState>>,
+    outgoing: RelayOutgoingSender,
+) -> SpeechLink {
+    let (connection, mut rx) = router.runtime_state().remote_spoken.connect();
+    let router = Arc::downgrade(router);
+    let state = Arc::downgrade(state);
+    let writer = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            let (Some(router), Some(state)) = (router.upgrade(), state.upgrade()) else {
+                break;
+            };
+            let Ok(key) =
+                resolve_projection_target_public_key(&router, &state, &event.destination).await
+            else {
+                continue;
+            };
+            let Ok(encrypted_event) =
+                encrypt_peer_payload(&router.relay_private_key(), &key, &event)
+            else {
+                continue;
+            };
+            let _ = send_outgoing_envelope(
+                &outgoing,
+                RelayEnvelope::DaemonPeerEvent {
+                    target: ClientTarget {
+                        daemon_id: Some(event.destination),
+                        daemon_alias: None,
+                    },
+                    encrypted_event,
+                },
+            );
+        }
+    });
+    SpeechLink {
+        _connection: connection,
+        writer,
+    }
 }

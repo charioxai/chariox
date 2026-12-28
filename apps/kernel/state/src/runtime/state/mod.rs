@@ -35,6 +35,7 @@ use chariox_relay::protocol::ClientTarget;
 pub mod agent_auth;
 pub mod agent_result;
 pub mod locked_turn;
+pub mod remote_spoken;
 pub mod service_parity_tools;
 pub mod workspace_live_sync;
 use workspace_live_sync::*;
@@ -349,6 +350,7 @@ pub struct KernelRuntimeState {
     pub forwarded_peer_binding: Option<forwarded_peer_authority::ForwardedPeerBinding>,
     pub gateway_requester: Option<gateway_requester::GatewayRequester>,
     pub job_router: Option<Arc<dyn JobRouterPort>>,
+    pub remote_spoken: Arc<remote_spoken::Service>,
     /// The device event loop can create the first assistant through the existing session lanes.
     pub talk_sessions: Option<Arc<crate::runtime::session_actor::SessionRuntime>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1075,10 +1077,6 @@ pub mod dictation_runtime;
 pub mod kernel_computer_runtime;
 pub mod leased_computer_runtime;
 pub mod notes_runtime;
-#[cfg(any(
-    any(test, feature = "test-support"),
-    all(target_os = "linux", not(chariox_device_unsupported))
-))]
 pub mod press_to_talk;
 pub mod provider_turn_adoption;
 pub mod skills_catalog_runtime;
@@ -1538,6 +1536,7 @@ impl KernelRuntimeState {
             forwarded_peer_binding: None,
             gateway_requester: None,
             job_router: None,
+            remote_spoken: Default::default(),
             talk_sessions: None,
             #[cfg(any(test, feature = "test-support"))]
             app_lock_wait_probe: None,

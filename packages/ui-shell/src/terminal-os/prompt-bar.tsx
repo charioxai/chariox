@@ -411,8 +411,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const phoneFocus = usePhoneFocus(lockKernel)
   const [savedFocus, setFocus] = useState(() => storage.read(focusKey(principal)))
   // A new page has made no choice. Adopt the phone's focus once its own list arrives.
-  const reported = savedFocus === undefined && phoneFocus.unlocked && phoneFocus.phone && phoneFocus.reported
-    ? { kernelId: phoneFocus.phone, sessionId: phoneFocus.reported.session_id, agentId: phoneFocus.reported.agent_id } : null
+  const reported = savedFocus === undefined && phoneFocus.unlocked && phoneFocus.phone && phoneFocus.reported && !phoneFocus.reported.follows_default
+    ? { kernelId: (phoneFocus.reported.kernel_id as KernelId | undefined) ?? phoneFocus.phone, sessionId: phoneFocus.reported.session_id, agentId: phoneFocus.reported.agent_id } : null
   const phoneAssistant = reported && assistants.find(row => matchesAssistantAgent(row, reported))
   const focus: PromptFocus | null = savedFocus ?? (phoneAssistant ? { kind: "assistant", key: assistantKey(phoneAssistant) }
     : reported ? { kind: "room", agent: reported } : null)
@@ -710,10 +710,14 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   if (initialAssistantAlias.current && id !== INITIAL_ASSISTANT_DRAFT_ID && id !== initialAssistantAlias.current) initialAssistantAlias.current = null
   const dictationTarget = initialAssistantAlias.current && id === initialAssistantAlias.current ? INITIAL_ASSISTANT_DRAFT_ID : id
   const agent = target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null
-  // The bar owns the recipient. A proposal leaves Power on the kernel default.
-  const talkFocus = pending || heldAssistant || target.kind === "none" ? undefined
-    : assistantFocus || recipient.kind === "shell" && recipient.pin ? agent ?? undefined : null
-  useTalkWhileLocked(navigator, phoneFocus, talkFocus)
+  // Only a local default can be resolved by the phone without the person's other machines.
+  const explicitFocus = !!assistantFocus || (recipient.kind === "shell" && !!recipient.pin)
+  const followsDefault = !explicitFocus && !!activeAssistant && !!phoneFocus.phone && activeAssistant.kernel_id !== phoneFocus.phone
+  const reportedDefault = phoneFocus.reported?.follows_default ? phoneFocus.reported.kernel_id as KernelId | undefined : undefined
+  const awaitingDefault = !explicitFocus && reportedDefault &&
+    (directory.state === "loading" || roomsOf(rooms, reportedDefault).phase.state !== "ready")
+  const talkFocus = pending || heldAssistant || target.kind === "none" || awaitingDefault ? undefined
+    : explicitFocus || followsDefault ? agent ?? undefined : null
   const targetKernelForRestart = agent?.kernelId ?? (target.kind === "workflowNode" ? target.node.kernelId : target.kind === "newRoom" ? target.kernelId ?? selectedMachine : selectedMachine)
   const targetKernelRestarted = useKernelRestarted(navigator, targetKernelForRestart)
   const targetRestarted = targetKernelForRestart ? targetKernelRestarted : localSessionRestarted(Object.values(kernels.byId))
@@ -737,6 +741,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         ? humanTargetName(listedAgent?.name)
         : humanTargetName(listedAgent?.name) || humanTargetName(listedRoom?.title) || humanTargetName(agent.agentId)
       : ""
+  useTalkWhileLocked(navigator, phoneFocus, talkFocus, agentDisplayName, followsDefault)
   const stopTurn = useStopTurn(navigator, agent)
   const [machineNote, setMachineNote] = useState<string | null>(null)
   // A prompt this client sent makes the agent work at once: the kernel answers it only when the agent's program runs, and its Room list names the turn later still.

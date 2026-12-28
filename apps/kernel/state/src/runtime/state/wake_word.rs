@@ -239,7 +239,12 @@ impl KernelRuntimeState {
                 continue;
             };
 
-            if self.talk_sessions.is_none() && self.talk_agent(&owner).is_none() {
+            if self.talk_sessions.is_none()
+                && matches!(
+                    self.talk_focus(&owner),
+                    super::press_to_talk::TalkFocus::None
+                )
+            {
                 device.set_hey_phone_status(Some(WakePauseReason::NoAgent.message().to_owned()));
                 tokio::select! {
                     changed = hey_phone.changed() => if changed.is_err() { return; },
@@ -402,8 +407,8 @@ impl KernelRuntimeState {
             }
 
             // The page can change focus while the wake listener waits.
-            let agent = self.talk_agent(&owner);
-            let name = self.prepare_talk(agent.as_ref());
+            let agent = self.talk_focus(&owner);
+            let name = self.prepare_talk(&agent);
             // Light the physical panel the same way double press does and show the listening page
             // immediately while staying locked.
             device.wake_talk_screen();
@@ -508,7 +513,7 @@ impl KernelRuntimeState {
                     let reading_started = Instant::now();
                     let mut clear_on_unlock = device.subscribe_lock_changes();
                     match run_post_wake(
-                        self.answer_spoken(&owner, agent.as_ref(), heard.words, true),
+                        self.answer_spoken(&owner, &agent, heard.words, true),
                         self.call_opens(),
                         &mut presses,
                         &mut talk_stops,

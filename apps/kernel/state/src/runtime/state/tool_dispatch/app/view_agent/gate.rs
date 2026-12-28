@@ -310,7 +310,7 @@ impl KernelRuntimeState {
     ) -> Result<(), ViewError> {
         let waits =
             crate::runtime::action_facts::waits_while_locked(&context.facts.action_facts(name));
-        if !self.device_services().is_locked() || !(waits || self.input_names_an_agent(input)) {
+        if !(waits || self.input_names_an_agent(input)) {
             return Ok(());
         }
         tokio::select! {
