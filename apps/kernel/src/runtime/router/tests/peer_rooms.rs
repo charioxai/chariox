@@ -270,17 +270,27 @@ impl Rooms {
         .is_ok()
     }
 
-    // The abort task may have settled the turn before the fixture gets here.
+    // Wait for the spawned abort task to settle the cancelled turn before starting another.
     async fn settle_cancelled_turn(&self) {
-        match self
-            .router
-            .runtime_state
-            .end_agent_turn_for_tests(&self.peer_room, self.peer.id(), true)
-            .await
-        {
-            Ok(()) | Err(DaemonError::NoActivePrompt { .. }) => {}
-            Err(error) => panic!("the cancelled turn settles: {error}"),
-        }
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if self
+                    .app
+                    .lock()
+                    .await
+                    .sessions()
+                    .get_session(&self.peer_room)
+                    .unwrap()
+                    .active_prompt_for_agent(self.peer.id())
+                    .is_none()
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(settled.is_ok(), "the cancelled turn settles");
     }
 
     /// The owner's Stop on `agent`'s running turn, left in flight: the provider abort is not

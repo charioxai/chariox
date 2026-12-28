@@ -228,7 +228,12 @@ impl KernelRuntimeState {
             )
             .await
         {
-            Ok(_) => {}
+            Ok(cancellation) => {
+                self.owned.publish_projected_session(&cancellation.session);
+                if let Some(dispatch) = cancellation.dispatch {
+                    self.spawn_prompt_abort(dispatch, self.provider_runtime_lanes.clone());
+                }
+            }
             // The receipt's turn already ended, by this cancel's first attempt or otherwise.
             Err(DaemonError::NoActivePrompt { .. }) if duplicate => {}
             Err(error) => return Err(error),

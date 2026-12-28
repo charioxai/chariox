@@ -130,6 +130,28 @@ impl Kernel {
             .expect("the turn settles");
     }
 
+    async fn settle_cancelled_turn(&self) {
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if self
+                    .app
+                    .lock()
+                    .await
+                    .sessions()
+                    .get_session(&self.room)
+                    .unwrap()
+                    .active_prompt_for_agent(self.agent.id())
+                    .is_none()
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(settled.is_ok(), "the cancelled turn settles");
+    }
+
     async fn peer_request(&self, from: &str, request: RelayPeerRequest) -> RelayPeerResponse {
         self.router
             .relay_peer_agent(from, OWNER, request)
