@@ -39,6 +39,7 @@ impl RemoteWorkerRoute {
         machine_ref: &str,
         provider: &str,
         relay_config: &DaemonConfig,
+        since: tokio::time::Instant,
     ) -> Result<RelayKernelPresence, DaemonError> {
         let machine_ref = crate::config::DaemonConfig::resolve_registered_machine_ref(machine_ref)
             .unwrap_or_else(|| machine_ref.to_string());
@@ -52,8 +53,29 @@ impl RemoteWorkerRoute {
                 return Ok(kernel);
             }
         }
-        let kernels =
+        let mut kernels =
             relay_discovery::list_live_kernels_for_machine(relay_config, &machine_ref).await?;
+        // The grant can come from a list from before the machine connected: see
+        // `find_kernel_or_machine`.
+        if kernels.is_empty()
+            && relay_config.relay_url == self.config.relay_url
+            && !self.hosted_shared_slice_uses_connected_relay(&machine_ref)
+            && relay_discovery::authorization::wait_for_newer_list(
+                &self.config,
+                &machine_ref,
+                since,
+                tokio::time::Instant::now(),
+            )
+            .await
+        {
+            let newer = crate::runtime::cloud_api_client::relay_metadata_discovery_config_to_find(
+                &self.config,
+                &machine_ref,
+                Duration::ZERO,
+            )
+            .await?;
+            kernels = relay_discovery::list_live_kernels_for_machine(&newer, &machine_ref).await?;
+        }
         let kernels = slice_recovery::ordinary_machine_workers(&self.slices, kernels);
         let message = no_remote_kernel_available_message(&kernels, &machine_ref, provider);
         select_remote_kernel(kernels, &machine_ref, provider).ok_or_else(|| {
@@ -429,6 +451,7 @@ impl RemoteWorkerRoute {
         {
             return self.resolve_agent_move_kernel(agent, reference).await;
         }
+        let since = tokio::time::Instant::now();
         let relay_override = self.slice_relay_config_for_kernel_ref(reference);
         let relay = relay_override
             .clone()
@@ -437,7 +460,12 @@ impl RemoteWorkerRoute {
             .remote_worker_discovery_config(reference, relay)
             .await?;
         let worker = self
-            .select_remote_kernel_for_machine_with_config(reference, agent.provider(), &discovery)
+            .select_remote_kernel_for_machine_with_config(
+                reference,
+                agent.provider(),
+                &discovery,
+                since,
+            )
             .await?;
         Ok((worker, relay_override))
     }

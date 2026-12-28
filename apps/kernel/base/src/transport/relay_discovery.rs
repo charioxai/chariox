@@ -435,8 +435,10 @@ async fn get_live_kernel_attempts(
         crate::is_test_harness()
             .then(|| NEXT_RELAY_DISCOVERY_TEST_CALL_ID.fetch_add(1, Ordering::Relaxed))
     });
+    let began = tokio::time::Instant::now();
     let mut last_error = None;
     for attempt in 0..RELAY_METADATA_ATTEMPTS {
+        let asked = tokio::time::Instant::now();
         #[cfg(any(test, feature = "test-support"))]
         let result = if let Some(peer_call_id) = peer_call_id {
             let identity = RelayDiscoveryTestTraceIdentity {
@@ -472,24 +474,97 @@ async fn get_live_kernel_attempts(
                 });
             }
             Err(error) => {
-                let refused = is_admission_refusal(&error);
+                let give_up =
+                    is_admission_refusal(&error) || cloud_was_silent(&error, asked.elapsed());
                 last_error = Some(error);
-                if refused {
+                if give_up {
                     break;
                 }
             }
         }
-        if attempt + 1 < RELAY_METADATA_ATTEMPTS {
-            tokio::time::sleep(Duration::from_millis(
-                RELAY_METADATA_RETRY_BASE_DELAY_MS * (attempt as u64 + 1),
-            ))
-            .await;
-        }
+        pause_after_attempt(config, kernel_ref, attempt, began).await;
     }
     Err(last_error.unwrap_or_else(|| DaemonError::LocalTransport {
         operation: "get_live_kernel",
         message: format!("kernel `{kernel_ref}` did not appear on relay"),
     }))
+}
+
+/// The pause after an attempt of a look for `kernel_ref` that began at `began`. The last attempt
+/// comes when Cloud may be asked for a newer list, mostly a quarter of a second later and never
+/// more than one: else all of them can use a list from before `kernel_ref` connected.
+async fn pause_after_attempt(
+    config: &DaemonConfig,
+    kernel_ref: &str,
+    attempt: usize,
+    began: tokio::time::Instant,
+) {
+    if attempt + 1 >= RELAY_METADATA_ATTEMPTS {
+        return;
+    }
+    let delay = RELAY_METADATA_RETRY_BASE_DELAY_MS * (attempt as u64 + 1);
+    tokio::time::sleep(Duration::from_millis(delay)).await;
+    if attempt + 2 == RELAY_METADATA_ATTEMPTS {
+        let more = authorization::until_last_attempt(config, kernel_ref, began).await;
+        tokio::time::sleep(more).await;
+    }
+}
+
+/// Cloud gave no answer for so long that another attempt could hold its caller up as long again.
+fn cloud_was_silent(error: &DaemonError, took: Duration) -> bool {
+    took >= cache::MISSING_QUESTION_GAP
+        && matches!(
+            error,
+            DaemonError::LocalTransport {
+                operation: "cloud relay request",
+                message,
+            } if !message.starts_with("cloud relay request failed with ")
+        )
+}
+
+/// The settings to look for `peer_ref` with, which may be the worker of a hosted slice. Cloud
+/// never lists that one, so it is looked for with the grant for exactly this target. For any other
+/// kernel each attempt makes its own grant: one made here would hide a kernel that connected
+/// since.
+pub async fn peer_search_config(
+    config: &DaemonConfig,
+    peer_ref: &str,
+) -> Result<DaemonConfig, DaemonError> {
+    if !peer_ref.starts_with("slice:") {
+        return Ok(config.clone());
+    }
+    crate::runtime::cloud_api_client::relay_metadata_discovery_config_for(config, peer_ref).await
+}
+
+/// `get_live_kernel` for a peer that may be the worker of a hosted slice.
+pub async fn get_live_peer(
+    config: &DaemonConfig,
+    peer_ref: &str,
+) -> Result<RelayKernelPresence, DaemonError> {
+    get_live_kernel(&peer_search_config(config, peer_ref).await?, peer_ref).await
+}
+
+/// `get_live_kernel` for one request that may wait: if `kernel_id` is not there and this look
+/// used a list from before the call, it looks once more with the next list, after 5 s at most.
+pub async fn find_live_kernel(
+    config: &DaemonConfig,
+    kernel_id: &str,
+) -> Result<RelayKernelPresence, DaemonError> {
+    let since = tokio::time::Instant::now();
+    let missing = match get_live_kernel(config, kernel_id).await {
+        Err(
+            error @ DaemonError::LocalTransport {
+                operation: "get_live_kernel",
+                ..
+            },
+        ) => error,
+        found_or_failed => return found_or_failed,
+    };
+    let looked = tokio::time::Instant::now();
+    if !authorization::wait_for_newer_list(config, kernel_id, since, looked).await {
+        return Err(missing);
+    }
+    get_live_kernel(config, kernel_id).await
 }
 
 pub async fn find_live_kernel_once(

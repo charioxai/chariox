@@ -177,11 +177,8 @@ impl KernelRuntimeState {
             if !self.owned.relay_peer_client.is_connected().await {
                 return Err(failure("provider_account_copy_unavailable"));
             }
-            let discovery = crate::transport::relay_discovery::metadata_discovery_config(&config)
-                .await
-                .map_err(|_| failure("provider_account_copy_unavailable"))?;
-            let peer = crate::transport::relay_discovery::get_live_kernel(
-                &discovery,
+            let peer = crate::transport::relay_discovery::find_live_kernel(
+                &config,
                 &binding.target_kernel_id,
             )
             .await

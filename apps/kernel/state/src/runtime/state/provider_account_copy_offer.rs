@@ -463,19 +463,8 @@ impl KernelRuntimeState {
         {
             return Err(failure("provider_account_copy_unauthorized"));
         }
-        let discovery = crate::transport::relay_discovery::metadata_discovery_config(&current)
-            .await
-            .map_err(|_| {
-                failure_with_message(
-                    "provider_account_copy_unavailable",
-                    format!(
-                        "Could not reach {} to copy the account; reconnect {} and retry the same operation.",
-                        offer.source_label, offer.source_label
-                    ),
-                )
-            })?;
-        let source = crate::transport::relay_discovery::get_live_kernel(
-            &discovery,
+        let source = crate::transport::relay_discovery::find_live_kernel(
+            &current,
             &binding.source_kernel_id,
         )
         .await

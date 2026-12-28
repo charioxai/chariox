@@ -85,9 +85,14 @@ pub(super) struct Discovery {
     pub directory: Option<(Instant, VisibleDirectory)>,
     pub pending_membership: Option<DirectoryMembership>,
     asked_at: Option<Instant>,
+    /// When the question was asked that brought the kept list.
+    listed_at: Option<Instant>,
     /// After a failed question the last list still routes until then, so that it is not asked
     /// again with every look.
-    pub routes_until: Option<Instant>,
+    routes_until: Option<Instant>,
+    /// That question failed only after a while. Another one could hold its caller up as long, so
+    /// there is no extra question until then.
+    silent: bool,
     /// The last question, if it failed: when, and with which message.
     failed: Option<(Instant, String)>,
     /// Extra questions asked for a kernel or machine Cloud does not list online, and since when.
@@ -108,7 +113,7 @@ pub(super) struct Grants {
 /// list, renewed every heartbeat, still finds it.
 const MISSING_QUESTIONS: u8 = 5;
 const MISSING_WINDOW: Duration = Duration::from_secs(60);
-const MISSING_QUESTION_GAP: Duration = Duration::from_secs(1);
+pub(super) const MISSING_QUESTION_GAP: Duration = Duration::from_secs(1);
 /// What all ordered starts of the enrollment together may ask in such a minute besides.
 const START_QUESTIONS: u8 = 6;
 
@@ -121,7 +126,7 @@ impl Discovery {
         let too_soon = self
             .asked_at
             .is_some_and(|at| at.elapsed() < MISSING_QUESTION_GAP);
-        if too_soon || common.admit().is_err() {
+        if too_soon || self.after_silence() || common.admit().is_err() {
             return false;
         }
         if self.missing.len() >= 64 && !self.missing.contains_key(wanted) {
@@ -140,27 +145,34 @@ impl Discovery {
     }
 
     /// How long until a look for `wanted` asks Cloud again: with an extra question if one is left,
-    /// else when the kept list ends. `None` while the last question's failure or Cloud's 429
-    /// keeps everyone from asking.
+    /// else when the kept list ends. `None` while a silent Cloud or its 429 keeps everyone from
+    /// asking.
     pub fn next_question_for(&self, wanted: &str, common: &Common) -> Option<Duration> {
-        let now = Instant::now();
-        if self.routes_until.is_some_and(|until| until > now) || common.admit().is_err() {
+        if self.after_silence() || common.admit().is_err() {
             return None;
         }
-        let kept = self.directory.as_ref()?.0.saturating_duration_since(now);
+        let listed = self.directory.as_ref()?.0;
+        let ends = self.routes_until.map_or(listed, |until| until.max(listed));
+        let kept = ends.saturating_duration_since(Instant::now());
+        Some(kept.min(self.extra_question_for(wanted, common).unwrap_or(kept)))
+    }
+
+    /// How long until a look for `wanted` may ask an extra question, at most the gap of one
+    /// second. `None` if there is none now: used up, a silent Cloud or its 429.
+    pub fn extra_question_for(&self, wanted: &str, common: &Common) -> Option<Duration> {
         let used_up = self.missing.get(wanted).is_some_and(|(since, asked)| {
             since.elapsed() < MISSING_WINDOW && *asked >= MISSING_QUESTIONS
         });
-        if used_up {
-            return Some(kept);
+        if used_up || self.after_silence() || common.admit().is_err() {
+            return None;
         }
-        Some(kept.min(MISSING_QUESTION_GAP.saturating_sub(self.asked_at?.elapsed())))
+        Some(MISSING_QUESTION_GAP.saturating_sub(self.asked_at?.elapsed()))
     }
 
     /// How long until a start ordered at `since` may ask for `wanted` from the starts' own share,
     /// which agents that keep trying cannot use up. `None` if it needs no question of its own (the
-    /// list has `wanted`, or was asked for since `since`: starts that wait together share one
-    /// question) or may not ask: the share is used up, the last question failed, or Cloud's 429.
+    /// list has `wanted`, or was listed since `since`: starts that wait together share one
+    /// question) or may not ask: the share is used up, Cloud stayed silent, or Cloud's 429.
     pub fn start_question_in(
         &self,
         wanted: &str,
@@ -170,12 +182,9 @@ impl Discovery {
         let used_up = self.starts.is_some_and(|(from, asked)| {
             from.elapsed() < MISSING_WINDOW && asked >= START_QUESTIONS
         });
-        let failed = self
-            .routes_until
-            .is_some_and(|until| until > Instant::now());
         if used_up
-            || failed
-            || self.asked_since(since)
+            || self.after_silence()
+            || self.listed_since(since)
             || self.holds(wanted)
             || common.admit().is_err()
         {
@@ -198,8 +207,24 @@ impl Discovery {
         true
     }
 
-    pub fn asked_since(&self, since: Instant) -> bool {
-        self.asked_at.is_some_and(|at| at >= since)
+    /// Whether the last list still routes because of a failed question.
+    pub fn after_failure(&self) -> bool {
+        self.routes_until
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    fn after_silence(&self) -> bool {
+        self.silent && self.after_failure()
+    }
+
+    /// Whether the kept list is the answer to a question from after `since`.
+    pub fn listed_since(&self, since: Instant) -> bool {
+        self.listed_at.is_some_and(|at| at >= since)
+    }
+
+    /// Whether a question from after `since` failed and none was answered since then.
+    pub fn failed_since(&self, since: Instant) -> bool {
+        self.after_failure() && self.asked_at.is_some_and(|at| at >= since)
     }
 
     pub fn holds(&self, wanted: &str) -> bool {
@@ -238,7 +263,16 @@ impl Discovery {
     pub fn answered(&mut self, until: Instant, directory: VisibleDirectory) {
         self.missing.retain(|wanted, _| !directory.holds(wanted));
         self.directory = Some((until, directory));
+        self.listed_at = self.asked_at;
         self.routes_until = None;
+    }
+
+    /// The last question failed: the last list routes until `until`.
+    pub fn route_on(&mut self, until: Instant) {
+        self.routes_until = Some(until);
+        self.silent = self
+            .asked_at
+            .is_some_and(|at| at.elapsed() >= MISSING_QUESTION_GAP);
     }
 }
 

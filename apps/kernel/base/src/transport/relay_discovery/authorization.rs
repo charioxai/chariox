@@ -158,36 +158,28 @@ pub async fn lists_online(
 /// search last looked for a kernel.
 ///
 /// `false`, at once: the search already used a list from after `since`, the list has `wanted`
-/// online and only the relay does not, the last question failed, or Cloud's 429 wait runs.
-pub(super) async fn wait_for_newer_list(
+/// online and only the relay does not, a question from after `looked` failed too, Cloud stayed
+/// silent for a while, or its 429 wait runs.
+pub async fn wait_for_newer_list(
     config: &DaemonConfig,
     wanted: &str,
     since: tokio::time::Instant,
     looked: tokio::time::Instant,
 ) -> bool {
-    let hosted = config
-        .relay_url
-        .as_deref()
-        .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
-    let Some(profile) = config
-        .cloud_relay
-        .as_ref()
-        .filter(|profile| hosted && profile.kernel_credential.is_some())
-    else {
+    let Some(shared) = shared_list(config) else {
         return false;
     };
-    let shared = cache::shared(profile);
     loop {
         let wait = {
             let list = shared.list.lock().await;
             let Some(wait) = list.next_question_for(wanted, &shared.common) else {
                 return false;
             };
-            if list.asked_since(since) {
+            if list.listed_since(since) {
                 // Somebody else's question can have ended after this search read the list.
-                return list.asked_since(looked) || list.holds(wanted);
+                return list.listed_since(looked) || list.holds(wanted);
             }
-            if list.holds(wanted) {
+            if list.holds(wanted) || list.failed_since(looked) {
                 return false;
             }
             wait
@@ -221,6 +213,38 @@ pub async fn lists_online_for_start(
     Ok(read_directory(profile, DirectoryUse::Start(wanted, since))
         .await?
         .is_none_or(|directory| directory.holds(wanted)))
+}
+
+/// For a look for a kernel that began at `since` and has one attempt left: how long until that
+/// attempt can ask Cloud for a newer list than the one without `wanted`, at most a second. Zero
+/// if there is nothing to wait for.
+pub(super) async fn until_last_attempt(
+    config: &DaemonConfig,
+    wanted: &str,
+    since: tokio::time::Instant,
+) -> std::time::Duration {
+    let Some(shared) = shared_list(config) else {
+        return std::time::Duration::ZERO;
+    };
+    let list = shared.list.lock().await;
+    if list.listed_since(since) || list.holds(wanted) {
+        return std::time::Duration::ZERO;
+    }
+    list.extra_question_for(wanted, &shared.common)
+        .unwrap_or_default()
+}
+
+/// The kept list `config` finds other kernels with; `None` if it does not use Cloud for that.
+fn shared_list(config: &DaemonConfig) -> Option<std::sync::Arc<cache::Shared>> {
+    let hosted = config
+        .relay_url
+        .as_deref()
+        .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
+    config
+        .cloud_relay
+        .as_ref()
+        .filter(|profile| hosted && profile.kernel_credential.is_some())
+        .map(cache::shared)
 }
 
 /// The peer sweep already gates these reads once per minute. A routing snapshot
@@ -262,7 +286,7 @@ async fn read_directory(
         usage,
         DirectoryUse::Routing | DirectoryUse::Find(_) | DirectoryUse::Start(..)
     );
-    let routes = routing && cache.routes_until.is_some_and(|until| until > now);
+    let routes = routing && cache.after_failure();
     let kept = cache
         .directory
         .as_ref()
@@ -273,9 +297,9 @@ async fn read_directory(
             DirectoryUse::PeerFollow => false,
             DirectoryUse::Inventory | DirectoryUse::Routing => true,
             DirectoryUse::Find(wanted) => {
-                // After a failed question the last list serves here too: one caller must not
-                // wait out Cloud's time limit with each of its attempts.
-                answer.holds(wanted) || routes || !cache.ask_again_for(wanted, &shared.common)
+                // After a silent Cloud the last list serves here too: one caller must not wait
+                // out Cloud's time limit with each of its attempts.
+                answer.holds(wanted) || !cache.ask_again_for(wanted, &shared.common)
             }
             DirectoryUse::Start(wanted, since) => {
                 !cache.ask_for_start(wanted, since, &shared.common)
@@ -307,7 +331,7 @@ async fn read_directory(
             {
                 return Err(error);
             }
-            cache.routes_until = Some(tokio::time::Instant::now() + KEPT);
+            cache.route_on(tokio::time::Instant::now() + KEPT);
             // A transient outage may use the last answer for routing, never as removal evidence.
             return cache
                 .directory
