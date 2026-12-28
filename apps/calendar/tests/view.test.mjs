@@ -1686,3 +1686,124 @@ test('row 1447: Search shows status while typing, empty result, date-grouped res
     ['Weekly Standup', 'One-off Standup', 'Weekly Standup', 'Weekly Standup'],
   );
 });
+
+test('row 1447: Month view clearly marks today with an iOS-style circular badge both with and without shell theme tokens', async (t) => {
+  const fixedNow = '2026-12-28T10:00:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const uiDir = new URL('../ui/', import.meta.url);
+  const stagedSource = stage
+    ? (() => {
+        const html = readFileSync(stage + '/ui/index.html', 'utf8');
+        return JSON.parse(Buffer.from(html.slice(SOURCE_PREFIX.length, -SOURCE_SUFFIX.length), 'base64'));
+      })()
+    : null;
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  t.after(() => browser.close());
+
+  for (const withTokens of [false, true]) {
+    const context = await browser.newContext({ timezoneId: 'UTC', locale: 'en-US', viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(3000);
+    await page.exposeFunction('invoke', async (name, input) => app.tools[name](input));
+    const themeCss = withTokens
+      ? ':root{--chariox-paper:white;--chariox-ink:black;--chariox-muted:dimgray;--chariox-line:lightgray;--chariox-action-fill:black;--chariox-action-label:white;--chariox-panel:whitesmoke;--chariox-surface-selected:lightgray;--chariox-status-unread:steelblue;--chariox-danger:firebrick;--chariox-button-curve:10px;--chariox-pane-curve:16px;--chariox-ui-font:system-ui}'
+      : '';
+    if (stagedSource) {
+      await page.route('https://calendar.test/', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          headers: { 'Content-Security-Policy': 'sandbox ' + SANDBOX },
+          body: '<!doctype html><div id="' + stagedSource.rootId + '"></div>',
+        }),
+      );
+      await page.goto('https://calendar.test/');
+      await page.addStyleTag({ content: themeCss + stagedSource.style });
+      await page.evaluate(() => {
+        window.chariox = { call: window.invoke };
+      });
+      await page.addScriptTag({ content: stagedSource.script });
+    } else {
+      await page.route('https://calendar.test/**', (route) => {
+        const pathname = new URL(route.request().url()).pathname;
+        const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+        const contentType = file.endsWith('.css')
+          ? 'text/css; charset=utf-8'
+          : file.endsWith('.mjs')
+            ? 'text/javascript; charset=utf-8'
+            : 'text/html; charset=utf-8';
+        return route.fulfill({ contentType, body: readFileSync(new URL(file, uiDir), 'utf8') });
+      });
+      await page.addInitScript(() => {
+        window.chariox = { call: (...args) => window.invoke(...args) };
+      });
+      await page.goto('https://calendar.test/');
+      if (themeCss) await page.addStyleTag({ content: themeCss });
+    }
+    await page.locator('#grid.month').waitFor();
+
+    // 1. Initial load selects today (Dec 28): today's badge must be a visible filled circle distinct from ordinary days.
+    const initial = await page.evaluate(() => {
+      const todayBadge = document.querySelector('.date[aria-current="date"] b');
+      const otherBadge = document.querySelector('.date:not([aria-current]):not(.outside) b');
+      const ts = getComputedStyle(todayBadge);
+      const os = getComputedStyle(otherBadge);
+      return {
+        todayBg: ts.backgroundColor,
+        todayColor: ts.color,
+        todayRadius: parseFloat(ts.borderTopLeftRadius),
+        todayWeight: parseInt(ts.fontWeight, 10),
+        otherBg: os.backgroundColor,
+        otherColor: os.color,
+      };
+    });
+    assert.notEqual(
+      initial.todayBg,
+      'rgba(0, 0, 0, 0)',
+      `today badge must have a visible filled background (withTokens=${withTokens})`,
+    );
+    assert.notEqual(initial.todayBg, initial.otherBg, `today must stand out from ordinary days (withTokens=${withTokens})`);
+    assert.ok(initial.todayRadius >= 16, `today badge must be circular (>=16px radius), got ${initial.todayRadius} (withTokens=${withTokens})`);
+    assert.ok(initial.todayWeight >= 600, `today badge must be bold, got ${initial.todayWeight} (withTokens=${withTokens})`);
+
+    // 2. Selecting another day (Dec 15) keeps today visibly marked with accent colour/ring and distinct from both selected and ordinary days.
+    await page.locator('.date:not(.outside)', { hasText: /^15$/ }).click();
+    const afterSelect = await page.evaluate(() => {
+      const todayBadge = document.querySelector('.date[aria-current="date"] b');
+      const selectedBadge = document.querySelector('.date[aria-pressed="true"] b');
+      const otherBadge = document.querySelector('.date:not([aria-current]):not([aria-pressed="true"]):not(.outside) b');
+      const ts = getComputedStyle(todayBadge);
+      const ss = getComputedStyle(selectedBadge);
+      const os = getComputedStyle(otherBadge);
+      return {
+        todayColor: ts.color,
+        todayShadow: ts.boxShadow,
+        todayRadius: parseFloat(ts.borderTopLeftRadius),
+        todayWeight: parseInt(ts.fontWeight, 10),
+        selectedBg: ss.backgroundColor,
+        otherColor: os.color,
+      };
+    });
+    assert.notEqual(afterSelect.todayColor, afterSelect.otherColor, `unselected today must keep distinct accent colour (withTokens=${withTokens})`);
+    assert.notEqual(afterSelect.todayShadow, 'none', `unselected today must keep a visible circular ring (withTokens=${withTokens})`);
+    assert.ok(afterSelect.todayRadius >= 16, `unselected today ring must be circular (withTokens=${withTokens})`);
+    assert.notEqual(afterSelect.selectedBg, 'rgba(0, 0, 0, 0)', `selected other day must have a visible badge fill (withTokens=${withTokens})`);
+    if (withTokens) {
+      assert.notEqual(
+        initial.todayBg,
+        afterSelect.selectedBg,
+        'selected today fill (--chariox-status-unread) must be distinct from another selected day (--chariox-action-fill)',
+      );
+    }
+    await context.close();
+  }
+});
