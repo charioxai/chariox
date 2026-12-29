@@ -484,6 +484,7 @@ fn backfill_inbox_indexes(db: &mut Connection) -> Result<(), DaemonError> {
 }
 impl DurableKernelStateStore {
     pub fn agent_lifecycle(&self, operation: Operation) -> Result<Outcome, DaemonError> {
+        let wakes_scheduler = !matches!(operation, Operation::Outside(_));
         let step = transition_log::followed_step(&operation);
         let outcome = self.enqueue_agent_lifecycle(operation)?.wait()?;
         if let Some(step) = step {
@@ -491,7 +492,11 @@ impl DurableKernelStateStore {
         }
         // Any commit can end the last wait of a finished task: its publisher reads what is due.
         self.agent_lifecycle_committed.notify_one();
-        self.wake_scheduler_notify.notify_one();
+        // Outside-event writes never arm wakes or deadlines; notifying the scheduler here would
+        // make `publish_changed_agent_trees` wake its own loop immediately.
+        if wakes_scheduler {
+            self.wake_scheduler_notify.notify_one();
+        }
         Ok(outcome)
     }
 
@@ -506,6 +511,7 @@ impl DurableKernelStateStore {
             atomic::{AtomicU8, Ordering},
             Arc,
         };
+        let wakes_scheduler = !matches!(operation, Operation::Outside(_));
         let step = transition_log::followed_step(&operation);
         let gate = Arc::new(AtomicU8::new(REQUEST_GATE_WAITING));
         let (response, receive) = mpsc::channel();
@@ -548,7 +554,9 @@ impl DurableKernelStateStore {
             transition_log::log_step(step, &outcome);
         }
         self.agent_lifecycle_committed.notify_one();
-        self.wake_scheduler_notify.notify_one();
+        if wakes_scheduler {
+            self.wake_scheduler_notify.notify_one();
+        }
         Ok(outcome)
     }
 

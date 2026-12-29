@@ -1066,6 +1066,52 @@ async fn row2999_working_sub_agent_command_jitter_and_activity_do_not_churn_tree
     assert_eq!(fresh_wait.kind, AgentWaitKind::Tool);
     assert_eq!(fresh_wait.detail, "rustc");
 
+    // 2b. A real visible change (setting a deadline) while the >60 s command is STILL running
+    //     must trigger one immediate notice and `record_session_change`, while further command
+    //     jitter afterward stays quiet.
+    let deadline_ms = now + 30 * 60_000;
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::SetDeadline {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            deadline: Some(deadline_ms),
+        })
+        .unwrap();
+    team.runtime.publish_changed_agent_trees();
+    let with_deadline = read(&team);
+    assert_eq!(with_deadline.nodes[0].deadline_ms, Some(deadline_ms));
+    assert!(
+        with_deadline.rev > initial.rev,
+        "real deadline change during a long command must bump tree.rev: {} !> {}",
+        with_deadline.rev,
+        initial.rev
+    );
+    let after_deadline_seq = team
+        .runtime
+        .session_projection_session_change_sequence(&team.room);
+    assert!(
+        after_deadline_seq > initial_seq,
+        "real deadline change during a long command must call record_session_change"
+    );
+    let deadline_events = tree_events(&team);
+    assert_eq!(deadline_events.len(), 1, "{deadline_events:?}");
+    assert_eq!(deadline_events[0].1, with_deadline.rev);
+
+    observation.update_running_command_sample_for_test("ld", now + 1_503, 121_500);
+    team.runtime.publish_changed_agent_trees();
+    assert_eq!(
+        tree_events(&team),
+        deadline_events,
+        "command jitter after a real change must stay quiet"
+    );
+    assert_eq!(
+        team.runtime
+            .session_projection_session_change_sequence(&team.room),
+        after_deadline_seq
+    );
+
     // 3. When the command ends and the sub-agent goes quiet past STALLED_AFTER_MS (row 2820 /
     //    hanging agent), the tree immediately notices the stall and preserves last_activity_at_ms.
     drop(observation);
@@ -1098,10 +1144,10 @@ async fn row2999_working_sub_agent_command_jitter_and_activity_do_not_churn_tree
     team.runtime.publish_changed_agent_trees();
     let stalled_tree = read(&team);
     assert!(
-        stalled_tree.rev > initial.rev,
+        stalled_tree.rev > with_deadline.rev,
         "stalled transition must bump tree.rev: {} !> {}",
         stalled_tree.rev,
-        initial.rev
+        with_deadline.rev
     );
     let stalled_liveness = stalled_tree.nodes[0]
         .liveness
@@ -1116,7 +1162,7 @@ async fn row2999_working_sub_agent_command_jitter_and_activity_do_not_churn_tree
         .runtime
         .session_projection_session_change_sequence(&team.room);
     assert!(
-        after_stall_seq > initial_seq,
+        after_stall_seq > after_deadline_seq,
         "stalled transition must call record_session_change"
     );
     let stalled_events = tree_events(&team);
@@ -1153,5 +1199,37 @@ async fn row2999_working_sub_agent_command_jitter_and_activity_do_not_churn_tree
         team.runtime
             .session_projection_session_change_sequence(&team.room)
             > after_stall_seq
+    );
+}
+
+// Row 2999: publishing an `AgentTree` outside event must not wake `wake_scheduler_notify` and
+// drive the wake scheduler into immediate self-triggered extra passes.
+#[tokio::test]
+async fn row2999_tree_publication_does_not_wake_agent_wake_scheduler() {
+    use std::time::Duration;
+
+    let team = team("tree-row2999-no-self-wake", false, false).await;
+    follow(&team);
+
+    let store = &team.runtime.owned.durable_state_store;
+    // Drain any stored permit from test setup before measuring self-wakes.
+    let _ = tokio::time::timeout(Duration::from_millis(5), store.wake_scheduler_notified()).await;
+
+    let mut self_wakes = 0usize;
+    let notified = store.wake_scheduler_notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    team.runtime.publish_changed_agent_trees();
+    assert_eq!(tree_events(&team).len(), 1);
+    if tokio::time::timeout(Duration::from_millis(50), &mut notified)
+        .await
+        .is_ok()
+    {
+        self_wakes += 1;
+    }
+    assert_eq!(
+        self_wakes, 0,
+        "publish_changed_agent_trees must not wake wake_scheduler_notify (self-wake loop)"
     );
 }
