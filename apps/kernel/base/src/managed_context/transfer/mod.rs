@@ -234,6 +234,41 @@ impl ManagedContextTransferStore {
         recovery: Option<&ManagedContextLaunchRecoveryBinding>,
         allow_isolated_recovery: bool,
     ) -> Result<Self, DaemonError> {
+        Self::open_for_startup_with_marker_writer(
+            root,
+            recovery,
+            allow_isolated_recovery,
+            write_repair_required_marker,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_for_startup_with_marker_writer_for_test<F>(
+        root: PathBuf,
+        recovery: Option<&ManagedContextLaunchRecoveryBinding>,
+        allow_isolated_recovery: bool,
+        write_marker: F,
+    ) -> Result<Self, DaemonError>
+    where
+        F: Fn(&std::path::Path, &str) -> Result<(), DaemonError>,
+    {
+        Self::open_for_startup_with_marker_writer(
+            root,
+            recovery,
+            allow_isolated_recovery,
+            write_marker,
+        )
+    }
+
+    fn open_for_startup_with_marker_writer<F>(
+        root: PathBuf,
+        recovery: Option<&ManagedContextLaunchRecoveryBinding>,
+        allow_isolated_recovery: bool,
+        write_marker: F,
+    ) -> Result<Self, DaemonError>
+    where
+        F: Fn(&std::path::Path, &str) -> Result<(), DaemonError>,
+    {
         if allow_isolated_recovery {
             if let Some(reason) = read_repair_required_marker(&root) {
                 crate::logging::warn_with_fields(
@@ -255,35 +290,59 @@ impl ManagedContextTransferStore {
         match Self::open_with_launch_recovery(root.clone(), recovery) {
             Ok(store) => Ok(store),
             Err(error) if allow_isolated_recovery => {
+                let reason = error.to_string();
                 let mut kept_beside = Vec::new();
+                let mut marker_error: Option<String> = None;
                 if fs::symlink_metadata(&root).is_ok_and(|meta| !meta.is_dir()) {
                     if let Some(backup) = keep_damaged_transfer_entry_beside(&root) {
-                        kept_beside.push(backup.display().to_string());
+                        match write_marker(&root, &reason) {
+                            Ok(()) => kept_beside.push(backup.display().to_string()),
+                            Err(err) => {
+                                marker_error = Some(err.to_string());
+                                // Restore the blocking entry so the next startup cannot mistake
+                                // an empty directory for a fresh transfer store.
+                                let _ = fs::remove_dir(&root);
+                                let _ = fs::rename(&backup, &root);
+                            }
+                        }
+                    } else {
+                        marker_error = Some(
+                            "could not move blocking incoming transfer entry aside".to_string(),
+                        );
                     }
                 } else {
-                    if !rollback_storage::state_file_is_readable(&root) {
-                        if let Some(backup) =
-                            keep_damaged_transfer_entry_beside(&root.join("state.json"))
-                        {
-                            kept_beside.push(backup.display().to_string());
+                    // Persist the repair marker before quarantining any damaged index so that if
+                    // marker persistence fails (e.g. full disk), the damaged index stays in place
+                    // and the next startup cannot treat the store as fresh.
+                    match write_marker(&root, &reason) {
+                        Ok(()) => {
+                            if !rollback_storage::state_file_is_readable(&root) {
+                                if let Some(backup) =
+                                    keep_damaged_transfer_entry_beside(&root.join("state.json"))
+                                {
+                                    kept_beside.push(backup.display().to_string());
+                                }
+                            }
+                            if !rollback_storage::owner_transfers_file_is_readable(&root) {
+                                if let Some(backup) = keep_damaged_transfer_entry_beside(
+                                    &root.join("owner-transfers.json"),
+                                ) {
+                                    kept_beside.push(backup.display().to_string());
+                                }
+                            }
                         }
-                    }
-                    if !rollback_storage::owner_transfers_file_is_readable(&root) {
-                        if let Some(backup) =
-                            keep_damaged_transfer_entry_beside(&root.join("owner-transfers.json"))
-                        {
-                            kept_beside.push(backup.display().to_string());
+                        Err(err) => {
+                            marker_error = Some(err.to_string());
                         }
                     }
                 }
-                let reason = error.to_string();
-                write_repair_required_marker(&root, &reason, &kept_beside);
                 crate::logging::warn_with_fields(
                     "daemon.managed_context_transfer",
-                    "The saved list of incoming transfers could not be read; kept the damaged file beside it and disabled incoming transfers until it is repaired.",
+                    "The saved list of incoming transfers could not be read; disabled incoming transfers until it is repaired.",
                     serde_json::json!({
                         "root": root.display().to_string(),
                         "kept_beside": kept_beside,
+                        "marker_error": marker_error,
                         "error": reason,
                     }),
                 );
@@ -1405,7 +1464,6 @@ fn keep_damaged_transfer_entry_beside(path: &std::path::Path) -> Option<PathBuf>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedTransferRepairMarker {
     reason: String,
-    kept_beside: Vec<String>,
 }
 
 fn read_repair_required_marker(root: &std::path::Path) -> Option<String> {
@@ -1423,15 +1481,15 @@ fn read_repair_required_marker(root: &std::path::Path) -> Option<String> {
     }
 }
 
-fn write_repair_required_marker(root: &std::path::Path, reason: &str, kept_beside: &[String]) {
-    if ensure_private_directory(root).is_err() {
-        return;
-    }
+fn write_repair_required_marker(root: &std::path::Path, reason: &str) -> Result<(), DaemonError> {
+    ensure_private_directory(root)?;
     let marker = PersistedTransferRepairMarker {
         reason: reason.to_string(),
-        kept_beside: kept_beside.to_vec(),
     };
-    if let Ok(bytes) = serde_json::to_vec(&marker) {
-        let _ = write_private_state_file(&root.join(REPAIR_REQUIRED_MARKER), &bytes);
-    }
+    let bytes = serde_json::to_vec(&marker).map_err(|error| {
+        transfer_error(format!(
+            "serialize managed context transfer repair marker: {error}"
+        ))
+    })?;
+    write_private_state_file(&root.join(REPAIR_REQUIRED_MARKER), &bytes)
 }

@@ -1961,4 +1961,134 @@ mod tests {
             "transfers must re-enable once repair clears the marker"
         );
     }
+
+    #[test]
+    fn row2908_failed_repair_marker_write_leaves_damaged_index_for_next_startup() {
+        // Case 1: damaged state.json inside transfers directory; marker persistence fails (e.g. ENOSPC).
+        let state_dir = TestTempDir::new("row2908-marker-write-fail-index");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        let root = config
+            .private_runtime_state_root()
+            .join("managed-context-transfers");
+        crate::managed_context::transfer::storage::ensure_private_directory(&root)
+            .expect("create private transfers dir");
+        let healthy_owner = br#"{"schema_version":1,"entries":{}}"#;
+        crate::managed_context::transfer::storage::write_private_state_file(
+            &root.join("owner-transfers.json"),
+            healthy_owner,
+        )
+        .expect("seed healthy owner-transfers.json");
+        crate::managed_context::transfer::storage::write_private_state_file(
+            &root.join("state.json"),
+            b"{corrupt-state",
+        )
+        .expect("seed corrupt state.json");
+
+        let first_store = crate::managed_context::transfer::ManagedContextTransferStore::open_for_startup_with_marker_writer_for_test(
+            root.clone(),
+            None,
+            true,
+            |_, _| {
+                Err(crate::DaemonError::LocalTransport {
+                    operation: "persist managed context transfer state",
+                    message: "simulated no space left on device".to_string(),
+                })
+            },
+        )
+        .expect("ordinary startup must still succeed when repair marker persistence fails");
+        assert!(
+            first_store.disabled_reason().is_some(),
+            "failed marker write must still disable incoming transfers in memory"
+        );
+        assert!(
+            !root.join("repair-required.json").exists(),
+            "repair marker was not written when persistence failed"
+        );
+        assert_eq!(
+            std::fs::read(root.join("state.json"))
+                .expect("damaged state.json must stay in place when marker persistence fails"),
+            b"{corrupt-state"
+        );
+        assert_eq!(
+            std::fs::read(root.join("owner-transfers.json")).expect("healthy sibling stays intact"),
+            healthy_owner
+        );
+        let damaged_backups: Vec<_> = std::fs::read_dir(&root)
+            .expect("list transfers dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".damaged-"))
+            .collect();
+        assert!(
+            damaged_backups.is_empty(),
+            "must not quarantine damaged index before repair marker is persisted"
+        );
+        drop(first_store);
+
+        // Next startup after space is reclaimed must still see the damaged state.json,
+        // persist the repair marker, quarantine state.json, and keep transfers disabled.
+        let second_app = DaemonApp::bootstrap(config)
+            .expect("second startup succeeds with damaged index still detected");
+        assert!(
+            second_app
+                .managed_context_transfer_store()
+                .disabled_reason()
+                .is_some(),
+            "second startup must not mistake the store for fresh"
+        );
+        assert!(
+            root.join("repair-required.json").exists(),
+            "second startup must persist repair marker before quarantining state.json"
+        );
+        assert!(
+            !root.join("state.json").exists(),
+            "second startup quarantines damaged state.json once marker is persisted"
+        );
+        assert_eq!(
+            std::fs::read(root.join("owner-transfers.json")).expect("healthy sibling stays intact"),
+            healthy_owner
+        );
+        drop(second_app);
+
+        // Case 2: non-directory entry at transfers root; marker persistence fails after moving aside.
+        let state_dir_file = TestTempDir::new("row2908-marker-write-fail-root-file");
+        let mut config_file = DaemonConfig::for_tests();
+        config_file.user_config.state.path =
+            Some(state_dir_file.join("state.db").display().to_string());
+        let root_file = config_file
+            .private_runtime_state_root()
+            .join("managed-context-transfers");
+        std::fs::write(&root_file, b"blocking-file").expect("seed blocking file at root");
+
+        let blocked_store = crate::managed_context::transfer::ManagedContextTransferStore::open_for_startup_with_marker_writer_for_test(
+            root_file.clone(),
+            None,
+            true,
+            |_, _| {
+                Err(crate::DaemonError::LocalTransport {
+                    operation: "persist managed context transfer state",
+                    message: "simulated no space left on device".to_string(),
+                })
+            },
+        )
+        .expect("ordinary startup must still succeed when blocking-root marker write fails");
+        assert!(blocked_store.disabled_reason().is_some());
+        assert_eq!(
+            std::fs::read(&root_file)
+                .expect("blocking root file must be restored when marker write fails"),
+            b"blocking-file"
+        );
+        drop(blocked_store);
+
+        let second_file_app = DaemonApp::bootstrap(config_file)
+            .expect("second startup still sees restored blocking root file");
+        assert!(
+            second_file_app
+                .managed_context_transfer_store()
+                .disabled_reason()
+                .is_some(),
+            "second startup must still keep incoming transfers disabled"
+        );
+        assert!(root_file.join("repair-required.json").exists());
+    }
 }
