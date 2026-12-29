@@ -93,7 +93,7 @@ function interruptedNoteKey(principal: string, draftKey: string): ClientStorageK
 }
 import { PromptSettings } from "./prompt-settings.js"
 import { useCompact } from "./use-compact.js"
-import { computeFloatingPromptWidth, FLOATING_PROMPT_EDGE_MARGIN, FLOATING_PROMPT_WIDE_THRESHOLD, isPromptOwnedOverlay, measureSingleLineTextWidth, resolveFloatingPromptPlacement, type FloatingPoint, type FloatingPromptPlacement, type FloatingRect } from "./floating-prompt.js"
+import { computeFloatingPromptWidth, FLOATING_PROMPT_EDGE_MARGIN, isPromptOwnedOverlay, measureSingleLineTextWidth, resolveFloatingPromptPlacement, type FloatingPoint, type FloatingPromptPlacement, type FloatingRect } from "./floating-prompt.js"
 import { startTalkEvent, unfoldPromptEvent, usePhonePrompt } from "./use-phone-prompt.js"
 import { DESKTOP_AUTO_MAX_ROWS, measureComposerDragBounds, PHONE_AUTO_MAX_ROWS, useComposerSize } from "./use-composer-size.js"
 import { isDictationLive, useDictation, type VoicePlaybackBridge } from "./use-dictation.js"
@@ -1287,7 +1287,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   phoneRouteRef.current = phone
   const desktopHidden = !compact && desktopPromptHidden
   const [floatingOpen, setFloatingOpen] = useState(false)
-  const [floatingWide, setFloatingWide] = useState(false)
   const [floatingAnchor, setFloatingAnchor] = useState<{ readonly pointer: FloatingPoint | null; readonly focusedWindow: FloatingRect | null } | null>(null)
   const [sendRefusalNote, setSendRefusalNote] = useState<string | null>(null)
   const pointerRef = useRef<{ x: number; y: number; inside: boolean }>({ x: 0, y: 0, inside: false })
@@ -2369,7 +2368,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       barEl?.style.removeProperty("--fp-width")
       barEl?.removeAttribute("data-desktop-floating-valign")
       barEl?.removeAttribute("data-desktop-floating-attachment-side")
-      setFloatingWide(false)
       return
     }
     const applyOrigin = () => {
@@ -2421,8 +2419,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         availableWidth,
         horizontalChrome: hasAttachments ? 88 : 44,
       })
-      const isWide = width >= FLOATING_PROMPT_WIDE_THRESHOLD
-      setFloatingWide(prev => (prev === isWide ? prev : isWide))
       barEl.style.setProperty("--fp-width", `${width}px`)
       const rect = boxEl.getBoundingClientRect()
       const topInset = placed?.topInset ?? 44
@@ -2444,7 +2440,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       view.removeEventListener("resize", syncSizeAndAttachments)
     }
   }, [desktopFloating, floatingAnchor, displayedText, hasAttachments, dictationLive, voiceConversationActive, promptBannerProblem, sendRefusalNote, panel, skills.open, phone.bar])
-  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); if (panel) { setPanel(null); if (!desktopHidden || desktopFloating) input.current?.focus() } else if (desktopFloating) { closeDesktopFloating(true) } else if (!desktopHidden) { setPanel(null); input.current?.focus() } } }} data-prompt-bar data-desktop-hidden={desktopHidden ? "true" : undefined} data-desktop-floating={desktopHidden ? String(desktopFloating) : undefined} data-desktop-floating-wide={desktopFloating ? String(floatingWide) : undefined} data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); if (panel) { setPanel(null); if (!desktopHidden || desktopFloating) input.current?.focus() } else if (desktopFloating) { closeDesktopFloating(true) } else if (!desktopHidden) { setPanel(null); input.current?.focus() } } }} data-prompt-bar data-desktop-hidden={desktopHidden ? "true" : undefined} data-desktop-floating={desktopHidden ? String(desktopFloating) : undefined} data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onTouchStartCapture={event => {
       if (!compact) return
       const targetEl = event.target as Element | null
@@ -2695,7 +2691,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     {panel === "plus" ? createPortal(<div ref={plusMenu} className="provider-menu prompt-plus-menu" data-prompt-owned="true" role="menu" aria-label="Add to the prompt">
       <PhoneSheet opener={plus.current} back={() => setPanel(null)} deferFocus={phone.active} />
       {phone.active ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="hide-prompt" onClick={() => { setPanel(null); input.current?.blur(); phone.fold(true); phone.bar.current?.ownerDocument.defaultView?.requestAnimationFrame(() => phone.bar.current?.querySelector<HTMLButtonElement>(".phone-show-prompt")?.focus()) }}>Hide prompt</button> : null}
-      {desktopFloating && !floatingWide ? <>
+      {desktopFloating ? <>
         <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="floating-menu-read-aloud" onClick={() => { setPanel(null); phone.bar.current?.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")?.click() }}><Icon name="speaker" /><span>Read aloud</span></button>
         <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="floating-menu-live-talk" onClick={() => { setPanel(null); phone.bar.current?.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")?.click() }}><Icon name="voice" /><span>Live talk</span></button>
       </> : null}

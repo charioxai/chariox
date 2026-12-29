@@ -210,16 +210,13 @@ export const floatingPromptStyles = `
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-recipient {
   flex: 0 0 auto;
   min-width: 0;
-  max-width: 7.6em;
+  max-width: 8.5em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--ink);
   font-weight: 600;
   padding-inline-start: 0;
-}
-.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="true"] .prompt-recipient {
-  max-width: 12em;
 }
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-settings:not(.prompt-settings-new-room) {
   width: auto;
@@ -262,21 +259,13 @@ export const floatingPromptStyles = `
   flex: 0 0 auto;
   max-width: none;
 }
-.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] :is(.prompt-setting-account, .prompt-setting-worktree, .prompt-workspace-slot, .prompt-setting-permission, .prompt-setting-mode, .prompt-setting-access, .prompt-setting-substitutes) {
+/* Keep the floating lower row identical from first letter to full width: left controls stay put, only the right group glides with the right edge. */
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] :is(.prompt-setting-kernel, .prompt-setting-account, .prompt-setting-worktree, .prompt-workspace-slot, .prompt-setting-permission, .prompt-setting-mode, .prompt-setting-access, .prompt-setting-substitutes) {
   display: none !important;
 }
-/* Machine name only when the floating prompt is wide enough to show it whole. */
-.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="false"] .prompt-setting-kernel {
-  display: none !important;
-}
-.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="true"] .prompt-setting-kernel {
-  flex: 0 1 auto;
-  max-width: 9em;
-  overflow: hidden;
-}
-/* Hide idle read-aloud and live-talk buttons when narrow; keep read-aloud visible whenever unmuted or speaking. */
-.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="false"] .prompt-toolbar > [data-action="toggle-mute"].muted:not([data-speaking="true"]),
-.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="false"] .prompt-toolbar > [data-action="toggle-voice-conversation"]:not(.active) {
+/* Idle read-aloud and live-talk live in the + menu across all floating widths; keep them visible in the row only while active or speaking. */
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-toolbar > [data-action="toggle-mute"].muted:not([data-speaking="true"]),
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-toolbar > [data-action="toggle-voice-conversation"]:not(.active) {
   display: none;
 }
 @media (prefers-reduced-motion: reduce) {

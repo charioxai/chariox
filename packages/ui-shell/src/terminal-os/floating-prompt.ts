@@ -5,7 +5,6 @@ import { useCallback, useEffect, useState } from "react"
 import { clientStorageChoiceKey, type ClientStorage } from "@chariox/terminal-domain"
 
 export const FLOATING_PROMPT_MIN_WIDTH = 390
-export const FLOATING_PROMPT_WIDE_THRESHOLD = 520
 export const FLOATING_PROMPT_MAX_WIDTH = 560
 export const FLOATING_PROMPT_MAX_HEIGHT = 280
 export const FLOATING_PROMPT_POINTER_GAP = 14

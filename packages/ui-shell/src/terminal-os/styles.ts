@@ -379,12 +379,13 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .prompt-composer:placeholder-shown { white-space: nowrap; text-overflow: ellipsis; }
 .terminal-os .prompt-bar { position: relative; }
 .terminal-os .prompt-bar-note { margin: 0 0 var(--size-4); padding: 0 var(--density-pad-inline, var(--size-12)); color: var(--muted); line-height: 1.4; }
-.terminal-os .skill-picker { position: absolute; left: 0; right: 0; bottom: calc(100% + var(--density-gap)); z-index: var(--z-dropdown); display: flex; flex-direction: column; max-height: calc(var(--px) * 240); overflow-y: auto; padding: var(--density-pad-block); background: var(--paper); border: var(--rule); border-color: color-mix(in srgb, var(--line) 82%, var(--ink)); border-radius: calc(var(--density-radius) + var(--density-pad-block) / 2); color: var(--muted); box-shadow: var(--window-shadow) !important; }
-.terminal-os .skill-picker .nav-row { display: flex; flex-direction: column; align-items: flex-start; gap: calc(var(--density-pad-block) / 2); padding: var(--density-pad-block) var(--density-pad-inline); text-align: left; }
-.terminal-os .skill-picker .nav-row > span { color: var(--ink); font-weight: 500; }
+.terminal-os .provider-menu.skill-picker, .terminal-os .skill-picker { position: absolute; left: 0; right: 0; top: auto; bottom: calc(100% + var(--density-gap)); z-index: var(--z-dropdown); width: auto; display: flex; flex-direction: column; gap: var(--size-2); max-height: calc(var(--px) * 240); overflow-y: auto; padding: var(--density-pad-block); background: var(--panel); border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: calc(var(--density-radius) + calc(var(--px) * 2)); color: var(--ink); box-shadow: var(--window-shadow) !important; }
+.terminal-os .skill-picker-empty { padding: var(--density-pad-block) var(--density-pad-inline); color: var(--muted); }
+.terminal-os .skill-picker .nav-row { flex: 0 0 auto; height: auto; display: flex; flex-direction: column; align-items: flex-start; gap: calc(var(--density-pad-block) / 2); padding: var(--density-pad-block) var(--density-pad-inline); text-align: left; }
+.terminal-os .skill-picker .nav-row > span { color: var(--ink); font-weight: 500; line-height: 1.3; }
 .terminal-os .skill-picker .nav-row[aria-selected=true] { background: var(--surface-selected); }
 .terminal-os .skill-picker .nav-row[aria-selected=true] > span { font-weight: 600; }
-.terminal-os .skill-picker small { color: var(--muted); }
+.terminal-os .skill-picker small { color: var(--muted); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .terminal-os .skill-chips { display: flex; flex-wrap: wrap; gap: var(--density-pad-block); padding: 0 calc(var(--density-pad-block) / 2) var(--density-pad-block); }
 .terminal-os .skill-chip { padding: calc(var(--density-pad-block) / 2) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: color-mix(in srgb, var(--ink) 5%, transparent); color: var(--ink); font-weight: 500; }
 .terminal-os .skill-chip[data-invalid=true] { border-style: dashed; border-color: color-mix(in srgb, var(--danger) 58%, var(--line)); background: color-mix(in srgb, var(--danger) 8%, var(--panel)); color: color-mix(in srgb, var(--danger) 72%, var(--ink)); }

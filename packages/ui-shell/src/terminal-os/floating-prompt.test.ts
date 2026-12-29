@@ -119,6 +119,8 @@ test("row 2924 single overlay rule: every prompt-owned menu, skill picker, dicta
   const stopSrc = readFileSync(new URL("../../src/terminal-os/stop-confirmation.tsx", import.meta.url), "utf8")
   assert.match(promptBarSrc, /isPromptOwnedOverlay\(/, "prompt-bar.tsx must delegate to shared isPromptOwnedOverlay")
   assert.doesNotMatch(promptBarSrc, /\.skill-picker-menu\b/, "stale .skill-picker-menu selector must not exist")
+  assert.doesNotMatch(floatingPromptStyles, /data-desktop-floating-wide/, "lower floating row must stay stable from first letter to full width without width-threshold pop-ins")
+  assert.match(skillMenuSrc, /className="provider-menu skill-picker"/, "SkillPickerMenu must use the shared provider-menu surface")
   assert.match(skillMenuSrc, /data-prompt-owned="true"/, "SkillPickerMenu must mark itself prompt-owned")
   assert.match(stopSrc, /data-prompt-owned="true"/, "StopConfirmationDialog must mark itself prompt-owned")
   assert.match(promptBarSrc, /className="provider-menu prompt-plus-menu" data-prompt-owned="true"/, "plusMenu must mark itself prompt-owned")
