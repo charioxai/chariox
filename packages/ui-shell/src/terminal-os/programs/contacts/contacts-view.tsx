@@ -17,6 +17,7 @@ import {
 } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import { useAction } from "../../data/use-action.js"
+import { scrollIntoContainer } from "../../scroll-in-container.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useContactPairs, type ContactsDataState } from "../../data/use-contacts-client.js"
 import { ContactPhotosContext } from "../../data/use-contact-photo.js"
@@ -222,11 +223,7 @@ const ContactsScreens = memo(function ContactsScreens({
     if (!container) return
     const target = container.querySelector<HTMLElement>(`[data-contact-section="${letter}"]`)
     if (!target) return
-    if (typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ block: "start" })
-    } else {
-      container.scrollTop = target.offsetTop
-    }
+    scrollIntoContainer(target, { container, block: "start" })
   }, [])
 
   const handleIndexScrub = useCallback((clientY: number, rail: HTMLElement) => {

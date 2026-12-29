@@ -20,6 +20,7 @@ import { Icon } from "../icon.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import type { OptionChooser } from "../option-chooser.js"
 import { reportUiError } from "../ui-error.js"
+import { scrollIntoContainer } from "../scroll-in-container.js"
 import { AppearanceIcon } from "./appearance-icons.js"
 import { AppearanceRow, LastChangeRow, useLastChange } from "./appearance-rows.js"
 import { createThemeFromCurrent, isBuiltInTheme, resetTokens } from "./appearance-resets.js"
@@ -104,8 +105,10 @@ export const CustomizePage = memo(function CustomizePage({ look, node, onNode, C
       return
     }
     const value = host.querySelector<HTMLElement>(`[data-token='${picked}'] [data-token-value]`)
-    value?.scrollIntoView({ block: "center" })
-    value?.focus()
+    if (value) {
+      scrollIntoContainer(value, { block: "center" })
+      value.focus({ preventScroll: true })
+    }
     setPicked(null)
   }, [picked, node])
   useHeadStyle("appearance-page", appearanceStyles)

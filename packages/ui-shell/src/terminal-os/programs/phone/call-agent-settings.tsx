@@ -11,6 +11,7 @@ import {
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { ChoiceRow } from "../../choice-row.js"
 import { formatEnUsInteger } from "../../locale-format.js"
+import { scrollIntoContainer } from "../../scroll-in-container.js"
 import {
   useCallAgentSettings,
   type CallAgentOption,
@@ -78,8 +79,10 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
   const section = useRef<HTMLElement>(null)
   useEffect(() => {
     if (!focus || !model.voiceCapable) return
-    section.current?.scrollIntoView?.({ block: "start" })
-    section.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true })
+    const host = section.current
+    if (!host || host.ownerDocument.visibilityState === "hidden" || host.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
+    scrollIntoContainer(host, { block: "start" })
+    host.querySelector<HTMLElement>("button")?.focus({ preventScroll: true })
   }, [focus, model.voiceCapable])
   if (!model.voiceCapable) return null
 
