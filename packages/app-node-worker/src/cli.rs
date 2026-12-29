@@ -8,9 +8,12 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::{fd::FromRawFd, unix::net::UnixStream},
+    os::{
+        fd::FromRawFd,
+        unix::{net::UnixStream, process::CommandExt},
+    },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -69,55 +72,99 @@ fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(format!("sha256:{:x}", hash.finalize()))
 }
 
-fn resolve_node_binary(explicit: Option<&str>) -> io::Result<PathBuf> {
+fn resolve_node_candidates(explicit: Option<&str>) -> io::Result<Vec<PathBuf>> {
     if let Some(p) = explicit {
-        return std::fs::canonicalize(p);
+        return Ok(vec![std::fs::canonicalize(p)?]);
     }
-    if let Some(env_bin) = std::env::var_os("CHARIOX_NODE_BIN") {
-        return std::fs::canonicalize(env_bin);
+    if let Some(env_bin) = std::env::var_os("CHARIOX_NODE_BIN").filter(|v| !v.is_empty()) {
+        return Ok(vec![std::fs::canonicalize(env_bin)?]);
     }
+    let mut candidates = Vec::new();
+    let mut push = |path: &Path| {
+        if path.is_file() {
+            if let Ok(canonical) = std::fs::canonicalize(path) {
+                if !candidates.contains(&canonical) {
+                    candidates.push(canonical);
+                }
+            }
+        }
+    };
     let exe = std::env::current_exe()?;
     if let Some(sibling) = exe.parent().map(|d| d.join("node")) {
-        if sibling.is_file() {
-            return std::fs::canonicalize(sibling);
-        }
+        push(&sibling);
     }
     for candidate in [
         "/usr/local/bin/node",
         "/opt/homebrew/bin/node",
         "/usr/bin/node",
     ] {
-        let p = Path::new(candidate);
-        if p.is_file() {
-            return std::fs::canonicalize(p);
-        }
+        push(Path::new(candidate));
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "pinned node binary not found; pass --node or set CHARIOX_NODE_BIN",
-    ))
+    if candidates.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "pinned node binary not found; pass --node or set CHARIOX_NODE_BIN",
+        ));
+    }
+    Ok(candidates)
+}
+
+/// Probe `node --version` inside the worker's own OS containment so wrapper scripts
+/// and shims that cannot execute inside the App sandbox are rejected here rather than
+/// failing silently at App startup.
+fn probe_contained_node_version(node_path: &Path) -> io::Result<String> {
+    let prepared = containment::PreparedContainment::prepare_probe(node_path)?;
+    let mut cmd = Command::new(node_path);
+    cmd.arg("--version")
+        .env_clear()
+        .env("LANG", "C.UTF-8")
+        .env("TZ", "UTC")
+        .env("OPENSSL_CONF", "/dev/null")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: `apply_in_child` performs only async-signal-safe syscalls
+    // using data pre-allocated before `fork()`.
+    unsafe {
+        cmd.pre_exec(move || prepared.apply_in_child());
+    }
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(io::Error::other("node --version failed inside containment"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 fn print_identity(explicit_node: Option<&str>) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let worker_build = sha256_file(&exe)?;
-    let node_path = resolve_node_binary(explicit_node)?;
-    let node_sha256 = sha256_file(&node_path)?;
-    let out = Command::new(&node_path).arg("--version").output()?;
-    if !out.status.success() {
-        return Err(io::Error::other("node --version failed"));
+    let candidates = resolve_node_candidates(explicit_node)?;
+    let mut last_error = None;
+    for node_path in candidates {
+        match probe_contained_node_version(&node_path) {
+            Ok(node_version) => {
+                let node_sha256 = sha256_file(&node_path)?;
+                let identity = NodeRuntimeIdentity {
+                    worker_build,
+                    node_version,
+                    node_sha256,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string(&identity)
+                        .map_err(|e| io::Error::other(e.to_string()))?
+                );
+                return Ok(());
+            }
+            Err(err) => last_error = Some(err),
+        }
     }
-    let node_version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let identity = NodeRuntimeIdentity {
-        worker_build,
-        node_version,
-        node_sha256,
-    };
-    println!(
-        "{}",
-        serde_json::to_string(&identity).map_err(|e| io::Error::other(e.to_string()))?
-    );
-    Ok(())
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "pinned node binary not found; pass --node or set CHARIOX_NODE_BIN",
+        )
+    }))
 }
 
 fn send_uncontained_refusal() {

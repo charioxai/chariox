@@ -14,15 +14,70 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{CString, OsStr},
     fs::File,
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 const MIN_SUPPORTED_NODE_MAJOR: u32 = 22;
+const PROBE_CACHE_LIMIT: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProbeCacheKey {
+    worker_stamp: FileStamp,
+    node_path: PathBuf,
+    node_stamp: FileStamp,
+}
+
+#[derive(Debug, Clone)]
+enum ProbeCacheEntry {
+    Verified(NodeRuntimeIdentity),
+    Incompatible,
+}
+
+fn probe_cache() -> &'static Mutex<HashMap<ProbeCacheKey, ProbeCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<ProbeCacheKey, ProbeCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_probe_cache(key: ProbeCacheKey, entry: ProbeCacheEntry) {
+    let mut cache = probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= PROBE_CACHE_LIMIT && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, entry);
+}
 
 fn parse_supported_node_major(version: &str) -> Option<u32> {
     let stripped = version.trim().strip_prefix('v')?;
@@ -318,6 +373,40 @@ impl NodeRuntime {
     pub fn open(program: &Path, node_binary: &Path) -> Result<Self, AotError> {
         let mut installed = open_worker(program)?;
         let canonical_node = verify_trusted_node_binary(node_binary).ok_or(AotError::Runtime)?;
+        let worker_stamp = FileStamp::from_metadata(&installed.metadata()?);
+        let node_stamp = FileStamp::from_metadata(&std::fs::metadata(&canonical_node)?);
+        let cache_key = ProbeCacheKey {
+            worker_stamp,
+            node_path: canonical_node.clone(),
+            node_stamp,
+        };
+        if let Some(cached) = probe_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+            .cloned()
+        {
+            return match cached {
+                ProbeCacheEntry::Verified(identity) => {
+                    #[cfg(target_os = "macos")]
+                    let (executable, copy, _) = super::wasm::pinned::PrivateCopy::create(
+                        &mut installed,
+                        &std::env::temp_dir(),
+                    )?;
+                    #[cfg(target_os = "linux")]
+                    let executable = installed;
+                    Ok(Self {
+                        executable,
+                        #[cfg(target_os = "macos")]
+                        copy,
+                        node_binary: canonical_node,
+                        identity,
+                    })
+                }
+                ProbeCacheEntry::Incompatible => Err(AotError::Incompatible),
+            };
+        }
+
         let expected_node_sha = sha256_file(&canonical_node)?;
 
         #[cfg(target_os = "linux")]
@@ -342,15 +431,25 @@ impl NodeRuntime {
         let verified = copy.path(&executable)?;
 
         let node_arg = canonical_node.to_str().ok_or(AotError::Runtime)?;
-        let output = compile::run(&verified, &["identity", "--node", node_arg], &[], 16 * 1024)?;
+        let output =
+            match compile::run(&verified, &["identity", "--node", node_arg], &[], 16 * 1024) {
+                Ok(output) => output,
+                Err(AotError::Compile(stderr)) if !stderr.contains("APP_SANDBOX_") => {
+                    record_probe_cache(cache_key, ProbeCacheEntry::Incompatible);
+                    return Err(AotError::Incompatible);
+                }
+                Err(err) => return Err(err),
+            };
         let identity: NodeRuntimeIdentity =
             serde_json::from_slice(&output).map_err(|_| AotError::Incompatible)?;
         if identity.worker_build != build || identity.node_sha256 != expected_node_sha {
             return Err(AotError::Integrity);
         }
         if parse_supported_node_major(&identity.node_version).is_none() {
+            record_probe_cache(cache_key, ProbeCacheEntry::Incompatible);
             return Err(AotError::Incompatible);
         }
+        record_probe_cache(cache_key, ProbeCacheEntry::Verified(identity.clone()));
         Ok(Self {
             executable,
             #[cfg(target_os = "macos")]

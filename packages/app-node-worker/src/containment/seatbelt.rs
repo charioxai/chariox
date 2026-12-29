@@ -21,18 +21,48 @@ pub(super) fn profile(
     writable_dirs: &[PathBuf],
     extra_dylibs: &[PathBuf],
 ) -> io::Result<Profile> {
+    profile_with_app(
+        node_bin,
+        Some((release_root, harness_file)),
+        writable_dirs,
+        extra_dylibs,
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn probe_profile(node_bin: &Path, extra_dylibs: &[PathBuf]) -> io::Result<Profile> {
+    profile_with_app(node_bin, None, &[], extra_dylibs)
+}
+
+fn profile_with_app(
+    node_bin: &Path,
+    app: Option<(&Path, &Path)>,
+    writable_dirs: &[PathBuf],
+    extra_dylibs: &[PathBuf],
+) -> io::Result<Profile> {
     let mut text = BASE.to_owned();
     let mut parameters = Vec::new();
     let mut parents: Vec<&Path> = Vec::new();
 
-    for (name, path) in [
-        ("NODE_BIN", node_bin),
-        ("RELEASE_ROOT", release_root),
-        ("HARNESS_FILE", harness_file),
-    ] {
-        validate_abs(path)?;
-        parameters.extend([param(name)?, param(path)?]);
-        collect_parents(path, &mut parents);
+    validate_abs(node_bin)?;
+    parameters.extend([param("NODE_BIN")?, param(node_bin)?]);
+    collect_parents(node_bin, &mut parents);
+
+    if let Some((release_root, harness_file)) = app {
+        text.push_str(
+            "\n; Read-only App release payload and supervisor-owned host harness.\n\
+             (allow file-read*\n\
+                 (subpath (param \"RELEASE_ROOT\"))\n\
+                 (literal (param \"HARNESS_FILE\")))\n",
+        );
+        for (name, path) in [
+            ("RELEASE_ROOT", release_root),
+            ("HARNESS_FILE", harness_file),
+        ] {
+            validate_abs(path)?;
+            parameters.extend([param(name)?, param(path)?]);
+            collect_parents(path, &mut parents);
+        }
     }
 
     if !extra_dylibs.is_empty() {
@@ -142,5 +172,20 @@ mod tests {
         assert!(params.contains(&"/opt/node/bin/node"));
         assert!(params.contains(&"/private/var/apps/o\"wner)/release"));
         assert!(params.contains(&"/opt/homebrew/Cellar/libuv/libuv.1.dylib"));
+    }
+
+    #[test]
+    fn probe_profile_parameterizes_node_without_app_paths() {
+        let p = probe_profile(
+            Path::new("/opt/node/bin/node"),
+            &[PathBuf::from("/opt/homebrew/Cellar/libuv/libuv.1.dylib")],
+        )
+        .unwrap();
+        let text = p.text.to_str().unwrap();
+        assert!(text.contains("(param \"NODE_BIN\")"));
+        assert!(text.contains("(param \"NODE_DYLIB_0\")"));
+        assert!(!text.contains("RELEASE_ROOT"));
+        assert!(!text.contains("HARNESS_FILE"));
+        assert!(!text.contains("APP_FILES_0"));
     }
 }

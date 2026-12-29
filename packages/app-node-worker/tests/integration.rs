@@ -65,22 +65,24 @@ fn worker_binary() -> PathBuf {
 }
 
 fn find_node() -> PathBuf {
+    let worker = worker_binary();
+    let worker_dir = worker.parent().unwrap().to_path_buf();
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = CleanupDir(worker_dir);
     let candidates = match NodeRuntime::trusted_node_candidates_for_kernel()
         .expect("trusted Node candidate discovery failed")
     {
-        NodeCandidateSource::Explicit(path) => return path,
+        NodeCandidateSource::Explicit(path) => vec![path],
         NodeCandidateSource::Discovered(paths) => paths,
     };
     for candidate in &candidates {
-        if let Ok(out) = std::process::Command::new(candidate)
-            .arg("--version")
-            .output()
-        {
-            if out.status.success()
-                && NodeRuntime::is_supported_node_version(&String::from_utf8_lossy(&out.stdout))
-            {
-                return candidate.clone();
-            }
+        if let Ok(runtime) = NodeRuntime::open(&worker, candidate) {
+            return runtime.node_binary().to_path_buf();
         }
     }
     panic!(
@@ -2480,7 +2482,7 @@ async fn row_2954_wrapper_script_is_passed_over_for_real_node_and_configured_wra
     fs::set_permissions(&wrapper_node, fs::Permissions::from_mode(0o755)).unwrap();
 
     let guest = r#"
-export const app = {
+export default {
   tools: {
     ping: async () => ({ ok: true }),
   },
@@ -2504,18 +2506,39 @@ export const app = {
 
     // 1. Wrapper first on PATH, real Node second: discovery silently skips the wrapper and picks
     //    the real Node binary, and the contained App actually starts and answers tool calls.
+    let direct_wrapper_probe = std::process::Command::new(&app.worker_bin)
+        .args(["identity", "--node", wrapper_node.to_str().unwrap()])
+        .output()
+        .expect("running chariox-app-node-worker identity must succeed as a process");
+    assert!(
+        !direct_wrapper_probe.status.success(),
+        "contained identity probe must reject the wrapper script directly"
+    );
+
     let wrapper_then_real = std::env::join_paths([&wrapper_dir, &real_node_dir]).unwrap();
+    let cold_start = std::time::Instant::now();
     let discovered = NodeRuntime::open_beside_dir(
         &app.worker_bin_dir,
         None,
         Some(wrapper_then_real.as_os_str()),
     )
     .expect("discovery must skip the wrapper script and accept the next real Node binary");
+    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(
         discovered.node_binary(),
         real_node.as_path(),
         "discovery must pass over the wrapper script for the real Node binary"
     );
+    let warm_start = std::time::Instant::now();
+    let discovered_warm = NodeRuntime::open_beside_dir(
+        &app.worker_bin_dir,
+        None,
+        Some(wrapper_then_real.as_os_str()),
+    )
+    .expect("cached discovery must succeed on repeat App start");
+    let warm_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(discovered_warm.node_binary(), real_node.as_path());
+    eprintln!("row_2954 probe timing: cold={cold_ms:.2}ms warm={warm_ms:.2}ms");
 
     let prepared = app.prepare_with_runtime(discovered, 256 * 1024 * 1024);
     let mut process = tokio::task::spawn_blocking(move || {
