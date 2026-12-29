@@ -1787,6 +1787,7 @@ impl KernelRuntimeState {
     pub async fn settle_prompts_steered_into(
         &self,
         task: &AgentTaskExecution,
+        failure: Option<&crate::provider::TurnOutcome>,
     ) -> Result<(), DaemonError> {
         let Some(run) = task.provider_run_id.as_deref() else {
             return Ok(());
@@ -1807,13 +1808,44 @@ impl KernelRuntimeState {
                 "",
                 crate::session::PromptStatus::Completed,
             );
-            let settlement = self.owned.settle_agent_task(
-                &task.room_id,
-                &task.agent_id,
-                &source,
-                run,
-                task.state == ExecutionState::Cancelled,
-            )?;
+            let target_failed_block = task.state == ExecutionState::Blocked
+                && (failure.is_some_and(crate::provider::TurnOutcome::is_error)
+                    || (failure.is_none()
+                        && task.owner_action.is_none()
+                        && !task.reason.is_empty()));
+            let target_failed = (task.state == ExecutionState::Cancelled
+                && !task.cancelled_on_purpose())
+                || target_failed_block;
+            let agent_cancelled = task.state == ExecutionState::Cancelled
+                && task.recorded_cancel_initiator() == ledger::CancelInitiator::Agent;
+            let settlement = if (task.state == ExecutionState::Cancelled
+                && !task.stopped_by_owner()
+                && !agent_cancelled)
+                || target_failed_block
+            {
+                let reason = if task.reason.is_empty() {
+                    failure
+                        .map(crate::provider::TurnOutcome::notice)
+                        .unwrap_or_default()
+                } else {
+                    task.reason.clone()
+                };
+                ledger::end_failed_turn(store, &steered, reason)?.map(|ended| (ended, false))
+            } else {
+                if agent_cancelled {
+                    let _ = store.agent_lifecycle(Operation::NoteTurnCancel {
+                        task: steered.task_id.clone(),
+                        initiator: ledger::CancelInitiator::Agent,
+                    });
+                }
+                self.owned.settle_agent_task(
+                    &task.room_id,
+                    &task.agent_id,
+                    &source,
+                    run,
+                    task.state == ExecutionState::Cancelled,
+                )?
+            };
             crate::logging::info_with_fields(
                 "runtime.agent_lifecycle",
                 "a prompt steered into a turn settled with that turn",
@@ -1823,7 +1855,12 @@ impl KernelRuntimeState {
                     "state": settlement.as_ref().map(|(settled, _)| &settled.state),
                 }),
             );
-            Box::pin(self.finish_agent_task_settlement(settlement, &source)).await?;
+            Box::pin(self.finish_failed_agent_task_settlement(
+                settlement,
+                &source,
+                target_failed.then_some(failure).flatten(),
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -1839,7 +1876,7 @@ impl KernelRuntimeState {
         let _settlement_guard = self.hold_task_settlement(&task.task_id);
         if task.state != ExecutionState::Working {
             self.owned.agent_wakes.task_settled(&task.task_id);
-            Box::pin(self.settle_prompts_steered_into(&task)).await?;
+            Box::pin(self.settle_prompts_steered_into(&task, failure)).await?;
         }
         match task.state {
             // The agent's turn ended (a blocked task waits for its owner, not for a decision to be

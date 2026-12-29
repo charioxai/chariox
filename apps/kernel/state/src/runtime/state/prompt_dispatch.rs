@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Async direct-prompt dispatch entry points.
 //!
 //! This layer validates runtime state, starts or queues prompts, and hands provider-specific
@@ -1500,7 +1502,10 @@ impl KernelRuntimeState {
         }
         .await;
         drop(prepared);
-        if result.is_err() {
+        if result.is_ok() {
+            self.end_task_of_late_steer(session_id, target_agent_id, prompt_id)
+                .await;
+        } else {
             // Completion may have found the reserved head and left the run
             // idle. Resume the retained queue after releasing its reservation.
             self.spawn_idle_local_prompt_queue_promotion(session_id, target_agent_id)?;
@@ -1565,12 +1570,20 @@ impl KernelRuntimeState {
         }
         .await;
         drop(prepared);
-        if result.is_err() {
-            // The turn may have ended behind the reserved message: send the
-            // message as the next turn now that its reservation is gone.
-            self.spawn_idle_local_prompt_queue_promotion(session_id, target_agent_id)?;
+        match result {
+            Ok(mut sent) => {
+                self.end_task_of_late_steer(session_id, target_agent_id, prompt_id)
+                    .await;
+                sent.session = owned.session_snapshot(session_id)?;
+                Ok(sent)
+            }
+            Err(error) => {
+                // The turn may have ended behind the reserved message: send the
+                // message as the next turn now that its reservation is gone.
+                self.spawn_idle_local_prompt_queue_promotion(session_id, target_agent_id)?;
+                Err(error)
+            }
         }
-        result
     }
 
     /// A person's "Send now". When the turn it was meant for ends by itself in that moment, the
