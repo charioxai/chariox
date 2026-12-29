@@ -71,6 +71,14 @@ test("row 2924 point (a): right edge starts offset left so maxWidth fits without
   assert.equal(rightEdge.left + FLOATING_PROMPT_MAX_WIDTH, viewport.width - insets.right)
   assert.equal(rightEdge.verticalAnchor, "top")
   assert.equal(rightEdge.top, 214)
+  assert.equal(rightEdge.maxHeight, viewport.height - insets.bottom - 214)
+
+  // Mid-lower pointer still top-anchored (y=550 in 1440x900): maxHeight must clamp to remaining space below top (304px), never full viewport availH (824px).
+  const midLower = resolveFloatingPromptPlacement({ pointer: { x: 400, y: 550 }, focusedWindow: null, viewport, insets })
+  assert.equal(midLower.verticalAnchor, "top")
+  assert.equal(midLower.top, 564)
+  assert.equal(midLower.maxHeight, viewport.height - insets.bottom - 564)
+  assert.ok((midLower.top ?? 0) + midLower.maxHeight <= viewport.height - insets.bottom)
 
   // Near bottom edge: anchors a fixed lower edge (`bottom`) so multi-line growth expands cleanly upward.
   const bottomRight = resolveFloatingPromptPlacement({ pointer: { x: 1350, y: 850 }, focusedWindow: null, viewport, insets })
@@ -79,6 +87,7 @@ test("row 2924 point (a): right edge starts offset left so maxWidth fits without
   assert.equal(bottomRight.top, null)
   assert.equal(bottomRight.bottom, 64)
   assert.ok((bottomRight.bottom ?? 0) >= insets.bottom)
+  assert.equal(bottomRight.maxHeight, viewport.height - insets.top - 64)
   assert.ok(viewport.height - (bottomRight.bottom ?? 0) - FLOATING_PROMPT_MAX_HEIGHT >= insets.top)
 
   // Narrow window, 200% page zoom, and second-screen / out-of-bounds pointer stay strictly inside safe bounds.

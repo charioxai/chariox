@@ -2282,7 +2282,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }
     }
   }, [id, current.text, revision, phone.active])
-  useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight)
   const onResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.pointerType !== "touch") return
     const element = input.current
@@ -2406,6 +2405,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     view.addEventListener("resize", applyOrigin)
     return () => view.removeEventListener("resize", applyOrigin)
   }, [desktopFloating, floatingAnchor, phone.bar])
+  const floatingBudgetKey = desktopFloating
+    ? `${floatingAnchor?.pointer ? `${floatingAnchor.pointer.x},${floatingAnchor.pointer.y}` : "center"}:${floatingAnchor?.focusedWindow ? `${floatingAnchor.focusedWindow.top},${floatingAnchor.focusedWindow.height}` : "none"}`
+    : null
+  // Run after floating origin layout writes --fp-max-height so manual heights and growing drafts clamp to the anchor's remaining space.
+  useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight, floatingBudgetKey)
   // Update dynamic width and floating attachment anchor bounds (for .skill-picker / .dictation-banner) without ever moving --fp-left or the fixed vertical edge.
   useLayoutEffect(() => {
     const barEl = phone.bar.current

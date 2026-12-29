@@ -182,13 +182,14 @@ export function resolveFloatingPromptPlacement({
     const py = Math.max(0, Math.min(viewport.height, pointer.y))
     const candidateTop = Math.max(insets.top, py + gap)
     if (candidateTop + effectiveMaxHeight <= viewport.height - insets.bottom) {
+      const top = Math.round(candidateTop)
       return {
         left,
         verticalAnchor: "top",
-        top: Math.round(candidateTop),
+        top,
         bottom: null,
         maxWidth: effectiveMaxWidth,
-        maxHeight: availH,
+        maxHeight: Math.max(96, viewport.height - insets.bottom - top),
         topInset: insets.top,
       }
     }

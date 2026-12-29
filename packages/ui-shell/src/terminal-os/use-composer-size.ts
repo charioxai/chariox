@@ -89,6 +89,7 @@ export function useComposerSize(
   hasSkillChips = false,
   hasStorageNote = false,
   manualHeight: number | null = null,
+  floatingBudgetKey: string | null = null,
 ): void {
   const measureRef = useRef<{
     element: HTMLTextAreaElement | null
@@ -207,17 +208,24 @@ export function useComposerSize(
       return
     }
     const systemBar = element.ownerDocument.querySelector(".system-bar")
-    if (manualHeight === null) element.style.height = `${lineHeight}px`
+    const barEl = box.closest<HTMLElement>(".prompt-bar")
+    const isDesktopFloating = barEl?.dataset.desktopFloating === "true"
+    const prevScrollTop = element.scrollTop
+    // Reset height before reading rects when auto-sizing or floating so max-height clamping never skews measured chrome.
+    if (manualHeight === null || isDesktopFloating) element.style.height = `${lineHeight}px`
     const boxRect = box.getBoundingClientRect()
     const elementRect = element.getBoundingClientRect()
     if (cache.observedWidth < 0 && elementRect.width > 0) cache.observedWidth = Math.round(elementRect.width)
-    const isDesktopFloating = box.closest<HTMLElement>(".prompt-bar")?.dataset.desktopFloating === "true"
     const systemBottom = systemBar ? systemBar.getBoundingClientRect().bottom : 0
+    const parsedFloatingMaxHeight = isDesktopFloating
+      ? Number.parseFloat(barEl?.style.getPropertyValue("--fp-max-height") ?? "")
+      : Number.NaN
     const maximumBoxHeight = isDesktopFloating
-      ? Math.max(40, view.innerHeight - systemBottom - 44)
+      ? Math.max(40, Number.isFinite(parsedFloatingMaxHeight) && parsedFloatingMaxHeight > 0 ? parsedFloatingMaxHeight : view.innerHeight - systemBottom - 44)
       : Math.max(40, systemBar ? boxRect.bottom - systemBottom - 8 : 40)
-    const chromeHeight = boxRect.height > 0 && elementRect.height > 0
-      ? Math.max(0, boxRect.height - elementRect.height)
+    const measuredChrome = boxRect.height > 0 && elementRect.height > 0 ? boxRect.height - elementRect.height : 0
+    const chromeHeight = measuredChrome > 0
+      ? measuredChrome
       : fallbackBoxChrome(box, attachments)
     // promptComposerLayout already budgets (40 - lineHeight) of fixed chrome; subtract any taller inner card chrome.
     const extraChrome = Math.max(0, chromeHeight - (40 - lineHeight))
@@ -245,6 +253,8 @@ export function useComposerSize(
         if (element.scrollTop !== 0) element.scrollTop = 0
       } else if (caretAtEnd) {
         element.scrollTop = measuredScrollHeight
+      } else if (isDesktopFloating && prevScrollTop > 0) {
+        element.scrollTop = prevScrollTop
       }
       return
     }
@@ -330,5 +340,5 @@ export function useComposerSize(
         view.removeEventListener("resize", scheduleResize)
       },
     }
-  }, [composer, text, attachments, phone, expanded, hasSkillChips, hasStorageNote, manualHeight])
+  }, [composer, text, attachments, phone, expanded, hasSkillChips, hasStorageNote, manualHeight, floatingBudgetKey])
 }

@@ -390,3 +390,103 @@ test("row 2924 agy1 part-3 breaks + point (a): fixed left/bottom origin, execCom
   assert.equal(shell.doc.activeElement, textarea, "attaching a file or note while hidden focuses the floating textarea")
   assert.ok(bar.textContent?.includes("note.txt"), "attached file tile renders inside the floating composer")
 })
+
+test("row 2924: floating composer clamps retained manual height and growing draft with attachments to anchor space (top & bottom)", async t => {
+  const storage = memoryStorage()
+  const shell = await startDesktop(t, { storage })
+  const view = shell.doc.defaultView!
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const textarea = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  const systemBar = shell.doc.querySelector<HTMLElement>(".system-bar")!
+
+  Object.defineProperty(view, "innerWidth", { value: 1440, configurable: true })
+  Object.defineProperty(view, "innerHeight", { value: 900, configurable: true })
+  systemBar.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1440, bottom: 36, width: 1440, height: 36, x: 0, y: 0, toJSON() { return {} } }) as DOMRect
+  const box = shell.doc.querySelector<HTMLElement>(".prompt-box")!
+  box.getBoundingClientRect = () => ({ left: 76, top: 820, right: 1420, bottom: 892, width: 1344, height: 72, x: 76, y: 820, toJSON() { return {} } }) as DOMRect
+  textarea.getBoundingClientRect = () => ({ left: 88, top: 830, right: 1408, bottom: 848, width: 1320, height: 18, x: 88, y: 830, toJSON() { return {} } }) as DOMRect
+
+  // 1. Enlarge the docked prompt via its resize handle to ~500px (keyboard End -> maxHeight on 1440x900).
+  const handle = shell.doc.querySelector<HTMLElement>("[data-prompt-resize-handle]")!
+  await act(async () => {
+    handle.dispatchEvent(new view.KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }))
+  })
+  const dockedManualHeight = Number.parseFloat(textarea.style.height)
+  assert.ok(dockedManualHeight >= 500, `expected docked manual height >= 500px, got ${dockedManualHeight}`)
+
+  // 2. Hide docked prompt, move pointer to y=550 in 1440x900, and type: top=564 -> remaining budget is 304px (900 - 32 - 564).
+  await shell.click("[data-action='hide-prompt-bar']")
+  await act(async () => {
+    view.dispatchEvent(new view.MouseEvent("pointermove", { clientX: 400, clientY: 550 }))
+  })
+  // Simulate zero layout rects in floating mode so fallbackBoxChrome (57px without attachments) runs deterministically.
+  box.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON() { return {} } }) as DOMRect
+  textarea.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON() { return {} } }) as DOMRect
+  await shell.press({ key: "h" })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(bar.dataset.desktopFloatingValign, "top")
+  assert.equal(bar.style.getPropertyValue("--fp-top"), "564px")
+  assert.equal(bar.style.getPropertyValue("--fp-max-height"), "304px")
+  const topAnchoredManualTextHeight = Number.parseFloat(textarea.style.height)
+  assert.ok(
+    topAnchoredManualTextHeight + 57 <= 304,
+    `retained manual height must clamp to remaining top-anchor space (text ${topAnchoredManualTextHeight} + 57 chrome <= 304)`,
+  )
+
+  // Restoring docked prompt returns full retained manual height when docked again.
+  box.getBoundingClientRect = () => ({ left: 76, top: 820, right: 1420, bottom: 892, width: 1344, height: 72, x: 76, y: 820, toJSON() { return {} } }) as DOMRect
+  textarea.getBoundingClientRect = () => ({ left: 88, top: 830, right: 1408, bottom: 848, width: 1320, height: 18, x: 88, y: 830, toJSON() { return {} } }) as DOMRect
+  await shell.click("[data-action='show-prompt-bar']")
+  assert.equal(Number.parseFloat(textarea.style.height), dockedManualHeight, "restored docked prompt keeps its manual height")
+
+  // Reset manual height so auto-growth with attachments is tested next.
+  await act(async () => {
+    shell.doc.querySelector<HTMLElement>("[data-prompt-resize-handle]")!.dispatchEvent(new view.KeyboardEvent("keydown", { key: "0", bubbles: true, cancelable: true }))
+  })
+  await shell.click("[data-action='hide-prompt-bar']")
+  box.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON() { return {} } }) as DOMRect
+  textarea.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON() { return {} } }) as DOMRect
+
+  // 3. Growing multi-line draft WITH attachment in top-anchored space (y=550 -> 304px budget; chrome with attachment row = 125px).
+  const fileInput = shell.doc.querySelector<HTMLInputElement>("input[type='file']")!
+  const sample = new view.File(["mockup"], "timeline.png", { type: "image/png" })
+  Object.defineProperty(fileInput, "files", { value: [sample], configurable: true })
+  await act(async () => {
+    fileInput.dispatchEvent(new view.Event("change", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 40))
+  })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  Object.defineProperty(textarea, "scrollHeight", { value: 360, configurable: true })
+  await act(async () => {
+    textarea.value = "line\n".repeat(18)
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    textarea.dispatchEvent(new view.Event("input", { bubbles: true }))
+  })
+  const topGrowingWithAttachment = Number.parseFloat(textarea.style.height)
+  assert.ok(
+    topGrowingWithAttachment + 125 <= 304,
+    `top-anchored growing draft with attachment must stay within 304px budget (text ${topGrowingWithAttachment} + 125 <= 304)`,
+  )
+  assert.equal(textarea.classList.contains("scrollable"), true, "overflowing floating draft must scroll internally")
+
+  // 4. Bottom-anchored growing draft WITH attachment in a tight viewport (720x360, pointer y=300 -> bottom=32, maxHeight=284px -> actually 360-44-32=284, clamped by bottom).
+  await act(async () => {
+    textarea.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+  Object.defineProperty(view, "innerWidth", { value: 720, configurable: true })
+  Object.defineProperty(view, "innerHeight", { value: 320, configurable: true })
+  await act(async () => {
+    view.dispatchEvent(new view.MouseEvent("pointermove", { clientX: 300, clientY: 260 }))
+  })
+  await shell.press({ key: "!" })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(bar.dataset.desktopFloatingValign, "bottom")
+  const bottomMaxHeight = Number.parseFloat(bar.style.getPropertyValue("--fp-max-height"))
+  assert.ok(bottomMaxHeight <= 320 - 44 - 32, `bottom-anchored maxHeight ${bottomMaxHeight} must fit above bottom and below system bar`)
+  const bottomGrowingWithAttachment = Number.parseFloat(textarea.style.height)
+  assert.ok(
+    bottomGrowingWithAttachment + 125 <= bottomMaxHeight,
+    `bottom-anchored growing draft with attachment must stay within ${bottomMaxHeight}px budget (text ${bottomGrowingWithAttachment} + 125 <= ${bottomMaxHeight})`,
+  )
+  assert.equal(textarea.classList.contains("scrollable"), true, "bottom-anchored overflowing draft must scroll internally")
+})
