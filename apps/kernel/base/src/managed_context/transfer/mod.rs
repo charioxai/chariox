@@ -39,6 +39,7 @@ pub const MAX_TRANSFER_CHUNK_BYTES: usize = 512 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 4096;
 const MAX_DESTINATION_BYTES: usize = 16 * 1024;
 const MAX_TRANSFER_TTL_MS: u64 = 30 * 60 * 1_000;
+const REPAIR_REQUIRED_MARKER: &str = "repair-required.json";
 pub const COMPLETED_TRANSFER_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 /// One import receipt holds a publication receipt per Project and 64 KiB for everything else.
 pub const fn max_import_receipt_bytes(projects: usize) -> usize {
@@ -192,6 +193,11 @@ impl ManagedContextTransferStore {
         root: PathBuf,
         recovery: Option<&ManagedContextLaunchRecoveryBinding>,
     ) -> Result<Self, DaemonError> {
+        if let Some(reason) = read_repair_required_marker(&root) {
+            return Err(transfer_error(format!(
+                "incoming managed context transfers are disabled until the damaged transfer list is repaired: {reason}"
+            )));
+        }
         ensure_private_directory(&root)?;
         let state = rollback_storage::read_state(&root)?;
         let store = Self {
@@ -228,6 +234,24 @@ impl ManagedContextTransferStore {
         recovery: Option<&ManagedContextLaunchRecoveryBinding>,
         allow_isolated_recovery: bool,
     ) -> Result<Self, DaemonError> {
+        if allow_isolated_recovery {
+            if let Some(reason) = read_repair_required_marker(&root) {
+                crate::logging::warn_with_fields(
+                    "daemon.managed_context_transfer",
+                    "The saved list of incoming transfers is still marked damaged; keeping incoming transfers disabled until it is repaired.",
+                    serde_json::json!({
+                        "root": root.display().to_string(),
+                        "error": reason,
+                    }),
+                );
+                return Ok(Self {
+                    root,
+                    state: Arc::new(Mutex::new(PersistedTransferState::default())),
+                    active_imports: Arc::new(Mutex::new(HashSet::new())),
+                    disabled_reason: Some(Arc::new(reason)),
+                });
+            }
+        }
         match Self::open_with_launch_recovery(root.clone(), recovery) {
             Ok(store) => Ok(store),
             Err(error) if allow_isolated_recovery => {
@@ -252,20 +276,22 @@ impl ManagedContextTransferStore {
                         }
                     }
                 }
+                let reason = error.to_string();
+                write_repair_required_marker(&root, &reason, &kept_beside);
                 crate::logging::warn_with_fields(
                     "daemon.managed_context_transfer",
                     "The saved list of incoming transfers could not be read; kept the damaged file beside it and disabled incoming transfers until it is repaired.",
                     serde_json::json!({
                         "root": root.display().to_string(),
                         "kept_beside": kept_beside,
-                        "error": error.to_string(),
+                        "error": reason,
                     }),
                 );
                 Ok(Self {
                     root,
                     state: Arc::new(Mutex::new(PersistedTransferState::default())),
                     active_imports: Arc::new(Mutex::new(HashSet::new())),
-                    disabled_reason: Some(Arc::new(error.to_string())),
+                    disabled_reason: Some(Arc::new(reason)),
                 })
             }
             Err(error) => Err(error),
@@ -1374,4 +1400,38 @@ fn keep_damaged_transfer_entry_beside(path: &std::path::Path) -> Option<PathBuf>
         }
     }
     None
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTransferRepairMarker {
+    reason: String,
+    kept_beside: Vec<String>,
+}
+
+fn read_repair_required_marker(root: &std::path::Path) -> Option<String> {
+    let path = root.join(REPAIR_REQUIRED_MARKER);
+    if fs::symlink_metadata(&path).is_err() {
+        return None;
+    }
+    match read_private_state_file(&path)
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<PersistedTransferRepairMarker>(&bytes).ok())
+    {
+        Some(marker) if !marker.reason.trim().is_empty() => Some(marker.reason),
+        _ => Some("incoming transfer repair marker is present but unreadable".to_string()),
+    }
+}
+
+fn write_repair_required_marker(root: &std::path::Path, reason: &str, kept_beside: &[String]) {
+    if ensure_private_directory(root).is_err() {
+        return;
+    }
+    let marker = PersistedTransferRepairMarker {
+        reason: reason.to_string(),
+        kept_beside: kept_beside.to_vec(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&marker) {
+        let _ = write_private_state_file(&root.join(REPAIR_REQUIRED_MARKER), &bytes);
+    }
 }

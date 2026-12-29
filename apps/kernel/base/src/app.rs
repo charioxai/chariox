@@ -1883,4 +1883,82 @@ mod tests {
             "expected disabled error from authorize_owner_launch_target(), got {auth_err}"
         );
     }
+
+    #[test]
+    fn row2908_damaged_transfer_store_stays_disabled_across_second_startup_until_repaired() {
+        let state_dir = TestTempDir::new("row2908-second-startup");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        let root = config
+            .private_runtime_state_root()
+            .join("managed-context-transfers");
+        crate::managed_context::transfer::storage::ensure_private_directory(&root)
+            .expect("create private transfers dir");
+        let healthy_owner = br#"{"schema_version":1,"entries":{}}"#;
+        crate::managed_context::transfer::storage::write_private_state_file(
+            &root.join("owner-transfers.json"),
+            healthy_owner,
+        )
+        .expect("seed healthy owner-transfers.json");
+        crate::managed_context::transfer::storage::write_private_state_file(
+            &root.join("state.json"),
+            b"{corrupt-state",
+        )
+        .expect("seed corrupt state.json");
+
+        // First startup quarantines corrupt state.json and marks the store disabled.
+        let first_app = DaemonApp::bootstrap(config.clone())
+            .expect("first ordinary startup succeeds with damaged store isolated");
+        assert!(
+            first_app
+                .managed_context_transfer_store()
+                .disabled_reason()
+                .is_some(),
+            "first startup must mark incoming transfers disabled"
+        );
+        assert!(
+            !root.join("state.json").exists(),
+            "first startup must not create a replacement state.json"
+        );
+        drop(first_app);
+
+        // Second startup without repair must STILL keep incoming transfers disabled
+        // and must NOT create a replacement empty state.json.
+        let second_app = DaemonApp::bootstrap(config.clone())
+            .expect("second ordinary startup succeeds while still keeping store disabled");
+        let second_store = second_app.managed_context_transfer_store();
+        assert!(
+            second_store.disabled_reason().is_some(),
+            "second startup without repair must still report incoming transfers disabled"
+        );
+        assert!(
+            !root.join("state.json").exists(),
+            "second startup without repair must not create a replacement empty state.json"
+        );
+        assert_eq!(
+            std::fs::read(root.join("owner-transfers.json")).expect("healthy sibling stays intact"),
+            healthy_owner
+        );
+        let persist_err = second_store
+            .persist_locked(&crate::managed_context::transfer::PersistedTransferState::default())
+            .expect_err("second startup without repair must still refuse incoming persistence");
+        assert!(
+            persist_err.to_string().contains("disabled"),
+            "expected disabled error on second startup, got {persist_err}"
+        );
+        drop(second_app);
+
+        // Once repair removes the repair-required marker, the next startup re-enables transfers.
+        std::fs::remove_file(root.join("repair-required.json"))
+            .expect("clear repair marker after repair");
+        let repaired_app =
+            DaemonApp::bootstrap(config).expect("startup after clearing repair marker succeeds");
+        assert!(
+            repaired_app
+                .managed_context_transfer_store()
+                .disabled_reason()
+                .is_none(),
+            "transfers must re-enable once repair clears the marker"
+        );
+    }
 }
