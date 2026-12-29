@@ -147,6 +147,7 @@ const { Surface: SettingsSectionPage } = openedSurface("settings-pages.load", ()
 
 type CustomizeModule = typeof import("./appearance/customize.js")
 export const customizeChunk = deferredChunk<CustomizeModule>("appearance.customize", () => import("./appearance/customize.js"))
+export const deviceSettingsChunk = deferredChunk<DeviceSettingsModule>("device-settings.load", () => import("./device-settings/device-settings-page.js"))
 type WifiSettingsProps = ComponentProps<typeof import("./wifi-settings.js")["WifiSettingsPage"]>
 const { Surface: WifiSettings } = openedSurface("wifi-settings.load", () => import("./wifi-settings.js"), (module, props: WifiSettingsProps) => <module.WifiSettingsPage {...props} />, () => <ChunkLoadFailed message="Wi-Fi settings did not load." />,
   () => <div className="settings-window" data-wifi-settings role="status"><LoadingMark /></div>)
@@ -248,7 +249,8 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
     : isDeviceSettingsSection(section)
       ? !selectedKernel ? "appearance" : deviceHost.sections.includes(section) ? section : "about"
       : section
-  const [deviceModule, setDeviceModule] = useState<DeviceSettingsModule | null>(null)
+  const deviceChunkState = useSyncExternalStore(deviceSettingsChunk.subscribe, deviceSettingsChunk.state, deviceSettingsChunk.state)
+  const deviceModule = typeof deviceChunkState === "object" ? deviceChunkState : null
   const editor = customizing && effectiveSection === "appearance" && typeof customize === "object" ? customize : null
   // Chrome keeps a failed load for the life of the page: the press that needs it offers the reload.
   const customizeFailed = customizing && effectiveSection === "appearance" && customize === "failed"
@@ -335,21 +337,17 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   const showWorkspace = !phone || (editor ? nodeDetail : detail)
   const preloadDeviceSettings = useCallback((target: HTMLElement) => {
     if (!target.hasAttribute("data-device-settings-section") || deviceModule) return
-    void import("./device-settings/device-settings-page.js").then(
-      module => setDeviceModule(current => current ?? module),
-      () => {},
-    )
+    void deviceSettingsChunk.load().catch(() => { /* preload retried on section open */ })
   }, [deviceModule])
   useFastTouchTap(list, Boolean(phone && showList), "[data-settings-section], [data-phone-page-back]", ".room-panel", preloadDeviceSettings)
   useFastTouchTap(workspace, Boolean(phone && showWorkspace), "[data-phone-page-back]")
   useEffect(() => {
-    if (!showWorkspace || !selectedKernel || !isDeviceSettingsSection(effectiveSection) || deviceModule) return
-    let active = true
-    import("./device-settings/device-settings-page.js").then(
-      module => { if (active) setDeviceModule(() => module) },
-      error => reportUiError("device-settings.load", error),
-    )
-    return () => { active = false }
+    if (!selectedKernel || deviceModule) return
+    if (showWorkspace && isDeviceSettingsSection(effectiveSection)) {
+      deviceSettingsChunk.load().catch(error => reportUiError("device-settings.load", error))
+    } else {
+      void deviceSettingsChunk.load().catch(() => { /* background preload while Settings list is shown */ })
+    }
   }, [showWorkspace, selectedKernel, effectiveSection, deviceModule])
   const phoneBack = phone ? PhoneBackTrap : undefined
   // While updates wait on the selected machine, Software Update sits at the very top of Settings (above the device sections, with no Chariox break above it).
