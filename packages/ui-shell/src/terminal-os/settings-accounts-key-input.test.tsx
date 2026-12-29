@@ -171,3 +171,124 @@ test("row 1814: provider account login input uses SecretKeyInput with one-tap Pa
   assert.match(settingsAccountsStyles, /\.settings-account-input\s+:is\([^)]*\.secret-key-field[^)]*\)\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/, "secret-key-field stretches inside settings-account-input")
   assert.match(settingsWindowStyles, /\.settings-account-input\s+:is\([^)]*\.secret-key-field[^)]*\)\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/, "settings-window-styles also stretches secret-key-field")
 })
+
+test("row 1814: Vault passphrase sign-in challenge preserves leading and trailing spaces verbatim on Paste", async t => {
+  t.mock.method(console, "error", () => {})
+  setProviderRegistry([{ id: "claude", display_name: "Claude", hosts_third_party_models: false, backends: [] }])
+
+  const passphraseWithSpaces = " secret passphrase "
+  const origClipboard = Object.getOwnPropertyDescriptor(window.navigator, "clipboard")
+  Object.defineProperty(window.navigator, "clipboard", {
+    configurable: true,
+    value: { readText: async () => passphraseWithSpaces },
+  })
+
+  const claudeProfile: ProviderAccountProfile = {
+    ...unauthenticatedProfile,
+    provider: "claude",
+  }
+  const sentInputs: string[] = []
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { [kernelId]: { link: { state: "ready", protocol: 1090 } } } }),
+    requestKernel: async (_id: KernelId, request: Record<string, unknown>) => {
+      if ("ListProviderAccountProfiles" in request) {
+        return { ProviderAccountProfilesListed: { profiles: [claudeProfile] } }
+      }
+      if ("StartProviderLogin" in request) {
+        return {
+          ProviderLoginStarted: {
+            login: {
+              login_id: "login-vault-passphrase",
+              provider: "claude",
+              account_profile: "default",
+              login_kind: "terminal",
+            },
+          },
+        }
+      }
+      if ("GetProviderLoginStatus" in request) {
+        return {
+          ProviderLoginStatus: {
+            login: {
+              login_id: "login-vault-passphrase",
+              provider: "claude",
+              account_profile: "default",
+              state: "running",
+              terminal_output_base64: "",
+              interaction: { custom_choice: { id: "passphrase", label: "Vault passphrase", placeholder: "Passphrase" } },
+              message: "Enter the Chariox Vault passphrase to store the Claude setup token.",
+            },
+          },
+        }
+      }
+      if ("SendProviderLoginInput" in request) {
+        const body = request.SendProviderLoginInput as { data_base64: string }
+        sentInputs.push(Buffer.from(body.data_base64, "base64").toString("utf8").replace(/[\r\n]+$/, ""))
+        return { ProviderLoginInputSent: { login_id: "login-vault-passphrase" } }
+      }
+      if ("CancelProviderLogin" in request) {
+        return {
+          ProviderLoginCancelled: {
+            login: {
+              login_id: "login-vault-passphrase",
+              provider: "claude",
+              account_profile: "default",
+              state: "cancelled",
+            },
+          },
+        }
+      }
+      return {}
+    },
+    relayPublicKey: async () => "",
+    watchKernelResource: () => () => {},
+  } as never)
+  registry.forKernel(kernelId, ProviderAccountsModel).show([claudeProfile])
+
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+    clearProviderRegistry()
+    if (origClipboard) Object.defineProperty(window.navigator, "clipboard", origClipboard)
+    else delete (window.navigator as { clipboard?: unknown }).clipboard
+  })
+
+  await act(async () => {
+    root.render(
+      <Accounts
+        services={{ registry, openVault: () => {}, notify: () => {} }}
+        kernels={[kernel]}
+        kernel={kernel}
+      />,
+    )
+  })
+  await settle()
+
+  const signInBtn = host.querySelector<HTMLButtonElement>("[data-action='account-sign-in']")
+  assert.ok(signInBtn, "Sign in button rendered")
+  await act(async () => { signInBtn!.click() })
+  await settle()
+  const confirmSignIn = [...document.querySelectorAll<HTMLButtonElement>("[data-account-login] button")]
+    .find(btn => btn.textContent?.trim() === "Sign in")
+  if (confirmSignIn) {
+    await act(async () => { confirmSignIn.click() })
+    await settle()
+  }
+  await settle()
+
+  const pasteBtn = document.querySelector<HTMLButtonElement>("[data-account-login] [data-action='paste-secret']")
+  assert.ok(pasteBtn, "Paste button rendered for Vault passphrase challenge")
+  await act(async () => { pasteBtn!.click() })
+  await settle()
+
+  const inputEl = document.querySelector<HTMLInputElement>("[data-account-login] [data-secret-key-input]")
+  assert.equal(inputEl?.value, passphraseWithSpaces, "Paste on Vault passphrase must preserve leading/trailing spaces verbatim")
+
+  const form = document.querySelector<HTMLFormElement>("[data-account-login] form.settings-account-input")!
+  await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  await settle()
+
+  assert.deepEqual(sentInputs, [passphraseWithSpaces], "submitting sends the exact passphrase including spaces")
+})

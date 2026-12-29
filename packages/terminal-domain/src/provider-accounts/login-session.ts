@@ -12,8 +12,8 @@ export interface ProviderLoginState {
   readonly output: string
   readonly url: string | null
   readonly userCode: string | null
-  /** A terminal sign-in that waits for something the person types, such as a pasted code. */
-  readonly input: { readonly label: string | null; readonly placeholder: string | null } | null
+  /** A terminal sign-in that waits for something the person types, such as a pasted code or Vault passphrase. */
+  readonly input: { readonly label: string | null; readonly placeholder: string | null; readonly preserveWhitespace?: true } | null
   /** True from the moment input is submitted until sign-in settles, errors, or asks for a new step. */
   readonly checking: boolean
   readonly message: string | null
@@ -132,7 +132,7 @@ export class ProviderLoginSession {
       const waitingForChallenge = linkUsed && (this.question === null || this.question === this.submittedQuestion)
       this.waitingForChallenge = waitingForChallenge
       const input = running && this.login.login_kind.startsWith("terminal") && !waitingForChallenge
-        ? { label: choice?.label ?? null, placeholder: choice?.placeholder ?? null } : null
+        ? { label: choice?.label ?? null, placeholder: choice?.placeholder ?? null, ...(choice?.id === "passphrase" ? { preserveWhitespace: true as const } : {}) } : null
       const failedError = status.state === "failed" ? (status.message ?? "Sign-in did not finish. Try again.") : null
       this.state.update(state => {
         const nextMenu = this.login.provider === "opencode" ? providerLoginMenuText(output) || null : null

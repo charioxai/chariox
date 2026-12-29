@@ -511,7 +511,11 @@ const LoginBody = memo(function LoginBody({ session, entries, onSignedIn }: { re
       {feedback ? <p className="settings-account-hint" role="status">{feedback}</p> : null}
       {state.userCode ? <p>Enter this code there: <code>{state.userCode}</code></p> : null}
       {session.login.provider === "opencode" && providerLoginMenuText(state.output) ? <pre className="settings-account-output" aria-label="Sign-in choices">{providerLoginMenuText(state.output)}</pre> : null}
-      {state.input ? <form className="settings-account-input" onSubmit={send}><SecretKeyInput inputRef={inputField} autoComplete="off" ariaLabel={state.input.label ?? "Sign-in input"} placeholder={state.input.placeholder ?? undefined} disabled={checking} stripLineBreaks onChange={event => setInput(event.target.value)} /><button type="submit" className="button-inverted settings-account-send" disabled={checking} aria-busy={checking || undefined}>{checking ? <><span className="agent-dot working" aria-hidden="true" /><span>Checking…</span></> : "Send"}</button></form> : null}
+      {state.input ? (() => {
+        // Vault passphrases (Claude setup-token unlock/create) may legitimately contain leading or trailing spaces; only normalize API keys/codes.
+        const preservePassphrase = Boolean(state.input.preserveWhitespace) || /\bpassphrase\b/i.test(state.input.label ?? "")
+        return <form className="settings-account-input" onSubmit={send}><SecretKeyInput key={`${state.input.label ?? ""}:${preservePassphrase ? "pass" : "key"}`} inputRef={inputField} autoComplete="off" ariaLabel={state.input.label ?? "Sign-in input"} placeholder={state.input.placeholder ?? undefined} disabled={checking} stripLineBreaks={!preservePassphrase} onChange={event => setInput(event.target.value)} /><button type="submit" className="button-inverted settings-account-send" disabled={checking} aria-busy={checking || undefined}>{checking ? <><span className="agent-dot working" aria-hidden="true" /><span>Checking…</span></> : "Send"}</button></form>
+      })() : null}
       {state.input && entries.length > 0 ? <form className="settings-account-input" onSubmit={useEntry}>
         <select className="ui-select" aria-label="Use a Vault entry" value={selectedEntry?.id ?? ""} disabled={checking} onChange={event => setEntryId(event.target.value)}>
           <option value="">Use a Vault entry</option>{entries.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>
