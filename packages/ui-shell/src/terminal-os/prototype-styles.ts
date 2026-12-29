@@ -475,7 +475,7 @@ export const prototypeStyles = `
 .terminal-os .new-room-popup .room-setup-row:last-child { border-bottom: 0; }
 .terminal-os .shortcut-sheet { width: min(calc(var(--px) * 850), 100%); max-height: min(calc(var(--px) * 640), 84vh); overflow: auto; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); background: var(--paper); box-shadow: var(--window-shadow) !important; }
 .terminal-os .desks-button { flex: 0 0 auto; }
-.terminal-os .system-bar > .machine-chip { margin: 0; width: auto; flex: 0 1 auto; min-width: 0; max-width: calc(192 * var(--px)); }
+.terminal-os .system-bar > .machine-chip { margin: 0; width: auto; flex: 0 1 auto; min-width: 0; }
 .terminal-os .machine-chip > span:not(.kernel-status-dot) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .machine-chip > .machine-chip-warning { flex: 0 0 auto; display: inline-flex; align-items: center; color: var(--status-waiting); }
 .terminal-os .room-view-open-menu { position: fixed; z-index: 250; top: 0; right: auto; max-height: calc(100vh - var(--size-16)); overflow: auto; }
