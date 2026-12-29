@@ -6,6 +6,7 @@ pub use skill_ack::completed_native_skill_tool;
 #[cfg(any(test, feature = "test-support"))]
 pub use skill_ack::completed_skill_tool;
 pub use skill_ack::SkillToolDeliveryAcknowledgement;
+pub mod prompt_attachments;
 pub mod skill_delivery;
 pub mod skill_inventory;
 pub mod switch_turn;
@@ -674,6 +675,9 @@ pub use opencode_runtime::{
     assert_native_non_retryability as assert_opencode_native_non_retryability,
     build_question_interaction as build_opencode_question_interaction,
 };
+
+#[cfg(test)]
+mod row3039_attachment_tests;
 
 #[cfg(test)]
 mod tests {

@@ -627,6 +627,10 @@ pub struct KernelRuntimeOwnedState {
     pub provider_usage_refresher: Arc<crate::runtime::provider_usage_refresh::ProviderUsageRefresher>,
     pub provider_login_processes: ProviderLoginProcessStore,
     pub provider_auth_recovery_runs: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Prompts that already replayed once on a fresh OpenCode session after compaction-template
+    /// poison, bounded so a prompt can never loop.
+    pub opencode_compaction_replayed_prompts:
+        Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     pub claude_token_checks: Arc<claude_token_checks::ClaudeTokenChecks>,
     pub event_connection_registry: crate::event_connection::EventConnectionRegistry,
     pub prompt_state_owner: crate::runtime::prompt_state::PromptStateOwner,
@@ -1768,6 +1772,9 @@ impl KernelRuntimeState {
                 relay_registration,
                 provider_login_processes: ProviderLoginProcessStore::default(),
                 provider_auth_recovery_runs: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+                opencode_compaction_replayed_prompts: Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
                 claude_token_checks: Arc::default(),
                 prompt_state_owner,
                 active_turns,

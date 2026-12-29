@@ -25,7 +25,7 @@ const DEFAULT_CLAUDE_TURN_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 mod events;
 mod handover;
 mod hook_receipts;
-mod input;
+pub(crate) mod input;
 mod model_usage;
 mod plan_exit;
 pub mod process;
@@ -3535,7 +3535,7 @@ done
     }
 
     #[test]
-    fn user_content_includes_text_attachment_contents() {
+    fn user_content_sends_text_attachment_as_place_reference_without_inlining_contents() {
         let attachment = PromptAttachment::new(
             "artifact://note",
             "text/plain",
@@ -3546,10 +3546,14 @@ done
         let content = claude_user_content("read this", &[attachment]);
 
         assert_eq!(content[0]["text"], "read this");
-        assert!(content[1]["text"]
+        let text = content[1]["text"]
             .as_str()
-            .expect("attachment should render as text")
-            .contains("attached marker"));
+            .expect("attachment should render as text reference");
+        assert!(!text.contains("attached marker"));
+        assert!(text.contains("note.txt"));
+        assert!(text.contains("text/plain"));
+        assert!(text.contains("15 bytes"));
+        assert!(text.contains("artifact://note"));
     }
 
     #[test]

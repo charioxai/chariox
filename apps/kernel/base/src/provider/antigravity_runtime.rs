@@ -5,7 +5,7 @@ pub mod events;
 mod handover;
 mod lifecycle;
 mod process;
-mod protocol;
+pub(crate) mod protocol;
 mod state;
 mod steer_hooks;
 

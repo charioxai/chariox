@@ -99,7 +99,6 @@ use transcript::{
     load_claude_transcript_cursor, remember_claude_transcript_path, save_claude_transcript_cursor,
 };
 
-const CLAUDE_ATTACHMENT_CONTEXT_BYTES: usize = 64 * 1024;
 const CLAUDE_TRANSCRIPT_STOP_DRAIN_MS: u64 = 300;
 pub const CLAUDE_TRANSCRIPT_STOP_DRAIN_MARKER_PREFIX: &str = "stop-draining:";
 const CLAUDE_WORKSPACE_TRUST_DENIED: &str =

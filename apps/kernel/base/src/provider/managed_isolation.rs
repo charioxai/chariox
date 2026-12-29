@@ -1375,6 +1375,16 @@ pub fn apply_managed_provider_isolation(
                 &mut created_directories,
             );
         }
+        if let Some(upload_cache) =
+            managed_prompt_upload_cache_root(runtime_user_home.as_deref(), &protected_directories)
+        {
+            append_read_only_bind(
+                &mut args,
+                &upload_cache,
+                &upload_cache,
+                &mut created_directories,
+            );
+        }
 
         if let Some(directory) = agent_temp {
             append_bind(&mut args, &directory, &directory, &mut created_directories);
@@ -1951,6 +1961,38 @@ fn managed_prompt_attachment_root(
         ));
     }
     Ok(Some(root))
+}
+
+#[cfg(target_os = "linux")]
+fn managed_prompt_upload_cache_root(
+    runtime_user_home: Option<&Path>,
+    protected_directories: &[PathBuf],
+) -> Option<PathBuf> {
+    let home = runtime_user_home?;
+    let root = crate::provider::prompt_attachments::prompt_upload_cache_root_for_home(home);
+    if !root.is_absolute() {
+        return None;
+    }
+    if let Some(parent) = root.parent() {
+        if !parent.exists() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if crate::agent_temp::ensure_private_directory(&root).is_err() {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(&root).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return None;
+    }
+    let canonical = root.canonicalize().ok()?;
+    if protected_directories
+        .iter()
+        .any(|protected| canonical.starts_with(protected))
+    {
+        return None;
+    }
+    Some(canonical)
 }
 
 #[cfg(target_os = "linux")]

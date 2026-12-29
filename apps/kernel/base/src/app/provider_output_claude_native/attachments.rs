@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 
+use crate::provider::prompt_attachments::{
+    format_file_attachment_reference, is_picture_attachment, resolve_local_attachment_path,
+};
 use crate::session::PromptAttachment;
-
-use super::CLAUDE_ATTACHMENT_CONTEXT_BYTES;
 
 pub fn join_claude_context(parts: impl IntoIterator<Item = String>) -> String {
     parts
@@ -42,34 +43,15 @@ fn format_claude_attachment_block(
     index: usize,
     context_file: &str,
 ) -> String {
-    let display_name = attachment
-        .filename()
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("attachment-{}", index + 1));
-    let attachment_path = materialize_claude_attachment_path(attachment, index, context_file);
-    let mut pieces = vec![
-        format!("Attachment {}: {display_name}", index + 1),
-        format!("MIME: {}", attachment.mime()),
-    ];
-    if let Some(path) = attachment_path.as_ref() {
-        pieces.push(format!("Path: {}", path.display()));
-    }
-    if let Some(text) = read_claude_text_attachment(attachment, attachment_path.as_deref()) {
-        pieces.extend(["".to_string(), "Content:".to_string(), "```".to_string()]);
-        pieces.push(text);
-        pieces.push("```".to_string());
-    } else if attachment_path.is_some() {
-        pieces.extend([
-            "".to_string(),
-            "The attachment is available on disk at the path above.".to_string(),
-        ]);
-    } else {
-        pieces.extend([
-            "".to_string(),
-            "The attachment content is not available to the Claude native bridge.".to_string(),
-        ]);
-    }
-    pieces.join("\n")
+    let resolved = match materialize_claude_attachment_path(attachment, index, context_file) {
+        Some(path) => PromptAttachment::new(
+            format!("file://{}", path.display()),
+            attachment.mime().to_string(),
+            attachment.filename().map(str::to_string),
+        ),
+        None => attachment.clone(),
+    };
+    format_file_attachment_reference(&resolved)
 }
 
 pub fn format_claude_native_attachment_prompt_suffix(
@@ -79,7 +61,7 @@ pub fn format_claude_native_attachment_prompt_suffix(
     attachments
         .iter()
         .enumerate()
-        .filter(|(_, attachment)| !attachment_is_textual(attachment.mime()))
+        .filter(|(_, attachment)| is_picture_attachment(attachment))
         .filter_map(|(index, attachment)| {
             materialize_claude_attachment_path(attachment, index, context_file)
         })
@@ -109,49 +91,7 @@ fn materialize_claude_attachment_path(
 }
 
 fn local_attachment_path(url: &str) -> Option<PathBuf> {
-    let path = url
-        .strip_prefix("file://localhost")
-        .or_else(|| url.strip_prefix("file://"))?;
-    if path.starts_with('/') {
-        Some(PathBuf::from(path))
-    } else {
-        None
-    }
-}
-
-fn read_claude_text_attachment(
-    attachment: &PromptAttachment,
-    attachment_path: Option<&Path>,
-) -> Option<String> {
-    if !attachment_is_textual(attachment.mime()) {
-        return None;
-    }
-    let bytes = if let Some(contents_base64) = attachment.contents_base64() {
-        base64::engine::general_purpose::STANDARD
-            .decode(contents_base64)
-            .ok()?
-    } else {
-        fs::read(attachment_path?).ok()?
-    };
-    if bytes.len() > CLAUDE_ATTACHMENT_CONTEXT_BYTES {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
-
-fn attachment_is_textual(mime: &str) -> bool {
-    mime.starts_with("text/")
-        || matches!(
-            mime,
-            "application/json"
-                | "application/javascript"
-                | "application/typescript"
-                | "application/xml"
-                | "application/yaml"
-                | "application/x-yaml"
-        )
-        || mime.ends_with("+json")
-        || mime.ends_with("+xml")
+    resolve_local_attachment_path(url).map(PathBuf::from)
 }
 
 fn claude_attachment_mention(path: &Path) -> String {

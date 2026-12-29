@@ -453,10 +453,38 @@ fn collect_turns(sorted: &[HistoryEvent], leading_partial: bool) -> Vec<HandoffT
         }
         match event.kind {
             HistoryEventKind::UserPrompt => {
+                let mut parts = Vec::new();
                 if let Some(content) = non_empty_content(event) {
+                    parts.push(content);
+                }
+                let attachments: Vec<crate::history::SessionHistoryPromptAttachment> = event
+                    .metadata
+                    .get("attachments")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .unwrap_or_default();
+                for attachment in &attachments {
+                    if attachment.mime == crate::prompt_notes::NOTE_ATTACHMENT_MIME {
+                        continue;
+                    }
+                    let local_path =
+                        crate::provider::prompt_attachments::resolve_local_attachment_path(
+                            &attachment.url,
+                        );
+                    let location = local_path.as_deref().unwrap_or(&attachment.url);
+                    parts.push(
+                        crate::provider::prompt_attachments::format_file_attachment_reference_parts(
+                            attachment.filename.as_deref(),
+                            &attachment.mime,
+                            attachment.size_bytes,
+                            location,
+                        ),
+                    );
+                }
+                if !parts.is_empty() {
                     turns.push(HandoffTurn {
                         prompt_id: event.prompt_id.clone(),
-                        user_prompt: content,
+                        user_prompt: parts.join("\n"),
                         assistant_outputs: Vec::new(),
                         output_item: None,
                         latest_details: Vec::new(),
@@ -1636,5 +1664,49 @@ mod tests {
         }
         assert!(packet.starts_with(crate::prompt_assembly::RECREATED_LEASE_CONTEXT_OPEN));
         assert!(packet.ends_with(crate::prompt_assembly::RECREATED_LEASE_CONTEXT_CLOSE));
+    }
+
+    #[test]
+    fn row3039_rebuilt_conversation_keeps_attachment_place_only_without_file_bytes() {
+        let mut with_text = user_event(1, "session", "agent", "Inspect this log");
+        with_text.metadata.insert(
+            "attachments".into(),
+            serde_json::to_value(vec![crate::history::SessionHistoryPromptAttachment {
+                url: "file:///tmp/chariox-terminal-prompt-attachments/s/a/big.log".into(),
+                mime: "text/plain".into(),
+                filename: Some("big.log".into()),
+                preview_url: None,
+                size_bytes: Some(1_048_576),
+                contents_base64: None,
+            }])
+            .unwrap(),
+        );
+        let mut file_only = user_event(2, "session", "agent", "");
+        file_only.metadata.insert(
+            "attachments".into(),
+            serde_json::to_value(vec![crate::history::SessionHistoryPromptAttachment {
+                url: "file:///var/tmp/example-home/.cache/chariox-prompt-attachments/id/only.csv"
+                    .into(),
+                mime: "text/csv".into(),
+                filename: Some("only.csv".into()),
+                preview_url: None,
+                size_bytes: Some(2048),
+                contents_base64: None,
+            }])
+            .unwrap(),
+        );
+        let events = vec![with_text, file_only];
+        let rendered = AgentConversation::from_events(&events)
+            .render(24_000)
+            .expect("conversation with attachments should render");
+        assert!(rendered.contains("Inspect this log"), "{rendered}");
+        assert!(
+            rendered.contains("Attachment: big.log (text/plain, 1048576 bytes) at /tmp/chariox-terminal-prompt-attachments/s/a/big.log"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Attachment: only.csv (text/csv, 2048 bytes) at /var/tmp/example-home/.cache/chariox-prompt-attachments/id/only.csv"),
+            "{rendered}"
+        );
     }
 }

@@ -224,6 +224,17 @@ impl KernelRuntimeState {
                     .await;
                 return Ok(true);
             }
+            // An untouched OpenCode turn hitting a poisoned compaction session replays once on
+            // a fresh session rebuilt from Chariox durable history before surfacing any error.
+            match Box::pin(
+                self.try_replay_poisoned_opencode_session_turn(&failed_attempt, &active_prompt),
+            )
+            .await?
+            {
+                SubstituteRerun::Started => return Ok(true),
+                SubstituteRerun::Exhausted => attempt_recorded = true,
+                SubstituteRerun::NotApplicable => {}
+            }
             // Reruns dispatch to a new provider run whose output pump can fail
             // back into this path; keep that future off the caller's stack.
             match Box::pin(self.rerun_failed_turn_on_substitute(&failed_attempt, &active_prompt))
@@ -288,6 +299,17 @@ impl KernelRuntimeState {
                 let _ = owned.sync_focused_provider_run_if_idle(session_id);
                 let _ = owned.session_snapshot(session_id);
                 return Ok(true);
+            }
+            // An untouched OpenCode turn hitting a poisoned compaction session replays once on
+            // a fresh session rebuilt from Chariox durable history before surfacing any error.
+            match Box::pin(
+                self.try_replay_poisoned_opencode_session_turn(&failed_attempt, &active_prompt),
+            )
+            .await?
+            {
+                SubstituteRerun::Started => return Ok(true),
+                SubstituteRerun::Exhausted => attempt_recorded = true,
+                SubstituteRerun::NotApplicable => {}
             }
             // Reruns dispatch to a new provider run whose output pump can fail
             // back into this path; keep that future off the caller's stack.
@@ -1314,6 +1336,275 @@ pub enum SubstituteRerun {
 }
 
 impl KernelRuntimeState {
+    /// Row 3039: returns `None` when `prompt` hit OpenCode's poisoned-compaction failure before
+    /// emitting any text or tool call and has not already replayed once, or `Some(reason)` naming
+    /// why silent replay is ineligible.
+    pub fn opencode_compaction_replay_ineligibility_reason(
+        &self,
+        provider_run: &crate::provider::RuntimeProviderRun,
+        active_prompt: &crate::session::PromptQueueItem,
+        message: &str,
+        batch_chunks: &[crate::provider::ProviderPromptChunk],
+    ) -> Option<&'static str> {
+        let Some(agent_id) = provider_run.agent_instance_id() else {
+            return Some("missing_agent_id");
+        };
+        if active_prompt.status() == crate::session::PromptStatus::Cancelling {
+            return Some("prompt_cancelling");
+        }
+        if active_prompt.is_external() {
+            return Some("external_prompt");
+        }
+        if active_prompt.workflow_run_id().is_some() {
+            return Some("workflow_prompt");
+        }
+        if provider_run
+            .resume_state()
+            .required_native_session()
+            .is_some()
+        {
+            return Some("required_native_session");
+        }
+        if !provider_run.client_interface().is_chariox() {
+            return Some("non_chariox_interface");
+        }
+        if !crate::app::is_opencode_compaction_poison_failure(provider_run, message) {
+            return Some("not_compaction_poison_failure");
+        }
+        if self
+            .owned
+            .has_replayed_opencode_compaction_prompt(active_prompt.id())
+        {
+            return Some("already_replayed");
+        }
+        let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
+            return Some("missing_agent");
+        };
+        if agent.remote_execution().is_some() {
+            return Some("remote_agent");
+        }
+        if self.workspace_of_run_is_lost(provider_run) {
+            return Some("workspace_lost");
+        }
+        if self.owned.turn_has_open_accepted_yield(
+            provider_run.session_id(),
+            agent_id,
+            active_prompt.id(),
+        ) {
+            return Some("open_accepted_yield");
+        }
+        let batch_emitted_work = batch_chunks.iter().any(|chunk| {
+            matches!(
+                chunk.kind,
+                crate::terminal::TerminalOutputKind::ProviderOutput
+                    | crate::terminal::TerminalOutputKind::ProviderTool
+            )
+        });
+        if batch_emitted_work {
+            return Some("batch_emitted_work");
+        }
+        if self.owned.prompt_has_emitted_work(
+            provider_run.session_id(),
+            agent_id,
+            provider_run.id(),
+            active_prompt.id(),
+        ) {
+            return Some("prompt_emitted_work");
+        }
+        None
+    }
+
+    /// Row 3039: returns true when `prompt` hit OpenCode's poisoned-compaction failure before
+    /// emitting any text or tool call and has not already replayed once, so the failure batch
+    /// suppresses its red error chunk and notice before silent single replay.
+    pub fn can_silently_replay_opencode_compaction_poison(
+        &self,
+        provider_run: &crate::provider::RuntimeProviderRun,
+        active_prompt: &crate::session::PromptQueueItem,
+        message: &str,
+        batch_chunks: &[crate::provider::ProviderPromptChunk],
+    ) -> bool {
+        self.opencode_compaction_replay_ineligibility_reason(
+            provider_run,
+            active_prompt,
+            message,
+            batch_chunks,
+        )
+        .is_none()
+    }
+
+    /// Row 3039: recovers a turn that hit an already-poisoned OpenCode session before doing any
+    /// work (no text emitted, no tool run) by clearing the poisoned `opencode_session_id` and
+    /// replaying the turn ONCE on a fresh OpenCode session rebuilt from Chariox durable history.
+    async fn try_replay_poisoned_opencode_session_turn(
+        &self,
+        attempt: &FailedProviderAttempt<'_>,
+        active_prompt: &crate::session::PromptQueueItem,
+    ) -> Result<SubstituteRerun, DaemonError> {
+        let failed_run = attempt.provider_run;
+        if !attempt.failure.is_error() {
+            return Ok(SubstituteRerun::NotApplicable);
+        }
+        if let Some(reason) = self.opencode_compaction_replay_ineligibility_reason(
+            failed_run,
+            active_prompt,
+            attempt.message,
+            &[],
+        ) {
+            if failed_run.adapter_key().eq_ignore_ascii_case("opencode")
+                && attempt.message.to_ascii_lowercase().contains("compaction")
+            {
+                crate::logging::info_with_fields(
+                    "daemon.provider.opencode",
+                    "skipped silent OpenCode compaction-poison replay",
+                    serde_json::json!({
+                        "session_id": failed_run.session_id(),
+                        "agent_id": attempt.agent_id,
+                        "prompt_id": active_prompt.id(),
+                        "provider_run_id": failed_run.id(),
+                        "reason": reason,
+                        "has_opencode_session_id": failed_run.resume_state().opencode_session_id().is_some(),
+                    }),
+                );
+            }
+            return Ok(SubstituteRerun::NotApplicable);
+        }
+        let Some(poisoned_session_id) = failed_run
+            .resume_state()
+            .opencode_session_id()
+            .map(str::to_string)
+        else {
+            return Ok(SubstituteRerun::NotApplicable);
+        };
+        if !self
+            .owned
+            .claim_opencode_compaction_replay(active_prompt.id())
+        {
+            return Ok(SubstituteRerun::NotApplicable);
+        }
+        let session_id = failed_run.session_id();
+        let agent_id = attempt.agent_id;
+        // Unbind the turn before retiring its poisoned run so the dying run cannot settle it.
+        self.owned.mark_active_prompt_delivery(
+            session_id,
+            agent_id,
+            active_prompt.id(),
+            crate::session::DurablePromptDeliveryPhase::Accepted,
+            None,
+            None,
+        )?;
+        // Clear the poisoned OpenCode session durably without emitting a warning notice or card.
+        self.owned
+            .agent_store
+            .clear_provider_resume_state_durably_if_matches(
+                &self.owned.durable_state_store,
+                agent_id,
+                failed_run.adapter_key(),
+                &poisoned_session_id,
+                failed_run.id(),
+                "opencode_compaction_poison_cleared",
+            )?;
+        self.retire_owned_provider_run_after_terminal_failure(session_id, failed_run.id())
+            .await;
+
+        let session_for_launch = session_id.to_owned();
+        let agent_for_launch = agent_id.to_owned();
+        let launched = async {
+            let started = self
+                .retry_process_retirement(move |app| {
+                    app.start_prompt_provider_run_for_agent(&session_for_launch, &agent_for_launch)
+                })
+                .await?;
+            let moved = if self.owned.config_projection.snapshot().room_agent_tools {
+                self.owned.bind_agent_task_run(
+                    session_id,
+                    agent_id,
+                    active_prompt.id(),
+                    started.provider_run_id(),
+                )
+            } else {
+                Ok(())
+            };
+            let fresh_run_id = self.await_prompt_provider_start(started).await?;
+            moved?;
+            Ok::<String, DaemonError>(fresh_run_id)
+        }
+        .await;
+
+        let session = self.owned.session_store.get_session(session_id)?;
+        match self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .filter(|current| current.id() == active_prompt.id())
+        {
+            Some(current) if current.status() != crate::session::PromptStatus::Cancelling => {}
+            stopped => {
+                let _ = self.owned.clear_prompt_activity(failed_run.id());
+                if let Some(stopped) = stopped {
+                    self.finish_stop_on_latest_run(session_id, agent_id, &stopped);
+                }
+                return Ok(SubstituteRerun::Started);
+            }
+        }
+
+        match launched {
+            Ok(fresh_run_id) => {
+                let _ = self.owned.clear_prompt_activity(failed_run.id());
+                if let Ok(fresh_run) = self.owned.provider_store.get_run(&fresh_run_id) {
+                    self.owned.prepare_turn_substitute_context_handoff(
+                        failed_run,
+                        Some(fresh_run.id()),
+                        fresh_run.provider(),
+                        fresh_run.account_profile(),
+                        Some(fresh_run.model()),
+                    );
+                }
+                let dispatch =
+                    self.turn_rerun_dispatch(session_id, &fresh_run_id, active_prompt)?;
+                if let Err(error) = self.enqueue_prompt_dispatch(&dispatch).await {
+                    let _ = self.fail_prompt_dispatch(dispatch, error).await;
+                }
+                crate::logging::info_with_fields(
+                    "daemon.provider.opencode",
+                    "replayed untouched turn once on a fresh OpenCode session after compaction poison",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": active_prompt.id(),
+                        "poisoned_session_id": poisoned_session_id,
+                        "fresh_provider_run_id": fresh_run_id,
+                    }),
+                );
+                Ok(SubstituteRerun::Started)
+            }
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.provider.opencode",
+                    "fresh OpenCode session launch after compaction poison failed; settling turn",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": active_prompt.id(),
+                        "error": crate::secret_redaction::redact_secrets(&error.to_string()).into_owned(),
+                    }),
+                );
+                let visible_attempt = FailedProviderAttempt {
+                    provider_run: attempt.provider_run,
+                    agent_id: attempt.agent_id,
+                    message: attempt.message,
+                    failure: attempt.failure,
+                    resume_notice: attempt.resume_notice.clone(),
+                    project_failure_output: true,
+                    record_diagnostic: attempt.record_diagnostic,
+                };
+                self.record_failed_provider_attempt(&visible_attempt)
+                    .await?;
+                Ok(SubstituteRerun::Exhausted)
+            }
+        }
+    }
+
     /// Row 1960: puts a local turn whose provider stopped answering into the agent's stored queue
     /// once more. It starts from there after its delay, so a restart in between does not lose it.
     fn store_repeat_of_unanswered_turn(
@@ -1358,5 +1649,302 @@ impl KernelRuntimeOwnedState {
             .prompt_state_owner
             .peek_next_queued_prompt(&session, agent_id)
             .is_some())
+    }
+
+    /// Returns true if the active turn already emitted assistant text or ran any tool (either
+    /// observed live on this run or already recorded in durable history for `prompt_id`).
+    pub fn prompt_has_emitted_work(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_run_id: &str,
+        prompt_id: &str,
+    ) -> bool {
+        // `ActivePromptState::request_settlement` sets `saw_response_content = true` to drive the
+        // quiet-settlement timer even on an empty failed turn. Ignore that synthetic flag once
+        // settlement has been requested; any real output from earlier batches is already flushed
+        // into durable operational history before failure settlement runs.
+        if self
+            .prompt_activity
+            .read()
+            .get(provider_run_id)
+            .is_some_and(|state| {
+                (!state.settlement_requested
+                    && state.saw_response_content
+                    && state.last_output_at.is_some())
+                    || !state.active_tools.is_empty()
+                    || !state.active_background_tools.is_empty()
+            })
+        {
+            return true;
+        }
+        self.operational_history_store
+            .load_session_events(session_id, Some(agent_id))
+            .map(|events| {
+                events.iter().any(|event| {
+                    event.prompt_id.as_deref() == Some(prompt_id)
+                        && matches!(
+                            event.kind,
+                            crate::history::HistoryEventKind::ProviderOutput
+                                | crate::history::HistoryEventKind::ProviderTool
+                        )
+                })
+            })
+            // Fail closed: if history cannot be inspected, treat work as possibly emitted so we
+            // never duplicate side effects on a replay.
+            .unwrap_or(true)
+    }
+
+    pub fn has_replayed_opencode_compaction_prompt(&self, prompt_id: &str) -> bool {
+        self.opencode_compaction_replayed_prompts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|existing| existing == prompt_id)
+    }
+
+    pub fn claim_opencode_compaction_replay(&self, prompt_id: &str) -> bool {
+        const MAX_REPLAYED_PROMPTS: usize = 256;
+        let mut replayed = self
+            .opencode_compaction_replayed_prompts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if replayed.iter().any(|existing| existing == prompt_id) {
+            return false;
+        }
+        if replayed.len() >= MAX_REPLAYED_PROMPTS {
+            replayed.pop_front();
+        }
+        replayed.push_back(prompt_id.to_string());
+        true
+    }
+}
+
+#[cfg(test)]
+mod row3039_opencode_recovery_tests {
+    use super::*;
+    use crate::provider::{
+        AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, ProviderPromptChunk,
+        ProviderResumeState, RuntimeProviderRun,
+    };
+    use crate::session::{PromptQueueItem, PromptStatus};
+    use crate::terminal::TerminalOutputKind;
+
+    async fn test_runtime_state() -> (
+        KernelRuntimeState,
+        String,
+        String,
+        crate::test_support::TestTempDir,
+    ) {
+        let dir = crate::test_support::TestTempDir::new("row3039-recovery");
+        let mut app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+            .expect("bootstrap app");
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::session::CreateSessionRequest::new(
+                "ws-row3039",
+                dir.path().to_string_lossy(),
+            ))
+            .expect("create session");
+        let session_id = session.id().to_string();
+        let agent_id = agent.id().to_string();
+        let app = Arc::new(tokio::sync::Mutex::new(app));
+        let (
+            config_projection,
+            session_store,
+            agent_store,
+            attachment_store,
+            provider_store,
+            provider_process_tracking,
+            slice_store,
+            session_projection,
+            provider_run_projection,
+            operational_history_store,
+            durable_state_store,
+            prompt_state_owner,
+            active_turns,
+            prompt_activity,
+            prompt_workspace_claims,
+            structured_output_records,
+            terminal_stream,
+            workflow_design_events,
+            metaagent_events,
+            workspace_coordinator,
+        ) = {
+            let app = app.lock().await;
+            (
+                app.config_projection_store(),
+                app.session_state_store(),
+                app.agents().clone(),
+                app.attachments().clone(),
+                app.providers().clone(),
+                app.provider_process_tracking_store(),
+                app.slices(),
+                app.session_state_projection_store(),
+                app.provider_run_projection_store(),
+                app.operational_history_store(),
+                app.durable_state_store(),
+                app.prompt_state_owner(),
+                app.active_turn_store(),
+                app.prompt_activity_store(),
+                app.prompt_workspace_claim_store(),
+                app.structured_output_record_store(),
+                app.terminal_stream_store(),
+                app.workflow_design_event_store(),
+                app.metaagent_event_store(),
+                app.workspace_coordinator(),
+            )
+        };
+        let state = KernelRuntimeState::new_with_owned_state(
+            Arc::clone(&app),
+            config_projection,
+            session_store,
+            agent_store,
+            attachment_store,
+            provider_store,
+            provider_process_tracking,
+            slice_store,
+            session_projection,
+            provider_run_projection,
+            operational_history_store,
+            durable_state_store,
+            prompt_state_owner,
+            active_turns,
+            prompt_activity,
+            prompt_workspace_claims,
+            structured_output_records,
+            terminal_stream,
+            workflow_design_events,
+            metaagent_events,
+            workspace_coordinator,
+        );
+        (state, session_id, agent_id, dir)
+    }
+
+    fn opencode_run(session_id: &str, agent_id: &str) -> RuntimeProviderRun {
+        let request = LaunchProviderRequest::new(
+            session_id,
+            "opencode",
+            "opencode",
+            "default",
+            "opencode/big-pickle",
+        )
+        .with_agent_id(agent_id)
+        .with_resume_state(ProviderResumeState::from_opencode_session_id(
+            "ses-poisoned",
+        ));
+        RuntimeProviderRun::new(
+            "run-poisoned",
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "opencode".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn row3039_silent_replay_only_when_untouched_once_and_never_on_healthy_overflow() {
+        let (state, session_id, agent_id, _dir) = test_runtime_state().await;
+        let run = opencode_run(&session_id, &agent_id);
+        let prompt = PromptQueueItem::new(
+            "prompt-row3039",
+            "att-1",
+            &agent_id,
+            "hello after 1mb file",
+            PromptStatus::Running,
+        );
+        let poison_msg = "Compaction summary did not match the required template";
+
+        // 1. Untouched turn qualifies for silent single replay, including after
+        // `note_prompt_settlement_requested` marks the empty failure batch for settlement.
+        assert!(
+            state.can_silently_replay_opencode_compaction_poison(&run, &prompt, poison_msg, &[]),
+            "untouched OpenCode turn hitting compaction poison must qualify for silent replay"
+        );
+        state.owned.mark_prompt_completion_recorded(run.id());
+        state.owned.note_prompt_settlement_requested(run.id());
+        assert!(
+            state.can_silently_replay_opencode_compaction_poison(&run, &prompt, poison_msg, &[]),
+            "synthetic saw_response_content from request_settlement must not block silent replay"
+        );
+
+        // 2. Healthy context overflow must NEVER trigger compaction poison replay.
+        assert!(
+            !state.can_silently_replay_opencode_compaction_poison(
+                &run,
+                &prompt,
+                "OpenCode error (context_window_exceeded): context window exceeded",
+                &[],
+            ),
+            "healthy context overflow must keep its existing behavior"
+        );
+
+        // 3. Batch containing assistant text or tool call disqualifies silent replay.
+        let output_chunk = ProviderPromptChunk {
+            kind: TerminalOutputKind::ProviderOutput,
+            merge_key: None,
+            bytes: b"partial reply".to_vec(),
+        };
+        assert!(!state.can_silently_replay_opencode_compaction_poison(
+            &run,
+            &prompt,
+            poison_msg,
+            &[output_chunk],
+        ));
+        let tool_chunk = ProviderPromptChunk {
+            kind: TerminalOutputKind::ProviderTool,
+            merge_key: Some("tool-1".into()),
+            bytes: br#"{"id":"tool-1","status":"completed"}"#.to_vec(),
+        };
+        assert!(!state.can_silently_replay_opencode_compaction_poison(
+            &run,
+            &prompt,
+            poison_msg,
+            &[tool_chunk],
+        ));
+
+        // 4. Durable history showing a tool ran on this prompt disqualifies silent replay.
+        let tool_entry = crate::history::SessionHistoryEntry::provider_output(
+            &session_id,
+            run.id(),
+            Some(&agent_id),
+            TerminalOutputKind::ProviderTool,
+            Some("tool-1".into()),
+            r#"{"id":"tool-1","status":"completed"}"#.to_string(),
+        );
+        let sequence = state.owned.operational_history_store.reserve_sequence();
+        let tool_event = crate::history::HistoryEvent::transcript(
+            sequence,
+            &tool_entry,
+            crate::history::HistoryEventTurnContext {
+                prompt_id: Some(prompt.id().to_string()),
+                ..Default::default()
+            },
+        );
+        state
+            .owned
+            .operational_history_store
+            .append(&tool_event)
+            .expect("append tool event");
+        assert!(!state.can_silently_replay_opencode_compaction_poison(
+            &run,
+            &prompt,
+            poison_msg,
+            &[],
+        ));
+
+        // 5. Exactly one replay per prompt — second claim is rejected so it can never loop.
+        assert!(state.owned.claim_opencode_compaction_replay("prompt-once"));
+        assert!(!state.owned.claim_opencode_compaction_replay("prompt-once"));
+        assert!(state
+            .owned
+            .has_replayed_opencode_compaction_prompt("prompt-once"));
     }
 }

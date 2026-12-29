@@ -9,13 +9,11 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use base64::Engine as _;
 use serde_json::json;
 
 use crate::error::DaemonError;
 use crate::prompt_assembly::PromptEnvelope;
 use crate::provider::ProviderLaunchResult;
-use crate::session::PromptAttachment;
 
 pub const ANTIGRAVITY_STEER_HOOK_DIR_ENV: &str = "CHARIOX_ANTIGRAVITY_STEER_HOOK_DIR";
 pub const ANTIGRAVITY_STEER_HOOK_PREFIX: &str = "chariox-antigravity-steer-";
@@ -554,9 +552,9 @@ fn format_steer_payload(
     }
 
     for attachment in &envelope.attachments {
-        let mime = attachment.mime();
         if attachment.contents_base64().is_some()
-            && (mime.starts_with("image/") || mime.starts_with("audio/"))
+            && (crate::provider::prompt_attachments::is_picture_attachment(attachment)
+                || crate::provider::prompt_attachments::is_audio_attachment(attachment))
         {
             return Err(DaemonError::ProviderProtocol {
                 provider_run_id: provider_run_id.to_string(),
@@ -565,39 +563,13 @@ fn format_steer_payload(
             }
             .steer_not_submitted(true));
         }
-        user_sections.push(format_steer_attachment(attachment));
+        user_sections.push(
+            crate::provider::prompt_attachments::format_file_attachment_reference(attachment),
+        );
     }
 
     let user_message = user_sections.join("\n\n");
     let turn_context = envelope.hidden_turn_context();
     let system_message = (!turn_context.is_empty()).then(|| turn_context.to_string());
     Ok((user_message, system_message))
-}
-
-fn format_steer_attachment(attachment: &PromptAttachment) -> String {
-    let label = attachment
-        .filename()
-        .map(str::to_string)
-        .unwrap_or_else(|| attachment.url().to_string());
-    let mime = attachment.mime();
-    if let Some(data) = attachment.contents_base64() {
-        if mime.starts_with("text/")
-            || matches!(
-                mime,
-                "application/json"
-                    | "application/javascript"
-                    | "application/typescript"
-                    | "application/xml"
-                    | "application/yaml"
-                    | "application/x-yaml"
-            )
-        {
-            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                if let Ok(text) = String::from_utf8(bytes) {
-                    return format!("Attachment {label} ({mime}):\n{text}");
-                }
-            }
-        }
-    }
-    format!("Attachment: {label} ({mime}) at {}", attachment.url())
 }

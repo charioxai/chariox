@@ -1,5 +1,8 @@
 use serde_json::{json, Value};
 
+use crate::provider::prompt_attachments::{
+    format_file_attachment_reference, is_picture_attachment,
+};
 use crate::session::PromptAttachment;
 
 pub fn claude_user_content(prompt: &str, attachments: &[PromptAttachment]) -> Vec<Value> {
@@ -17,12 +20,8 @@ pub fn claude_user_content(prompt: &str, attachments: &[PromptAttachment]) -> Ve
 }
 
 fn claude_attachment_content(attachment: &PromptAttachment) -> Vec<Value> {
-    let label = attachment
-        .filename()
-        .map(str::to_string)
-        .unwrap_or_else(|| attachment.url().to_string());
-    if let Some(data) = attachment.contents_base64() {
-        if attachment.mime().starts_with("image/") {
+    if is_picture_attachment(attachment) {
+        if let Some(data) = attachment.contents_base64() {
             return vec![json!({
                 "type": "image",
                 "source": {
@@ -32,22 +31,9 @@ fn claude_attachment_content(attachment: &PromptAttachment) -> Vec<Value> {
                 }
             })];
         }
-        if let Some(text) = attachment.text_contents() {
-            return vec![json!({
-                "type": "text",
-                "text": format!(
-                    "Attachment: {label} ({}) at {}\n\n{}",
-                    attachment.mime(), attachment.url(), text,
-                ),
-            })];
-        }
     }
     vec![json!({
         "type": "text",
-        "text": format!(
-            "Attachment: {label} ({}) at {}",
-            attachment.mime(),
-            attachment.url(),
-        ),
+        "text": format_file_attachment_reference(attachment),
     })]
 }

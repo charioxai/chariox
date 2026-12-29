@@ -55,6 +55,7 @@ fn error_value(error: &Value) -> Value {
     let name = match error["type"].as_str().unwrap_or_default() {
         "aborted" => "MessageAbortedError",
         "context_overflow" => "ContextOverflowError",
+        "compaction.failed" | "compaction_error" | "compaction_failed" => "CompactionError",
         _ if error["status"].is_u64() => "APIError",
         _ => "UnknownError",
     };
@@ -786,13 +787,21 @@ impl OpenCodeClient {
             None if !steering => self.v2_send("DELETE", &entry, None, "session_context")?,
             None => {}
         }
-        let mut body = json!({"id": message_id, "text": prompt,
+        let prompt_text = crate::provider::prompt_attachments::append_file_attachment_references(
+            prompt,
+            attachments,
+        );
+        let mut body = json!({"id": message_id, "text": prompt_text,
             "delivery": if steering { "steer" } else { "queue" }});
-        if !attachments.is_empty() {
-            body["files"] = attachments
-                .iter()
-                .map(|attachment| json!({"uri": attachment.url(), "name": attachment.filename()}))
-                .collect();
+        let picture_files: Vec<Value> = attachments
+            .iter()
+            .filter(|attachment| {
+                crate::provider::prompt_attachments::is_picture_attachment(attachment)
+            })
+            .map(|attachment| json!({"uri": attachment.url(), "name": attachment.filename()}))
+            .collect();
+        if !picture_files.is_empty() {
+            body["files"] = Value::Array(picture_files);
         }
         let (status, answer) =
             self.send_request("POST", &format!("{session}/prompt"), Some(&body))?;

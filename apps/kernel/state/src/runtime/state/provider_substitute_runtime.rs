@@ -195,7 +195,7 @@ impl KernelRuntimeState {
 
     /// A Stop aimed at the failed run cannot end the turn once the substitute's
     /// run took that run's place, so it is carried out on the substitute's.
-    fn finish_stop_on_latest_run(
+    pub(super) fn finish_stop_on_latest_run(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -236,7 +236,7 @@ impl KernelRuntimeState {
         );
     }
 
-    fn turn_rerun_dispatch(
+    pub(super) fn turn_rerun_dispatch(
         &self,
         session_id: &str,
         provider_run_id: &str,

@@ -182,25 +182,7 @@ pub fn submit_codex_prompt(
     // Turn-specific origins, grants and selected instructions still go every time.
     state.delivered_hidden_base = hidden_base.map(str::to_string);
     remember_running_turn_context(state, envelope);
-    // The private directory the attachments were materialized in (o#2053 keeps it 0700).
-    let attachment_root = run
-        .agent_instance_id()
-        .map(|agent_id| {
-            crate::boundary_helpers::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
-                run.session_id(),
-                agent_id,
-            )
-        })
-        .transpose()
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "codex prompt attachments",
-            message: error.to_string(),
-        })?;
-    let mut input = codex_input(
-        &envelope.visible_user_prompt,
-        &envelope.attachments,
-        attachment_root.as_deref(),
-    );
+    let mut input = codex_input(&envelope.visible_user_prompt, &envelope.attachments);
     if let Some(delivery) = &envelope.skill_delivery {
         input.extend(delivery.codex_input.iter().cloned());
     }
@@ -713,7 +695,7 @@ mod prompt_tests {
     // Row 990: a text file attached to a prompt reaches Codex as text, not
     // only as the name of a file it then has to open itself.
     #[test]
-    fn codex_turn_carries_the_text_of_an_attached_text_file() {
+    fn codex_turn_sends_attached_text_file_as_place_reference_only() {
         use base64::Engine as _;
         let session_id = format!(
             "session-text-attachment-{}-{}",
@@ -807,9 +789,9 @@ mod prompt_tests {
         assert_eq!(texts[0], "What is the token in token.txt?");
         assert!(
             texts.iter().any(|text| text
-                .starts_with("Attachment: token.txt (text/plain) at file://")
-                && text.ends_with("\n\ntoken: ATTACH_TXT_990\n")),
-            "Codex must receive the attached file's text: {texts:?}"
+                .starts_with("Attachment: token.txt (text/plain, 22 bytes) at /")
+                && !text.contains("ATTACH_TXT_990")),
+            "Codex must receive only the attached file's place metadata: {texts:?}"
         );
     }
 

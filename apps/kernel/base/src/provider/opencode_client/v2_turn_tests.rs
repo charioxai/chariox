@@ -336,6 +336,20 @@ fn a_failure_without_words_gets_the_kernels_own() {
 }
 
 #[test]
+fn opencode_v2_compaction_failed_error_type_translates_to_structured_compaction_failed() {
+    let events = EventTranslation::default().translate(
+        r#"{"type":"session.execution.failed","created":1,"data":{"sessionID":"s","error":{"type":"compaction.failed","message":"Compaction summary did not match the required template"}}}"#,
+    );
+    let OpenCodeEvent::SessionError { message, .. } = &events[0] else {
+        panic!("expected SessionError for compaction.failed, got: {events:?}");
+    };
+    assert_eq!(
+        message,
+        "OpenCode error [compaction_failed]: Compaction summary did not match the required template"
+    );
+}
+
+#[test]
 fn a_failure_before_a_reply_is_not_put_on_the_reply_of_the_turn_before() {
     let mut translation = EventTranslation::default();
     for ended in ["succeeded", "interrupted", "failed"] {

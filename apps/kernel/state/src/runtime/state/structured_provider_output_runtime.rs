@@ -966,6 +966,7 @@ impl KernelRuntimeState {
                 agent_id,
             );
         }
+        let provider_run_snapshot = provider_run.clone();
         owned.provider_run_projection.update(provider_run);
         let terminal_failure = poll_result
             .terminal_failure
@@ -1036,17 +1037,33 @@ impl KernelRuntimeState {
                 })
                 .unwrap_or_else(|| failure.notice())
         });
-        if active_prompt
+        let suppress_opencode_compaction_replay = active_prompt
             .as_ref()
-            .zip(failure.as_ref())
-            .is_some_and(|(prompt, failure)| {
-                owned.home_decides_failed_turn(provider_run_id, prompt, failure)
-            })
+            .zip(native_error.as_deref())
+            .is_some_and(|(prompt, message)| {
+                self.can_silently_replay_opencode_compaction_poison(
+                    &provider_run_snapshot,
+                    prompt,
+                    message,
+                    &poll_result.chunks,
+                )
+            });
+        if suppress_opencode_compaction_replay
+            || active_prompt
+                .as_ref()
+                .zip(failure.as_ref())
+                .is_some_and(|(prompt, failure)| {
+                    owned.home_decides_failed_turn(provider_run_id, prompt, failure)
+                })
         {
-            // No line tells the person to send a request again that the home may repeat.
+            // No line tells the person to send a request again that the home or fresh-session
+            // recovery is about to repeat silently.
             poll_result
                 .chunks
                 .retain(|chunk| chunk.kind != crate::terminal::TerminalOutputKind::ProviderError);
+            if suppress_opencode_compaction_replay {
+                poll_result.notices.clear();
+            }
         } else {
             project_terminal_failure_chunk(&mut poll_result, failure_notice.as_deref());
         }

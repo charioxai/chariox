@@ -896,13 +896,11 @@ pub fn serialize_remote_prompt_attachments(
     attachments
         .iter()
         .map(|attachment| {
-            let local_path = attachment
-                .url()
-                .strip_prefix("file://localhost")
-                .or_else(|| attachment.url().strip_prefix("file://"))
-                .filter(|path| path.starts_with('/'));
+            let local_path = crate::provider::prompt_attachments::resolve_local_attachment_path(
+                attachment.url(),
+            );
             if let Some(local_path) = local_path {
-                let bytes = fs::read(local_path).map_err(|error| DaemonError::LocalTransport {
+                let bytes = fs::read(&local_path).map_err(|error| DaemonError::LocalTransport {
                     operation: "read remote prompt attachment",
                     message: error.to_string(),
                 })?;

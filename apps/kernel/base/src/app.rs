@@ -172,8 +172,9 @@ pub use provider_launch_policy::{
     apply_metaagent_launch_policy, default_provider_env_remove,
     failed_provider_resume_state_replacement,
     failed_provider_resume_state_replacement_from_message, generate_runtime_mcp_auth_token,
-    granted_mcp_servers_for_agent_launch, resolve_mcp_credentials_for_launch,
-    sanitize_resume_state_for_launch, workspace_live_sync_protected_roots,
+    granted_mcp_servers_for_agent_launch, is_opencode_compaction_poison_failure,
+    resolve_mcp_credentials_for_launch, sanitize_resume_state_for_launch,
+    workspace_live_sync_protected_roots,
 };
 pub use provider_liveness::ProviderRunExitSessionSummary;
 pub use provider_processes::{
