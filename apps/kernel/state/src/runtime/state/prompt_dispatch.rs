@@ -1401,8 +1401,12 @@ impl KernelRuntimeState {
                 attachment_id,
                 Some(&exact_prompt_id),
             ) {
-                Ok(Some(cancellation)) => return Ok(cancellation),
+                Ok(Some(cancellation)) => {
+                    let _ = owned.cancel_handed_over_schedule_triggers(session_id, target_agent_id);
+                    return Ok(cancellation);
+                }
                 Err(DaemonError::NoActiveProviderRun { .. }) => {
+                    let _ = owned.cancel_handed_over_schedule_triggers(session_id, target_agent_id);
                     return self
                         .cancel_local_prompt_without_provider(
                             session_id,

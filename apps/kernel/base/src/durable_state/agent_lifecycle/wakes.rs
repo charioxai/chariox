@@ -45,8 +45,55 @@ pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_wakes_live_task ON agent_wakes(task_id)
         WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running');
     CREATE INDEX IF NOT EXISTS agent_wakes_task ON agent_wakes(task_id);
-    CREATE TABLE IF NOT EXISTS agent_wake_prompts(wake_id TEXT PRIMARY KEY,prompt_id TEXT NOT NULL);")
+    CREATE TABLE IF NOT EXISTS agent_wake_prompts(wake_id TEXT PRIMARY KEY,prompt_id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_handed_over_schedule_triggers(
+        trigger_id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS agent_handed_over_schedule_triggers_agent
+        ON agent_handed_over_schedule_triggers(room_id, agent_id);")
         .map_err(sql)
+}
+
+pub(super) fn record_handed_over_schedule_trigger_tx(
+    tx: &Transaction<'_>,
+    room_id: &str,
+    agent_id: &str,
+    trigger_id: &str,
+) -> Result<Outcome, DaemonError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO agent_handed_over_schedule_triggers(trigger_id, room_id, agent_id) VALUES (?1, ?2, ?3)",
+        params![trigger_id, room_id, agent_id],
+    )
+    .map_err(sql)?;
+    Ok(Outcome::Saved)
+}
+
+pub(super) fn take_handed_over_schedule_triggers_tx(
+    tx: &Transaction<'_>,
+    room_id: &str,
+    agent_id: &str,
+) -> Result<Outcome, DaemonError> {
+    let ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT trigger_id FROM agent_handed_over_schedule_triggers WHERE room_id=?1 AND agent_id=?2 ORDER BY rowid",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map(params![room_id, agent_id], |row| row.get::<_, String>(0))
+            .map_err(sql)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+    };
+    if !ids.is_empty() {
+        tx.execute(
+            "DELETE FROM agent_handed_over_schedule_triggers WHERE room_id=?1 AND agent_id=?2",
+            params![room_id, agent_id],
+        )
+        .map_err(sql)?;
+    }
+    Ok(Outcome::HandedOverScheduleTriggers(ids))
 }
 
 /// Keeps the newest finished wakes of one agent and drops older ones with
@@ -304,6 +351,53 @@ impl DurableKernelStateStore {
             return Err(error("wake identity corrupt; quarantine required"));
         }
         Ok(wake.verified_at_ms)
+    }
+
+    pub fn record_handed_over_schedule_trigger(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        trigger_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::RecordHandedOverScheduleTrigger {
+            room: room_id.to_string(),
+            agent: agent_id.to_string(),
+            trigger_id: trigger_id.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn handed_over_schedule_triggers(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<Vec<String>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.handed_over_schedule_triggers")?;
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT trigger_id FROM agent_handed_over_schedule_triggers WHERE room_id=?1 AND agent_id=?2 ORDER BY rowid",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map(params![room_id, agent_id], |row| row.get::<_, String>(0))
+            .map_err(sql)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql)
+    }
+
+    pub fn take_handed_over_schedule_triggers(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<Vec<String>, DaemonError> {
+        match self.agent_lifecycle(Operation::TakeHandedOverScheduleTriggers {
+            room: room_id.to_string(),
+            agent: agent_id.to_string(),
+        })? {
+            Outcome::HandedOverScheduleTriggers(ids) => Ok(ids),
+            other => Err(error(format!(
+                "unexpected outcome for TakeHandedOverScheduleTriggers: {other:?}"
+            ))),
+        }
     }
 
     pub fn agent_armed_timers(&self) -> Result<Vec<AgentWake>, DaemonError> {
@@ -750,6 +844,14 @@ fn fire_one(
     // this kernel-owned source detail can supply its origin, never its label.
     if wake.detail["kernel_origin"] == "stated_wait_backstop" {
         payload["kernel_origin"] = serde_json::json!("stated_wait_backstop");
+    }
+    if let Some(prompt) = wake
+        .detail
+        .get("prompt")
+        .and_then(serde_json::Value::as_str)
+        .filter(|prompt| !prompt.is_empty())
+    {
+        payload["prompt"] = serde_json::json!(prompt);
     }
     wake.missed_fires += missed;
     if let Some(interval) = wake.interval_ms {
