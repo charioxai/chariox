@@ -169,7 +169,7 @@ export function machineTree(outline: readonly OutlineKernel[], kernels: KernelsS
     const first = taggedChildren[0], kernel = first ? outlineByNodeId.get(first.id) : undefined
     // A machine is as reachable as its most reachable kernel.
     const summary = aggregateMachineStatus(taggedChildren)
-    return {id, kind: "machine", label: kernel?.machineName ?? kernel?.name ?? "Machine", ...summary, disk: taggedChildren.length ? totalDisk(taggedChildren) : null, rows: taggedChildren.length ? totalRows(taggedChildren) : null, children: taggedChildren}
+    return {id, kind: "machine", label: taggedChildren.length === 1 ? (kernel?.name ?? kernel?.machineName ?? "Machine") : (kernel?.machineName ?? kernel?.name ?? "Machine"), ...summary, disk: taggedChildren.length ? totalDisk(taggedChildren) : null, rows: taggedChildren.length ? totalRows(taggedChildren) : null, children: taggedChildren}
   }))
 }
 

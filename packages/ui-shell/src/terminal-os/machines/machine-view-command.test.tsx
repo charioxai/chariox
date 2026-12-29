@@ -264,3 +264,67 @@ test("row 2970: phone computer detail sheet shows each instance's short kernel i
     { label: "round-m3 (27D4)", detail: "1ee727d4" },
   ])
 })
+
+test("row 2346: single-kernel machine row in Machines uses its disambiguated display name when colliding with another computer's renamed kernel", () => {
+  const outline = [
+    {
+      id: "kernel-aaaa1111",
+      name: "Cloud 10 (1111)",
+      machineId: "m-boat",
+      machineName: "Cloud 10",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+    {
+      id: "kernel-bbbb2222",
+      name: "workbox",
+      machineId: "m-workbox",
+      machineName: "workbox",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+    {
+      id: "kernel-cccc3333",
+      name: "Cloud 10 (3333)",
+      machineId: "m-workbox",
+      machineName: "workbox",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+  ] as unknown as Parameters<typeof machineTree>[0]
+  const kernels = {
+    order: ["kernel-aaaa1111", "kernel-bbbb2222", "kernel-cccc3333"],
+    byId: {
+      "kernel-aaaa1111": { id: "kernel-aaaa1111", machineId: "m-boat" },
+      "kernel-bbbb2222": { id: "kernel-bbbb2222", machineId: "m-workbox" },
+      "kernel-cccc3333": { id: "kernel-cccc3333", machineId: "m-workbox" },
+    },
+  } as unknown as KernelsState
+  const nodes = machineTree(outline, kernels, {}, new Map(), {}, new TreeOrder())
+  const boat = nodes.find(item => item.children.some(child => child.kernelId === "kernel-aaaa1111"))
+  const workbox = nodes.find(item => item.children.some(child => child.kernelId === "kernel-cccc3333"))
+  assert.equal(boat?.label, "Cloud 10 (1111)")
+  assert.equal(workbox?.label, "workbox")
+  assert.deepEqual(workbox?.children.map(child => child.label), ["workbox", "Cloud 10 (3333)"])
+})

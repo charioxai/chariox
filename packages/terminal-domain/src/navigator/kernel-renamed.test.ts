@@ -827,4 +827,16 @@ test("row 2346: two running machines on one computer given the same name are tol
   assert.equal(mixed.byId["kernel-00003333"]?.name, "box (BBBB)")
   assert.equal(mixed.byId["kernel-00001111"]?.machineName, "box (AAAA)")
   assert.equal(mixed.byId["kernel-00002222"]?.machineName, "box (AAAA)")
+
+  // Two different computers sharing a name when a sibling on computer B is renamed to match
+  // single-kernel computer A ("Cloud 10"): both running kernels get distinct suffixes.
+  const twoComputers = applyDirectory(noKernels, [
+    entry("kernel-aaaa1111", { displayName: "Cloud 10", issuer: "cloud", presence: "online", machineId: "machine-boat", machineName: "Cloud 10" }),
+    entry("kernel-bbbb2222", { displayName: "workbox", issuer: "cloud", presence: "online", machineId: "machine-workbox", machineName: "workbox" }),
+    entry("kernel-cccc3333", { displayName: "workbox-aux", issuer: "cloud", presence: "online", machineId: "machine-workbox", machineName: "workbox" }),
+  ])
+  const afterCrossComputerRename = applyKernelRenamed(twoComputers, "kernel-cccc3333" as never, "Cloud 10")
+  assert.equal(afterCrossComputerRename.byId["kernel-aaaa1111"]?.name, "Cloud 10 (1111)")
+  assert.equal(afterCrossComputerRename.byId["kernel-cccc3333"]?.name, "Cloud 10 (3333)")
+  assert.equal(afterCrossComputerRename.byId["kernel-bbbb2222"]?.name, "workbox")
 })

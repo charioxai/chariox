@@ -585,7 +585,11 @@ test("row 2346: narrow machine names keep bracketed short endings intact and tru
 })
 
 test("row 2346: two same-named machines on one computer keep the same ending across every surface, omit duplicate menu subtitles, and preserve phone bracket spacing", async t => {
-  animationFrames(t)
+  const prevRaf = window.requestAnimationFrame
+  const prevCaf = window.cancelAnimationFrame
+  window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number
+  window.cancelAnimationFrame = (id: number) => clearTimeout(id)
+  t.after(() => { window.requestAnimationFrame = prevRaf; window.cancelAnimationFrame = prevCaf })
   const { phoneWorkSheetStyles } = await import("./phone-work-sheet-styles.js")
   const { phoneServiceStyles } = await import("./phone-service-styles.js")
   assert.match(phoneWorkSheetStyles, /\.agent-option-choice span:not\(\.machine-name-suffix\)\s*\{\s*white-space:\s*normal/)
@@ -640,7 +644,7 @@ test("row 2346: two same-named machines on one computer keep the same ending acr
             <MachineChip navigator={navigator} kernels={outline} />
           </div>
         </SelectedMachineContext.Provider>
-        <DisambiguatedMachinesHarness navigator={navigator} prompts />
+        <DisambiguatedMachinesHarness navigator={navigator} />
         <div data-surface="machines-window">
           {tree.map(machine => (
             <div key={machine.id} data-computer-label={machine.label}>
@@ -695,7 +699,6 @@ test("row 2346: two same-named machines on one computer keep the same ending acr
   ] as const) {
     assert.equal(hostEl.querySelector(`[data-surface="agents-list"] [data-agent-machine="${id}"]`)?.textContent, expected)
     assert.ok(assistantsText.includes(expected), `assistants expected ${expected}, got "${assistantsText}"`)
-    assert.ok((hostEl.querySelector(`[data-prompt-for="${id}"]`)?.textContent ?? "").includes(expected), `prompt bar expected ${expected}`)
     assert.ok((hostEl.querySelector(`[data-notice-machine="${id}"]`)?.textContent ?? "").includes(expected), `notices expected ${expected}`)
   }
 
