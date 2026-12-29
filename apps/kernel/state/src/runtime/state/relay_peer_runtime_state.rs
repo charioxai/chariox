@@ -1722,10 +1722,16 @@ impl KernelRuntimeState {
         &self,
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
+        projection_sequence: Option<u64>,
     ) -> Result<bool, DaemonError> {
         let stopping = std::sync::Arc::clone(&self.owned.kernel_stopping);
-        self.apply_remote_runtime_projection(authority, event, Some(stopping))
-            .await
+        self.apply_remote_runtime_projection_with_ack(
+            authority,
+            event,
+            Some(stopping),
+            projection_sequence,
+        )
+        .await
     }
 
     pub async fn apply_remote_runtime_projection(
@@ -1734,6 +1740,18 @@ impl KernelRuntimeState {
         event: crate::transport::relay_peer::RelayPeerEvent,
         kernel_stopping: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<bool, DaemonError> {
+        self.apply_remote_runtime_projection_with_ack(authority, event, kernel_stopping, None)
+            .await
+    }
+
+    async fn apply_remote_runtime_projection_with_ack(
+        &self,
+        authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
+        event: crate::transport::relay_peer::RelayPeerEvent,
+        kernel_stopping: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        projection_sequence: Option<u64>,
+    ) -> Result<bool, DaemonError> {
+        let acknowledge_binding = authority.expected_binding.clone();
         let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id,
             home_agent_id,
@@ -1784,6 +1802,13 @@ impl KernelRuntimeState {
         let Some(outcome) = outcome else {
             return Ok(false);
         };
+        // Persist the worker projection cursor as soon as the projection and any
+        // committed turn-ending record have landed, before async settlement work
+        // (such as resuming a projected retry) can be interrupted by a home restart.
+        if let (Some(binding), Some(sequence)) = (acknowledge_binding.as_ref(), projection_sequence)
+        {
+            self.acknowledge_remote_projection(binding, sequence)?;
+        }
         if !outcome.accepted {
             return Ok(true);
         }

@@ -185,7 +185,7 @@ impl KernelRuntimeState {
                 held_provider_run_id: None,
             };
             if !self
-                .project_drained_remote_runtime_projection(authority, event)
+                .project_drained_remote_runtime_projection(authority, event, projection_sequence)
                 .await
                 .map_err(|error| {
                     format!("completed worker projection could not be applied: {error}")
@@ -195,10 +195,6 @@ impl KernelRuntimeState {
                     "the kernel is stopping; the worker keeps the projection for its next program"
                         .to_string(),
                 );
-            }
-            if let Some(sequence) = projection_sequence {
-                self.acknowledge_remote_projection(&binding, sequence)
-                    .map_err(|error| error.to_string())?;
             }
             if completes {
                 return Ok(worker_provider_run_id);
@@ -967,16 +963,17 @@ impl KernelRuntimeState {
                         .filter_map(|completion| completion.home_prompt_id.clone())
                         .collect();
                     if !self
-                        .project_drained_remote_runtime_projection(authority, event)
+                        .project_drained_remote_runtime_projection(
+                            authority,
+                            event,
+                            projection_sequence,
+                        )
                         .await?
                     {
                         return Ok(false);
                     }
                     // Stop ended this turn at home while the answer was on its way.
                     self.note_completions_of_stopped_runs(session_id, agent_id, &completed)?;
-                    if let Some(sequence) = projection_sequence {
-                        self.acknowledge_remote_projection(&remote_execution, sequence)?;
-                    }
                 }
                 Ok(true)
             }

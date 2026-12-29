@@ -2227,7 +2227,7 @@ fn row2768_a_home_restarts_with_only_the_unanswered_turn_ending() {
             .expect("home removed the turn without retaining its retry");
         assert_eq!(world.active().await, None);
         {
-            let app = world.app.lock().await;
+            let mut app = world.app.lock().await;
             assert!(app
                 .prompt_owner_peek_next_queued_prompt(&world.session_id, &world.agent_id)
                 .unwrap()
